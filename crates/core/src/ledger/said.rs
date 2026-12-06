@@ -4,13 +4,74 @@
 //! (its holder's registry), and a guest has no agents to stop: neither is
 //! told here.
 
-use fragment_proto::ledger::{Standing, Why};
+use fragment_proto::ledger::{Plan, Standing, Why};
 use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, NoticeList, Until};
 use serde_json::{Map, Value};
 
+use crate::ledger::{SEAT_ALWAYS_ON_INCLUDED, SEAT_INCLUDED};
 use crate::notice::usd;
 use crate::price::USD;
 use crate::stripe::PACK_MICROS;
+
+/// Fraction of a seat's monthly included credit at or below which a quiet
+/// low-credit notice fires (20%: $20 on the $100 always-on seat, $10 on $50).
+pub const LOW_CREDIT_DIVISOR: i64 = 5;
+
+/// The threshold at or below which a seated person is warned they are running
+/// low on credit; `None` for plans without monthly included credit.
+pub fn low_credit_threshold(plan: Plan) -> Option<(i64, i64)> {
+    let included = match plan {
+        Plan::Seat => SEAT_INCLUDED,
+        Plan::SeatAlwaysOn => SEAT_ALWAYS_ON_INCLUDED,
+        Plan::Guest => return None,
+    };
+    Some((included / LOW_CREDIT_DIVISOR, included))
+}
+
+/// Quiet, dismissible low-credit warning when a seated person's balance is
+/// positive but at or below 20% of their seat's included monthly credit.
+/// Words depend only on the threshold (not the exact cent) so `told_key`
+/// notifies open shells once when crossing below it and once when topped up.
+/// `purchased_micros` advances on credit pack purchases / grants so a person
+/// who dismisses the alert, tops up, and later runs low again in the same
+/// month receives a fresh warning.
+pub fn low_credit(plan: Plan, active_seat: bool, balance_micros: i64, month: &str, purchased_micros: i64, may_buy: bool) -> Option<Notice> {
+    if !active_seat || balance_micros <= 0 {
+        return None;
+    }
+    let (threshold, included) = low_credit_threshold(plan)?;
+    if balance_micros > threshold {
+        return None;
+    }
+    let mut actions = Vec::new();
+    if may_buy {
+        actions.push(NoticeAction::post(format!("Buy {} of credit", usd(PACK_MICROS)), "/api/billing/packs", Value::Object(Map::new())));
+    }
+    actions.push(NoticeAction::open("Billing", "/settings#settings-billing"));
+    let id = if purchased_micros > 0 {
+        format!("credit_low:{month}:{purchased_micros}")
+    } else {
+        format!("credit_low:{month}")
+    };
+    Some(Notice {
+        id,
+        kind: "credit_low".into(),
+        level: NoticeLevel::Warn,
+        title: "Running low on credit".into(),
+        text: Some(format!("You have {} or less left of your {} monthly credit.", usd(threshold), usd(included))),
+        detail: None,
+        until: None,
+        actions,
+        must_answer: false,
+        image: None,
+        field: None,
+        agent: None,
+        quiet: true,
+        read: false,
+        dismissible: true,
+        at: None,
+    })
+}
 
 /// What its agents' calls on shared keys cost an hour, past which their
 /// person is told (FIN-616; 2026-11-20: the hourly key pause's $5, a notice
@@ -39,7 +100,7 @@ pub fn spending_step(micros: i64) -> Option<i64> {
 pub fn spending(micros: i64, until_ms: Option<i64>) -> Option<Notice> {
     let over = spending_step(micros)?;
     Some(Notice {
-        id: "spending".into(),
+        id: format!("spending:{over}"),
         kind: "spending".into(),
         level: NoticeLevel::Info,
         title: format!("Your agents spent over {} on tools in the last hour", usd(over)),
@@ -95,7 +156,9 @@ pub fn news(kept: Option<&str>, now: &str) -> bool {
     kept != Some(now)
 }
 
-/// Inspects the previous and current serialized notice lists (`Ledger::told_key`):
+/// Reports which recurring ledger notice kinds (`credit`, `spending`) became
+/// materially new between `kept` and `now` (both serialized `NoticeList`s from
+/// `Ledger::told_key`):
 /// - `credit_fresh`: `"credit"` appeared or changed `(level, title, text)` (e.g.
 ///   `AgentsStopped` → `ReadOnly`).
 /// - `spending_fresh`: a `"spending:*"` notice appeared, changed step, or
@@ -153,9 +216,10 @@ mod tests {
         assert!(spending(SPENDING_MICROS - 1, Some(1)).is_none());
         let told = spending(12_340_000, Some(9_000)).expect("past $10");
         assert_eq!(told.until, Some(Until { at: 9_000, said: "It clears".into() }), "gone as its spend ages out");
-        assert_eq!((told.id.as_str(), told.kind.as_str(), told.level, told.title.as_str()), ("spending", "spending", NoticeLevel::Info, "Your agents spent over $10 on tools in the last hour"));
+        assert_eq!((told.id.as_str(), told.kind.as_str(), told.level, told.title.as_str()), ("spending:10000000", "spending", NoticeLevel::Info, "Your agents spent over $10 on tools in the last hour"));
         assert!(told.actions.is_empty() && !told.must_answer);
         assert_eq!(spending(12_340_000, Some(9_000)), spending(19_000_000, Some(9_000)), "the same step, the same words: told once");
+        assert_ne!(spending(5_000_000, None).unwrap().id, told.id, "each doubling step gets its own notice id");
     }
 
     #[test]
@@ -168,8 +232,36 @@ mod tests {
         let over = standing(Standing::ReadOnly { why: Why::Overdrawn }, false).expect("past the overdraft is told");
         assert_eq!(over.title, "Your fragments are read-only, and your agents are stopped");
         assert!(over.actions.is_empty(), "no pack where they may not buy one");
+        let list_json = |notices: Vec<Notice>| serde_json::to_string(&NoticeList { notices }).unwrap();
+        let stopped_json = list_json(vec![out]);
+        let over_json = list_json(vec![over]);
+        let empty_json = list_json(vec![]);
+        let spend5_old = list_json(vec![spending(5_000_000, Some(10_000)).unwrap()]);
+        let spend5_new = list_json(vec![spending(5_000_000, Some(90_000)).unwrap()]);
+        assert_eq!(ledger_fresh_notices(Some(&stopped_json), &over_json, 50_000), (true, false), "escalating stopped -> read-only marks credit fresh");
+        assert_eq!(ledger_fresh_notices(Some(&stopped_json), &stopped_json, 50_000), (false, false), "unchanged stopped is not fresh");
+        assert_eq!(ledger_fresh_notices(Some(&empty_json), &stopped_json, 50_000), (true, false), "reappearing credit marks credit fresh");
+        assert_eq!(ledger_fresh_notices(Some(&spend5_old), &spend5_new, 5_000), (false, false), "same active spending window is not fresh");
+        assert_eq!(ledger_fresh_notices(Some(&spend5_old), &spend5_new, 10_000), (false, true), "same threshold after previous until.at expired marks spending fresh");
         for none in [Standing::Ok, Standing::AgentsStopped { why: Why::Guest }, Standing::AgentsStopped { why: Why::SeatCanceled }] {
             assert!(standing(none, true).is_none(), "{none:?} is no credit notice");
         }
+    }
+
+    #[test]
+    fn low_credit_fires_at_20_percent_and_stays_quiet() {
+        assert!(low_credit(Plan::SeatAlwaysOn, true, 20_000_001, "2026-12", 0, true).is_none());
+        assert!(low_credit(Plan::SeatAlwaysOn, true, 0, "2026-12", 0, true).is_none(), "zero is standing's");
+        assert!(low_credit(Plan::Guest, true, 1_000_000, "2026-12", 0, true).is_none());
+        assert!(low_credit(Plan::SeatAlwaysOn, false, 5_000_000, "2026-12", 0, true).is_none());
+        let n = low_credit(Plan::SeatAlwaysOn, true, 20_000_000, "2026-12", 0, true).expect("at 20%");
+        assert_eq!((n.id.as_str(), n.kind.as_str(), n.level, n.quiet, n.dismissible), ("credit_low:2026-12", "credit_low", NoticeLevel::Warn, true, true));
+        assert_eq!(n.actions.len(), 2);
+        assert_eq!(n.actions[1].open.as_deref(), Some("/settings#settings-billing"));
+        assert_eq!(low_credit(Plan::SeatAlwaysOn, true, 19_500_000, "2026-12", 0, true), Some(n), "steady words below threshold");
+        let after_topup = low_credit(Plan::SeatAlwaysOn, true, 15_000_000, "2026-12", 25_000_000, true).expect("fresh id after top-up");
+        assert_eq!(after_topup.id, "credit_low:2026-12:25000000");
+        let sleeping = low_credit(Plan::Seat, true, 10_000_000, "2026-12", 0, false).expect("$10 on $50 seat");
+        assert_eq!(sleeping.actions.len(), 1);
     }
 }

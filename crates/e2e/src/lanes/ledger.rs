@@ -607,6 +607,58 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "held": held["costMicros"], "done": done["costMicros"], "rows": rows }),
     );
 
+    // ---- FIN-1112: quiet 20% low-credit warning (visible with ?inbox=1, hidden from legacy, clears on top-up)
+    let v = ledger(api, &owner);
+    let included = m(&v, "includedGrantedMicros");
+    let target_spend = (m(&v, "balanceMicros") - included / 10).max(USD);
+    let n_low = tokens_costing(GLM, 10, target_spend);
+    s.ai.set_usage(&[Used { prompt: 10, cached: 0, completion: n_low }]);
+    let r = api.op(&owner, &name, "summarize", "t-low-credit", json!({ "text": "near twenty percent", "tier": "medium" }))?;
+    let run_low = settle(api, &owner, &name, started(&r), &["succeeded", "held"], wait);
+    s.eventually(wait, || {
+        let b = m(&ledger(api, &owner), "balanceMicros");
+        b > 0 && b <= included / 5
+    });
+    let inbox_low = api.signed(&owner, "GET", "/api/notices?field=1&inbox=1", None)?;
+    let legacy_low = api.signed(&owner, "GET", "/api/notices?field=1", None)?;
+    let low_hit = inbox_low.body["notices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|n| n["kind"] == "credit_low")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let legacy_saw_low = legacy_low.body["notices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|n| n["kind"] == "credit_low");
+    let low_billing_ok = low_hit["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|a| a["label"] == "Billing" && a["open"].as_str().is_some_and(|u| u.ends_with("/settings#settings-billing")));
+    command(&owner_id, "grant", json!({ "id": "g-low-clear", "micros": included / 2, "by": op_id, "why": "above 20% again" }))?;
+    let inbox_after_topup = api.signed(&owner, "GET", "/api/notices?field=1&inbox=1", None)?;
+    let cleared_after_topup = !inbox_after_topup.body["notices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|n| n["kind"] == "credit_low");
+    s.ok(
+        "crossing at or below 20% of monthly credit surfaces a quiet, dismissible credit_low notice via ?inbox=1 with a #settings-billing link, stays hidden from legacy callers, and clears after top-up",
+        run_low["status"] == "succeeded"
+            && low_hit["id"].as_str().is_some_and(|id| id.starts_with("credit_low:"))
+            && low_hit["level"] == "warn"
+            && low_hit["quiet"] == true
+            && low_hit["dismissible"] == true
+            && !low_hit["read"].as_bool().unwrap_or(false)
+            && low_billing_ok
+            && !legacy_saw_low
+            && cleared_after_topup,
+        json!({ "low_hit": low_hit, "legacy_saw_low": legacy_saw_low, "after_topup": inbox_after_topup.body }),
+    );
+
     // ---- zero credit: agents and AI steps stop; fragments keep taking writes
     let v = ledger(api, &owner);
     let n = tokens_costing(GLM, 10, m(&v, "balanceMicros") + USD / 2);
