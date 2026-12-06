@@ -366,7 +366,8 @@ test("a phone's Sources drawer: one tap opens it, its button says so, and its ×
   const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) } });
   try {
-    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], fixedNow, { isNarrow: () => true });
+    let narrow = true;
+    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], fixedNow, { isNarrow: () => narrow });
     t.p.open();
     t.settlePending((c) => c.path === "/api/f/ada/schedules", { schedules: [routine(1, "Morning brief", fixedNow + 3600_000, { cron: "0 15 * * *" })] });
     t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
@@ -390,6 +391,11 @@ test("a phone's Sources drawer: one tap opens it, its button says so, and its ×
     assert.equal(find("schedules-rail").hidden, true, "Escape closes it");
     assert.equal(find("schedules-ask-input").placeholder, "Ask about your week…", "a phone's Ask field is not cut mid-word");
     assert.equal(store.get("finite.schedules.rail.v1"), "1", "a phone's taps leave the wide window's choice alone");
+    // back to a wide window: its rail is open as it was left
+    narrow = false;
+    walk(t.root).find((n) => n.className === "schedules-today").onclick();
+    assert.equal(find("schedules-rail").hidden, false, "the wide window's rail is as it was left, not as the drawer was");
+    assert.equal(railBtn["aria-pressed"], "true");
     t.p.close();
   } finally {
     if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
