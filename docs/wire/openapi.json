@@ -242,6 +242,15 @@
           "channel": {
             "type": "string"
           },
+          "dueAt": {
+            "default": null,
+            "description": "The scheduled minute (Unix ms, UTC) this firing was due for (FIN-1099).\nAbsent on any other record.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "kind": {
             "type": "string"
           },
@@ -256,6 +265,15 @@
           "principal": {
             "description": "npub, `anon:…`, or `platform`",
             "type": "string"
+          },
+          "scheduleId": {
+            "default": null,
+            "description": "The schedule id that fired this record (`fragment_core::schedule::fire_key`),\nwhen it was appended by a scheduled record firing (FIN-1099). Absent on\nany other record.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "seq": {
             "format": "int64",
