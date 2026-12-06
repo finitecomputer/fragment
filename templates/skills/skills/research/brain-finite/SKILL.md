@@ -70,11 +70,21 @@ members only; make it wider only when your owner asks (Sharing, below).
 
 ## The loop
 
+Prefer `fragment write` for single-file or small text updates (up to 16
+files / 1 MiB): it commits straight to `main` in one step and triggers
+reindexing, with no local checkout to forget. Use `fragment sync` for
+larger multi-file ingests or binary assets. **A synced folder
+(`~/brains/<brain>`) is only a local working copy, not a live mount** —
+editing files on disk changes nothing on `main` or in the brain's search
+index until `fragment sync` (or `fragment write`) succeeds. Never tell
+your owner a brain was updated until that write or sync command has
+landed.
+
 ```sh
-fragment write <brain> garden/raw/<slug>.md --from note.md   # one source in, through the platform
-fragment sync <brain> --dir ~/brains/<brain>          # or read and write it as a folder
+fragment write <brain> garden/raw/<slug>.md --from note.md   # preferred for single/small text updates (straight to main)
+fragment sync <brain> --dir ~/brains/<brain>          # or pull a local folder for bulk work / assets
 # orient, edit with ordinary file tools…
-fragment sync <brain> --dir ~/brains/<brain>          # one commit; conflicts land beside as .conflict- copies
+fragment sync <brain> --dir ~/brains/<brain>          # required to publish local edits (conflicts land as .conflict- copies)
 fragment call <brain> search --input '{"q": "…"}'     # check that what you added is found
 ```
 
@@ -96,8 +106,9 @@ fragment call <brain> search --input '{"q": "…"}'     # check that what you ad
    the brain's top).
 4. **Close the change**: give every new page a line in the wiki's
    `index.md`, append one dated entry to its `log.md` (what came in, what
-   pages changed), put follow-ups in `inventory/`, sync, and search for
-   what you added.
+   pages changed), put follow-ups in `inventory/`, publish the change
+   (`fragment write`, or `fragment sync` if you edited a local folder),
+   and search for what you added.
 
 ## A very large brain
 

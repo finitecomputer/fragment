@@ -2449,6 +2449,9 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("sync {} ({})", name, dir.display());
                 report.print();
+                if let Some(note) = report.local_copy_note(&name, &dir) {
+                    println!("{note}");
+                }
             }
             std::process::exit(report.exit_code());
         }

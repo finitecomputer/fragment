@@ -40,9 +40,21 @@ Each folder at the top level is a wiki.
 
 ## Working on a brain
 
-Sync a folder with the brain, read, write with ordinary file tools, and
-sync again. A brain needs no deploy: it reads its files at main. Its
-title is its own: fragment rename <brain> "<title>" renames it.
+For single-file or small text updates (up to 16 files / 1 MiB), prefer
+fragment write: it commits straight to main in one step and triggers
+reindexing, with no local folder to drift.
+
+    fragment write <brain> <wiki>/wiki/<page>.md --from page.md
+    fragment write <brain> --dir <folder> <path>...
+
+For bulk ingests, assets or wide multi-file work, sync a folder with the
+brain, edit with ordinary file tools, and sync again. A synced folder is
+only a local working copy, not a live mount: editing files on disk
+changes nothing on main or in the brain's search index until fragment
+sync (or fragment write) succeeds. Never tell anyone a brain was updated
+until the write or sync command has landed. A brain needs no deploy: it
+reads its files at main. Its title is its own: fragment rename <brain>
+"<title>" renames it.
 
     fragment sync <brain> --dir ~/brains/<brain>
     fragment sync <brain> --dir ~/brains/<brain> --watch
@@ -96,8 +108,9 @@ update a page rather than duplicate it.
 
 4. Close the change: give every new page a line in index.md, append one
    entry to log.md (a dated heading, what was ingested, the pages it
-   changed), put follow-ups in inventory/, sync, and search for what you
-   added to see that it is found.
+   changed), put follow-ups in inventory/, publish the change (fragment
+   write, or fragment sync if you edited a local folder), and search for
+   what you added to see that it is found.
 
 ## Search
 
