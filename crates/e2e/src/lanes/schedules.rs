@@ -60,22 +60,34 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("the sidebar's Schedules is below Apps and above Settings", order == json!(["history-link", "apps-link", "schedules-link", "settings"]), &order);
     b.click(&page, "#schedules-link")?;
 
-    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds daily pins
+    // Calendar tab opens by default: Repeating Band holds `ping` (*/5)
     let cal_ready = b.until(
         &page,
-        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && document.querySelectorAll('.schedules-pin').length >= 1",
+        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1",
         wait,
     );
     s.ok(
-        "Schedules opens on Calendar with the 5-min cron in the Repeating Band and daily schedules on the grid",
+        "Schedules opens on Calendar with the 5-min cron in the Repeating Band",
         cal_ready,
-        b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length, pins: document.querySelectorAll('.schedules-pin').length })")?,
+        b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length })")?,
     );
-    // The hour grid opens on its earliest item, chosen again as runs and events
-    // land after the first draw, until the person scrolls (FIN-1099 polish).
+    // Daily pins are looked for in next week, all of it ahead: a week starts
+    // Monday and its past shows only runs that happened, so late on a Sunday
+    // this week holds none (and this lane records no runs).
+    b.click(&page, "#schedules-page button[aria-label='Next']")?;
+    let daily_pins = b.until(&page, "document.querySelectorAll('.schedules-pin').length >= 14", wait);
+    s.ok(
+        "a week ahead holds each daily schedule on every day's grid",
+        daily_pins,
+        b.eval(&page, "({ range: document.querySelector('.schedules-range')?.textContent, pins: [...document.querySelectorAll('.schedules-pin')].map((p) => p.textContent) })")?,
+    );
+    // The hour grid shows its earliest item, chosen again as runs and events
+    // land after the first draw and when the week changes, until the person
+    // scrolls (FIN-1099 polish).
     let earliest_js = "(() => { const sc = document.querySelector('.schedules-grid-scroll'); if (!sc) return null; const r = sc.getBoundingClientRect(); const items = [...sc.querySelectorAll('.schedules-pin, .schedules-ev-block')].map((e) => e.getBoundingClientRect().top); if (!items.length) return null; const top = Math.min(...items); return { top: Math.round(top - r.top), height: sc.clientHeight, scrollTop: sc.scrollTop, shown: top >= r.top - 1 && top < r.bottom }; })()";
     let earliest_shown = b.until(&page, &format!("{earliest_js}?.shown === true"), wait);
-    s.ok("the hour grid opens with its earliest item in view, not above the fold", earliest_shown, b.eval(&page, earliest_js)?);
+    s.ok("the hour grid shows its earliest item in view, not above the fold", earliest_shown, b.eval(&page, earliest_js)?);
+    b.click(&page, "#schedules-page .schedules-today")?;
     // Capture real Calendar screenshots at 1280 and 390, light and dark
     for (scheme, name) in [("light", "calendar-1280-light.png"), ("dark", "calendar-1280-dark.png")] {
         b.color_scheme(&page, scheme)?;
