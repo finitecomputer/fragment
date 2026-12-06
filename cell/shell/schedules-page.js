@@ -62,6 +62,8 @@ import {
 export const READS_AT_ONCE = 4;
 // a routine's name: its text's first line, at most this many characters
 const NAME_MAX = 80;
+// a calendar source's own reason for not loading, as much as one line holds
+const ERROR_MAX = 200;
 const HOUR_PX = 48;
 const HISTORY_LIMIT = 200;
 const ASK_MAX_CHARS = 4000;
@@ -276,9 +278,25 @@ export function createSchedulesPage(page, h) {
   let confirmPauseKey = null;
   let busyKey = null;
   let actionError = null; // { key, message, billing }
-  let scrolledOnce = false;
+  // Scroll of the hour grid: the person's own (savedScrollTop), or the page's
+  // choice from what is shown. The page chooses again as runs and events land
+  // until the person scrolls (scrollMine: where the page last put it).
+  let freshScroll = true;
   let savedScrollTop = null;
+  let scrollMine = null;
   let tickTimer = null;
+
+  // Whether the Sources rail shows: on a phone it starts closed each visit and
+  // opens only when asked, so the button's pressed state and a tap agree.
+  const railShown = () => railOpen && (!isNarrow() || railExplicit);
+
+  function setRail(open) {
+    railExplicit = true;
+    railOpen = open;
+    // a phone's drawer is this visit's; only a wide window's choice is kept
+    if (!isNarrow()) writeStore(RAIL_KEY, open ? "1" : "0");
+    render();
+  }
 
   const fragmentMeta = (name) => h.fragments().find((f) => f.name === name) ?? null;
   const isAgentFragment = (name) => fragmentMeta(name)?.kind === "agent";
@@ -472,6 +490,8 @@ export function createSchedulesPage(page, h) {
         inFlightCalendars: null,
         truncated: Boolean(calResult?.truncated),
         failed: false,
+        error: null,
+        parsed,
       };
       calendarSources.set(name, entry);
       render();
@@ -479,13 +499,36 @@ export function createSchedulesPage(page, h) {
       // Capture the CURRENT visible range AFTER discovery completes so navigating
       // while `calendars` is in flight fetches the destination week (Council S7/A21).
       await refreshOneSourceEvents(name, mine, true);
-    } catch {
+    } catch (e) {
       if (mine !== visit || sourceDiscSeq.get(name) !== discSeq) return;
       const existing = calendarSources.get(name);
-      if (existing) existing.failed = true;
-      else calendarSources.set(name, { fragment: name, ops: parsed.ops, kinds, acceptsCalendars: parsed.acceptsCalendars !== false, maxCalendars: parsed.maxCalendars ?? null, calendars: [], calendarsTruncated: false, capabilities: parsed.ops, events: [], loadedRange: null, loadedCalendars: new Set(), inFlightCalendars: null, truncated: false, failed: true });
+      if (existing) markSourceFailed(existing, e);
+      else calendarSources.set(name, markSourceFailed({ fragment: name, ops: parsed.ops, kinds, acceptsCalendars: parsed.acceptsCalendars !== false, maxCalendars: parsed.maxCalendars ?? null, calendars: [], calendarsTruncated: false, capabilities: parsed.ops, events: [], loadedRange: null, loadedCalendars: new Set(), inFlightCalendars: null, truncated: false, parsed }, e));
       render();
     }
+  }
+
+  // A source that did not answer says why (its own words: reconnect, 403, …),
+  // and shows none of an earlier range's events as if they were this one's.
+  function markSourceFailed(src, e) {
+    src.failed = true;
+    src.retrying = false;
+    const said = typeof e?.message === "string" ? e.message.trim() : "";
+    const flat = said.replace(/\s+/g, " ");
+    src.error = flat ? (flat.length > ERROR_MAX ? `${flat.slice(0, ERROR_MAX - 1).trimEnd()}…` : flat) : null;
+    src.events = [];
+    src.loadedRange = null;
+    if (src.loadedCalendars) src.loadedCalendars = new Set();
+    return src;
+  }
+
+  function retrySource(name) {
+    const src = calendarSources.get(name);
+    if (!src || src.retrying) return;
+    src.retrying = true;
+    render();
+    if (src.calendars.length) refreshOneSourceEvents(name, visit, true);
+    else loadCalendarSource(name, src.parsed ?? { version: 1, ops: src.ops }, visit);
   }
 
   async function refreshOneSourceEvents(name, mine, force = false) {
@@ -506,6 +549,8 @@ export function createSchedulesPage(page, h) {
       src.inFlightCalendars = null;
       src.truncated = Boolean(src.calendarsTruncated);
       src.failed = false;
+      src.error = null;
+      src.retrying = false;
       render();
       return;
     }
@@ -526,13 +571,15 @@ export function createSchedulesPage(page, h) {
       cur.loadedCalendars = new Set(targetIds);
       cur.truncated = Boolean(truncated || cur.calendarsTruncated);
       cur.failed = false;
+      cur.error = null;
+      cur.retrying = false;
       render();
-    } catch {
+    } catch (e) {
       if (mine !== visit || sourceReqSeq.get(name) !== seq) return;
       const cur = calendarSources.get(name);
       if (cur) {
         cur.inFlightCalendars = null;
-        cur.failed = true;
+        markSourceFailed(cur, e);
         render();
       }
     }
@@ -701,7 +748,9 @@ export function createSchedulesPage(page, h) {
       if (ed.allDay) {
         const r = parseAllDayRange(ed.startDate, ed.endDate);
         if (!r) {
-          ed.error = "Choose valid start and end dates.";
+          ed.error = ed.startDate && ed.endDate && ed.endDate < ed.startDate
+            ? "End date must be on or after the start date."
+            : "Choose valid start and end dates.";
           render();
           return;
         }
@@ -771,7 +820,7 @@ export function createSchedulesPage(page, h) {
       render();
       try {
         await invokeCalendarOp(h.api, h.seg, source, "change", input, srcKinds?.change ?? "mutation");
-        openEditor = null;
+        if (openEditor === ed) openEditor = null;
         await refreshOneSourceEvents(source, visit, true);
         render();
       } catch (e) {
@@ -796,7 +845,7 @@ export function createSchedulesPage(page, h) {
         if (canNotify) input.notify = !!ed.notify;
       }
       await invokeCalendarOp(h.api, h.seg, source, "add", input, srcKinds?.add ?? "mutation");
-      openEditor = null;
+      if (openEditor === ed) openEditor = null;
       await refreshOneSourceEvents(source, visit, true);
       render();
     } catch (e) {
@@ -1128,7 +1177,7 @@ export function createSchedulesPage(page, h) {
         view = v;
         writeStore(VIEW_KEY, v);
         clearPopovers();
-        scrolledOnce = false;
+        freshScroll = true;
         render();
         refreshCalendarEvents(visit, false);
       };
@@ -1143,12 +1192,7 @@ export function createSchedulesPage(page, h) {
 
     const railBtn = el("button", "schedules-rail-btn", "Sources");
     railBtn.type = "button";
-    railBtn.onclick = () => {
-      railExplicit = true;
-      railOpen = !railOpen;
-      writeStore(RAIL_KEY, railOpen ? "1" : "0");
-      render();
-    };
+    railBtn.onclick = () => setRail(!railShown());
 
     controls.append(todayBtn, prevBtn, nextBtn, rangeEl, tzEl, spacer, newEventBtn, views, railBtn);
     head.append(headLeft, controls);
@@ -1160,7 +1204,10 @@ export function createSchedulesPage(page, h) {
     const rail = el("aside", "schedules-rail");
     const popover = el("div", "schedules-popover");
     popover.hidden = true;
-    calBody.append(calMain, rail, popover);
+    const railBackdrop = el("div", "schedules-rail-backdrop");
+    railBackdrop.hidden = true;
+    railBackdrop.onclick = () => setRail(false);
+    calBody.append(calMain, railBackdrop, rail, popover);
 
     // Bottom "Ask about your week" composer (reuses shell's composeApp, never auto-sends)
     const askForm = el("form", "schedules-ask");
@@ -1207,6 +1254,7 @@ export function createSchedulesPage(page, h) {
       calBody,
       calMain,
       rail,
+      railBackdrop,
       popover,
       askInput,
       listPane,
@@ -1363,10 +1411,23 @@ export function createSchedulesPage(page, h) {
   function renderRail(rows) {
     // On narrow phone viewports, keep the Sources drawer collapsed unless the
     // user explicitly toggled it open in this session.
-    const showRail = railOpen && (!isNarrow() || railExplicit);
+    const showRail = railShown();
     parts.rail.hidden = !showRail;
+    // On a phone the rail is a drawer over the grid: a press outside it, its
+    // ×, or Escape closes it.
+    parts.railBackdrop.hidden = !(showRail && isNarrow());
     if (!showRail) return;
-    const nodes = [renderMiniMonth()];
+    const nodes = [];
+    if (isNarrow()) {
+      const railHead = el("div", "schedules-rail-head");
+      const closeRail = el("button", "schedules-icon-btn schedules-rail-close", "×");
+      closeRail.type = "button";
+      setAttr(closeRail, "aria-label", "Close sources");
+      closeRail.onclick = () => setRail(false);
+      railHead.append(el("b", null, "Sources"), closeRail);
+      nodes.push(railHead);
+    }
+    nodes.push(renderMiniMonth());
     const { agents, apps } = buildSources(rows);
 
     const makeGroup = (heading, map) => {
@@ -1461,7 +1522,7 @@ export function createSchedulesPage(page, h) {
       lbl.append(cb, el("span", "schedules-rail-name", src.name));
       calGroup.append(lbl);
     }
-    if (!hasWritable) {
+    if (!hasWritable && sourcesDiscovered) {
       const addCalBtn = el("button", "schedules-rail-add", creatingCalendar ? "Creating calendar…" : "+ Personal calendar");
       addCalBtn.type = "button";
       addCalBtn.disabled = creatingCalendar;
@@ -1516,11 +1577,18 @@ export function createSchedulesPage(page, h) {
   }
 
   function renderEventEditorPopover(ed) {
-    parts.popover.hidden = false;
     const cals = ed.mode === "edit"
       ? (calendarSources.get(ed.event.source)?.calendars.filter((c) => c.canUpdate) ?? [])
       : creatableCalendars();
     const chosenCal = cals.find((c) => c.key === ed.calKey) ?? cals[0];
+    // The minute tick and every source that answers render the page again:
+    // an editor already drawn for the same state keeps its fields, focus and
+    // caret (every field writes through to `ed` as it is typed).
+    const shape = editorShape(ed, cals);
+    if (parts.popover._editor === ed && parts.popover._shape === shape && !parts.popover.hidden) return;
+    parts.popover._editor = ed;
+    parts.popover._shape = shape;
+    parts.popover.hidden = false;
     setStyle(parts.popover, "--c", chosenCal?.color ?? "#80afe9");
 
     const head = el("div", "schedules-pop-head");
@@ -1594,7 +1662,12 @@ export function createSchedulesPage(page, h) {
       startIn.oninput = () => { ed.startDT = startIn.value; };
       endIn.oninput = () => { ed.endDT = endIn.value; };
     }
-    timeRow.append(startIn, endIn);
+    const field = (text, input) => {
+      const lbl = el("label", "schedules-ev-field");
+      lbl.append(el("span", null, text), input);
+      return lbl;
+    };
+    timeRow.append(field("Start", startIn), field("End", endIn));
     form.append(timeRow);
 
     const locIn = el("input", "schedules-ev-input");
@@ -1742,11 +1815,18 @@ export function createSchedulesPage(page, h) {
     parts.popover.replaceChildren(...nodes);
   }
 
+  // What an editor's fields are drawn from; a change redraws it.
+  function editorShape(ed, cals) {
+    const source = ed.mode === "edit" ? ed.event.source : (cals.find((c) => c.key === ed.calKey) ?? cals[0])?.source;
+    return JSON.stringify([ed.mode, ed.calKey, !!ed.allDay, !!ed.busy, ed.error ?? "", cals.map((c) => c.key), source ? srcSupportsNotify(source) : false]);
+  }
+
   function renderPopover(rows) {
     if (openEditor) {
       renderEventEditorPopover(openEditor);
       return;
     }
+    parts.popover._editor = null;
 
     if (openEventKey) {
       const ev = allEvents().find((e) => e.key === openEventKey);
@@ -2324,8 +2404,21 @@ export function createSchedulesPage(page, h) {
           barsGrid.append(bar);
         }
         if (weekBars.length > 3) {
-          const extra = el("span", "schedules-month-more-bars", `+${weekBars.length - 3} more`);
+          // the rest of this week's bars are in its Week (a phone's Day) view
+          const extra = el("button", "schedules-month-more-bars", `+${weekBars.length - 3} more`);
+          extra.type = "button";
           setStyle(extra, "grid-column", "1 / span 7");
+          extra.onclick = () => {
+            const today = startOfDay(now);
+            anchor = isNarrow() && today >= weekFrom && today < weekTo ? today : weekFrom;
+            view = isNarrow() ? "day" : "week";
+            writeStore(VIEW_KEY, view);
+            miniMonth = startOfMonth(anchor);
+            freshScroll = true;
+            clearPopovers();
+            render();
+            refreshCalendarEvents(visit, false);
+          };
           barsGrid.append(extra);
         }
         weekRow.append(barsGrid);
@@ -2345,7 +2438,7 @@ export function createSchedulesPage(page, h) {
           anchor = startOfDay(dayMs);
           view = "day";
           writeStore(VIEW_KEY, "day");
-          scrolledOnce = false;
+          freshScroll = true;
           render();
           refreshCalendarEvents(visit, false);
         };
@@ -2384,12 +2477,37 @@ export function createSchedulesPage(page, h) {
     return wrap;
   }
 
+  // One line per calendar source that did not load, above the grid: its
+  // reason in its own words and a Retry (the rail, closed on a phone, is not
+  // where a failure can hide).
+  function sourceBanners() {
+    const out = [];
+    for (const src of calendarSources.values()) {
+      if (!src.failed) continue;
+      const banner = el("div", "schedules-src-banner");
+      banner.dataset.source = src.fragment;
+      setAttr(banner, "role", "status");
+      const text = el("span", "schedules-src-banner-text");
+      text.append(h.named(el("b"), src.fragment, (t) => `${t} did not load`));
+      if (src.error) text.append(el("span", null, ` · ${src.error}`));
+      const retry = el("button", "schedules-act", src.retrying ? "Retrying…" : "Retry");
+      retry.type = "button";
+      retry.disabled = !!src.retrying;
+      retry.onclick = () => retrySource(src.fragment);
+      banner.append(text, retry);
+      out.push(banner);
+    }
+    return out;
+  }
+
   function renderCalendar(rows) {
     parts.rangeEl.textContent = rangeHeading();
     parts.tzEl.textContent = localTimeZoneLabel(nowFn());
     for (const b of parts.viewButtons) setAttr(b, "aria-pressed", String(b.dataset.view === view));
     parts.newEventBtn.hidden = creatableCalendars().length === 0;
-    setAttr(parts.railBtn, "aria-pressed", String(railOpen));
+    setAttr(parts.railBtn, "aria-pressed", String(railShown()));
+    // the whole sentence where it fits; a phone's field says it short, not cut mid-word
+    parts.askInput.placeholder = isNarrow() ? "Ask about your week…" : "Ask about your week or make a change…";
 
     renderRail(rows);
 
@@ -2412,20 +2530,29 @@ export function createSchedulesPage(page, h) {
     const visEvents = visibleEvents(vis.from, vis.to);
 
     // S11: Capture scrollTop before replacing calMain so history responses and
-    // minute ticks never jump the user back to the top.
+    // minute ticks never jump the user back to the top. A grid still where the
+    // page put it is not the person's yet: runs and events landing later choose
+    // again, so a 7 AM event is not left above the fold (FIN-1099 polish).
     const existingScroll = parts.calMain.querySelector?.(".schedules-grid-scroll");
-    if (existingScroll && typeof existingScroll.scrollTop === "number") {
-      savedScrollTop = existingScroll.scrollTop;
+    if (freshScroll) {
+      savedScrollTop = null;
+      scrollMine = null;
+    } else if (existingScroll && typeof existingScroll.scrollTop === "number") {
+      const top = existingScroll.scrollTop;
+      if (scrollMine !== null && Math.abs(top - scrollMine) <= 1) savedScrollTop = null;
+      else {
+        savedScrollTop = top;
+        scrollMine = null;
+      }
     }
     const body = view === "month" ? renderMonthView(vis, visibleItems, visEvents) : renderDaysView(vis, visibleItems, visEvents);
-    parts.calMain.replaceChildren(body);
+    parts.calMain.replaceChildren(...sourceBanners(), body);
     // Apply scrollTop AFTER mounting into DOM so browsers don't clamp it to 0 (S11).
     const mountedScroll = parts.calMain.querySelector?.(".schedules-grid-scroll");
     if (mountedScroll && typeof mountedScroll.scrollTop === "number" && typeof body._scrollTarget === "number") {
-      if (savedScrollTop !== null || !scrolledOnce) {
-        scrolledOnce = true;
-        mountedScroll.scrollTop = body._scrollTarget;
-      }
+      mountedScroll.scrollTop = body._scrollTarget;
+      if (savedScrollTop === null) scrollMine = mountedScroll.scrollTop;
+      freshScroll = false;
     }
     renderPopover(rows);
   }
@@ -2494,9 +2621,12 @@ export function createSchedulesPage(page, h) {
   }
 
   function onKey(ev) {
-    if (ev.key === "Escape" && (openItemKey || openEventKey || openEditor || openOverflow)) {
+    if (ev.key !== "Escape") return;
+    if (openItemKey || openEventKey || openEditor || openOverflow) {
       clearPopovers();
       render();
+    } else if (shown && tab === "calendar" && isNarrow() && railShown()) {
+      setRail(false);
     }
   }
 
@@ -2507,8 +2637,9 @@ export function createSchedulesPage(page, h) {
   return {
     open() {
       shown = true;
-      scrolledOnce = false;
+      freshScroll = true;
       savedScrollTop = null;
+      scrollMine = null;
       railExplicit = false;
       clearPopovers();
       actionError = null;
