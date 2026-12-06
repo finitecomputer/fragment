@@ -443,6 +443,12 @@ export function createSchedulesPage(page, h) {
       if (mine !== visit) return;
       const cur = calendarSources.get(name);
       if (!cur) return;
+      // the person moved to other dates while this was read: read those
+      const nowVis = visibleRange();
+      if (nowVis.from !== vis.from || nowVis.to !== vis.to) {
+        refreshOneSourceEvents(name, mine, true);
+        return;
+      }
       cur.events = normalizeEvents(name, evRes, cur.calendars);
       cur.loadedRange = { from: vis.from, to: vis.to };
       render();
@@ -495,6 +501,12 @@ export function createSchedulesPage(page, h) {
       if (mine !== visit) return;
       const cur = calendarSources.get(name);
       if (!cur) return;
+      // the person moved to other dates while this was read: read those
+      const nowVis = visibleRange();
+      if (nowVis.from !== vis.from || nowVis.to !== vis.to) {
+        refreshOneSourceEvents(name, mine, true);
+        return;
+      }
       cur.events = normalizeEvents(name, evRes, cur.calendars);
       cur.loadedRange = { from: vis.from, to: vis.to };
       cur.failed = false;

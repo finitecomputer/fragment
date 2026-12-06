@@ -653,6 +653,31 @@ test("a calendar source that fails says why above the grid, shows none of its ol
   t.p.close();
 });
 
+test("a week's events answering after the person has moved on read the shown week again, not leave it empty", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = await sourcesPage(fixedNow);
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", { result: { events: [] } });
+  await settle();
+  const evs = () => walk(t.root).filter((n) => n.className.includes("schedules-ev-block"));
+  assert.equal(evs().length, 1);
+  walk(t.root).find((n) => n["aria-label"] === "Next" || n.getAttribute?.("aria-label") === "Next").onclick();
+  await settle();
+  walk(t.root).find((n) => n.className === "schedules-today").onclick();
+  await settle();
+  // next week's read answers last, with this week back on screen
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [] } });
+  await settle();
+  const thisWeek = t.calls.filter((c) => !c.done && c.path === "/api/f/cal-home/ops/events");
+  assert.equal(thisWeek.length, 1, "the shown week is read again");
+  assert.ok(thisWeek[0].body.input.from <= fixedNow && thisWeek[0].body.input.to > fixedNow, "for the dates shown");
+  const dayStart = new Date(fixedNow).setHours(0, 0, 0, 0);
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [{ id: "ev_1", calendar: "personal", title: "Design review", start: dayStart + 15 * 3_600_000, end: dayStart + 16 * 3_600_000 }] } });
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", { result: { events: [] } });
+  await settle();
+  assert.equal(evs().length, 1, "its events are back");
+  t.p.close();
+});
+
 test("+ Personal calendar waits until discovery has looked for calendars", async () => {
   const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
   const t = richPage([{ name: "notes", kind: "app", role: "owner" }], fixedNow);
