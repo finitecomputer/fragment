@@ -1365,6 +1365,8 @@ parent brain and its sources, or a person's brains and Session Archive.
   statistics are not in the answer.
 - The body is at most 16 KiB; the question is checked as a fragment's
   search checks it, before anything is embedded or asked.
+- Its waits, in `Server-Timing`: `auth`, embedding (`gate`, `key`, `embed`
+  when semantic), `fanout`, `frag_p50`, `frag_max`, and `total`.
 
 ## Apps
 

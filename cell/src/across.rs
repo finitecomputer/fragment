@@ -30,13 +30,15 @@ use crate::routed::{Routed, Signed};
 pub(crate) const BODY_MAX_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, ctx: &Context) -> CellResult<Response> {
+    // what this fan-out waited on, for its client (`Server-Timing`)
+    let route_t0 = crate::js::now_ms();
+    let mut laps = crate::js::Laps::start();
     let body = crate::read_body(&mut req, BODY_MAX_BYTES).await?;
     let who = crate::signer_for(env, &req, url, &body).await?;
+    laps.lap("auth");
     let asked: Across = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
     across::check(&asked).map_err(CellError::invalid)?;
     let limit = asked.limit.unwrap_or(wire::RESULTS_DEFAULT);
-    // what this fan-out waited on, for its client (`Server-Timing`)
-    let mut laps = crate::js::Laps::start();
     let vector = question_vector(env, cfg, &who, &asked, ctx, &mut laps).await?;
     // the space the question is in, which an answer's cosines must name
     let space = vector.as_ref().map(|_| cfg.models.embeddings.search_space());
@@ -86,6 +88,7 @@ pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, 
         })
         .collect();
     let resp = Response::from_json(&json!({ "results": results, "fragments": fragments, "semantic": if semantic { "on" } else { "off" } }))?;
+    laps.took("total", crate::js::now_ms() - route_t0);
     Ok(laps.stamp(resp)?)
 }
 

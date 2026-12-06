@@ -277,6 +277,16 @@ fn fanout_cold(s: &mut Suite, api: &Api, samples: usize, idle: Duration) -> Resu
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]
     };
+    let on_fakes = s.on_fakes();
+    let check_fanout = |r: &crate::api::Reply, n: usize, mode: &str, label: &str| -> Result<usize> {
+        anyhow::ensure!(r.status == 200, "{label}: {r}");
+        let searched = r.body["fragments"].as_array().map_or(0, |f| f.iter().filter(|x| x["state"] == "searched").count());
+        anyhow::ensure!(searched == n, "{label}: searched {searched}/{n} fragments ({})", r.body["fragments"]);
+        if mode == "hybrid" && !on_fakes {
+            anyhow::ensure!(r.body["semantic"] == "on", "{label}: expected semantic=on for hybrid, got {}", r.body["semantic"]);
+        }
+        Ok(searched)
+    };
     let mut summary: Vec<Value> = Vec::new();
     for &n in &fanouts {
         let names = &fanned[..n];
@@ -292,15 +302,14 @@ fn fanout_cold(s: &mut Suite, api: &Api, samples: usize, idle: Duration) -> Resu
             let t0 = Instant::now();
             let r1 = across(names, &q1, "hybrid")?;
             let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            anyhow::ensure!(r1.status == 200, "across {n} cold sample {}: {r1}", sample + 1);
-            let searched = r1.body["fragments"].as_array().map_or(0, |f| f.iter().filter(|x| x["state"] == "searched").count());
+            let searched = check_fanout(&r1, n, "hybrid", &format!("across {n} cold sample {}", sample + 1))?;
             let first_parts = server_timing(&r1);
 
             let q2 = question.sentence(3);
             let t1 = Instant::now();
             let r2 = across(names, &q2, "hybrid")?;
             let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
-            anyhow::ensure!(r2.status == 200, "across {n} warm-after-cold sample {}: {r2}", sample + 1);
+            check_fanout(&r2, n, "hybrid", &format!("across {n} warm-after-cold sample {}", sample + 1))?;
             let warm_parts = server_timing(&r2);
 
             let row = json!({
@@ -323,11 +332,11 @@ fn fanout_cold(s: &mut Suite, api: &Api, samples: usize, idle: Duration) -> Resu
         let mut warm_run = |mode: &str| -> Result<(f64, f64, Vec<Value>)> {
             let mut ms = Vec::with_capacity(WARM);
             let mut parts = Vec::with_capacity(WARM);
-            for _ in 0..WARM {
+            for i in 0..WARM {
                 let t0 = Instant::now();
                 let r = across(names, &question.sentence(3), mode)?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
-                anyhow::ensure!(r.status == 200, "across {n} warm {mode}: {r}");
+                check_fanout(&r, n, mode, &format!("across {n} warm {mode} #{}", i + 1))?;
                 ms.push(dt);
                 parts.push(server_timing(&r));
             }
@@ -339,16 +348,20 @@ fn fanout_cold(s: &mut Suite, api: &Api, samples: usize, idle: Duration) -> Resu
         let all_searched = cold_rows.iter().all(|r| r["searched"].as_u64() == Some(n as u64) && r["results"].as_u64().is_some_and(|c| c > 0));
         s.ok(&format!("repeated cold fan-out across {n} fragments searches all {n}"), all_searched, json!({ "samples": samples, "cold_p50_ms": cold_p50, "cold_p95_ms": cold_p95 }));
         let cold_parts_med = json!({
+            "auth": timing_median(&cold_rows, "/first_parts/auth"),
             "embed": timing_median(&cold_rows, "/first_parts/embed"),
             "fanout": timing_median(&cold_rows, "/first_parts/fanout"),
             "frag_p50": timing_median(&cold_rows, "/first_parts/frag_p50"),
             "frag_max": timing_median(&cold_rows, "/first_parts/frag_max"),
+            "total": timing_median(&cold_rows, "/first_parts/total"),
         });
         let warm_parts_med = json!({
+            "auth": timing_median(&warm_h_parts, "/auth"),
             "embed": timing_median(&warm_h_parts, "/embed"),
             "fanout": timing_median(&warm_h_parts, "/fanout"),
             "frag_p50": timing_median(&warm_h_parts, "/frag_p50"),
             "frag_max": timing_median(&warm_h_parts, "/frag_max"),
+            "total": timing_median(&warm_h_parts, "/total"),
         });
         summary.push(json!({
             "fragments": n,
