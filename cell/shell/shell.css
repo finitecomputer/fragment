@@ -1568,6 +1568,11 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
   .schedules-sub { flex-direction: column; align-items: flex-start; gap: 0; }
   .schedules-said, .schedules-fragment { max-width: 100%; white-space: normal; }
   .schedules-said + .schedules-fragment::before { content: none; }
+  /* a routine's Pause and Delete under its words, so its name has the width
+     (beside them it read "Morn…"); the name wraps rather than cuts */
+  .schedules-row { flex-basis: 100%; }
+  .schedules-row-actions { flex-basis: 100%; margin-top: -8px; padding: 0 10px 8px 52px; }
+  .schedules-line .label { white-space: normal; overflow-wrap: anywhere; }
   /* a row's Continue under its words, so its title and what a search found
      have the width (two agents' "Continue with [agent]" left them "M…") */
   .history-row { flex-wrap: wrap; }
