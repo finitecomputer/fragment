@@ -376,6 +376,10 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "deleted": deleted.status, "remadeRun": remade_run, "freshRun": fresh_run }),
     );
 
+    // Two accounts on the multi-account provider again, for its lend picker in Chrome.
+    connect_one(&api, &ada_session, SEVERAL, "work-cal", "write", false)?;
+    connect_one(&api, &ada_session, SEVERAL, "home-cal", "write", true)?;
+
     // Real Chrome check of Settings -> Connections -> provider sheet -> Apps lend/revoke UI.
     if let Some(mut b) = s.browser()? {
         let wait = Duration::from_secs(30);
@@ -409,11 +413,25 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
                 b.viewport(&page, 1280, 900, false)?;
                 b.color_scheme(&page, "light")?;
             }
+            // No app is chosen for the person, Lend waits for one, and the
+            // key's default name is whole at a desktop's and a phone's width.
+            let form_js = format!("document.querySelector('{card} .provider-lend-form')");
+            let unchosen_js = format!("(() => {{ const f = {form_js}; const k = f.querySelector('.provider-lend-key'); return {{ app: f.querySelector('.provider-lend-pick').value, lendDisabled: f.querySelector('[data-action=lend]').disabled, key: k.value, keyWhole: k.scrollWidth <= k.clientWidth, formFits: f.scrollWidth <= f.clientWidth }}; }})()");
+            let unchosen = b.eval(&page, &unchosen_js)?;
+            b.viewport(&page, 390, 844, true)?;
+            let _ = b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+            let unchosen_phone = b.eval(&page, &unchosen_js)?;
+            b.viewport(&page, 1280, 900, false)?;
+            s.ok(
+                "the lend form chooses no app for the person (Lend waits), and the key's default name is whole at 1280 and 390",
+                unchosen["app"] == "" && unchosen["lendDisabled"] == true && unchosen["keyWhole"] == true && unchosen_phone["keyWhole"] == true && unchosen_phone["formFits"] == true,
+                json!({ "desktop": unchosen, "phone": unchosen_phone }),
+            );
             // Grant a lend to `excl2` as `CAL_TOKEN` directly from Settings UI.
             b.eval(
                 &page,
                 &format!(
-                    "(() => {{ const f = document.querySelector('{card} .provider-lend-form'); f.querySelector('.provider-lend-pick').value = {excl2:?}; f.querySelector('.provider-lend-key').value = 'CAL_TOKEN'; f.querySelector('[data-action=lend]').click(); }})()"
+                    "(() => {{ const f = {form_js}; const pick = f.querySelector('.provider-lend-pick'); pick.value = {excl2:?}; pick.dispatchEvent(new Event('change')); const k = f.querySelector('.provider-lend-key'); k.value = 'CAL_TOKEN'; k.dispatchEvent(new Event('input')); f.querySelector('[data-action=lend]').click(); }})()"
                 ),
             )?;
             let lent_ui = b.until(&page, &format!("!!document.querySelector('{card} [data-action=unlend][data-app={excl2:?}][data-key=CAL_TOKEN]')"), wait);
@@ -439,6 +457,48 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         } else {
             s.ok("Settings -> Connections shows connected provider in real Chrome", false, "card never reached connected state");
         }
+
+        // The multi-account provider's lend picker at a phone's width: both
+        // accounts offered, nothing chosen for the person, nothing off the edge.
+        let several_card = format!("#settings-connections [data-provider={SEVERAL:?}]");
+        b.reload(&page)?;
+        let several_ready = b.until(&page, &format!("document.querySelector('{several_card}')?.dataset.state === 'connected'"), wait);
+        b.eval(&page, &format!("document.querySelector('{several_card} [data-action=open]')?.click()"))?;
+        let several_open = b.until(&page, &format!("document.querySelector('{several_card} dialog.provider-sheet')?.open && !!document.querySelector('{several_card} .provider-lend-form')"), wait);
+        let shots = s.dir("conn-lends");
+        let extra = std::env::var("FRAGMENT_FIN1101_SHOTS").ok().map(std::path::PathBuf::from);
+        let picker_js = format!("(() => {{ const f = document.querySelector('{several_card} .provider-lend-form'); if (!f) return null; f.scrollIntoView({{ block: 'center' }}); const picks = [...f.querySelectorAll('.provider-lend-pick')]; const acc = picks.find((p) => p.getAttribute('aria-label') === 'Connected account'); const k = f.querySelector('.provider-lend-key'); return {{ app: picks[0]?.value, accounts: acc ? [...acc.options].map((o) => o.textContent) : [], keyWhole: k.scrollWidth <= k.clientWidth, formFits: f.scrollWidth <= f.clientWidth && f.getBoundingClientRect().right <= innerWidth }}; }})()");
+        let mut picker = json!(null);
+        for (name, w, h, mobile, scheme) in [
+            ("settings-lends-several-1280-light.png", 1280, 900, false, "light"),
+            ("settings-lends-several-1280-dark.png", 1280, 900, false, "dark"),
+            ("settings-lends-several-390-light.png", 390, 844, true, "light"),
+            ("settings-lends-several-390-dark.png", 390, 844, true, "dark"),
+        ] {
+            b.viewport(&page, w, h, mobile)?;
+            b.color_scheme(&page, scheme)?;
+            let _ = b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+            picker = b.eval(&page, &picker_js)?;
+            b.screenshot(&page, &shots.join(name))?;
+            if let Some(dir) = &extra {
+                std::fs::create_dir_all(dir)?;
+                std::fs::copy(shots.join(name), dir.join(name))?;
+            }
+        }
+        b.viewport(&page, 1280, 900, false)?;
+        b.color_scheme(&page, "light")?;
+        let accounts = picker["accounts"].as_array().cloned().unwrap_or_default();
+        s.ok(
+            "a multi-account provider's lend form offers each connected account and fits a phone's width, no app chosen for the person",
+            several_ready
+                && several_open
+                && picker["app"] == ""
+                && accounts.iter().any(|a| a == "work-cal@oauth.test")
+                && accounts.iter().any(|a| a == "home-cal@oauth.test")
+                && picker["keyWhole"] == true
+                && picker["formFits"] == true,
+            &picker,
+        );
         b.close(page)?;
     }
 
