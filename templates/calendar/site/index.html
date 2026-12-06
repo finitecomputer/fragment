@@ -151,7 +151,12 @@
           clearTimeout(armed.timer);
           armed = null;
           x.disabled = true;
-          fragment.call("remove", { id: ev.id }).then(loadAll, (err) => { x.disabled = false; disarm(); show(err); });
+          fragment.call("remove", { id: ev.id }).then(loadAll, (err) => {
+            // this button, whatever is armed now: back to ×, asking again next time
+            Object.assign(x, { disabled: false, textContent: "×", className: "x", title: "Remove" });
+            x.setAttribute("aria-label", "Remove");
+            show(err);
+          });
         };
         x.onblur = () => { if (armed?.x === x) disarm(); };
         li.append(dot, body, x);

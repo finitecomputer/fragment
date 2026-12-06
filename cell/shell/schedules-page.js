@@ -480,6 +480,13 @@ export function createSchedulesPage(page, h) {
   async function refreshOneSourceEvents(name, mine, force = false) {
     const src = calendarSources.get(name);
     if (!src) return;
+    // Its calendars never loaded: there is nothing to read events from, and
+    // the failure stands (with its Retry) until discovery itself succeeds. A
+    // forced refresh (the minute tick, Retry) asks for the calendars again.
+    if (src.failed && !src.calendars.length) {
+      if (force && src.parsed) await loadCalendarSource(name, src.parsed, mine);
+      return;
+    }
     const vis = visibleRange();
     if (!force && src.loadedRange && vis.from >= src.loadedRange.from && vis.to <= src.loadedRange.to) return;
     const at = `/api/f/${h.seg(name)}`;
@@ -1600,7 +1607,7 @@ export function createSchedulesPage(page, h) {
 
   // What an editor's fields are drawn from; a change redraws it.
   function editorShape(ed, cals) {
-    return JSON.stringify([ed.mode, ed.calKey, !!ed.allDay, !!ed.busy, ed.error ?? "", cals.map((c) => c.key)]);
+    return JSON.stringify([ed.mode, ed.calKey, !!ed.allDay, !!ed.busy, ed.error ?? "", cals.map((c) => [c.key, c.name, c.color, c.source])]);
   }
 
   function renderPopover(rows) {
