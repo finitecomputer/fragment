@@ -431,9 +431,16 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
             b.eval(
                 &page,
                 &format!(
-                    "(() => {{ const f = {form_js}; const pick = f.querySelector('.provider-lend-pick'); pick.value = {excl2:?}; pick.dispatchEvent(new Event('change')); const k = f.querySelector('.provider-lend-key'); k.value = 'CAL_TOKEN'; k.dispatchEvent(new Event('input')); f.querySelector('[data-action=lend]').click(); }})()"
+                    "(() => {{ window.__lendHold = new Promise((r) => {{ window.__lendRelease = r; }}); const real = window.fetch; window.fetch = async (u, o) => {{ if ((o?.method ?? 'GET') === 'PUT' && String(u).includes('/apps/')) await window.__lendHold; return real(u, o); }}; const f = {form_js}; const pick = f.querySelector('.provider-lend-pick'); pick.value = {excl2:?}; pick.dispatchEvent(new Event('change')); const k = f.querySelector('.provider-lend-key'); k.value = 'CAL_TOKEN'; k.dispatchEvent(new Event('input')); f.querySelector('[data-action=lend]').click(); }})()"
                 ),
             )?;
+            // the lend held in flight: editing the form does not open a second one
+            let in_flight = b.eval(
+                &page,
+                &format!("(() => {{ const f = {form_js}; const k = f.querySelector('.provider-lend-key'); k.value = 'CAL_TOKEN_2'; k.dispatchEvent(new Event('input')); f.querySelector('.provider-lend-pick').dispatchEvent(new Event('change')); return {{ lendDisabled: f.querySelector('[data-action=lend]').disabled }}; }})()"),
+            )?;
+            b.eval(&page, "(window.__lendRelease?.(), true)")?;
+            s.ok("a lend in flight cannot be sent again by editing the form", in_flight["lendDisabled"] == true, &in_flight);
             let lent_ui = b.until(&page, &format!("!!document.querySelector('{card} [data-action=unlend][data-app={excl2:?}][data-key=CAL_TOKEN]')"), wait);
             // Revoke `CAL_TOKEN` directly from Settings UI.
             b.eval(&page, &format!("document.querySelector('{card} [data-action=unlend][data-app={excl2:?}][data-key=CAL_TOKEN]')?.click()"))?;
