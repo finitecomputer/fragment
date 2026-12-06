@@ -621,7 +621,9 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             grantBtn.type = "submit";
             grantBtn.dataset.action = "lend";
             grantBtn.disabled = true;
-            const ready = () => { grantBtn.disabled = !appPick.value || !keyIn.value.trim(); };
+            // one lend at a time: editing the form while one is in flight does not open another
+            let lending = false;
+            const ready = () => { grantBtn.disabled = lending || !appPick.value || !keyIn.value.trim(); };
             appPick.onchange = ready;
             keyIn.oninput = ready;
             const errLine = el("p", "form-error");
@@ -633,7 +635,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
               const app = appPick.value;
               const key = keyIn.value.trim();
               const account = accPick ? accPick.value : undefined;
-              if (!app || !key) return;
+              if (lending || !app || !key) return;
+              lending = true;
               errLine.hidden = true;
               grantBtn.disabled = true;
               openSheet = { provider: p.provider, visit };
@@ -643,7 +646,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
               } catch (e) {
                 errLine.textContent = e.message;
                 errLine.hidden = false;
-                grantBtn.disabled = false;
+                lending = false;
+                ready();
               }
             };
             const scopeNote = el(

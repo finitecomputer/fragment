@@ -264,8 +264,9 @@ export function createSchedulesPage(page, h) {
   let hiddenSources = readStoredSet(HIDDEN_KEY);
   let shownSources = readStoredSet(SHOWN_KEY);
   let showPaused = readStore(PAUSED_KEY, "1") !== "0";
-  let railOpen = readStore(RAIL_KEY, isNarrow() ? "0" : "1") !== "0";
-  let railExplicit = false;
+  // the wide window's rail, kept; a phone's drawer is its own, this visit's
+  let railOpen = readStore(RAIL_KEY, "1") !== "0";
+  let drawerOpen = false;
 
   // Interactive popover, overflow list (S10), event detail/editor, & inline confirm state (S1)
   let openItemKey = null;
@@ -286,15 +287,17 @@ export function createSchedulesPage(page, h) {
   let scrollMine = null;
   let tickTimer = null;
 
-  // Whether the Sources rail shows: on a phone it starts closed each visit and
-  // opens only when asked, so the button's pressed state and a tap agree.
-  const railShown = () => railOpen && (!isNarrow() || railExplicit);
+  // Whether the Sources rail shows: on a phone it is a drawer that starts
+  // closed each visit and opens only when asked, so the button's pressed
+  // state and a tap agree, and the drawer never changes the wide window's rail.
+  const railShown = () => (isNarrow() ? drawerOpen : railOpen);
 
   function setRail(open) {
-    railExplicit = true;
-    railOpen = open;
-    // a phone's drawer is this visit's; only a wide window's choice is kept
-    if (!isNarrow()) writeStore(RAIL_KEY, open ? "1" : "0");
+    if (isNarrow()) drawerOpen = open;
+    else {
+      railOpen = open;
+      writeStore(RAIL_KEY, open ? "1" : "0");
+    }
     render();
   }
 
@@ -534,6 +537,13 @@ export function createSchedulesPage(page, h) {
   async function refreshOneSourceEvents(name, mine, force = false) {
     const src = calendarSources.get(name);
     if (!src) return;
+    // Its calendars never loaded: there is nothing to read events from, and
+    // the failure stands (with its Retry) until discovery itself succeeds. A
+    // forced refresh (the minute tick, Retry) asks for the calendars again.
+    if (src.failed && !src.calendars.length) {
+      if (force && src.parsed) await loadCalendarSource(name, src.parsed, mine);
+      return;
+    }
     const vis = visibleRange();
     const reqFrom = vis.from;
     const reqTo = vis.to;
@@ -1818,7 +1828,7 @@ export function createSchedulesPage(page, h) {
   // What an editor's fields are drawn from; a change redraws it.
   function editorShape(ed, cals) {
     const source = ed.mode === "edit" ? ed.event.source : (cals.find((c) => c.key === ed.calKey) ?? cals[0])?.source;
-    return JSON.stringify([ed.mode, ed.calKey, !!ed.allDay, !!ed.busy, ed.error ?? "", cals.map((c) => c.key), source ? srcSupportsNotify(source) : false]);
+    return JSON.stringify([ed.mode, ed.calKey, !!ed.allDay, !!ed.busy, ed.error ?? "", cals.map((c) => [c.key, c.name, c.color, c.source]), source ? srcSupportsNotify(source) : false]);
   }
 
   function renderPopover(rows) {
@@ -2640,7 +2650,7 @@ export function createSchedulesPage(page, h) {
       freshScroll = true;
       savedScrollTop = null;
       scrollMine = null;
-      railExplicit = false;
+      drawerOpen = false;
       clearPopovers();
       actionError = null;
       createCalendarError = null;
