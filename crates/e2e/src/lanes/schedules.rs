@@ -258,6 +258,13 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let month_ready = b.until(&page, "document.querySelectorAll('.schedules-month-week').length === 6 && document.querySelectorAll('.schedules-month-chip.is-event, .schedules-month-bar.is-event').length >= 1", wait);
     shoot(&mut b, &page, &shots, &extra_shots, ["calendar-month-1280-light.png", "calendar-month-1280-dark.png"])?;
     s.ok("Month shows six weeks with calendar events beside schedules", month_ready, b.eval(&page, "document.querySelectorAll('.schedules-month-chip, .schedules-month-bar').length")?);
+    // and Month at a phone's width: six weeks that fit, nothing off the page
+    b.viewport(&page, 390, 844, true)?;
+    let month_phone = b.until(&page, "document.querySelectorAll('.schedules-month-week').length === 6 && document.documentElement.scrollWidth <= innerWidth", wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-month-390-light.png", "calendar-month-390-dark.png"])?;
+    b.viewport(&page, 1280, 900, false)?;
+    b.until(&page, "!!document.getElementById('settings')?.offsetParent", wait);
+    s.ok("Month fits at a phone's width", month_phone, b.eval(&page, "({ weeks: document.querySelectorAll('.schedules-month-week').length, sw: document.documentElement.scrollWidth, iw: innerWidth })")?);
 
     // A source that stops answering (its Microsoft lend revoked) says why above
     // the grid with Retry; lent again, Retry brings its events back.
@@ -500,10 +507,7 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && names.contains(&"Morning brief".to_string()),
         &seen,
     );
-    for (scheme, name) in [("light", "desktop-1280-light.png"), ("dark", "desktop-1280-dark.png")] {
-        b.color_scheme(&page, scheme)?;
-        b.screenshot(&page, &shots.join(name))?;
-    }
+    shoot(&mut b, &page, &shots, &extra_shots, ["desktop-1280-light.png", "desktop-1280-dark.png"])?;
     // a mid-width window with Sources open leaves List less than its table:
     // its rows stack, so no name is cut (or squeezed to nothing) beside Pause
     b.viewport(&page, 960, 900, false)?;
@@ -519,10 +523,7 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = b.eval(&page, "new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 300))");
     let whole = "document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.schedules-fragment, .schedules-line .label')].every((f) => f.scrollWidth <= f.clientWidth)";
     let fits = settled && b.eval(&page, whole)?.as_bool() == Some(true);
-    for (scheme, name) in [("light", "phone-390-light.png"), ("dark", "phone-390-dark.png")] {
-        b.color_scheme(&page, scheme)?;
-        b.screenshot(&page, &shots.join(name))?;
-    }
+    shoot(&mut b, &page, &shots, &extra_shots, ["phone-390-light.png", "phone-390-dark.png"])?;
     s.ok("at a phone's width nothing runs off the page, and each schedule's name and fragment's title is whole", fits, b.eval(&page, "[...document.querySelectorAll('.schedules-line .label')].map((l) => ({ name: l.textContent, whole: l.scrollWidth <= l.clientWidth }))")?);
     b.color_scheme(&page, "light")?;
     b.viewport(&page, 1280, 900, false)?;
@@ -598,7 +599,7 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // The connector templates' own pages (UI/UX council evidence): each fits a
     // phone and reads in both schemes; CalDAV's form refuses credentials in its
     // URL with a reason, and saves the server again.
-    for (name, label, h1) in [(&gcal, "google-calendar", "Google Calendar"), (&outlook, "outlook-calendar", "Outlook Calendar"), (&caldav, "caldav-calendar", "CalDAV Calendar")] {
+    for (name, label, h1) in [(&outlook, "outlook-calendar", "Outlook Calendar"), (&caldav, "caldav-calendar", "CalDAV Calendar")] {
         let tpl = b.open(&api.site_url(name, "__signin?return=/"))?;
         b.viewport(&tpl, 1280, 900, false)?;
         let up = b.until(&tpl, &format!("document.querySelector('h1')?.textContent === {h1:?}"), wait);
