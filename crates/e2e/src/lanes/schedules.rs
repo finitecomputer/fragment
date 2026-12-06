@@ -162,6 +162,7 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let earliest_shown = b.until(&page, &format!("{earliest_js}?.shown === true"), wait);
     s.ok("the hour grid shows its earliest item in view, not above the fold", earliest_shown, b.eval(&page, earliest_js)?);
     b.click(&page, "#schedules-page .schedules-today")?;
+    b.until(&page, "!!document.querySelector('.schedules-day-head.today')", wait);
     // Capture real Calendar screenshots at 1280 and 390, light and dark
     let extra_shots = std::env::var("FRAGMENT_FIN1102_SHOTS").ok().map(std::path::PathBuf::from);
     if let Some(dir) = &extra_shots {
