@@ -1182,6 +1182,7 @@ impl FragmentCell {
             search::Delete::PATH => self.search_remove(decode(body)?).await,
             search::Query::PATH => self.app_query(decode(body)?).await,
             SearchStatus::PATH => self.search_state().await,
+            calls::ChannelsRead::PATH => reply::<calls::ChannelsRead>(self.app_channel_read(&decode::<calls::ChannelsRead>(body)?)),
             _ => Err(CellError::new(ErrorCode::NotFound, format!("no call {path}"))),
         }
     }

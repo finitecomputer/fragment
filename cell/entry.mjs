@@ -218,6 +218,23 @@ export class Search extends WorkerEntrypoint {
   status() { return this.#answer("status", {}); }
 }
 
+// The app's own declared channels, handed to its facet as `env.CHANNELS`
+// bound to one fragment by `props`: forward-only cursor reads of authoritative
+// records (with platform-stamped `author`), never another fragment's.
+export class Channels extends WorkerEntrypoint {
+  async read(channel, { after = 0, limit } = {}) {
+    const { fragment } = this.ctx.props;
+    const body = { channel: String(channel), after: Number.isFinite(after) ? Math.max(0, Math.trunc(after)) : 0 };
+    if (Number.isFinite(limit) && limit > 0) body.limit = Math.trunc(limit);
+    const resp = await this.env.FRAGMENT.getByName(fragment).fetch(rs.InternalRoute.request(this.env, "call/channels/read", JSON.stringify(body)));
+    if (!resp.ok) {
+      const e = await refusal(resp);
+      throw new Error(e.message || `channels.read answered ${resp.status}`);
+    }
+    return resp.json();
+  }
+}
+
 // One run of an operation (docs/api.md, Jobs and triggers). Each round asks
 // the supervisor to advance the job to its next step, then performs that
 // step through the supervisor, which keeps the step's answer before it

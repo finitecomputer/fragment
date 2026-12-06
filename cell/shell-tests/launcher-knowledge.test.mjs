@@ -7,18 +7,25 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { knowledgeIn, knownAt, knownOf } from "../shell/launcher.js";
 
-const row = (name, kind, archived = false, previewAt = null) => ({ name, kind, ...(archived ? { archived } : {}), ...(previewAt != null ? { previewAt } : {}) });
+const row = (name, kind, archived = false, previewAt = null, chatRelease = kind === "chat") => ({
+  name,
+  kind,
+  ...(archived ? { archived } : {}),
+  ...(previewAt != null ? { previewAt } : {}),
+  ...(chatRelease ? { chatRelease: true } : {}),
+});
 
-test("the question asks brains and Session Archive first, then active chats newest-first, never archived ones nor apps/agents", () => {
+test("the question asks brains and Session Archive first, then active chat-release chats newest-first, never archived ones, connectors, nor apps/agents", () => {
   const list = [
     row("todo--a1b2", "app"),
     row("product--c3d4", "brain"),
-    row("older--e5f6", "chat", false, 100),
+    row("older--e5f6", "chat", false, 100, true),
+    row("telegram--t1g2", "chat", false, 999, false),
     row("old--g7h8", "brain", true),
     row("archive--j2k3", "sessions"),
     row("me--m4n5", "agent"),
-    row("newer--c8d9", "chat", false, 500),
-    row("archived-chat--z1y2", "chat", true, 900),
+    row("newer--c8d9", "chat", false, 500, true),
+    row("archived-chat--z1y2", "chat", true, 900, true),
     row("sales--p6q7", "brain"),
   ];
   assert.deepEqual(knowledgeIn(list), ["product--c3d4", "archive--j2k3", "sales--p6q7", "newer--c8d9", "older--e5f6"]);
@@ -89,15 +96,24 @@ test("a page's matches are one row: its best (the first the merge ranked) with h
   assert.equal(knownOf({ results }, 2).hits.length, 2);
 });
 
-test("live chat hits across multiple chat/* buckets fold into one row per chat", () => {
+test("live chat hits across multiple chat/* buckets fold into one row per chat, without folding brain pages under chat/", () => {
   const results = [
     { fragment: "launch--a1b2", source: "chat/0001", title: "Chat", snippet: "Friday — translation arrives Thursday." },
     { fragment: "launch--a1b2", source: "chat/0000", title: "Chat", snippet: "Can we ship Thursday?" },
     { fragment: "other--c3d4", source: "chat/0000", title: "Chat", snippet: "Other chat hit" },
+    { fragment: "notes--e5f6", source: "chat/wiki/alpha.md", title: "Alpha", snippet: "Brain page 1" },
+    { fragment: "notes--e5f6", source: "chat/wiki/beta.md", title: "Beta", snippet: "Brain page 2" },
   ];
-  const k = knownOf({ results, fragments: [] });
+  const kinds = new Map([
+    ["launch--a1b2", "chat"],
+    ["other--c3d4", "chat"],
+    ["notes--e5f6", "brain"],
+  ]);
+  const k = knownOf({ results, fragments: [] }, 5, kinds);
   assert.deepEqual(k.hits.map((h) => [h.fragment, h.source, h.more]), [
     ["launch--a1b2", "chat/0001", 1],
     ["other--c3d4", "chat/0000", 0],
+    ["notes--e5f6", "chat/wiki/alpha.md", 0],
+    ["notes--e5f6", "chat/wiki/beta.md", 0],
   ]);
 });

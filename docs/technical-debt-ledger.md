@@ -1244,7 +1244,10 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 ## A busy chat's push pauses itself
 
 - **Shortcut:** the chat's push (`notify_reply`) is a trigger, paused
-  past `limits::TRIGGERED_RUNS_PER_HOUR` like any other.
+  past `limits::TRIGGERED_RUNS_PER_HOUR` like any other. (`index_chat`
+  uses `coalesce: true` + a 35s cursor dwell to stay below 120 runs/hr
+  on sustained bursts and catches up via its durable `cursor_seq` on the
+  next record or manual reindex if ever paused.)
 - **Risk:** a chatty agent's chat stops pushing until `fragment unpause`.
 - **Delete when:** a trigger's breaker counts runs that fail or loop
   (or a pause expires), or a chat's push fires once a turn.

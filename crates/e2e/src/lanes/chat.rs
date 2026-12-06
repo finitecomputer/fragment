@@ -696,11 +696,13 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let triggers = api.signed(&owner, "GET", &format!("/api/f/{chat_name}/triggers"), None)?;
     s.ok(
-        "its triggers start notify_reply for agents and index_chat for all chat records",
+        "its triggers start notify_reply for agents and coalesced/backfill index_chat for live search",
         triggers.body["triggers"]
             == json!([
                 { "channel": "chat", "from": "agent", "run": "notify_reply", "paused": false },
-                { "channel": "chat", "run": "index_chat", "paused": false }
+                { "channel": "chat", "run": "index_chat", "coalesce": true, "paused": false },
+                { "installed": true, "run": "index_chat", "paused": false },
+                { "woke": true, "run": "index_chat", "paused": false }
             ]),
         &triggers,
     );

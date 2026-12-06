@@ -3131,12 +3131,32 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Search { query, fragments, all, limit, mode, fields, after, before } => {
             let fragments = match all {
                 true => {
-                    let (names, left) = search::all(&c.call_as(c.get("/api/fragments")?)?);
+                    let mut list: fragment_proto::FragmentList = c.call_as(c.get("/api/fragments")?)?;
+                    // For an agent acting for its owner, GET /api/fragments?for=... strips preview_at.
+                    // When active chats would overflow IN_MAX, read each chat's newest record timestamp
+                    // so --all still selects the most recently active chats instead of alphabetical order.
+                    let searchable_count = list
+                        .fragments
+                        .iter()
+                        .filter(|f| !f.archived && (matches!(f.kind, fragment_proto::FragmentKind::Brain | fragment_proto::FragmentKind::Sessions) || (f.kind == fragment_proto::FragmentKind::Chat && f.chat_release)))
+                        .count();
+                    if searchable_count > fragment_proto::search::IN_MAX && list.fragments.iter().any(|f| f.kind == fragment_proto::FragmentKind::Chat && f.chat_release && !f.archived && f.preview_at.is_none()) {
+                        for f in &mut list.fragments {
+                            if f.kind == fragment_proto::FragmentKind::Chat && f.chat_release && !f.archived && f.preview_at.is_none() {
+                                if let Ok(req) = c.get(&format!("/api/f/{}/channels/chat?before={}&limit=1", f.name, i64::MAX)) {
+                                    if let Ok(page) = c.call_as::<fragment_proto::ChannelPage>(req) {
+                                        f.preview_at = page.records.last().map(|r| r.at);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let (names, left) = search::all(&list);
                     if names.is_empty() {
-                        return Err(usage("--all found no brain or Session Archive of yours to search: name some with --in"));
+                        return Err(usage("--all found no brain, Session Archive, or active chat of yours to search: name some with --in"));
                     }
                     if left > 0 {
-                        eprintln!("(searching the first {} by name; {left} more left out: name them with --in)", names.len());
+                        eprintln!("(searching the first {} brains/archives and most recent chats; {left} more left out: name them with --in)", names.len());
                     }
                     names
                 }

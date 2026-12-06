@@ -144,7 +144,11 @@ fn store_installed(sql: &SqlStorage, code: &Installed<'_>) -> Result<()> {
         let (kind, target) = t.on.parts();
         let idx = SqlStorageValue::Integer(i64::try_from(i).expect("triggers are few"));
         let from = t.from.map_or(SqlStorageValue::Null, |k| k.as_str().into());
-        sql.exec("INSERT INTO code_triggers (idx, kind, target, run, from_kind) VALUES (?, ?, ?, ?, ?)", vec![idx.clone(), kind.into(), target.into(), t.run.as_str().into(), from])?;
+        let coalesce = SqlStorageValue::Integer(i64::from(t.coalesce));
+        sql.exec(
+            "INSERT INTO code_triggers (idx, kind, target, run, from_kind, coalesce) VALUES (?, ?, ?, ?, ?, ?)",
+            vec![idx.clone(), kind.into(), target.into(), t.run.as_str().into(), from, coalesce],
+        )?;
         // the kinds of record it starts runs for, a row each in a table of
         // its own, in their manifest's order (crates/core/migrations/fragment)
         assert!(t.kinds.is_empty() || matches!(t.on, TriggerOn::Channel(_)) && t.kinds.len() <= limits::TRIGGER_KINDS_MAX, "a checked manifest names a channel trigger's kinds, a bounded number");
@@ -280,6 +284,8 @@ struct TriggerRow {
     target: String,
     run: String,
     from_kind: Option<String>,
+    #[serde(default)]
+    coalesce: i64,
 }
 
 #[derive(Deserialize)]
@@ -1383,7 +1389,7 @@ impl FragmentCell {
 
     /// The installed triggers this release knows, in their manifest's order.
     pub(crate) fn triggers(&self) -> CellResult<Vec<TriggerDecl>> {
-        let rows: Vec<TriggerRow> = self.typed("SELECT idx, kind, target, run, from_kind FROM code_triggers ORDER BY idx", vec![])?;
+        let rows: Vec<TriggerRow> = self.typed("SELECT idx, kind, target, run, from_kind, coalesce FROM code_triggers ORDER BY idx", vec![])?;
         // each trigger's kinds of record, in their manifest's order: bounded,
         // `TRIGGER_KINDS_MAX` a trigger of `TRIGGERS_MAX`
         let mut kinds_of: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -1420,7 +1426,7 @@ impl FragmentCell {
             if !kinds.is_empty() && (kinds.len() > limits::TRIGGER_KINDS_MAX || !kinds.iter().all(|k| valid_listed_kind(k)) || !matches!(on, TriggerOn::Channel(_))) {
                 return Err(stored(&format!("trigger {i}"), "its kinds"));
             }
-            out.push(TriggerDecl { on, run: row.run, from, kinds });
+            out.push(TriggerDecl { on, run: row.run, from, kinds, coalesce: row.coalesce != 0 });
         }
         Ok(out)
     }
@@ -1431,10 +1437,12 @@ impl FragmentCell {
     /// (`from`) starts one only for a member of that kind, and one that
     /// names kinds of record (`kinds`) only for a record whose body's `kind`
     /// is one of them: one statement.
-    pub(crate) fn channel_triggers(&self, record: &ChannelRecord) -> CellResult<Vec<String>> {
+    pub(crate) fn channel_triggers(&self, record: &ChannelRecord) -> CellResult<Vec<(String, bool)>> {
         #[derive(Deserialize)]
         struct Run {
             run: String,
+            #[serde(default)]
+            coalesce: i64,
         }
         let on = TriggerOn::Channel(record.channel.clone());
         let (kind, target) = on.parts();
@@ -1444,7 +1452,7 @@ impl FragmentCell {
         // a name
         let seq = SqlStorageValue::Integer(record.seq);
         let rows: Vec<Run> = self.typed(
-            "SELECT run FROM code_triggers t WHERE t.kind = ? AND t.target = ?
+            "SELECT run, MAX(t.coalesce) AS coalesce FROM code_triggers t WHERE t.kind = ? AND t.target = ?
                AND (t.from_kind IS NULL OR t.from_kind = (SELECT kind FROM members WHERE principal = (SELECT principal FROM records WHERE channel = ? AND seq = ?)))
                AND (NOT EXISTS (SELECT 1 FROM code_trigger_kinds k WHERE k.idx = t.idx)
                  OR EXISTS (SELECT 1 FROM code_trigger_kinds k WHERE k.idx = t.idx
@@ -1452,7 +1460,7 @@ impl FragmentCell {
              GROUP BY run ORDER BY MIN(t.idx)",
             vec![kind.into(), target.into(), record.channel.as_str().into(), seq.clone(), record.channel.as_str().into(), seq],
         )?;
-        Ok(rows.into_iter().map(|r| r.run).collect())
+        Ok(rows.into_iter().map(|r| (r.run, r.coalesce != 0)).collect())
     }
 }
 

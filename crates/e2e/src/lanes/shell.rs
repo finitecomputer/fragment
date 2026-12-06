@@ -8579,17 +8579,6 @@ fn knowledge_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Per
     let chat_row = format!(".search-known [data-fragment={}][data-source=\"chat/0000\"]", js(&live_chat));
     let both_shown = b.until(page, &format!("!!document.querySelector({}) && !!document.querySelector({})", js(&row), js(&chat_row)), wait);
     let chat_seen = b.eval(page, &format!("(() => {{ const r = document.querySelector({}); return r && {{ label: r.querySelector('.label')?.textContent, snippet: r.querySelector('.agent-preview')?.textContent }}; }})()", js(&chat_row)))?;
-    // Capture real 1280px and 390px light + dark screenshots when requested (or into `shots`)
-    let shot_dir = std::env::var_os("FRAGMENT_SHOTS_OUT").map(std::path::PathBuf::from).unwrap_or_else(|| shots.to_path_buf());
-    let _ = std::fs::create_dir_all(&shot_dir);
-    let _ = b.screenshot(page, &shot_dir.join("launcher-unified-1280-light.png"));
-    b.color_scheme(page, "dark")?;
-    let _ = b.screenshot(page, &shot_dir.join("launcher-unified-1280-dark.png"));
-    b.viewport(page, 390, 844, true)?;
-    let _ = b.screenshot(page, &shot_dir.join("launcher-unified-390-dark.png"));
-    b.color_scheme(page, "light")?;
-    let _ = b.screenshot(page, &shot_dir.join("launcher-unified-390-light.png"));
-    b.viewport(page, 1280, 800, false)?;
     // clicking the live-chat Knowledge row opens that live chat in the middle column
     b.eval(page, &format!("(document.querySelector({}).click(), true)", js(&chat_row)))?;
     let chat_opened = b.until(page, &format!("!document.getElementById('search-dialog').open && [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {}", js(&live_chat)), wait);

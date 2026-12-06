@@ -45,7 +45,7 @@ pub fn all(list: &FragmentList) -> (Vec<String>, usize) {
     let mut chats: Vec<(i64, String)> = list
         .fragments
         .iter()
-        .filter(|f| f.kind == FragmentKind::Chat && !f.archived)
+        .filter(|f| f.kind == FragmentKind::Chat && f.chat_release && !f.archived)
         .map(|f| (f.preview_at.unwrap_or(0), f.name.clone()))
         .collect();
     chats.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -164,23 +164,25 @@ mod tests {
 
     #[test]
     fn all_is_your_brains_and_archive_by_name_then_active_chats() {
-        let row = |name: &str, kind: FragmentKind, archived: bool, preview_at: Option<i64>| {
+        let row = |name: &str, kind: FragmentKind, archived: bool, preview_at: Option<i64>, chat_release: bool| {
             let mut f: ListedFragment = serde_json::from_value(json!({ "name": name, "role": "owner" })).unwrap();
             f.kind = kind;
             f.role = Role::Owner;
             f.archived = archived;
             f.preview_at = preview_at;
+            f.chat_release = chat_release;
             f
         };
         let list = FragmentList {
             fragments: vec![
-                row("zeta--k3x9", FragmentKind::Brain, false, None),
-                row("older-chat--k3x9", FragmentKind::Chat, false, Some(100)),
-                row("newer-chat--k3x9", FragmentKind::Chat, false, Some(500)),
-                row("archived-chat--k3x9", FragmentKind::Chat, true, Some(900)),
-                row("archive--k3x9", FragmentKind::Sessions, false, None),
-                row("old--k3x9", FragmentKind::Brain, true, None),
-                row("todo--k3x9", FragmentKind::App, false, None),
+                row("zeta--k3x9", FragmentKind::Brain, false, None, false),
+                row("older-chat--k3x9", FragmentKind::Chat, false, Some(100), true),
+                row("connector-chat--k3x9", FragmentKind::Chat, false, Some(999), false),
+                row("newer-chat--k3x9", FragmentKind::Chat, false, Some(500), true),
+                row("archived-chat--k3x9", FragmentKind::Chat, true, Some(900), true),
+                row("archive--k3x9", FragmentKind::Sessions, false, None, false),
+                row("old--k3x9", FragmentKind::Brain, true, None, false),
+                row("todo--k3x9", FragmentKind::App, false, None, false),
             ],
             limits: None,
         };
@@ -196,7 +198,7 @@ mod tests {
                 0
             )
         );
-        let many = FragmentList { fragments: (0..IN_MAX + 3).map(|i| row(&format!("b{i:02}--k3x9"), FragmentKind::Brain, false, None)).collect(), limits: None };
+        let many = FragmentList { fragments: (0..IN_MAX + 3).map(|i| row(&format!("b{i:02}--k3x9"), FragmentKind::Brain, false, None, false)).collect(), limits: None };
         let (names, left) = all(&many);
         assert_eq!((names.len(), left, names[0].as_str()), (IN_MAX, 3, "b00--k3x9"));
     }

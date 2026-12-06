@@ -70,8 +70,10 @@ const pillEase = (t) => 1 - (1 - t) ** 3;
 // recently active chats (FIN-1116), KNOWLEDGE_IN_MAX at most.
 export function knowledgeIn(fragments) {
   const primary = fragments.filter((f) => (f.kind === "brain" || f.kind === "sessions") && !f.archived).map((f) => f.name);
+  // Only blessed chat-template fragments (`chatRelease`) carry `index_chat`;
+  // connector chats (`simplex`, `slack`, `telegram`) have `kind: "chat"` without it.
   const chats = fragments
-    .filter((f) => f.kind === "chat" && !f.archived)
+    .filter((f) => f.kind === "chat" && f.chatRelease && !f.archived)
     .sort((a, b) => (b.previewAt ?? 0) - (a.previewAt ?? 0))
     .map((f) => f.name);
   return [...primary, ...chats].slice(0, KNOWLEDGE_IN_MAX);
@@ -86,10 +88,11 @@ export function knowledgeIn(fragments) {
 // came; and those with no index yet (`no_index`: a brain before its pages
 // are indexed), named too, quietly. One searched and holding nothing says
 // nothing; one denied or missing has left the person's list since it was read.
-export function knownOf(answer, shown = KNOWLEDGE_SHOWN) {
+export function knownOf(answer, shown = KNOWLEDGE_SHOWN, kinds = null) {
   const pages = new Map();
   for (const hit of answer?.results ?? []) {
-    const key = typeof hit.source === "string" && hit.source.startsWith("chat/") ? [hit.fragment, "chat"] : [hit.fragment, hit.source];
+    const isChat = kinds ? kinds.get(hit.fragment) === "chat" : false;
+    const key = isChat && typeof hit.source === "string" && hit.source.startsWith("chat/") ? [hit.fragment, "chat"] : [hit.fragment, hit.source];
     const page = JSON.stringify(key);
     if (pages.has(page)) pages.get(page).more++;
     else pages.set(page, { ...hit, more: 0 });
@@ -561,7 +564,8 @@ export function createLauncher(shell) {
     }
     let answer;
     try {
-      answer = knownOf(await api("POST", "/api/search", { q: words.join("").trim(), in: names, limit: KNOWLEDGE_ASKED }));
+      const kinds = new Map(state.fragments.map((f) => [f.name, f.kind]));
+      answer = knownOf(await api("POST", "/api/search", { q: words.join("").trim(), in: names, limit: KNOWLEDGE_ASKED }), KNOWLEDGE_SHOWN, kinds);
     } catch (e) {
       answer = { failed: e.message };
     }

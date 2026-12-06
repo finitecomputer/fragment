@@ -2561,6 +2561,11 @@ pub struct TriggerDecl {
     /// record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<String>,
+    /// A channel trigger that drains via a cursor rather than per-record
+    /// delivery: skips starting duplicate runs while a run is already queued
+    /// or recently started, keeping busy channels under the hourly breaker.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub coalesce: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

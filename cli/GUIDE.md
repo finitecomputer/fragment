@@ -800,7 +800,7 @@ each:
 ```
 fragment search "what did we decide about the ferry" --in my-sessions         # one fragment
 fragment search "launch readiness" --in executive,research,delivery         # a parent brain and its sources, as one
-fragment search "launch" --all                                               # your brains and Session Archive (32 at most, by name)
+fragment search "launch" --all                                               # your brains, Session Archive, and most recent chats (32 at most)
 fragment search ferry --in my-sessions --mode lexical --limit 5              # words alone; hybrid (default), semantic
 fragment search ferry --in my-sessions --field kind=chat --after 2026-10-01
 fragment search ferry --in my-sessions --json    # {results: [{fragment, rank, source, section, …, snippet}], fragments: [{name, state}], semantic}
