@@ -490,7 +490,8 @@ test("a phone's Sources drawer: one tap opens it, its button says so, and its ×
   const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) } });
   try {
-    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], fixedNow, { isNarrow: () => true });
+    let narrow = true;
+    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], fixedNow, { isNarrow: () => narrow });
     t.p.open();
     t.settlePending((c) => c.path === "/api/f/ada/schedules", { schedules: [routine(1, "Morning brief", fixedNow + 3600_000, { cron: "0 15 * * *" })] });
     t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
@@ -514,6 +515,11 @@ test("a phone's Sources drawer: one tap opens it, its button says so, and its ×
     assert.equal(find("schedules-rail").hidden, true, "Escape closes it");
     assert.equal(find("schedules-ask-input").placeholder, "Ask about your week…", "a phone's Ask field is not cut mid-word");
     assert.equal(store.get("finite.schedules.rail.v1"), "1", "a phone's taps leave the wide window's choice alone");
+    // back to a wide window: its rail is open as it was left
+    narrow = false;
+    walk(t.root).find((n) => n.className === "schedules-today").onclick();
+    assert.equal(find("schedules-rail").hidden, false, "the wide window's rail is as it was left, not as the drawer was");
+    assert.equal(railBtn["aria-pressed"], "true");
     t.p.close();
   } finally {
     if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
@@ -659,5 +665,33 @@ test("+ Personal calendar waits until discovery has looked for calendars", async
   t.settlePending((c) => c.path === "/api/f/notes/manifest", { operations: { list: { kind: "query" } } });
   await settle();
   assert.equal(add()?.textContent, "+ Personal calendar", "offered once none is found");
+  t.p.close();
+});
+
+test("a source whose calendars never loaded keeps its failure and Retry through navigation; Retry asks for its calendars again", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = richPage([{ name: "gcal", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/gcal/schedules", { schedules: [] });
+  t.settlePending((c) => c.path === "/api/f/gcal/triggers", { triggers: [] });
+  await settle();
+  t.settlePending((c) => c.path === "/api/f/gcal/manifest", { calendar: { version: 1 }, operations: { calendars: { kind: "query" }, events: { kind: "query" } } });
+  await settle();
+  t.failPending((c) => c.path === "/api/f/gcal/ops/calendars", new Error("Reconnect Google in Settings → Connections"));
+  await settle();
+  const banner = () => walk(t.root).find((n) => n.className === "schedules-src-banner");
+  assert.ok(banner(), "the failed discovery has its line");
+  walk(t.root).find((n) => n.getAttribute?.("aria-label") === "Next" || n["aria-label"] === "Next").onclick();
+  await settle();
+  walk(t.root).find((n) => n.className === "schedules-today").onclick();
+  await settle();
+  // any events read the page makes meanwhile answers with nothing
+  t.settlePending((c) => c.path === "/api/f/gcal/ops/events", { result: { events: [] } });
+  await settle();
+  assert.ok(banner(), "moving through dates does not turn the failure into an empty calendar");
+  assert.match(walk(banner()).map((n) => n.textContent).join(""), /Reconnect Google/);
+  const asked = t.calls.filter((c) => c.path === "/api/f/gcal/ops/calendars").length;
+  walk(banner()).find((n) => n.textContent === "Retry").onclick();
+  assert.equal(t.calls.filter((c) => c.path === "/api/f/gcal/ops/calendars").length, asked + 1, "Retry asks for the calendars again");
   t.p.close();
 });
