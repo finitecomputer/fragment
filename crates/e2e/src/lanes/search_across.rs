@@ -249,5 +249,65 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         gone.status == 200 && after.status == 200 && from(&after.body).is_empty() && states(&after.body) == [(alpha.clone(), "denied".into())],
         &after.body,
     );
+
+    // ---- quiet-chat roll-up into sharded personal Session Archives + email-style snapshot rule (FIN-1116, Phase 2)
+    let chat1 = s.named(api, &owner, "quiet-one")?;
+    let chat2 = s.named(api, &owner, "quiet-two")?;
+    let made1 = api.create_with(&owner, json!({ "name": chat1, "template": "chat", "title": "Launch schedule" }))?;
+    let made2 = api.create_with(&owner, json!({ "name": chat2, "template": "chat", "title": "Pricing review" }))?;
+    anyhow::ensure!(made1.status == 200 && made2.status == 200, "making quiet chats failed");
+    s.owned(&made1.body, &owner);
+    s.owned(&made2.body, &owner);
+    // Share chat1 with cli user so cli user can test email-style snapshot + leave
+    let cli_id = api.identity(&cli)?;
+    let sh1 = api.share(&chat1, &cli_id, "viewer")?;
+    let sh2 = api.share(&chat2, &cli_id, "viewer")?;
+    anyhow::ensure!(sh1.status == 200 && sh2.status == 200, "sharing quiet chats with cli failed");
+    let m1 = api.signed(&owner, "POST", &format!("/api/f/{chat1}/channels/chat"), Some(&json!({ "id": "r1", "body": { "text": "Why did we delay the harbour lantern launch?" } })))?;
+    let m2 = api.signed(&owner, "POST", &format!("/api/f/{chat1}/channels/chat"), Some(&json!({ "id": "r2", "body": { "text": "Translation arrives Thursday night." } })))?;
+    let m3 = api.signed(&owner, "POST", &format!("/api/f/{chat2}/channels/chat"), Some(&json!({ "id": "r3", "body": { "text": "Annual billing gets a twenty percent discount." } })))?;
+    anyhow::ensure!([&m1, &m2, &m3].iter().all(|r| r.status == 200), "posting quiet chat messages failed");
+
+    // First roll-up creates Archive shard #1; --split-at 1 forces the second roll-up to create Archive shard #2
+    let r1 = s.cli_json(api, &home, &["session", "rollup", "--chat", &chat1, "--split-at", "1", "--json"])?;
+    let shard1 = r1["archive"].as_str().context("shard1 name")?.to_string();
+    let r2 = s.cli_json(api, &home, &["session", "rollup", "--chat", &chat2, "--split-at", "1", "--json"])?;
+    let shard2 = r2["archive"].as_str().context("shard2 name")?.to_string();
+    let across_shards = api.signed(&cli, "POST", "/api/search", Some(&json!({ "q": "translation arrives Thursday annual billing discount", "in": [&shard1, &shard2] })))?;
+
+    // Email-style snapshot: removing cli from chat1 keeps shard1's snapshot searchable,
+    // while new messages posted to chat1 after cli leaves cannot be rolled up by cli.
+    let rm = api.signed(&owner, "DELETE", &format!("/api/f/{chat1}/members/{cli_id}"), None)?;
+    anyhow::ensure!(rm.status == 200, "removing cli from chat1: {rm}");
+    let after_leave_post = api.signed(&owner, "POST", &format!("/api/f/{chat1}/channels/chat"), Some(&json!({ "id": "r4", "body": { "text": "Secret post-leave addendum flamingo99" } })))?;
+    anyhow::ensure!(after_leave_post.status == 200, "post after leave failed");
+    let r3 = s.cli_json(api, &home, &["session", "rollup", "--chat", &chat1, "--json"])?;
+    let still_kept = api.signed(&cli, "POST", "/api/search", Some(&json!({ "q": "translation arrives Thursday", "in": [&shard1, &shard2] })))?;
+    let no_secret = api.signed(&cli, "POST", "/api/search", Some(&json!({ "q": "flamingo99", "in": [&shard1, &shard2], "mode": "lexical" })))?;
+    // Owner's agent acting `for=<cli>` inherits read access to cli's personal Archive shards
+    let cli_agent = fragment_nip98::Keys::generate();
+    let reg_cli_agent = api.signed(&cli, "POST", reg, Some(&json!({ "kind": "agent", "proof": api.proof(&cli_agent, "POST", reg, &cli) })))?;
+    anyhow::ensure!(reg_cli_agent.status == 200, "registering cli agent failed");
+    let agent_archive = api.signed(&cli_agent, "POST", &format!("/api/search?for={cli_id}"), Some(&json!({ "q": "translation arrives Thursday", "in": [&shard1, &shard2] })))?;
+
+    s.ok(
+        "fragment session rollup archives quiet chats across sharded personal Session Archives (splitting at --split-at), preserves email-style snapshots after leaving a shared chat without leaking post-leave messages, and lets owner agents search via `for=`",
+        r1["made"] == true
+            && r1["added"] == 1
+            && r2["made"] == true
+            && r2["added"] == 1
+            && shard1 != shard2
+            && across_shards.status == 200
+            && from(&across_shards.body).contains(&shard1)
+            && from(&across_shards.body).contains(&shard2)
+            && r3["chats_converted"] == 0
+            && still_kept.status == 200
+            && from(&still_kept.body).contains(&shard1)
+            && no_secret.status == 200
+            && from(&no_secret.body).is_empty()
+            && agent_archive.status == 200
+            && from(&agent_archive.body).contains(&shard1),
+        json!({ "r1": r1, "r2": r2, "r3": r3, "across": across_shards.body, "kept": still_kept.body, "secret": no_secret.body, "agent": agent_archive.body }),
+    );
     Ok(())
 }

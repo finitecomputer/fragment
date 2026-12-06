@@ -17,6 +17,7 @@ pub mod backoff;
 pub mod blob;
 pub mod body;
 pub mod card;
+pub mod chat_rollup;
 pub mod cli_code;
 pub mod catalog;
 pub mod codestorage;

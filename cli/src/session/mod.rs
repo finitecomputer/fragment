@@ -18,6 +18,7 @@
 mod chats;
 mod files;
 mod hermes;
+mod rollup;
 mod search;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,32 @@ pub enum SessionCmd {
         #[arg(long)]
         layout: Option<String>,
     },
+    /// Roll quiet Fragment chats into your personal Session Archive shards
+    /// (creating a new shard near 25,000 search chunks) and index them for
+    /// unified hybrid search (FIN-1116)
+    Rollup {
+        /// Roll up chats whose last activity is at least this many days old
+        #[arg(long, default_value_t = fragment_core::chat_rollup::IDLE_DAYS_DEFAULT)]
+        idle_days: u64,
+        /// Roll up only these chat fragment names (ignores --idle-days)
+        #[arg(long = "chat", value_name = "CHAT")]
+        chats: Vec<String>,
+        /// Start a fresh Archive shard once existing shards reach this many
+        /// indexed chunks (default: 25,000)
+        #[arg(long, default_value_t = fragment_core::chat_rollup::CHUNKS_SPLIT_DEFAULT)]
+        split_at: u64,
+        /// Show which chats and Archive shard would be used without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+/// Output of `fragment session <import|rollup>`.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Outcome {
+    Imported(Imported),
+    RolledUp(rollup::RolledUp),
 }
 
 /// Conversations one commit carries, and the bytes of theirs it carries in
@@ -256,9 +283,15 @@ fn clear_stale_spools(tmp: &Path) {
     }
 }
 
-/// `fragment session import`.
-pub fn run(c: &Client, sub: SessionCmd) -> Result<Imported> {
-    let SessionCmd::Import { path, kinds, layout } = sub;
+/// `fragment session import` and `fragment session rollup`.
+pub fn run(c: &Client, sub: SessionCmd) -> Result<Outcome> {
+    match sub {
+        SessionCmd::Import { path, kinds, layout } => Ok(Outcome::Imported(run_import(c, path, kinds, layout)?)),
+        SessionCmd::Rollup { idle_days, chats, split_at, dry_run } => Ok(Outcome::RolledUp(rollup::run(c, idle_days, chats, split_at, dry_run)?)),
+    }
+}
+
+fn run_import(c: &Client, path: PathBuf, kinds: Vec<String>, layout: Option<String>) -> Result<Imported> {
     let kinds: BTreeSet<Kind> = kinds.iter().map(|k| Kind::known(k).ok_or_else(|| usage(format!("--kind is chat, cron, subagent or files, not {k:?}")))).collect::<Result<_>>()?;
     if let Some(mode) = c.agent() {
         if mode.acting_for.is_none() {
@@ -651,7 +684,14 @@ fn commit(storage: &CodeStorage, author: &Author, mut head: Option<String>, mess
 }
 
 /// An import as a person reads it.
-pub fn print(r: &Imported) {
+pub fn print(r: &Outcome) {
+    match r {
+        Outcome::Imported(i) => print_imported(i),
+        Outcome::RolledUp(u) => rollup::print(u),
+    }
+}
+
+fn print_imported(r: &Imported) {
     let made = if r.made { " (made now)" } else { "" };
     println!("Session Archive {}{made}: {} added, {} updated, {} already there", r.archive, r.added, r.updated, r.unchanged);
     for one in &r.refused {
