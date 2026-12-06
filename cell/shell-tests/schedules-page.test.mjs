@@ -175,7 +175,7 @@ test("no fragment to ask: one line, at once", () => {
   assert.equal(t.empty(), "No schedules");
 });
 
-function richPage(fragments, fixedNow) {
+function richPage(fragments, fixedNow, extra = {}) {
   const calls = [];
   const asked = [];
   const chats = [];
@@ -194,6 +194,7 @@ function richPage(fragments, fixedNow) {
     openBilling: () => { billingOpened++; },
     now: () => fixedNow,
     leaveSidebar() {},
+    ...extra,
   };
   const root = new Node("section");
   const p = createSchedulesPage(root, h);
@@ -474,5 +475,69 @@ test("Calendar Source v1: discovers writable and read-only sources, overlays eve
   const addCall = t.calls.find((c) => c.method === "POST" && c.path === "/api/f/cal-home/ops/add");
   assert.equal(addCall?.body?.input?.title, "Sync with Maya");
   assert.equal(addCall?.body?.input?.calendar, "personal");
+  t.p.close();
+});
+
+test("a phone's Sources drawer: one tap opens it, its button says so, and its ×, a press outside or Escape closes it", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const keys = [];
+  const prevAdd = globalThis.addEventListener;
+  const prevRemove = globalThis.removeEventListener;
+  globalThis.addEventListener = (type, fn) => { if (type === "keydown") keys.push(fn); };
+  globalThis.removeEventListener = () => {};
+  // the rail left open on a wide window earlier: a phone still starts closed
+  const store = new Map([["finite.schedules.rail.v1", "1"]]);
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) } });
+  try {
+    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], fixedNow, { isNarrow: () => true });
+    t.p.open();
+    t.settlePending((c) => c.path === "/api/f/ada/schedules", { schedules: [routine(1, "Morning brief", fixedNow + 3600_000, { cron: "0 15 * * *" })] });
+    t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+    await settle();
+    const find = (cls) => walk(t.root).find((n) => n.className === cls);
+    const railBtn = find("schedules-rail-btn");
+    assert.equal(find("schedules-rail").hidden, true, "a phone's drawer starts closed");
+    assert.equal(railBtn["aria-pressed"], "false", "and its button says so");
+    railBtn.onclick();
+    assert.equal(find("schedules-rail").hidden, false, "one tap opens it");
+    assert.equal(railBtn["aria-pressed"], "true");
+    assert.equal(find("schedules-rail-backdrop").hidden, false, "the grid beside it is dimmed");
+    walk(t.root).find((n) => n.className.includes("schedules-rail-close")).onclick();
+    assert.equal(find("schedules-rail").hidden, true, "its × closes it");
+    railBtn.onclick();
+    find("schedules-rail-backdrop").onclick();
+    assert.equal(find("schedules-rail").hidden, true, "a press outside closes it");
+    assert.equal(find("schedules-rail-backdrop").hidden, true);
+    railBtn.onclick();
+    for (const fn of keys) fn({ key: "Escape" });
+    assert.equal(find("schedules-rail").hidden, true, "Escape closes it");
+    assert.equal(find("schedules-ask-input").placeholder, "Ask about your week…", "a phone's Ask field is not cut mid-word");
+    assert.equal(store.get("finite.schedules.rail.v1"), "1", "a phone's taps leave the wide window's choice alone");
+    t.p.close();
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
+    else delete globalThis.localStorage;
+    globalThis.addEventListener = prevAdd;
+    globalThis.removeEventListener = prevRemove;
+  }
+});
+
+test("Month: a week's hidden repeating bars are one press away, in that week", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const t = richPage([{ name: "feeds", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/feeds/schedules", { schedules: [] });
+  t.settlePending((c) => c.path === "/api/f/feeds/triggers", {
+    triggers: ["a", "b", "c", "d"].map((run) => ({ cron: "*/5 * * * *", run, said: "every 5 minutes", paused: false, nextAt: fixedNow + 300_000 })),
+  });
+  await settle();
+  walk(t.root).find((n) => n.className === "schedules-view-btn" && n.dataset.view === "month").onclick();
+  const more = walk(t.root).filter((n) => n.className === "schedules-month-more-bars");
+  assert.ok(more.length > 0, "a week with four repeating jobs shows three and says how many more");
+  assert.equal(more[0].tag, "button", "and that line is a button");
+  more[0].onclick();
+  assert.equal(walk(t.root).find((n) => n.className === "schedules-view-btn" && n.dataset.view === "week")["aria-pressed"], "true", "it opens that week");
+  assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-repeat-bar")).length, 4, "where every repeating job has its bar");
   t.p.close();
 });
