@@ -72,6 +72,7 @@ COPY templates/google-calendar templates/google-calendar
 COPY templates/inbox templates/inbox
 COPY templates/notes templates/notes
 COPY templates/outlook-calendar templates/outlook-calendar
+COPY templates/caldav-calendar templates/caldav-calendar
 COPY templates/slides templates/slides
 COPY templates/todo templates/todo
 RUN --mount=type=cache,id=stub-cli-registry,target=/usr/local/cargo/registry \

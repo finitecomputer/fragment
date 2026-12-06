@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CalDAV Calendar</title>
+  <link rel="stylesheet" href="./__fragment.css">
+  <style>
+    header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; margin-bottom: 1rem; }
+    h1 { margin: 0; font-size: 1.25rem; }
+    .hint { margin: 0; color: var(--muted); font-size: var(--text-sm); }
+    .card { padding: .85rem 1rem; border: 1px solid var(--line); border-radius: .6rem; margin-bottom: 1rem; }
+    .card h2 { margin: 0 0 .4rem; font-size: 1rem; }
+    .card p { margin: .35rem 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.45; }
+    code { font-size: .85em; padding: .1rem .3rem; border-radius: .25rem; background: var(--soft); }
+    ol { margin: .5rem 0 0; padding-left: 1.25rem; color: var(--muted); font-size: var(--text-sm); line-height: 1.55; }
+    form { display: grid; gap: .6rem; margin-top: .6rem; }
+    label { display: grid; gap: .25rem; font-size: var(--text-sm); }
+    input, select { padding: .45rem .6rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--bg); color: var(--fg); font: inherit; }
+    .row { display: flex; align-items: center; gap: .6rem; }
+    #status { color: var(--muted); font-size: var(--text-sm); }
+    #error { min-height: 1.25rem; color: var(--danger); font-size: var(--text-sm); margin: .25rem 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>CalDAV Calendar</h1>
+      <p class="hint">Live Calendar Source v1 connector for Schedules</p>
+    </header>
+
+    <section class="card">
+      <h2>Server settings</h2>
+      <p>This app reads and writes CalDAV calendars live (iCloud, Fastmail, Nextcloud, Radicale, Baïkal, or any RFC 4791 server). No CalDAV events or credentials are stored in this app, and live job outputs are scrubbed after delivery.</p>
+      <form id="config-form">
+        <label>
+          <span>Calendar-home URL</span>
+          <input id="home-url" type="url" required placeholder="https://caldav.fastmail.com/dav/calendars/user/you@fastmail.com/">
+        </label>
+        <label>
+          <span>Authentication scheme</span>
+          <select id="auth-scheme">
+            <option value="basic">Basic auth (Vault secret CALDAV_BASIC = base64 username:app-password)</option>
+            <option value="bearer">Bearer token (CALDAV_TOKEN)</option>
+          </select>
+        </label>
+        <div class="row">
+          <button type="submit" id="save-btn">Save server</button>
+          <span id="status"></span>
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>How to connect credentials</h2>
+      <ol>
+        <li>Keep this app private (<strong>Only you</strong>).</li>
+        <li>Store your CalDAV credentials in your Vault and lend them to this app for your CalDAV host:
+          <code>CALDAV_BASIC</code> (base64 of <code>username:app-password</code>, no spaces) or <code>CALDAV_TOKEN</code> for bearer auth.</li>
+        <li>Open <strong>Schedules</strong> — your CalDAV calendars and events appear automatically alongside your routines and other calendars.</li>
+      </ol>
+      <p>To revoke access at any time, delete or unlend the secret in your Vault.</p>
+    </section>
+
+    <div id="error"></div>
+  </main>
+
+  <script type="module">
+    import * as fragment from "./__fragment.js";
+
+    const $ = (id) => document.getElementById(id);
+    const showError = (e) => { $("error").textContent = e ? e.message : ""; };
+
+    async function load() {
+      showError(null);
+      try {
+        const prefs = await fragment.call("preferences", {});
+        $("home-url").value = prefs?.calendarHomeUrl || "";
+        $("auth-scheme").value = prefs?.authScheme === "bearer" ? "bearer" : "basic";
+      } catch (e) {
+        showError(e);
+      }
+    }
+
+    $("config-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      showError(null);
+      $("status").textContent = "Saving…";
+      $("save-btn").disabled = true;
+      try {
+        const res = await fragment.call("configure", {
+          calendarHomeUrl: $("home-url").value.trim(),
+          authScheme: $("auth-scheme").value,
+        });
+        $("home-url").value = res.calendarHomeUrl;
+        $("auth-scheme").value = res.authScheme;
+        $("status").textContent = "Saved.";
+      } catch (e) {
+        $("status").textContent = "";
+        showError(e);
+      } finally {
+        $("save-btn").disabled = false;
+      }
+    });
+
+    load();
+  </script>
+</body>
+</html>
