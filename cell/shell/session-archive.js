@@ -35,31 +35,52 @@ export function foundSessions(results) {
   return [...found].map(([key, snippet]) => ({ key, snippet }));
 }
 
+// Merges `index/chat.json` entries across one or more owned Session Archive
+// shards, keeping the newest copy per key and tagging each entry with its
+// owning shard (`_archive`) so `openSession` opens the exact shard holding it.
+export function mergeArchiveEntries(shardLists) {
+  const byKey = new Map();
+  for (const { name, sessions } of shardLists ?? []) {
+    for (const entry of sessions ?? []) {
+      if (!entry?.key) continue;
+      const prev = byKey.get(entry.key);
+      const curAt = entry.ended_at || entry.started_at || "";
+      const prevAt = prev ? (prev.ended_at || prev.started_at || "") : "";
+      if (!prev || curAt >= prevAt) byKey.set(entry.key, { ...entry, _archive: name });
+    }
+  }
+  return [...byKey.values()].sort((a, b) => (b.ended_at || b.started_at || "").localeCompare(a.ended_at || a.started_at || ""));
+}
+
 export function createSessionArchive({
   api, ui: { renderHeading }, data: { allFragments, own, seg },
   selection: { getFrame }, navigation: { openChat, leaveSidebar }, continuing, store, changed,
 }) {
   const READ_EVERY_MS = 60_000;
-  const read = { name: null, at: 0, asked: 0, entries: [] };
+  const read = { names: [], at: 0, asked: 0, entries: [] };
   let open = null;
 
-  const archiveOf = () => allFragments().find((f) => f.kind === "sessions" && own(f))?.name ?? null;
+  const archivesOf = () => allFragments().filter((f) => f.kind === "sessions" && own(f) && !f.archived).map((f) => f.name).sort();
 
   async function load(force = false) {
-    const name = archiveOf();
-    if (!name) {
-      read.name = null;
+    const names = archivesOf();
+    if (!names.length) {
+      read.names = [];
       read.entries = [];
       return changed();
     }
-    if (!force && name === read.name && Date.now() - read.at < READ_EVERY_MS) return;
+    const same = names.length === read.names.length && names.every((n, i) => n === read.names[i]);
+    if (!force && same && Date.now() - read.at < READ_EVERY_MS) return;
     const mine = ++read.asked;
     read.at = Date.now();
     // failed, what was read before stays: a failure is not "none"
-    const index = await api("GET", `/api/f/${seg(name)}/file?path=${encodeURIComponent("index/chat.json")}`).catch((e) => (e.status === 404 ? { sessions: [] } : null));
-    if (mine !== read.asked || !index) return;
-    read.name = name;
-    read.entries = Array.isArray(index.sessions) ? index.sessions : [];
+    const fetched = await Promise.all(names.map(async (name) => {
+      const index = await api("GET", `/api/f/${seg(name)}/file?path=${encodeURIComponent("index/chat.json")}`).catch((e) => (e.status === 404 ? { sessions: [] } : null));
+      return index ? { name, sessions: Array.isArray(index.sessions) ? index.sessions : [] } : null;
+    }));
+    if (mine !== read.asked || fetched.some((x) => x === null)) return;
+    read.names = names;
+    read.entries = mergeArchiveEntries(fetched);
     changed();
   }
   document.addEventListener("visibilitychange", () => {
@@ -73,8 +94,10 @@ export function createSessionArchive({
   // (continue.js), as the person.
   addEventListener("message", (e) => {
     const d = e.data;
-    if (d?.fragment !== KIND.sessionArchive || !read.name || e.source !== getFrame(read.name)?.contentWindow) return;
-    if (typeof d.continue === "string") return void continuing.ask({ archive: read.name, key: d.continue }, read.entries.find((x) => x.key === d.continue)?.title);
+    if (d?.fragment !== KIND.sessionArchive || !read.names.length) return;
+    const sender = read.names.find((n) => e.source === getFrame(n)?.contentWindow);
+    if (!sender) return;
+    if (typeof d.continue === "string") return void continuing.ask({ archive: sender, key: d.continue }, read.entries.find((x) => x.key === d.continue)?.title);
     open = typeof d.key === "string" ? d.key : null;
     renderHeading();
   });
@@ -85,21 +108,24 @@ export function createSessionArchive({
   // History filters the person's own chats: a search by meaning answers
   // its nearest whatever they hold, so it would filter out none.
   async function search(q) {
-    const name = read.name;
-    if (!name) return [];
-    const found = await api("POST", `/api/f/${seg(name)}/search`, { q, limit: SEARCH_LIMIT, mode: "lexical", fields: { kind: "chat" } }).catch((e) => (e.status === 404 ? null : Promise.reject(e)));
+    if (!read.names.length) return [];
+    const found = read.names.length === 1
+      ? await api("POST", `/api/f/${seg(read.names[0])}/search`, { q, limit: SEARCH_LIMIT, mode: "lexical", fields: { kind: "chat" } }).catch((e) => (e.status === 404 ? null : Promise.reject(e)))
+      : await api("POST", "/api/search", { q, in: read.names.slice(0, 32), limit: SEARCH_LIMIT, mode: "lexical", fields: { kind: "chat" } }).catch((e) => (e.status === 404 ? null : Promise.reject(e)));
     return foundSessions(found?.results);
   }
 
   // one conversation (its key), or with none the archive's list
   function openSession(key) {
-    if (!read.name) return;
+    if (!read.names.length) return;
+    const entry = key ? read.entries.find((x) => x.key === key) : null;
+    const target = entry?._archive ?? read.names[0];
     open = key;
-    openChat(read.name, true, key ? `/?s=${encodeURIComponent(key)}` : "/");
+    openChat(target, true, key ? `/?s=${encodeURIComponent(key)}` : "/");
   }
 
   // what the middle column's heading says while the archive is open there
   const title = () => read.entries.find((e) => e.key === open)?.title || "Session Archive";
 
-  return { load, title, archive: () => read.name, entries: () => read.entries, openSession, search };
+  return { load, title, archive: () => read.names[0] ?? null, archives: () => read.names, entries: () => read.entries, openSession, search };
 }
