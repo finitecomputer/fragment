@@ -324,12 +324,17 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
         b.screenshot(&page, &shots.join(name))?;
     }
     b.viewport(&page, 390, 844, true)?;
-    let fits = b.until(&page, "document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.schedules-fragment')].every((f) => f.scrollWidth <= f.clientWidth)", wait);
+    // measured once the phone's layout has settled: polled, a frame of the
+    // desktop's layout (or of the List drawn again, with no rows) passes
+    let settled = b.until(&page, "innerWidth <= 400 && document.querySelectorAll('.schedules-row').length === 4 && document.querySelector('.schedules-list').getBoundingClientRect().right <= innerWidth", wait);
+    let _ = b.eval(&page, "new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 300))");
+    let whole = "document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.schedules-fragment, .schedules-line .label')].every((f) => f.scrollWidth <= f.clientWidth)";
+    let fits = settled && b.eval(&page, whole)?.as_bool() == Some(true);
     for (scheme, name) in [("light", "phone-390-light.png"), ("dark", "phone-390-dark.png")] {
         b.color_scheme(&page, scheme)?;
         b.screenshot(&page, &shots.join(name))?;
     }
-    s.ok("at a phone's width nothing runs off the page, and each fragment's title is whole", fits, b.eval(&page, rows)?);
+    s.ok("at a phone's width nothing runs off the page, and each schedule's name and fragment's title is whole", fits, b.eval(&page, "[...document.querySelectorAll('.schedules-line .label')].map((l) => ({ name: l.textContent, whole: l.scrollWidth <= l.clientWidth }))")?);
     b.color_scheme(&page, "light")?;
     b.viewport(&page, 1280, 900, false)?;
     // the sidebar drawn again at the desktop's width before it is clicked
