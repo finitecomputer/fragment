@@ -591,6 +591,12 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             const form = el("form", "provider-lend-form");
             const appPick = el("select", "provider-lend-pick");
             appPick.setAttribute("aria-label", "Private app");
+            // no app is chosen for the person: Lend waits until one is
+            const choose = el("option", null, "Choose an app…");
+            choose.value = "";
+            choose.disabled = true;
+            choose.selected = true;
+            appPick.append(choose);
             for (const f of ownPrivateApps) {
               const opt = el("option", null, f.title || f.name);
               opt.value = f.name;
@@ -614,6 +620,10 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             const grantBtn = el("button", "quiet", "Lend");
             grantBtn.type = "submit";
             grantBtn.dataset.action = "lend";
+            grantBtn.disabled = true;
+            const ready = () => { grantBtn.disabled = !appPick.value || !keyIn.value.trim(); };
+            appPick.onchange = ready;
+            keyIn.oninput = ready;
             const errLine = el("p", "form-error");
             errLine.hidden = true;
             form.append(appPick, ...(accPick ? [accPick] : []), keyIn, grantBtn, errLine);
@@ -623,6 +633,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
               const app = appPick.value;
               const key = keyIn.value.trim();
               const account = accPick ? accPick.value : undefined;
+              if (!app || !key) return;
               errLine.hidden = true;
               grantBtn.disabled = true;
               openSheet = { provider: p.provider, visit };
