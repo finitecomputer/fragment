@@ -620,9 +620,27 @@ pub fn told_team(team: &[Teammate]) -> String {
 
 /// An agent's `agent.system_prompt`: its name, its role when it has one,
 /// its owner's home, and its teammates (`team`, itself not among them).
+#[cfg(test)]
 pub fn told(name: &str, role: Option<&str>, agent_fragment: &str, home: Home, team: &[Teammate]) -> String {
+    told_with_unsynced(name, role, agent_fragment, home, team, &[])
+}
+
+/// Same as `told`, plus any unsynced local `fragment sync` folders on disk
+/// (omitted when `unsynced` is empty).
+pub fn told_with_unsynced(name: &str, role: Option<&str>, agent_fragment: &str, home: Home, team: &[Teammate], unsynced: &[crate::dirty::DirtyCheckout]) -> String {
     let mates: Vec<Teammate> = team.iter().filter(|t| t.fragment != agent_fragment).cloned().collect();
-    [Some(told_name(name)), role.map(told_role), Some(told_home(agent_fragment, home)), Some(told_team(&mates))].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+    [
+        Some(told_name(name)),
+        role.map(told_role),
+        Some(told_home(agent_fragment, home)),
+        Some(told_team(&mates)),
+        Some(crate::dirty::told_unsynced(unsynced)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
 /// An agent's profile config: its name and its owner's home (`told`), its model, through
@@ -639,15 +657,23 @@ pub fn told(name: &str, role: Option<&str>, agent_fragment: &str, home: Home, te
 /// (`PERPLEXITY_API_KEY`, `XAI_API_KEY`, `ELEVENLABS_API_KEY`, …: its
 /// `_HERMES_PROVIDER_ENV_BLOCKLIST`), so the terminal also sources the
 /// profile's credentials file (`credentials_sh`) as its shell starts.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn profile_config(agent: &Agent, name: &str, role: Option<&str>, home: Home, team: &[Teammate], main: &MainModel, reasoning: Reasoning, route: &Route, credential_env: &[String], credentials_file: &Path) -> String {
+    profile_config_with_unsynced(agent, name, role, home, team, &[], main, reasoning, route, credential_env, credentials_file)
+}
+
+/// Same as `profile_config`, including any unsynced local `fragment sync`
+/// checkouts detected under the agent's work directory.
+#[allow(clippy::too_many_arguments)]
+pub fn profile_config_with_unsynced(agent: &Agent, name: &str, role: Option<&str>, home: Home, team: &[Teammate], unsynced: &[crate::dirty::DirtyCheckout], main: &MainModel, reasoning: Reasoning, route: &Route, credential_env: &[String], credentials_file: &Path) -> String {
     let base = route.base.trim_end_matches('/');
     let reasoning = main.reasoning(reasoning, route);
     let mut y = String::new();
     y.push_str(&format!("# Written by hermes-boot for {} (model {}) at every boot, and when its model, its reasoning, its name, its role or its home changes.\n", agent.fragment, main.name()));
     // its name, its role and its home, at every turn; a tier's guidance, a text tier's one retry
     // and its reasoning (below) beside it, in its one `agent` mapping
-    y.push_str(&format!("agent:\n  system_prompt: {}\n", q(&told(name, role, &agent.fragment, home, team))));
+    y.push_str(&format!("agent:\n  system_prompt: {}\n", q(&told_with_unsynced(name, role, &agent.fragment, home, team, unsynced))));
     // A tier agent's prompt is the one its tiers were validated on, named
     // `cheap` and `medium` (canary rounds 1 to 4): Hermes adds guidance for
     // a model's family by a substring of its name, and named by its id a
@@ -2348,5 +2374,27 @@ mod tests {
     #[should_panic(expected = "a Relay secret of 32 characters or more")]
     fn a_short_secret_is_refused() {
         gateway_env("127.0.0.1:1", "c", "short");
+    }
+
+    #[test]
+    fn unsynced_checkouts_surface_in_system_prompt_only_when_present() {
+        let creds = Path::new("/c.sh");
+        let clean = profile_config_with_unsynced(&agent(), "Juniper", None, Home::Chat, &[], &[], &Tier::Cheap.into(), DEFAULT_REASONING, &route("http://m"), &[], creds);
+        assert_eq!(clean, profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Cheap.into(), DEFAULT_REASONING, &route("http://m"), &[], creds));
+        assert!(!clean.contains("Unsynced local fragment folders"), "{clean}");
+
+        let dirty = vec![crate::dirty::DirtyCheckout {
+            display_path: "~/brains/exec-meta-brain".into(),
+            fragment: "exec-meta-brain--99br".into(),
+            changed: 1,
+            sample: vec!["executive/wiki/commercial-summary.md".into()],
+        }];
+        let warned = profile_config_with_unsynced(&agent(), "Juniper", None, Home::Chat, &[], &dirty, &Tier::Cheap.into(), DEFAULT_REASONING, &route("http://m"), &[], creds);
+        assert!(
+            warned.contains("Unsynced local fragment folders on disk")
+                && warned.contains("~/brains/exec-meta-brain")
+                && warned.contains("fragment sync exec-meta-brain--99br --dir ~/brains/exec-meta-brain"),
+            "{warned}"
+        );
     }
 }
