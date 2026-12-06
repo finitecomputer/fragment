@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Outlook Calendar</title>
+  <link rel="stylesheet" href="./__fragment.css">
+  <style>
+    header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; margin-bottom: 1rem; }
+    h1 { margin: 0; font-size: 1.25rem; }
+    .hint { margin: 0; color: var(--muted); font-size: var(--text-sm); }
+    .card { padding: .85rem 1rem; border: 1px solid var(--line); border-radius: .6rem; margin-bottom: 1rem; }
+    .card h2 { margin: 0 0 .4rem; font-size: 1rem; }
+    .card p { margin: .35rem 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.45; }
+    code { font-size: .85em; padding: .1rem .3rem; border-radius: .25rem; background: var(--soft); }
+    ol { margin: .5rem 0 0; padding-left: 1.25rem; color: var(--muted); font-size: var(--text-sm); line-height: 1.55; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Outlook Calendar</h1>
+      <p class="hint">Live Calendar Source v1 connector for Schedules</p>
+    </header>
+
+    <section class="card">
+      <h2>How to connect</h2>
+      <p>This app reads and writes Outlook / Microsoft 365 calendars live via Microsoft Graph. No Outlook events are stored in this app, and live job outputs are scrubbed after delivery.</p>
+      <ol>
+        <li>Make sure this app stays private (<strong>Only you</strong>).</li>
+        <li>Open <strong>Settings → Connections → Microsoft 365</strong> and lend your chosen Microsoft 365 account to this app as <code>MICROSOFT_TOKEN</code>.</li>
+        <li>Open <strong>Schedules</strong> — your Outlook calendars and events appear automatically alongside your routines and other calendars.</li>
+      </ol>
+      <p>To revoke access at any time, click <strong>Revoke</strong> next to this app under <strong>Settings → Connections → Microsoft 365</strong>.</p>
+    </section>
+  </main>
+</body>
+</html>

@@ -313,6 +313,9 @@ pub const REHEARSAL_BRANCH: &str = "rh";
 pub const SWAP_CONNECTION: &str = "google";
 pub const SWAP_CONNECTION_HOST: &str = "www.googleapis.com";
 pub const SWAP_CONNECTION_ENV: &str = "GOOGLE_OAUTH_ACCESS_TOKEN";
+pub const MICROSOFT_CONNECTION: &str = "microsoft";
+pub const MICROSOFT_CONNECTION_HOST: &str = "graph.microsoft.com";
+pub const MICROSOFT_CONNECTION_ENV: &str = "MICROSOFT_OAUTH_ACCESS_TOKEN";
 /// The connection's note (its row's `note`, the only one in the e2e's
 /// catalog), which settings shows under its name.
 pub const SWAP_CONNECTION_NOTE: &str = "Google is still reviewing this app, so Google shows a warning that it isn't verified when you connect.";
@@ -572,6 +575,9 @@ pub struct Suite {
     /// Fake Google Calendar API v3 (`/calendar/v3/*` on `www.googleapis.com`,
     /// through `upstream`) for the FIN-1102 Google Calendar connector lane.
     pub google_calendar: Fake<fragment_fakes::google_calendar::GoogleCalendar>,
+    /// Fake Microsoft Graph Calendar API v1.0 (`/v1.0/*` on `graph.microsoft.com`,
+    /// through `upstream`) for the FIN-1103 Outlook Calendar connector lane.
+    pub microsoft_calendar: Fake<fragment_fakes::microsoft_calendar::MicrosoftCalendar>,
     /// The fleet's operator (`FRAGMENT_OPERATORS`): a key a person approves
     /// when a lane needs it.
     pub operator: Keys,
@@ -1171,6 +1177,7 @@ impl Suite {
                 rows.as_array_mut().expect("catalog").push(json!({ "name": ORG_CONNECTION, "kind": "connection", "hosts": [ORG_CONNECTION_HOST], "account_host": { "metadata": "instance_url", "under": fragment_fakes::workos::ACCOUNT_HOSTS_UNDER }, "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [ORG_CONNECTION_ENV], "connection_oauth": self.workos.node().connection_oauth() }));
                 rows.as_array_mut().expect("catalog").push(json!({ "name": BASIC_CONNECTION, "kind": "connection", "hosts": [BASIC_CONNECTION_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [BASIC_CONNECTION_ENV], "client_auth": "basic", "connection_oauth": self.workos.node().basic_connection_oauth() }));
                 rows.as_array_mut().expect("catalog").push(json!({ "name": SLACK_SHAPED, "kind": "connection", "hosts": [SLACK_SHAPED_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [SLACK_SHAPED_ENV], "connection_oauth": self.workos.node().slack_connection_oauth() }));
+                rows.as_array_mut().expect("catalog").push(json!({ "name": MICROSOFT_CONNECTION, "kind": "connection", "hosts": [MICROSOFT_CONNECTION_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [MICROSOFT_CONNECTION_ENV] }));
                 if self.shape == Shape::OneKeyMore {
                     rows.as_array_mut().expect("catalog").push(added_key_row());
                 }
@@ -1939,6 +1946,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     let hidden = rehearse.is_some();
     let openrouter = fragment_fakes::openrouter::OpenRouter::start()?;
     let google_calendar = fragment_fakes::google_calendar::GoogleCalendar::new();
+    let microsoft_calendar = fragment_fakes::microsoft_calendar::MicrosoftCalendar::new();
     let listener = devstack::hold_port(0)?;
     let mut s = Suite {
         only,
@@ -1989,10 +1997,12 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
             fragment_fakes::upstream::Upstream::start_with_routes(vec![
                 (SWAP_ROUTER_HOST.into(), String::new(), openrouter.handler()),
                 (SWAP_CONNECTION_HOST.into(), "/calendar/v3/".into(), google_calendar.handler()),
+                (MICROSOFT_CONNECTION_HOST.into(), "/v1.0/".into(), microsoft_calendar.handler()),
             ])?,
         ),
         openrouter: Fake::of(hidden, "OpenRouter", openrouter),
         google_calendar: Fake::of(hidden, "Google Calendar", google_calendar),
+        microsoft_calendar: Fake::of(hidden, "Microsoft Calendar", microsoft_calendar),
         operator: Keys::generate(),
         mover: Keys::generate(),
         wiper: Some(Keys::generate()),
