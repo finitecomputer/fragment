@@ -179,31 +179,31 @@ impl DurableObject for RegistryCell {
             return Response::ok("");
         }
         if let Err(e) = self.sweep_alarm().await {
-            console_error!("the registry's sweep failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's sweep failed ({:?})", e.code);
             self.sweep_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         if let Err(e) = self.reconcile_alarm().await {
-            console_error!("the registry's reconcile with Stripe failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's reconcile with Stripe failed ({:?})", e.code);
         }
         if let Err(e) = self.arm_reconcile().await {
-            console_error!("the registry's next reconcile was not armed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's next reconcile was not armed ({:?})", e.code);
         }
         if let Err(e) = self.quantity_alarm().await {
-            console_error!("the registry's pushes of seat counts to Stripe failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's pushes of seat counts to Stripe failed ({:?})", e.code);
         }
         if let Err(e) = self.cancel_alarm().await {
-            console_error!("the registry's cancels of subscriptions failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's cancels of subscriptions failed ({:?})", e.code);
         }
         if let Err(e) = self.sync_alarm().await {
-            console_error!("the registry's plan pushes failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's plan pushes failed ({:?})", e.code);
             self.sync_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         if let Err(e) = self.comps_alarm().await {
-            console_error!("the registry's comps' ends failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's comps' ends failed ({:?})", e.code);
             self.sync_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         if let Err(e) = self.claims_alarm().await {
-            console_error!("the registry's kept invite claims failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's kept invite claims failed ({:?})", e.code);
             self.claims_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         Response::ok("")

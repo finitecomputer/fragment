@@ -623,7 +623,7 @@ impl RegistryCell {
             Err(crate::ledger::LedgerError { refused: Some(Refused::StaleSeat { current }), .. }) => {
                 let past = self.take_seq(current)?;
                 assert!(past > current, "the seat's next order is past the ledger's");
-                console_log!("{}", json!({ "plan-sync": person, "stale": seq, "ledger": current, "again": past }));
+                console_log!("{}", json!({ "plan_sync": "stale", "again": past }));
                 crate::ledger::ask(&self.env, person, &seat(past)).await.map_err(refused)?;
             }
             told => {
