@@ -252,11 +252,13 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
 
     // A source that stops answering (its Microsoft lend revoked) says why above
     // the grid with Retry; lent again, Retry brings its events back.
-    let unlent = api.signed(&keys, "DELETE", &format!("/api/connections/{}/apps/{outlook}/MICROSOFT_TOKEN", crate::MICROSOFT_CONNECTION), None)?;
+    // The page stays mounted with the Outlook event on screen; the minute
+    // tick's refresh finds the lend gone and drops the event it had shown.
     b.click(&page, ".schedules-view-btn[data-view=week]")?;
-    b.reload(&page)?;
+    let outlook_shown = b.until(&page, "[...document.querySelectorAll('.schedules-ev-block')].some((e) => e.textContent.includes('Outlook Executive Review'))", wait);
+    let unlent = api.signed(&keys, "DELETE", &format!("/api/connections/{}/apps/{outlook}/MICROSOFT_TOKEN", crate::MICROSOFT_CONNECTION), None)?;
     let banner_js = format!("document.querySelector('.schedules-src-banner[data-source=\"{outlook}\"]')");
-    let banner_up = b.until(&page, &format!("!!{banner_js} && {banner_js}.textContent.includes('did not load · ') && ![...document.querySelectorAll('.schedules-ev-block')].some((e) => e.textContent.includes('Outlook Executive Review'))"), std::time::Duration::from_secs(60));
+    let banner_up = outlook_shown && b.until(&page, &format!("!!{banner_js} && {banner_js}.textContent.includes('did not load · ') && ![...document.querySelectorAll('.schedules-ev-block')].some((e) => e.textContent.includes('Outlook Executive Review'))"), std::time::Duration::from_secs(100));
     let banner_text = b.eval(&page, &format!("{banner_js}?.textContent ?? null"))?;
     shoot(&mut b, &page, &shots, &extra_shots, ["calendar-source-error-1280-light.png", "calendar-source-error-1280-dark.png"])?;
     b.viewport(&page, 390, 844, true)?;
@@ -266,9 +268,9 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.viewport(&page, 1280, 900, false)?;
     b.until(&page, "!!document.getElementById('settings')?.offsetParent", wait);
     s.ok(
-        "a calendar source that fails shows its own reason above the grid, on a phone too, and none of its stale events",
+        "a calendar source that fails while shown says why above the grid, on a phone too, and drops the events it had shown",
         unlent.status == 200 && banner_up && banner_phone,
-        json!({ "unlent": unlent.status, "banner": banner_text }),
+        json!({ "outlookShown": outlook_shown, "unlent": unlent.status, "banner": banner_text }),
     );
     let relent = api.signed(&keys, "PUT", &format!("/api/connections/{}/apps/{outlook}", crate::MICROSOFT_CONNECTION), Some(&json!({ "key": "MICROSOFT_TOKEN" })))?;
     b.eval(&page, &format!("[...{banner_js}.querySelectorAll('button')].find((x) => x.textContent === 'Retry')?.click()"))?;
