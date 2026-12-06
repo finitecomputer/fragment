@@ -379,7 +379,7 @@ impl RegistryCell {
             return Err(CellError::invalid("this is the org's last paid seat: cancel its subscription in Payment and invoices (it ends with the period)").because(Reason::LastPaidSeat));
         }
         if m.comped != 0 {
-            console_log!("{}", json!({ "invoiced-seat-removed": m.id, "org": m.org }));
+            console_log!("{}", json!({ "invoiced_seat": "removed" }));
         }
         if m.admin != 0 {
             // an admin (or an admin's place offered) keeps their place
@@ -535,7 +535,7 @@ impl RegistryCell {
         self.exec("DELETE FROM org_payers WHERE org = ?", vec![org.into()])?;
         self.content_dropped(org)?;
         self.exec("DELETE FROM quantity_syncs WHERE org = ?", vec![org.into()])?;
-        console_log!("{}", json!({ "org-ended": org }));
+        console_log!("{}", json!({ "org_ended": true }));
         assert!(self.org_sub(org)?.is_none(), "an org dropped is gone");
         Ok(())
     }
@@ -748,7 +748,7 @@ impl RegistryCell {
             }
             match self.cancel_one(&stripe, &r.subscription).await {
                 Ok(copy) => {
-                    console_log!("{}", json!({ "stripe-cancel": r.subscription, "org": r.org, "why": r.why, "ours": copy.is_some() }));
+                    console_log!("{}", json!({ "stripe_cancel": "done", "why": r.why, "ours": copy.is_some() }));
                     // its queue row goes in the same transaction as what the
                     // cancel changes here: one that rolls back keeps it queued
                     // (a cancel landed is answered as it is, asked again)
