@@ -9,11 +9,66 @@ use serde::{Deserialize, Serialize};
 
 use crate::price::USD;
 
+/// A changelog target (`FRAGMENT_CHANGELOG_FRAGMENT`, the deploy config's
+/// `changelog_fragment`) is at most this long.
+pub const CHANGELOG_TARGET_MAX_BYTES: usize = 256;
 /// Longest emitted notice ID is `asked:<63-byte fragment>:<63-byte npub>` (133 bytes);
 /// keep generous headroom so no owner-emitted notice ID is ever rejected by ack routes.
 pub const NOTICE_ID_MAX_BYTES: usize = 256;
 pub const NOTICE_READ_BATCH_MAX: usize = 100;
 pub const NOTICE_ACKS_MAX: usize = 500;
+
+/// Where a deployment's changelog fragment lives: either a fragment on this
+/// deployment (`<label>--<suffix>`, resolved on its fragment suffix) or an
+/// external `https://` URL (so a preview may point at production's changelog).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangelogTarget {
+    Fragment(String),
+    Url(String),
+}
+
+impl ChangelogTarget {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim().trim_end_matches('/');
+        if s.is_empty() || s.len() > CHANGELOG_TARGET_MAX_BYTES {
+            return None;
+        }
+        if fragment_proto::valid_fragment_name(s) {
+            return Some(ChangelogTarget::Fragment(s.to_string()));
+        }
+        if !s.starts_with("https://") || !s.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>'\\;,".contains(&b)) {
+            return None;
+        }
+        let parsed = url::Url::parse(s).ok()?;
+        if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+            return None;
+        }
+        let origin = parsed.origin().ascii_serialization();
+        if !crate::frames::is_origin(&origin) {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        if !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+            return None;
+        }
+        let path = parsed.path().trim_end_matches('/');
+        let canonical = if path.is_empty() { origin } else { format!("{origin}{path}") };
+        Some(ChangelogTarget::Url(canonical))
+    }
+
+    /// Resolves to the full URL for the changelog page (no trailing slash).
+    pub fn resolve(&self, origin_of_fragment: impl FnOnce(&str) -> String) -> String {
+        match self {
+            ChangelogTarget::Fragment(name) => origin_of_fragment(name).trim_end_matches('/').to_string(),
+            ChangelogTarget::Url(u) => u.clone(),
+        }
+    }
+}
+
+/// Whether `raw` is a valid `changelog_fragment` config value.
+pub fn changelog_target_ok(raw: &str) -> bool {
+    ChangelogTarget::parse(raw).is_some()
+}
 
 /// Whether `id` is a valid notice ID for read/dismiss acknowledgements.
 pub fn valid_notice_id(id: &str) -> bool {
@@ -73,14 +128,15 @@ impl FreshSince {
 /// notice is no longer emitted by any owner (carrying their observed `read_at`
 /// for race-free cleanup, while dismissed rows stay intact under `PrincipalCell`'s
 /// independent cap), drops `quiet` notices for clients without `?inbox=1`, resolves
-/// any relative `/…` action links against `platform_origin`, and applies per-person
+/// any relative `/…` action links against `platform_origin`, applies per-person
 /// read/dismiss acks (honoring `fresh` watermarks so escalated or recurred ledger
-/// warnings arrive unread durably).
+/// warnings arrive unread durably), and attaches the deployment's changelog URL.
 pub fn finalize(
     owners: &[&[u8]],
     acks: &[NoticeAck],
     include_quiet: bool,
     platform_origin: &str,
+    changelog: Option<String>,
     fresh: FreshSince,
 ) -> Option<FinalizedNotices> {
     let mut notices = Vec::new();
@@ -122,7 +178,7 @@ pub fn finalize(
             }
         }
     }
-    Some(FinalizedNotices { list: NoticeList { notices }, stale_acks })
+    Some(FinalizedNotices { list: NoticeList { notices, changelog }, stale_acks })
 }
 
 /// Dollars as a person reads them: whole ones bare ($20), else to the cent
@@ -228,6 +284,33 @@ mod tests {
     }
 
     #[test]
+    fn changelog_target_accepts_fragment_or_https_url() {
+        assert_eq!(ChangelogTarget::parse("changelog--k3x9"), Some(ChangelogTarget::Fragment("changelog--k3x9".into())));
+        assert_eq!(
+            ChangelogTarget::parse("changelog--k3x9").unwrap().resolve(|n| format!("https://{n}.finite.place")),
+            "https://changelog--k3x9.finite.place"
+        );
+        let ext = ChangelogTarget::parse("https://changelog--k3x9.finite.place/").expect("https url");
+        assert_eq!(ext, ChangelogTarget::Url("https://changelog--k3x9.finite.place".into()));
+        assert_eq!(ChangelogTarget::parse("https://A.COM"), Some(ChangelogTarget::Url("https://a.com".into())));
+        for bad in [
+            "",
+            "http://changelog.example.com",
+            "javascript:alert(1)",
+            "https://user:pass@a.com",
+            "https://a.com?x=1",
+            "https://a.com#top",
+            "not a fragment",
+            "https://localhost",
+            "https://*.example.com",
+            "https://a.b,default-src",
+            "https://a.b:9999999",
+        ] {
+            assert!(!changelog_target_ok(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
     fn finalize_applies_acks_freshness_and_quiet_filter() {
         // Max-length access-request notice ID (`asked:<63>:<63>` = 133 bytes) is accepted.
         let max_asked = format!("asked:{}:{}", "a".repeat(63), "b".repeat(63));
@@ -271,33 +354,34 @@ mod tests {
             dismissible: true,
             at: Some(1_000),
         };
-        let owner1 = serde_json::to_vec(&NoticeList { notices: vec![keep] }).unwrap();
-        let owner2 = serde_json::to_vec(&NoticeList { notices: vec![quiet_dismissible] }).unwrap();
+        let owner1 = serde_json::to_vec(&NoticeList { notices: vec![keep], changelog: None }).unwrap();
+        let owner2 = serde_json::to_vec(&NoticeList { notices: vec![quiet_dismissible], changelog: None }).unwrap();
         let acks = vec![
             NoticeAck { id: "update:abc".into(), read_at: Some(50), dismissed_at: Some(60) },
             NoticeAck { id: "quiet:1".into(), read_at: Some(50), dismissed_at: Some(60) },
             NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None },
             NoticeAck { id: "quiet:expired".into(), read_at: Some(40), dismissed_at: Some(45) },
         ];
-        let done = finalize(&[&owner1, &owner2], &acks, true, "https://finite.chat", FreshSince::default()).unwrap();
+        let done = finalize(&[&owner1, &owner2], &acks, true, "https://finite.chat", Some("https://changelog--k3x9.finite.place".into()), FreshSince::default()).unwrap();
         assert_eq!(done.list.notices.len(), 1, "dismissible quiet notice removed; non-dismissible update kept");
         assert!(done.list.notices[0].read, "update marked read");
         assert_eq!(done.list.notices[0].actions[0].open.as_deref(), Some("https://finite.chat/settings#settings-billing"));
+        assert_eq!(done.list.changelog.as_deref(), Some("https://changelog--k3x9.finite.place"));
         // Only resolved read-only acks (`credit`) are marked stale, with exact observed `read_at`.
         assert_eq!(done.stale_acks, vec![StaleAck { id: "credit".to_string(), read_at: 40 }]);
 
         // FreshSince watermark durably suppresses older read_at on escalated/recurred credit or spending.
         let credit_notice = Notice { id: "credit".into(), kind: "credit".into(), level: NoticeLevel::Warn, title: "Read-only".into(), text: None, detail: None, until: None, actions: vec![], must_answer: false, image: None, field: None, agent: None, quiet: false, read: false, dismissible: false, at: None };
-        let owner_credit = serde_json::to_vec(&NoticeList { notices: vec![credit_notice] }).unwrap();
-        let fresh_unread = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None }], true, "https://finite.chat", FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
+        let owner_credit = serde_json::to_vec(&NoticeList { notices: vec![credit_notice], changelog: None }).unwrap();
+        let fresh_unread = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None }], true, "https://finite.chat", None, FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
         assert!(!fresh_unread.list.notices[0].read, "older read_at < credit_at arrives unread");
-        let fresh_read = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(100), dismissed_at: None }], true, "https://finite.chat", FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
+        let fresh_read = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(100), dismissed_at: None }], true, "https://finite.chat", None, FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
         assert!(fresh_read.list.notices[0].read, "newer read_at >= credit_at is read");
 
         // Older clients (e.g. iOS) that omit `?inbox=1` never receive quiet notices.
-        let legacy = finalize(&[&owner1, &owner2], &[], false, "https://finite.chat", FreshSince::default()).unwrap();
+        let legacy = finalize(&[&owner1, &owner2], &[], false, "https://finite.chat", None, FreshSince::default()).unwrap();
         assert_eq!(legacy.list.notices.len(), 1);
         assert_eq!(legacy.list.notices[0].id, "update:abc");
-        assert!(finalize(&[&owner1, br#"{"error":"deploying"}"#], &[], true, "https://finite.chat", FreshSince::default()).is_none());
+        assert!(finalize(&[&owner1, br#"{"error":"deploying"}"#], &[], true, "https://finite.chat", None, FreshSince::default()).is_none());
     }
 }

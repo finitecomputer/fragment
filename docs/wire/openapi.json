@@ -2401,6 +2401,14 @@
       "NoticeList": {
         "description": "`GET /api/notices`: the signer's notices, the most pressing first.",
         "properties": {
+          "changelog": {
+            "default": null,
+            "description": "The deployment's changelog fragment URL, when configured (`changelog_fragment`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "notices": {
             "items": {
               "$ref": "#/components/schemas/Notice"

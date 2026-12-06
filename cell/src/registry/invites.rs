@@ -341,7 +341,7 @@ impl RegistryCell {
         });
         // the requests for access to their fragments (asks.rs)
         let asked = self.asked_of(&b.person)?;
-        Ok(fragment_proto::notice::NoticeList { notices: seat.into_iter().chain(invites).chain(asked).collect() })
+        Ok(fragment_proto::notice::NoticeList { notices: seat.into_iter().chain(invites).chain(asked).collect(), changelog: None })
     }
 
     /// The email of `person`'s that `fragment`'s invite waits on for their

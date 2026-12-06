@@ -1122,7 +1122,7 @@ impl LedgerCell {
                 };
                 let credit_at = self.meta("credit_at").ok().flatten().and_then(|s| s.parse::<i64>().ok());
                 let spending_at = self.meta("spending_at").ok().flatten().and_then(|s| s.parse::<i64>().ok());
-                reply(LedgerNotices { notices: NoticeList { notices }, credit_at, spending_at })
+                reply(LedgerNotices { notices: NoticeList { notices, changelog: None }, credit_at, spending_at })
             }
             OrgStatus::PATH => {
                 let OrgStatus {} = decode(&body)?;

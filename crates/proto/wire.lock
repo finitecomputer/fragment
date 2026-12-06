@@ -111,6 +111,7 @@ bound NoticeAction.done default null
 bound NoticeAction.field default false
 bound NoticeAction.open default null
 bound NoticeAction.post default null
+bound NoticeList.changelog default null
 bound Offer.agent default null
 bound Offer.chat default null
 bound Offer.image default null
@@ -445,6 +446,7 @@ field NoticeAction.label required string
 field NoticeAction.open optional string|null
 field NoticeAction.post optional string|null
 field NoticeField.placeholder required string
+field NoticeList.changelog optional string|null
 field NoticeList.notices required array<Notice>
 field Offer.agent optional string|null
 field Offer.chat optional string|null
