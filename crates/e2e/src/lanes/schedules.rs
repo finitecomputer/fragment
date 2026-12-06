@@ -241,5 +241,51 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.click(&page, ".schedules-row")?;
     let opened = b.until(&page, &format!("!!document.querySelector('#stack .pane[data-key=\"app:{app}\"]')"), wait);
     s.ok("a row opens its fragment", opened, b.eval(&page, "[...document.querySelectorAll('#stack .pane')].map((p) => p.dataset.key)")?);
+
+    // The native Calendar's own page (FIN-1100 polish): an all-day event reads
+    // as its UTC day in any time zone, one press of Add makes one event, and
+    // × asks before it deletes. Screenshots at 1280 and 390, light and dark.
+    let in_two_days = day_ms + 2 * 86_400_000;
+    let all_day = api.signed(
+        &keys,
+        "POST",
+        &format!("/api/f/{native_cal}/ops/add"),
+        Some(&json!({ "id": "e2e-seed-allday", "input": { "calendar": "personal", "title": "Studio offsite", "start": in_two_days, "end": in_two_days + 86_400_000, "allDay": true } })),
+    )?;
+    let cal_page = b.open(&api.site_url(&native_cal, "__signin?return=/"))?;
+    b.viewport(&cal_page, 1280, 900, false)?;
+    let listed = b.until(&cal_page, "[...document.querySelectorAll('#events li')].some((li) => li.textContent.includes('Studio offsite'))", wait);
+    let utc_day = b.eval(
+        &cal_page,
+        &format!("(() => {{ const li = [...document.querySelectorAll('#events li')].find((l) => l.textContent.includes('Studio offsite')); const want = new Date({in_two_days}).toLocaleDateString([], {{ weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' }}); return {{ meta: li?.querySelector('.ev-meta')?.textContent ?? null, want, ok: li?.querySelector('.ev-meta')?.textContent === want + ' · All day' }}; }})()"),
+    )?;
+    s.ok("the Calendar page reads an all-day event as its own UTC day, not the local day before", all_day.status == 200 && listed && utc_day["ok"] == true, &utc_day);
+    for (scheme, name) in [("light", "calendar-page-1280-light.png"), ("dark", "calendar-page-1280-dark.png")] {
+        b.color_scheme(&cal_page, scheme)?;
+        b.screenshot(&cal_page, &shots.join(name))?;
+    }
+    b.viewport(&cal_page, 390, 844, true)?;
+    let page_fits = b.until(&cal_page, "document.documentElement.scrollWidth <= innerWidth", wait);
+    for (scheme, name) in [("light", "calendar-page-390-light.png"), ("dark", "calendar-page-390-dark.png")] {
+        b.color_scheme(&cal_page, scheme)?;
+        b.screenshot(&cal_page, &shots.join(name))?;
+    }
+    s.ok("the Calendar page fits a phone's width", page_fits, b.eval(&cal_page, "({ sw: document.documentElement.scrollWidth, iw: innerWidth })")?);
+    b.color_scheme(&cal_page, "light")?;
+    b.viewport(&cal_page, 1280, 900, false)?;
+    // two presses of Add before the first answers: one event
+    b.eval(&cal_page, "(() => { document.getElementById('title').value = 'Double press'; const f = document.getElementById('add'); f.requestSubmit(); f.requestSubmit(); return true; })()")?;
+    let added_once = b.until(&cal_page, "[...document.querySelectorAll('#events li')].some((li) => li.textContent.includes('Double press')) && !document.getElementById('add-btn').disabled", wait);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let count = b.eval(&cal_page, "[...document.querySelectorAll('#events li')].filter((li) => li.textContent.includes('Double press')).length")?;
+    s.ok("one press of Add makes one event: the button waits for its answer", added_once && count == json!(1), &count);
+    // × asks once, then deletes
+    let x_js = "[...document.querySelectorAll('#events li')].find((li) => li.textContent.includes('Double press'))?.querySelector('.x')";
+    b.eval(&cal_page, &format!("({x_js}).click()"))?;
+    let asked = b.eval(&cal_page, &format!("({{ still: !!({x_js}), says: ({x_js})?.textContent ?? null }})"))?;
+    b.eval(&cal_page, &format!("({x_js}).click()"))?;
+    let gone = b.until(&cal_page, &format!("!({x_js})"), wait);
+    s.ok("× on the Calendar page asks once (Delete), and only the second press deletes", asked["still"] == true && asked["says"] == "Delete" && gone, &asked);
+    b.close(cal_page)?;
     Ok(())
 }

@@ -61,6 +61,8 @@ import {
 export const READS_AT_ONCE = 4;
 // a routine's name: its text's first line, at most this many characters
 const NAME_MAX = 80;
+// a calendar source's own reason for not loading, as much as one line holds
+const ERROR_MAX = 200;
 const HOUR_PX = 48;
 const HISTORY_LIMIT = 200;
 const ASK_MAX_CHARS = 4000;
@@ -428,6 +430,8 @@ export function createSchedulesPage(page, h) {
         events: calendarSources.get(name)?.events ?? [],
         loadedRange: null,
         failed: false,
+        error: null,
+        parsed,
       };
       calendarSources.set(name, entry);
       render();
@@ -439,13 +443,35 @@ export function createSchedulesPage(page, h) {
       cur.events = normalizeEvents(name, evRes, cur.calendars);
       cur.loadedRange = { from: vis.from, to: vis.to };
       render();
-    } catch {
+    } catch (e) {
       if (mine !== visit) return;
       const existing = calendarSources.get(name);
-      if (existing) existing.failed = true;
-      else calendarSources.set(name, { fragment: name, ops: parsed.ops, calendars: [], capabilities: parsed.ops, events: [], loadedRange: null, failed: true });
+      if (existing) markSourceFailed(existing, e);
+      else calendarSources.set(name, markSourceFailed({ fragment: name, ops: parsed.ops, calendars: [], capabilities: parsed.ops, events: [], loadedRange: null, parsed }, e));
       render();
     }
+  }
+
+  // A source that did not answer says why (its own words: reconnect, 403, …),
+  // and shows none of an earlier range's events as if they were this one's.
+  function markSourceFailed(src, e) {
+    src.failed = true;
+    src.retrying = false;
+    const said = typeof e?.message === "string" ? e.message.trim() : "";
+    const flat = said.replace(/\s+/g, " ");
+    src.error = flat ? (flat.length > ERROR_MAX ? `${flat.slice(0, ERROR_MAX - 1).trimEnd()}…` : flat) : null;
+    src.events = [];
+    src.loadedRange = null;
+    return src;
+  }
+
+  function retrySource(name) {
+    const src = calendarSources.get(name);
+    if (!src || src.retrying) return;
+    src.retrying = true;
+    render();
+    if (src.calendars.length) refreshOneSourceEvents(name, visit, true);
+    else loadCalendarSource(name, src.parsed ?? { version: 1, ops: src.ops }, visit);
   }
 
   async function refreshOneSourceEvents(name, mine, force = false) {
@@ -462,8 +488,17 @@ export function createSchedulesPage(page, h) {
       cur.events = normalizeEvents(name, evRes, cur.calendars);
       cur.loadedRange = { from: vis.from, to: vis.to };
       cur.failed = false;
+      cur.error = null;
+      cur.retrying = false;
       render();
-    } catch {}
+    } catch (e) {
+      if (mine !== visit) return;
+      const cur = calendarSources.get(name);
+      if (cur) {
+        markSourceFailed(cur, e);
+        render();
+      }
+    }
   }
 
   async function refreshCalendarEvents(mine, force = false) {
@@ -599,7 +634,9 @@ export function createSchedulesPage(page, h) {
     if (ed.allDay) {
       const r = parseAllDayRange(ed.startDate, ed.endDate);
       if (!r) {
-        ed.error = "Choose valid start and end dates.";
+        ed.error = ed.startDate && ed.endDate && ed.endDate < ed.startDate
+          ? "End date must be on or after the start date."
+          : "Choose valid start and end dates.";
         render();
         return;
       }
@@ -646,7 +683,7 @@ export function createSchedulesPage(page, h) {
         };
         await h.api("POST", `${at}/ops/change`, { id: opId("chg"), input });
       }
-      openEditor = null;
+      if (openEditor === ed) openEditor = null;
       await refreshOneSourceEvents(source, visit, true);
       render();
     } catch (e) {
@@ -1304,7 +1341,7 @@ export function createSchedulesPage(page, h) {
       lbl.append(cb, el("span", "schedules-rail-name", src.name));
       calGroup.append(lbl);
     }
-    if (!hasWritable) {
+    if (!hasWritable && sourcesDiscovered) {
       const addCalBtn = el("button", "schedules-rail-add", creatingCalendar ? "Creating calendar…" : "+ Personal calendar");
       addCalBtn.type = "button";
       addCalBtn.disabled = creatingCalendar;
@@ -1359,11 +1396,18 @@ export function createSchedulesPage(page, h) {
   }
 
   function renderEventEditorPopover(ed) {
-    parts.popover.hidden = false;
     const cals = ed.mode === "edit"
       ? (calendarSources.get(ed.event.source)?.calendars.filter((c) => c.canUpdate) ?? [])
       : creatableCalendars();
     const chosenCal = cals.find((c) => c.key === ed.calKey) ?? cals[0];
+    // The minute tick and every source that answers render the page again:
+    // an editor already drawn for the same state keeps its fields, focus and
+    // caret (every field writes through to `ed` as it is typed).
+    const shape = editorShape(ed, cals);
+    if (parts.popover._editor === ed && parts.popover._shape === shape && !parts.popover.hidden) return;
+    parts.popover._editor = ed;
+    parts.popover._shape = shape;
+    parts.popover.hidden = false;
     setStyle(parts.popover, "--c", chosenCal?.color ?? "#80afe9");
 
     const head = el("div", "schedules-pop-head");
@@ -1437,7 +1481,12 @@ export function createSchedulesPage(page, h) {
       startIn.oninput = () => { ed.startDT = startIn.value; };
       endIn.oninput = () => { ed.endDT = endIn.value; };
     }
-    timeRow.append(startIn, endIn);
+    const field = (text, input) => {
+      const lbl = el("label", "schedules-ev-field");
+      lbl.append(el("span", null, text), input);
+      return lbl;
+    };
+    timeRow.append(field("Start", startIn), field("End", endIn));
     form.append(timeRow);
 
     const locIn = el("input", "schedules-ev-input");
@@ -1546,11 +1595,17 @@ export function createSchedulesPage(page, h) {
     parts.popover.replaceChildren(...nodes);
   }
 
+  // What an editor's fields are drawn from; a change redraws it.
+  function editorShape(ed, cals) {
+    return JSON.stringify([ed.mode, ed.calKey, !!ed.allDay, !!ed.busy, ed.error ?? "", cals.map((c) => c.key)]);
+  }
+
   function renderPopover(rows) {
     if (openEditor) {
       renderEventEditorPopover(openEditor);
       return;
     }
+    parts.popover._editor = null;
 
     if (openEventKey) {
       const ev = allEvents().find((e) => e.key === openEventKey);
@@ -2201,6 +2256,29 @@ export function createSchedulesPage(page, h) {
     return wrap;
   }
 
+  // One line per calendar source that did not load, above the grid: its
+  // reason in its own words and a Retry (the rail, closed on a phone, is not
+  // where a failure can hide).
+  function sourceBanners() {
+    const out = [];
+    for (const src of calendarSources.values()) {
+      if (!src.failed) continue;
+      const banner = el("div", "schedules-src-banner");
+      banner.dataset.source = src.fragment;
+      setAttr(banner, "role", "status");
+      const text = el("span", "schedules-src-banner-text");
+      text.append(h.named(el("b"), src.fragment, (t) => `${t} did not load`));
+      if (src.error) text.append(el("span", null, ` · ${src.error}`));
+      const retry = el("button", "schedules-act", src.retrying ? "Retrying…" : "Retry");
+      retry.type = "button";
+      retry.disabled = !!src.retrying;
+      retry.onclick = () => retrySource(src.fragment);
+      banner.append(text, retry);
+      out.push(banner);
+    }
+    return out;
+  }
+
   function renderCalendar(rows) {
     parts.rangeEl.textContent = rangeHeading();
     parts.tzEl.textContent = localTimeZoneLabel(nowFn());
@@ -2247,7 +2325,7 @@ export function createSchedulesPage(page, h) {
       }
     }
     const body = view === "month" ? renderMonthView(vis, visibleItems, visEvents) : renderDaysView(vis, visibleItems, visEvents);
-    parts.calMain.replaceChildren(body);
+    parts.calMain.replaceChildren(...sourceBanners(), body);
     // Apply scrollTop AFTER mounting into DOM so browsers don't clamp it to 0 (S11).
     const mountedScroll = parts.calMain.querySelector?.(".schedules-grid-scroll");
     if (mountedScroll && typeof mountedScroll.scrollTop === "number" && typeof body._scrollTarget === "number") {
