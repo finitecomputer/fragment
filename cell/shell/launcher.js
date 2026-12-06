@@ -66,12 +66,20 @@ const PILL_SLIDE_MS = 300;
 const pillEase = (t) => 1 - (1 - t) ** 3;
 
 // What the knowledge question asks: the person's brains and Session Archive
-// (not ones they archived), as `fragment search --all` asks them, in their
-// list's order, KNOWLEDGE_IN_MAX at most.
-export const knowledgeIn = (fragments) => fragments.filter((f) => (f.kind === "brain" || f.kind === "sessions") && !f.archived).map((f) => f.name).slice(0, KNOWLEDGE_IN_MAX);
+// (not ones they archived) in their list's order, followed by their most
+// recently active chats (FIN-1116), KNOWLEDGE_IN_MAX at most.
+export function knowledgeIn(fragments) {
+  const primary = fragments.filter((f) => (f.kind === "brain" || f.kind === "sessions") && !f.archived).map((f) => f.name);
+  const chats = fragments
+    .filter((f) => f.kind === "chat" && !f.archived)
+    .sort((a, b) => (b.previewAt ?? 0) - (a.previewAt ?? 0))
+    .map((f) => f.name);
+  return [...primary, ...chats].slice(0, KNOWLEDGE_IN_MAX);
+}
 // What a knowledge answer says (`POST /api/search`'s `FoundAcross`): its
 // hits, a page's (a fragment's source: a brain's page, an imported
-// conversation) best alone, the first the merge ranked, with how many more
+// conversation, or a live chat's bucketed `chat/*` exchanges folded per chat)
+// best alone, the first the merge ranked, with how many more
 // of its sections matched (`more`), `shown` of them; the fragments it could
 // not search, which Knowledge names (Alex on #885): one whose `state` is
 // `failed` (its index did not answer, or refused), though the answer itself
@@ -81,7 +89,8 @@ export const knowledgeIn = (fragments) => fragments.filter((f) => (f.kind === "b
 export function knownOf(answer, shown = KNOWLEDGE_SHOWN) {
   const pages = new Map();
   for (const hit of answer?.results ?? []) {
-    const page = JSON.stringify([hit.fragment, hit.source]);
+    const key = typeof hit.source === "string" && hit.source.startsWith("chat/") ? [hit.fragment, "chat"] : [hit.fragment, hit.source];
+    const page = JSON.stringify(key);
     if (pages.has(page)) pages.get(page).more++;
     else pages.set(page, { ...hit, more: 0 });
   }
@@ -94,13 +103,14 @@ export function knownOf(answer, shown = KNOWLEDGE_SHOWN) {
 }
 // Where a knowledge hit opens: a Session Archive's conversation in the
 // middle column, read-only (`/?s=<key>`, session-archive.js; its list when
-// the source is no conversation of it); any other fragment's page (a
-// brain's) in the desktop, at that page (its viewer's hash route).
+// the source is no conversation of it); a live chat in the middle column;
+// any other fragment's page (a brain's) in the desktop, at that page.
 export function knownAt(hit, kind) {
   if (kind === "sessions") {
     const key = hit.source.match(/^sessions\/(.+)\.json$/)?.[1];
     return { chat: key ? `/?s=${encodeURIComponent(key)}` : "/" };
   }
+  if (kind === "chat") return { chat: "/" };
   return { app: `/#/${encodeURIComponent(hit.source)}` };
 }
 
@@ -185,8 +195,10 @@ export function createLauncher(shell) {
   // column, read-only (`/?s=<key>`, session-archive.js).
   function openKnown(hit) {
     closeSearch();
-    const at = knownAt(hit, byName(hit.fragment)?.kind);
-    if (at.chat) { openChat(hit.fragment, true, at.chat); prewake(); }
+    const kind = byName(hit.fragment)?.kind;
+    const at = knownAt(hit, kind);
+    if (kind === "chat") { openChat(hit.fragment); prewake(); }
+    else if (at.chat) { openChat(hit.fragment, true, at.chat); prewake(); }
     else openApp(hit.fragment, at.app);
     leaveSidebar();
   }
@@ -195,16 +207,20 @@ export function createLauncher(shell) {
     row.type = "button";
     row.dataset.fragment = hit.fragment;
     row.dataset.source = hit.source;
+    const kind = byName(hit.fragment)?.kind;
+    const chat = kind === "chat";
+    const sessions = kind === "sessions";
     const text = el("span", "agent-copy");
-    text.append(el("span", "label", hit.heading && hit.heading !== hit.title ? `${hit.title} › ${hit.heading}` : hit.title || hit.source));
+    const label = chat ? chatTitle(hit.fragment) : hit.heading && hit.heading !== hit.title ? `${hit.title} › ${hit.heading}` : hit.title || hit.source;
+    text.append(el("span", "label", label));
     // an imported conversation's words said for a person: You, and its agent by name
-    const sessions = byName(hit.fragment)?.kind === "sessions";
     const key = sessions ? hit.source.match(/^sessions\/(.+)\.json$/)?.[1] : null;
     const snippet = key ? speakers(hit.snippet, shell.sessionAgent?.(key)) : hit.snippet;
     if (snippet) text.append(el("span", "agent-preview", snippet));
     // its other sections that matched, folded into this one (`knownOf`)
-    if (hit.more) text.append(el("span", "search-known-more", `+${hit.more} more ${sessions ? "in this chat" : "on this page"}`));
-    row.append(iconOf(hit.fragment), text, el("span", "meta", titleOf(hit.fragment)));
+    if (hit.more) text.append(el("span", "search-known-more", `+${hit.more} more ${sessions || chat ? "in this chat" : "on this page"}`));
+    const meta = chat ? (hit.at ? when(hit.at) : "Chat") : titleOf(hit.fragment);
+    row.append(chat ? mark(hit.fragment, "small") : iconOf(hit.fragment), text, el("span", "meta", meta));
     row.onclick = () => openKnown(hit);
     return row;
   }
@@ -284,8 +300,9 @@ export function createLauncher(shell) {
     const failed = known?.failed ? `Not searched: ${known.failed}` : unsearched.length ? `Not searched: ${unsearched.map((u) => titleOf(u.name)).join(", ")}` : "";
     const note = failed && el("p", "search-known-failed", failed);
     if (note && unsearched.length) note.title = unsearched.map((u) => `${titleOf(u.name)}: ${u.message}`).join("\n");
-    // what holds no index yet (a brain before its pages are), named quietly
-    const unindexed = (known?.unindexed ?? []).map(titleOf);
+    // what holds no index yet (a brain or archive before its pages are), named quietly;
+    // brand-new or empty chats naturally hold no index yet and stay quiet
+    const unindexed = (known?.unindexed ?? []).filter((name) => byName(name)?.kind !== "chat").map(titleOf);
     const waits = unindexed.length > 0 && el("p", "search-known-failed", `Not indexed yet: ${unindexed.slice(0, UNINDEXED_NAMED).join(", ")}${unindexed.length > UNINDEXED_NAMED ? ` and ${unindexed.length - UNINDEXED_NAMED} more` : ""}`);
     const notes = [note, waits].filter(Boolean);
     const rows = hits.length || notes.length ? [el("h3", null, "Knowledge"), ...hits.map(knownRow), ...notes] : [];
