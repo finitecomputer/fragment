@@ -8,7 +8,8 @@
 //! map of their displays, `lease` who drives one; `simplex` an agent's link
 //! to its owner's SimpleX app (groundwork: nothing runs it yet); `transfer`
 //! a file's bytes, streamed, through a bounded `scratch` folder; `moving`
-//! a computer's move onto a disk.
+//! a computer's move onto a disk; `hosts` the platform's names, pinned in
+//! `/etc/hosts` at each start.
 
 pub mod answer;
 pub mod api;
@@ -17,6 +18,7 @@ pub mod disk;
 pub mod driver;
 pub mod engine;
 pub mod history;
+pub mod hosts;
 pub mod lease;
 pub mod limits;
 pub mod load;

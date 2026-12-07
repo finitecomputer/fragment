@@ -217,6 +217,15 @@ struct Doors {
 
 /// The SimpleX door's container class in cell/wrangler.jsonc.
 const DOOR_CLASS: &str = "SimplexDoor";
+/// The address Cloudflare's container network answers every intercepted
+/// name with (measured on preview, 2026-12-04: `11.9.0.1`; AAAA
+/// `fd00::119:1`), where its intercepts take a request by its Host or TLS
+/// server name, at that address or any other: a computer's guest pins the
+/// platform's names to it (`FRAGMENT_COMPUTER_PIN`; docs/computers.md,
+/// "The platform's names"), so none of their lookups asks public DNS,
+/// which that network asks first (FIN-1065). Each guest checks it against
+/// the network's own answer, and pins that one instead if it differs.
+const CLOUDFLARE_PIN: &str = "11.9.0.1";
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1688,6 +1697,7 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     }
     if let Some(computers) = &d.computers {
         v.insert("FRAGMENT_COMPUTER_IMAGE".into(), json!(computers.default_image));
+        v.insert("FRAGMENT_COMPUTER_PIN".into(), json!(CLOUDFLARE_PIN));
         if let Some(ms) = computers.unsaved_max_ms {
             v.insert("FRAGMENT_COMPUTER_UNSAVED_MAX_MS".into(), json!(ms.to_string()));
         }
@@ -2936,6 +2946,7 @@ mod tests {
         assert_eq!(images["next"]["dockerfile"], json!(devstack::repo_root().join("images/hermes/Dockerfile")));
         assert_eq!(images["next"]["build_context"], json!(devstack::repo_root().join(".")));
         assert_eq!(cell["vars"]["FRAGMENT_COMPUTER_IMAGE"], "hermes", "new computers start on stable");
+        assert_eq!(cell["vars"]["FRAGMENT_COMPUTER_PIN"], "11.9.0.1", "its computers pin the platform's names to Cloudflare's address for them");
         assert!(cell["vars"].get("FRAGMENT_COMPUTER_DISKS").is_none(), "no disks unless named");
         // new computers of an image named go on disks; a name not among
         // its images is refused
