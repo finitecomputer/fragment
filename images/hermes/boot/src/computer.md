@@ -80,7 +80,10 @@ an app with a cron trigger and a job.
 
 A routine may end with exactly `[SILENT]` when there is nothing to tell:
 nothing is posted. Say so in its text ("…; if nothing changed, answer
-exactly [SILENT]").
+exactly [SILENT]"). To watch a webpage for changes without waking your
+computer on a polling cron when nothing changed, load
+`web-monitoring-finite` (keep plain time-based reminders on
+`fragment schedule`).
 
 ## Your name and picture
 

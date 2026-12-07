@@ -296,6 +296,12 @@ mod tests {
         // GitHub's published example (docs.github.com, "Validating webhook deliveries")
         assert_eq!(sig, "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17");
         assert_eq!(d.check(b"It's a Secret to Everybody", &headers(&[("x-hub-signature-256", &sig)]), b"Hello, World!", 0), Ok(()));
+        // Firecrawl's webhook signature uses the same raw-body sha256= HMAC shape (FIN-1130)
+        let fc = HmacDecl::read(&json!({ "secret": "FIRECRAWL_WEBHOOK_SECRET", "header": "x-firecrawl-signature", "prefix": "sha256=", "signed": "{body}" })).unwrap();
+        let fc_body = br#"{"type":"monitor.page","changeStatus":"changed"}"#;
+        let fc_sig = fc.sign(b"fc_whsec_test", &headers(&[]), fc_body).unwrap();
+        assert_eq!(fc.check(b"fc_whsec_test", &headers(&[("x-firecrawl-signature", &fc_sig)]), fc_body, 0), Ok(()));
+        assert_eq!(fc.check(b"fc_whsec_test", &headers(&[("x-firecrawl-signature", &fc_sig)]), br#"{"type":"monitor.page","changeStatus":"same"}"#, 0), Err(Refused::Mismatch));
     }
 
     /// Goal: `inbox.hmac` reads only its own keys, each of its shape, and
