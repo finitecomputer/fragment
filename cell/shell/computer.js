@@ -365,6 +365,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       input?.focus();
       return;
     }
+    const fromDock = dockedId === n.id ? dockedFrame : null;
     pending.set(n.id, answerKey(a));
     failed.delete(n.id);
     renderComputer();
@@ -380,8 +381,11 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // as a change told this page: only the cards whose rows it touched read again
     // its main answer, taken, from the docked card: said there a moment, in
     // the server's words (`done`), as the read after it takes the card away
-    // (a read that still has it, or another card, says nothing of it)
-    if (dockedId === n.id && !failed.has(n.id) && a === (n.actions ?? [])[0]) doneSaid = { id: n.id, said: a.done ?? "Done" };
+    // (kept across a brief frame resize while POST is out; the DONE_MS expiry
+    // clock starts only if the confirmation is waiting for dock space)
+    if (fromDock && !failed.has(n.id) && a === (n.actions ?? [])[0]) {
+      doneSaid = { id: n.id, frame: fromDock, said: a.done ?? "Done", deferredAt: null };
+    }
     await load(true).catch(() => {});
     pending.delete(n.id);
     if (focusedNotice() === n.id && !failed.has(n.id) && !(notices() ?? []).some((x) => x.id === n.id)) {
@@ -485,15 +489,26 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     if (bottom < 0 || bottom + DOCK_GAP >= f.height) return null;
     return { f, left, width, bottom, avail: f.height - bottom - DOCK_GAP };
   }
+  function liveDone(d) {
+    if (!doneSaid) return null;
+    if (!d || d.frame !== doneSaid.frame || (doneSaid.deferredAt !== null && now() - doneSaid.deferredAt > DONE_MS)) {
+      doneSaid = null;
+      return null;
+    }
+    return doneSaid;
+  }
   function dockedOf(told) {
     const d = dock();
+    const pendingDone = liveDone(d);
     if (!dockRoom(d)) return null;
     // a card whose answer is still in flight, or whose confirmation is
-    // showing, holds its slot in this chat until it finishes; another ask
-    // for the same agent waits in the band until then
-    const holding = dockedFrame === d.frame && (doneShowing || (dockedId !== null && (pending.has(dockedId) || doneSaid?.id === dockedId)));
+    // showing (or waiting for its chat's room after a resize), holds its slot
+    // in this chat until it finishes; another ask for the same agent waits in
+    // the band until then
+    const holding = (dockedFrame === d.frame && (doneShowing || (dockedId !== null && pending.has(dockedId)))) || pendingDone !== null;
     if (holding) {
-      return dockedId !== null ? (told.find((n) => n.id === dockedId && n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null) : null;
+      const keepId = dockedId ?? pendingDone?.id ?? null;
+      return keepId !== null ? (told.find((n) => n.id === keepId && n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null) : null;
     }
     return told.find((n) => n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null;
   }
@@ -513,7 +528,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     if (!box || !d) return;
     const room = dockRoom(d);
     if (box.hidden) {
-      if (room && dockedOf(notices() ?? [])) renderComputer();
+      const pendingDone = liveDone(d);
+      if (room && (dockedOf(notices() ?? []) || (pendingDone && !pending.has(pendingDone.id)))) renderComputer();
       return;
     }
     if (!room || Math.ceil(box.offsetHeight) > room.avail) {
@@ -590,6 +606,30 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     card.append(actions);
     return card;
   }
+  function showDone(box, room, said) {
+    const done = el("div", "ask-done");
+    const ok = el("span", "ask-ok");
+    ok.append(icon("check"));
+    done.append(ok, el("span", null, said));
+    box.replaceChildren(done);
+    box.hidden = false;
+    positionDock(box, room);
+    if (Math.ceil(box.offsetHeight) > room.avail) {
+      clearDock();
+      return false;
+    }
+    doneShowing = true;
+    sayDockHeight();
+    doneTimer = timers.setTimeout(() => {
+      done.classList.add("leaving");
+      leaveTimer = timers.setTimeout(() => {
+        doneShowing = false;
+        doneTimer = leaveTimer = null;
+        renderComputer();
+      }, LEAVE_MS);
+    }, DONE_MS);
+    return true;
+  }
   function drawDock(n) {
     const box = dockBox();
     if (!box) return null;
@@ -599,6 +639,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     }
     const d = dock();
     const room = dockRoom(d);
+    const pendingDone = liveDone(d);
     if (n) {
       const beforeCount = counting.length;
       const card = askCard(n);
@@ -612,7 +653,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         // leave it for the band instead of letting it clip
         counting.length = beforeCount;
         dockedId = null;
-        doneSaid = null;
+        if (!pendingDone || pendingDone.id !== n.id) doneSaid = null;
         clearDock();
         return null;
       }
@@ -638,33 +679,14 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       }
       const was = dockedId;
       dockedId = null;
-      if (doneSaid?.id === was && room && d.frame === dockedFrame) {
+      if (pendingDone?.id === was && room && d.frame === dockedFrame) {
         // answered here: a line says so, then goes, letting any next ask
         // waiting in the band rise into its place
-        const done = el("div", "ask-done");
-        const ok = el("span", "ask-ok");
-        ok.append(icon("check"));
-        done.append(ok, el("span", null, doneSaid.said));
         doneSaid = null;
-        box.replaceChildren(done);
-        box.hidden = false;
-        positionDock(box, room);
-        if (Math.ceil(box.offsetHeight) > room.avail) {
-          clearDock();
-          return null;
-        }
-        doneShowing = true;
-        sayDockHeight();
-        doneTimer = timers.setTimeout(() => {
-          done.classList.add("leaving");
-          leaveTimer = timers.setTimeout(() => {
-            doneShowing = false;
-            doneTimer = leaveTimer = null;
-            renderComputer();
-          }, LEAVE_MS);
-        }, DONE_MS);
+        showDone(box, room, pendingDone.said);
       } else {
-        doneSaid = null;
+        if (pendingDone?.id !== was || d?.frame !== pendingDone.frame) doneSaid = null;
+        else if (!pending.has(pendingDone.id)) pendingDone.deferredAt ??= now();
         if (room && d.frame === dockedFrame) {
           // gone otherwise (declined, expired, answered elsewhere): it folds away
           box.firstElementChild?.classList.add("leaving");
@@ -675,6 +697,16 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         }
       }
       return null;
+    }
+    // saved from the dock, then briefly hidden by a frame resize while POST
+    // was in flight: show the confirmation once this chat's room fits again
+    if (pendingDone && !pending.has(pendingDone.id)) {
+      if (room) {
+        doneSaid = null;
+        showDone(box, room, pendingDone.said);
+        return null;
+      }
+      pendingDone.deferredAt ??= now();
     }
     // nothing to show, and nothing leaving (or the chat a confirmation was
     // drawn over closed / no longer fits): none there, and its room closed
