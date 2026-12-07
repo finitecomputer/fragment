@@ -157,6 +157,19 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
             text: Some(if *room == 0 { "It may not start again until there is room. Ask your agent to move big files to storage." } else { "Ask your agent to move big files to storage." }.into()),
             ..notice("disk_filling".into(), "disk_filling", NoticeLevel::Warn, if *room == 0 { "Your computer is full".into() } else { format!("Your computer is almost full ({} left)", size(*room)) })
         },
+        // Paul, 2026-12-05 (FIN-1108): show the owner first, as a trial's end
+        // is told; nothing of it is logged naming the computer
+        ComputerNotice::Unreached { dns_since: Some(since), .. } => Notice {
+            text: Some(format!("For {}, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work.", span(f.now_ms.saturating_sub(*since)))),
+            ..notice("unreached:dns".into(), "unreached", NoticeLevel::Warn, "Your computer can't look up web addresses".into())
+        },
+        ComputerNotice::Unreached { from, to, .. } => {
+            let (from, to) = (from.unwrap_or(f.now_ms), to.unwrap_or(f.now_ms));
+            Notice {
+                text: Some(format!("For {}, ending {} ago, your agents couldn't reach Finite, so they may have missed messages then. It's back now.", span(to.saturating_sub(from)), span(f.now_ms.saturating_sub(to)))),
+                ..notice(format!("unreached:{to}"), "unreached", NoticeLevel::Info, "Your computer couldn't reach Finite".into())
+            }
+        }
     }
 }
 
@@ -278,6 +291,21 @@ mod tests {
         assert_eq!(full.text.as_deref(), Some("It may not start again until there is room. Ask your agent to move big files to storage."));
     }
 
+    /// Goal (FIN-1108): its owner is told, in plain words, that public DNS
+    /// isn't answering where it runs (a warning: true while it lasts), and
+    /// of a long run its agents couldn't reach Finite (an info, after it).
+    #[test]
+    fn an_unreached_computer_is_told_in_plain_words() {
+        let f = facts();
+        let dns = &said(&[ComputerNotice::Unreached { dns_since: Some(f.now_ms - 12 * MIN), from: None, to: None }], &f)[0];
+        assert_eq!((dns.level, dns.title.as_str(), dns.id.as_str()), (NoticeLevel::Warn, "Your computer can't look up web addresses", "unreached:dns"));
+        assert_eq!(dns.text.as_deref(), Some("For 12 minutes, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work."));
+        assert!(dns.actions.is_empty() && dns.detail.is_none(), "nothing to press, and nothing of the platform's");
+        let run = &said(&[ComputerNotice::Unreached { dns_since: None, from: Some(f.now_ms - 90 * MIN), to: Some(f.now_ms - 41 * MIN) }], &f)[0];
+        assert_eq!((run.level, run.title.as_str()), (NoticeLevel::Info, "Your computer couldn't reach Finite"));
+        assert_eq!(run.text.as_deref(), Some("For 49 minutes, ending 41 minutes ago, your agents couldn't reach Finite, so they may have missed messages then. It's back now."));
+    }
+
     /// Goal: a client keys its rows by id: unique among one computer's
     /// notices, the same across reads while each tells the same thing.
     #[test]
@@ -287,6 +315,8 @@ mod tests {
             ComputerNotice::Update { version: "0123456789ab".into(), room_first: false },
             ComputerNotice::Update { version: "0123456789ab".into(), room_first: true },
             ComputerNotice::DiskFilling { total: 2, free: 1, room: 0 },
+            ComputerNotice::Unreached { dns_since: Some(1), from: None, to: None },
+            ComputerNotice::Unreached { dns_since: None, from: Some(1), to: Some(2) },
         ];
         let ids: Vec<String> = said(&told, &facts()).into_iter().map(|n| n.id).collect();
         let unique: std::collections::BTreeSet<&String> = ids.iter().collect();

@@ -602,7 +602,7 @@ pub fn signin(s: &mut Suite, api: &Api) -> Result<()> {
             && theirs.body["fragments"].as_array().is_some_and(|f| f.is_empty())
             && script.text.contains("Build with Claude Code or Codex")
             && script.text.contains("/llms.txt and help me build: ")
-            && script.text.contains("releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz")
+            && script.text.contains("/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin")
             && script.text.contains("fragment login --host ${location.origin}")
             && script.text.contains("fragment skill > ~/.claude/skills/fragment/SKILL.md"),
         format!("{settings} / {theirs}"),
