@@ -168,7 +168,46 @@ pub fn delegation(s: &mut Suite, api: &Api) -> Result<()> {
     sharing(s, api)?;
     own_membership(s, api)?;
     mandates(s, api)?;
-    carried_asks(s, api)
+    carried_asks(s, api)?;
+    agent_list_order(s, api)
+}
+
+/// Goal (FIN-1133): an agent's `GET /api/fragments` lists chats ahead of
+/// non-chat fragments and newest chats (by incarnation / creation time) first,
+/// while a person's `GET /api/fragments` stays alphabetical.
+fn agent_list_order(s: &mut Suite, api: &Api) -> Result<()> {
+    let alice = api.person()?;
+    let (bot, bot_id) = agent_of(api, &alice)?;
+    let make = |label: &str, template: &str| -> Result<String> {
+        let r = api.signed(&alice, "POST", "/api/fragments", Some(&json!({ "label": s.name(label), "template": template })))?;
+        anyhow::ensure!(r.status == 200 || r.status == 201, "create {label} ({template}): {r}");
+        let name = r.body["name"].as_str().unwrap_or("").to_string();
+        anyhow::ensure!(!name.is_empty(), "create {label} returned no name: {r}");
+        let shared = api.share(&name, &bot_id, "editor")?;
+        anyhow::ensure!(shared.status == 200, "share {name} with agent: {shared}");
+        Ok(name)
+    };
+    let app = make("a-app", "todo")?;
+    std::thread::sleep(Duration::from_millis(20));
+    let old_chat = make("a-old-chat", "chat")?;
+    std::thread::sleep(Duration::from_millis(20));
+    let new_chat = make("z-new-chat", "chat")?;
+
+    let names = |who: &Keys| -> Result<Vec<String>> {
+        let r = api.signed(who, "GET", "/api/fragments", None)?;
+        anyhow::ensure!(r.status == 200, "GET /api/fragments: {r}");
+        Ok(r.body["fragments"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(String::from)).collect())
+    };
+    let bot_names = names(&bot)?;
+    let alice_names = names(&alice)?;
+    let want_bot = vec![new_chat.clone(), old_chat.clone(), app.clone()];
+    let want_alice = vec![app, old_chat, new_chat];
+    s.ok(
+        "an agent's GET /api/fragments orders chats before apps and newest chats first, while a person's stays alphabetical",
+        bot_names == want_bot && alice_names == want_alice,
+        json!({ "bot": bot_names, "wantBot": want_bot, "alice": alice_names, "wantAlice": want_alice }),
+    );
+    Ok(())
 }
 
 /// Goal: proof of who asked (FIN-615, FIN-720; docs/api.md, "Who asked:
