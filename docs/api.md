@@ -2685,7 +2685,7 @@ in place. Their pages are told when notices change (`watch`'s `changed`).
 
 | method & path | who | answer |
 | --- | --- | --- |
-| `GET /api/notices[?field=1][&inbox=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice]}`: their ledger's (their agents stopped for want of credit), their Vault's, their computer's (none while they have none), then the registry's (their seat, their invites, then the requests for access to their fragments), then the move's offers; `inbox=1` includes `quiet: true` notices so legacy clients without an inbox never show them in the top band |
+| `GET /api/notices[?field=1][&inbox=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice]}`: their ledger's (out of credit, and with `inbox=1` a quiet 20% low-credit warning), their Vault's, their computer's (none while they have none), then the registry's (their seat, their invites, then the requests for access to their fragments), then the move's offers; `inbox=1` includes `quiet: true` notices so legacy clients without an inbox never show them in the top band |
 | `POST /api/notices/read` | a person (an agent 403) | `MarkNoticesRead {ids}` (at most 100) → `{ok: true}`; records `read_at` in `PrincipalCell` and notifies open tabs |
 | `POST /api/notices/dismiss` | a person (an agent 403) | `DismissNotice {id}` → `{ok: true}`; records `dismissed_at` in `PrincipalCell` (hides `dismissible: true` notices) and notifies open tabs |
 
