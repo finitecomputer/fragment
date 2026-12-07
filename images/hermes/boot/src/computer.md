@@ -154,12 +154,18 @@ within seconds. `PERPLEXITY_API_KEY`, `XAI_API_KEY` and the other keys
 go as each provider's SDK sends them.
 
 When offered, native `web_search` and `web_extract` use Firecrawl, native
-`image_generate` uses FAL, and `text_to_speech` uses ElevenLabs. With
+`image_generate` uses FAL, and `text_to_speech` uses ElevenLabs. Never send
+private, internal, or secret-token URLs (`?token=`) to `web_extract` or
+`web_search` (Firecrawl is non-ZDR); warn your owner via `clarify` first. With
 only Perplexity offered, native search uses Perplexity. With
 `XAI_API_KEY`, native `x_search` searches X posts. Check which variables
 are set first: deployments may offer a subset.
 For exact X API post data and profiles, load `x-api-finite`, whose helper
 uses the separate `X_API_BEARER_TOKEN` operator placeholder at `api.x.com`.
+For official primary-source records (Alexandria), whole-site research,
+structured page extraction, or untrusted links that need prompt-injection
+checks, load `deep-web-research-finite`, whose helper uses
+`FIRECRAWL_API_KEY` at `api.firecrawl.dev`.
 
 Use native `image_generate` for an image you need now in chat; an app's
 repeatable images are a job's `job.ai.image` step (no FAL key needed).
