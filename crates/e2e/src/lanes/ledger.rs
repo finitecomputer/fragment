@@ -638,6 +638,9 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         .into_iter()
         .flatten()
         .any(|a| a["label"] == "Billing" && a["open"].as_str().is_some_and(|u| u.ends_with("/settings#settings-billing")));
+    // each read answered with its list: an error has none, and would pass
+    // an absence check by saying nothing
+    let listed = |r: &crate::api::Reply| r.status == 200 && r.body["notices"].is_array();
     command(&owner_id, "grant", json!({ "id": "g-low-clear", "micros": included / 2, "by": op_id, "why": "above 20% again" }))?;
     let inbox_after_topup = api.signed(&owner, "GET", "/api/notices?field=1&inbox=1", None)?;
     let cleared_after_topup = !inbox_after_topup.body["notices"]
@@ -654,9 +657,12 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
             && low_hit["dismissible"] == true
             && !low_hit["read"].as_bool().unwrap_or(false)
             && low_billing_ok
+            && listed(&inbox_low)
+            && listed(&legacy_low)
             && !legacy_saw_low
+            && listed(&inbox_after_topup)
             && cleared_after_topup,
-        json!({ "low_hit": low_hit, "legacy_saw_low": legacy_saw_low, "after_topup": inbox_after_topup.body }),
+        json!({ "low_hit": low_hit, "legacy_saw_low": legacy_saw_low, "statuses": [inbox_low.status, legacy_low.status, inbox_after_topup.status], "after_topup": inbox_after_topup.body }),
     );
 
     // ---- zero credit: agents and AI steps stop; fragments keep taking writes
