@@ -566,18 +566,22 @@ only to itself.
 ### The hold
 
 A handshake before every save. The DO removes `/run/computer/held`,
-touches `/run/computer/hold`, and waits up to `HOLD_WAIT_MS` (20 s) for
-the guest to touch `/run/computer/held`: its answer that it claims
-nothing now (no claim in flight, none new while the hold exists) and has
-copied what a hot copy would tear. Then the DO saves. An awake save lets
-go (it removes the files) once its home's record is taken, the rest of
-`/data` with the copies in it, and takes its work's while its guest
-works: the hold never made the work whole (what the guest already claimed
-writes to it during any save, and nothing in it is copied under the
-hold). A sleep keeps the hold until its container is gone. A guest that
-never answers is saved anyway, the save recorded as not `held`. What the
-guest already claimed may run on. A fresh container never has the files:
-the DO removes them from one started from a snapshot.
+touches `/run/computer/hold` and `/run/computer/saving`, and waits up to
+`HOLD_WAIT_MS` (20 s) for the guest to touch `/run/computer/held`: its
+answer that it claims nothing now (no claim in flight, none new while the
+hold exists) and has copied what a hot copy would tear. Then the DO
+saves. An awake save lets go of the hold (it removes `hold`, `held`, and
+`unheld`) once its home's record is taken, the rest of `/data` with the
+copies in it, and takes its work's while its guest works: the hold never
+made the work whole (what the guest already claimed writes to it during
+any save, and nothing in it is copied under the hold). `/run/computer/saving`
+stays in place until `/data/work` and the post-save disk read finish, so
+the guest's load watcher ignores the backup's own CPU and network without
+blocking new claims; the DO removes it when the save ends or fails. A
+sleep keeps both until its container is gone. A guest that never answers
+is saved anyway, the save recorded as not `held`. What the guest already
+claimed may run on. A fresh container never has the files: the DO removes
+them from one started from a snapshot.
 
 - **What the save leaves out.** `held` may name, one per line, what the
   save of `/data` leaves out: gitignore patterns relative to `/data`, the
