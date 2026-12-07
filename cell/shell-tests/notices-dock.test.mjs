@@ -34,8 +34,18 @@ class Node {
   setAttribute(k, v) {
     this.attrs[k] = v;
   }
-  querySelector(tag) {
-    return walk(this).find((n) => n.tag === tag) ?? null;
+  // a tag, a class (`.a`) or both (`input.a`), or a list of them: enough
+  // for what the page asks of its rows
+  querySelectorAll(sel) {
+    const one = (s) => {
+      const [tag, cls] = s.trim().split(".");
+      return (n) => (!tag || n.tag === tag) && (!cls || n.className.split(" ").includes(cls));
+    };
+    const tests = sel.split(",").map(one);
+    return walk(this).filter((n) => tests.some((m) => m(n)));
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] ?? null;
   }
   focus() {
     globalThis.document.activeElement = this;
@@ -579,4 +589,28 @@ test("a slow notice refresh (> DONE_MS) on a continuously fitting dock still sho
   p.c.tick(200);
   assert.equal(p.dockBox.hidden, true);
   assert.deepEqual(p.told.at(-1), ["chat", 0]);
+});
+
+test("the inbox's Save to Vault focuses that ask's own field, docked over its chat or in the band", (t) => {
+  // its agent's chat open: the ask is docked over it, the band empty
+  const p = page(t, [ask()]);
+  p.render();
+  globalThis.document.activeElement = null;
+  assert.equal(p.ui.focusNotice(ASK), true, "found where it is drawn");
+  const docked = p.dockBox.querySelector("input");
+  assert.ok(docked, "the docked card has its field");
+  assert.equal(globalThis.document.activeElement, docked, "the docked card's masked field has the focus");
+  // that chat closed: the same ask in the band, its field there
+  p.shell.open = null;
+  p.render();
+  assert.equal(p.dockBox.hidden, true);
+  globalThis.document.activeElement = null;
+  assert.equal(p.ui.focusNotice(ASK), true);
+  const row = p.band.children.find((r) => r.dataset.id === ASK);
+  assert.equal(globalThis.document.activeElement, row.querySelector("input"), "the band row's masked field has the focus");
+  assert.ok(walk(row).includes(globalThis.document.activeElement), "inside that row, not elsewhere");
+  // one drawn nowhere is not found, and takes no focus
+  globalThis.document.activeElement = null;
+  assert.equal(p.ui.focusNotice("vault_ask:00000000000000000000000000000000"), false);
+  assert.equal(globalThis.document.activeElement, null);
 });

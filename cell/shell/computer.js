@@ -1121,19 +1121,17 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     };
     asks.replaceChildren(go);
   }
+  // The inbox's way to a notice where it is drawn: its row in the band, or
+  // its card docked over its agent's chat (`askCard`, by its notice id),
+  // its field focused (a Vault ask's masked input), else its first answer.
   function focusNotice(id) {
     const band = document.getElementById("computer-notices");
-    const dockEl = document.getElementById("notice-dock");
-    const rows = [
-      ...(band ? band.querySelectorAll(".computer-notice") : []),
-      ...(dockEl ? dockEl.querySelectorAll(".computer-notice") : []),
-    ];
-    const row = rows.find((r) => r.dataset.id === id);
+    const dock = dockBox();
+    const rows = [...(band?.children ?? []), ...(dock && !dock.hidden ? dock.children : [])];
+    const row = rows.find((r) => r.dataset?.id === id);
     if (!row) return false;
     row.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-    const field = row.querySelector("input.notice-field");
-    if (field) field.focus();
-    else row.querySelector("button, a")?.focus();
+    (row.querySelector("input") ?? row.querySelector("button, a"))?.focus?.();
     return true;
   }
   return {
