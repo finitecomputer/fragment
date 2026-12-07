@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accessView, ACCESS_FILTERS, TABS, listed, shelfOf, shoots, SHELVES } from "../shell/apps-page.js";
+import { accessView, ACCESS_FILTERS, GARDENER_CADENCES, gardenerHealth, gardenerSummaryLine, TABS, listed, shelfOf, shoots, SHELVES } from "../shell/apps-page.js";
 
 const row = (kind, reach) => ({ name: `${kind}--a1b2`, kind, role: "owner", sharing: { visibility: "members", ...(reach === undefined ? {} : { reach }) } });
 
@@ -112,4 +112,39 @@ test("a tab or a filter it does not know is the default", () => {
   assert.equal(shared.access, "any");
   assert.equal(shared.accesses.length, ACCESS_FILTERS.length);
   assert.deepEqual(names(shared.rows), ["b"]);
+});
+
+test("Gardener health flags lost editor access (FIN-720) and formats status lines cleanly", () => {
+  assert.deepEqual(GARDENER_CADENCES.map(([k]) => k), ["off", "hourly", "daily", "weekly"]);
+  const now = 1_790_200_000_000;
+
+  // Empty brain with Gardener off stays quiet on the row.
+  const emptyOff = { cadence: "off", agent: null, pending: 0, lastGardenedAt: null };
+  assert.equal(gardenerHealth(emptyOff, []).state, "off");
+  assert.equal(gardenerSummaryLine(emptyOff, gardenerHealth(emptyOff, []), now), "");
+
+  // Active brain with Gardener owner still editor: shows Last gardened · N pending.
+  const active = { cadence: "daily", agent: "wren--a1b2", agentIdentity: "npub1wren", agentOwner: "npub1bob", scheduleId: 12, pending: 3, lastGardenedAt: now - 2 * 3600_000 };
+  const ok = gardenerHealth(active, [{ principal: "npub1bob", role: "editor" }]);
+  assert.equal(ok.state, "active");
+  assert.equal(ok.needsGardener, false);
+  assert.equal(gardenerSummaryLine(active, ok, now), "Last gardened 2h ago · 3 pending");
+
+  // Configured without an installed scheduleId: flags incomplete installation.
+  const incomplete = { ...active, scheduleId: null };
+  const incHealth = gardenerHealth(incomplete, [{ principal: "npub1bob", role: "editor" }]);
+  assert.equal(incHealth.state, "incomplete");
+  assert.equal(incHealth.needsGardener, true);
+  assert.equal(gardenerSummaryLine(incomplete, incHealth, now), "Gardener schedule not installed · 3 pending");
+
+  // Owner demoted to viewer (even if agent has an editor row) or removed: flags reassignment immediately.
+  const demoted = gardenerHealth(active, [{ principal: "npub1bob", role: "viewer" }]);
+  assert.equal(demoted.needsGardener, true);
+  assert.equal(gardenerSummaryLine(active, demoted, now), "Gardener needs reassignment · 3 pending");
+
+  const ownerCapped = gardenerHealth(active, [{ principal: "npub1bob", role: "viewer" }, { principal: "npub1wren", role: "editor" }]);
+  assert.equal(ownerCapped.needsGardener, true);
+
+  const removed = gardenerHealth(active, [{ principal: "npub1alice", role: "owner" }]);
+  assert.equal(removed.needsGardener, true);
 });

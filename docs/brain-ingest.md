@@ -188,12 +188,73 @@ Lists unsynthesized captures (oldest first) for the Gardener routine:
 ### `ack_captures` (`mutation`, role: `editor`)
 
 Marks captures as synthesized after the Gardener writes `wiki/`, `index.md`,
-and `log.md` (or passes `synthesized: false` to re-queue a capture):
+and `log.md` (or passes `synthesized: false` to re-queue a capture), and
+updates `lastGardenedAt` / `lastSummary` on the brain's Gardener state:
 
-- **Input:** `{ ids?, paths?, upToId?, wiki?, source?, synthesized? (default true) }` (at least one of `ids`, `paths`, `upToId` required)
+- **Input:** `{ ids?, paths?, upToId?, wiki?, source?, synthesized? (default true), summary? (≤ 500 chars) }` (at least one of `ids`, `paths`, `upToId`, or non-empty `summary` when `synthesized` is true)
 - **Result:** `{ updated, remaining }`
 
-## 4. Reference Chute Pattern
+## 4. Default Brain Gardening
+
+The platform remains completely unaware of brains. Default Brain Gardening
+composes two generic platform primitives with three brain-template operations:
+
+1. **Generic pre-fire guard (`ScheduleWhen` on `record_schedules`):**
+   Before waking a scheduled record's target on a tick, the cell evaluates
+   `when: { fragment, op, input?, field }` via read-only `POST /api/reads/{op}`
+   as the schedule's `asker` (bound to the target's life `npub`). If `field`
+   is falsy, the tick skips silently (`schedule.skipped`) with zero computer
+   wakeup and $0 LLM cost. If `asker` lost access or the target was recreated,
+   it logs `schedule.unfired` and does not fire (`FIN-720`).
+2. **Generic manual trigger (`POST /api/f/{name}/schedules/{id}/fire`):**
+   Triggers any scheduled record on demand (`{ force?: bool }`), evaluating
+   `when` live (`force: true` bypasses `when.field` while still enforcing live
+   membership and target access).
+
+### Brain Gardener Operations (`templates/brain`)
+
+- **`gardener_status`** (`query`, role: `viewer`):
+  Input: `{ brain? }`. Returns `{ cadence ("off"|"hourly"|"daily"|"weekly"),
+  cron, agent, agentIdentity, agentOwner, digestChat, scheduleId,
+  explicitlyDisabled, autoEnabled, lastGardenedAt, lastSummary, pending,
+  totalCaptures, configuredBy, configuredAt, schedule, manualRecord }`.
+- **`gardener_configure`** (`mutation`, role: `editor`):
+  Input: `{ cadence?, agent?, agentIdentity?, agentOwner?, digestChat?,
+  scheduleId?, brain?, auto? }`.
+  - Newly created empty brains default to `cadence: "off"` (no schedule, $0).
+  - With `auto: true` (used on first `fragment grant add <chute> <brain> ingest`),
+    enables a default `daily` quiet (`digestChat: null`) Gardener on the owner's
+    primary agent once, without overwriting existing settings or an explicit
+    `off` choice.
+  - Reassigning `agent` updates the brain's single designated Gardener and
+    returns `previousAgent` / `previousScheduleId` so any old schedule can be
+    removed cleanly (and even if an old schedule on a teammate's agent remains,
+    `gardener_check` immediately returns `due: false` for it so teammates'
+    agents never collide editing `wiki/`).
+- **`gardener_check`** (`query`, role: `editor`):
+  Input: `{ agent? }`. Used as the `when` guard on the Gardener's routine
+  schedule. Returns `{ due, pending, active, designated, cadence, agent }`
+  where `due` is `true` iff `cadence != "off"`, `agent` matches the brain's
+  designated Gardener, and `pending > 0`. Because its declared role is `editor`,
+  live membership revocation or demotion to `viewer` causes `permit::decide`
+  to refuse with `403` and stops gardening immediately (`FIN-720`).
+
+### Delivery Modes, CLI & UI
+
+- **Quiet by default (`digestChat: null`):** the routine omits `chat` and
+  instructs the Gardener to end with `[SILENT]` after calling `ack_captures`
+  with a `summary`, updating `wiki/`, `index.md`, `log.md`, and
+  `lastGardenedAt` with zero chat noise.
+- **Optional chat digest (`digestChat: "<chat>"`):** the routine sets `chat`
+  and instructs the Gardener to post a concise summary in that chat.
+- **CLI:** `fragment gardener status|set|run <brain>` (and `fragment schedule
+  add --when-*` / `fragment schedule fire`).
+- **Brain Settings UI (`/brains`):** surfaces `"Last gardened … · N pending"`
+  (and a live `FIN-720` reassignment warning if the Gardener's owner loses
+  editor access), cadence picker (`Off / Hourly / Daily / Weekly`), Gardener
+  agent picker, `"Post digest to chat"` picker, and 1-click **"Garden now"**.
+
+## 5. Reference Chute Pattern
 
 ```js
 export class App extends DurableObject {

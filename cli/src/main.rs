@@ -5,6 +5,7 @@ mod auth;
 mod blobs;
 mod codestorage;
 mod connected;
+mod gardener;
 mod home;
 mod mcp;
 mod notice;
@@ -299,6 +300,13 @@ enum Cmd {
     Grant {
         #[command(subcommand)]
         sub: GrantCmd,
+    },
+    /// Configure, inspect, or manually trigger a brain's designated Gardener
+    /// routine (off on empty brains, auto-enabled daily on first chute, $0 on
+    /// quiet days when pending == 0)
+    Gardener {
+        #[command(subcommand)]
+        sub: GardenerCmd,
     },
     /// Your Vault: secrets your agents use without holding them (a token,
     /// a bot's, a Nostr key). A value is read from a hidden prompt or
@@ -914,6 +922,45 @@ fn standing_text(s: &Standing) -> String {
     }
 }
 
+#[derive(clap::Args)]
+struct ScheduleAddArgs {
+    /// The fragment (on an agent's computer, the agent's own unless named)
+    fragment: Option<String>,
+    /// When: five fields in UTC, minute hour day month weekday
+    /// (weekdays by name: `mon-fri`), at most every 15 minutes:
+    /// "0 * * * *" every hour, "30 8 * * mon-fri" weekdays at 08:30 UTC
+    #[arg(long)]
+    cron: String,
+    /// The channel it appends to (one that takes posts)
+    #[arg(long, requires = "record", conflicts_with_all = ["routine", "chat"])]
+    channel: Option<String>,
+    /// The record's body, as JSON (at most 4 KiB)
+    #[arg(long, requires = "channel")]
+    record: Option<String>,
+    /// An agent's routine: what it is to do each time
+    #[arg(long)]
+    routine: Option<String>,
+    /// An agent's routine: the chat it is done in, one the agent is in;
+    /// none, its owner's home (where it reaches them as it fires)
+    #[arg(long, requires = "routine")]
+    chat: Option<String>,
+    /// Optional pre-fire guard: target fragment name (<label>--<suffix>);
+    /// omit to query this fragment itself
+    #[arg(long = "when-target", alias = "when-fragment", requires_all = ["when_op", "when_field"])]
+    when_fragment: Option<String>,
+    /// Optional pre-fire guard: declared query operation name to check
+    /// before firing (skips tick with zero wakeup when falsy)
+    #[arg(long = "when-op", requires = "when_field")]
+    when_op: Option<String>,
+    /// Optional pre-fire guard: dotted JSON field path in the query answer
+    /// (e.g. `pending` or `due`)
+    #[arg(long = "when-field", requires = "when_op")]
+    when_field: Option<String>,
+    /// Optional pre-fire guard: JSON object input for the query (default `{}`)
+    #[arg(long = "when-input", requires_all = ["when_op", "when_field"])]
+    when_input: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum ScheduleCmd {
     /// Add one: at each minute --cron names (UTC), the fragment appends
@@ -922,32 +969,20 @@ enum ScheduleCmd {
     /// "routine", text, chat}` on its `tasks`), or, with no --chat, in its
     /// owner's home: the chat where it reaches them as it fires (their
     /// SimpleX when they chose it). The same one added again is that one
-    Add {
-        /// The fragment (on an agent's computer, the agent's own unless named)
-        fragment: Option<String>,
-        /// When: five fields in UTC, minute hour day month weekday
-        /// (weekdays by name: `mon-fri`), at most every 15 minutes:
-        /// "0 * * * *" every hour, "30 8 * * mon-fri" weekdays at 08:30 UTC
-        #[arg(long)]
-        cron: String,
-        /// The channel it appends to (one that takes posts)
-        #[arg(long, requires = "record", conflicts_with_all = ["routine", "chat"])]
-        channel: Option<String>,
-        /// The record's body, as JSON (at most 4 KiB)
-        #[arg(long, requires = "channel")]
-        record: Option<String>,
-        /// An agent's routine: what it is to do each time
-        #[arg(long)]
-        routine: Option<String>,
-        /// An agent's routine: the chat it is done in, one the agent is in;
-        /// none, its owner's home (where it reaches them as it fires)
-        #[arg(long, requires = "routine")]
-        chat: Option<String>,
-    },
+    Add(Box<ScheduleAddArgs>),
     /// List them: each one's id, schedule, channel and record
     List {
         /// The fragment (on an agent's computer, the agent's own unless named)
         fragment: Option<String>,
+    },
+    /// Trigger a scheduled record immediately between cron ticks
+    Fire {
+        /// [FRAGMENT] ID
+        #[arg(num_args = 1..=2, value_names = ["FRAGMENT", "ID"], required = true)]
+        args: Vec<String>,
+        /// Bypass a `when` guard's field truthiness check (live access checks still apply)
+        #[arg(long)]
+        force: bool,
     },
     /// Remove one: it fires no more
     Rm {
@@ -1020,7 +1055,46 @@ fn print_schedule(s: &fragment_proto::Schedule) {
         None => "paused".to_string(),
     };
     println!("#{}\t{}\ton {}\t{when}", s.id, s.said, s.channel);
+    if let Some(ref g) = s.when {
+        let target = g.fragment.as_deref().unwrap_or("(self)");
+        println!("  when {target}/{}.{}", g.op, g.field);
+    }
     println!("  {}", s.record.to_string().chars().take(200).collect::<String>());
+}
+
+#[derive(Subcommand)]
+enum GardenerCmd {
+    /// Show a brain's Gardener cadence, designated agent, digest chat, live
+    /// health (`FIN-720`), last gardened time/summary, and pending count
+    Status {
+        /// Brain fragment name or label
+        brain: String,
+    },
+    /// Configure or reassign a brain's designated Gardener
+    Set {
+        /// Brain fragment name or label
+        brain: String,
+        /// Schedule cadence: off, hourly, daily, or weekly
+        #[arg(long, value_parser = ["off", "hourly", "daily", "weekly"])]
+        cadence: Option<String>,
+        /// Designated Gardener agent fragment name or label (defaults to your primary agent when enabling)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Post a concise digest into this chat fragment after gardening
+        #[arg(long = "digest-chat", conflicts_with = "quiet")]
+        digest_chat: Option<String>,
+        /// Keep gardening quiet (wiki-only updates, no chat digest)
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Trigger the brain's Gardener immediately ("Garden now")
+    Run {
+        /// Brain fragment name or label
+        brain: String,
+        /// Run even when pending == 0 (live membership checks still apply)
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2923,8 +2997,17 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Grant { sub } => match sub {
             GrantCmd::Add { name, target, op } => {
                 let g: CallGrant = c.call_as(c.put_json(&format!("/api/f/{name}/grants"), &PutCallGrant { target, op })?)?;
+                let auto_gardener = if g.op == "ingest" { gardener::auto_enable_if_brain(&c, &g.target) } else { None };
                 json_exit(j, &g);
                 println!("granted {name} -> {}/{}", g.target, g.op);
+                if let Some(auto) = auto_gardener {
+                    println!(
+                        "enabled default {} Gardener on {} for {} (quiet; runs only when captures are pending)",
+                        auto["cadence"].as_str().unwrap_or("daily"),
+                        auto["agent"].as_str().unwrap_or("?"),
+                        g.target,
+                    );
+                }
             }
             GrantCmd::List { name } => {
                 let v: CallGrantList = c.call_as(c.get(&format!("/api/f/{name}/grants"))?)?;
@@ -2937,6 +3020,45 @@ fn run(cli: Cli) -> Result<()> {
                 let v: CallGrantRemoved = c.call_as(c.delete(&format!("/api/f/{name}/grants/{target}/{op}"))?)?;
                 json_exit(j, &v);
                 println!("revoked {name} -> {}/{}", v.target, v.op);
+            }
+        },
+        Cmd::Gardener { sub } => match sub {
+            GardenerCmd::Status { brain } => {
+                let st = gardener::status(&c, &brain)?;
+                json_exit(j, &st);
+                let cadence = st["cadence"].as_str().unwrap_or("off");
+                let agent = st["agent"].as_str().unwrap_or("(none)");
+                let digest = st["digestChat"].as_str().unwrap_or("quiet (wiki only)");
+                let pending = st["pending"].as_u64().unwrap_or(0);
+                let last = st["lastGardenedAt"].as_i64().map(|ms| chrono_like(ms.max(0) as u64 / 1000)).unwrap_or_else(|| "never".into());
+                println!("{}  cadence: {cadence}  agent: {agent}  digest: {digest}", st["brain"].as_str().unwrap_or(&brain));
+                println!("last gardened: {last}  pending: {pending}");
+                if let Some(summary) = st["lastSummary"].as_str().filter(|s| !s.is_empty()) {
+                    println!("last summary: {summary}");
+                }
+                if st["needsGardener"] == true {
+                    println!("WARNING: {}", st["reason"].as_str().unwrap_or("designated Gardener lost access; reassign with `fragment gardener set`"));
+                }
+            }
+            GardenerCmd::Set { brain, cadence, agent, digest_chat, quiet } => {
+                let st = gardener::set(&c, &brain, cadence.as_deref(), agent.as_deref(), digest_chat.as_deref(), quiet)?;
+                json_exit(j, &st);
+                let cadence = st["cadence"].as_str().unwrap_or("off");
+                let agent = st["agent"].as_str().unwrap_or("(none)");
+                let digest = st["digestChat"].as_str().unwrap_or("quiet (wiki only)");
+                println!("{}  gardener updated: cadence={cadence}, agent={agent}, digest={digest}", st["brain"].as_str().unwrap_or(&brain));
+                if let Some(sid) = st["scheduleId"].as_i64() {
+                    println!("schedule #{sid} installed on {agent}");
+                }
+            }
+            GardenerCmd::Run { brain, force } => {
+                let res = gardener::run(&c, &brain, force)?;
+                json_exit(j, &res);
+                if res["fired"] == true {
+                    println!("triggered Gardener {} for {}", res["agent"].as_str().unwrap_or("?"), res["brain"].as_str().unwrap_or(&brain));
+                } else {
+                    println!("skipped: {} (pass --force to run anyway)", res["reason"].as_str().unwrap_or("no pending captures"));
+                }
             }
         },
         Cmd::Vault { sub } => match sub {
@@ -3305,10 +3427,25 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Schedule { sub } => match sub {
-            ScheduleCmd::Add { fragment, cron, channel, record, routine, chat } => {
+            ScheduleCmd::Add(args) => {
+                let ScheduleAddArgs { fragment, cron, channel, record, routine, chat, when_fragment, when_op, when_field, when_input } = *args;
                 let fragment = schedule_fragment(c.agent(), fragment, "add")?;
                 let (channel, record) = scheduled_record(channel, record, routine, chat)?;
-                let v: fragment_proto::ScheduleAdded = c.call_as(c.post_json(&format!("/api/f/{fragment}/schedules"), &fragment_proto::AddSchedule { cron, channel, record })?)?;
+                let when = match (when_op, when_field) {
+                    (Some(op), Some(field)) => {
+                        let target = match when_fragment {
+                            Some(f) => Some(c.fragment(&f)?),
+                            None => None,
+                        };
+                        let input = match when_input {
+                            Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| usage(format!("--when-input must be JSON: {e}")))?),
+                            None => None,
+                        };
+                        Some(fragment_proto::ScheduleWhen { fragment: target, op, input, field })
+                    }
+                    _ => None,
+                };
+                let v: fragment_proto::ScheduleAdded = c.call_as(c.post_json(&format!("/api/f/{fragment}/schedules"), &fragment_proto::AddSchedule { cron, channel, record, when })?)?;
                 json_exit(j, &v);
                 println!("{} schedule #{} on {fragment}: {}, on {}", if v.replayed { "already had" } else { "added" }, v.schedule.id, v.schedule.said, v.schedule.channel);
                 if let Some(at) = v.schedule.next_at {
@@ -3324,6 +3461,17 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 if v.schedules.is_empty() {
                     println!("(no schedules)");
+                }
+            }
+            ScheduleCmd::Fire { args, force } => {
+                let (fragment, id) = fragment_and(c.agent(), args, "fire")?;
+                let v: fragment_proto::ScheduleFired =
+                    c.call_as(c.post_json(&format!("/api/f/{fragment}/schedules/{}/fire", encode_q(&id)), &fragment_proto::FireSchedule { force })?)?;
+                json_exit(j, &v);
+                if v.fired {
+                    println!("fired schedule #{id} on {fragment}");
+                } else {
+                    println!("skipped schedule #{id} on {fragment}: {}", v.reason.as_deref().unwrap_or("guard not met"));
                 }
             }
             ScheduleCmd::Rm { args } => {

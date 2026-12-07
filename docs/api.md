@@ -1062,8 +1062,9 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
 | `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first, each one whose channel the asker may read (Scheduled records) |
-| `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record}` → `{schedule, replayed}`; a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
+| `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record, when?}` → `{schedule, replayed}`; optional `when` (`{fragment?, op, input?, field}`) guards each tick via a read-only query as the schedule's asker (bound to the target's life `npub`); a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
 | `PUT /api/f/{name}/schedules/{id}` | editor | `{paused}` → `{schedule}`; a resume past the overdraft 402; one whose channel the asker may not read 404 |
+| `POST /api/f/{name}/schedules/{id}/fire` | editor | `{force?}` → `{fired, skipped, reason?, record?, schedule}`: triggers a scheduled record immediately between cron ticks; evaluates any `when` guard live as the schedule's asker (`force: true` bypasses `when.field` truthiness while still enforcing live access and role checks); past the overdraft 402 |
 | `DELETE /api/f/{name}/schedules/{id}` | editor | → `{ok, removed}`; none 404 |
 | `GET /api/f/{name}/database?table=&offset=` | the owner (never an agent) | its app's database, for an export (`__dump`, cell/platform.mjs). No `table`: `{schema: [{type, name, table, sql}], tables}`, the platform's own tables left out. A `table`: `{table, offset, rows, next}`, at most 1000 rows and about 4 MiB from `offset`, each a JSON object (a blob `{"$base64"}`); not in the schema 404. No app code: 404 `no_code` |
 | `POST /api/f/{name}/inbox` | the inbox token, or the secret its code's `inbox` names (Apps) | the token in `x-fragment-inbox-token` or `?t=`, or, when its code names an inbox, its secret in its header or its HMAC signature (and no token: 403 otherwise, saying why a signature is refused); JSON `{source?, payload}` (any other JSON, or text, is the payload), at most 64 KiB → `{ok, seq, runs}`, or its `answer` query's. Bad token 403; `INBOX_PENDING_MAX` pending 429 |
@@ -2284,18 +2285,38 @@ routine is one, on its own agent fragment's `tasks` (decision 38).
   Questions and answers), else 403; `channel` declared, taking posts, and not
   only from one kind of member (`from`), else `invalid_request`, and the
   caller holding its post role, else 403; at most `RECORD_SCHEDULES_MAX` a fragment.
-- The same schedule again, asked by the same one, answers the one there
-  (`replayed: true`; `schedule::SAME_SCHEDULE`). Someone else's identical
-  one is theirs, kept beside it, since a schedule fires as its asker: one
-  added after its maker left fires. One kept before askers is its maker's.
-  Paused, it fires nothing and has no `nextAt`; resumed, it fires from its
-  next minute. Events: `schedule.added`, `.paused`, `.resumed`,
-  `.removed`.
+- **Pre-fire guard (`when`)** (`ScheduleWhen`, Fragment step 20): an
+  optional `{fragment?, op, input?, field}` evaluated before each tick
+  appends its record. At creation time, the platform verifies that the
+  schedule's asker can read `op` (strictly a `query`) on `fragment` (or
+  this fragment when omitted) and binds cross-fragment guards to the
+  target's current life (`npub`). Before each fire, the platform runs
+  `POST /api/reads/{op}` as the schedule's asker with that life pin and
+  appends the record only when `field` (1–8 dot-separated segments) in
+  the query's JSON answer is truthy (`true`, finite number `> 0`, or
+  non-empty string/array/object). When falsy, the tick skips cleanly
+  (`schedule.skipped`, zero wakeup) without updating `lastAt`; when the
+  asker lost access or the target was recreated, it logs
+  `schedule.unfired` and skips cleanly.
+- **Manual trigger (`POST /api/f/{name}/schedules/{id}/fire`)**: editors
+  may trigger a schedule immediately between ticks (`{force?: bool}`).
+  When `when` is set, `force: false` skips without appending when
+  `when.field` is falsy; `force: true` bypasses `when.field` while still
+  enforcing live membership and target access.
+- The same schedule again (including the same `when`), asked by the same
+  one, answers the one there (`replayed: true`; `schedule::SAME_SCHEDULE`).
+  Someone else's identical one is theirs, kept beside it, since a schedule
+  fires as its asker: one added after its maker left fires. One kept
+  before askers is its maker's. Paused, it fires nothing and has no
+  `nextAt`; resumed, it fires from its next minute. Events:
+  `schedule.added`, `.paused`, `.resumed`, `.removed`, `.skipped`,
+  `.fired`.
 
-A `Schedule` is `{id, cron, said, channel, record, createdBy, createdAt,
-paused, nextAt?, lastAt?}`: `said` the schedule in words, `nextAt` and
-`lastAt` in ms. A page reads them at `__schedules`. `fragment schedule
-add|list|pause|resume|rm` (with `--routine` for an agent's) calls these.
+A `Schedule` is `{id, cron, said, channel, record, when?, createdBy,
+createdAt, paused, nextAt?, lastAt?}`: `said` the schedule in words,
+`nextAt` and `lastAt` in ms. A page reads them at `__schedules`.
+`fragment schedule add|list|pause|resume|fire|rm` (with `--routine` for
+an agent's, and `--when-*` for a pre-fire guard) calls these.
 
 ## Serving
 

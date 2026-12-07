@@ -1187,19 +1187,42 @@ change, kept across deploys.
 
 ```
 fragment schedule add my-app --cron "0 9 * * mon-fri" --channel reminders --record '{"text":"standup"}'
+fragment schedule add juniper--k3x9 --cron "0 9 * * *" --routine "Garden brain" --when-target my-brain--a1b2 --when-op gardener_check --when-input '{"agent":"juniper--k3x9"}' --when-field due
 fragment schedule list my-app        # viewers: each one's id, when in words, its channel and record
 fragment schedule pause|resume|rm my-app <id>
+fragment schedule fire my-app <id> [--force]
 ```
 
 Its cron is five fields in UTC (weekdays 1 = Sunday … 7 = Saturday, or by
 name: `mon-fri`), at most every 15 minutes (an app's own cron trigger
 runs more often); its record any JSON of at most 4 KiB; its channel one
 the fragment declares, that takes posts from whoever holds its post role
-(not a `from` channel), a role you hold; at most 32 a fragment. The same
-one added again is that one (`--json`'s `replayed`); a fire the platform
-came to late is one fire. `--json`: `{schedule: {id, cron, said, channel,
-record, createdBy, createdAt, paused, nextAt?, lastAt?}, replayed}` for an
-add, `{schedules: […]}` for a list; a page reads them at `__schedules`.
+(not a `from` channel), a role you hold; at most 32 a fragment. An
+optional pre-fire guard (`--when-op`, `--when-field`, plus optional
+`--when-target` and `--when-input`) evaluates a read-only query as the
+schedule's asker before firing and skips the tick cleanly (zero wakeup,
+zero tokens) when the field is falsy or access is lost; `fragment
+schedule fire` triggers a schedule immediately (`--force` bypasses the
+field check while still enforcing live access). The same one added again
+is that one (`--json`'s `replayed`); a fire the platform came to late is
+one fire. `--json`: `{schedule: {id, cron, said, channel, record, when?,
+createdBy, createdAt, paused, nextAt?, lastAt?}, replayed}` for an add,
+`{schedules: […]}` for a list; a page reads them at `__schedules`.
+
+## Brain Gardening
+
+Empty brains have no active Gardener (`cadence: off`). Granting a brain's
+first chute (`fragment grant add <chute> <brain> ingest`) auto-enables a
+default daily quiet Gardener on your primary agent, guarded by
+`gardener_check` so quiet days (`pending == 0`) cost $0 and wake nothing.
+One designated Gardener per brain prevents teammates' agents from
+colliding on `wiki/`:
+
+```
+fragment gardener status <brain>
+fragment gardener set <brain> --cadence hourly|daily|weekly|off [--agent <agent>] [--digest-chat <chat> | --quiet]
+fragment gardener run <brain> [--force]
+```
 
 ## Secrets
 
@@ -1342,8 +1365,11 @@ fragment invites accept|decline <name>   # an agent: its owner's, acting for the
 fragment sync <name> [--dir D] [--watch] [--mode M [--prune] | --live] [--apply-mass-delete]
 fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
-fragment grant add <name> <target> <op>  # grant an owned private app `job.invoke` access to `<target>/<op>` (owner in person)
+fragment grant add <name> <target> <op>  # grant an owned private app `job.invoke` access to `<target>/<op>` (owner in person); auto-enables default daily Gardener on first brain ingest chute
 fragment grant list <name>               fragment grant rm <name> <target> <op>
+fragment gardener status <brain>         # show brain Gardener cadence, agent, digest chat, FIN-720 health, last gardened, pending count
+fragment gardener set <brain> [--cadence off|hourly|daily|weekly] [--agent A] [--digest-chat C | --quiet]
+fragment gardener run <brain> [--force]  # trigger the brain's Gardener immediately ("Garden now")
 fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault list                      fragment vault rm <secret>
 fragment vault ask <secret> --why "…" [--to HOST] [--no-wait]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in
@@ -1363,9 +1389,10 @@ fragment ask <agent> <text> [--chat C] [--wait [S] | --return-to CHAT] [--id ID]
 fragment mcp <name> [--write]            # its described operations as an MCP server's tools, over stdio
 fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
-fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON
-fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C]   # an agent's routine, on its tasks; no --chat: its owner's home
+fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON [--when-op OP --when-field F] [--when-target TARGET] [--when-input JSON]
+fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C] [--when-op OP --when-field F] [--when-target TARGET] [--when-input JSON]   # an agent's routine, on its tasks; no --chat: its owner's home
 fragment schedule list [<name>]          fragment schedule pause|resume|rm [<name>] <id>
+fragment schedule fire [<name>] <id> [--force]   # trigger a schedule immediately between ticks
 fragment operator key <file>
 fragment operator wipe <email|npub> [--dry-run | --yes] [--key-file F]
 fragment operator people [--q Q] [--after A] [--key-file F]

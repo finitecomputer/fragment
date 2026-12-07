@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use fragment_proto::{canonical_json, limits, AddSchedule, ChannelDecl, ErrorCode, Role};
+use fragment_proto::{canonical_json, limits, valid_fragment_name, valid_op_name, AddSchedule, ChannelDecl, ErrorCode, Role, ScheduleWhen};
 use serde_json::Value;
 
 use crate::cron::Cron;
@@ -52,15 +52,20 @@ pub enum Refusal {
     /// Whose ask it is (FIN-720) is no longer in the fragment: as if they
     /// asked now, they could not post there.
     AskerGone,
+    /// Its pre-fire `when` guard is invalid (bad fragment name, op name, field
+    /// path, or non-object input).
+    When(String),
+    /// Its pre-fire `when.input` exceeds `SCHEDULE_WHEN_INPUT_MAX_BYTES`.
+    WhenInputTooLarge(usize),
 }
 
 impl Refusal {
     /// What the platform answers it with.
     pub fn code(&self) -> ErrorCode {
         match self {
-            Refusal::RecordTooLarge(_) => ErrorCode::TooLarge,
+            Refusal::RecordTooLarge(_) | Refusal::WhenInputTooLarge(_) => ErrorCode::TooLarge,
             Refusal::BelowPostRole { .. } | Refusal::Relays | Refusal::Answers | Refusal::AskerGone => ErrorCode::Forbidden,
-            Refusal::Cron(_) | Refusal::TooOften(_) | Refusal::NoChannel(_) | Refusal::TakesNoPosts(_) | Refusal::FromMembers(_) => ErrorCode::InvalidRequest,
+            Refusal::Cron(_) | Refusal::TooOften(_) | Refusal::NoChannel(_) | Refusal::TakesNoPosts(_) | Refusal::FromMembers(_) | Refusal::When(_) => ErrorCode::InvalidRequest,
         }
     }
 }
@@ -83,18 +88,103 @@ impl fmt::Display for Refusal {
             Refusal::Relays => write!(f, "a scheduled record is the fragment's own, and relays no one (`relayed`): an agent's owner's words come only through a door its owner opened"),
             Refusal::Answers => write!(f, "a scheduled record is the fragment's own, and answers no question (`answers`): only whom a question asks answers it, in their own post"),
             Refusal::AskerGone => write!(f, "whoever asked for this schedule is no longer in this fragment, so it fires no more for them"),
+            Refusal::When(why) => write!(f, "a schedule's `when` guard is invalid: {why}"),
+            Refusal::WhenInputTooLarge(bytes) => write!(f, "a schedule's `when.input` is {bytes} bytes as JSON; at most {}", limits::SCHEDULE_WHEN_INPUT_MAX_BYTES),
         }
     }
 }
 
-/// A schedule to add, as it is kept: its cron's fields one space apart and
-/// its record as canonical JSON, so the same one added again is found.
+/// A schedule to add, as it is kept: its cron's fields one space apart, its
+/// record as canonical JSON, and its optional `when` guard as canonical JSON,
+/// so the same one added again is found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checked {
     pub cron: Cron,
     pub expr: String,
     pub channel: String,
     pub body: String,
+    pub when: Option<ScheduleWhen>,
+    pub when_json: Option<String>,
+}
+
+/// Validates a dotted JSON field path for `ScheduleWhen.field`: 1..=`SCHEDULE_WHEN_FIELD_SEGMENTS_MAX`
+/// safe identifier segments, at most `SCHEDULE_WHEN_FIELD_MAX_BYTES` bytes.
+pub fn valid_when_field(field: &str) -> bool {
+    if field.is_empty() || field.len() > limits::SCHEDULE_WHEN_FIELD_MAX_BYTES {
+        return false;
+    }
+    let segs: Vec<&str> = field.split('.').collect();
+    if segs.is_empty() || segs.len() > limits::SCHEDULE_WHEN_FIELD_SEGMENTS_MAX {
+        return false;
+    }
+    segs.iter().all(|s| {
+        let mut bytes = s.bytes();
+        let Some(first) = bytes.next() else { return false };
+        (first.is_ascii_alphabetic() || first == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+/// Evaluates whether a query's JSON result satisfies `when.field`:
+/// resolves the dotted object path and returns true for boolean `true`,
+/// finite numbers `> 0`, or non-empty strings/arrays/objects.
+pub fn when_matches(result: &Value, field: &str) -> bool {
+    let mut cur = result;
+    for seg in field.split('.') {
+        match cur {
+            Value::Object(map) => match map.get(seg) {
+                Some(v) => cur = v,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    match cur {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x.is_finite() && x > 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn check_when(when: &ScheduleWhen) -> Result<(ScheduleWhen, String), Refusal> {
+    if let Some(ref f) = when.fragment {
+        if !valid_fragment_name(f) {
+            return Err(Refusal::When(format!("fragment {f:?} must be a full fragment name (<label>--<suffix>)")));
+        }
+    }
+    if !valid_op_name(&when.op) {
+        return Err(Refusal::When(format!("op {:?} must be a valid operation name", when.op)));
+    }
+    if !valid_when_field(&when.field) {
+        return Err(Refusal::When(format!("field {:?} must be 1 to {} dot-separated identifier segments", when.field, limits::SCHEDULE_WHEN_FIELD_SEGMENTS_MAX)));
+    }
+    let normalized_input = match &when.input {
+        None => None,
+        Some(v) => {
+            if !v.is_object() {
+                return Err(Refusal::When("input must be a JSON object".into()));
+            }
+            let encoded = canonical_json(v);
+            if encoded.len() > limits::SCHEDULE_WHEN_INPUT_MAX_BYTES {
+                return Err(Refusal::WhenInputTooLarge(encoded.len()));
+            }
+            if v.as_object().is_some_and(|m| m.is_empty()) {
+                None
+            } else {
+                Some(v.clone())
+            }
+        }
+    };
+    let normalized = ScheduleWhen {
+        fragment: when.fragment.clone(),
+        op: when.op.clone(),
+        input: normalized_input,
+        field: when.field.clone(),
+    };
+    let json = canonical_json(&serde_json::to_value(&normalized).expect("ScheduleWhen serializes"));
+    Ok((normalized, json))
 }
 
 /// `add`, checked: its cron parses and fires at most every
@@ -116,7 +206,14 @@ pub fn check(add: &AddSchedule) -> Result<Checked, Refusal> {
     }
     const { assert!(limits::RECORD_SCHEDULE_BODY_MAX_BYTES < limits::RECORD_BODY_MAX_BYTES, "a scheduled record fits a channel record") };
     fires(&add.record)?;
-    Ok(Checked { cron, expr, channel: add.channel.clone(), body })
+    let (when, when_json) = match &add.when {
+        Some(w) => {
+            let (w, j) = check_when(w)?;
+            (Some(w), Some(j))
+        }
+        None => (None, None),
+    };
+    Ok(Checked { cron, expr, channel: add.channel.clone(), body, when, when_json })
 }
 
 /// Whether a kept schedule's record may append at its fire: one that
@@ -165,14 +262,13 @@ pub fn shown(role: Role, read: Option<Role>) -> bool {
 }
 
 /// Which kept schedule an add is the same as, its replay (FIN-720): the
-/// same cron, channel and record, asked by the same one. A schedule fires
-/// as its asker, so another's identical one is theirs, never this one: a
-/// replacement after its maker left fires. One kept before askers (Fragment
-/// step 15, `asker` NULL) is its maker's (`created_by`): found by its maker
-/// acting as themselves or for their owner, never on someone else's ask
-/// (which binds no maker, ""). `record_schedules`' WHERE clause; binds
-/// cron, channel, record, asker, maker.
-pub const SAME_SCHEDULE: &str = "cron = ? AND channel = ? AND body = ? AND (asker = ? OR (asker IS NULL AND created_by = ?))";
+/// same cron, channel, record, `when` guard, and bound target life (`when_life`),
+/// asked by the same one. Including `when_life` guarantees that recreating a
+/// target fragment under the same name creates a fresh schedule bound to the
+/// new incarnation rather than replaying a permanently refused old-life row.
+/// `record_schedules`' WHERE clause; binds cron, channel, record, when_spec
+/// (empty string for none), when_life (empty string for none), asker, maker.
+pub const SAME_SCHEDULE: &str = "cron = ? AND channel = ? AND body = ? AND COALESCE(when_spec, '') = ? AND COALESCE(when_life, '') = ? AND (asker = ? OR (asker IS NULL AND created_by = ?))";
 
 /// The key a fire appends under: the schedule and the minute it was due,
 /// so an alarm that fires it again (a retry, a pass cut short) appends
@@ -180,6 +276,13 @@ pub const SAME_SCHEDULE: &str = "cron = ? AND channel = ? AND body = ? AND (aske
 pub fn fire_key(id: i64, due: i64) -> String {
     assert!(id > 0 && due > 0, "a fire names its schedule and its minute");
     format!("schedule:{id}:{due}")
+}
+
+/// The key a manual fire (`POST /api/f/{name}/schedules/{id}/fire`) appends
+/// under: unique per trigger so it never collides with a scheduled tick's key.
+pub fn manual_fire_key(id: i64, now_ms: i64, nonce: u64) -> String {
+    assert!(id > 0 && now_ms >= 0, "a manual fire names its schedule and time");
+    format!("schedule:{id}:manual:{now_ms}:{nonce:08x}")
 }
 
 const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -273,7 +376,7 @@ mod tests {
     const NOW: i64 = 1_790_166_896_000;
 
     fn add(cron: &str, record: serde_json::Value) -> AddSchedule {
-        AddSchedule { cron: cron.into(), channel: "tasks".into(), record }
+        AddSchedule { cron: cron.into(), channel: "tasks".into(), record, when: None }
     }
 
     fn channel(post: Option<Role>, from: Option<IdentityKind>) -> ChannelDecl {
@@ -419,5 +522,68 @@ mod tests {
         assert!(!shown(Role::Editor, Some(Role::Owner)), "an editor sees no schedule of an owner's channel");
         assert!(shown(Role::Viewer, Some(Role::Viewer)), "a viewer sees one of a viewers' channel");
         assert!(shown(Role::Owner, None) && !shown(Role::Editor, None) && !shown(Role::Viewer, None), "a channel no longer declared: its owner alone");
+    }
+
+    #[test]
+    fn when_guard_validation_and_matching() {
+        let valid_when = ScheduleWhen {
+            fragment: Some("eng-brain--k3x9".into()),
+            op: "gardener_check".into(),
+            input: Some(json!({ "agent": "juniper--m4p2" })),
+            field: "due".into(),
+        };
+        let checked = check(&AddSchedule { cron: "0 9 * * *".into(), channel: "tasks".into(), record: json!({ "kind": "routine", "text": "garden" }), when: Some(valid_when.clone()) }).unwrap();
+        assert_eq!(checked.when, Some(valid_when));
+        assert!(checked.when_json.as_deref().is_some_and(|j| j.contains("\"gardener_check\"")));
+
+        // Empty input `{}` normalizes to `None` so replays match.
+        let c_empty = check(&AddSchedule {
+            cron: "0 9 * * *".into(),
+            channel: "tasks".into(),
+            record: json!({ "kind": "routine", "text": "garden" }),
+            when: Some(ScheduleWhen { fragment: None, op: "pending_captures".into(), input: Some(json!({})), field: "pending".into() }),
+        })
+        .unwrap();
+        let c_none = check(&AddSchedule {
+            cron: "0 9 * * *".into(),
+            channel: "tasks".into(),
+            record: json!({ "kind": "routine", "text": "garden" }),
+            when: Some(ScheduleWhen { fragment: None, op: "pending_captures".into(), input: None, field: "pending".into() }),
+        })
+        .unwrap();
+        assert_eq!(c_empty.when_json, c_none.when_json);
+
+        // Invalid guards are refused.
+        for bad in [
+            ScheduleWhen { fragment: Some("not-a-name".into()), op: "check".into(), input: None, field: "due".into() },
+            ScheduleWhen { fragment: None, op: "BadOp".into(), input: None, field: "due".into() },
+            ScheduleWhen { fragment: None, op: "check".into(), input: None, field: "".into() },
+            ScheduleWhen { fragment: None, op: "check".into(), input: None, field: "a..b".into() },
+            ScheduleWhen { fragment: None, op: "check".into(), input: None, field: "a.b.c.d.e.f.g.h.i".into() },
+            ScheduleWhen { fragment: None, op: "check".into(), input: Some(json!([1, 2])), field: "due".into() },
+        ] {
+            let err = check(&AddSchedule { cron: "0 9 * * *".into(), channel: "tasks".into(), record: json!({}), when: Some(bad) }).unwrap_err();
+            assert!(matches!(err, Refusal::When(_)), "expected When refusal, got {err:?}");
+            assert_eq!(err.code(), ErrorCode::InvalidRequest);
+        }
+        let big_input = ScheduleWhen { fragment: None, op: "check".into(), input: Some(json!({ "pad": "x".repeat(limits::SCHEDULE_WHEN_INPUT_MAX_BYTES) })), field: "due".into() };
+        let too_big = check(&AddSchedule { cron: "0 9 * * *".into(), channel: "tasks".into(), record: json!({}), when: Some(big_input) }).unwrap_err();
+        assert!(matches!(too_big, Refusal::WhenInputTooLarge(_)));
+        assert_eq!(too_big.code(), ErrorCode::TooLarge);
+
+        // Truthiness evaluation (`when_matches`).
+        assert!(when_matches(&json!({ "pending": 3 }), "pending"));
+        assert!(!when_matches(&json!({ "pending": 0 }), "pending"));
+        assert!(!when_matches(&json!({ "pending": -1 }), "pending"));
+        assert!(when_matches(&json!({ "due": true }), "due"));
+        assert!(!when_matches(&json!({ "due": false }), "due"));
+        assert!(!when_matches(&json!({ "due": null }), "due"));
+        assert!(!when_matches(&json!({}), "due"));
+        assert!(when_matches(&json!({ "counts": { "pending": 1 } }), "counts.pending"));
+        assert!(!when_matches(&json!({ "counts": { "pending": 0 } }), "counts.pending"));
+        assert!(when_matches(&json!({ "items": ["a"] }), "items"));
+        assert!(!when_matches(&json!({ "items": [] }), "items"));
+        assert!(when_matches(&json!({ "msg": "hi" }), "msg"));
+        assert!(!when_matches(&json!({ "msg": "" }), "msg"));
     }
 }

@@ -970,7 +970,7 @@ impl FragmentCell {
     /// acts and is named as the agent alone, as if it had signed without
     /// `for`, so an app is never told its owner with the agent's role.
     /// Anyone else who asked it is themselves here, never the agent (FIN-720).
-    fn as_whom(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
+    pub(crate) fn as_whom(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
         let Some(mut signed) = signed else { return Ok(None) };
         let Some(owner) = signed.acting_for.as_deref().filter(|_| signed.other_asker().is_none()) else { return Ok(Some(signed)) };
         #[derive(serde::Deserialize)]
@@ -1437,6 +1437,13 @@ impl FragmentCell {
                 let body = body_json(&mut req).await?;
                 let id = id.to_string();
                 self.set_schedule(&caller, &id, body).await
+            }
+            (Method::Post, ["api", "schedules", id, "fire"]) => {
+                let bytes = req.bytes().await?;
+                let body: fragment_proto::FireSchedule =
+                    if bytes.is_empty() { Default::default() } else { serde_json::from_slice(&bytes).map_err(|e| CellError::invalid(format!("body: {e}")))? };
+                let id = id.to_string();
+                self.fire_schedule(&caller, &id, body).await
             }
             (Method::Delete, ["api", "schedules", id]) => self.remove_schedule(&caller, id),
             // its app's database, for its owner (export.rs)
