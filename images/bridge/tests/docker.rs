@@ -282,7 +282,10 @@ async fn the_stub_image() {
 /// as Cloudflare's does (measured on preview, 2026-12-04), the stub still
 /// pins the platform's names, its copy bound over the file, and reaches
 /// the platform by them alone: no `--add-host` reaches a hosts file the
-/// container mounts itself, and no DNS knows the names.
+/// container mounts itself, and no DNS knows the names. Run without
+/// AppArmor: Docker's default profile, on a host that has it (GitHub's
+/// Ubuntu runners), denies every mount whatever the capabilities, so the
+/// bind would fail there and nowhere else.
 #[tokio::test]
 #[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
 async fn the_stub_image_pins_the_platforms_names_on_a_read_only_hosts_file() {
@@ -298,7 +301,7 @@ async fn the_stub_image_pins_the_platforms_names_on_a_read_only_hosts_file() {
     let hosts = dir.join("hosts");
     std::fs::write(&hosts, "127.0.0.1\tlocalhost\n").unwrap();
     let mount = format!("{}:/etc/hosts:ro", hosts.display());
-    let c = Container::run_with(Runtime::Docker, "fragment-stub:test", fake.addr.port(), model.addr.port(), &[("FRAGMENT_INTERNAL_PIN", gateway.as_str())], &["--cap-add", "SYS_ADMIN", "-v", &mount]);
+    let c = Container::run_with(Runtime::Docker, "fragment-stub:test", fake.addr.port(), model.addr.port(), &[("FRAGMENT_INTERNAL_PIN", gateway.as_str())], &["--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "-v", &mount]);
     fake.until(30_000, "the stub's bridge to reach the platform by its pinned names", |w| w.live_sockets() >= 2).await;
     let seen = c.exec_out(&["cat", "/etc/hosts"]);
     assert!(seen.starts_with("127.0.0.1\tlocalhost\n") && seen.contains(&format!("{gateway} api.fragment.internal model.fragment.internal")), "{seen}\n{}", c.logs());
