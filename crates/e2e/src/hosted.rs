@@ -363,6 +363,7 @@ fn nodeless(only: Option<Vec<String>>, except: Vec<String>, rung: Rung, shared: 
         workos: Fake::absent("WorkOS"),
         upstream: Fake::absent("upstream"),
         openrouter: Fake::absent("OpenRouter"),
+        linear: Fake::absent("Linear"),
         // no operator the deployment names: a section that needs one declares Need::Deployment
         operator: Keys::generate(),
         // read as the run starts (`sections`): a dry run reads no secret
