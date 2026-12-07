@@ -107,7 +107,8 @@ pub struct FinalizedNotices {
 }
 
 /// Durable freshness watermarks for recurring notices whose wire `id` can stay
-/// stable across escalations or recurrences (e.g. `"credit"` or `"spending:*"`).
+/// stable across escalations or recurrences (`"credit"`, and the hour's
+/// `"spending"`: `crate::ledger::said::SPENDING_ID`).
 /// A read acknowledgement older than its watermark (`read_at < since`) does not
 /// mark the newer occurrence as read.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +121,7 @@ impl FreshSince {
     fn for_notice(&self, id: &str) -> Option<i64> {
         if id == "credit" {
             self.credit_at
-        } else if id.starts_with("spending:") {
+        } else if id == crate::ledger::said::SPENDING_ID {
             self.spending_at
         } else {
             None
