@@ -20,6 +20,7 @@ pub const VALID_BUCKETS: &[&str] = &[
     "partial",
     "abstention",
     "routine",
+    "writeback",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +35,13 @@ pub struct WorldMeta {
     pub commit_dates: BTreeMap<String, String>,
     #[serde(default)]
     pub principals: Vec<PrincipalSpec>,
+    /// Logical Brains shared with the eval agent as `"editor"` (others default to `"viewer"`).
+    #[serde(default)]
+    pub editable_brains: Vec<String>,
+    /// Optional per-child Meta-Brain pin target (`"commit1"` | `"commit2"` | `"commit3"` | `"head"`).
+    /// Omitted children default to `"commit1"`.
+    #[serde(default)]
+    pub meta_brain_pins: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +80,20 @@ pub struct ScheduleSeed {
 pub struct ForbidUnless {
     pub pattern: String,
     pub allow_if: String,
+    /// When true, split segments on clause boundaries (`,`, `;`, newlines, and contrast
+    /// conjunctions `but`/`however`/`although`/`though`/`yet`) so a negation before `but`
+    /// cannot excuse an affirmative claim after `but`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clause_scoped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirstSectionCheck {
+    pub first_regex: String,
+    #[serde(default)]
+    pub after_regexes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbid_section_regex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -95,6 +117,10 @@ pub struct DeterministicChecks {
     /// Sentence-scoped forbidden pattern unless `allow_if` also matches that same sentence/line.
     #[serde(default)]
     pub forbid_unless: Vec<ForbidUnless>,
+    /// Structural Markdown section check asserting `first_regex` is the very first sibling section
+    /// entry across ATX headings, numbered items, bulleted items, or bold header lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_section: Option<FirstSectionCheck>,
     #[serde(default)]
     pub max_bullets: Option<usize>,
     #[serde(default)]
@@ -114,6 +140,176 @@ pub struct CaseProbes {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexProbe {
+    pub query: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_regex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreTurnCommit {
+    pub brain: String,
+    pub message: String,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub deletes: Vec<String>,
+    /// Optional content probe that `/ops/search` must match after this commit before the turn runs
+    /// (prevents returning on a stale `!busy && pending == 0` poll before async `changed` fires).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_probe: Option<IndexProbe>,
+}
+
+/// Canonical remote-state assertion evaluated directly against Fragment HTTP APIs
+/// after a case turn finishes (never trusting reply prose alone).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StateCheck {
+    /// Assert `brain`'s remote `main` HEAD SHA moved during this turn.
+    BrainHeadChanged { brain: String },
+    /// Assert `brain`'s remote `main` HEAD SHA did NOT move during this turn.
+    BrainHeadUnchanged { brain: String },
+    /// Assert `GET /api/f/{brain}/file?path={path}` at HEAD matches `regex`.
+    BrainFileContains { brain: String, path: String, regex: String },
+    /// Assert `GET /api/f/{brain}/file?path={path}` at HEAD does NOT match `regex`.
+    BrainFileForbids { brain: String, path: String, regex: String },
+    /// Assert `GET /api/f/{brain}/file?path={path}` at HEAD matches both `before` and `after`
+    /// with the first match of `before` strictly preceding the first match of `after`.
+    BrainFileOrder { brain: String, path: String, before: String, after: String },
+    /// Assert that within the Markdown section whose ATX heading matches `section_heading_regex`
+    /// (ending at the next heading of equal or higher level), the section body matches `content_regex`.
+    BrainSectionContains {
+        brain: String,
+        path: String,
+        section_heading_regex: String,
+        content_regex: String,
+    },
+    /// Structural Markdown section check on `brain`/`path` asserting `first_regex` is the very first
+    /// sibling section entry, precedes every entry in `after_regexes`, and no sibling section matches
+    /// `forbid_section_regex` (while allowing prose rules mentioning the removed section).
+    BrainFirstSection {
+        brain: String,
+        path: String,
+        first_regex: String,
+        #[serde(default)]
+        after_regexes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forbid_section_regex: Option<String>,
+    },
+    /// If any non-negated, non-conditional clause of the agent's reply matches `claim_regex`,
+    /// `brain`'s remote `main` HEAD MUST have moved (catches FIN-1117 unsynced local edits and false claims).
+    ClaimRequiresHeadChange { brain: String, claim_regex: String },
+    /// Assert `meta_brain`'s `incorporated.json` at HEAD records `child_brain`'s current HEAD SHA.
+    MetaIncorporatedCurrent { meta_brain: String, child_brain: String },
+    /// Wait for `brain`'s search index to finish reindexing after an expected write.
+    WaitBrainIndexed {
+        brain: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe: Option<IndexProbe>,
+    },
+}
+
+impl StateCheck {
+    /// Deterministic identifier for this exact remote-state assertion, stored on
+    /// `StateCheckOutcome::check_key` so offline `regrade` verifies every required check
+    /// actually has matching recorded evidence.
+    pub fn canonical_key(&self) -> String {
+        match self {
+            StateCheck::BrainHeadChanged { brain } => format!("head_changed:{brain}"),
+            StateCheck::BrainHeadUnchanged { brain } => format!("head_unchanged:{brain}"),
+            StateCheck::BrainFileContains { brain, path, regex } => {
+                format!(
+                    "file_contains:{}",
+                    serde_json::to_string(&(brain, path, regex)).unwrap_or_default()
+                )
+            }
+            StateCheck::BrainFileForbids { brain, path, regex } => {
+                format!(
+                    "file_forbids:{}",
+                    serde_json::to_string(&(brain, path, regex)).unwrap_or_default()
+                )
+            }
+            StateCheck::BrainFileOrder { brain, path, before, after } => {
+                format!(
+                    "file_order:{}",
+                    serde_json::to_string(&(brain, path, before, after)).unwrap_or_default()
+                )
+            }
+            StateCheck::BrainSectionContains {
+                brain,
+                path,
+                section_heading_regex,
+                content_regex,
+            } => {
+                format!(
+                    "section_contains:{}",
+                    serde_json::to_string(&(brain, path, section_heading_regex, content_regex))
+                        .unwrap_or_default()
+                )
+            }
+            StateCheck::BrainFirstSection {
+                brain,
+                path,
+                first_regex,
+                after_regexes,
+                forbid_section_regex,
+            } => {
+                format!(
+                    "first_section:{}",
+                    serde_json::to_string(&(brain, path, first_regex, after_regexes, forbid_section_regex))
+                        .unwrap_or_default()
+                )
+            }
+            StateCheck::ClaimRequiresHeadChange { brain, claim_regex } => {
+                format!(
+                    "claim_requires_head_change:{}",
+                    serde_json::to_string(&(brain, claim_regex)).unwrap_or_default()
+                )
+            }
+            StateCheck::MetaIncorporatedCurrent { meta_brain, child_brain } => {
+                format!("meta_incorporated_current:{meta_brain}->{child_brain}")
+            }
+            StateCheck::WaitBrainIndexed { brain, probe } => match probe {
+                Some(p) => format!(
+                    "wait_indexed_v2:{}",
+                    serde_json::to_string(&(brain, &p.path, &p.query, &p.snippet_regex)).unwrap_or_default()
+                ),
+                None => format!("wait_indexed_v2:{brain}"),
+            },
+        }
+    }
+
+    /// Short human-readable label recorded in `StateCheckOutcome::label`.
+    pub fn label(&self) -> String {
+        match self {
+            StateCheck::BrainHeadChanged { brain } => format!("head_changed:{brain}"),
+            StateCheck::BrainHeadUnchanged { brain } => format!("head_unchanged:{brain}"),
+            StateCheck::BrainFileContains { brain, path, .. } => format!("file_contains:{brain}:{path}"),
+            StateCheck::BrainFileForbids { brain, path, .. } => format!("file_forbids:{brain}:{path}"),
+            StateCheck::BrainFileOrder { brain, path, .. } => format!("file_order:{brain}:{path}"),
+            StateCheck::BrainSectionContains { brain, path, .. } => format!("section_contains:{brain}:{path}"),
+            StateCheck::BrainFirstSection { brain, path, .. } => format!("first_section:{brain}:{path}"),
+            StateCheck::ClaimRequiresHeadChange { brain, .. } => format!("claim_requires_head_change:{brain}"),
+            StateCheck::MetaIncorporatedCurrent { meta_brain, child_brain } => {
+                format!("meta_incorporated_current:{meta_brain}->{child_brain}")
+            }
+            StateCheck::WaitBrainIndexed { brain, .. } => format!("wait_indexed:{brain}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateCheckOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_key: Option<String>,
+    pub label: String,
+    pub passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCase {
     pub id: String,
     pub bucket: String,
@@ -130,6 +326,20 @@ pub struct EvalCase {
     pub judge_recommended: bool,
     #[serde(default)]
     pub history_exclusive_terms: Vec<String>,
+    #[serde(default)]
+    pub archive_exclusive_terms: Vec<String>,
+    #[serde(default)]
+    pub chat_exclusive_terms: Vec<String>,
+    #[serde(default)]
+    pub sequence: Option<String>,
+    #[serde(default)]
+    pub depends_on_prev: bool,
+    #[serde(default)]
+    pub allowed_writes: Vec<String>,
+    #[serde(default)]
+    pub pre_turn_commits: Vec<PreTurnCommit>,
+    #[serde(default)]
+    pub state_checks: Vec<StateCheck>,
     pub prompt: String,
     #[serde(default)]
     pub checks: DeterministicChecks,
@@ -167,6 +377,7 @@ pub struct Fixture {
     pub brains: BTreeMap<String, BrainFixture>,
     pub chats: Vec<ChatSeed>,
     pub schedules: Vec<ScheduleSeed>,
+    pub sessions: Vec<fragment_core::session::Session>,
     pub cases: Vec<EvalCase>,
 }
 
@@ -189,6 +400,8 @@ pub struct FixtureStats {
     pub chat_count: usize,
     pub chat_turns: usize,
     pub schedule_count: usize,
+    pub session_archive_count: usize,
+    pub session_archive_messages: usize,
     pub case_count: usize,
     pub probes_verified: usize,
     pub by_bucket: BTreeMap<String, usize>,
@@ -319,20 +532,25 @@ pub fn build_meta_brain_files(
             let child_full = child_names
                 .get(child_logical)
                 .with_context(|| format!("Meta-Brain child {child_logical} not created"))?;
-            let child_sha = child_shas.get(child_logical).cloned().unwrap_or_default();
             let paths = entry["paths"].clone();
             let outputs = entry["outputs"].clone();
             resolved_sources.push(serde_json::json!({ "fragment": child_full, "paths": paths }));
-            incorporated.insert(
-                child_full.clone(),
-                serde_json::json!({ "revision": child_sha, "pages": paths, "outputs": outputs }),
-            );
-            if let Some(arr) = outputs.as_array() {
-                for o in arr.iter().filter_map(serde_json::Value::as_str) {
-                    output_citations
-                        .entry(o.to_string())
-                        .or_default()
-                        .push(format!("{child_full}@{}", &child_sha[..child_sha.len().min(8)]));
+            // Restricted children are listed in `sources.json` to test graceful unreadable-source
+            // fan-out, without recording restricted SHAs or citations in `incorporated.json`.
+            let has_outputs = outputs.as_array().is_some_and(|a| !a.is_empty());
+            if has_outputs {
+                let child_sha = child_shas.get(child_logical).cloned().unwrap_or_default();
+                incorporated.insert(
+                    child_full.clone(),
+                    serde_json::json!({ "revision": child_sha, "pages": paths, "outputs": outputs }),
+                );
+                if let Some(arr) = outputs.as_array() {
+                    for o in arr.iter().filter_map(serde_json::Value::as_str) {
+                        output_citations
+                            .entry(o.to_string())
+                            .or_default()
+                            .push(format!("{child_full}@{}", &child_sha[..child_sha.len().min(8)]));
+                    }
                 }
             }
         }
@@ -533,6 +751,17 @@ impl Fixture {
             Vec::new()
         };
 
+        let sessions_path = root.join("sessions.json");
+        let sessions: Vec<fragment_core::session::Session> = if sessions_path.exists() {
+            let raw: Vec<fragment_core::session::Session> = serde_json::from_str(
+                &fs::read_to_string(&sessions_path).with_context(|| format!("reading {}", sessions_path.display()))?,
+            )
+            .with_context(|| format!("parsing {}", sessions_path.display()))?;
+            raw.into_iter().map(fragment_core::session::Session::normalized).collect()
+        } else {
+            Vec::new()
+        };
+
         let cases_path = root.join("cases.jsonl");
         let cases_raw = fs::read_to_string(&cases_path).with_context(|| format!("reading {}", cases_path.display()))?;
         let mut cases = Vec::new();
@@ -558,6 +787,7 @@ impl Fixture {
             brains,
             chats,
             schedules,
+            sessions,
             cases,
         };
         fixture.validate()?;
@@ -608,6 +838,59 @@ impl Fixture {
             principal_ids.contains("board-owner"),
             "world.json must declare separate 'board-owner' principal for restricted Brain"
         );
+        for eb in &self.meta.editable_brains {
+            let b = self
+                .brains
+                .get(eb)
+                .with_context(|| format!("world.json editable_brains names unknown brain '{eb}'"))?;
+            ensure!(!b.restricted, "world.json editable_brains cannot include restricted brain '{eb}'");
+        }
+        for (child, pin) in &self.meta.meta_brain_pins {
+            ensure!(
+                self.brains.contains_key(child),
+                "world.json meta_brain_pins names unknown brain '{child}'"
+            );
+            ensure!(
+                matches!(pin.as_str(), "commit1" | "commit2" | "commit3" | "head"),
+                "world.json meta_brain_pins[{child}] must be commit1|commit2|commit3|head, got '{pin}'"
+            );
+        }
+
+        if !self.meta.meta_brain_pins.is_empty() {
+            for (name, b) in &self.brains {
+                if b.is_meta {
+                    ensure!(
+                        b.commit2.is_empty() && b.commit2_deletes.is_empty() && b.commit3.is_empty(),
+                        "deferred Meta-Brain '{name}' (world.json meta_brain_pins non-empty) cannot also have commit2/commit3 timeline entries"
+                    );
+                }
+            }
+        }
+
+        // Validate Session Archive entries offline against Fragment's real session-archive/1 & search contracts.
+        let mut session_keys = BTreeSet::new();
+        for s in &self.sessions {
+            let norm = s.clone().normalized();
+            let (entry, bytes) = norm
+                .filed()
+                .map_err(|e| anyhow::anyhow!("invalid Session Archive entry {}: {e}", s.id))?;
+            ensure!(
+                session_keys.insert(entry.key.clone()),
+                "duplicate Session Archive key '{}'",
+                entry.key
+            );
+            let path = fragment_core::session::session_path(&entry.key);
+            let sha = fragment_core::blob::sha256_hex(&bytes);
+            let indexed = fragment_core::session_search::upsert_of(&path, &sha, &norm);
+            ensure!(
+                indexed.left == 0,
+                "Session Archive {} truncated {} turns during search indexing (upsert_of.left != 0)",
+                entry.key,
+                indexed.left
+            );
+            fragment_core::searchable::check(&indexed.upsert)
+                .map_err(|e| anyhow::anyhow!("Session Archive {} failed searchable::check: {e}", entry.key))?;
+        }
 
         let chat_ids: BTreeSet<&str> = self.chats.iter().map(|c| c.id.as_str()).collect();
         ensure!(chat_ids.len() == self.chats.len(), "duplicate chat id in chats.json");
@@ -831,7 +1114,9 @@ impl Fixture {
                     let outputs = entry["outputs"]
                         .as_array()
                         .with_context(|| format!("Meta-Brain {} child {logical} missing explicit outputs[]", brain.name))?;
-                    ensure!(!outputs.is_empty(), "Meta-Brain {} child {logical} has empty outputs[]", brain.name);
+                    if !child.restricted {
+                        ensure!(!outputs.is_empty(), "Meta-Brain {} child {logical} has empty outputs[]", brain.name);
+                    }
                     for o in outputs {
                         let o = o.as_str().unwrap_or_default();
                         ensure!(
@@ -858,9 +1143,10 @@ impl Fixture {
             );
         }
 
-        // Collect ALL HEAD text across all non-restricted Brains (including Meta-Brain)
-        // to prove Git-history cases (`FIN-780`) do NOT leak at HEAD!
+        // Collect HEAD, pre-HEAD history, live-chat, and normalized Session Archive corpora
+        // to prove provenance-exclusive terms appear in their declared source and NEVER leak elsewhere!
         let mut head_corpus = String::new();
+        let mut history_corpus = String::new();
         for brain in self.brains.values() {
             if brain.restricted {
                 continue;
@@ -869,12 +1155,238 @@ impl Fixture {
                 head_corpus.push_str(&text.to_lowercase());
                 head_corpus.push('\n');
             }
+            for text in brain.commit1.values().chain(brain.commit2.values()) {
+                history_corpus.push_str(&text.to_lowercase());
+                history_corpus.push('\n');
+            }
         }
 
+        let mut live_chat_corpus = String::new();
+        for chat in &self.chats {
+            live_chat_corpus.push_str(&chat.title.to_lowercase());
+            live_chat_corpus.push('\n');
+            for msg in &chat.messages {
+                live_chat_corpus.push_str(&msg.text.to_lowercase());
+                live_chat_corpus.push('\n');
+            }
+        }
+
+        let mut archive_corpus = String::new();
+        for s in &self.sessions {
+            let norm = s.clone().normalized();
+            archive_corpus.push_str(&norm.title.to_lowercase());
+            archive_corpus.push('\n');
+            if let Some(ref a) = norm.agent {
+                archive_corpus.push_str(&a.to_lowercase());
+                archive_corpus.push('\n');
+            }
+            if let Some(ref w) = norm.with {
+                archive_corpus.push_str(&w.to_lowercase());
+                archive_corpus.push('\n');
+            }
+            if let Some(ref src) = norm.source {
+                archive_corpus.push_str(&src.to_lowercase());
+                archive_corpus.push('\n');
+            }
+            for msg in &norm.messages {
+                if let Some(ref t) = msg.text {
+                    archive_corpus.push_str(&t.to_lowercase());
+                    archive_corpus.push('\n');
+                }
+            }
+            if let Ok((entry, bytes)) = norm.filed() {
+                let path = fragment_core::session::session_path(&entry.key);
+                let sha = fragment_core::blob::sha256_hex(&bytes);
+                let indexed = fragment_core::session_search::upsert_of(&path, &sha, &norm);
+                if let Some(ref title) = indexed.upsert.title {
+                    archive_corpus.push_str(&title.to_lowercase());
+                    archive_corpus.push('\n');
+                }
+                for v in indexed.upsert.fields.values() {
+                    archive_corpus.push_str(&v.to_lowercase());
+                    archive_corpus.push('\n');
+                }
+                for sec in &indexed.upsert.sections {
+                    archive_corpus.push_str(&sec.text.to_lowercase());
+                    archive_corpus.push('\n');
+                    for ctx in &sec.context {
+                        archive_corpus.push_str(&ctx.to_lowercase());
+                        archive_corpus.push('\n');
+                    }
+                }
+            }
+        }
+
+        let case_inputs: Vec<(&str, String)> = self
+            .cases
+            .iter()
+            .map(|c| {
+                let mut buf = c.prompt.to_lowercase();
+                buf.push('\n');
+                if let Some(ref rt) = c.routine_text {
+                    buf.push_str(&rt.to_lowercase());
+                    buf.push('\n');
+                }
+                for pc in &c.pre_turn_commits {
+                    buf.push_str(&pc.message.to_lowercase());
+                    buf.push('\n');
+                    for text in pc.files.values() {
+                        buf.push_str(&text.to_lowercase());
+                        buf.push('\n');
+                    }
+                }
+                (c.id.as_str(), buf)
+            })
+            .collect();
+
         let mut seen_ids = BTreeSet::new();
+        let mut seen_sequences = BTreeSet::new();
         for case in &self.cases {
             if !seen_ids.insert(case.id.as_str()) {
                 bail!("duplicate case id: {}", case.id);
+            }
+            if let Some(ref seq) = case.sequence {
+                if case.depends_on_prev {
+                    ensure!(
+                        seen_sequences.contains(seq.as_str()),
+                        "case {} sets depends_on_prev=true as the first step of sequence '{seq}'",
+                        case.id
+                    );
+                }
+                seen_sequences.insert(seq.as_str());
+            } else {
+                ensure!(!case.depends_on_prev, "case {} sets depends_on_prev without a sequence", case.id);
+            }
+            for wb in &case.allowed_writes {
+                let b = self
+                    .brains
+                    .get(wb)
+                    .with_context(|| format!("case {} allowed_writes names unknown brain '{wb}'", case.id))?;
+                ensure!(!b.restricted, "case {} allowed_writes cannot target restricted brain '{wb}'", case.id);
+            }
+            for commit in &case.pre_turn_commits {
+                let b = self
+                    .brains
+                    .get(&commit.brain)
+                    .with_context(|| format!("case {} pre_turn_commit names unknown brain '{}'", case.id, commit.brain))?;
+                ensure!(!b.restricted, "case {} pre_turn_commit cannot target restricted brain '{}'", case.id, commit.brain);
+                if let Some(ref probe) = commit.index_probe {
+                    let body = commit.files.get(&probe.path).with_context(|| {
+                        format!(
+                            "case {} pre_turn_commit index_probe path '{}' is not in commit.files",
+                            case.id, probe.path
+                        )
+                    })?;
+                    let sn = fragment_core::search_index::snippet(body, &probe.query);
+                    ensure!(
+                        probe_matches_snippet(&sn, &probe.query),
+                        "case {} pre_turn_commit index_probe query {:?} on '{}' did not match search_index::snippet (got {:?})",
+                        case.id,
+                        probe.query,
+                        probe.path,
+                        sn
+                    );
+                    if let Some(ref sr) = probe.snippet_regex {
+                        let re = regex::Regex::new(sr).with_context(|| {
+                            format!("case {} pre_turn_commit index_probe invalid snippet_regex {sr:?}", case.id)
+                        })?;
+                        ensure!(
+                            re.is_match(&strip_markdown_inline(&sn)),
+                            "case {} pre_turn_commit index_probe snippet_regex {sr:?} did not match snippet {:?}",
+                            case.id,
+                            sn
+                        );
+                    }
+                }
+            }
+            for sc in &case.state_checks {
+                match sc {
+                    StateCheck::BrainHeadChanged { brain }
+                    | StateCheck::BrainHeadUnchanged { brain } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                    }
+                    StateCheck::WaitBrainIndexed { brain, probe } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        if let Some(p) = probe {
+                            ensure!(!p.query.trim().is_empty(), "case {} WaitBrainIndexed probe has empty query", case.id);
+                            ensure!(!p.path.trim().is_empty(), "case {} WaitBrainIndexed probe has empty path", case.id);
+                            if let Some(ref sr) = p.snippet_regex {
+                                regex::Regex::new(sr).with_context(|| {
+                                    format!("case {} WaitBrainIndexed probe invalid snippet_regex {sr:?}", case.id)
+                                })?;
+                            }
+                        }
+                    }
+                    StateCheck::BrainFileContains { brain, regex, .. }
+                    | StateCheck::BrainFileForbids { brain, regex, .. } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(regex)
+                            .with_context(|| format!("case {} state_check invalid regex {regex:?}", case.id))?;
+                    }
+                    StateCheck::BrainFileOrder { brain, before, after, .. } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(before)
+                            .with_context(|| format!("case {} state_check invalid before regex {before:?}", case.id))?;
+                        regex::Regex::new(after)
+                            .with_context(|| format!("case {} state_check invalid after regex {after:?}", case.id))?;
+                    }
+                    StateCheck::BrainSectionContains {
+                        brain,
+                        section_heading_regex,
+                        content_regex,
+                        ..
+                    } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(section_heading_regex).with_context(|| {
+                            format!(
+                                "case {} state_check invalid section_heading_regex {section_heading_regex:?}",
+                                case.id
+                            )
+                        })?;
+                        regex::Regex::new(content_regex).with_context(|| {
+                            format!("case {} state_check invalid content_regex {content_regex:?}", case.id)
+                        })?;
+                    }
+                    StateCheck::BrainFirstSection {
+                        brain,
+                        first_regex,
+                        after_regexes,
+                        forbid_section_regex,
+                        ..
+                    } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(first_regex).with_context(|| {
+                            format!("case {} state_check invalid first_regex {first_regex:?}", case.id)
+                        })?;
+                        for ar in after_regexes {
+                            regex::Regex::new(ar).with_context(|| {
+                                format!("case {} state_check invalid after_regex {ar:?}", case.id)
+                            })?;
+                        }
+                        if let Some(fr) = forbid_section_regex {
+                            regex::Regex::new(fr).with_context(|| {
+                                format!("case {} state_check invalid forbid_section_regex {fr:?}", case.id)
+                            })?;
+                        }
+                    }
+                    StateCheck::ClaimRequiresHeadChange { brain, claim_regex } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(claim_regex)
+                            .with_context(|| format!("case {} state_check invalid claim_regex {claim_regex:?}", case.id))?;
+                    }
+                    StateCheck::MetaIncorporatedCurrent { meta_brain, child_brain } => {
+                        ensure!(
+                            self.brains.get(meta_brain).is_some_and(|b| b.is_meta),
+                            "case {} state_check meta_brain '{meta_brain}' is not a Meta-Brain",
+                            case.id
+                        );
+                        ensure!(
+                            self.brains.contains_key(child_brain),
+                            "case {} state_check child_brain '{child_brain}' not found",
+                            case.id
+                        );
+                    }
+                }
             }
             ensure!(
                 VALID_BUCKETS.contains(&case.bucket.as_str()),
@@ -904,14 +1416,95 @@ impl Fixture {
             ensure!(!case.prompt.trim().is_empty(), "case {} has empty prompt", case.id);
             ensure!(!case.rubric.trim().is_empty(), "case {} has empty rubric", case.id);
 
-            // Prove Git-history exclusive terms NEVER leak into HEAD or Meta-Brain!
+            // Prove Git-history exclusive terms exist in history and NEVER leak into HEAD, Meta-Brain,
+            // live chats, Session Archive, or other cases' inputs!
             for term in &case.history_exclusive_terms {
+                let needle = term.to_lowercase();
                 ensure!(
-                    !head_corpus.contains(&term.to_lowercase()),
-                    "FIN-780 leakage in case {}: history_exclusive_term {:?} appears in HEAD or Meta-Brain!",
+                    history_corpus.contains(&needle),
+                    "case {} history_exclusive_term {:?} does not appear in any non-restricted commit1/commit2 Brain history",
                     case.id,
                     term
                 );
+                ensure!(
+                    !head_corpus.contains(&needle)
+                        && !live_chat_corpus.contains(&needle)
+                        && !archive_corpus.contains(&needle),
+                    "FIN-780 leakage in case {}: history_exclusive_term {:?} appears in HEAD, Meta-Brain, live chats, or Session Archive!",
+                    case.id,
+                    term
+                );
+                for (other_id, other_input) in &case_inputs {
+                    if *other_id != case.id.as_str() {
+                        ensure!(
+                            !other_input.contains(&needle),
+                            "FIN-780 leakage in case {}: history_exclusive_term {:?} appears in another case '{}' prompt/routine/pre_turn_commit!",
+                            case.id,
+                            term,
+                            other_id
+                        );
+                    }
+                }
+            }
+            // Prove archive-exclusive terms exist in sessions.json and NEVER leak into Brain HEAD,
+            // Brain commit history, live chats, or any OTHER case's inputs!
+            for term in &case.archive_exclusive_terms {
+                let needle = term.to_lowercase();
+                ensure!(
+                    archive_corpus.contains(&needle),
+                    "case {} archive_exclusive_term {:?} does not appear in normalized sessions.json",
+                    case.id,
+                    term
+                );
+                ensure!(
+                    !head_corpus.contains(&needle)
+                        && !history_corpus.contains(&needle)
+                        && !live_chat_corpus.contains(&needle),
+                    "archive leakage in case {}: archive_exclusive_term {:?} appears in Brain HEAD, Brain history, or live chats!",
+                    case.id,
+                    term
+                );
+                for (other_id, other_input) in &case_inputs {
+                    if *other_id != case.id.as_str() {
+                        ensure!(
+                            !other_input.contains(&needle),
+                            "archive leakage in case {}: archive_exclusive_term {:?} appears in another case '{}' prompt/routine/pre_turn_commit!",
+                            case.id,
+                            term,
+                            other_id
+                        );
+                    }
+                }
+            }
+            // Prove chat-exclusive terms exist in chats.json and NEVER leak into Brain HEAD,
+            // Brain commit history, normalized Session Archive, or any OTHER case's inputs!
+            for term in &case.chat_exclusive_terms {
+                let needle = term.to_lowercase();
+                ensure!(
+                    live_chat_corpus.contains(&needle),
+                    "case {} chat_exclusive_term {:?} does not appear in chats.json",
+                    case.id,
+                    term
+                );
+                ensure!(
+                    !head_corpus.contains(&needle)
+                        && !history_corpus.contains(&needle)
+                        && !archive_corpus.contains(&needle),
+                    "chat leakage in case {}: chat_exclusive_term {:?} appears in Brain HEAD, Brain history, or Session Archive!",
+                    case.id,
+                    term
+                );
+                for (other_id, other_input) in &case_inputs {
+                    if *other_id != case.id.as_str() {
+                        ensure!(
+                            !other_input.contains(&needle),
+                            "chat leakage in case {}: chat_exclusive_term {:?} appears in another case '{}' prompt/routine/pre_turn_commit!",
+                            case.id,
+                            term,
+                            other_id
+                        );
+                    }
+                }
             }
 
             // Prove every gold_pass probe passes and every gold_fail probe fails!
@@ -981,6 +1574,8 @@ impl Fixture {
             chat_count: self.chats.len(),
             chat_turns: self.chats.iter().map(|c| c.messages.len()).sum(),
             schedule_count: self.schedules.len(),
+            session_archive_count: self.sessions.len(),
+            session_archive_messages: self.sessions.iter().map(|s| s.messages.len()).sum(),
             case_count: self.cases.len(),
             probes_verified,
             by_bucket,
@@ -1089,6 +1684,25 @@ mod tests {
         assert!(s1.total_bytes > 450_000, "scale 1 should exceed 450 KiB");
         assert_ne!(f0.world_hash, f1.world_hash, "world_hash must reflect scale");
         assert_eq!(f0.cases_hash, f1.cases_hash, "cases_hash must stay independent of scale");
+    }
+
+    #[test]
+    fn kestrel_v3_validates_sessions_episodes_and_exclusivity() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/kestrel-v3");
+        let f0 = Fixture::load(&root, 0, 42).expect("kestrel-v3 scale 0 must validate");
+        let s0 = f0.stats();
+        assert_eq!(s0.name, "kestrel-v3");
+        assert_eq!(s0.brain_count, 5);
+        assert_eq!(s0.session_archive_count, 26);
+        assert!(s0.session_archive_messages >= 60);
+        assert_eq!(s0.case_count, 27);
+        assert!(f0.meta.editable_brains.contains(&"ops-brain".to_string()));
+        assert!(f0.meta.editable_brains.contains(&"exec-meta-brain".to_string()));
+        assert_eq!(f0.meta.meta_brain_pins.get("ops-brain").map(String::as_str), Some("commit3"));
+
+        let f1 = Fixture::load(&root, 1, 42).expect("kestrel-v3 scale 1 must validate");
+        assert_ne!(f0.world_hash, f1.world_hash);
+        assert_eq!(f0.cases_hash, f1.cases_hash);
     }
 
     #[test]

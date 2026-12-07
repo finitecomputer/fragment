@@ -16,8 +16,9 @@ use sha2::{Digest, Sha256};
 
 use crate::fixture::{
     build_meta_brain_files, chunk_file_ops_requests, commit_key_prefix, commit_message,
-    index_probes_for_revision, probe_matches_snippet, FileOp, Fixture,
+    index_probes_for_revision, probe_matches_snippet, strip_markdown_inline, FileOp, Fixture,
 };
+use crate::report::ToolTraceEntry;
 
 fn ensure_verified_computer_image(image: &str, allow_stub: bool, context: &str) -> Result<()> {
     let trimmed = image.trim();
@@ -82,6 +83,9 @@ pub struct SeedState {
     pub chats: BTreeMap<String, String>,
     /// Logical schedule id -> numeric Fragment schedule id (paused at seed).
     pub schedules: BTreeMap<String, i64>,
+    /// Created Session Archive fragment name (`template: "sessions"`), if the fixture seeds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_fragment: Option<String>,
     /// Verified outcomes of live-feedback seed turns (empty for history-import mode).
     #[serde(default)]
     pub seed_turns: Vec<SeedTurnRecord>,
@@ -172,14 +176,29 @@ impl FragmentClient {
         }
     }
 
-    /// Sends a NIP-98 signed request with automatic retry on transient 5xx responses (e.g. 503 deploying).
-    pub fn signed(&self, keys: &Keys, method: &str, path: &str, json_body: Option<&Value>) -> Result<HttpReply> {
+    /// Sends a NIP-98 signed request with automatic retry on transient 5xx responses (e.g. 503 deploying),
+    /// and optionally on transport errors when the request is idempotent (such as channel POST with
+    /// client-generated `{id, body}`), returning both the final result and whether ANY attempt observed
+    /// an ambiguous outcome (5xx, 408 timeout, or transport error) even if a later retry returned 429/4xx.
+    fn signed_inner(
+        &self,
+        keys: &Keys,
+        method: &str,
+        path: &str,
+        json_body: Option<&Value>,
+        retry_transport: bool,
+    ) -> (Result<HttpReply>, bool) {
         let url = format!("{}{}", self.base_url, path);
         let bytes = match json_body {
-            Some(v) => serde_json::to_vec(v)?,
+            Some(v) => match serde_json::to_vec(v) {
+                Ok(b) => b,
+                Err(e) => return (Err(e.into()), false),
+            },
             None => Vec::new(),
         };
         let mut last_reply = None;
+        let mut last_err = None;
+        let mut saw_ambiguous = false;
         for attempt in 0..4u32 {
             let auth = keys.header(method, &url, &bytes, now_s());
             let mut req = self.agent.request(method, &url).set("Authorization", &auth);
@@ -191,15 +210,66 @@ impl FragmentClient {
             } else {
                 req.send_bytes(&bytes)
             };
-            let reply = parse_ureq(resp)?;
-            if reply.status >= 500 && reply.status < 600 && attempt < 3 {
+            let reply = match parse_ureq(resp) {
+                Ok(r) => r,
+                Err(e) => {
+                    saw_ambiguous = true;
+                    if retry_transport && attempt < 3 {
+                        last_err = Some(e);
+                        thread::sleep(Duration::from_millis(500 * (attempt as u64 + 1)));
+                        continue;
+                    }
+                    return (Err(e), true);
+                }
+            };
+            if reply.status == 408 || (500..600).contains(&reply.status) {
+                saw_ambiguous = true;
+            }
+            if (500..600).contains(&reply.status) && attempt < 3 {
                 last_reply = Some(reply);
                 thread::sleep(Duration::from_millis(500 * (attempt as u64 + 1)));
                 continue;
             }
-            return Ok(reply);
+            return (Ok(reply), saw_ambiguous);
         }
-        Ok(last_reply.expect("retry loop returned"))
+        if let Some(reply) = last_reply {
+            (Ok(reply), saw_ambiguous)
+        } else {
+            (
+                Err(last_err.expect("retry loop returned without reply or error")),
+                saw_ambiguous,
+            )
+        }
+    }
+
+    /// Sends a NIP-98 signed request with automatic retry on transient 5xx responses,
+    /// returning `(result, saw_ambiguous)`.
+    pub fn signed_with_ambiguity(
+        &self,
+        keys: &Keys,
+        method: &str,
+        path: &str,
+        json_body: Option<&Value>,
+    ) -> (Result<HttpReply>, bool) {
+        self.signed_inner(keys, method, path, json_body, false)
+    }
+
+    /// Sends an idempotent NIP-98 signed request with automatic retry on both transient 5xx
+    /// responses AND dropped-connection transport errors (recovering lost ACKs via Fragment's
+    /// idempotent `{id, body}` replay), returning `(result, saw_ambiguous)`.
+    pub fn signed_idempotent_with_ambiguity(
+        &self,
+        keys: &Keys,
+        method: &str,
+        path: &str,
+        json_body: Option<&Value>,
+    ) -> (Result<HttpReply>, bool) {
+        self.signed_inner(keys, method, path, json_body, true)
+    }
+
+    /// Sends a NIP-98 signed request with automatic retry on transient 5xx responses (e.g. 503 deploying).
+    pub fn signed(&self, keys: &Keys, method: &str, path: &str, json_body: Option<&Value>) -> Result<HttpReply> {
+        self.signed_with_ambiguity(keys, method, path, json_body).0
     }
 
     fn raw_call(
@@ -514,6 +584,156 @@ impl FragmentClient {
         r.body["name"].as_str().context("missing brain name").map(str::to_string)
     }
 
+    pub fn create_sessions_fragment(&self, keys: &Keys) -> Result<String> {
+        let r = self.signed(
+            keys,
+            "POST",
+            "/api/fragments",
+            Some(&json!({
+                "label": fragment_core::session::LABEL,
+                "template": fragment_core::session::TEMPLATE,
+                "title": fragment_core::session::TITLE,
+                "visibility": "members"
+            })),
+        )?;
+        ensure!(r.status == 200, "creating sessions archive failed: {} {}", r.status, r.text);
+        r.body["name"].as_str().context("missing sessions fragment name").map(str::to_string)
+    }
+
+    /// Reads a UTF-8 file from a fragment's `main` HEAD via `GET /api/f/{fragment}/file?path=...`.
+    /// Returns `Ok(None)` on 404.
+    pub fn read_brain_file(&self, keys: &Keys, fragment: &str, path: &str) -> Result<Option<String>> {
+        let encoded: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+        let r = self.signed(keys, "GET", &format!("/api/f/{fragment}/file?path={encoded}"), None)?;
+        if r.status == 404 {
+            return Ok(None);
+        }
+        ensure!(
+            r.status == 200,
+            "GET /api/f/{fragment}/file?path={path} failed: {} {}",
+            r.status,
+            r.text
+        );
+        Ok(Some(r.text))
+    }
+
+    /// Seeds a genuine `session-archive/1` Fragment (`template: "sessions"`) and upserts every
+    /// session into its search index via `POST /api/f/{name}/search/upsert`.
+    pub fn seed_sessions_archive(
+        &self,
+        owner_keys: &Keys,
+        agent_identity: &str,
+        seed_id: &str,
+        sessions: &[fragment_core::session::Session],
+    ) -> Result<String> {
+        let frag = self.create_sessions_fragment(owner_keys)?;
+        self.add_own_agent(owner_keys, &frag, agent_identity, "editor")?;
+
+        let mut ops: Vec<FileOp> = Vec::new();
+        let mut entries_by_key: BTreeMap<String, fragment_core::session::Entry> = BTreeMap::new();
+        let mut kinds: BTreeSet<fragment_core::session::Kind> = BTreeSet::new();
+        let mut upserts: Vec<(String, fragment_proto::search::Upsert)> = Vec::new();
+
+        for s in sessions {
+            let norm = s.clone().normalized();
+            let (entry, bytes) = norm
+                .filed()
+                .map_err(|e| anyhow::anyhow!("session {} failed filed(): {e}", s.id))?;
+            let path = fragment_core::session::session_path(&entry.key);
+            let sha = fragment_core::blob::sha256_hex(&bytes);
+            let mut indexed = fragment_core::session_search::upsert_of(&path, &sha, &norm);
+            ensure!(
+                indexed.left == 0,
+                "session {} truncated {} turns during search indexing (upsert_of.left != 0)",
+                entry.key,
+                indexed.left
+            );
+            indexed.upsert.replaces = Some(String::new());
+            fragment_core::searchable::check(&indexed.upsert)
+                .map_err(|e| anyhow::anyhow!("session {} failed searchable::check: {e}", entry.key))?;
+            ops.push(FileOp::Put {
+                path: path.clone(),
+                text: String::from_utf8(bytes).context("session JSON must be UTF-8")?,
+            });
+            kinds.insert(entry.kind.clone());
+            entries_by_key.insert(entry.key.clone(), entry);
+            upserts.push((path, indexed.upsert));
+        }
+
+        let (_, file_commits) = self.commit_ops_with_file_commits(
+            owner_keys,
+            &frag,
+            &format!("{seed_id}-sessions-data"),
+            "seed session archive conversations",
+            &ops,
+        )?;
+
+        for entry in entries_by_key.values_mut() {
+            let path = fragment_core::session::session_path(&entry.key);
+            let sha = file_commits
+                .get(&path)
+                .with_context(|| format!("missing commit SHA for seeded session file '{path}'"))?;
+            entry.commit = Some(sha.clone());
+        }
+
+        let mut idx_ops: Vec<FileOp> = Vec::new();
+        for kind in kinds {
+            let idx_path = fragment_core::session::index_path(&kind);
+            let idx_bytes = fragment_core::session::Index::of(kind, &entries_by_key).file();
+            let idx_text = String::from_utf8(idx_bytes).context("session index JSON must be UTF-8")?;
+            idx_ops.push(FileOp::Put { path: idx_path, text: idx_text });
+        }
+        if !idx_ops.is_empty() {
+            self.commit_ops(
+                owner_keys,
+                &frag,
+                &format!("{seed_id}-sessions-idx"),
+                "seed session archive indexes",
+                &idx_ops,
+            )?;
+        }
+
+        // Index every session into Fragment's search index via `/api/f/{name}/search/upsert`.
+        for (path, upsert) in &upserts {
+            let body = serde_json::to_value(upsert)?;
+            let mut attempts = 0usize;
+            loop {
+                attempts += 1;
+                let r = self.signed(owner_keys, "POST", &format!("/api/f/{frag}/search/upsert"), Some(&body))?;
+                if r.status == 200 {
+                    break;
+                }
+                if r.status == 409 {
+                    let current = r.body["current"].as_str();
+                    if current == Some(upsert.revision.as_str()) {
+                        break;
+                    }
+                    bail!(
+                        "indexing Session Archive source {path} on {frag} hit 409 conflict (expected rev {}, server current {:?}): {}",
+                        upsert.revision,
+                        current,
+                        r.text
+                    );
+                }
+                if r.status == 429 && attempts < 6 {
+                    let wait_ms = r.body["retry_after_ms"].as_u64().unwrap_or(1000).min(10_000);
+                    thread::sleep(Duration::from_millis(wait_ms));
+                    continue;
+                }
+                bail!(
+                    "indexing Session Archive source {path} on {frag} failed: {} {}",
+                    r.status,
+                    r.text
+                );
+            }
+        }
+        println!(
+            "  Session Archive -> {frag} ({} conversations committed & indexed via /search/upsert)",
+            sessions.len()
+        );
+        Ok(frag)
+    }
+
     /// Commits file puts/deletes strictly within Fragment's `FILE_WRITES_MAX` (16),
     /// `API_FILES_WRITE_MAX_BYTES` (1 MiB decoded), and `BODY_MAX_BYTES` (2 MiB JSON) limits,
     /// sending the exact serialized request payloads built and measured by `chunk_file_ops_requests`.
@@ -525,9 +745,24 @@ impl FragmentClient {
         message: &str,
         ops: &[FileOp],
     ) -> Result<String> {
+        let (last_commit, _) = self.commit_ops_with_file_commits(keys, fragment, key_prefix, message, ops)?;
+        Ok(last_commit)
+    }
+
+    /// Like `commit_ops`, also returning a map from each committed file path to the exact commit
+    /// SHA of the batch that wrote it (required by `session::Entry::describes`).
+    pub fn commit_ops_with_file_commits(
+        &self,
+        keys: &Keys,
+        fragment: &str,
+        key_prefix: &str,
+        message: &str,
+        ops: &[FileOp],
+    ) -> Result<(String, BTreeMap<String, String>)> {
         let bodies = chunk_file_ops_requests(ops, key_prefix, message)?;
         ensure!(!bodies.is_empty(), "commit_ops called with empty op list for {fragment}");
         let mut last_commit = String::new();
+        let mut by_path = BTreeMap::new();
         for (idx, body) in bodies.iter().enumerate() {
             let r = self.signed(keys, "POST", &format!("/api/f/{fragment}/files"), Some(body))?;
             ensure!(r.status == 200, "writing batch {idx} to {fragment} failed: {} {}", r.status, r.text);
@@ -535,9 +770,16 @@ impl FragmentClient {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .with_context(|| format!("POST /api/f/{fragment}/files returned empty commit SHA"))?;
+            if let Some(files) = body["files"].as_array() {
+                for f in files {
+                    if let Some(p) = f["path"].as_str() {
+                        by_path.insert(p.to_string(), sha.to_string());
+                    }
+                }
+            }
             last_commit = sha.to_string();
         }
-        Ok(last_commit)
+        Ok((last_commit, by_path))
     }
 
     /// Adds the owner's own agent directly (`PUT /api/f/{fragment}/members/{principal}`).
@@ -580,6 +822,75 @@ impl FragmentClient {
         Ok(())
     }
 
+    /// Reads a Brain's current `index_status.result.writes` counter (verifying valid typed status JSON).
+    /// Returns `Err` on HTTP failure or malformed status JSON (including missing `writes`) so a failed
+    /// pre-write observation can NEVER silently disable the indexing freshness requirement.
+    pub fn read_brain_index_writes(&self, keys: &Keys, brain: &str) -> Result<u64> {
+        let r = self.signed(
+            keys,
+            "POST",
+            &format!("/api/f/{brain}/ops/index_status"),
+            Some(&json!({ "id": format!("idx-snap-{}", now_ms()), "input": {} })),
+        )?;
+        ensure!(
+            r.status == 200,
+            "POST /api/f/{brain}/ops/index_status failed: {} {}",
+            r.status,
+            r.text
+        );
+        let res = &r.body["result"];
+        ensure!(
+            res["busy"].as_bool().is_some()
+                && res["pending"].as_u64().is_some()
+                && res["pages"].as_u64().is_some(),
+            "POST /api/f/{brain}/ops/index_status returned malformed result (missing busy/pending/pages): {}",
+            r.text
+        );
+        res["writes"].as_u64().with_context(|| {
+            format!(
+                "POST /api/f/{brain}/ops/index_status returned malformed result (missing writes counter): {}",
+                r.text
+            )
+        })
+    }
+
+    /// Reads all indexed `(source -> revision)` entries from `GET /api/f/{brain}/search/sources`
+    /// (paginating `after` until exhausted, per `docs/api.md`).
+    pub fn read_search_source_revisions(
+        &self,
+        keys: &Keys,
+        brain: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        let mut after: Option<String> = None;
+        for _ in 0..100 {
+            let path = match &after {
+                Some(a) => {
+                    let enc: String = url::form_urlencoded::byte_serialize(a.as_bytes()).collect();
+                    format!("/api/f/{brain}/search/sources?after={enc}&limit=500")
+                }
+                None => format!("/api/f/{brain}/search/sources?limit=500"),
+            };
+            let r = self.signed(keys, "GET", &path, None)?;
+            ensure!(r.status == 200, "GET {path} failed: {} {}", r.status, r.text);
+            let sources = r.body["sources"]
+                .as_array()
+                .with_context(|| format!("GET {path} missing 'sources' array: {}", r.text))?;
+            for entry in sources {
+                if let (Some(src), Some(rev)) = (entry["source"].as_str(), entry["revision"].as_str()) {
+                    out.insert(src.to_string(), rev.to_string());
+                }
+            }
+            match r.body["next"].as_str().filter(|s| !s.is_empty()) {
+                Some(next) if after.as_deref() != Some(next) => {
+                    after = Some(next.to_string());
+                }
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
     /// Waits for a Brain's search index to finish indexing ALL expected pages AND verifies
     /// every `(query, expected_path)` probe returns a hit on that exact path!
     pub fn wait_brain_indexed(
@@ -590,9 +901,42 @@ impl FragmentClient {
         probes: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<u64> {
+        let rich: Vec<(&str, &str, Option<&str>)> = probes.iter().map(|(q, p)| (*q, *p, None)).collect();
+        self.wait_brain_indexed_with_revisions(keys, brain, expected_pages, &rich, &[], None, timeout)
+    }
+
+    /// Waits for a Brain's `/ops/index_status` to report valid typed idle fields
+    /// (`busy == false`, `pending == 0`, `pages >= expected_pages`), optional `writes > min_writes_after`,
+    /// optional per-source indexed revision hashes via `GET /api/f/{brain}/search/sources`,
+    /// AND verifies every `(query, expected_path, optional_snippet_regex)` probe via `/ops/search`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_brain_indexed_with_revisions(
+        &self,
+        keys: &Keys,
+        brain: &str,
+        expected_pages: u64,
+        probes: &[(&str, &str, Option<&str>)],
+        expected_source_revisions: &[(&str, &str)],
+        min_writes_after: Option<u64>,
+        timeout: Duration,
+    ) -> Result<u64> {
+        let compiled: Vec<(&str, &str, Option<regex::Regex>)> = probes
+            .iter()
+            .map(|(q, p, sr)| {
+                let re = sr
+                    .map(|pat| {
+                        regex::Regex::new(pat)
+                            .with_context(|| format!("invalid index probe snippet_regex {pat:?}"))
+                    })
+                    .transpose()?;
+                Ok((*q, *p, re))
+            })
+            .collect::<Result<_>>()?;
         let deadline = Instant::now() + timeout;
         let mut attempt = 0u32;
         let mut last_pages = 0u64;
+        let mut last_writes: Option<u64> = None;
+        let mut saw_valid_status = false;
         loop {
             attempt += 1;
             let r = self.signed(
@@ -603,41 +947,77 @@ impl FragmentClient {
             )?;
             if r.status == 200 {
                 let res = &r.body["result"];
-                let busy = res["busy"].as_bool().unwrap_or(false);
-                let pending = res["pending"].as_u64().unwrap_or(0);
-                let pages = res["pages"].as_u64().unwrap_or(0);
-                last_pages = pages;
-                if !busy && pending == 0 && pages >= expected_pages {
-                    let mut all_matched = true;
-                    for (p_idx, (q, expected_path)) in probes.iter().enumerate() {
-                        let sr = self.signed(
-                            keys,
-                            "POST",
-                            &format!("/api/f/{brain}/ops/search"),
-                            Some(&json!({ "id": format!("probe-{attempt}-{p_idx}"), "input": { "q": q, "limit": 50 } })),
-                        )?;
-                        let matched = sr.status == 200
-                            && sr.body["result"]["results"].as_array().is_some_and(|arr| {
-                                arr.iter().any(|h| {
-                                    h["path"].as_str() == Some(*expected_path)
-                                        && h["snippet"]
-                                            .as_str()
-                                            .is_some_and(|sn| probe_matches_snippet(sn, q))
-                                })
-                            });
-                        if !matched {
-                            all_matched = false;
-                            break;
+                if let (Some(busy), Some(pending), Some(pages)) = (
+                    res["busy"].as_bool(),
+                    res["pending"].as_u64(),
+                    res["pages"].as_u64(),
+                ) {
+                    saw_valid_status = true;
+                    last_pages = pages;
+                    let writes = res["writes"].as_u64();
+                    last_writes = writes;
+                    let index_format = res["format"].as_str();
+                    let writes_ok = match (min_writes_after, writes) {
+                        (Some(prev), Some(curr)) => curr > prev,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                    if !busy && pending == 0 && pages >= expected_pages && writes_ok {
+                        let mut all_matched = true;
+                        if !expected_source_revisions.is_empty() {
+                            let revs = self.read_search_source_revisions(keys, brain)?;
+                            for (src, sha) in expected_source_revisions {
+                                let rev_ok = revs.get(*src).is_some_and(|rev| match index_format {
+                                    Some(fmt) if !fmt.is_empty() => rev == &format!("{fmt}:{sha}"),
+                                    _ => rev == sha || rev.ends_with(&format!(":{sha}")),
+                                });
+                                if !rev_ok {
+                                    all_matched = false;
+                                    break;
+                                }
+                            }
                         }
-                    }
-                    if all_matched {
-                        return Ok(pages);
+                        if all_matched {
+                            for (p_idx, (q, expected_path, snippet_re)) in compiled.iter().enumerate() {
+                                let sr = self.signed(
+                                    keys,
+                                    "POST",
+                                    &format!("/api/f/{brain}/ops/search"),
+                                    Some(&json!({ "id": format!("probe-{attempt}-{p_idx}"), "input": { "q": q, "limit": 50 } })),
+                                )?;
+                                let matched = sr.status == 200
+                                    && sr.body["result"]["results"].as_array().is_some_and(|arr| {
+                                        arr.iter().any(|h| {
+                                            if h["path"].as_str() != Some(*expected_path) {
+                                                return false;
+                                            }
+                                            let combined = match (h["heading"].as_str(), h["snippet"].as_str()) {
+                                                (Some(hd), Some(sn)) if !hd.is_empty() => format!("{hd}\n{sn}"),
+                                                (Some(hd), None) => hd.to_string(),
+                                                (_, Some(sn)) => sn.to_string(),
+                                                (None, None) => return false,
+                                            };
+                                            probe_matches_snippet(&combined, q)
+                                                && snippet_re
+                                                    .as_ref()
+                                                    .is_none_or(|re| re.is_match(&strip_markdown_inline(&combined)))
+                                        })
+                                    });
+                                if !matched {
+                                    all_matched = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_matched {
+                            return Ok(pages);
+                        }
                     }
                 }
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "Brain {brain} did not finish indexing within {}s (expected >= {expected_pages} pages, last observed {last_pages}, probes={probes:?})",
+                    "Brain {brain} did not finish indexing within {}s (valid_status={saw_valid_status}, expected >= {expected_pages} pages, last_pages={last_pages}, min_writes_after={min_writes_after:?}, last_writes={last_writes:?}, expected_sources={expected_source_revisions:?}, probes={probes:?})",
                     timeout.as_secs()
                 );
             }
@@ -665,29 +1045,6 @@ impl FragmentClient {
         )?;
         ensure!(r.status == 200, "posting chat record {id} to {chat} failed: {} {}", r.status, r.text);
         r.body["record"]["seq"].as_i64().context("missing record seq")
-    }
-
-    pub fn post_chat_message(&self, keys: &Keys, chat: &str, id: &str, text: &str) -> Result<i64> {
-        self.post_chat_record(keys, chat, id, json!({ "text": text }))
-    }
-
-    pub fn post_routine_task(&self, keys: &Keys, agent_fragment: &str, id: &str, chat: &str, routine_text: &str) -> Result<i64> {
-        let r = self.signed(
-            keys,
-            "POST",
-            &format!("/api/f/{agent_fragment}/channels/tasks"),
-            Some(&json!({
-                "id": id,
-                "body": { "kind": "routine", "text": routine_text, "chat": chat }
-            })),
-        )?;
-        ensure!(
-            r.status == 200,
-            "posting routine task {id} to {agent_fragment}/tasks failed: {} {}",
-            r.status,
-            r.text
-        );
-        r.body["record"]["seq"].as_i64().context("missing tasks record seq")
     }
 
     /// Creates a routine schedule, parses numeric `schedule.id`, and immediately pauses it
@@ -1039,13 +1396,72 @@ impl FragmentClient {
         let (_, chat_cursor_start) = self.read_channel_after(owner_keys, chat, "chat", 0)?;
 
         let started = Instant::now();
-        let (turn, stop_keys) = if trigger == "routine" {
-            let seq = self.post_routine_task(owner_keys, agent_fragment, msg_id, chat, text)?;
-            (turn_of(agent_fragment, agent_fragment, "tasks", seq), owner_keys)
+        let (target_frag, target_chan, stop_keys, post_body) = if trigger == "routine" {
+            (
+                agent_fragment,
+                "tasks",
+                owner_keys,
+                json!({
+                    "id": msg_id,
+                    "body": { "kind": "routine", "text": text, "chat": chat }
+                }),
+            )
         } else {
-            let seq = self.post_chat_message(sender_keys, chat, msg_id, text)?;
-            (turn_of(agent_fragment, chat, "chat", seq), sender_keys)
+            (
+                chat,
+                "chat",
+                sender_keys,
+                json!({ "id": msg_id, "body": { "text": text } }),
+            )
         };
+        let post_keys = if trigger == "routine" { owner_keys } else { sender_keys };
+        let post_path = format!("/api/f/{target_frag}/channels/{target_chan}");
+        // Fragment channel POSTs are idempotent on `{id, body}` (`{record, replayed: true}`),
+        // so `signed_idempotent_with_ambiguity` automatically recovers both transient 5xx and
+        // dropped-connection lost ACKs on retry.
+        // If ALL retries fail:
+        // - Definitive 4xx (e.g. 400/403/404 with zero 5xx/408/transport attempts): return Err (`dispatched = false`).
+        // - Ambiguous failure (ANY attempt hit 5xx/408/transport, even if a later retry hit 429):
+        //   fail closed as `poll_error` (`dispatched = true`) so `--resume` never hides a duplicate dispatch!
+        let (post_res, saw_ambiguous) =
+            self.signed_idempotent_with_ambiguity(post_keys, "POST", &post_path, Some(&post_body));
+        let post_attempt: std::result::Result<i64, (bool, anyhow::Error)> = match post_res {
+            Ok(r) if r.status == 200 => r.body["record"]["seq"]
+                .as_i64()
+                .context("missing record seq")
+                .map_err(|e| (true, e)),
+            Ok(r) => Err((
+                saw_ambiguous,
+                anyhow::anyhow!(
+                    "posting {target_chan} record {msg_id} to {target_frag} failed: {} {}",
+                    r.status,
+                    r.text
+                ),
+            )),
+            Err(e) => Err((true, e)),
+        };
+        let seq = match post_attempt {
+            Ok(seq) => seq,
+            Err((true, post_err)) => {
+                return Ok(TurnOutcome {
+                    answer: String::new(),
+                    visible_reply_count: 0,
+                    tool_steps: 0,
+                    tools: vec![],
+                    tool_trace: vec![],
+                    wall_latency_ms: started.elapsed().as_millis() as u64,
+                    turn_latency_ms: None,
+                    cost_micros: None,
+                    agent_cost_micros: None,
+                    outcome: "poll_error".to_string(),
+                    poll_error: Some(format!(
+                        "ambiguous dispatch POST failure (possible lost ACK): {post_err:#}"
+                    )),
+                });
+            }
+            Err((false, post_err)) => return Err(post_err),
+        };
+        let turn = turn_of(agent_fragment, target_frag, target_chan, seq);
 
         let deadline = started + timeout;
         let mut work_cursor = work_cursor_start;
@@ -1055,7 +1471,25 @@ impl FragmentClient {
         let mut interactive_wait: Option<(&'static str, Instant)> = None;
 
         loop {
-            let (new_work, next_wc) = self.read_channel_after(owner_keys, chat, "work", work_cursor)?;
+            let (new_work, next_wc) = match self.read_channel_after(owner_keys, chat, "work", work_cursor) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.stop_and_settle(stop_keys, owner_keys, chat, &turn, &mut work_cursor, &mut all_work);
+                    return Ok(TurnOutcome {
+                        answer: String::new(),
+                        visible_reply_count: 0,
+                        tool_steps: 0,
+                        tools: vec![],
+                        tool_trace: vec![],
+                        wall_latency_ms: started.elapsed().as_millis() as u64,
+                        turn_latency_ms: None,
+                        cost_micros: None,
+                        agent_cost_micros: None,
+                        outcome: "poll_error".to_string(),
+                        poll_error: Some(format!("post-dispatch work-channel poll failed: {e:#}")),
+                    });
+                }
+            };
             work_cursor = next_wc;
             all_work.extend(new_work);
 
@@ -1118,8 +1552,49 @@ impl FragmentClient {
             .filter(|r| r["body"]["kind"] == "turn.step")
             .filter_map(|r| r["body"]["tool"].as_str().map(str::to_string))
             .collect();
+        let tool_trace: Vec<ToolTraceEntry> = turn_work
+            .iter()
+            .filter(|r| r["body"]["kind"] == "turn.step")
+            .filter_map(|r| {
+                let tool = r["body"]["tool"].as_str()?.to_string();
+                let category = r["body"]["category"].as_str().map(str::to_string);
+                let ok = r["body"]["ok"].as_bool();
+                let args_preview = r["body"].get("args").and_then(|a| {
+                    let s = if let Some(raw) = a.as_str() {
+                        raw.to_string()
+                    } else {
+                        serde_json::to_string(a).ok()?
+                    };
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.chars().take(160).collect())
+                    }
+                });
+                Some(ToolTraceEntry { tool, category, ok, args_preview })
+            })
+            .collect();
 
-        let (chat_recs, _) = self.read_channel_after(owner_keys, chat, "chat", chat_cursor_start)?;
+        let (chat_recs, _) = match self.read_channel_after(owner_keys, chat, "chat", chat_cursor_start) {
+            Ok(v) => v,
+            Err(e) => {
+                self.stop_and_settle(stop_keys, owner_keys, chat, &turn, &mut work_cursor, &mut all_work);
+                return Ok(TurnOutcome {
+                    answer: String::new(),
+                    visible_reply_count: 0,
+                    tool_steps: tools.len(),
+                    tools,
+                    tool_trace,
+                    wall_latency_ms,
+                    turn_latency_ms,
+                    cost_micros: None,
+                    agent_cost_micros: None,
+                    outcome: "poll_error".to_string(),
+                    poll_error: Some(format!("post-dispatch chat-channel read failed: {e:#}")),
+                });
+            }
+        };
         let mut final_replies = Vec::new();
         let mut interim_replies = Vec::new();
         let mut visible_reply_count = 0usize;
@@ -1172,11 +1647,13 @@ impl FragmentClient {
             visible_reply_count,
             tool_steps: tools.len(),
             tools,
+            tool_trace,
             wall_latency_ms,
             turn_latency_ms,
             cost_micros,
             agent_cost_micros,
             outcome: if timed_out { "timeout".to_string() } else { outcome },
+            poll_error: None,
         })
     }
 }
@@ -1186,11 +1663,13 @@ pub struct TurnOutcome {
     pub visible_reply_count: usize,
     pub tool_steps: usize,
     pub tools: Vec<String>,
+    pub tool_trace: Vec<ToolTraceEntry>,
     pub wall_latency_ms: u64,
     pub turn_latency_ms: Option<u64>,
     pub cost_micros: Option<i64>,
     pub agent_cost_micros: Option<i64>,
     pub outcome: String,
+    pub poll_error: Option<String>,
 }
 
 pub struct SeedOptions<'a> {
@@ -1343,8 +1822,12 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
 
     let mut brain_names = BTreeMap::new();
     let mut commit1_shas = BTreeMap::new();
+    let mut commit2_shas = BTreeMap::new();
+    let mut commit3_shas = BTreeMap::new();
     let mut head_shas = BTreeMap::new();
     let mut indexed_pages = BTreeMap::new();
+    let editable_set: BTreeSet<&str> = fixture.meta.editable_brains.iter().map(String::as_str).collect();
+    let defer_meta = !fixture.meta.meta_brain_pins.is_empty();
 
     // Pass 1: Create all non-meta Brains and write Commit 1.
     for (logical, brain) in &fixture.brains {
@@ -1369,9 +1852,10 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
             commit_message(false, "commit1"),
             &c1_ops,
         )?;
-        println!("  Brain {logical} -> {full_name} (commit1={})", &sha1[..sha1.len().min(8)]);
+        let role = if editable_set.contains(logical.as_str()) { "editor" } else { "viewer" };
+        println!("  Brain {logical} -> {full_name} (commit1={}, agent_role={role})", &sha1[..sha1.len().min(8)]);
         if !brain.restricted {
-            client.add_own_agent(&owner_keys, &full_name, &agent_identity, "viewer")?;
+            client.add_own_agent(&owner_keys, &full_name, &agent_identity, role)?;
         } else {
             let denied = client.signed(&owner_keys, "GET", &format!("/api/f/{full_name}/status"), None)?;
             ensure!(
@@ -1386,8 +1870,8 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
         head_shas.insert(logical.clone(), sha1);
     }
 
-    // Pass 2: Create Meta-Brain pinned to Commit 1 SHAs of child Brains (unless ablated).
-    if opts.ablate != Some("meta") {
+    // Pass 2: Create Meta-Brain pinned to Commit 1 SHAs unless deferred for mixed-revision pins or ablated.
+    if opts.ablate != Some("meta") && !defer_meta {
         for (logical, brain) in &fixture.brains {
             if !brain.is_meta {
                 continue;
@@ -1405,8 +1889,9 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
                 commit_message(true, "commit1"),
                 &ops,
             )?;
-            client.add_own_agent(&owner_keys, &full_name, &agent_identity, "viewer")?;
-            println!("  Meta-Brain {logical} -> {full_name} (pinned to child commit1 SHAs)");
+            let role = if editable_set.contains(logical.as_str()) { "editor" } else { "viewer" };
+            client.add_own_agent(&owner_keys, &full_name, &agent_identity, role)?;
+            println!("  Meta-Brain {logical} -> {full_name} (pinned to child commit1 SHAs, agent_role={role})");
             brain_names.insert(logical.clone(), full_name);
             commit1_shas.insert(logical.clone(), sha1.clone());
             head_shas.insert(logical.clone(), sha1);
@@ -1639,6 +2124,7 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
                     &c2_ops,
                 )?;
                 println!("  [timeline {}] Brain {logical} commit2={}", &at[..at.len().min(10)], &sha2[..sha2.len().min(8)]);
+                commit2_shas.insert(logical.clone(), sha2.clone());
                 head_shas.insert(logical.clone(), sha2);
                 // Wait for Commit-2 search index readiness BEFORE dispatching any subsequent live chat turn!
                 if !brain.restricted {
@@ -1674,6 +2160,7 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
                     &c3_ops,
                 )?;
                 println!("  [timeline {}] Brain {logical} commit3={}", &at[..at.len().min(10)], &sha3[..sha3.len().min(8)]);
+                commit3_shas.insert(logical.clone(), sha3.clone());
                 head_shas.insert(logical.clone(), sha3);
                 // Wait for Commit-3 search index readiness BEFORE dispatching any subsequent live chat turn!
                 if !brain.restricted {
@@ -1685,6 +2172,60 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
             }
         }
     }
+
+    // If the fixture uses mixed per-child Meta-Brain pins (`meta_brain_pins`), seed the Meta-Brain
+    // now that child commit1/commit2/commit3 SHAs are all known.
+    if opts.ablate != Some("meta") && defer_meta {
+        let mut pin_shas = BTreeMap::new();
+        for logical in brain_names.keys() {
+            let target = fixture
+                .meta
+                .meta_brain_pins
+                .get(logical)
+                .map(String::as_str)
+                .unwrap_or("commit1");
+            let sha = match target {
+                "commit2" => commit2_shas.get(logical).or_else(|| commit1_shas.get(logical)),
+                "commit3" => commit3_shas.get(logical).or_else(|| commit2_shas.get(logical)).or_else(|| commit1_shas.get(logical)),
+                "head" => head_shas.get(logical),
+                _ => commit1_shas.get(logical),
+            };
+            if let Some(s) = sha {
+                pin_shas.insert(logical.clone(), s.clone());
+            }
+        }
+        for (logical, brain) in &fixture.brains {
+            if !brain.is_meta {
+                continue;
+            }
+            let full_name = client.create_brain(&owner_keys, logical, &pretty_title(logical))?;
+            let files = build_meta_brain_files(brain, &brain_names, &pin_shas)?;
+            let ops: Vec<FileOp> = files
+                .iter()
+                .map(|(p, t)| FileOp::Put { path: p.clone(), text: t.clone() })
+                .collect();
+            let sha1 = client.commit_ops(
+                &owner_keys,
+                &full_name,
+                &commit_key_prefix(&seed_id, logical, "commit1"),
+                commit_message(true, "commit1"),
+                &ops,
+            )?;
+            let role = if editable_set.contains(logical.as_str()) { "editor" } else { "viewer" };
+            client.add_own_agent(&owner_keys, &full_name, &agent_identity, role)?;
+            println!("  Meta-Brain {logical} -> {full_name} (mixed pins={:?}, agent_role={role})", fixture.meta.meta_brain_pins);
+            brain_names.insert(logical.clone(), full_name);
+            commit1_shas.insert(logical.clone(), sha1.clone());
+            head_shas.insert(logical.clone(), sha1);
+        }
+    }
+
+    // Seed native Session Archive (`sessions.json`) unless ablated.
+    let sessions_fragment = if !fixture.sessions.is_empty() && opts.ablate != Some("archive") {
+        Some(client.seed_sessions_archive(&owner_keys, &agent_identity, &seed_id, &fixture.sessions)?)
+    } else {
+        None
+    };
 
     // Final index verification across every accessible Brain on final HEAD revision!
     println!("Verifying final Brain search indexes...");
@@ -1739,6 +2280,7 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
         indexed_pages,
         chats: chat_names,
         schedules: schedule_ids,
+        sessions_fragment,
         seed_turns,
     })
 }
@@ -1773,7 +2315,15 @@ fn parse_ureq(res: std::result::Result<ureq::Response, ureq::Error>) -> Result<H
         .into_iter()
         .filter_map(|v| v.split(';').next().map(|s| s.trim().to_string()))
         .collect();
-    let text = resp.into_string().unwrap_or_default();
+    // Preserve definitive non-408 4xx rejection statuses (e.g. 400/401/403/404) even if reading
+    // the diagnostic error body fails, while propagating body-read errors on 2xx/408/5xx so
+    // truncated HTTP 200 acknowledgements retry cleanly via idempotent replay.
+    let text = if (400..500).contains(&status) && status != 408 {
+        resp.into_string().unwrap_or_default()
+    } else {
+        resp.into_string()
+            .context("HTTP transport error reading response body")?
+    };
     let body = serde_json::from_str(&text).unwrap_or(Value::Null);
     Ok(HttpReply { status, body, text, location, cookies })
 }
@@ -1837,5 +2387,141 @@ mod tests {
         assert_eq!(interactive_wait_kind(&[&p1, &end]), None);
         assert_eq!(interactive_wait_kind(&[&asked]), Some("asked"));
         assert_eq!(interactive_wait_kind(&[&asked, &step]), None);
+    }
+
+    /// Drain the complete HTTP request (headers + declared Content-Length body) so closing or
+    /// replying on the socket never races unread request bytes and triggers TCP RST.
+    fn read_full_request(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            data.extend_from_slice(&buf[..n]);
+            if let Some(h) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&data[..h]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                    .unwrap_or(0);
+                if data.len() >= h + 4 + len {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idempotent_post_retries_transport_drop_and_preserves_ambiguity() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let keys = Keys::generate();
+        let body = json!({"id": "msg-1", "body": {"text": "hi"}});
+
+        // Case 1: dropped TCP connection before headers on attempt 1 -> 200 idempotent replay on attempt 2.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_full_request(&mut stream);
+                if attempt == 0 {
+                    drop(stream); // simulate lost ACK / TCP drop before headers
+                } else {
+                    let payload = r#"{"record":{"seq":7},"replayed":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let client = FragmentClient::new(&format!("http://{addr}"));
+        let (res, ambig) = client.signed_idempotent_with_ambiguity(&keys, "POST", "/api/f/c/channels/chat", Some(&body));
+        let reply = res.expect("should recover via replay after TCP drop");
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body["record"]["seq"], 7);
+        assert!(ambig, "first attempt dropped connection so ambiguity flag stays true");
+        server.join().unwrap();
+
+        // Case 2: dropped TCP connection on attempt 1 -> 429 on attempt 2 keeps saw_ambiguous=true.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener2.accept().unwrap();
+                read_full_request(&mut stream);
+                if attempt == 0 {
+                    drop(stream);
+                } else {
+                    let payload = r#"{"error":"rate limited"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let client2 = FragmentClient::new(&format!("http://{addr2}"));
+        let (res2, ambig2) = client2.signed_idempotent_with_ambiguity(&keys, "POST", "/api/f/c/channels/chat", Some(&body));
+        assert_eq!(res2.unwrap().status, 429);
+        assert!(ambig2, "429 after transport drop must stay ambiguous");
+        server2.join().unwrap();
+
+        // Case 3: HTTP 200 headers sent, then connection drops mid-body -> retries and recovers 200 replay!
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let server3 = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener3.accept().unwrap();
+                read_full_request(&mut stream);
+                if attempt == 0 {
+                    let truncated = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"rec";
+                    let _ = stream.write_all(truncated.as_bytes());
+                    let _ = stream.flush();
+                    drop(stream);
+                } else {
+                    let payload = r#"{"record":{"seq":9},"replayed":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let client3 = FragmentClient::new(&format!("http://{addr3}"));
+        let (res3, ambig3) = client3.signed_idempotent_with_ambiguity(&keys, "POST", "/api/f/c/channels/chat", Some(&body));
+        let reply3 = res3.expect("should recover via replay after truncated 200 ACK body");
+        assert_eq!(reply3.status, 200);
+        assert_eq!(reply3.body["record"]["seq"], 9);
+        assert!(ambig3, "truncated body on attempt 1 must preserve ambiguity flag");
+        server3.join().unwrap();
+
+        // Case 4: HTTP 403 headers sent, then connection drops mid-body -> preserves definitive 403 (0 retries, ambig=false)!
+        let listener4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr4 = listener4.local_addr().unwrap();
+        let server4 = thread::spawn(move || {
+            let (mut stream, _) = listener4.accept().unwrap();
+            read_full_request(&mut stream);
+            let truncated = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"er";
+            let _ = stream.write_all(truncated.as_bytes());
+            let _ = stream.flush();
+            drop(stream);
+        });
+        let client4 = FragmentClient::new(&format!("http://{addr4}"));
+        let (res4, ambig4) = client4.signed_idempotent_with_ambiguity(&keys, "POST", "/api/f/c/channels/chat", Some(&body));
+        assert_eq!(res4.expect("truncated 403 should preserve 403 status").status, 403);
+        assert!(!ambig4, "definitive 403 with truncated diagnostic body must stay unambiguous");
+        server4.join().unwrap();
     }
 }

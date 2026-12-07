@@ -7,6 +7,7 @@ use std::process::Command;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::fixture::StateCheckOutcome;
 use crate::grade::GradeResult;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +69,20 @@ pub struct DriftMarker {
     pub world_drifted: bool,
 }
 
+/// Concise per-step tool invocation metadata captured from `turn.step` records
+/// so trace analysis can distinguish `fragment search` / `fragment write` / `fragment sync`
+/// from raw `grep` or off-platform web calls.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolTraceEntry {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_preview: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaseRunResult {
     pub id: String,
@@ -80,11 +95,15 @@ pub struct CaseRunResult {
     pub answer: String,
     #[serde(default)]
     pub visible_reply_count: usize,
-    /// `scored` (normal turn), `infra_error`, `timeout`, or `not_applicable`.
+    /// `scored` (normal turn), `infra_error`, `timeout`, `blocked` (sequence predecessor failed), or `not_applicable`.
     pub status: String,
     pub grade: GradeResult,
     pub tool_steps: usize,
     pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_trace: Vec<ToolTraceEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_checks: Vec<StateCheckOutcome>,
     pub wall_latency_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_latency_ms: Option<u64>,
@@ -95,10 +114,59 @@ pub struct CaseRunResult {
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub infra_error: Option<String>,
-    /// True if accessible Brain `main` pins did not match `SeedState::head_shas`
+    /// True if accessible Brain `main` pins did not match expected pins
     /// immediately before or after this case turn (preserved across `--resume`).
     #[serde(default)]
     pub world_drifted_at_turn: bool,
+    /// Exact text dispatched to the agent (`routine_text` for routine triggers, `prompt` for chat)
+    /// so offline `regrade` detects edits to dispatched instructions, not only descriptive prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_text: Option<String>,
+    /// SHA-256 hash of `case.pre_turn_commits` when non-empty, verified by offline `regrade`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_turn_commits_hash: Option<String>,
+    /// Pre-turn accessible Brain pins captured immediately before dispatching this turn (kept when
+    /// `state_check_pending` is true so `--resume` can re-observe state without re-running the turn).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_turn_pins: BTreeMap<String, String>,
+    /// Pre-turn Brain `index_status.writes` counters captured before dispatching this turn (kept
+    /// when `state_check_pending` is true so resumed `wait_brain_indexed` checks stay fresh).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_turn_writes: BTreeMap<String, u64>,
+    /// Post-turn accessible Brain pins observed immediately after this turn finished (kept when
+    /// `state_check_pending` is true so `--resume` refuses to re-observe if later mutations moved HEAD).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observed_post_turn_pins: BTreeMap<String, String>,
+    /// True when the agent turn finished cleanly but remote state observation errored transiently
+    /// (allowing `--resume` to re-run `evaluate_state_checks` on the saved answer + `pre_turn_pins`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state_check_pending: bool,
+    /// True when a non-scored row (e.g. a `state_check_pending` row invalidated by later mutations
+    /// or missing post-turn HEAD pin evidence) is permanently resolved and MUST NOT be re-dispatched
+    /// on subsequent `--resume` invocations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
+    /// Original row status preserved when offline `regrade` gates a dependent step to `blocked`,
+    /// so a later regrade restoring the prerequisite only re-scores rows that were originally `scored`
+    /// (never turning a `timeout` or `infra_error` row into a false PASS!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_block_status: Option<String>,
+    /// Original `grade.reasons` preserved alongside `pre_block_status` so unblocking a non-scored
+    /// row (`timeout`/`infra_error`) restores its original failure reasons verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_block_reasons: Option<Vec<String>>,
+    /// True when this sidecar record is a re-grade or pending-state-check resolution update rather
+    /// than a new physical turn dispatch (so sidecar reload does NOT replay historical pins or add
+    /// duplicate dispatch entries).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_regrade_update: bool,
+    /// True when this attempt physically dispatched a turn to the agent (scored, timeout, or turn error).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dispatched: bool,
+    /// Authorized post-turn Brain `main` pin updates (from `pre_turn_commits` and `allowed_writes`)
+    /// so `--resume` replays expected pins accurately without flagging false drift.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub post_turn_pins: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -110,6 +178,8 @@ pub struct GroupSummary {
     pub provisional_scored: usize,
     pub infra_errors: usize,
     pub timeouts: usize,
+    #[serde(default)]
+    pub blocked: usize,
     pub not_applicable: usize,
     pub passed: usize,
     /// End-to-end pass rate (`passed / applicable`) — counts timeouts & infra errors as failures so regressions never hide!
@@ -149,6 +219,10 @@ pub struct EvalReport {
     pub grader: GraderInfo,
     pub trials: usize,
     pub order_seed: Option<u64>,
+    /// Observed chronological dispatch order (`"<case_id>#t<trial>"`) across initial run and any
+    /// `--resume` retries. Empty on legacy pre-v3 reports (which serialized `cases` sorted by key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_order: Vec<String>,
     pub partial: bool,
     pub world_drifted: bool,
     pub tool_histogram: BTreeMap<String, usize>,
@@ -234,7 +308,7 @@ impl EvalReport {
             None => "n/a".to_string(),
         };
         println!(
-            "\nOVERALL  : {}/{} end-to-end ({:.1}%) | {}/{} scored ({:.1}%) | timeouts={} infra_err={} n/a={} | avg steps={:.2} | p50={:.1}s | cost={cost_str}",
+            "\nOVERALL  : {}/{} end-to-end ({:.1}%) | {}/{} scored ({:.1}%) | timeouts={} infra_err={} blocked={} n/a={} | avg steps={:.2} | p50={:.1}s | cost={cost_str}",
             self.overall.passed,
             self.overall.applicable,
             self.overall.end_to_end_pass_rate * 100.0,
@@ -243,6 +317,7 @@ impl EvalReport {
             self.overall.scored_pass_rate * 100.0,
             self.overall.timeouts,
             self.overall.infra_errors,
+            self.overall.blocked,
             self.overall.not_applicable,
             self.overall.avg_tool_steps,
             self.overall.p50_latency_ms as f64 / 1000.0,
@@ -290,17 +365,21 @@ fn summarize_refs(cases: &[&CaseRunResult]) -> GroupSummary {
     let mut scored_cases = Vec::new();
     let mut infra_errors = 0usize;
     let mut timeouts = 0usize;
+    let mut blocked = 0usize;
     let mut not_applicable = 0usize;
 
     for c in cases {
         match c.status.as_str() {
             "scored" => scored_cases.push(*c),
             "timeout" => timeouts += 1,
+            "blocked" => blocked += 1,
             "not_applicable" => not_applicable += 1,
             _ => infra_errors += 1,
         }
     }
 
+    // `blocked` rows remain in `applicable` (only harness-excluded `not_applicable` is subtracted)
+    // so failing an episode prerequisite cannot shrink the denominator and inflate end-to-end pass rate.
     let applicable = total - not_applicable;
     let scored = scored_cases.len();
     let provisional_scored = scored_cases.iter().filter(|c| c.grade.provisional).count();
@@ -330,6 +409,7 @@ fn summarize_refs(cases: &[&CaseRunResult]) -> GroupSummary {
         provisional_scored,
         infra_errors,
         timeouts,
+        blocked,
         not_applicable,
         passed,
         end_to_end_pass_rate,
@@ -395,6 +475,9 @@ pub fn compute_compare_metrics(base: &EvalReport, cand: &EvalReport, force: bool
     if base.grader != cand.grader {
         mismatches.push(format!("grader differs ({:?} vs {:?})", base.grader, cand.grader));
     }
+    if base.order_seed != cand.order_seed {
+        mismatches.push(format!("order_seed differs ({:?} vs {:?})", base.order_seed, cand.order_seed));
+    }
     if base.partial != cand.partial {
         mismatches.push(format!("partial run mismatch ({} vs {})", base.partial, cand.partial));
     }
@@ -411,6 +494,63 @@ pub fn compute_compare_metrics(base: &EvalReport, cand: &EvalReport, force: bool
     let base_pairs: BTreeSet<(&str, usize)> = base_by_pair.keys().copied().collect();
     let cand_pairs: BTreeSet<(&str, usize)> = cand_by_pair.keys().copied().collect();
     let matched_pairs: BTreeSet<(&str, usize)> = base_pairs.intersection(&cand_pairs).copied().collect();
+    let matched_labels: BTreeSet<String> = matched_pairs
+        .iter()
+        .map(|(id, t)| format!("{id}#t{t}"))
+        .collect();
+    if !base.execution_order.is_empty() || !cand.execution_order.is_empty() {
+        let mut order_mismatch = false;
+        if !base.execution_order.is_empty() && !cand.execution_order.is_empty() {
+            let base_dispatched: BTreeSet<&str> = base.execution_order.iter().map(String::as_str).collect();
+            let cand_dispatched: BTreeSet<&str> = cand.execution_order.iter().map(String::as_str).collect();
+            // Compare relative dispatch order (including repeated-retry multiplicity!) strictly over
+            // labels dispatched in BOTH reports so a candidate whose prerequisite failed (blocking its
+            // dependent) or whose turn wasn't dispatched on one side remains comparable end-to-end!
+            let common_dispatched: BTreeSet<&str> = base_dispatched
+                .intersection(&cand_dispatched)
+                .copied()
+                .filter(|k| matched_labels.contains(*k))
+                .collect();
+            let base_order: Vec<&str> = base
+                .execution_order
+                .iter()
+                .map(String::as_str)
+                .filter(|k| common_dispatched.contains(k))
+                .collect();
+            let cand_order: Vec<&str> = cand
+                .execution_order
+                .iter()
+                .map(String::as_str)
+                .filter(|k| common_dispatched.contains(k))
+                .collect();
+            if base_order != cand_order {
+                order_mismatch = true;
+            }
+        }
+        // Always refuse any repeated physical dispatch (`count > 1`) on matched pairs — whether
+        // one side retried (`[A,B]` vs `[A,B,B]`, `[]` vs `[A,A]`) or both sides retried
+        // (`[A,B,B]` vs `[A,B,B]`) — because retried turns pollute agent/brain state.
+        let mut base_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for k in &base.execution_order {
+            if matched_labels.contains(k.as_str()) {
+                *base_counts.entry(k.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut cand_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for k in &cand.execution_order {
+            if matched_labels.contains(k.as_str()) {
+                *cand_counts.entry(k.as_str()).or_insert(0) += 1;
+            }
+        }
+        let has_repeated_dispatch = matched_labels.iter().any(|lbl| {
+            let bc = base_counts.get(lbl.as_str()).copied().unwrap_or(0);
+            let cc = cand_counts.get(lbl.as_str()).copied().unwrap_or(0);
+            bc > 1 || cc > 1
+        });
+        if order_mismatch || has_repeated_dispatch {
+            mismatches.push("case execution order differs between reports".to_string());
+        }
+    }
     let only_base_pairs: Vec<String> = base_pairs
         .difference(&cand_pairs)
         .map(|(id, t)| format!("{id}#t{t}"))
@@ -665,6 +805,8 @@ mod tests {
             },
             tool_steps: 2,
             tools: vec!["terminal".into()],
+            tool_trace: vec![],
+            state_checks: vec![],
             wall_latency_ms: 1500,
             turn_latency_ms: Some(1200),
             cost_micros: Some(5000),
@@ -672,6 +814,18 @@ mod tests {
             outcome: if status == "scored" { "idle".into() } else { status.into() },
             infra_error: None,
             world_drifted_at_turn: false,
+            dispatched_text: None,
+            pre_turn_commits_hash: None,
+            pre_turn_pins: BTreeMap::new(),
+            pre_turn_writes: BTreeMap::new(),
+            observed_post_turn_pins: BTreeMap::new(),
+            state_check_pending: false,
+            terminal: false,
+            pre_block_status: None,
+            pre_block_reasons: None,
+            is_regrade_update: false,
+            dispatched: status == "scored" || status == "timeout",
+            post_turn_pins: BTreeMap::new(),
         }
     }
 
@@ -706,6 +860,7 @@ mod tests {
             },
             trials: 1,
             order_seed: None,
+            execution_order: vec![],
             partial,
             world_drifted: false,
             tool_histogram,
@@ -786,5 +941,74 @@ mod tests {
         assert_eq!(mf.mixed_grader_pairs, vec!["adv-01#t1".to_string()]);
         assert_eq!(mf.matched_pairs, 0);
         assert!(mf.improved.is_empty());
+
+        // Legacy report (no execution_order, sorted cases) vs new report (with execution_order,
+        // matching order_seed) must remain comparable, while two new reports with different
+        // observed execution_order must be refused!
+        let legacy = mk_report(vec![mk_case("c1", 1, "scored", true), mk_case("c2", 1, "scored", true)], "ch1", None, false);
+        let mut modern_a = mk_report(vec![mk_case("c2", 1, "scored", true), mk_case("c1", 1, "scored", true)], "ch1", None, false);
+        modern_a.execution_order = vec!["c2#t1".into(), "c1#t1".into()];
+        assert!(
+            compare_reports(&legacy, &modern_a, false).is_ok(),
+            "legacy report without execution_order must remain comparable with modern report"
+        );
+        let mut modern_b = modern_a.clone();
+        modern_b.execution_order = vec!["c1#t1".into(), "c2#t1".into()];
+        assert!(
+            compare_reports(&modern_a, &modern_b, false).is_err(),
+            "two reports with different observed execution_order must be refused"
+        );
+
+        // Candidate failing a prerequisite (leaving dependent blocked & undispatched) must remain comparable!
+        let mut base_ep = mk_report(
+            vec![mk_case("ep-write", 1, "scored", true), mk_case("ep-recall", 1, "scored", true)],
+            "ch1",
+            None,
+            false,
+        );
+        base_ep.execution_order = vec!["ep-write#t1".into(), "ep-recall#t1".into()];
+        let mut cand_ep = mk_report(
+            vec![mk_case("ep-write", 1, "scored", false), mk_case("ep-recall", 1, "blocked", false)],
+            "ch1",
+            None,
+            false,
+        );
+        cand_ep.execution_order = vec!["ep-write#t1".into()];
+        assert!(
+            compare_reports(&base_ep, &cand_ep, false).is_ok(),
+            "ordinary regression where candidate blocks dependent must be comparable"
+        );
+
+        // Candidate retrying a dispatched case (`A, B, B` vs `A, B`) OR retrying a case that
+        // baseline never dispatched (`A, B, B` vs `A`) must be refused!
+        let mut retried = modern_a.clone();
+        retried.execution_order = vec!["c2#t1".into(), "c1#t1".into(), "c1#t1".into()];
+        assert!(
+            compare_reports(&modern_a, &retried, false).is_err(),
+            "repeated dispatch retry (`A,B,B` vs `A,B`) must be refused"
+        );
+        let mut base_one = base_ep.clone();
+        base_one.cases[1] = mk_case("ep-recall", 1, "blocked", false);
+        base_one.execution_order = vec!["ep-write#t1".into()];
+        let mut cand_dup_b = base_ep.clone();
+        cand_dup_b.execution_order = vec!["ep-write#t1".into(), "ep-recall#t1".into(), "ep-recall#t1".into()];
+        assert!(
+            compare_reports(&base_one, &cand_dup_b, false).is_err(),
+            "repeated dispatch of a case never dispatched on the other side must be refused"
+        );
+        // Repeated dispatch versus an empty execution_order (`[A, A]` vs `[]`) must also be refused!
+        let mut zero_dispatched = mk_report(vec![mk_case("c1", 1, "infra_error", false)], "ch1", None, false);
+        zero_dispatched.execution_order = vec![];
+        let mut two_dispatched = mk_report(vec![mk_case("c1", 1, "scored", true)], "ch1", None, false);
+        two_dispatched.execution_order = vec!["c1#t1".into(), "c1#t1".into()];
+        assert!(
+            compare_reports(&zero_dispatched, &two_dispatched, false).is_err(),
+            "repeated dispatch vs empty execution_order must be refused"
+        );
+        // Repeated dispatch on BOTH sides (`[A,B,B]` vs `[A,B,B]`) must also be refused without `--force`.
+        assert!(
+            compare_reports(&retried, &retried, false).is_err(),
+            "repeated dispatch on both sides must be refused without --force"
+        );
     }
 }
