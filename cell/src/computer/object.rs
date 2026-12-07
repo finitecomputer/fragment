@@ -905,7 +905,7 @@ async fn hand_over_uses(sql: &SqlStorage, env: &Env, id: &str, owner: &str) -> C
         match crate::ledger::asked(env, owner, <uses::TakeUses as crate::ledger::Route>::PATH, take).await {
             Ok(_) => {}
             // how many, never whose or what (its agents' calls: FIN-1108)
-            Err(e) if e.refused.is_some() => console_error!("{}", json!({ "computer": id, "uses_refused": month.label(), "rows": serde_json::from_str::<Vec<Value>>(value).map(|r| r.len()).ok(), "error": e.code })),
+            Err(e) if e.refused.is_some() => console_error!("{}", json!({ "computer": id, "uses_refused": month.label(), "rows": crate::json_text::<Vec<serde::de::IgnoredAny>>(value).map(|r| r.len()).ok(), "error": e.code })),
             Err(e) => return Err(e.into()),
         }
         sql.exec("DELETE FROM meta WHERE key = ?", vec![key.into()])?;
