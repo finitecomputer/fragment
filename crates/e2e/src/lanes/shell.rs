@@ -5470,6 +5470,92 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
         typed == true && said && gone && closed && kept,
         json!({ "typed": typed, "said": said, "gone": gone, "closed": closed, "vault": vault.body, "dock": b.eval(page, "window.__dock").unwrap_or(Value::Null) }),
     );
+    // FIN-1144: asked to replace the secret its person keeps (the agent's
+    // call was refused), its card docks leading with the masked field and
+    // Replace; Replace swaps the value and keeps the rest, said a moment
+    let secret = |v: &crate::api::Reply| v.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == name).cloned()).unwrap_or(Value::Null);
+    let was = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-replace", "body": { "text": format!("vault-ask-nowait --replace {name} api.github.com The API refused the token you gave") } })), &[])?;
+    let led = format!(
+        "(() => {{ const c = document.querySelector('#ask-dock:not([hidden]) .ask-card'); return !!c && c.innerText.includes({}) && !!c.querySelector('.ask-field input[type=password]') && [...c.querySelectorAll('.ask-actions button')].map((b) => b.textContent).join() === 'Replace,Decline'; }})()",
+        js(&format!("asks you to replace {name}"))
+    );
+    let rose = b.until(page, &led, std::time::Duration::from_secs(120));
+    let mut seen = Value::Null;
+    let docked = rose && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); seen = v; ok }).unwrap_or(false));
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-light.png"));
+    b.viewport(page, 390, 844, true)?;
+    let mut phone = Value::Null;
+    let narrow = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); phone = v; ok }).unwrap_or(false));
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-390-light.png"));
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-390-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    s.ok(
+        "asked to replace a secret its person keeps (`fragment vault ask --replace`), the agent's card docks over its chat leading with the masked field and Replace, beside Decline, on a desktop and a phone (390 px)",
+        asked.status == 200 && docked && narrow,
+        json!({ "desktop": seen, "phone": phone }),
+    );
+    let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_replaced'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")?;
+    b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Replace')?.click(), true)")?;
+    let said = b.until(page, &format!("document.querySelector('#ask-dock:not([hidden]) .ask-done')?.innerText.includes({})", js(&format!("{name} replaced in your Vault"))), wait);
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-replaced.png"));
+    let gone = b.until(page, "document.getElementById('ask-dock').hidden", wait);
+    let now = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    let kept_rest = ["hosts", "place", "agents"].iter().all(|f| now[*f] == was[*f]);
+    let swapped = now["revision"] != was["revision"] && now["setAt"].as_i64() > was["setAt"].as_i64();
+    s.ok(
+        "Replace from it says it was replaced, by name, a moment, then the card goes; the secret has a new value (a new revision and setAt) and keeps its hosts, place and agents",
+        typed == true && said && gone && kept_rest && swapped,
+        json!({ "said": said, "gone": gone, "was": was, "now": now }),
+    );
+    // in the band too (settings open): the same card, and one the agent
+    // didn't ask to replace offers Replace beside Allow
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    let row = "document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask]')";
+    let answers = |labels: &str| format!("(() => {{ const r = {row}; return !!r && !!r.querySelector('input.notice-field[type=password]') && [...r.querySelectorAll('.notice-actions button')].map((b) => b.textContent).join() === {}; }})()", js(labels));
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-band-replace", "body": { "text": format!("vault-ask-nowait --replace {name} api.github.com The API refused the token you gave") } })), &[])?;
+    let banded = b.until(page, &answers("Replace,Decline"), std::time::Duration::from_secs(120));
+    let mut band_shots = vec![];
+    for (w, h, mobile, scheme) in [(1280, 800, false, "light"), (1280, 800, false, "dark"), (390, 844, true, "light"), (390, 844, true, "dark")] {
+        b.viewport(page, w, h, mobile)?;
+        b.color_scheme(page, scheme)?;
+        b.eval(page, settled)?;
+        b.eval(page, &format!("({row}?.scrollIntoView({{ block: 'center' }}), true)"))?;
+        band_shots.push(b.until(page, &answers("Replace,Decline"), wait));
+        let _ = b.screenshot(page, &shots.join(format!("vault-replace-band-{w}-{scheme}.png")));
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    let was = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    b.eval(page, &format!("(() => {{ const r = {row}; const i = r?.querySelector('input.notice-field'); if (!i) return false; i.value = 'github_pat_e2e_band'; [...r.querySelectorAll('.notice-actions button')].find((x) => x.textContent === 'Replace')?.click(); return true; }})()"))?;
+    let gone = b.until(page, &format!("!{row}"), wait);
+    let now = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    s.ok(
+        "in the band (settings open) the same card leads with the masked field and Replace, at 1280 and 390 px, light and dark; Replace there swaps the value and the card goes",
+        asked.status == 200 && banded && band_shots.iter().all(|x| *x) && gone && now["revision"] != was["revision"] && ["hosts", "place", "agents"].iter().all(|f| now[*f] == was[*f]),
+        json!({ "shots": band_shots, "gone": gone, "was": was, "now": now }),
+    );
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-band-allow", "body": { "text": format!("vault-ask-nowait {name} api.github.com Read your repos again") } })), &[])?;
+    let offered = b.until(page, &answers("Allow,Replace,Decline"), std::time::Duration::from_secs(120));
+    b.eval(page, &format!("({row}?.scrollIntoView({{ block: 'center' }}), true)"))?;
+    let _ = b.screenshot(page, &shots.join("vault-allow-or-replace-band-1280-light.png"));
+    b.eval(page, &format!("([...({row}?.querySelectorAll('.notice-actions button') ?? [])].find((x) => x.textContent === 'Decline')?.click(), true)"))?;
+    let declined = b.until(page, &format!("!{row}"), wait);
+    s.ok(
+        "asked by a name its person keeps with no --replace, the card offers the field and Replace beside Allow, so they can fix it even when the agent didn't ask; Decline takes it away",
+        asked.status == 200 && offered && declined,
+        json!({ "offered": offered, "declined": declined }),
+    );
+    open_row(b, page, chat, wait)?;
     shell(api, session, "DELETE", &format!("/api/vault/{name}"), None, &[])?;
     // asked while settings are open: in the band there, with a way to its
     // agent's chat, docked once that's taken, and a Decline folds it away

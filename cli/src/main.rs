@@ -1158,8 +1158,10 @@ enum VaultCmd {
     },
     /// As an agent on a computer: ask your person for a secret. They get a
     /// card on their screen (a link only for Telegram, SimpleX) with a
-    /// masked field for a new secret or Allow/Decline for one they already
-    /// keep (ask by its name to add a host); you never see the value.
+    /// masked field for a new secret, or for one they already keep Allow,
+    /// Replace (a new value) and Decline (ask by its name to add a host);
+    /// you never see the value. If a provider refused the one they keep,
+    /// ask again with `--replace`
     /// Waits for their answer (at most 10 minutes) unless `--no-wait` is
     /// given, then prints the stand-in to send in its place, toward the
     /// hosts it works with
@@ -1179,6 +1181,11 @@ enum VaultCmd {
         /// shows the card); wait later with `fragment vault wait <id>`
         #[arg(long)]
         no_wait: bool,
+        /// Ask them to replace the value they keep (its provider refused
+        /// it, say): the card leads with a field for the new one. For a
+        /// name they don't keep yet, the same as any ask
+        #[arg(long)]
+        replace: bool,
     },
     /// As an agent on a computer: wait for a Vault ask you created with
     /// `fragment vault ask --no-wait` until your person answers or it
@@ -2951,7 +2958,7 @@ fn run(cli: Cli) -> Result<()> {
                 json_exit(j, &v);
                 println!("{}", if v.removed { format!("secret {name} removed") } else { format!("no secret {name}") });
             }
-            VaultCmd::Ask { name, why, hosts, no_wait } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts }, no_wait)?,
+            VaultCmd::Ask { name, why, hosts, no_wait, replace } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts, replace }, no_wait)?,
             VaultCmd::Wait { id } => vault_wait(&c, j, &id)?,
         },
         Cmd::Inbox { name, payload, source } => {
@@ -3816,6 +3823,8 @@ mod tests {
         assert!(parses(&["fragment", "vault", "list"]) && parses(&["fragment", "vault", "rm", "linear"]));
         assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com"]));
         assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com", "--no-wait"]));
+        assert!(parses(&["fragment", "vault", "ask", "cloudflare", "--replace", "--why", "the API refused the key you gave", "--to", "api.cloudflare.com"]));
+        assert!(!parses(&["fragment", "vault", "ask", "cloudflare", "--replace=yes", "--why", "x"]), "a flag, no value of its own");
         assert!(parses(&["fragment", "vault", "wait", "0123456789abcdef0123456789abcdef"]));
         assert!(!parses(&["fragment", "vault", "wait", "not-an-id"]), "vault wait requires 32 lower-case hex");
         assert!(parses(&["fragment", "inbox", "x--k3x9", "--payload", "{}"]));
