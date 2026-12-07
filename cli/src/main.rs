@@ -3385,7 +3385,7 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &rm);
             println!("{}: {}", rm.app, if rm.removed { format!("revoked {} ({})", rm.key, rm.provider) } else { "no such lend".into() });
         }
-        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { sub: ConnectionCmd::Call { .. } } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
+        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { sub: ConnectionCmd::Accounts { .. } | ConnectionCmd::Call { .. } } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
     }
     Ok(())
 }
