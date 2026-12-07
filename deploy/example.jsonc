@@ -254,6 +254,14 @@
   // domain onboarded to Cloudflare Email Sending (`wrangler email sending
   // enable <domain>`). Without it, the deployment sends no mail.
   // "mail_from": "Finite.Computer <mail@finite.place>",
+  // Inbound email domain for Brain Email Chutes (FIN-1123): apex catch-all
+  // configured in Cloudflare Email Routing to invoke this Worker's `email()`
+  // handler (`finite.place` for production, `finite.build` for preview).
+  // Optional `inbound_email_prefix` namespaces preview branches on a shared
+  // domain (e.g. `"p5."` -> `p5.<brain>@finite.build`). Without
+  // `inbound_email_domain`, inbound email capture is disabled.
+  // "inbound_email_domain": "finite.place",
+  // "inbound_email_prefix": "p5.",
   // The operators (npubs or identities): they grant credit, set plans,
   // release usernames, and wipe a person (docs/api.md, Operators). Wipe
   // with an operator key no person holds (`fragment operator key <file>`

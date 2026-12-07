@@ -136,6 +136,14 @@ pub struct Config {
     /// `<url>/send` (the binding's input) instead: a fake at the vendor
     /// boundary, which never sends it.
     pub mail_url: Option<String>,
+    /// `FRAGMENT_INBOUND_EMAIL_DOMAIN` (or `INBOUND_EMAIL_DOMAIN`): the apex
+    /// domain whose Cloudflare Email Routing catch-all delivers into brains
+    /// (production: `finite.place`, preview: `finite.build`, dev/e2e:
+    /// `fragment.localhost`). Unset: inbound email is off.
+    pub inbound_email_domain: Option<String>,
+    /// `FRAGMENT_INBOUND_EMAIL_PREFIX` (or `INBOUND_EMAIL_PREFIX`): optional
+    /// local-part prefix for preview branch routing (e.g. `p5.`).
+    pub inbound_email_prefix: Option<String>,
     workos: Option<WorkOsConfig>,
     stripe: Option<StripeConfig>,
     /// The logs the glance reads; none: not configured.
@@ -671,6 +679,20 @@ impl Config {
                 fragment_core::mail::Sender::parse(&f.to_string()).unwrap_or_else(|e| panic!("FRAGMENT_MAIL_FROM: {e}"))
             }),
             mail_url: var(env, "FRAGMENT_MAIL_URL").map(|u| u.trim_end_matches('/').to_string()),
+            inbound_email_domain: var(env, "FRAGMENT_INBOUND_EMAIL_DOMAIN")
+                .or_else(|| var(env, "INBOUND_EMAIL_DOMAIN"))
+                .map(|d| {
+                    let d = d.trim_start_matches('.').to_ascii_lowercase();
+                    assert!(fragment_core::email_chute::valid_domain(&d), "FRAGMENT_INBOUND_EMAIL_DOMAIN is a valid DNS domain, not {d:?}");
+                    d
+                }),
+            inbound_email_prefix: var(env, "FRAGMENT_INBOUND_EMAIL_PREFIX")
+                .or_else(|| var(env, "INBOUND_EMAIL_PREFIX"))
+                .map(|p| {
+                    let p = p.to_ascii_lowercase();
+                    assert!(fragment_core::email_chute::valid_prefix(&p), "FRAGMENT_INBOUND_EMAIL_PREFIX is 1 to 32 of a-z, 0-9, -, . and _, not {p:?}");
+                    p
+                }),
             operators: var(env, "FRAGMENT_OPERATORS").map(|l| fragment_core::npub::parse_list(&l)),
             // deploy checked both: a value that is not one is a broken deploy
             migrations: var(env, "FRAGMENT_MIGRATIONS_MOVER").map(|m| MigrationsConfig {

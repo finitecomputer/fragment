@@ -623,3 +623,62 @@ impl Call for SearchStatus {
 /// (ops.rs `facet_calls_lever`).
 pub(crate) const CAPABILITIES: [&str; 7] =
     [FilesRead::PATH, FilesList::PATH, FilesStat::PATH, search::Upsert::PATH, search::Delete::PATH, search::Query::PATH, SearchStatus::PATH];
+
+/// An inbound email routed to a brain fragment (FIN-1123; email_chute.rs).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboundEmailCall {
+    pub envelope_from: String,
+    pub envelope_to: String,
+    pub token: Option<String>,
+    pub raw_base64: String,
+}
+
+/// Outcome of delivering an inbound email to a brain fragment.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboundEmailReply {
+    /// `"ingested"`, `"duplicate"`, `"gmail_confirmation"`, or `"rejected"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gmail_confirmation: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl InboundEmailReply {
+    pub(crate) fn rejected(reason: impl Into<String>) -> Self {
+        Self {
+            status: "rejected".into(),
+            reject: Some(reason.into()),
+            fragment: None,
+            wiki: None,
+            run: None,
+            external_id: None,
+            attachments: Vec::new(),
+            skipped_attachments: Vec::new(),
+            gmail_confirmation: false,
+        }
+    }
+}
+
+impl Call for InboundEmailCall {
+    const PATH: &'static str = "/call/email/inbound";
+    type Answer = InboundEmailReply;
+}

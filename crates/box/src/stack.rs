@@ -335,6 +335,8 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         // the Email binding: celld has no mailer, so a send fails
         mail_url: None,
         mail_from: None,
+        inbound_email_domain: None,
+        inbound_email_prefix: None,
         default_plan: Some(DEFAULT_PLAN.into()),
         delivery_retry_s: None,
         workos: Some(devstack::WorkOsVars { client_id: DOOR_CLIENT.into(), api_key: client_secret, api_url: Some(config.door_url.clone()) }),

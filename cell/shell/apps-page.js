@@ -241,6 +241,8 @@ export function createAppsPage(page, h, shelf = "apps") {
   const addresses = new Map();
   const addressInfo = new Map();
   const addressEditors = new Map();
+  const emailInfo = new Map();
+  const emailEditors = new Map();
   // What each app can reach (FIN-291, a design's prototype): its secrets by
   // name with the hosts each may go to (an editor's read, values never),
   // and the agent it speaks to for its owner when it is a door (the
@@ -484,7 +486,19 @@ export function createAppsPage(page, h, shelf = "apps") {
         reach.set(name, read);
         render();
       });
+    } else if (expanded.get(name) === "email" && f) {
+      loadEmail(name, true);
     }
+  }
+
+  async function loadEmail(name, force = false) {
+    if (!force && emailInfo.has(name)) return;
+    const mine = asks.now(ask);
+    const info = await h.api("GET", `/api/f/${seg(name)}/email`).catch((error) => ({ error: error.message }));
+    if (!asks.current(mine)) return;
+    emailInfo.set(name, info);
+    emailEditors.delete(name);
+    render();
   }
 
   function titleEditor(f) {
@@ -613,6 +627,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     };
     if (!f.archived && edits(f)) tools.append(tab("Appearance", "appearance"));
     if (edits(f) && reaches(f)) tools.append(tab("Reaches", "reach"));
+    if (f.kind === "brain" && !f.archived) tools.append(tab("Email", "email"));
     tools.append(tab(owns(f) ? "Sharing" : "People", "sharing"));
     if (owns(f) && !f.archived) tools.append(tab("Address", "address"));
     const ends = h.el("span", "app-row-ends");
@@ -645,6 +660,9 @@ export function createAppsPage(page, h, shelf = "apps") {
       } else if (section === "address") {
         panel.dataset.addressEditor = name;
         panel.append(h.el("p", "muted", "Loading address…"));
+      } else if (section === "email") {
+        panel.dataset.emailEditor = name;
+        panel.append(h.el("p", "muted", "Loading email chute…"));
       }
       item.append(panel);
     }
@@ -736,6 +754,259 @@ export function createAppsPage(page, h, shelf = "apps") {
       const editor = addressEditors.get(name);
       if (editor.parentElement !== host) host.replaceChildren(editor);
     }
+    for (const host of page.querySelectorAll("[data-email-editor]")) {
+      const name = host.dataset.emailEditor;
+      const f = h.state.fragments.find((x) => x.name === name);
+      if (!f) continue;
+      if (!emailEditors.has(name)) emailEditors.set(name, emailEditor(f));
+      const editor = emailEditors.get(name);
+      if (editor.parentElement !== host) host.replaceChildren(editor);
+    }
+  }
+
+  function safeHttpsUrl(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    try {
+      const u = new URL(raw);
+      return u.protocol === "https:" ? u.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function copyButton(value, label = "Copy") {
+    const b = button(label, "copy-email", async () => {
+      try {
+        await navigator.clipboard?.writeText(value);
+        b.textContent = "Copied";
+        setTimeout(() => { if (b.isConnected) b.textContent = label; }, 1500);
+      } catch {
+        b.textContent = "Copy failed";
+        setTimeout(() => { if (b.isConnected) b.textContent = label; }, 1500);
+      }
+    });
+    return b;
+  }
+
+  function emailEditor(f) {
+    const name = f.name;
+    const info = emailInfo.get(name);
+    const box = h.el("section", "app-email");
+    box.append(h.el("h2", null, "Email chute"));
+    if (!info) {
+      box.append(h.el("p", "muted", "Loading email chute…"));
+      return box;
+    }
+    if (info.error) {
+      box.append(h.el("p", "muted", info.error));
+      return box;
+    }
+    if (!info.configured) {
+      box.append(h.el("p", "muted", "Inbound email is not configured on this deployment."));
+      return box;
+    }
+
+    const addressRow = (labelText, addr, noteText) => {
+      const block = h.el("div", "app-email-block");
+      block.append(h.el("span", "app-email-label", labelText));
+      const line = h.el("div", "app-email-addr");
+      line.append(h.el("code", null, addr), copyButton(addr));
+      block.append(line);
+      if (noteText) block.append(h.el("p", "muted app-email-note", noteText));
+      return block;
+    };
+
+    if (!owns(f)) {
+      if (!info.enabled || !info.address) {
+        box.append(h.el("p", "muted", "Email chute is off for this brain. Ask the owner to enable it."));
+        return box;
+      }
+      box.append(addressRow(
+        "Team email address",
+        info.address,
+        `Send from your verified Fragment email to capture into ${info.effectiveWiki ? `${info.effectiveWiki}/raw/email/` : "raw/email/"}.`,
+      ));
+      return box;
+    }
+
+    const message = h.el("p", "app-email-said");
+    message.setAttribute("role", "status");
+    let saving = false;
+    const run = async (fn, working) => {
+      if (saving) return;
+      saving = true;
+      message.replaceChildren(activity(working));
+      try {
+        const out = await fn();
+        emailInfo.set(name, out);
+        emailEditors.delete(name);
+        render();
+      } catch (error) {
+        message.textContent = error.message;
+        saving = false;
+      }
+    };
+
+    // Enable / disable switch
+    const toggleRow = h.el("div", "app-email-toggle");
+    const toggleCopy = h.el("div", "app-email-toggle-copy");
+    toggleCopy.append(
+      h.el("strong", null, info.enabled ? "Inbound email is on" : "Inbound email is off"),
+      h.el("span", "muted", "Emails land in raw/email/ and wait for the Gardener."),
+    );
+    const toggleBtn = button(info.enabled ? "Disable" : "Enable", "email-toggle", () =>
+      run(() => h.api("PUT", `/api/f/${seg(name)}/email`, { enabled: !info.enabled }), info.enabled ? "Disabling…" : "Enabling…"),
+    );
+    toggleRow.append(toggleCopy, toggleBtn);
+    box.append(toggleRow);
+
+    if (info.address) {
+      box.append(addressRow(
+        "Clean team address",
+        info.address,
+        "Brain members can send directly from their verified Fragment email.",
+      ));
+    }
+
+    // Pending private Gmail forwarding confirmation (owner in person only)
+    if (info.gmailConfirmation) {
+      const c = info.gmailConfirmation;
+      const callout = h.el("div", "app-email-confirm");
+      callout.append(h.el("strong", null, "Gmail forwarding confirmation waiting"));
+      const detail = [c.from ? `From ${c.from}` : "", c.subject ? `“${c.subject}”` : ""].filter(Boolean).join(" · ");
+      if (detail) callout.append(h.el("p", "muted", detail));
+      const actions = h.el("div", "app-email-actions");
+      if (c.confirmationCode) {
+        const codeChip = h.el("span", "app-email-code");
+        codeChip.append("Code: ", h.el("code", null, c.confirmationCode));
+        actions.append(codeChip, copyButton(c.confirmationCode, "Copy code"));
+      }
+      const safeUrl = safeHttpsUrl(c.confirmationUrl);
+      if (safeUrl) {
+        const verify = h.el("a", "quiet app-email-link", "Open Gmail confirmation");
+        verify.href = safeUrl;
+        verify.target = "_blank";
+        verify.rel = "noopener noreferrer";
+        actions.append(verify);
+      }
+      actions.append(button("Dismiss", "email-clear-confirm", () =>
+        run(() => h.api("DELETE", `/api/f/${seg(name)}/email/confirmation`), "Dismissing…"),
+      ));
+      callout.append(actions);
+      box.append(callout);
+    }
+
+    // Target wiki & extra allowed senders form
+    const form = h.el("form", "app-email-form");
+    const wikiField = h.el("label", "app-email-field");
+    wikiField.append(h.el("span", "app-email-label", "Target wiki"));
+    const wikiInput = h.el("input");
+    wikiInput.type = "text";
+    wikiInput.autocomplete = "off";
+    wikiInput.spellcheck = false;
+    wikiInput.value = info.wiki ?? "";
+    wikiInput.placeholder = info.effectiveWiki ? `Auto (${info.effectiveWiki})` : "Auto (first wiki)";
+    if (info.wikis?.length) {
+      const listId = `email-wikis-${name.replace(/[^a-z0-9_-]/gi, "_")}`;
+      wikiInput.setAttribute("list", listId);
+      const dl = h.el("datalist");
+      dl.id = listId;
+      for (const w of info.wikis) {
+        const opt = h.el("option");
+        opt.value = w;
+        dl.append(opt);
+      }
+      wikiField.append(wikiInput, dl);
+    } else {
+      wikiField.append(wikiInput);
+    }
+    form.append(wikiField);
+
+    const allowField = h.el("label", "app-email-field");
+    allowField.append(
+      h.el("span", "app-email-label", "Extra allowed senders or domains (one per line)"),
+    );
+    const allowInput = h.el("textarea");
+    allowInput.rows = 3;
+    allowInput.spellcheck = false;
+    allowInput.placeholder = "alice@example.org\n@partner.org";
+    allowInput.value = (info.allowedSenders ?? []).join("\n");
+    allowField.append(allowInput);
+    form.append(allowField);
+
+    const saveBtn = button("Save settings", "email-save", null);
+    saveBtn.type = "submit";
+    const formActions = h.el("div", "app-email-actions");
+    formActions.append(saveBtn);
+    form.append(formActions);
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      const senders = allowInput.value
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      run(() => h.api("PUT", `/api/f/${seg(name)}/email`, {
+        wiki: wikiInput.value.trim(),
+        allowedSenders: senders,
+      }), "Saving settings…");
+    };
+    box.append(form);
+
+    // Rotatable forwarding address
+    const fwd = h.el("div", "app-email-block app-email-fwd");
+    fwd.append(
+      h.el("span", "app-email-label", "Rotatable forwarding address"),
+      h.el("p", "muted app-email-note", "Forward org inboxes or newsletters here. Rotating immediately revokes the old address."),
+    );
+    const aliasField = h.el("label", "app-email-field");
+    aliasField.append(h.el("span", "app-email-label", "Optional org alias note"));
+    const aliasInput = h.el("input");
+    aliasInput.type = "text";
+    aliasInput.autocomplete = "off";
+    aliasInput.spellcheck = false;
+    aliasInput.placeholder = "comms@org.example";
+    aliasInput.value = info.forwardingAlias ?? "";
+    aliasField.append(aliasInput);
+    fwd.append(aliasField);
+
+    if (info.forwardingEnabled && info.forwardingAddress) {
+      const fwdLine = h.el("div", "app-email-addr");
+      fwdLine.append(h.el("code", null, info.forwardingAddress), copyButton(info.forwardingAddress));
+      fwd.append(fwdLine);
+    }
+    const fwdActions = h.el("div", "app-email-actions");
+    fwdActions.append(button(
+      info.forwardingEnabled ? "Rotate address" : "Enable forwarding address",
+      "email-rotate",
+      () => run(() => h.api("POST", `/api/f/${seg(name)}/email/rotate`, {
+        forwardingAlias: aliasInput.value.trim() || undefined,
+      }), info.forwardingEnabled ? "Rotating address…" : "Enabling forwarding…"),
+    ));
+    if (info.forwardingEnabled) {
+      fwdActions.append(button("Save alias", "email-alias-save", () =>
+        run(() => h.api("PUT", `/api/f/${seg(name)}/email`, {
+          forwardingAlias: aliasInput.value.trim(),
+        }), "Saving alias…"),
+      ));
+      const disableFwd = button("Disable forwarding", "email-fwd-disable", () =>
+        run(() => h.api("DELETE", `/api/f/${seg(name)}/email/forwarding`), "Disabling forwarding…"),
+      );
+      disableFwd.classList.add("danger");
+      fwdActions.append(disableFwd);
+    }
+    fwd.append(fwdActions);
+    box.append(fwd);
+
+    // Stats
+    const st = info.stats ?? {};
+    const statsParts = [
+      `Received: ${st.received ?? 0}`,
+      `Rejected: ${st.rejected ?? 0}`,
+    ];
+    box.append(h.el("p", "muted app-email-stats", statsParts.join(" · ")));
+    if (st.lastError) box.append(h.el("p", "muted app-email-note", `Last issue: ${st.lastError}`));
+    box.append(message);
+    return box;
   }
 
   function addressEditor(name) {
@@ -1056,6 +1327,8 @@ export function createAppsPage(page, h, shelf = "apps") {
       iconEditors.clear();
       sharingFrames.clear();
       addressEditors.clear();
+      emailEditors.clear();
+      emailInfo.clear();
       editing.clear();
       confirming.clear();
       typed.clear();

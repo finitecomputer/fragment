@@ -1101,6 +1101,8 @@ impl Suite {
             // a self-hosted box has no mailer (crates/box), nor a node shaped as one
             mail_url: (self.shape != Shape::Door).then(|| self.mail.node().url.clone()),
             mail_from: (self.shape != Shape::Door).then(|| MAIL_FROM.into()),
+            inbound_email_domain: Some("fragment.localhost".into()),
+            inbound_email_prefix: None,
             default_plan: Some(DEFAULT_PLAN.into()),
             delivery_retry_s: Some(1),
             workos: Some(match self.shape {

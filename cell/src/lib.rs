@@ -52,6 +52,7 @@ mod channels;
 mod computer;
 mod deliveries;
 mod doors;
+mod email_chute;
 mod reach;
 mod ended;
 mod cs;
@@ -121,6 +122,8 @@ use routed::{Credential, Routed, Signed};
 #[cfg(feature = "computer")]
 pub use computer::ComputerCell;
 pub use computer::ComputerEgress;
+#[cfg(feature = "cell")]
+pub use email_chute::InboundEmail;
 pub use fragment::FragmentCell;
 pub use principal::PrincipalCell;
 pub use ledger::LedgerCell;
