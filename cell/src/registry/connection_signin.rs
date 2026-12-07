@@ -302,10 +302,16 @@ impl RegistryCell {
             Lasting::Nothing => {}
         }
         // of several, the account it takes, whatever stays fenced: asked
-        // again once Pipes deleted it, it is the person's own
+        // again once Pipes deleted it, it is the person's own; clear its
+        // nickname and default preference too
         if let Some(id) = &b.account {
             self.exec(connection_signin::DISCONNECTING, [row(), vec![id.as_str().into(), SqlStorageValue::Integer(js::now_ms())]].concat())?;
             self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
+            self.exec(connection_signin::DELETE_ACCOUNT_NICKNAME, [row(), vec![id.as_str().into()]].concat())?;
+            self.exec(connection_signin::DELETE_ACCOUNT_DEFAULT, [row(), vec![id.as_str().into()]].concat())?;
+        } else if matches!(b.lasting, Lasting::Provider) {
+            self.exec(connection_signin::DELETE_PROVIDER_NICKNAMES, row())?;
+            self.exec(connection_signin::DELETE_PROVIDER_DEFAULT, row())?;
         }
         Ok(answer)
     }
@@ -317,14 +323,44 @@ impl RegistryCell {
         Ok(WasDisconnected { disconnected: n > 0 })
     }
 
-    /// The providers an account stands fenced at (`calls::ConnectionFences`).
+    /// Sets or clears an owner's nickname and/or default account preference.
+    pub(super) fn set_connection_account_pref(&self, b: crate::registry::calls::SetConnectionAccountPref) -> CellResult<crate::registry::calls::OkAnswer> {
+        let now = SqlStorageValue::Integer(js::now_ms());
+        let base = || -> Vec<SqlStorageValue> { vec![b.issuer.as_str().into(), b.subject.as_str().into(), b.provider.as_str().into()] };
+        match b.nickname {
+            crate::registry::calls::NicknameOp::Set(nick) => {
+                self.exec(connection_signin::SET_ACCOUNT_NICKNAME, [base(), vec![b.account.as_str().into(), nick.into(), now.clone()]].concat())?;
+                self.exec(connection_signin::TRIM_ACCOUNT_NICKNAMES, base())?;
+            }
+            crate::registry::calls::NicknameOp::Clear => {
+                self.exec(connection_signin::DELETE_ACCOUNT_NICKNAME, [base(), vec![b.account.as_str().into()]].concat())?;
+            }
+            crate::registry::calls::NicknameOp::Keep => {}
+        }
+        match b.default {
+            Some(true) => {
+                self.exec(connection_signin::SET_ACCOUNT_DEFAULT, [base(), vec![b.account.as_str().into(), now]].concat())?;
+            }
+            Some(false) => {
+                self.exec(connection_signin::DELETE_ACCOUNT_DEFAULT, [base(), vec![b.account.as_str().into()]].concat())?;
+            }
+            None => {}
+        }
+        Ok(crate::registry::calls::OkAnswer { ok: true })
+    }
+
+    /// The providers an account stands fenced at (`calls::ConnectionFences`),
+    /// together with the person's account nicknames and defaults.
     pub(super) fn connection_fences(&self, b: ConnectionFences) -> CellResult<FencedProviders> {
         #[derive(Deserialize)]
         struct Row {
             provider: String,
         }
-        let rows = self.rows::<Row>(connection_signin::FENCED, vec![b.issuer.as_str().into(), b.subject.as_str().into()])?;
-        let accounts = self.rows::<FencedAccount>(connection_signin::FENCED_ACCOUNTS, vec![b.issuer.into(), b.subject.into()])?;
-        Ok(FencedProviders { providers: rows.into_iter().map(|r| r.provider).collect(), accounts })
+        let pair = || -> Vec<SqlStorageValue> { vec![b.issuer.as_str().into(), b.subject.as_str().into()] };
+        let rows = self.rows::<Row>(connection_signin::FENCED, pair())?;
+        let accounts = self.rows::<FencedAccount>(connection_signin::FENCED_ACCOUNTS, pair())?;
+        let nicknames = self.rows::<crate::registry::calls::AccountNickname>(connection_signin::ACCOUNT_NICKNAMES, pair())?;
+        let defaults = self.rows::<crate::registry::calls::ProviderDefault>(connection_signin::ACCOUNT_DEFAULTS, pair())?;
+        Ok(FencedProviders { providers: rows.into_iter().map(|r| r.provider).collect(), accounts, nicknames, defaults })
     }
 }
