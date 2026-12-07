@@ -1323,6 +1323,9 @@ fragment new --list                      fragment pause|unpause <name> <op>
 fragment create <name> [--visibility V] [--template T [--title T]] [--show-tokens]
 fragment inbox <name> --payload JSON [--source S]   # the token from $FRAGMENT_INBOX_TOKEN, else stdin
 fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR]   # a connected service's API, as an agent
+fragment connection lends [--app <name>] [--provider <provider>]   # connected accounts lent to your private apps
+fragment connection lend <provider> <app> <key> [--account <id>]   # lend a connected account to an owned private app as {{<key>}}
+fragment connection unlend <provider> <app> <key>                  # revoke a connected-account lend from an app
 fragment list                            fragment rotate <name> [--inbox] [--view]
 fragment status <name>                   fragment visibility <name> [V]
 fragment open <name>                     fragment members list|rm|leave ...

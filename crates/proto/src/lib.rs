@@ -2225,8 +2225,10 @@ pub struct OpDecl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub input: Option<Value>,
-    /// A mutation whose calls leave no ledger row (`"ephemeral": true`):
-    /// no replay (the same id runs again) and no effects (docs/api.md, Apps).
+    /// Ephemeral operation (`"ephemeral": true`, docs/api.md, Apps):
+    /// on a mutation, leaves no ledger row (no replay, no effects);
+    /// on a job, restricts `runs.output` to the initiating caller for a short
+    /// delivery window (60s) and scrubs `output` to NULL at rest on expiry.
     #[serde(default, skip_serializing_if = "is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub ephemeral: bool,
