@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::catalog::{valid_name, PROVIDERS_MAX};
-use crate::connection_accounts::valid_account_id;
+use crate::catalog::{valid_name, ACCOUNTS_MAX, PROVIDERS_MAX};
+use crate::connection_accounts::{valid_account_id, Held};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,8 +31,16 @@ pub struct Grants {
     pub connections: Option<Vec<String>>,
     /// Provider → the account's id, for each connection its owner picked
     /// one at; none named, the default (`connection_accounts::chosen`).
+    /// When `account_sets` also names `provider`, this pins the agent's
+    /// preferred default among that subset.
     #[serde(default)]
     pub accounts: BTreeMap<String, String>,
+    /// Provider → explicit sorted list of connected account ids this agent
+    /// may use at a multi-account connection (empty means none). Absent
+    /// means all of its owner's accounts (unless a legacy single pick in
+    /// `accounts` narrows it).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub account_sets: BTreeMap<String, Vec<String>>,
     /// While someone else's ask is open (FIN-720: `mandate::Proof`), what
     /// of these its place lends: an answer's alone, never kept. `None`:
     /// all of them, its owner's own.
@@ -43,7 +51,7 @@ pub struct Grants {
 impl Grants {
     /// None at all: what an agent whose fragment did not answer may use.
     pub fn none() -> Grants {
-        Grants { connections: Some(vec![]), accounts: BTreeMap::new(), lend: None }
+        Grants { connections: Some(vec![]), accounts: BTreeMap::new(), account_sets: BTreeMap::new(), lend: None }
     }
 
     /// Whether it may use `provider`.
@@ -51,16 +59,86 @@ impl Grants {
         allows(self.connections.as_deref(), provider)
     }
 
-    /// The account its owner picked for it at `provider`.
+    /// The account its owner picked as default (or legacy single pick) at `provider`.
     pub fn account(&self, provider: &str) -> Option<&str> {
         self.accounts.get(provider).map(String::as_str)
+    }
+
+    /// The explicit subset of account ids narrowed for `provider`, if any.
+    pub fn account_set(&self, provider: &str) -> Option<&[String]> {
+        self.account_sets.get(provider).map(Vec::as_slice)
+    }
+
+    /// Effective account allowlist for `provider` given the owner's `held` accounts:
+    /// - If `account_sets` names `provider`: strictly those ids (never widens).
+    /// - Else if legacy `accounts` names `provider`:
+    ///   - while that id is still in `held`, strictly `[pick]`;
+    ///   - once that id is disconnected (no longer in `held`), falls back only
+    ///     to the single owner-default connected account (never silently
+    ///     widening a legacy single-account agent to every remaining account).
+    /// - Else: `None` (un-narrowed — all of the owner's connected accounts, decision 44).
+    pub fn allowed_accounts(&self, provider: &str, held: &[Held]) -> Option<Vec<String>> {
+        if let Some(set) = self.account_sets.get(provider) {
+            return Some(set.clone());
+        }
+        if let Some(pick) = self.accounts.get(provider) {
+            if held.iter().any(|h| h.id == *pick) {
+                return Some(vec![pick.clone()]);
+            }
+            let fallback = held
+                .iter()
+                .find(|h| h.default && h.state == fragment_proto::computer::ProviderState::Connected)
+                .or_else(|| held.iter().find(|h| h.state == fragment_proto::computer::ProviderState::Connected));
+            return Some(fallback.map(|h| vec![h.id.clone()]).unwrap_or_default());
+        }
+        None
+    }
+
+    /// Whether this agent is allowed to use `account_id` at `provider`.
+    pub fn allows_account(&self, provider: &str, account_id: &str, held: &[Held]) -> bool {
+        match self.allowed_accounts(provider, held) {
+            None => true,
+            Some(ids) => ids.iter().any(|id| id == account_id),
+        }
+    }
+
+    /// Whether this agent has any saved per-account restriction (`account_sets`
+    /// or legacy `accounts`) for `provider`.
+    pub fn has_account_restriction(&self, provider: &str) -> bool {
+        self.account_sets.contains_key(provider) || self.accounts.contains_key(provider)
+    }
+
+    /// Whether this agent may use a single-account (`!several`) connection
+    /// whose remaining account id is `single_account_id` (or `None` when Pipes'
+    /// compatibility endpoint does not name an account id).
+    ///
+    /// Enforces retained per-account restrictions across a deployment downgrade
+    /// (`accounts_max` lowered back to 1): if the remaining account cannot be
+    /// verified against a saved `account_sets` (including empty `[]`) or legacy
+    /// `accounts` pick, the call is refused rather than falling back to the
+    /// compatibility account.
+    pub fn allows_single_account(&self, provider: &str, single_account_id: Option<&str>) -> bool {
+        if let Some(set) = self.account_sets.get(provider) {
+            return single_account_id.is_some_and(|id| set.iter().any(|s| s == id));
+        }
+        if let Some(pick) = self.accounts.get(provider) {
+            return single_account_id.is_some_and(|id| id == pick);
+        }
+        true
     }
 
     /// Whether it is one an agent fragment may hold: at most `PROVIDERS_MAX`
     /// provider names each, sorted and once, each account a Pipes id.
     pub fn valid(&self) -> bool {
         let listed = self.connections.as_ref().is_none_or(|l| l.len() <= PROVIDERS_MAX && l.iter().all(|n| valid_name(n)) && l.windows(2).all(|w| w[0] < w[1]));
-        listed && self.accounts.len() <= PROVIDERS_MAX && self.accounts.iter().all(|(p, a)| valid_name(p) && valid_account_id(a))
+        let sets_ok = self.account_sets.len() <= PROVIDERS_MAX
+            && self.account_sets.iter().all(|(p, ids)| {
+                valid_name(p)
+                    && ids.len() <= usize::from(ACCOUNTS_MAX)
+                    && ids.iter().all(|a| valid_account_id(a))
+                    && ids.windows(2).all(|w| w[0] < w[1])
+            });
+        listed && sets_ok && self.accounts.len() <= PROVIDERS_MAX && self.accounts.iter().all(|(p, a)| valid_name(p) && valid_account_id(a))
     }
 
     /// As its fragment's `meta` keeps it.
@@ -140,12 +218,14 @@ impl Owed {
     }
 }
 
-/// Its owner's change, in person: its providers, or the account it uses at
-/// one (`None`: the default).
+/// Its owner's change, in person: its providers, or the account(s) it uses at
+/// one (`account`: its default/single pick or `None`; `accounts`: when `Some`,
+/// narrows the agent to that subset of account ids; when `None`, clears any
+/// narrowing back to all accounts or legacy single pick).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Connections(Option<Vec<String>>),
-    Account { provider: String, account: Option<String> },
+    Account { provider: String, account: Option<String>, accounts: Option<Vec<String>> },
 }
 
 /// What an agent's fragment holds after its computer's ask: what it held;
@@ -158,17 +238,29 @@ pub fn answered(held: Option<&Grants>, taken: Option<&Row>, change: Option<Chang
         (Some(held), _) => held.clone(),
         (None, Some(row)) => {
             let connections = serde_json::from_slice(row.connections.as_bytes()).map_err(|e| format!("its computer's connections {:?}: {e}", row.connections))?;
-            Grants { connections, accounts: row.accounts.clone(), lend: None }
+            Grants { connections, accounts: row.accounts.clone(), account_sets: BTreeMap::new(), lend: None }
         }
         (None, _) => Grants::default(),
     };
     match change {
         Some(Change::Connections(list)) => grants.connections = list,
-        Some(Change::Account { provider, account: Some(account) }) => {
-            grants.accounts.insert(provider, account);
-        }
-        Some(Change::Account { provider, account: None }) => {
-            grants.accounts.remove(&provider);
+        Some(Change::Account { provider, account, accounts }) => {
+            match account {
+                Some(id) => {
+                    grants.accounts.insert(provider.clone(), id);
+                }
+                None => {
+                    grants.accounts.remove(&provider);
+                }
+            }
+            match accounts {
+                Some(set) => {
+                    grants.account_sets.insert(provider, set);
+                }
+                None => {
+                    grants.account_sets.remove(&provider);
+                }
+            }
         }
         None => {}
     }
@@ -238,7 +330,7 @@ mod tests {
 
     #[test]
     fn a_later_row_is_ignored() {
-        let held = Grants { connections: list(&["github"]), accounts: BTreeMap::from([("google".into(), "data_1".into())]), lend: None };
+        let held = Grants { connections: list(&["github"]), accounts: BTreeMap::from([("google".into(), "data_1".into())]), account_sets: BTreeMap::new(), lend: None };
         for later in [row("null", &[]), row(r#"["github","slack"]"#, &[("google", "data_2")]), row("[]", &[])] {
             assert_eq!(answered(Some(&held), Some(&later), None), Ok(held.clone()), "{later:?} changes nothing");
         }
@@ -260,8 +352,45 @@ mod tests {
     #[test]
     fn an_agent_with_no_old_row_starts_fresh() {
         assert_eq!(answered(None, None, None), Ok(Grants::default()), "every provider, each connection's default account");
-        let picked = answered(None, None, Some(Change::Account { provider: "google".into(), account: Some("data_1".into()) })).expect("picked");
+        let picked = answered(None, None, Some(Change::Account { provider: "google".into(), account: Some("data_1".into()), accounts: None })).expect("picked");
         assert_eq!((picked.connections.clone(), picked.account("google")), (None, Some("data_1")));
+    }
+
+    #[test]
+    fn multi_account_sets_narrow_and_preserve_legacy_picks() {
+        let held = vec![
+            Held { id: "data_1".into(), state: fragment_proto::computer::ProviderState::Connected, account: Some("work@acme.com".into()), nickname: Some("Work".into()), default: true, access: None, granted: None },
+            Held { id: "data_2".into(), state: fragment_proto::computer::ProviderState::Connected, account: Some("me@gmail.com".into()), nickname: Some("Personal".into()), default: false, access: None, granted: None },
+        ];
+        // un-narrowed agent gets all connected accounts
+        let fresh = Grants::default();
+        assert_eq!(fresh.allowed_accounts("google", &held), None);
+        assert!(fresh.allows_account("google", "data_1", &held) && fresh.allows_account("google", "data_2", &held));
+        // legacy single-account pick stays narrowed to that account (no silent widening)
+        let legacy = answered(None, None, Some(Change::Account { provider: "google".into(), account: Some("data_1".into()), accounts: None })).unwrap();
+        assert_eq!(legacy.allowed_accounts("google", &held), Some(vec!["data_1".into()]));
+        assert!(legacy.allows_account("google", "data_1", &held) && !legacy.allows_account("google", "data_2", &held));
+        // if that legacy single-pick is disconnected, fallback stays bounded to the single owner default (never widens to all remaining accounts)
+        let remaining = vec![
+            Held { id: "data_2".into(), state: fragment_proto::computer::ProviderState::Connected, account: Some("me@gmail.com".into()), nickname: None, default: false, access: None, granted: None },
+            Held { id: "data_3".into(), state: fragment_proto::computer::ProviderState::Connected, account: Some("third@gmail.com".into()), nickname: None, default: true, access: None, granted: None },
+        ];
+        assert_eq!(legacy.allowed_accounts("google", &remaining), Some(vec!["data_3".into()]));
+        assert!(!legacy.allows_account("google", "data_2", &remaining) && legacy.allows_account("google", "data_3", &remaining));
+        // explicit subset with agent default
+        let both = answered(Some(&legacy), None, Some(Change::Account { provider: "google".into(), account: Some("data_2".into()), accounts: Some(vec!["data_1".into(), "data_2".into()]) })).unwrap();
+        assert_eq!(both.allowed_accounts("google", &held), Some(vec!["data_1".into(), "data_2".into()]));
+        assert_eq!(both.account("google"), Some("data_2"));
+        assert_eq!(Grants::read(&both.stored()), Ok(both.clone()));
+        // explicit empty subset refuses all accounts
+        let none = answered(Some(&both), None, Some(Change::Account { provider: "google".into(), account: None, accounts: Some(vec![]) })).unwrap();
+        assert!(!none.allows_account("google", "data_1", &held) && !none.allows_account("google", "data_2", &held));
+        // reset back to un-narrowed
+        let reset = answered(Some(&none), None, Some(Change::Account { provider: "google".into(), account: None, accounts: None })).unwrap();
+        assert_eq!(reset.allowed_accounts("google", &held), None);
+        // unsorted or duplicate account_sets refused
+        assert!(Grants::read(r#"{"connections":null,"accounts":{},"account_sets":{"google":["data_2","data_1"]}}"#).is_err());
+        assert!(Grants::read(r#"{"connections":null,"accounts":{},"account_sets":{"google":["data_1","data_1"]}}"#).is_err());
     }
 
     /// An agent's row at step 5: its fragment, its `agents.connections`
@@ -361,5 +490,46 @@ mod tests {
         let many: Vec<String> = (0..3).map(|i| format!(r#""f--{i}":{{"identity":"npub1a",{}"#, &one[1..])).collect();
         assert!(Owed::read(&format!("{{{}}}", many.join(",")), 2).is_err(), "more than its agents");
         assert!(Owed::read(&format!("{{{}}}", many.join(",")), 3).is_ok());
+    }
+
+    #[test]
+    fn downgraded_single_account_enforces_retained_restrictions() {
+        let unrestricted = Grants::default();
+        assert!(!unrestricted.has_account_restriction("google"));
+        assert!(unrestricted.allows_single_account("google", None));
+        assert!(unrestricted.allows_single_account("google", Some("data_personal")));
+
+        // Work-only account_sets retained after accounts_max drops back to 1
+        let mut work_only = Grants::default();
+        work_only.account_sets.insert("google".into(), vec!["data_work".into()]);
+        assert!(work_only.has_account_restriction("google"));
+        assert!(!work_only.allows_single_account("google", None), "unverifiable single-account token must fail closed");
+        assert!(!work_only.allows_single_account("google", Some("data_personal")));
+        assert!(work_only.allows_single_account("google", Some("data_work")));
+
+        // Empty account_sets (`[]`) denies everything after downgrade
+        let mut empty_set = Grants::default();
+        empty_set.account_sets.insert("google".into(), vec![]);
+        assert!(empty_set.has_account_restriction("google"));
+        assert!(!empty_set.allows_single_account("google", None));
+        assert!(!empty_set.allows_single_account("google", Some("data_personal")));
+
+        // Legacy single-account pick retained after downgrade
+        let mut legacy_pick = Grants::default();
+        legacy_pick.accounts.insert("google".into(), "data_work".into());
+        assert!(legacy_pick.has_account_restriction("google"));
+        assert!(!legacy_pick.allows_single_account("google", None));
+        assert!(!legacy_pick.allows_single_account("google", Some("data_personal")));
+        assert!(legacy_pick.allows_single_account("google", Some("data_work")));
+
+        // Clearing restrictions restores single-account access
+        let cleared = answered(
+            Some(&work_only),
+            None,
+            Some(Change::Account { provider: "google".into(), account: None, accounts: None }),
+        )
+        .expect("cleared");
+        assert!(!cleared.has_account_restriction("google"));
+        assert!(cleared.allows_single_account("google", None));
     }
 }

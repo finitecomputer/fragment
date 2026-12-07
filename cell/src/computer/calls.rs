@@ -401,6 +401,10 @@ pub(crate) struct Guest {
     /// The life a disk start's guest is (its route's: `ComputerEgress::handle`).
     #[serde(default)]
     pub epoch: Option<u64>,
+    /// What its guest says of reaching what its agents need (FIN-1108):
+    /// its owner is told (`fragment_core::computer::reach`).
+    #[serde(default)]
+    pub reach: fragment_core::computer::reach::Heard,
 }
 
 /// What a disk's boot says its mount did.

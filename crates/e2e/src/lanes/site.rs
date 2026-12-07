@@ -625,6 +625,11 @@ fn public_addresses(s: &mut Suite, api: &Api) -> Result<()> {
         let refused = api.signed(&owner, "PUT", &route, Some(&json!({ "label": bad })))?;
         s.ok("an invalid public hostname is refused", refused.status == 400, &refused);
     }
+    // www under the suffix redirects to the platform: no app holds it
+    let www = api.signed(&owner, "PUT", &route, Some(&json!({ "label": "www" })))?;
+    s.ok("www is the platform's: claiming it is refused (409), nothing claimed", www.status == 409 && www.message().contains("reserved for the platform"), &www);
+    let none = api.signed(&owner, "GET", &route, None)?;
+    s.ok("after the refused www, the app has no address", none.status == 200 && none.body["address"].is_null(), &none);
     let agent = fragment_nip98::Keys::generate();
     let registered = api.signed(&owner, "POST", "/api/identities", Some(&json!({ "kind": "agent", "proof": api.proof(&agent, "POST", "/api/identities", &owner) })))?;
     s.ok("the address owner's agent is registered", registered.status == 200, &registered);

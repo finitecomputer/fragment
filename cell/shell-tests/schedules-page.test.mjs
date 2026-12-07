@@ -213,6 +213,20 @@ function richPage(fragments, fixedNow, extra = {}) {
   return { p, root, calls, asked, chats, billingOpened: () => billingOpened, settlePending, failPending };
 }
 
+test("a week's heading names its days in one range: one month, two months, two years", async () => {
+  const heading = async (y, m, d) => {
+    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], new Date(y, m, d, 11, 15).getTime());
+    t.p.open();
+    t.settlePending((c) => c.path === "/api/f/ada/schedules", { schedules: [] });
+    t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+    await settle();
+    return walk(t.root).find((n) => n.className === "schedules-range").textContent.replace(/\s+/g, " ");
+  };
+  assert.equal(await heading(2026, 11, 9), "Dec 7 – 13, 2026");
+  assert.equal(await heading(2026, 11, 2), "Nov 30 – Dec 6, 2026");
+  assert.equal(await heading(2026, 11, 30), "Dec 28, 2026 – Jan 3, 2027");
+});
+
 test("calendar separates Repeating Band (>4/day) from timed pins, never projects before now, and marks recorded failures", async () => {
   // Wed Dec 9 2026 11:15 local
   const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
@@ -313,7 +327,12 @@ test("routine popover supports pause, 402 billing error, inline delete confirmat
   askInput.value = "Move Check inbox to 9am";
   await askForm.onsubmit({ preventDefault() {} });
   assert.equal(t.asked.length, 1);
-  assert.match(t.asked[0], /About my schedules/);
+  assert.match(t.asked[0], /^About my schedules \(/);
+  assert.doesNotMatch(t.asked[0], /\*\*/, "chat displays plain text with no raw Markdown asterisks");
+  const expectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (expectedTz) {
+    assert.ok(t.asked[0].includes(expectedTz), `Ask message includes local IANA timezone ${expectedTz}, got: ${t.asked[0]}`);
+  }
   assert.match(t.asked[0], /Move Check inbox to 9am/);
   assert.equal(askInput.value, "", "clears only after handoff succeeds");
   t.p.close();

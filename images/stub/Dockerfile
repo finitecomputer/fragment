@@ -133,8 +133,12 @@ RUN echo "$STUB_VERSION" > /opt/fragment/screen/version.txt
 # computer's view every 5 s, where an image's bridge reads it every minute
 # (images/bridge limits.rs `COMPUTER_EVERY_MS`): the lanes that wait on a
 # read (a filling disk told to its agent, an agent's new runtime followed)
-# wait seconds, not a minute each. A read is one small call.
+# wait seconds, not a minute each. A read is one small call. It asks public
+# DNS every 5 s (BRIDGE_DNS_CHECK_MS), where an image asks every 5 minutes
+# (images/bridge hosts.rs): the lanes see its owner told in seconds.
 ENV BRIDGE_RUNTIME=script \
+    BRIDGE_PINS_HOSTS=1 \
+    BRIDGE_DNS_CHECK_MS=5000 \
     BRIDGE_MOUNTS_DISK=1 \
     BRIDGE_COMPUTER_EVERY_MS=5000 \
     BRIDGE_HELD_LEAVE_OUT=*.scratch \
@@ -150,7 +154,8 @@ ENV BRIDGE_RUNTIME=script \
 # layer cannot be swapped for a restored one (EXDEV under overlayfs)
 RUN mkdir -p /run/computer
 EXPOSE 6080
-# PID 1 is the bridge: it handles SIGTERM itself (gone within 3 s), and on a
-# disk (BRIDGE_MOUNTS_DISK) mounts /data before it runs and makes its final
-# flush before it exits.
+# PID 1 is the bridge: it pins the platform's names first (BRIDGE_PINS_HOSTS,
+# when the start names where: fragment_bridge::hosts), handles SIGTERM itself
+# (gone within 3 s), and on a disk (BRIDGE_MOUNTS_DISK) mounts /data before it
+# runs and makes its final flush before it exits.
 ENTRYPOINT ["/usr/local/bin/fragment-bridge", "run"]
