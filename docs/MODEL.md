@@ -211,7 +211,8 @@ release was deployed (`release::DEPLOYED`), which no release reads now
   forward only, by a schema step (Fragment step 6, FIN-328; Migrations
   step 7, a move waiting for staff; Fragment step 9, an inbox's JSON
   `inbox_secret`, FIN-508; Computer step 5, an agent's grants taken by
-  its fragment, #1309).
+  its fragment, #1309; Vault step 5, a value with a space inside,
+  FIN-1144).
 
 A deploy is all at once (a gradual deployment would refuse between its
 two versions), and done when every object class answers it within 90 s

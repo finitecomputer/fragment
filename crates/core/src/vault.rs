@@ -205,12 +205,14 @@ fn fill_value(value: &str, placement: &Placement) -> Result<(), VaultError> {
     if value.is_empty() {
         return Err(VaultError::Value("it is empty: paste the whole secret".into()));
     }
-    if value.len() > VALUE_MAX_BYTES {
-        return Err(VaultError::Value(format!("it is longer than {VALUE_MAX_BYTES} characters: paste the secret alone")));
-    }
     let spaced = !matches!(placement, Placement::Query { .. });
+    // what a character is first, so a value past the bound is plain ASCII,
+    // its bytes its characters
     let Some((at, c)) = value.chars().enumerate().find(|&(_, c)| !(c.is_ascii_graphic() || (c == ' ' && spaced))) else {
-        return Ok(());
+        return match value.len() > VALUE_MAX_BYTES {
+            true => Err(VaultError::Value(format!("it is longer than {VALUE_MAX_BYTES} characters: paste the secret alone"))),
+            false => Ok(()),
+        };
     };
     // trimmed, a value never starts with a space; it may with another kind
     let place = match at {
@@ -419,10 +421,12 @@ pub fn room(hosts: &[String], others: &[String], held: &[String]) -> Result<(), 
 
 /// May `name`, set again with no value, keep the one it holds (placed as
 /// `held`) and go as `placing` says? Only a secret it holds, and only as
-/// the same kind of place: a fill's value is a token, a signature's a
-/// Nostr key, so going between the two needs a value of the other's rules.
-/// A held value passed these rules as it was put, so it is never opened
-/// to be checked again.
+/// the same kind of place: a fill's value is printable ASCII
+/// (`fill_value`), a signature's a Nostr key, so going between the two
+/// needs a value of the other's rules. A held value passed these rules as
+/// it was put, so it is never opened to be checked again: one with a space
+/// inside, moved from a header to a query parameter, goes there encoded
+/// (`swap::Plan::apply`).
 fn kept(name: &str, held: Option<&Place>, placing: &Placing) -> Result<(), VaultError> {
     let held = held.ok_or_else(|| VaultError::Value(format!("{name} is no secret of yours yet: a new one needs its value")))?;
     // a stored place that reads as none is no value to keep: set it whole
@@ -876,6 +880,9 @@ mod tests {
         assert!(said("ab cd\u{200b}", query()).starts_with("it has a space after the 2nd"));
         assert_eq!(said("", Place::default()), "it is empty: paste the whole secret");
         assert_eq!(said(&"x".repeat(VALUE_MAX_BYTES + 1), Place::default()), format!("it is longer than {VALUE_MAX_BYTES} characters: paste the secret alone"));
+        // past the bound in bytes, not in characters: the character is named
+        let wide = format!("{}\u{e9}", "x".repeat(VALUE_MAX_BYTES - 1));
+        assert!(said(&wide, Place::default()).starts_with("it has a character outside plain ASCII after the 4095th character"));
         let shown = VaultError::Value(said("a\u{200b}", Place::default())).to_string();
         assert!(shown.starts_with("a secret's value: it has an invisible character after the 1st character"), "{shown}");
     }

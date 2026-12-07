@@ -94,7 +94,9 @@ their Vault and never move, and an app's own stay with the app).
   message app added, a space that isn't plain, a control character, a
   curly quote) is refused, never dropped, in words that name its kind and
   after which character it is, never the value: Settings → Secrets, the
-  ask's card and `fragment vault set` show those words.
+  ask's card and `fragment vault set` show those words. A release from
+  before places no value with a space, so Vault step 5 makes this one
+  forward only (docs/MODEL.md, "Calls between releases").
 - **Only its person says where a value goes** (`fragment_core::vault::check`):
   its hosts, place and agents, with its value or, set again with none,
   keeping the one held. A kept value keeps its kind: a Nostr key stays a
