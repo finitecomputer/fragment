@@ -5,7 +5,7 @@
 //! told here.
 
 use fragment_proto::ledger::{Standing, Why};
-use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, Until};
+use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, NoticeList, Until};
 use serde_json::{Map, Value};
 
 use crate::notice::usd;
@@ -39,10 +39,10 @@ pub fn spending_step(micros: i64) -> Option<i64> {
 pub fn spending(micros: i64, until_ms: Option<i64>) -> Option<Notice> {
     let over = spending_step(micros)?;
     Some(Notice {
-        id: "spending".into(),
+        id: SPENDING_ID.into(),
         kind: "spending".into(),
         level: NoticeLevel::Info,
-        title: format!("Your agents spent over {} on tools in the last hour", usd(over)),
+        title: spending_title(over),
         text: Some("Their calls on shared keys are charged to you.".into()),
         detail: None,
         until: until_ms.map(|at| Until { at, said: "It clears".into() }),
@@ -51,6 +51,10 @@ pub fn spending(micros: i64, until_ms: Option<i64>) -> Option<Notice> {
         image: None,
         field: None,
         agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     })
 }
 
@@ -76,6 +80,10 @@ pub fn standing(standing: Standing, may_buy: bool) -> Option<Notice> {
         image: None,
         field: None,
         agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     })
 }
 
@@ -85,6 +93,56 @@ pub fn standing(standing: Standing, may_buy: bool) -> Option<Notice> {
 /// one already).
 pub fn news(kept: Option<&str>, now: &str) -> bool {
     kept != Some(now)
+}
+
+/// The hour's spending notice's id: one, whatever its step, so a person's
+/// read of it holds through a step down (`ledger_fresh_notices` says when it
+/// is news again).
+pub const SPENDING_ID: &str = "spending";
+
+/// What the hour's spending notice says at its step `over`: its title, which
+/// names the step (`told_step`).
+fn spending_title(over: i64) -> String {
+    format!("Your agents spent over {} on tools in the last hour", usd(over))
+}
+
+/// The step a told spending notice names, from its title: each step is
+/// `SPENDING_MICROS` doubled, so it is found within 63 doublings, or is none
+/// (words another release wrote).
+fn told_step(n: &Notice) -> Option<i64> {
+    let mut at = SPENDING_MICROS;
+    loop {
+        if spending_title(at) == n.title {
+            return Some(at);
+        }
+        at = at.checked_mul(2)?;
+    }
+}
+
+/// Inspects the previous and current serialized notice lists (`Ledger::told_key`):
+/// - `credit_fresh`: `"credit"` appeared or changed `(level, title, text)` (e.g.
+///   `AgentsStopped` → `ReadOnly`).
+/// - `spending_fresh`: the hour's spending notice (`SPENDING_ID`) appeared,
+///   passed a higher step, or came back after its prior `until.at <= now_ms`
+///   expiry without an observed gap; a step down is no news.
+pub fn ledger_fresh_notices(kept: Option<&str>, now: &str, now_ms: i64) -> (bool, bool) {
+    let parse = |s: &str| -> Vec<Notice> {
+        serde_json::from_str::<NoticeList>(s).map(|l| l.notices).unwrap_or_default()
+    };
+    let prev = kept.map(parse).unwrap_or_default();
+    let cur = parse(now);
+    let cur_credit = cur.iter().find(|n| n.id == "credit").map(|n| (n.level, n.title.as_str(), n.text.as_deref()));
+    let prev_credit = prev.iter().find(|n| n.id == "credit").map(|n| (n.level, n.title.as_str(), n.text.as_deref()));
+    let credit_fresh = cur_credit.is_some() && cur_credit != prev_credit;
+
+    let cur_spend = cur.iter().find(|n| n.id == SPENDING_ID);
+    let prev_spend = prev.iter().find(|n| n.id == SPENDING_ID);
+    let spending_fresh = match (prev_spend, cur_spend) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(old), Some(new)) => told_step(new) > told_step(old) || old.until.as_ref().is_some_and(|u| u.at <= now_ms),
+    };
+    (credit_fresh, spending_fresh)
 }
 
 #[cfg(test)]
@@ -138,5 +196,42 @@ mod tests {
         for none in [Standing::Ok, Standing::AgentsStopped { why: Why::Guest }, Standing::AgentsStopped { why: Why::SeatCanceled }] {
             assert!(standing(none, true).is_none(), "{none:?} is no credit notice");
         }
+    }
+
+    /// Goal: a person who read the hour's spending warning is told again,
+    /// unread, when it passes its next step, and when it comes back after it
+    /// lapsed, with no read of their inbox between; the same step, still
+    /// running, stays read, and so does a step down. Through what the platform runs: the warning as
+    /// `spending` makes it, the ledger's freshness (`LedgerCell::told` keeps
+    /// `spending_at` from `ledger_fresh_notices`), and the inbox's
+    /// `notice::finalize` with the person's read ack.
+    #[test]
+    fn a_read_spending_warning_is_unread_again_past_its_next_step_and_after_it_lapses() {
+        use crate::notice::{finalize, FreshSince, NoticeAck};
+        let told = |n: &Notice| json!({ "notices": [n] }).to_string();
+        // the ledger's tell, then the inbox, as the cell runs them: whether
+        // the warning shows as read by an ack taken at `read_at`
+        let inbox = |kept: &Notice, now: &Notice, now_ms: i64, read: &Notice, read_at: i64| -> bool {
+            let (_, fresh) = ledger_fresh_notices(Some(&told(kept)), &told(now), now_ms);
+            let watermark = FreshSince { credit_at: None, spending_at: fresh.then_some(now_ms) };
+            let ack = NoticeAck { id: read.id.clone(), read_at: Some(read_at), dismissed_at: None };
+            let list = finalize(&[told(now).as_bytes()], &[ack], true, "https://finite.chat", watermark).expect("the told list reads");
+            list.list.notices.iter().find(|n| n.kind == "spending").expect("the warning is shown").read
+        };
+        let five = spending(5_100_000, Some(4_000)).expect("past $5");
+        // the same step, its hour still running: read stays read
+        let still = spending(5_400_000, Some(4_000)).expect("past $5");
+        assert!(inbox(&five, &still, 2_000, &five, 1_010), "an unchanged step stays read");
+        // past $10: unread again
+        let ten = spending(10_200_000, Some(4_000)).expect("past $10");
+        assert!(!inbox(&five, &ten, 2_500, &five, 1_010), "a doubling is unread");
+        // past $10 and read; then an older charge ages out, $6 left in the
+        // hour, nothing lapsed: a step down is no news, still read
+        let six = spending(6_000_000, Some(4_000)).expect("past $5");
+        assert!(inbox(&ten, &six, 3_000, &ten, 2_600), "a step down stays read");
+        // the $5 warning lapsed at 4_000, nothing told since (no inbox read
+        // pruned its ack), and $5 is passed again: unread
+        let again = spending(5_200_000, Some(9_000)).expect("past $5");
+        assert!(!inbox(&five, &again, 5_000, &five, 1_010), "a recurrence after it lapsed is unread");
     }
 }
