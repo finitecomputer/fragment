@@ -1344,6 +1344,11 @@ fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
 fragment grant add <name> <target> <op>  # grant an owned private app `job.invoke` access to `<target>/<op>` (owner in person)
 fragment grant list <name>               fragment grant rm <name> <target> <op>
+fragment email status <brain>            # brain inbound email address, wiki, forwarding & stats
+fragment email enable|disable <brain> [--wiki W]   # turn inbound email capture on/off (owner in person)
+fragment email set <brain> [--wiki W | --default-wiki] [--allow EMAIL|@DOMAIN]... [--clear-allowed] [--alias ADDR | --clear-alias]
+fragment email forwarding enable|rotate|disable <brain> [--alias ADDR]   # rotatable `<brain>+<token>@<domain>` forwarding address
+fragment email confirmation <brain> [--clear]      # inspect or dismiss private pending Gmail forwarding confirmation
 fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault list                      fragment vault rm <secret>
 fragment vault ask <secret> --why "…" [--to HOST] [--no-wait]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in

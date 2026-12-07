@@ -30,6 +30,48 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - Answer: [`Docked`](#docked)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
+#### `fragments.email`
+
+`GET /api/f/{name}/email`: Read a brain's inbound email chute configuration and addresses (forwarding token and Gmail confirmation are returned to the owner in person alone).
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`EmailChuteView`](#emailchuteview)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.emailClearConfirmation`
+
+`DELETE /api/f/{name}/email/confirmation`: Clear a brain's pending private Gmail forwarding confirmation; owner in person only.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`EmailChuteView`](#emailchuteview)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.emailDisableForwarding`
+
+`DELETE /api/f/{name}/email/forwarding`: Disable and revoke a brain's rotatable forwarding address token and clear any pending Gmail confirmation; owner in person only.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`EmailChuteView`](#emailchuteview)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.emailRotate`
+
+`POST /api/f/{name}/email/rotate`: Generate or rotate a brain's rotatable forwarding address token, immediately revoking any previous token and clearing any pending Gmail confirmation; owner in person only.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`RotateEmailForwarding`](#rotateemailforwarding)
+- Answer: [`EmailChuteView`](#emailchuteview)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.emailUpdate`
+
+`PUT /api/f/{name}/email`: Update a brain's inbound email chute settings (enable/disable, target wiki, allowed senders/domains, forwarding enable/alias); owner in person only.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`UpdateEmailChute`](#updateemailchute)
+- Answer: [`EmailChuteView`](#emailchuteview)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
 #### `fragments.grant`
 
 `PUT /api/f/{name}/grants`: Grant this fragment permission to invoke one operation on another fragment as its owner; owner in person only, while this fragment is theirs alone.
@@ -620,6 +662,39 @@ out. `{ok: true}`: the call did what it asked, and there is nothing more to say 
 | --- | --- | --- | --- |
 | `ok` | `boolean` | required |  |
 
+### `EmailChuteStats`
+
+out. Inbound email chute observability counters and last delivery summary.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `lastError` | `string` or `null` | optional |  |
+| `lastFrom` | `string` or `null` | optional |  |
+| `lastReceivedAt` | `integer` or `null` | optional |  |
+| `received` | `integer` | required |  |
+| `rejected` | `integer` | required |  |
+
+### `EmailChuteView`
+
+out. `GET /api/f/<name>/email` (viewer; secret forwarding token, extra allowlist, and pending Gmail confirmation are returned to the brain owner in person alone).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `address` | `string` or `null` | optional |  |
+| `allowedSenders` | `array` of `string` | required |  |
+| `configured` | `boolean` | required |  |
+| `domain` | `string` or `null` | optional |  |
+| `effectiveWiki` | `string` or `null` | optional |  |
+| `enabled` | `boolean` | required |  |
+| `forwardingAddress` | `string` or `null` | optional |  |
+| `forwardingAlias` | `string` or `null` | optional |  |
+| `forwardingEnabled` | `boolean` | required |  |
+| `forwardingRotatedAt` | `integer` or `null` | optional |  |
+| `gmailConfirmation` | [`GmailConfirmation`](#gmailconfirmation) or `null` | optional |  |
+| `stats` | [`EmailChuteStats`](#emailchutestats) | required |  |
+| `wiki` | `string` or `null` | optional |  |
+| `wikis` | `array` of `string` | required |  |
+
 ### `ErrorBody`
 
 out. 
@@ -677,6 +752,20 @@ out. `GET /api/f/<name>/status` (viewer and up).
 | `urls` | [`Urls`](#urls) | required |  |
 | `viewToken` | `string` or `null` | required | The share link's token: its owner's alone (and their agent's, sharing for them, but on a connector), as the share sheet shows it. A member does not share by link: they ask its owner. |
 | `visibility` | [`Visibility`](#visibility) | required |  |
+
+### `GmailConfirmation`
+
+out. Pending Gmail forwarding confirmation captured privately on a brain's rotatable forwarding address (never written to `raw/`). Visible only to the brain owner in person.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `bodyExcerpt` | `string` | required |  |
+| `confirmationCode` | `string` or `null` | optional |  |
+| `confirmationUrl` | `string` or `null` | optional |  |
+| `expiresAt` | `integer` | required |  |
+| `from` | `string` | required |  |
+| `receivedAt` | `integer` | required |  |
+| `subject` | `string` | required |  |
 
 ### `HandedOff`
 
@@ -1378,6 +1467,14 @@ out. The roster's answer: the rows it offered at once (new rows of a person boun
 | `replay` | `boolean` | required |  |
 | `withdrawn` | `integer` | required |  |
 
+### `RotateEmailForwarding`
+
+in, closed. `POST /api/f/<name>/email/rotate` (owner, in person): generate or rotate the rotatable forwarding address token, immediately invalidating any previous token and clearing any pending Gmail confirmation.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `forwardingAlias` | `string` or `null` | optional |  |
+
 ### `SearchAnswer`
 
 out. `GET /api/search?q=` (any signer): the signer's fragments whose title or name match every word of the query, then the messages that do, newest first, from the fragments they hold a role on now.
@@ -1575,6 +1672,18 @@ out. A time a notice counts down to: a client shows `said`, then how long until 
 | --- | --- | --- | --- |
 | `at` | `integer` | required | ms since the epoch. |
 | `said` | `string` | required | The words before the countdown ("Calls resume"). |
+
+### `UpdateEmailChute`
+
+in, closed. `PUT /api/f/<name>/email` (owner, in person): update brain email chute settings. Omitted fields remain unchanged; empty string `""` for `wiki` or `forwardingAlias` clears that optional field.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `allowedSenders` | `array` of `string` or `null` | optional |  |
+| `enabled` | `boolean` or `null` | optional |  |
+| `forwardingAlias` | `string` or `null` | optional |  |
+| `forwardingEnabled` | `boolean` or `null` | optional |  |
+| `wiki` | `string` or `null` | optional |  |
 
 ### `UploadLimits`
 

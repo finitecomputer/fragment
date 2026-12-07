@@ -20,8 +20,8 @@ use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, R
 use crate::notice::NoticeList;
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
-    Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, Pinned, PostRecord, Posted, PostsHeld,
-    PostsHeldAsk, PutCallGrant, PutDraft, SearchAnswer, Seen, SetArchived, SetDock, SetMicrophone, Microphone, SetPinned,
+    Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, EmailChuteView, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, Pinned, PostRecord, Posted,
+    PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, RotateEmailForwarding, SearchAnswer, Seen, SetArchived, SetDock, SetMicrophone, Microphone, SetPinned, UpdateEmailChute,
 };
 use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
 
@@ -361,6 +361,61 @@ pub const ROUTES: &[Route] = &[
         ],
         request: None,
         answer: Answer::Json(ty::<CallGrantRemoved>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "fragments.email",
+        method: Method::Get,
+        path: "/api/f/{name}/email",
+        summary: "Read a brain's inbound email chute configuration and addresses (forwarding token and Gmail confirmation are returned to the owner in person alone).",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<EmailChuteView>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "fragments.emailUpdate",
+        method: Method::Put,
+        path: "/api/f/{name}/email",
+        summary: "Update a brain's inbound email chute settings (enable/disable, target wiki, allowed senders/domains, forwarding enable/alias); owner in person only.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: Some(Body::Json(ty::<UpdateEmailChute>())),
+        answer: Answer::Json(ty::<EmailChuteView>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, BudgetUsedUp],
+    },
+    Route {
+        operation: "fragments.emailRotate",
+        method: Method::Post,
+        path: "/api/f/{name}/email/rotate",
+        summary: "Generate or rotate a brain's rotatable forwarding address token, immediately revoking any previous token and clearing any pending Gmail confirmation; owner in person only.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: Some(Body::Json(ty::<RotateEmailForwarding>())),
+        answer: Answer::Json(ty::<EmailChuteView>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, BudgetUsedUp],
+    },
+    Route {
+        operation: "fragments.emailDisableForwarding",
+        method: Method::Delete,
+        path: "/api/f/{name}/email/forwarding",
+        summary: "Disable and revoke a brain's rotatable forwarding address token and clear any pending Gmail confirmation; owner in person only.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<EmailChuteView>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "fragments.emailClearConfirmation",
+        method: Method::Delete,
+        path: "/api/f/{name}/email/confirmation",
+        summary: "Clear a brain's pending private Gmail forwarding confirmation; owner in person only.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<EmailChuteView>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
     },
     Route {

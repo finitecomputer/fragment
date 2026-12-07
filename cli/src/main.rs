@@ -29,8 +29,8 @@ use clap::{Parser, Subcommand};
 use fragment_core::price::{dollars, USD};
 use fragment_proto::ledger::{LedgerStatus, Standing};
 use fragment_proto::{
-    CallGrant, CallGrantList, CallGrantRemoved, ChannelPage, Created, FragmentList, FragmentStatus, IdentityView, InviteList, Member, MemberList, OpResult, Posted, PutCallGrant, PutSecret, Rotated,
-    Run, RunList, SecretList, Shared, Visibility,
+    CallGrant, CallGrantList, CallGrantRemoved, ChannelPage, Created, EmailChuteView, FragmentList, FragmentStatus, IdentityView, InviteList, Member, MemberList, OpResult, Posted, PutCallGrant,
+    PutSecret, RotateEmailForwarding, Rotated, Run, RunList, SecretList, Shared, UpdateEmailChute, Visibility,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -299,6 +299,12 @@ enum Cmd {
     Grant {
         #[command(subcommand)]
         sub: GrantCmd,
+    },
+    /// Configure a brain's inbound Email Chute (clean team address, extra
+    /// allowed senders/domains, rotatable forwarding address, Gmail confirmation)
+    Email {
+        #[command(subcommand)]
+        sub: EmailCmd,
     },
     /// Your Vault: secrets your agents use without holding them (a token,
     /// a bot's, a Nostr key). A value is read from a hidden prompt or
@@ -1121,6 +1127,65 @@ enum GrantCmd {
     List { name: String },
     /// Revoke `name`'s grant to call `op` on `target` (owner in person only)
     Rm { name: String, target: String, op: String },
+}
+
+#[derive(Subcommand)]
+enum EmailCmd {
+    /// Show a brain's inbound email chute status and addresses
+    Status { name: String },
+    /// Enable inbound email capture on a brain (owner in person)
+    Enable {
+        name: String,
+        #[arg(long)]
+        wiki: Option<String>,
+    },
+    /// Disable inbound email capture on a brain (owner in person)
+    Disable { name: String },
+    /// Update a brain's target wiki, extra allowed senders/domains, or forwarding alias (owner in person)
+    Set {
+        name: String,
+        #[arg(long, conflicts_with = "default_wiki")]
+        wiki: Option<String>,
+        #[arg(long)]
+        default_wiki: bool,
+        #[arg(long = "allow", value_name = "EMAIL_OR_@DOMAIN", conflicts_with = "clear_allowed")]
+        allowed: Vec<String>,
+        #[arg(long)]
+        clear_allowed: bool,
+        #[arg(long, conflicts_with = "clear_alias")]
+        alias: Option<String>,
+        #[arg(long)]
+        clear_alias: bool,
+    },
+    /// Manage the rotatable forwarding address (`<brain>+<token>@<domain>`, owner in person)
+    Forwarding {
+        #[command(subcommand)]
+        sub: EmailForwardingCmd,
+    },
+    /// Show or clear a pending Gmail forwarding confirmation (owner in person)
+    Confirmation {
+        name: String,
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EmailForwardingCmd {
+    /// Enable the rotatable forwarding address (generates a token if none exists)
+    Enable {
+        name: String,
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// Rotate the forwarding token, immediately revoking the previous address
+    Rotate {
+        name: String,
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// Disable and revoke the forwarding address
+    Disable { name: String },
 }
 
 #[derive(Subcommand)]
@@ -2939,6 +3004,128 @@ fn run(cli: Cli) -> Result<()> {
                 println!("revoked {name} -> {}/{}", v.target, v.op);
             }
         },
+        Cmd::Email { sub } => {
+            let print_email = |v: &EmailChuteView| {
+                println!("enabled: {}", if v.enabled { "yes" } else { "no" });
+                if !v.configured {
+                    println!("inbound email: not configured on this deployment");
+                }
+                if let Some(addr) = &v.address {
+                    println!("address: {addr}");
+                }
+                if let Some(wiki) = v.wiki.as_deref().or(v.effective_wiki.as_deref()) {
+                    let note = if v.wiki.is_none() { " (default)" } else { "" };
+                    println!("wiki: {wiki}{note}");
+                }
+                if !v.allowed_senders.is_empty() {
+                    println!("allowed senders: {}", v.allowed_senders.join(", "));
+                }
+                if v.forwarding_enabled {
+                    if let Some(fwd) = &v.forwarding_address {
+                        println!("forwarding address: {fwd}");
+                    } else {
+                        println!("forwarding: enabled");
+                    }
+                    if let Some(alias) = &v.forwarding_alias {
+                        println!("forwarding alias: {alias}");
+                    }
+                } else {
+                    println!("forwarding: disabled");
+                }
+                if let Some(conf) = &v.gmail_confirmation {
+                    println!("gmail confirmation pending from {}: {}", conf.from, conf.subject);
+                    if let Some(code) = &conf.confirmation_code {
+                        println!("  code: {code}");
+                    }
+                    if let Some(url) = &conf.confirmation_url {
+                        println!("  url: {url}");
+                    }
+                }
+                println!("stats: {} received, {} rejected", v.stats.received, v.stats.rejected);
+                if let Some(err) = &v.stats.last_error {
+                    println!("last error: {err}");
+                }
+            };
+            match sub {
+                EmailCmd::Status { name } => {
+                    let v: EmailChuteView = c.call_as(c.get(&format!("/api/f/{name}/email"))?)?;
+                    json_exit(j, &v);
+                    print_email(&v);
+                }
+                EmailCmd::Enable { name, wiki } => {
+                    let body = UpdateEmailChute { enabled: Some(true), wiki, ..Default::default() };
+                    let v: EmailChuteView = c.call_as(c.put_json(&format!("/api/f/{name}/email"), &body)?)?;
+                    json_exit(j, &v);
+                    print_email(&v);
+                }
+                EmailCmd::Disable { name } => {
+                    let body = UpdateEmailChute { enabled: Some(false), ..Default::default() };
+                    let v: EmailChuteView = c.call_as(c.put_json(&format!("/api/f/{name}/email"), &body)?)?;
+                    json_exit(j, &v);
+                    print_email(&v);
+                }
+                EmailCmd::Set { name, wiki, default_wiki, allowed, clear_allowed, alias, clear_alias } => {
+                    let body = UpdateEmailChute {
+                        enabled: None,
+                        wiki: if default_wiki { Some(String::new()) } else { wiki },
+                        allowed_senders: if clear_allowed {
+                            Some(Vec::new())
+                        } else if !allowed.is_empty() {
+                            Some(allowed)
+                        } else {
+                            None
+                        },
+                        forwarding_enabled: None,
+                        forwarding_alias: if clear_alias { Some(String::new()) } else { alias },
+                    };
+                    let v: EmailChuteView = c.call_as(c.put_json(&format!("/api/f/{name}/email"), &body)?)?;
+                    json_exit(j, &v);
+                    print_email(&v);
+                }
+                EmailCmd::Forwarding { sub } => match sub {
+                    EmailForwardingCmd::Enable { name, alias } => {
+                        let body = UpdateEmailChute { forwarding_enabled: Some(true), forwarding_alias: alias, ..Default::default() };
+                        let v: EmailChuteView = c.call_as(c.put_json(&format!("/api/f/{name}/email"), &body)?)?;
+                        json_exit(j, &v);
+                        print_email(&v);
+                    }
+                    EmailForwardingCmd::Rotate { name, alias } => {
+                        let body = RotateEmailForwarding { forwarding_alias: alias };
+                        let v: EmailChuteView = c.call_as(c.post_json(&format!("/api/f/{name}/email/rotate"), &body)?)?;
+                        json_exit(j, &v);
+                        print_email(&v);
+                    }
+                    EmailForwardingCmd::Disable { name } => {
+                        let v: EmailChuteView = c.call_as(c.delete(&format!("/api/f/{name}/email/forwarding"))?)?;
+                        json_exit(j, &v);
+                        print_email(&v);
+                    }
+                },
+                EmailCmd::Confirmation { name, clear } => {
+                    let v: EmailChuteView = if clear {
+                        c.call_as(c.delete(&format!("/api/f/{name}/email/confirmation"))?)?
+                    } else {
+                        c.call_as(c.get(&format!("/api/f/{name}/email"))?)?
+                    };
+                    json_exit(j, &v);
+                    if clear {
+                        println!("pending Gmail forwarding confirmation cleared");
+                    } else if let Some(conf) = &v.gmail_confirmation {
+                        println!("from: {}", conf.from);
+                        println!("subject: {}", conf.subject);
+                        if let Some(code) = &conf.confirmation_code {
+                            println!("code: {code}");
+                        }
+                        if let Some(url) = &conf.confirmation_url {
+                            println!("url: {url}");
+                        }
+                        println!("receivedAt: {}", conf.received_at);
+                    } else {
+                        println!("no pending Gmail forwarding confirmation");
+                    }
+                }
+            }
+        }
         Cmd::Vault { sub } => match sub {
             VaultCmd::Set { name, agents, apps, hosts, header, format, query, basic, sign, keep_value } => {
                 use fragment_proto::vault::{Place, PutSecret as PutVault, Secret};

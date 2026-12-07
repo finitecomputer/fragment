@@ -61,7 +61,64 @@ export class DirectoryBackupGateway extends SandboxGateway {
   }
 }
 
-export default rs.default;
+// Bounded read of an inbound Cloudflare Email Routing stream (FIN-1123),
+// refusing messages over `maxBytes` before buffering them into Wasm memory.
+async function readRawEmail(stream, maxBytes) {
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+async function handleInboundEmail(env, message) {
+  const maxBytes = rs.InboundEmail.max_bytes();
+  if (typeof message.rawSize === "number" && message.rawSize > maxBytes) {
+    message.setReject(`email exceeds ${maxBytes} byte limit`);
+    return;
+  }
+  const raw = await readRawEmail(message.raw, maxBytes);
+  if (!raw) {
+    message.setReject(`email exceeds ${maxBytes} byte limit`);
+    return;
+  }
+  const res = await rs.InboundEmail.receive(env, message.from ?? "", message.to ?? "", raw);
+  if (res?.reject) {
+    message.setReject(String(res.reject));
+  }
+}
+
+export default typeof rs.default === "function"
+  ? class extends rs.default {
+      email(message) {
+        return handleInboundEmail(this.env, message);
+      }
+    }
+  : {
+      ...rs.default,
+      email(message, env) {
+        return handleInboundEmail(env, message);
+      },
+    };
 
 export class Fragment extends DurableObject {
   constructor(ctx, env) {

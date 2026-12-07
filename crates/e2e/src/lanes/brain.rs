@@ -17,6 +17,8 @@
 
 #[path = "brain_ingest.rs"]
 mod ingest;
+#[path = "brain_email.rs"]
+mod email;
 #[path = "brain_parent.rs"]
 mod parent;
 
@@ -723,6 +725,7 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
     );
     parent::run(s, api, &keys)?;
     ingest::run(s, api, &keys)?;
+    email::run(s, api, &keys)?;
     Ok(())
 }
 
