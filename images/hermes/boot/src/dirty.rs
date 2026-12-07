@@ -241,8 +241,15 @@ fn scan_agent_work_inner(
         return Some(Vec::new());
     }
 
+    // Match `ignore::WalkBuilder::new(dir)` as invoked by `fragment sync --dir <path>`
+    // from the agent's working directory (`work_dir`): `WalkBuilder` anchors global
+    // Git excludes at the process working directory (`GitignoreBuilder::new(cwd)`),
+    // not at the checkout's Git root.
     let global_excludes_path = resolve_global_excludes_path(agent_home, work_dir);
-    let global_excludes_bytes = read_regular_file_nonblocking(&global_excludes_path, MAX_IGNORE_BYTES, false);
+    let global_git = match read_regular_file_nonblocking(&global_excludes_path, MAX_IGNORE_BYTES, false) {
+        Some(bytes) => build_gitignore_from_bytes(work_dir, &global_excludes_path, &bytes),
+        None => Gitignore::empty(),
+    };
 
     let mut out = Vec::new();
     let mut visited_dirs = 0usize;
@@ -263,8 +270,7 @@ fn scan_agent_work_inner(
                 &dir,
                 work_dir,
                 agent_home,
-                &global_excludes_path,
-                global_excludes_bytes.as_deref(),
+                &global_git,
                 &mut hash_budget,
                 cancelled,
                 deadline,
@@ -764,13 +770,11 @@ fn walk_dir(ws: &mut WalkState<'_>, current: &Path, depth: usize) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn inspect_checkout(
     dir: &Path,
     work_dir: &Path,
     agent_home: &Path,
-    global_excludes_path: &Path,
-    global_excludes_bytes: Option<&[u8]>,
+    global_git: &Gitignore,
     hash_budget: &mut u64,
     cancelled: &AtomicBool,
     deadline: Instant,
@@ -796,27 +800,17 @@ fn inspect_checkout(
     let mut ancestors: Vec<&Path> = dir.ancestors().collect();
     ancestors.reverse();
     let mut levels = Vec::with_capacity(ancestors.len());
-    let mut git_root: Option<&Path> = None;
     for anc in ancestors {
         if deadline_exceeded(cancelled, deadline) {
             return CheckoutOutcome::Aborted;
         }
-        let level = load_ignore_level(anc);
-        if level.has_git {
-            git_root = Some(anc);
-        }
-        levels.push(level);
+        levels.push(load_ignore_level(anc));
     }
-
-    let global_git = match global_excludes_bytes {
-        Some(bytes) => build_gitignore_from_bytes(git_root.unwrap_or(dir), global_excludes_path, bytes),
-        None => Gitignore::empty(),
-    };
 
     let mut ws = WalkState {
         root: dir,
         state: &state,
-        global_git: &global_git,
+        global_git,
         levels,
         seen: HashSet::new(),
         changed_paths: Vec::new(),
@@ -1329,6 +1323,93 @@ mod tests {
         let found = scan(&work);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].sample, vec!["keep.glob"]);
+
+        fs::remove_dir_all(&work).ok();
+    }
+
+    /// Walks `dir` with the exact `ignore::WalkBuilder` configuration used by
+    /// `cli/src/sync/scan.rs::walk` when invoked via `fragment sync --dir <dir>`
+    /// from `cwd` (the agent's work directory).
+    fn cli_walk_files(dir: &Path, cwd: &Path) -> Vec<String> {
+        let root = dir.to_path_buf();
+        let mut w = ignore::WalkBuilder::new(dir);
+        // `cli/src/sync/scan.rs::walk` leaves `current_dir` unset so `WalkBuilder`
+        // resolves `global_gitignores_relative_to` from `std::env::current_dir()`.
+        // Setting `.current_dir(cwd)` populates the exact same field without
+        // mutating process-wide cwd across parallel test threads.
+        w.hidden(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .parents(true)
+            .current_dir(cwd);
+        w.filter_entry(move |e| e.depth() == 0 || syncable(&relative(&root, e.path())));
+        let mut files: Vec<String> = w
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .map(|e| relative(dir, e.path()))
+            .filter(|rel| !rel.is_empty())
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn global_gitignore_anchored_patterns_match_cli_walker_from_work_dir() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let work = tmp_work("global-anchor-parity");
+        let agent_home = work.join("home");
+        let brain = agent_home.join("brains/ops");
+        fs::create_dir_all(brain.join(".git")).unwrap();
+        fs::create_dir_all(agent_home.join(".config/git")).unwrap();
+
+        let no_sys_gitconfig = work.join("no-system-gitconfig");
+        let _env = EnvGuard::set(&[
+            ("HOME", Some(&agent_home)),
+            ("XDG_CONFIG_HOME", None),
+            ("GIT_CONFIG_GLOBAL", None),
+            ("GIT_CONFIG_SYSTEM", Some(&no_sys_gitconfig)),
+        ]);
+
+        write_tracked(&brain, "ops--12ab", &[("wiki/index.md", b"# Ops\n")]);
+
+        // 1. `/draft.md` in the agent's global ignore is anchored at `work_dir` (the cwd
+        //    where `fragment sync --dir <checkout>` runs), NOT at the checkout's Git root.
+        //    A new `draft.md` in `home/brains/ops` must therefore be included by both the
+        //    CLI walker and the boot detector, while unanchored `*.log` is excluded by both.
+        fs::write(agent_home.join(".config/git/ignore"), b"/draft.md\n*.log\n").unwrap();
+        fs::write(brain.join("draft.md"), b"# Draft\n").unwrap();
+        fs::write(brain.join("debug.log"), b"trace\n").unwrap();
+
+        assert_eq!(
+            cli_walk_files(&brain, &work),
+            vec!["draft.md", "wiki/index.md"],
+            "CLI walker from work_dir must include draft.md and ignore *.log"
+        );
+        let found = scan(&work);
+        assert_eq!(found.len(), 1, "boot detector must warn about draft.md");
+        assert_eq!(found[0].changed, 1);
+        assert_eq!(found[0].sample, vec!["draft.md"]);
+
+        // 2. A work-dir-anchored pattern (`/home/brains/ops/draft.md`) matches the
+        //    checkout's `draft.md` from `work_dir`, so both the CLI walker and the
+        //    boot detector must exclude it.
+        fs::write(
+            agent_home.join(".config/git/ignore"),
+            b"/home/brains/ops/draft.md\n*.log\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            cli_walk_files(&brain, &work),
+            vec!["wiki/index.md"],
+            "CLI walker from work_dir must ignore /home/brains/ops/draft.md and *.log"
+        );
+        assert!(
+            scan(&work).is_empty(),
+            "boot detector must match CLI walker and ignore /home/brains/ops/draft.md"
+        );
 
         fs::remove_dir_all(&work).ok();
     }
