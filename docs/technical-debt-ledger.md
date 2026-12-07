@@ -35,9 +35,10 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   forgetting the move clears it; `routine` reads both.
 - **Why:** a Migrations step would have the object refuse the release
   before, and production keeps its rollback (docs/MODEL.md, "Schemas").
-  The release before reads neither row: its routines name no chat and
-  send the plain import sentence, and its `/move` opens the agent's own
-  chat, as before these releases.
+  A release before `chat:<old>` ignores it (its routines name no chat and
+  its `/move` opens the agent's own chat); the release before `repair:<old>`
+  already reads `chat:<old>` and ignores `repair:<old>` (its routines send
+  the plain import sentence while preserving chat routing).
 - **Risk:** a move forgotten under the release before (a rollback) leaves
   its row behind: `chat:<old>` clears on the next Yes, and `repair:<old>`
   clears on Yes or any exit out of `asked`/`staging`/`importing`/`held`.
