@@ -1274,6 +1274,21 @@ pub(crate) fn no_route(path: &str) -> CellError {
     CellError::new(ErrorCode::NotFound, format!("no route {path}"))
 }
 
+/// `/cli/fragment-<uname -s>-<uname -m>.tar.gz`, the CLI's one-line
+/// install (cli/SKILL.md): a `302`, never cached, to that file of the CLI
+/// release this deployment names (`FRAGMENT_CLI_VERSION`, the version
+/// `x-fragment-cli` names), so every install fetches an exact release and
+/// none depends on GitHub's `latest`. A deployment that names none
+/// answers 404, as it does a file no release holds.
+fn cli_download(cfg: &Config, file: &str) -> CellResult<Response> {
+    let Some(version) = cfg.cli_version.as_deref() else {
+        return Err(CellError::new(ErrorCode::NotFound, "this platform names no published fragment CLI: see https://github.com/finitecomputer/fragment/releases"));
+    };
+    let to = fragment_core::release::cli_download(version, file)
+        .ok_or_else(|| CellError::new(ErrorCode::NotFound, "no fragment CLI is built as that file: one is for macOS or Linux, x86_64 or arm64 (on Windows, in WSL)"))?;
+    auth::redirect(&to, &[])
+}
+
 /// The suffix's own name's redirect to the platform. No cache keeps it, so
 /// the platform can still move: a browser caches a bare `308` for good.
 fn moved(to: &str) -> CellResult<Response> {
@@ -1426,7 +1441,7 @@ fn platform_origin(resp: Response, release: &str, cli_version: Option<&str>) -> 
 async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'static Config, url: Url) -> CellResult<Response> {
     let path = url.path().to_string();
     let host = url.host_str().filter(|h| !cfg.is_platform_host(h));
-    // the suffix's own name, with the platform elsewhere, is the platform's
+    // the suffix's own (its name, its www), with the platform elsewhere, is the platform's
     if host.is_some_and(|h| cfg.is_suffix(h)) {
         return moved(&format!("{}{}", cfg.platform(), path_and_query(&url)));
     }
@@ -1475,6 +1490,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         }
         (Method::Get | Method::Head, ["llms.txt"]) => assets::agent_doc(&req, env, cfg, LLMS_TXT).await,
         (Method::Get | Method::Head, ["llms-full.txt"]) => assets::agent_doc(&req, env, cfg, LLMS_FULL_TXT).await,
+        (Method::Get | Method::Head, ["cli", file]) => cli_download(cfg, file),
         // its release in `DEPLOY_HEADER`, as every answer here names it (`platform_origin`)
         (Method::Get | Method::Head, ["healthz"]) => Ok(Response::ok("ok")?),
         // each object class answering this release, which a deploy waits for
