@@ -28,9 +28,11 @@ Never assume the person uses Google, and never assume they only use Finite's nat
 
 ```bash
 # 1) List non-archived app fragments and find Calendar Source v1 apps
+#    (note: `fragment ... --json` wraps payloads in `{"ok": true, "data": ...}`)
 fragment list --json | python3 -c '
 import json, subprocess, sys
-data = json.load(sys.stdin)
+raw = json.load(sys.stdin)
+data = raw.get("data", raw)
 for f in data.get("fragments", []):
     if f.get("kind") != "app" or f.get("archived"):
         continue
@@ -73,21 +75,22 @@ Every Calendar Source v1 fragment speaks the same operations (`calendars`, `even
 
 ```bash
 # Helper for calling either sync (query/mutation) or live job calendar ops
+# (`fragment ... --json` returns `{"ok": true, "data": ...}`)
 cal_op() {
   local frag="$1" op="$2" input="$3"
   local res run_id status
   res=$(fragment call "$frag" "$op" --input "$input" --json) || return 1
-  run_id=$(printf '%s' "$res" | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("result") or {}).get("run", ""))')
+  run_id=$(printf '%s' "$res" | python3 -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); print((d.get("result") or {}).get("run", ""))')
   if [ -z "$run_id" ]; then
-    printf '%s\n' "$res" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["result"], indent=2))'
+    printf '%s\n' "$res" | python3 -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); print(json.dumps(d["result"], indent=2))'
     return 0
   fi
   for _ in $(seq 1 30); do
     local out
     out=$(fragment runs "$frag" "$run_id" --json) || return 1
-    status=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')
+    status=$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); print(d.get("status",""))')
     if [ "$status" = "succeeded" ]; then
-      printf '%s\n' "$out" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("output"), indent=2))'
+      printf '%s\n' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data",d); print(json.dumps(d.get("output"), indent=2))'
       return 0
     elif [ "$status" = "held" ] || [ "$status" = "failed" ]; then
       printf '%s\n' "$out" >&2
@@ -162,7 +165,7 @@ print(s, e)
   1. **Which calendar?** Multiple writable calendars exist (e.g., Personal Finite Calendar and Work Google Calendar) and the person did not say which one.
   2. **Conflict found:** Checking across all active calendars turns up an overlapping event at that time. Name the conflict and suggest 1–2 nearby open slots, or ask if they want to double-book.
   3. **Timezone unknown:** Could not resolve from the prompt, memory, or connected Google/Microsoft settings.
-  4. **Other people / invitations:** If the person mentions someone else (*"Lunch with Maya"*), ask whether to email an invite (and confirm her address) or save it as a personal reminder. **Always confirm before sending calendar invites to external attendees.**
+  4. **Other people / invitations:** If the person mentions someone else (*"Lunch with Maya"*), ask whether to email an invite (and confirm her address) or save it as a personal reminder. **Always pause and ask for explicit confirmation before creating any event with external `attendees` (even if the user wrote "and invite alex@example.com" in their initial request)** — emailing invitations to outside people cannot be undone.
   5. **Deleting an event:** Confirm the exact event title, time, and calendar unless they unambiguously named the single event to delete.
 
 ## 5. Cross-calendar availability, copy, and move

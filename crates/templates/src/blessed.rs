@@ -488,6 +488,7 @@ mod tests {
 
         assert!(cal.contains("google-workspace-finite") && cal.contains("microsoft-finite"), "calendar-finite points to both provider skills");
         assert!(cal.contains("fragment runs") && cal.contains("ephemeral"), "calendar-finite teaches job polling for live connectors");
+        assert!(cal.contains("get(\"data\""), "calendar-finite unwraps the fragment --json {{ok, data}} envelope");
         assert!(cal.contains("UTC midnight") && cal.contains("ZoneInfo"), "calendar-finite teaches timezone and all-day UTC midnight rules");
         assert!(cal.contains("fragment schedule"), "calendar-finite distinguishes events from agent routines");
         assert!(gws.contains("calendar-finite"), "google-workspace-finite points back to calendar-finite");
