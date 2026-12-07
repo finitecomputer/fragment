@@ -194,6 +194,13 @@ impl AnnouncementRecipient {
     }
 }
 
+/// An operator announcement's notice id: this, then the announcement's own.
+/// Such a notice is left out of a read while its reader is outside its
+/// audience (a seat lapsed, a guest seated), so its absence is no end of it:
+/// `finalize` keeps its read ack (bounded as every one is, by
+/// `NOTICE_ACKS_MAX`) for when it reaches them again (FIN-1113).
+pub const ANNOUNCEMENT_ID_PREFIX: &str = "announce:";
+
 /// Converts a stored `Announcement` into the wire `Notice` every client draws.
 pub fn announcement_to_notice(a: &Announcement, platform_origin: &str, changelog_base: Option<&str>) -> Notice {
     let actions = match (&a.action_label, &a.action_open) {
@@ -204,7 +211,7 @@ pub fn announcement_to_notice(a: &Announcement, platform_origin: &str, changelog
         _ => vec![],
     };
     Notice {
-        id: format!("announce:{}", a.id),
+        id: format!("{ANNOUNCEMENT_ID_PREFIX}{}", a.id),
         kind: a.kind.clone(),
         level: a.level,
         title: a.title.clone(),
@@ -273,8 +280,9 @@ impl FreshSince {
 }
 
 /// Joins owner `NoticeList` JSON payloads, computes stale read-only acks whose
-/// notice is no longer emitted by any owner (carrying their observed `read_at`
-/// for race-free cleanup, while dismissed rows stay intact under `PrincipalCell`'s
+/// notice is no longer emitted by any owner, never an announcement's
+/// (`ANNOUNCEMENT_ID_PREFIX`), carrying their observed `read_at` for race-free
+/// cleanup (while dismissed rows stay intact under `PrincipalCell`'s
 /// independent cap), drops `quiet` notices for clients without `?inbox=1`, resolves
 /// any relative `/…` action links against `platform_origin`, applies per-person
 /// read/dismiss acks (honoring `fresh` watermarks so escalated or recurred ledger
@@ -297,7 +305,7 @@ pub fn finalize(
         .iter()
         .filter_map(|a| {
             let read_at = a.read_at?;
-            if a.dismissed_at.is_none() && !live_ids.contains(a.id.as_str()) {
+            if a.dismissed_at.is_none() && !live_ids.contains(a.id.as_str()) && !a.id.starts_with(ANNOUNCEMENT_ID_PREFIX) {
                 Some(StaleAck { id: a.id.clone(), read_at })
             } else {
                 None
@@ -567,5 +575,52 @@ mod tests {
         assert_eq!(legacy.list.notices.len(), 1);
         assert_eq!(legacy.list.notices[0].id, "update:abc");
         assert!(finalize(&[&owner1, br#"{"error":"deploying"}"#], &[], true, "https://finite.chat", None, FreshSince::default()).is_none());
+    }
+
+    /// Goal: a person who read an operator's announcement still has it read
+    /// when it reaches them again after a spell outside its audience (a
+    /// seats-only one while their seat lapsed; a guests-only one while they
+    /// held a seat), their inbox read in between: while it is left out for
+    /// them its read ack is not forgotten as stale (FIN-1113).
+    #[test]
+    fn an_announcement_stays_read_across_a_spell_outside_its_audience() {
+        let ann = |audience| Announcement {
+            id: "ann_0011223344556677".into(),
+            kind: "announcement".into(),
+            audience,
+            level: NoticeLevel::Info,
+            quiet: true,
+            title: "Planned maintenance".into(),
+            text: None,
+            action_label: None,
+            action_open: None,
+            created_at: 10,
+            created_by: "npub1operator".into(),
+            expires_at: None,
+            retracted_at: None,
+        };
+        // the inbox read as the route reads it for this recipient (the
+        // announcement where its audience takes them), then the acks it
+        // names stale forgotten, as `PrincipalCell::forget_notice_acks` does
+        let inbox = |a: &Announcement, recipient: AnnouncementRecipient, acks: &mut Vec<NoticeAck>| -> Option<bool> {
+            let shown: Vec<Notice> = recipient.matches(a.audience).then(|| announcement_to_notice(a, "https://finite.chat", None)).into_iter().collect();
+            let owner = serde_json::to_vec(&NoticeList { notices: shown, changelog: None }).unwrap();
+            let done = finalize(&[&owner], acks, true, "https://finite.chat", None, FreshSince::default()).expect("the list reads");
+            acks.retain(|k| !done.stale_acks.iter().any(|s| s.id == k.id && Some(s.read_at) == k.read_at));
+            done.list.notices.first().map(|n| n.read)
+        };
+        let spells = [
+            (AnnouncementAudience::Seats, AnnouncementRecipient::ActiveSeat, AnnouncementRecipient::LapsedSeat),
+            (AnnouncementAudience::Guests, AnnouncementRecipient::Guest, AnnouncementRecipient::ActiveSeat),
+        ];
+        for (audience, inside, outside) in spells {
+            let a = ann(audience);
+            let mut acks = vec![];
+            assert_eq!(inbox(&a, inside, &mut acks), Some(false), "{audience:?}: unread at first");
+            acks.push(NoticeAck { id: announcement_to_notice(&a, "https://finite.chat", None).id, read_at: Some(20), dismissed_at: None });
+            assert_eq!(inbox(&a, inside, &mut acks), Some(true), "{audience:?}: read");
+            assert_eq!(inbox(&a, outside, &mut acks), None, "{audience:?}: left out while outside its audience");
+            assert_eq!(inbox(&a, inside, &mut acks), Some(true), "{audience:?}: still read once back in it");
+        }
     }
 }
