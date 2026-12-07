@@ -289,7 +289,14 @@ impl PrincipalCell {
             }
             List::PATH => {
                 let list: List = decode(&body)?;
-                let rows: Vec<Listed> = self.typed(&format!("{LISTED} ORDER BY fragment"), listed_binds())?;
+                // an agent's discovery follows its chats up to a bound (docs/bridge.md,
+                // FIN-1133): chats first, newest incarnation (fragment creation time)
+                // first, so apps and old chats never crowd out new chats alphabetically
+                let order = match list.agent {
+                    true => "ORDER BY CASE WHEN json_extract(face, '$.kind') = 'chat' THEN 0 ELSE 1 END, incarnation DESC, fragment",
+                    false => "ORDER BY fragment",
+                };
+                let rows: Vec<Listed> = self.typed(&format!("{LISTED} {order}"), listed_binds())?;
                 let fragments = rows.into_iter().map(listed).collect::<CellResult<Vec<_>>>()?;
                 let kind = if list.agent { fragment_proto::IdentityKind::Agent } else { fragment_proto::IdentityKind::Person };
                 reply::<List>(Ok(FragmentList { fragments, limits: Some(crate::config::Config::from_env(&self.env).uploads_for(kind)) }))

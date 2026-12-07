@@ -3134,3 +3134,55 @@ async fn a_rooms_turn_is_never_the_chats_own_conversation_behind() {
     });
     bridge.stop().await;
 }
+
+/// Goal (FIN-1133): an agent with more chats than `follows_max` still
+/// follows its own `tasks` channel (even when older chats sort before its
+/// fragment name), and newly joined chats that sort alphabetically past the
+/// cap are followed and answer messages while live sockets stay bounded.
+#[tokio::test]
+async fn a_new_chat_past_the_follow_cap_is_still_followed_and_tasks_never_crowded() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    // Four chats sorting alphabetically BEFORE `juniper--k3x9`: before
+    // FIN-1133, `follows_max = 4` pushed both `juniper--k3x9` (`tasks`) and
+    // any `zz-*` new chat past the cap.
+    for i in 1..=4 {
+        fake.chat(&format!("a-old-{i}"), &["juniper"]);
+    }
+    let dir = support::dir("follow-cap-joined");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.follows_max = 4;
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 4).await;
+    // Two newly created chats sorting AFTER everything else, joined back-to-back.
+    let first = fake.chat("zz-new-1", &[]);
+    let second = fake.chat("zz-new-2", &[]);
+    fake.join(&first, "juniper");
+    fake.join(&second, "juniper");
+    fake.say(&first, &person("paul"), json!({ "text": "hello first" }));
+    fake.say(&second, &person("paul"), json!({ "text": "hello second" }));
+    fake.until(WAIT, "both newly joined chats answered past the cap", |w| replies(w, &first).len() == 1 && replies(w, &second).len() == 1).await;
+    fake.until(WAIT, "live sockets stay bounded at follows_max", |w| w.live_sockets() <= 4).await;
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133): non-chat fragments (apps) that sort alphabetically
+/// before an agent's chats never crowd chats out of `discover_max`.
+#[tokio::test]
+async fn non_chat_apps_never_crowd_out_chats_at_the_discovery_cap() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    for i in 1..=5 {
+        fake.app(&format!("a-app-{i}"), &["juniper"]);
+    }
+    let z1 = fake.chat("z-chat-1", &["juniper"]);
+    let z2 = fake.chat("z-chat-2", &["juniper"]);
+    let dir = support::dir("apps-dont-crowd-chats");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.discover_max = 4;
+    cfg.follows_max = 4;
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 3).await;
+    fake.say(&z1, &person("paul"), json!({ "text": "hi z1" }));
+    fake.say(&z2, &person("paul"), json!({ "text": "hi z2" }));
+    fake.until(WAIT, "both chats answered despite 5 earlier apps", |w| replies(w, &z1).len() == 1 && replies(w, &z2).len() == 1).await;
+    bridge.stop().await;
+}

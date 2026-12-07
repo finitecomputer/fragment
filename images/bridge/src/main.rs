@@ -274,6 +274,8 @@ async fn main() {
                     0 => fail("BRIDGE_COMPUTER_EVERY_MS is more than 0"),
                     ms => ms,
                 }),
+                follows_max: limits::FOLLOWS_PER_AGENT_MAX,
+                discover_max: limits::DISCOVER_FRAGMENTS_MAX,
                 simplex: simplex_config(),
             };
             ev!("bridge.boot", { "computer": env("FRAGMENT_COMPUTER"), "image": env("FRAGMENT_IMAGE"), "restorePending": cfg.restore_pending, "agentsFile": cfg.agents_file.as_ref().map(|p| p.display().to_string()), "simplex": cfg.simplex.is_some() });

@@ -433,6 +433,21 @@ impl Fake {
         name
     }
 
+    /// An app fragment `<label>--k3x9` (no `chat` channel) with `agents` as editors.
+    pub fn app(&self, label: &str, agents: &[&str]) -> String {
+        let name = format!("{label}--k3x9");
+        self.with(|w| {
+            let at = w.now();
+            let mut f = Frag { kind: "app".into(), ..Frag::default() };
+            f.members.push(Member { principal: "npub1paul".into(), role: "owner".into(), kind: "person".into(), added_at: 1, door: None });
+            for a in agents {
+                f.members.push(Member { principal: format!("npub1{a}"), role: "editor".into(), kind: "agent".into(), added_at: at, door: None });
+            }
+            w.fragments.insert(name.clone(), f);
+        });
+        name
+    }
+
     /// Assigns the agent `label` to the computer while it runs (its
     /// fragment `<label>-k3x9`, identity `npub1<label>`), as its owner's
     /// `PUT /api/computers/{id}/agents/{fragment}` does.

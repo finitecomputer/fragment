@@ -93,6 +93,12 @@ pub struct Config {
     /// `BRIDGE_COMPUTER_EVERY_MS`: how often the computer's view is read
     /// again while awake (`limits::COMPUTER_EVERY_MS`).
     pub computer_every: Duration,
+    /// Fragments one agent follows at most (`limits::FOLLOWS_PER_AGENT_MAX`;
+    /// a test's fewer).
+    pub follows_max: usize,
+    /// Fragments one discovery inspects at most (`limits::DISCOVER_FRAGMENTS_MAX`;
+    /// a test's fewer).
+    pub discover_max: usize,
     /// `BRIDGE_SIMPLEX_BIN` and the rest: each linked agent's SimpleX core
     /// (simplex/run.rs); none, no SimpleX, and nothing of it runs.
     pub simplex: Option<crate::simplex::run::Config>,
@@ -367,7 +373,20 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     let runtime_lanes: BTreeMap<String, RuntimeLane> = to_runtime.into_iter().map(|(serves, (tx, memory))| (serves.clone(), RuntimeLane::spawn(&serves, api.clone(), tx, memory, marks.clone(), scratch.clone(), turn_files.clone(), held.clone(), inbox_tx.clone()))).collect();
     tokio::spawn(keepalive(api.clone(), keep_rx, cfg.keepalive_ping, stop.clone()));
     tokio::spawn(crate::load::watch(inbox_tx.clone(), Msg::Input, Duration::from_millis(limits::LOAD_SLICE_MS), held_rx.clone(), stop.clone()));
-    let follows = Follows { api: api.clone(), inbox: inbox_tx.clone(), shared: shared.clone(), stop: stop.clone(), running: Arc::new(Mutex::new(HashMap::new())), discovering: Mutex::new(HashMap::new()), last: Mutex::new(HashMap::new()) };
+    assert!(cfg.follows_max >= 1, "an agent can follow at least its own tasks");
+    assert!(cfg.discover_max >= 1, "a discovery reads at least one fragment");
+    let follows = Follows {
+        api: api.clone(),
+        inbox: inbox_tx.clone(),
+        shared: shared.clone(),
+        stop: stop.clone(),
+        running: Arc::new(Mutex::new(HashMap::new())),
+        discovering: Mutex::new(HashMap::new()),
+        last: Mutex::new(HashMap::new()),
+        recent_joins: Arc::new(Mutex::new(HashMap::new())),
+        follows_max: cfg.follows_max,
+        discover_max: cfg.discover_max,
+    };
 
     // what each agent linked to SimpleX works on in its SimpleX chat, as its
     // link was told last: told again whenever it changes, so its owner's app
@@ -443,13 +462,13 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                     });
                 }
                 Effect::Discover { agent, joined } => {
-                    if let Some(fragment) = joined {
-                        shared.joined(&fragment);
+                    if let Some(fragment) = &joined {
+                        shared.joined(fragment);
                     }
                     // the agent as the engine runs it: a read of the computer
                     // first would be one more call whose failure loses the join
                     let a = engine.agents().iter().find(|a| a.fragment == agent).expect("the engine asks to list only an agent it runs");
-                    follows.discover(a.clone());
+                    follows.discover(a.clone(), joined);
                 }
             }
         }
@@ -485,7 +504,7 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     let s = engine.recover(crate::log::now_ms());
     act(&engine, s)?;
     for a in &computer.agents {
-        follows.discover(a.clone());
+        follows.discover(a.clone(), None);
     }
 
     let mut tick = tokio::time::interval(Duration::from_millis(1000));
@@ -732,6 +751,13 @@ struct Follows {
     running: Arc<Mutex<HashMap<FollowKey, tokio::task::JoinHandle<()>>>>,
     discovering: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     last: Mutex<HashMap<String, Instant>>,
+    /// Fragments this agent recently joined (newest first, capped at
+    /// `follows_max`), so a newly joined chat is checked right after `tasks`
+    /// even when a second join aborts a discovery still under way or an older
+    /// platform lists fragments alphabetically (FIN-1133).
+    recent_joins: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
+    follows_max: usize,
+    discover_max: usize,
 }
 
 impl Follows {
@@ -755,6 +781,7 @@ impl Follows {
             keep
         });
         self.last.lock().expect("last").retain(|agent, _| agents.iter().any(|a| &a.fragment == agent));
+        self.recent_joins.lock().expect("recent joins").retain(|agent, _| agents.iter().any(|a| &a.fragment == agent));
     }
 
     fn rediscover_due(&self, agents: &[Agent]) {
@@ -764,7 +791,7 @@ impl Follows {
             agents.iter().filter(|a| last.get(&a.fragment).is_none_or(|t| t.elapsed() >= every)).cloned().collect()
         };
         for a in due {
-            self.discover(a);
+            self.discover(a, None);
         }
     }
 
@@ -779,27 +806,78 @@ impl Follows {
     /// One discovery an agent at a time: a newer one (a join's, the
     /// cadence's) lists after whatever asked for it, and takes the place of
     /// one still under way.
-    fn discover(&self, agent: Agent) {
+    fn discover(&self, agent: Agent, joined: Option<String>) {
         self.last.lock().expect("last").insert(agent.fragment.clone(), Instant::now());
-        let (api, inbox, shared, stop, running) = (self.api.clone(), self.inbox.clone(), self.shared.clone(), self.stop.clone(), self.running.clone());
+        if let Some(fragment) = joined.filter(|f| f != &agent.fragment) {
+            let mut recent = self.recent_joins.lock().expect("recent joins");
+            let q = recent.entry(agent.fragment.clone()).or_default();
+            q.retain(|f| f != &fragment);
+            q.push_front(fragment);
+            while q.len() > self.follows_max {
+                q.pop_back();
+            }
+        }
+        let (api, inbox, shared, stop, running, recent_joins, follows_max, discover_max) = (
+            self.api.clone(),
+            self.inbox.clone(),
+            self.shared.clone(),
+            self.stop.clone(),
+            self.running.clone(),
+            self.recent_joins.clone(),
+            self.follows_max,
+            self.discover_max,
+        );
         let name = agent.fragment.clone();
         let task = tokio::spawn(async move {
             let mut backoff = Backoff::default();
             let mut missed: Option<Vec<String>> = None;
             // bounded by the platform's answers, or `stop`: one listing a pass
             loop {
-                match list_follows(&api, &agent, missed.take()).await {
+                let full = missed.is_none();
+                let joins: Vec<String> = recent_joins.lock().expect("recent joins").get(&agent.fragment).map(|q| q.iter().cloned().collect()).unwrap_or_default();
+                match list_follows(&api, &agent, missed.take(), &joins, discover_max, follows_max).await {
                     Ok(listed) => {
                         crate::ev!("discover", { "agent": agent.fragment, "follows": listed.follows.len(), "missed": listed.missed.len() });
+                        if !listed.gone.is_empty() {
+                            let mut recent = recent_joins.lock().expect("recent joins");
+                            if let Some(q) = recent.get_mut(&agent.fragment) {
+                                q.retain(|f| !listed.gone.contains(f));
+                            }
+                        }
                         let mut running = running.lock().expect("followers");
                         running.retain(|_, h| !h.is_finished());
-                        for (fragment, channel) in listed.follows {
+                        for (fragment, channel) in &listed.follows {
                             let key = (agent.fragment.clone(), fragment.clone(), channel.clone());
                             if running.contains_key(&key) {
                                 continue;
                             }
-                            let h = tokio::spawn(follow(api.clone(), agent.clone(), fragment, channel, inbox.clone(), shared.clone(), stop.clone()));
+                            let h = tokio::spawn(follow(api.clone(), agent.clone(), fragment.clone(), channel.clone(), inbox.clone(), shared.clone(), stop.clone()));
                             running.insert(key, h);
+                        }
+                        // When a full listing finishes with no missed fragments
+                        // and the agent has more running followers than its cap
+                        // (e.g. a newly joined chat pushed an older chat out of
+                        // the prioritized set), drop the evicted followers so
+                        // live sockets stay bounded by `follows_max` (FIN-1133).
+                        if full && listed.missed.is_empty() {
+                            let active = running.keys().filter(|(a, _, _)| a == &agent.fragment).count();
+                            if active > follows_max {
+                                let keep: HashSet<(&str, &str)> = listed.follows.iter().map(|(f, c)| (f.as_str(), c.as_str())).collect();
+                                let mut drop_left = active - follows_max;
+                                running.retain(|(a, f, c), h| {
+                                    if drop_left == 0 || a != &agent.fragment {
+                                        return true;
+                                    }
+                                    let is_own_tasks = f == &agent.fragment && c == records::TASKS;
+                                    if is_own_tasks || keep.contains(&(f.as_str(), c.as_str())) {
+                                        return true;
+                                    }
+                                    drop_left -= 1;
+                                    crate::ev!("follow.evicted", { "agent": a, "fragment": f, "channel": c, "max": follows_max });
+                                    h.abort();
+                                    false
+                                });
+                            }
                         }
                         if listed.missed.is_empty() {
                             return;
@@ -829,37 +907,67 @@ impl Follows {
 struct Listed {
     follows: Vec<(String, String)>,
     missed: Vec<String>,
+    gone: HashSet<String>,
 }
 
-/// What an agent follows: `chat` of every fragment it is in that has a
-/// postable `chat` channel, and `tasks` of its own fragment if it has one;
+/// Orders the fragments an agent's discovery checks (FIN-1133):
+/// 1. the agent's own fragment (`tasks`) first, never crowded out;
+/// 2. fragments recently announced by `joined`, newest first;
+/// 3. chat fragments (and entries with no `kind`, for older platforms/fakes),
+///    preserving the platform's newest-first order;
+/// 4. other fragments (apps, brains, etc.), in case one declares a `chat`
+///    channel.
+///
+/// Deduplicated and bounded to `discover_max + 1`.
+fn prioritize_fragments(agent_fragment: &str, entries: Vec<api::FragmentEntry>, joined: &[String], discover_max: usize) -> Vec<String> {
+    assert!(discover_max >= 1, "a listing reads at least one fragment");
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        if seen.insert(name.clone()) {
+            out.push(name);
+        }
+    };
+    push(agent_fragment.to_string());
+    for f in joined {
+        push(f.clone());
+    }
+    let (chats, others): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.kind == "chat" || e.kind.is_empty());
+    for e in chats.into_iter().chain(others) {
+        push(e.name);
+    }
+    out.truncate(discover_max + 1);
+    out
+}
+
+/// What an agent follows: `tasks` of its own fragment if it has one, and
+/// `chat` of every fragment it is in that has a postable `chat` channel;
 /// of `only` those fragments, when named (a listing's misses, asked again).
 /// A fragment whose channels do not read is passed over (the agent left it,
 /// or asking again changes nothing) or missed, and keeps the agent from no
 /// other.
-async fn list_follows(api: &Api, agent: &Agent, only: Option<Vec<String>>) -> Result<Listed, ApiError> {
+async fn list_follows(api: &Api, agent: &Agent, only: Option<Vec<String>>, joined: &[String], discover_max: usize, follows_max: usize) -> Result<Listed, ApiError> {
     let names = match only {
         Some(names) => names,
         None => {
-            let mut names: Vec<String> = api.fragments(&agent.fragment).await?.into_iter().map(|f| f.name).collect();
-            names.truncate(limits::DISCOVER_FRAGMENTS_MAX);
-            if !names.contains(&agent.fragment) {
-                names.push(agent.fragment.clone());
-            }
-            names
+            let entries = api.fragments(&agent.fragment).await?;
+            prioritize_fragments(&agent.fragment, entries, joined, discover_max)
         }
     };
-    assert!(names.len() <= limits::DISCOVER_FRAGMENTS_MAX + 1, "a listing reads a bounded set of fragments");
-    let mut out = Listed { follows: Vec::new(), missed: Vec::new() };
+    assert!(names.len() <= discover_max + 1, "a listing reads a bounded set of fragments");
+    let mut out = Listed { follows: Vec::new(), missed: Vec::new(), gone: HashSet::new() };
     for name in names {
         // a miss holds a follow's place: one asked again stays within the bound
-        if out.follows.len() + out.missed.len() >= limits::FOLLOWS_PER_AGENT_MAX {
-            crate::ev!("discover.bounded", { "agent": agent.fragment, "max": limits::FOLLOWS_PER_AGENT_MAX });
+        if out.follows.len() + out.missed.len() >= follows_max {
+            crate::ev!("discover.bounded", { "agent": agent.fragment, "max": follows_max });
             break;
         }
         let channels = match api.channels(&agent.fragment, &name).await {
             Ok(c) => c,
-            Err(e) if e.gone() => continue,
+            Err(e) if e.gone() => {
+                out.gone.insert(name);
+                continue;
+            }
             Err(e) => {
                 crate::ev!("discover.unread", { "agent": agent.fragment, "fragment": name, "error": e.to_string(), "again": e.retryable() });
                 if e.retryable() {
@@ -2688,5 +2796,29 @@ mod tests {
         .join();
         assert!(ended.is_err());
         assert!(one.begin().is_some(), "a panicked read lets the next begin");
+    }
+
+    /// Goal (FIN-1133): discovery never lets apps or alphabetically-earlier
+    /// chats crowd out the agent's own `tasks`, newly joined chats, or chats
+    /// in general.
+    #[test]
+    fn discovery_prioritizes_tasks_joined_and_chats_over_apps() {
+        let entry = |name: &str, kind: &str| api::FragmentEntry { name: name.into(), role: "editor".into(), kind: kind.into(), owned: false, title: String::new() };
+        let entries = vec![
+            entry("a-app--1111", "app"),
+            entry("b-app--2222", "app"),
+            entry("c-brain--3333", "brain"),
+            entry("m-chat--4444", "chat"),
+            entry("z-chat--5555", "chat"),
+            entry("legacy--6666", ""),
+            entry("orbitron-3d--6qeh", "agent"),
+        ];
+        let joined = vec!["zz-new--9999".to_string(), "m-chat--4444".to_string()];
+        let ordered = super::prioritize_fragments("orbitron-3d--6qeh", entries, &joined, 5);
+        assert_eq!(
+            ordered,
+            vec!["orbitron-3d--6qeh", "zz-new--9999", "m-chat--4444", "z-chat--5555", "legacy--6666", "a-app--1111"],
+            "own fragment first, joined next, chats (and untyped legacy) before apps, deduped, bounded to discover_max + 1"
+        );
     }
 }
