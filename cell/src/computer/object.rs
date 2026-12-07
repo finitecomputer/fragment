@@ -301,6 +301,9 @@ enum MetaKey {
     /// The test lever's bound on its saves' backups while its shim hangs
     /// (`hang-backups`), in ms.
     HangBackups,
+    /// Until when its owner lets Finite diagnose it (FIN-1108, ms):
+    /// `crate::diagnose`'s lines name it while so.
+    DiagnoseUntil,
     /// What its guest last said of reaching what its agents need
     /// (`fragment_core::computer::reach::Reach`, JSON): its owner's notice.
     Reach,
@@ -420,6 +423,7 @@ impl MetaKey {
             MetaKey::SaveNote => "save_note",
             MetaKey::FailSaves => "fail_saves",
             MetaKey::HangBackups => "hang_backups",
+            MetaKey::DiagnoseUntil => "diagnose_until",
             MetaKey::Reach => "reach",
             MetaKey::AliveCheck => "alive_check",
             MetaKey::WorkosUser => "workos_user",
@@ -1181,6 +1185,14 @@ impl ComputerCell {
         self.wait_clock(ms as i64).await;
     }
 
+    /// Until when its owner lets Finite diagnose it, while that is ahead
+    /// (FIN-1108): the one flag `crate::diagnose` reads, carried to its
+    /// egress in its intercepts' props.
+    fn diagnose_until(&self) -> CellResult<Option<i64>> {
+        let now = self.now();
+        Ok(self.meta(MetaKey::DiagnoseUntil)?.and_then(|u| u.parse::<i64>().ok()).filter(|u| *u > now))
+    }
+
     /// What its owner is told of it now (`fragment_core::computer::notices`).
     fn notices(&self) -> CellResult<Vec<ComputerNotice>> {
         self.told(&self.lifecycle()?, &self.saves()?, &self.images()?)
@@ -1896,7 +1908,8 @@ impl ComputerCell {
             None if self.move_under_way(generation) => fragment_core::computer::moving::MOVE_MAX_MS + RUNTIME_IDLE_MS,
             None => RUNTIME_IDLE_MS,
         };
-        let armed = self.call("arm", &[g, id.into(), JsValue::from_f64(idle as f64), js::to_js(&hosts), self.codestorage_through_egress(), disk]).await?;
+        let diagnose = JsValue::from_f64(self.diagnose_until()?.unwrap_or(0) as f64);
+        let armed = self.call("arm", &[g, id.into(), JsValue::from_f64(idle as f64), js::to_js(&hosts), self.codestorage_through_egress(), disk, diagnose]).await?;
         let done = armed.as_bool() == Some(true);
         if done {
             *self.armed.borrow_mut() = Some((generation, hosts));
@@ -2388,7 +2401,8 @@ impl ComputerCell {
         let started_ms = self.now();
         // every intercept registered before the container starts, all at
         // once: its guest's first call never races them (entry.mjs `start`)
-        let args = [g.clone(), planned.image.as_str().into(), snapshot_js, env, js::to_js(&size), id.as_str().into(), js::to_js(&hosts), self.codestorage_through_egress(), JsValue::from_f64(RUNTIME_IDLE_MS as f64), disk];
+        let diagnose = JsValue::from_f64(self.diagnose_until()?.unwrap_or(0) as f64);
+        let args = [g.clone(), planned.image.as_str().into(), snapshot_js, env, js::to_js(&size), id.as_str().into(), js::to_js(&hosts), self.codestorage_through_egress(), JsValue::from_f64(RUNTIME_IDLE_MS as f64), disk, diagnose];
         // as armed from its start, for a read of its view during it to add to
         *self.armed.borrow_mut() = Some((generation, hosts));
         // a guest held until the start lets it go (a restore's gate, a
@@ -3415,6 +3429,7 @@ impl ComputerCell {
         let mut view = self.view().await?;
         // what its owner is told is theirs (its guest reads `restored`)
         view.notices = vec![];
+        view.diagnose_until = None;
         // what takes its disk names its owner's files: theirs to see
         view.sizes = None;
         view.kept = None;
@@ -3671,6 +3686,7 @@ impl ComputerCell {
             generation: life.generation(),
             why,
             notices: self.told(&life, &saves, &images)?,
+            diagnose_until: self.diagnose_until()?,
             agents: self.agents()?,
             origin,
             credential_env: vec![],
@@ -4243,6 +4259,38 @@ impl ComputerCell {
                     return Err(CellError::invalid(format!("no notice told here names start {}: read the computer again", b.life)));
                 }
                 // its owner's other pages read it again, and tell it no more
+                self.tell_owner().await;
+                json_response(&self.view().await?)
+            }
+            (Method::Put, ["diagnose"]) => {
+                // its owner lets Finite diagnose it for a day, or no more
+                // (FIN-1108); its running start's egress takes it in its
+                // intercepts' props, armed again, as a lever's re-arm does.
+                // One that did not take it keeps the flag as it was, armed
+                // back so, and its owner is told: the flag says what it does
+                let b: fragment_proto::computer::DiagnoseAsk = body_json(&mut req).await?;
+                let (was, running) = (self.meta(MetaKey::DiagnoseUntil)?, self.lifecycle()?.running());
+                let hosts = match running {
+                    Some(_) => self.swap_hosts().await?,
+                    None => vec![],
+                };
+                let set = |until: Option<String>| match until {
+                    Some(u) => self.set_meta(MetaKey::DiagnoseUntil, &u),
+                    None => self.delete_meta(MetaKey::DiagnoseUntil),
+                };
+                set(b.on.then(|| (self.now() + fragment_core::computer::DIAGNOSE_MS).to_string()))?;
+                if let Some(generation) = running {
+                    let id = self.must(MetaKey::Id)?;
+                    if !matches!(self.arm(generation, &id, hosts.clone()).await, Ok(true)) {
+                        set(was)?;
+                        // the start that runs now, one begun meanwhile (a
+                        // restart's, which read the flag as it was set) too
+                        if let Some(now) = self.lifecycle()?.running() {
+                            let _ = self.arm(now, &id, hosts).await;
+                        }
+                        return Err(CellError::host("its computer did not take the change: try again"));
+                    }
+                }
                 self.tell_owner().await;
                 json_response(&self.view().await?)
             }
