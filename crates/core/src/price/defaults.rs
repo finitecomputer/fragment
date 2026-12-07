@@ -220,18 +220,23 @@ pub const DEFAULT_CHARGES: [(&str, &[DefaultCharge]); 7] = [
             DefaultCharge { calls: &["POST /v1/music", "POST /v1/music/stream", "POST /v1/music/detailed"], unit: "music", micros: 150_000, per: 1, ..NO_READ },
         ],
     ),
-    // Firecrawl: a scrape says its credits in `data.metadata.creditsUsed`
-    // (v1 and v2), a v2 search in `creditsUsed`
-    // (docs.firecrawl.dev/api-reference/v2-openapi.json; its scrape
-    // worker); a map says none and costs 1. Hobby's pay-as-you-go: $5 per
-    // 1,000 credits (firecrawl.dev/pricing). A crawl's, a batch scrape's
-    // and an extract's polls say the credits used so far, again each
-    // poll, so are not read.
+    // Firecrawl: a web scrape or v2 parse says its credits in
+    // `data.metadata.creditsUsed` (v1 and v2); an Alexandria scrape says them
+    // in `data.creditsCost`; a v2 search (and fallback scrape/parse shapes)
+    // says them in top-level `creditsUsed`, with a parse falling back to
+    // `data.metadata.numPages` when absent
+    // (docs.firecrawl.dev/api-reference/v2-openapi.json; verified live against
+    // api.firecrawl.dev scrape, parse and Alexandria responses); a map says
+    // none and costs 1. Hobby's pay-as-you-go: $5 per 1,000 credits
+    // (firecrawl.dev/pricing). A crawl's, a batch scrape's and an extract's
+    // polls say the credits used so far, again each poll, so are not read.
     (
         "firecrawl",
         &[
-            DefaultCharge { calls: &["POST /*/scrape"], json: Some("/data/metadata/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
-            DefaultCharge { calls: &["POST /v2/search"], json: Some("/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: &["POST /*/scrape", "POST /*/parse"], json: Some("/data/metadata/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: &["POST /*/scrape"], json: Some("/data/creditsCost"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: &["POST /*/scrape", "POST /*/parse", "POST /v2/search"], json: Some("/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: &["POST /*/parse"], json: Some("/data/metadata/numPages"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
             DefaultCharge { calls: &["POST /*/map"], unit: "credit", micros: 5_000, per: 1, ..NO_READ },
         ],
     ),
@@ -439,6 +444,7 @@ mod tests {
         assert_eq!(charged("elevenlabs:character", 200), Priced { list: 16_000, cost: 16_000, charge: 24_000 }, "a 200-character reply, $0.08 per 1,000");
         assert_eq!(charged("elevenlabs:music", 1), Priced { list: 150_000, cost: 150_000, charge: 225_000 }, "a minute of music");
         assert_eq!(charged("firecrawl:credit", 5), Priced { list: 25_000, cost: 25_000, charge: 37_500 }, "a scrape of 5 credits");
+        assert_eq!(charged("firecrawl:credit", 0), Priced { list: 0, cost: 0, charge: 0 }, "a zero-credit discovery or free index call costs nothing");
         assert_eq!(charged("fal:flux-2-klein-9b", 1), Priced { list: 6_000, cost: 6_000, charge: 9_000 }, "a megapixel of Klein");
         assert_eq!(charged("x:post", 7), Priced { list: 35_000, cost: 35_000, charge: 52_500 }, "a search that returned 7 posts");
         assert_eq!(charged("perplexity:call", 1), Priced { list: 5_000, cost: 5_000, charge: 7_500 }, "$5 per 1,000 searches");
