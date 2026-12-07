@@ -14,7 +14,7 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 |---|---|
 | The VM and Lima | `~/fragment-box/` (`box.yaml`, `lima/`, `lima-home/`) |
 | The VM's log | `~/fragment-box/vm.log` |
-| What starts the VM | `/Library/LaunchDaemons/chat.finite.fragment-box-vm.plist` |
+| What starts the VM | `/Library/LaunchDaemons/chat.finite.fragment-box-vm.plist`, which runs `~/fragment-box/fragment-box-vm` |
 | Tailscale | `/usr/local/bin/tailscaled`, started by `/Library/LaunchDaemons/com.tailscale.tailscaled.plist`; its source build in `~/fragment-box/tailscale/` |
 | The firewall rules | `/etc/pf.anchors/fragment-box`, loaded by `/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist` |
 
@@ -223,8 +223,8 @@ Logs and Fragment's releases are left out
 you, installed again at restore.
 
 **The Mac's own files** are outside the box, so its backups can't hold
-them: `~/fragment-box/box.yaml`, `/etc/pf.anchors/fragment-box`, and the
-two launchd files (`/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist`
+them: `~/fragment-box/box.yaml`, `~/fragment-box/fragment-box-vm`,
+`/etc/pf.anchors/fragment-box`, and the two launchd files (`/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist`
 and `/Library/LaunchDaemons/chat.finite.fragment-box-vm.plist`). They
 change only when you change the install. Keep a copy of each with your
 offline copies, and update it after any change.
