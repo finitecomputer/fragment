@@ -58,11 +58,89 @@ pub struct Speaker {
     pub name: String,
 }
 
-/// One owned private `kind = "sessions"` archive shard and its current `SearchIndex` chunk count.
+/// One owned private `kind = "sessions"` archive shard and its current capacity usage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShardState {
     pub name: String,
     pub chunks: u64,
+    #[serde(default)]
+    pub sessions: usize,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub media_files: usize,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+impl ShardState {
+    /// Total files the archive holds (sessions + media + known kind indexes + manifest),
+    /// matching `cli/src/session/mod.rs`'s `FILES_MAX` check.
+    pub fn files_held(&self) -> usize {
+        self.sessions
+            .saturating_add(self.media_files)
+            .saturating_add(Kind::KNOWN.len())
+            .saturating_add(1)
+    }
+
+    /// Whether this shard still has capacity for at least one new conversation.
+    pub fn has_new_slot(&self, split_at: u64) -> bool {
+        self.chunks < split_at
+            && self.sessions < session::SESSIONS_MAX
+            && self.bytes < session::ARCHIVE_MAX_BYTES
+            && self.files_held() < session::FILES_MAX
+    }
+
+    /// Whether a new conversation requiring `est_chunks` search chunks and
+    /// `sess_bytes` serialized + media bytes fits on this shard without exceeding
+    /// `split_at` (when non-empty), `CHUNKS_MAX`, `SESSIONS_MAX`,
+    /// `ARCHIVE_MAX_BYTES`, or `FILES_MAX`.
+    pub fn can_fit_new(&self, est_chunks: u64, sess_bytes: u64, split_at: u64) -> bool {
+        let Some(next_sessions) = self.sessions.checked_add(1).filter(|&n| n <= session::SESSIONS_MAX) else {
+            return false;
+        };
+        if self.bytes.checked_add(sess_bytes).is_none_or(|b| b > session::ARCHIVE_MAX_BYTES) {
+            return false;
+        }
+        let next_files = next_sessions
+            .saturating_add(self.media_files)
+            .saturating_add(Kind::KNOWN.len())
+            .saturating_add(1);
+        if next_files > session::FILES_MAX {
+            return false;
+        }
+        let next_chunks = self.chunks.saturating_add(est_chunks);
+        let is_empty = self.chunks == 0 && self.sessions == 0;
+        if is_empty {
+            next_chunks <= CHUNKS_MAX
+        } else {
+            self.chunks < split_at && next_chunks < split_at && next_chunks <= CHUNKS_MAX
+        }
+    }
+
+    /// Whether updating an existing conversation in place on this shard
+    /// (replacing `old_bytes` with `new_bytes`, resulting in `next_chunks`)
+    /// stays within the shard's hard ceilings.
+    pub fn can_fit_update(&self, next_chunks: u64, old_bytes: u64, new_bytes: u64) -> bool {
+        let next_bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+        next_chunks <= CHUNKS_MAX
+            && self.sessions <= session::SESSIONS_MAX
+            && next_bytes <= session::ARCHIVE_MAX_BYTES
+            && self.files_held() <= session::FILES_MAX
+    }
+}
+
+/// Returns the `(label, title)` pair for the next shard when `total_existing`
+/// private archive shards already exist (including archived/planned ones).
+pub fn next_shard_identity(total_existing: usize) -> (String, String) {
+    if total_existing == 0 {
+        (session::LABEL.to_string(), session::TITLE.to_string())
+    } else {
+        let next = total_existing + 1;
+        (format!("{}-{next}", session::LABEL), format!("{} {next}", session::TITLE))
+    }
 }
 
 /// Which Archive shard a roll-up batch writes into.
@@ -101,27 +179,49 @@ pub fn select_quiet_chats(fragments: &[ListedFragment], now_ms: i64, idle_days: 
 }
 
 /// Picks the Archive shard for a chat or batch:
-/// 1. If `existing_shard` is named and still below `CHUNKS_MAX`, update it in place
-///    (even if past `split_at`, so an already-archived chat is never duplicated
-///    into a second shard).
-/// 2. Otherwise pick the newest (last by name) existing shard below `split_at`.
+/// 1. If `existing_shard` is named and still within hard ceilings, update it
+///    in place (even if past `split_at`, so an already-archived chat is never
+///    duplicated into a second shard).
+/// 2. Otherwise pick the newest (last by name) existing shard that still has
+///    capacity (`chunks < split_at`, `sessions < SESSIONS_MAX`,
+///    `bytes < ARCHIVE_MAX_BYTES`, `files_held() < FILES_MAX`).
 /// 3. Otherwise create a fresh personal Archive shard (`Session Archive`,
 ///    `Session Archive 2`, `Session Archive 3`, …).
 pub fn pick_archive_shard(shards: &[ShardState], existing_shard: Option<&str>, split_at: u64) -> ShardChoice {
     if let Some(name) = existing_shard {
-        if shards.iter().any(|s| s.name == name && s.chunks < CHUNKS_MAX) {
+        if shards.iter().any(|s| {
+            s.name == name
+                && s.chunks < CHUNKS_MAX
+                && s.sessions <= session::SESSIONS_MAX
+                && s.bytes <= session::ARCHIVE_MAX_BYTES
+                && s.files_held() <= session::FILES_MAX
+        }) {
             return ShardChoice::Existing(name.to_string());
         }
     }
-    if let Some(open) = shards.iter().rev().find(|s| s.chunks < split_at) {
+    if let Some(open) = shards.iter().rev().find(|s| s.has_new_slot(split_at)) {
         return ShardChoice::Existing(open.name.clone());
     }
-    if shards.is_empty() {
-        ShardChoice::CreateNew { label: session::LABEL.to_string(), title: session::TITLE.to_string() }
-    } else {
-        let next = shards.len() + 1;
-        ShardChoice::CreateNew { label: format!("{}-{next}", session::LABEL), title: format!("{} {next}", session::TITLE) }
+    let (label, title) = next_shard_identity(shards.len());
+    ShardChoice::CreateNew { label, title }
+}
+
+/// Picks an open Archive shard that can fit a new conversation of
+/// `(est_chunks, sess_bytes)` without exceeding chunk, session-count, byte, or
+/// file limits (accounting for sessions already stored or planned on each
+/// shard), or proposes a new shard numbered from `total_existing`.
+pub fn pick_archive_shard_for_new(
+    shards: &[ShardState],
+    est_chunks: u64,
+    sess_bytes: u64,
+    split_at: u64,
+    total_existing: usize,
+) -> ShardChoice {
+    if let Some(open) = shards.iter().rev().find(|s| s.can_fit_new(est_chunks, sess_bytes, split_at)) {
+        return ShardChoice::Existing(open.name.clone());
     }
+    let (label, title) = next_shard_identity(total_existing);
+    ShardChoice::CreateNew { label, title }
 }
 
 fn is_agent_record(rec: &ChatRecord, speakers: &BTreeMap<String, Speaker>) -> bool {
@@ -598,15 +698,22 @@ mod tests {
 
     #[test]
     fn pick_archive_shard_updates_in_place_below_hard_cap_and_splits_new_chats() {
+        let shard = |name: &str, chunks: u64, sessions: usize, bytes: u64| ShardState {
+            name: name.into(),
+            chunks,
+            sessions,
+            bytes,
+            media_files: 0,
+        };
         assert_eq!(
             pick_archive_shard(&[], None, 25_000),
             ShardChoice::CreateNew { label: "sessions".into(), title: "Session Archive".into() }
         );
-        let one = vec![ShardState { name: "sessions--a1b2".into(), chunks: 12_000 }];
+        let one = vec![shard("sessions--a1b2", 12_000, 100, 100_000)];
         assert_eq!(pick_archive_shard(&one, None, 25_000), ShardChoice::Existing("sessions--a1b2".into()));
 
         // Existing chat past split_at still updates in place while below CHUNKS_MAX (no cross-shard dupes)
-        let full = vec![ShardState { name: "sessions--a1b2".into(), chunks: 25_000 }];
+        let full = vec![shard("sessions--a1b2", 25_000, 100, 100_000)];
         assert_eq!(pick_archive_shard(&full, Some("sessions--a1b2"), 25_000), ShardChoice::Existing("sessions--a1b2".into()));
         // A NEW chat (existing_shard = None) splits to shard 2
         assert_eq!(
@@ -614,17 +721,75 @@ mod tests {
             ShardChoice::CreateNew { label: "sessions-2".into(), title: "Session Archive 2".into() }
         );
         // Existing chat on a shard at CHUNKS_MAX moves to an open/new shard
-        let maxed = vec![ShardState { name: "sessions--a1b2".into(), chunks: CHUNKS_MAX }];
+        let maxed = vec![shard("sessions--a1b2", CHUNKS_MAX, 100, 100_000)];
         assert_eq!(
             pick_archive_shard(&maxed, Some("sessions--a1b2"), 25_000),
             ShardChoice::CreateNew { label: "sessions-2".into(), title: "Session Archive 2".into() }
         );
 
         let two = vec![
-            ShardState { name: "sessions--a1b2".into(), chunks: 25_000 },
-            ShardState { name: "sessions-2--c3d4".into(), chunks: 4_000 },
+            shard("sessions--a1b2", 25_000, 100, 100_000),
+            shard("sessions-2--c3d4", 4_000, 50, 50_000),
         ];
         assert_eq!(pick_archive_shard(&two, None, 25_000), ShardChoice::Existing("sessions-2--c3d4".into()));
+    }
+
+    #[test]
+    fn pick_archive_shard_for_new_enforces_session_count_byte_and_file_limits() {
+        // 18,000 one-chunk conversations: below 25,000-chunk split threshold,
+        // but already at SESSIONS_MAX -> must create a new shard.
+        let at_sessions_max = vec![ShardState {
+            name: "sessions--a1b2".into(),
+            chunks: session::SESSIONS_MAX as u64,
+            sessions: session::SESSIONS_MAX,
+            bytes: (session::SESSIONS_MAX as u64) * 512,
+            media_files: 0,
+        }];
+        assert_eq!(
+            pick_archive_shard(&at_sessions_max, None, CHUNKS_SPLIT_DEFAULT),
+            ShardChoice::CreateNew { label: "sessions-2".into(), title: "Session Archive 2".into() }
+        );
+        assert_eq!(
+            pick_archive_shard_for_new(&at_sessions_max, 1, 512, CHUNKS_SPLIT_DEFAULT, 1),
+            ShardChoice::CreateNew { label: "sessions-2".into(), title: "Session Archive 2".into() }
+        );
+
+        // Near ARCHIVE_MAX_BYTES: a chat whose bytes exceed remaining room splits to a new shard.
+        let near_bytes_max = vec![ShardState {
+            name: "sessions--a1b2".into(),
+            chunks: 500,
+            sessions: 500,
+            bytes: session::ARCHIVE_MAX_BYTES - 1_000,
+            media_files: 0,
+        }];
+        assert_eq!(
+            pick_archive_shard_for_new(&near_bytes_max, 1, 1_000, CHUNKS_SPLIT_DEFAULT, 1),
+            ShardChoice::Existing("sessions--a1b2".into())
+        );
+        assert_eq!(
+            pick_archive_shard_for_new(&near_bytes_max, 1, 1_001, CHUNKS_SPLIT_DEFAULT, 1),
+            ShardChoice::CreateNew { label: "sessions-2".into(), title: "Session Archive 2".into() }
+        );
+
+        // Near FILES_MAX due to media files: splits before exceeding export file cap.
+        let at_files_max = vec![ShardState {
+            name: "sessions--a1b2".into(),
+            chunks: 1_000,
+            sessions: 10_000,
+            bytes: 10_000_000,
+            media_files: session::FILES_MAX - 10_000 - Kind::KNOWN.len() - 1,
+        }];
+        assert_eq!(
+            pick_archive_shard_for_new(&at_files_max, 1, 512, CHUNKS_SPLIT_DEFAULT, 1),
+            ShardChoice::CreateNew { label: "sessions-2".into(), title: "Session Archive 2".into() }
+        );
+
+        // Brand-new empty shard still accepts a first conversation when split_at == 1.
+        let empty = vec![ShardState { name: "sessions--a1b2".into(), chunks: 0, sessions: 0, bytes: 0, media_files: 0 }];
+        assert_eq!(
+            pick_archive_shard_for_new(&empty, 1, 512, 1, 1),
+            ShardChoice::Existing("sessions--a1b2".into())
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use fragment_core::chat_rollup::{self, ChatRecord, ShardChoice, ShardState, Speaker, CHUNKS_MAX};
-use fragment_core::session::{self, Entry, Index, Kind, Session};
+use fragment_core::session::{self, Entry, Kind, Session};
 use fragment_proto::{
     Author, ChannelPage, CreateFragment, Created, FragmentKind, FragmentList, FragmentStatus, IdentityKind, InviteList, ListedFragment, MemberList, Role, Visibility,
 };
@@ -24,6 +24,8 @@ use serde_json::Value;
 
 use super::{search, usage, Spool};
 use crate::api::{encode_q, Client};
+use crate::blobs::Blobs;
+use crate::codestorage::{CodeStorage, Wants};
 
 /// Maximum channel pages fetched per chat during roll-up (bounded loop).
 const CHANNEL_PAGES_MAX: usize = 500;
@@ -134,13 +136,58 @@ fn is_private_archive(c: &Client, f: &ListedFragment) -> Result<bool> {
     is_private_archive_by_name(c, &f.name)
 }
 
-/// Reads a JSON file from a fragment, returning `Ok(None)` on 404.
-fn read_archive_json<T: serde::de::DeserializeOwned>(c: &Client, archive: &str, path: &str) -> Result<Option<T>> {
-    let resp = c.get(&format!("/api/f/{archive}/file?path={}", encode_q(path)))?;
-    if resp.status == 404 {
-        return Ok(None);
+struct InspectedShard {
+    storage: CodeStorage,
+    head: Option<String>,
+    entries: BTreeMap<String, Entry>,
+    media_files: usize,
+    needs_index_repair: bool,
+}
+
+/// Inspects an existing archive shard using the writer's own `held` + `found`
+/// file-discovery logic so committed `sessions/<key>.json` files are always
+/// discovered even when `index/<kind>.json` is missing or stale after an
+/// interrupted write, and so shard capacity (`sessions`, `bytes`, `media_files`)
+/// matches `session::merge` and `session::write`.
+fn inspect_shard(c: &Client, archive: &str) -> Result<InspectedShard> {
+    let storage = CodeStorage::connect(c, archive, Wants::Read)
+        .with_context(|| format!("connecting to storage of archive {archive}"))?;
+    let blobs = Blobs::new(c, archive);
+    let h = super::held(&storage, &blobs)
+        .with_context(|| format!("reading indexes and files of archive {archive}"))?;
+    let unindexed = super::found(c, archive, &storage, &h)
+        .with_context(|| format!("reading unindexed sessions of archive {archive}"))?;
+    let needs_index_repair = !unindexed.is_empty();
+    let mut entries: BTreeMap<String, Entry> = h
+        .indexed
+        .into_iter()
+        .filter(|(k, _)| h.stored.contains_key(k))
+        .collect();
+    for entry in unindexed {
+        if h.stored.contains_key(&entry.key) {
+            entries.insert(entry.key.clone(), entry);
+        }
     }
-    Ok(Some(c.call_as(resp)?))
+    Ok(InspectedShard {
+        storage,
+        head: h.head,
+        entries,
+        media_files: h.media.len(),
+        needs_index_repair,
+    })
+}
+
+/// Loads a previously committed conversation snapshot directly from the
+/// shard's inspected `CodeStorage` revision (resolving blob pointers at or
+/// above 1 MiB) so `merge_retained_prefix` never misses an unindexed or
+/// unpinned commit.
+fn read_stored_session(c: &Client, archive: &str, storage: &CodeStorage, head: &str, key: &str) -> Result<Session> {
+    let blobs = Blobs::new(c, archive);
+    let path = session::session_path(key);
+    let bytes = blobs
+        .resolve(storage.read_file(&path, head)?)
+        .with_context(|| format!("resolving {path} from {archive}"))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing {path} from {archive}"))
 }
 
 /// Reads the newest *indexable* message timestamp and channel sequence on a
@@ -213,15 +260,6 @@ fn read_speakers(c: &Client, chat: &str) -> Result<BTreeMap<String, Speaker>> {
         out.insert(m.principal, Speaker { is_agent, name });
     }
     Ok(out)
-}
-
-fn next_shard_identity(total_existing: usize) -> (String, String) {
-    if total_existing == 0 {
-        (session::LABEL.to_string(), session::TITLE.to_string())
-    } else {
-        let next = total_existing + 1;
-        (format!("{}-{next}", session::LABEL), format!("{} {next}", session::TITLE))
-    }
 }
 
 fn create_shard(c: &Client, label: &str, title: &str) -> Result<String> {
@@ -322,19 +360,18 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
     let mut open_for_new_shards: Vec<ShardState> = Vec::new();
     let mut all_private_shards: Vec<ShardState> = Vec::new();
     let mut existing_by_key: BTreeMap<String, (String, Entry)> = BTreeMap::new();
+    let mut inspected_storage: BTreeMap<String, (CodeStorage, Option<String>)> = BTreeMap::new();
+    let mut needs_index_repair: BTreeSet<String> = BTreeSet::new();
 
     for row in owned_archive_rows {
         let is_priv = is_private_archive(c, &row)?;
-        if let Some(idx) = read_archive_json::<Index>(c, &row.name, &session::index_path(&Kind::Chat))
-            .with_context(|| format!("reading index/chat.json of archive {}", row.name))?
-        {
-            for entry in idx.sessions {
-                let replace = existing_by_key
-                    .get(&entry.key)
-                    .is_none_or(|(_, prev)| entry.ended_at >= prev.ended_at);
-                if replace {
-                    existing_by_key.insert(entry.key.clone(), (row.name.clone(), entry));
-                }
+        let inspected = inspect_shard(c, &row.name)?;
+        for entry in inspected.entries.values() {
+            let replace = existing_by_key
+                .get(&entry.key)
+                .is_none_or(|(_, prev)| entry.newer(prev) || (!prev.newer(entry) && entry.ended_at >= prev.ended_at));
+            if replace {
+                existing_by_key.insert(entry.key.clone(), (row.name.clone(), entry.clone()));
             }
         }
         if !is_priv {
@@ -343,12 +380,22 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         }
         let chunks = shard_chunks(c, &row.name)
             .with_context(|| format!("reading search index status of archive {}", row.name))?;
-        let state = ShardState { name: row.name.clone(), chunks };
+        let state = ShardState {
+            name: row.name.clone(),
+            chunks,
+            sessions: inspected.entries.len(),
+            bytes: inspected.entries.values().map(|e| e.bytes + e.media).sum(),
+            media_files: inspected.media_files,
+        };
         private_shards.insert(row.name.clone());
         all_private_shards.push(state.clone());
         if !row.archived {
             open_for_new_shards.push(state);
         }
+        if inspected.needs_index_repair {
+            needs_index_repair.insert(row.name.clone());
+        }
+        inspected_storage.insert(row.name.clone(), (inspected.storage, inspected.head));
         row_by_name.insert(row.name.clone(), row);
     }
 
@@ -400,8 +447,10 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
     }
 
     // Plan sessions and route each one to either its existing private shard
-    // (update in place, preserving retained prefix and checking CHUNKS_MAX) or
-    // an open unarchived private/new shard respecting `split_at` and `CHUNKS_MAX`.
+    // (update in place, preserving retained prefix and checking hard limits) or
+    // an open unarchived private/new shard respecting `split_at`, `CHUNKS_MAX`,
+    // `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`, and `FILES_MAX` across all stored
+    // and planned sessions.
     // In automatic mode, `CHATS_PER_RUN_MAX` bounds actionable (converted) chats
     // so empty/interim-only chats never stall forward progress past chat 256.
     let mut kinds = BTreeSet::new();
@@ -409,7 +458,7 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
     let mut plan: BTreeMap<String, Vec<Session>> = BTreeMap::new();
     let mut new_shards_planned: Vec<(String, String, String)> = Vec::new();
     let mut simulated_open = open_for_new_shards.clone();
-    let mut simulated_all: BTreeMap<String, u64> = all_private_shards.iter().map(|s| (s.name.clone(), s.chunks)).collect();
+    let mut simulated_all: BTreeMap<String, ShardState> = all_private_shards.iter().map(|s| (s.name.clone(), s.clone())).collect();
     let mut indexed_source_chunks: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let mut uncredited_replacements: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut chats_considered = 0usize;
@@ -449,50 +498,68 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         };
 
         let existing_info = existing_by_key.get(&key);
-        if let Some((orig_shard, orig_entry)) = existing_info {
+        if let Some((orig_shard, _)) = existing_info {
             if !private_shards.contains(orig_shard) {
                 problems.push(format!("{}: existing snapshot lives in non-private archive {orig_shard}; skipping to avoid cross-shard duplicate", chat.name));
                 continue;
             }
-            match read_archive_json::<Session>(c, orig_shard, &session::session_path(&key)) {
-                Ok(Some(prev_sess)) => {
+            let Some((storage, Some(head))) = inspected_storage.get(orig_shard) else {
+                problems.push(format!("{}: inspected revision for {orig_shard} is missing; skipping to avoid prefix loss", chat.name));
+                continue;
+            };
+            match read_stored_session(c, orig_shard, storage, head, &key) {
+                Ok(prev_sess) => {
                     sess = chat_rollup::merge_retained_prefix(&prev_sess, sess);
                 }
-                Ok(None) => {}
                 Err(e) => {
                     problems.push(format!("{}: could not read existing snapshot from {orig_shard} ({e:#}); skipping to avoid prefix loss", chat.name));
                     continue;
                 }
             }
-            if let Ok((new_entry, _)) = sess.filed() {
-                if new_entry.sha256 == orig_entry.sha256 {
-                    unchanged += 1;
-                    continue;
-                }
-            }
         }
 
+        let new_entry = match sess.filed() {
+            Ok((entry, _)) => entry,
+            Err(why) => {
+                refused.push(super::RefusedOne { id: super::said_id(&sess.id), why: why.to_string() });
+                continue;
+            }
+        };
+        if let Some((_, orig_entry)) = existing_info {
+            if new_entry.sha256 == orig_entry.sha256 || !new_entry.newer(orig_entry) {
+                unchanged += 1;
+                continue;
+            }
+        }
+        let sess_bytes = new_entry.bytes + new_entry.media;
+
         let est_chunks = chat_rollup::estimate_session_chunks(&sess);
-        let target_key = if let Some((orig_shard, _)) = existing_info {
-            let mut cur_chunks = simulated_all.get(orig_shard).copied().unwrap_or(CHUNKS_MAX);
+        let target_key = if let Some((orig_shard, orig_entry)) = existing_info {
+            let mut cur_state = simulated_all.get(orig_shard).cloned().unwrap_or(ShardState {
+                name: orig_shard.clone(),
+                chunks: CHUNKS_MAX,
+                sessions: session::SESSIONS_MAX,
+                bytes: session::ARCHIVE_MAX_BYTES,
+                media_files: 0,
+            });
             let source_path = session::session_path(&key);
             // If adding the full replacement estimate would exceed `CHUNKS_MAX` (or
             // `/search/sources` was already loaded for this shard), subtract the
             // verified indexed chunk count of every planned replacement on this
             // shard (`0` when absent), so multi-replacement batches fit cleanly up
             // to 50,000 while missing sources never overshoot.
-            let prev_indexed = if indexed_source_chunks.contains_key(orig_shard) || cur_chunks.saturating_add(est_chunks) > CHUNKS_MAX {
+            let prev_indexed = if indexed_source_chunks.contains_key(orig_shard) || cur_state.chunks.saturating_add(est_chunks) > CHUNKS_MAX {
                 let by_source = indexed_source_chunks
                     .entry(orig_shard.clone())
                     .or_insert_with(|| shard_source_chunks(c, orig_shard).unwrap_or_default());
                 if let Some(earlier) = uncredited_replacements.remove(orig_shard) {
                     let earlier_credit: u64 = earlier.iter().filter_map(|p| by_source.get(p).copied()).sum();
-                    cur_chunks = cur_chunks.saturating_sub(earlier_credit);
+                    cur_state.chunks = cur_state.chunks.saturating_sub(earlier_credit);
                     if let Some(slot) = simulated_all.get_mut(orig_shard) {
-                        *slot = cur_chunks;
+                        slot.chunks = cur_state.chunks;
                     }
                     if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *orig_shard) {
-                        st.chunks = cur_chunks;
+                        st.chunks = cur_state.chunks;
                     }
                 }
                 by_source.get(&source_path).copied().unwrap_or(0)
@@ -500,50 +567,58 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
                 uncredited_replacements.entry(orig_shard.clone()).or_default().push(source_path);
                 0
             };
-            let next_chunks = cur_chunks.saturating_sub(prev_indexed).saturating_add(est_chunks);
-            if next_chunks > CHUNKS_MAX {
+            let next_chunks = cur_state.chunks.saturating_sub(prev_indexed).saturating_add(est_chunks);
+            let old_bytes = orig_entry.bytes + orig_entry.media;
+            if !cur_state.can_fit_update(next_chunks, old_bytes, sess_bytes) {
                 problems.push(format!(
-                    "{}: updating in place on {orig_shard} would exceed the {CHUNKS_MAX}-chunk hard ceiling; skipping to avoid cross-shard duplicate",
+                    "{}: updating in place on {orig_shard} would exceed archive capacity limits; skipping to avoid cross-shard duplicate",
                     chat.name
                 ));
                 continue;
             }
+            let next_bytes = cur_state.bytes.saturating_sub(old_bytes).saturating_add(sess_bytes);
             if let Some(slot) = simulated_all.get_mut(orig_shard) {
-                *slot = next_chunks;
+                slot.chunks = next_chunks;
+                slot.bytes = next_bytes;
             }
             if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *orig_shard) {
                 st.chunks = next_chunks;
+                st.bytes = next_bytes;
             }
             orig_shard.clone()
         } else {
-            let mut choice = chat_rollup::pick_archive_shard(&simulated_open, None, split_at);
-            if let ShardChoice::Existing(ref cur_name) = choice {
-                if let Some(st) = simulated_open.iter().find(|s| s.name == *cur_name) {
-                    if st.chunks > 0 && (st.chunks.saturating_add(est_chunks) >= split_at || st.chunks.saturating_add(est_chunks) > CHUNKS_MAX) {
-                        let (label, title) = next_shard_identity(all_private_shards.len() + new_shards_planned.len());
-                        choice = ShardChoice::CreateNew { label, title };
-                    }
-                }
-            } else {
-                // Number new shards across ALL private shards (including archived ones)
-                // so a fresh shard never reuses an existing shard's title.
-                let (label, title) = next_shard_identity(all_private_shards.len() + new_shards_planned.len());
-                choice = ShardChoice::CreateNew { label, title };
-            }
+            let choice = chat_rollup::pick_archive_shard_for_new(
+                &simulated_open,
+                est_chunks,
+                sess_bytes,
+                split_at,
+                all_private_shards.len() + new_shards_planned.len(),
+            );
             match choice {
                 ShardChoice::Existing(name) => {
                     if let Some(st) = simulated_open.iter_mut().find(|s| s.name == name) {
                         st.chunks = st.chunks.saturating_add(est_chunks);
+                        st.sessions = st.sessions.saturating_add(1);
+                        st.bytes = st.bytes.saturating_add(sess_bytes);
                     }
                     if let Some(slot) = simulated_all.get_mut(&name) {
-                        *slot = slot.saturating_add(est_chunks);
+                        slot.chunks = slot.chunks.saturating_add(est_chunks);
+                        slot.sessions = slot.sessions.saturating_add(1);
+                        slot.bytes = slot.bytes.saturating_add(sess_bytes);
                     }
                     name
                 }
                 ShardChoice::CreateNew { label, title } => {
                     let placeholder = format!("(would create {label})");
-                    simulated_open.push(ShardState { name: placeholder.clone(), chunks: est_chunks });
-                    simulated_all.insert(placeholder.clone(), est_chunks);
+                    let fresh_state = ShardState {
+                        name: placeholder.clone(),
+                        chunks: est_chunks,
+                        sessions: 1,
+                        bytes: sess_bytes,
+                        media_files: 0,
+                    };
+                    simulated_open.push(fresh_state.clone());
+                    simulated_all.insert(placeholder.clone(), fresh_state);
                     new_shards_planned.push((placeholder.clone(), label, title));
                     placeholder
                 }
@@ -559,7 +634,7 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         let archive = plan.keys().next().cloned().unwrap_or_else(|| match &preview_choice {
             ShardChoice::Existing(name) => name.clone(),
             ShardChoice::CreateNew { .. } => {
-                let (label, _) = next_shard_identity(all_private_shards.len());
+                let (label, _) = chat_rollup::next_shard_identity(all_private_shards.len());
                 format!("(would create {label})")
             }
         });
@@ -592,6 +667,7 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
     }
 
     let mut updated_shards = all_private_shards;
+    let mut written_shards: BTreeSet<String> = BTreeSet::new();
     let mut synced_shards: BTreeSet<String> = BTreeSet::new();
     let mut rejected_shards: BTreeSet<String> = BTreeSet::new();
     let mut total_added = 0usize;
@@ -625,9 +701,12 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
             continue;
         }
         let written = super::write(c, &archive, &spool)?;
+        written_shards.insert(archive.clone());
         total_added += written.added;
         total_updated += written.updated;
         total_unchanged += written.unchanged;
+        let after_sessions = written.entries.len();
+        let after_bytes: u64 = written.entries.values().map(|e| e.bytes + e.media).sum();
         // Re-verify privacy right before indexing (covers both existing and newly created shards).
         if !is_private_archive_by_name(c, &archive)? {
             rejected_shards.insert(archive.clone());
@@ -643,8 +722,36 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         });
         if let Some(s) = updated_shards.iter_mut().find(|s| s.name == archive) {
             s.chunks = after_chunks;
+            s.sessions = after_sessions;
+            s.bytes = after_bytes;
         } else {
-            updated_shards.push(ShardState { name: archive, chunks: after_chunks });
+            updated_shards.push(ShardState {
+                name: archive,
+                chunks: after_chunks,
+                sessions: after_sessions,
+                bytes: after_bytes,
+                media_files: 0,
+            });
+        }
+    }
+
+    // Repair missing/stale indexes on private shards that had unindexed
+    // committed files from an interrupted run even when no new chats landed.
+    let repair_shards: Vec<String> = needs_index_repair
+        .into_iter()
+        .filter(|name| !written_shards.contains(name) && !rejected_shards.contains(name))
+        .collect();
+    if !repair_shards.is_empty() {
+        let empty_spool = Spool::new(kinds.clone())?;
+        for archive in repair_shards {
+            if let Some(row) = row_by_name.get(&archive) {
+                if !is_private_archive(c, row)? {
+                    rejected_shards.insert(archive.clone());
+                    problems.push(format!("{archive}: sharing changed before index repair; skipped"));
+                    continue;
+                }
+            }
+            super::write(c, &archive, &empty_spool)?;
         }
     }
 
@@ -683,7 +790,7 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         primary_archive = match preview_choice {
             ShardChoice::Existing(name) => name,
             ShardChoice::CreateNew { .. } => {
-                let (label, _) = next_shard_identity(updated_shards.len());
+                let (label, _) = chat_rollup::next_shard_identity(updated_shards.len());
                 format!("(none; would create {label})")
             }
         };
@@ -742,5 +849,397 @@ pub fn print(r: &RolledUp) {
         search::Searched::Written { written, unchanged, unresolved, left_out, refused_count, .. } => {
             println!("search: {written} indexed, {unchanged} unchanged, {unresolved} unresolved, {left_out} left out, {refused_count} refused");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fragment_core::session::Index;
+    use fragment_fakes::codestorage::{CodeStorage as FakeCs, Options as CsOptions};
+    use fragment_fakes::http::{Request, Response, Server};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    const OWNER: &str = "npub1owner";
+
+    struct HostState {
+        cs: Arc<FakeCs>,
+        fragments: Vec<Value>,
+        chats: BTreeMap<String, Vec<Value>>,
+        search_chunks: BTreeMap<String, u64>,
+        created_seq: usize,
+    }
+
+    struct MockHost {
+        _server: Server,
+        url: String,
+        cs: Arc<FakeCs>,
+        state: Arc<Mutex<HostState>>,
+    }
+
+    impl MockHost {
+        fn start() -> Self {
+            let cs = Arc::new(
+                FakeCs::start(CsOptions {
+                    page_size: 1000,
+                    host_routes: true,
+                    ..CsOptions::default()
+                })
+                .expect("start fake code.storage"),
+            );
+            let state = Arc::new(Mutex::new(HostState {
+                cs: Arc::clone(&cs),
+                fragments: Vec::new(),
+                chats: BTreeMap::new(),
+                search_chunks: BTreeMap::new(),
+                created_seq: 0,
+            }));
+            let st = Arc::clone(&state);
+            let http = reqwest::blocking::Client::new();
+            let server = Server::start(0, Arc::new(move |req: &Request| handle(&st, &http, req))).expect("start mock rollup host");
+            let url = server.url.clone();
+            Self { _server: server, url, cs, state }
+        }
+
+        fn add_archive(&self, name: &str, title: &str, chunks: u64) {
+            self.cs.seed_repo(name, &[("fragment.json", br#"{"template":"sessions"}"#)]);
+            self.cs.enable_search(name);
+            let mut s = self.state.lock().unwrap();
+            s.fragments.push(json!({
+                "name": name,
+                "role": "owner",
+                "owned": true,
+                "kind": "sessions",
+                "title": title,
+                "onlyYou": true
+            }));
+            s.search_chunks.insert(name.to_string(), chunks);
+        }
+
+        fn set_chat(&self, name: &str, title: &str, preview_at: i64, records: Vec<Value>) {
+            let mut s = self.state.lock().unwrap();
+            if !s.fragments.iter().any(|f| f["name"] == name) {
+                s.fragments.push(json!({
+                    "name": name,
+                    "role": "owner",
+                    "owned": true,
+                    "kind": "chat",
+                    "title": title,
+                    "chatRelease": true,
+                    "previewAt": preview_at
+                }));
+            }
+            s.chats.insert(name.to_string(), records);
+        }
+
+        fn client(&self) -> Client {
+            Client::new(&self.url, crate::auth::fixed(7))
+        }
+    }
+
+    fn forward_to_cs(cs_url: &str, http: &reqwest::blocking::Client, req: &Request) -> Response {
+        let url = format!("{cs_url}{}", req.target);
+        let builder = match req.method.as_str() {
+            "GET" => http.get(&url),
+            "POST" => http.post(&url).body(req.body.clone()),
+            "PUT" => http.put(&url).body(req.body.clone()),
+            "HEAD" => http.head(&url),
+            _ => return Response::json(405, &json!({ "error": "method_not_allowed" })),
+        };
+        let resp = builder.send().expect("forward to fake code.storage");
+        let status = resp.status().as_u16();
+        let body = resp.bytes().expect("read forwarded body").to_vec();
+        Response { status, headers: vec![("content-type".into(), "application/json".into())], body, unanswered: false, upgrade: None }
+    }
+
+    fn handle(state: &Arc<Mutex<HostState>>, http: &reqwest::blocking::Client, req: &Request) -> Response {
+        if req.method == "GET" && req.path == "/api/fragments" {
+            let s = state.lock().unwrap();
+            return Response::json(200, &json!({ "fragments": s.fragments }));
+        }
+        if req.method == "POST" && req.path == "/api/fragments" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let label = body["label"].as_str().unwrap_or("sessions");
+            let title = body["title"].as_str().unwrap_or("Session Archive");
+            let mut s = state.lock().unwrap();
+            s.created_seq += 1;
+            let suffix = format!("s{:03}", s.created_seq);
+            let name = format!("{label}--{suffix}");
+            s.cs.seed_repo(&name, &[("fragment.json", br#"{"template":"sessions"}"#)]);
+            s.cs.enable_search(&name);
+            s.fragments.push(json!({
+                "name": name,
+                "role": "owner",
+                "owned": true,
+                "kind": "sessions",
+                "title": title,
+                "onlyYou": true
+            }));
+            s.search_chunks.insert(name.clone(), 0);
+            return Response::json(
+                200,
+                &json!({
+                    "name": name,
+                    "npub": "npub1frag",
+                    "owner": OWNER,
+                    "visibility": "members",
+                    "viewToken": "vt",
+                    "inboxToken": "it",
+                    "repo": format!("repo-{name}"),
+                    "canonical": format!("http://127.0.0.1/{name}")
+                }),
+            );
+        }
+        if let Some(rest) = req.path.strip_prefix("/api/f/") {
+            if let Some((name, tail)) = rest.split_once('/') {
+                if req.method == "GET" && tail == "status" {
+                    return Response::json(
+                        200,
+                        &json!({
+                            "name": name,
+                            "kind": "sessions",
+                            "npub": "npub1frag",
+                            "owner": OWNER,
+                            "role": "owner",
+                            "visibility": "members",
+                            "repo": format!("repo-{name}"),
+                            "pins": { "main": null, "live": null },
+                            "counts": { "files": 1, "events": 0, "members": 1 },
+                            "code": { "sha": null, "id": null, "operations": {}, "error": null },
+                            "viewToken": null,
+                            "inboxToken": null,
+                            "urls": { "canonical": "http://127.0.0.1" }
+                        }),
+                    );
+                }
+                if req.method == "GET" && tail == "members" {
+                    return Response::json(
+                        200,
+                        &json!({
+                            "members": [{
+                                "principal": OWNER,
+                                "role": "owner",
+                                "addedBy": OWNER,
+                                "addedAt": 1_700_000_000_000i64,
+                                "kind": "person",
+                                "email": "maya@example.com"
+                            }]
+                        }),
+                    );
+                }
+                if req.method == "GET" && tail == "invites" {
+                    return Response::json(200, &json!({ "invites": [] }));
+                }
+                if req.method == "GET" && tail == "search/status" {
+                    let s = state.lock().unwrap();
+                    let live = s.cs.search_index(name, |ix| ix.sources.values().map(|h| h.sections.len() as u64).sum::<u64>()).unwrap_or(0);
+                    let override_chunks = s.search_chunks.get(name).copied().unwrap_or(0);
+                    return Response::json(200, &json!({ "chunks": override_chunks.max(live) }));
+                }
+                if req.method == "GET" && tail == "channels/chat" {
+                    let s = state.lock().unwrap();
+                    let all = s.chats.get(name).cloned().unwrap_or_default();
+                    let after = req.query.get("after").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                    let records: Vec<Value> = all.into_iter().filter(|r| r["seq"].as_i64().unwrap_or(0) > after).collect();
+                    let next = records.last().and_then(|r| r["seq"].as_i64()).unwrap_or(after);
+                    return Response::json(200, &json!({ "channel": "chat", "records": records, "next": next, "more": false }));
+                }
+                let cs_url = state.lock().unwrap().cs.url.clone();
+                return forward_to_cs(&cs_url, http, req);
+            }
+        }
+        Response::json(404, &json!({ "error": "not_found", "message": req.path }))
+    }
+
+    fn chat_rec(seq: i64, at: i64, author: &str, text: &str) -> Value {
+        json!({
+            "channel": "chat",
+            "seq": seq,
+            "at": at,
+            "principal": if author == "agent" { "npub1agent" } else { OWNER },
+            "author": author,
+            "kind": "message",
+            "body": { "text": text }
+        })
+    }
+
+    /// Blocker 1: an interrupted roll-up that committed `sessions/<key>.json`
+    /// but stopped before committing `index/chat.json` must still discover the
+    /// committed snapshot via file discovery, preserve its pruned live prefix
+    /// through `merge_retained_prefix`, repair `index/chat.json`, and never
+    /// duplicate the conversation onto a second shard (even when the existing
+    /// shard is at `split_at`).
+    #[test]
+    fn interrupted_rollup_missing_index_preserves_pruned_prefix_without_duplicating() {
+        for shard_chunks in [1u64, chat_rollup::CHUNKS_SPLIT_DEFAULT] {
+            let host = MockHost::start();
+            let shard1 = "sessions--a1b2";
+            let chat = "quiet--c3d4";
+            host.add_archive(shard1, "Session Archive", shard_chunks);
+
+            // Simulate Run 1 committing `sessions/fragment-quiet--c3d4.json`
+            // (seq 1..=3) and stopping BEFORE committing `index/chat.json`.
+            let initial_records = vec![
+                ChatRecord { seq: 1, at: 1_700_000_000_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": "Ancient pruned question" }) },
+                ChatRecord { seq: 2, at: 1_700_000_010_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "Ancient answer" }) },
+                ChatRecord { seq: 3, at: 1_700_000_020_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": "Retained middle message" }) },
+            ];
+            let prior = chat_rollup::chat_to_session(chat, Some("Quiet chat"), &initial_records, &BTreeMap::new()).unwrap();
+            let (prior_entry, prior_bytes) = prior.filed().unwrap();
+            let sess_path = session::session_path(&prior_entry.key);
+            host.cs.external_commit(shard1, "main", &[(sess_path.as_str(), Some(&prior_bytes))], "interrupted rollup: session committed without index");
+            assert!(host.cs.file_at(shard1, "main", &session::index_path(&Kind::Chat)).is_none(), "index/chat.json absent before retry");
+
+            // Channel retention now prunes seq 1 and a new message seq 4 arrives.
+            host.set_chat(
+                chat,
+                "Quiet chat",
+                1_700_000_030_000,
+                vec![
+                    chat_rec(2, 1_700_000_010_000, "agent", "Ancient answer"),
+                    chat_rec(3, 1_700_000_020_000, "person", "Retained middle message"),
+                    chat_rec(4, 1_700_000_030_000, "agent", "Fresh reply after prune"),
+                ],
+            );
+
+            let res = run(&host.client(), 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false).expect("retry rollup succeeds");
+            assert!(!res.made, "must update existing shard in place, never create a duplicate shard (chunks={shard_chunks})");
+            assert_eq!((res.added, res.updated), (0, 1), "must recognize existing file as an update (chunks={shard_chunks})");
+            assert!(res.problems.is_empty(), "no problems expected: {:?}", res.problems);
+            assert_eq!(res.shards.len(), 1);
+
+            let merged_bytes = host.cs.file_at(shard1, "main", &sess_path).expect("merged session committed");
+            let merged: Session = serde_json::from_slice(&merged_bytes).unwrap();
+            assert_eq!(
+                merged.messages.iter().filter_map(|m| m.text.as_deref()).collect::<Vec<_>>(),
+                vec!["Ancient pruned question", "Ancient answer", "Retained middle message", "Fresh reply after prune"],
+                "pruned prefix seq 1 must be preserved on retry (chunks={shard_chunks})"
+            );
+
+            let idx_bytes = host.cs.file_at(shard1, "main", &session::index_path(&Kind::Chat)).expect("index/chat.json repaired");
+            let idx: Index = serde_json::from_slice(&idx_bytes).unwrap();
+            assert_eq!(idx.sessions.len(), 1);
+            assert_eq!(idx.sessions[0].key, prior_entry.key);
+            assert_eq!(idx.sessions[0].sha256, fragment_core::blob::sha256_hex(&merged_bytes));
+        }
+    }
+
+    fn seed_indexed_sessions(cs: &FakeCs, shard: &str, count: usize, media_per_entry: u64) {
+        let dummy = b"{}";
+        let paths: Vec<String> = (0..count).map(|i| session::session_path(&format!("hermes-s{i:05}"))).collect();
+        let file_changes: Vec<(&str, Option<&[u8]>)> = paths.iter().map(|p| (p.as_str(), Some(&dummy[..]))).collect();
+        let commit_sha = cs.external_commit(shard, "main", &file_changes, "seed sessions");
+        let sha = fragment_core::blob::sha256_hex(dummy);
+        let entries: BTreeMap<String, Entry> = (0..count)
+            .map(|i| {
+                let key = format!("hermes-s{i:05}");
+                let entry = Entry {
+                    key: key.clone(),
+                    id: format!("s{i:05}"),
+                    origin: "hermes".into(),
+                    reader: 20,
+                    kind: Kind::Chat,
+                    title: format!("Seed {i}"),
+                    agent: None,
+                    source: None,
+                    with: None,
+                    started_at: Some("2026-01-01T00:00:00.000Z".into()),
+                    ended_at: Some("2026-01-01T00:00:00.000Z".into()),
+                    messages: 1,
+                    preview: String::new(),
+                    sha256: sha.clone(),
+                    bytes: dummy.len() as u64,
+                    media: media_per_entry,
+                    last_seq: None,
+                    commit: Some(commit_sha.clone()),
+                };
+                (key, entry)
+            })
+            .collect();
+        let idx_bytes = Index::of(Kind::Chat, &entries).file();
+        cs.external_commit(shard, "main", &[(session::index_path(&Kind::Chat).as_str(), Some(&idx_bytes))], "seed index");
+    }
+
+    /// Blocker 2: an archive holding `SESSIONS_MAX` (18,000) one-chunk
+    /// conversations is below the 25,000-chunk split threshold, so roll-up
+    /// must still account for `SESSIONS_MAX` and create a fresh shard cleanly.
+    #[test]
+    fn rollup_creates_new_shard_when_existing_is_at_sessions_max() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", session::SESSIONS_MAX as u64);
+        seed_indexed_sessions(&host.cs, shard1, session::SESSIONS_MAX, 0);
+
+        let chat = "next--e5f6";
+        host.set_chat(
+            chat,
+            "Next chat",
+            1_700_000_000_000,
+            vec![chat_rec(1, 1_700_000_000_000, "person", "Hello from chat 18001")],
+        );
+
+        let res = run(&host.client(), 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false).expect("rollup creates new shard");
+        assert!(res.made, "must create a new shard when shard1 is at SESSIONS_MAX");
+        assert_eq!(res.added, 1);
+        assert!(res.problems.is_empty(), "{:?}", res.problems);
+        assert_ne!(res.archive, shard1);
+        assert_eq!(res.shards.len(), 2);
+        let new_key = session::key(chat_rollup::ORIGIN, chat).unwrap();
+        assert!(host.cs.file_at(shard1, "main", &session::session_path(&new_key)).is_none(), "must not write onto full shard1");
+        assert!(host.cs.file_at(&res.archive, "main", &session::session_path(&new_key)).is_some(), "must write onto newly created shard2");
+    }
+
+    /// Blocker 2: planned sessions in the same roll-up batch count toward the
+    /// shard's `SESSIONS_MAX` limit, splitting mid-batch onto a new shard.
+    #[test]
+    fn rollup_splits_mid_batch_when_planned_sessions_reach_sessions_max() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", (session::SESSIONS_MAX - 1) as u64);
+        seed_indexed_sessions(&host.cs, shard1, session::SESSIONS_MAX - 1, 0);
+
+        let chat_a = "batch-a--1111";
+        let chat_b = "batch-b--2222";
+        host.set_chat(chat_a, "Batch A", 1_700_000_000_000, vec![chat_rec(1, 1_700_000_000_000, "person", "Fits on shard1")]);
+        host.set_chat(chat_b, "Batch B", 1_700_000_010_000, vec![chat_rec(1, 1_700_000_010_000, "person", "Spills to shard2")]);
+
+        let res = run(&host.client(), 0, vec![chat_a.into(), chat_b.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false).expect("mid-batch split succeeds");
+        assert!(res.made, "must create shard2 for the second chat");
+        assert_eq!(res.added, 2);
+        assert!(res.problems.is_empty(), "{:?}", res.problems);
+        assert_eq!(res.shards.len(), 2);
+
+        let shard2 = res.shards.iter().find(|s| s.name != shard1).expect("shard2 exists").name.as_str();
+        let key_a = session::key(chat_rollup::ORIGIN, chat_a).unwrap();
+        let key_b = session::key(chat_rollup::ORIGIN, chat_b).unwrap();
+        assert!(host.cs.file_at(shard1, "main", &session::session_path(&key_a)).is_some(), "chat A fills the last slot on shard1");
+        assert!(host.cs.file_at(shard2, "main", &session::session_path(&key_b)).is_some(), "chat B routes to new shard2");
+    }
+
+    /// Blocker 2: an archive near `ARCHIVE_MAX_BYTES` (even with 1 chunk and
+    /// 1 session) creates a new shard instead of failing `session::merge`.
+    #[test]
+    fn rollup_creates_new_shard_when_byte_limit_would_be_exceeded() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", 1);
+        seed_indexed_sessions(&host.cs, shard1, 1, session::ARCHIVE_MAX_BYTES - 100);
+
+        let chat = "bytes--3333";
+        host.set_chat(
+            chat,
+            "Byte overflow test",
+            1_700_000_000_000,
+            vec![chat_rec(1, 1_700_000_000_000, "person", "This session JSON is well over 100 bytes")],
+        );
+
+        let res = run(&host.client(), 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false).expect("rollup creates new shard on byte cap");
+        assert!(res.made, "must create shard2 when adding session would exceed ARCHIVE_MAX_BYTES");
+        assert_eq!(res.added, 1);
+        assert!(res.problems.is_empty(), "{:?}", res.problems);
+        assert_ne!(res.archive, shard1);
+        let key = session::key(chat_rollup::ORIGIN, chat).unwrap();
+        assert!(host.cs.file_at(&res.archive, "main", &session::session_path(&key)).is_some());
     }
 }

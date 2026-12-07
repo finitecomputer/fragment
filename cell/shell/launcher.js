@@ -65,10 +65,88 @@ const KNOWLEDGE_WAIT_MS = 400;
 const PILL_SLIDE_MS = 300;
 const pillEase = (t) => 1 - (1 - t) ** 3;
 
-// What the knowledge question asks: the person's brains and Session Archive
-// (not ones they archived), as `fragment search --all` asks them, in their
-// list's order, KNOWLEDGE_IN_MAX at most.
-export const knowledgeIn = (fragments) => fragments.filter((f) => (f.kind === "brain" || f.kind === "sessions") && !f.archived).map((f) => f.name).slice(0, KNOWLEDGE_IN_MAX);
+// What the knowledge question asks: the person's unarchived brains and
+// Session Archive shards (including owned archived shards, which remain
+// searchable after splitting/archiving), in their list's order. Batched in
+// chunks of KNOWLEDGE_IN_MAX by `queryKnowledge` so no shard past 32 is dropped.
+export const knowledgeIn = (fragments) =>
+  fragments
+    .filter((f) => (f.kind === "brain" && !f.archived) || (f.kind === "sessions" && (!f.archived || f.role === "owner" || f.owned === true)))
+    .map((f) => f.name);
+
+// Splits eligible knowledge destinations into `POST /api/search` batches of at
+// most `KNOWLEDGE_IN_MAX` (proto's `search::IN_MAX`).
+export function knowledgeBatches(names, size = KNOWLEDGE_IN_MAX) {
+  const groups = [];
+  for (let i = 0; i < names.length; i += size) groups.push(names.slice(i, i + size));
+  return groups;
+}
+
+function compareKnowledgeHits(a, b) {
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const sa = num(a.hit.score), sb = num(b.hit.score);
+  if (sa !== null && sb !== null && sa !== sb) return sb - sa;
+  const ca = num(a.hit.semantic?.cosine), cb = num(b.hit.semantic?.cosine);
+  if (ca !== null && cb !== null && ca !== cb) return cb - ca;
+  const ba = num(a.hit.lexical?.bm25), bb = num(b.hit.lexical?.bm25);
+  if (ba !== null && bb !== null && ba !== bb) return bb - ba;
+  const ra = num(a.hit.rank), rb = num(b.hit.rank);
+  if (ra !== null && rb !== null && ra !== rb) return ra - rb;
+  return a.order - b.order;
+}
+
+// Merges one or more `POST /api/search` (`FoundAcross`) batch answers into a
+// single ranked answer for `knownOf`. Preserves exact server order for a single
+// batch; across multiple batches ranks hits by score, then semantic cosine,
+// lexical BM25, rank, and deterministic batch order.
+export function mergeKnowledgeAnswers(answers) {
+  const list = (answers ?? []).filter(Boolean);
+  if (list.length === 0) return { results: [], fragments: [] };
+  if (list.length === 1) {
+    return {
+      results: Array.isArray(list[0].results) ? list[0].results : [],
+      fragments: Array.isArray(list[0].fragments) ? list[0].fragments : [],
+    };
+  }
+  const ranked = [];
+  const fragments = [];
+  for (const ans of list) {
+    if (Array.isArray(ans.fragments)) fragments.push(...ans.fragments);
+    if (Array.isArray(ans.results)) {
+      for (const hit of ans.results) ranked.push({ hit, order: ranked.length });
+    }
+  }
+  ranked.sort(compareKnowledgeHits);
+  return { results: ranked.map((entry) => entry.hit), fragments };
+}
+
+// Queries all eligible knowledge destinations across `<= KNOWLEDGE_IN_MAX`
+// `POST /api/search` batches, merging hits and fragment states (failed batches
+// mark their fragments unsearched while preserving hits from succeeded batches;
+// if every batch fails, reports `{ failed }`).
+export async function queryKnowledge(api, q, names, shown = KNOWLEDGE_SHOWN) {
+  const groups = knowledgeBatches(names);
+  if (!groups.length) return null;
+  const settled = await Promise.allSettled(
+    groups.map((batch) => api("POST", "/api/search", { q, in: batch, limit: KNOWLEDGE_ASKED })),
+  );
+  const answers = [];
+  let firstError = null;
+  for (let i = 0; i < settled.length; i++) {
+    const res = settled[i];
+    if (res.status === "fulfilled") {
+      answers.push(res.value);
+    } else {
+      firstError ??= res.reason;
+      const message = res.reason?.message ?? String(res.reason ?? "");
+      answers.push({ results: [], fragments: groups[i].map((name) => ({ name, state: "failed", message })) });
+    }
+  }
+  if (firstError && settled.every((r) => r.status === "rejected")) {
+    return { failed: firstError?.message ?? String(firstError) };
+  }
+  return knownOf(mergeKnowledgeAnswers(answers), shown);
+}
 // What a knowledge answer says (`POST /api/search`'s `FoundAcross`): its
 // hits, a page's (a fragment's source: a brain's page, an imported
 // conversation) best alone, the first the merge ranked, with how many more
@@ -538,16 +616,12 @@ export function createLauncher(shell) {
     const names = knowledgeIn(state.fragments);
     const words = [...input.value.trim()];
     while (new TextEncoder().encode(words.join("")).length > KNOWLEDGE_Q_MAX_BYTES) words.pop();
-    if (!names.length || !words.join("").trim()) {
+    const q = words.join("").trim();
+    if (!names.length || !q) {
       known = null;
       return renderKnown();
     }
-    let answer;
-    try {
-      answer = knownOf(await api("POST", "/api/search", { q: words.join("").trim(), in: names, limit: KNOWLEDGE_ASKED }));
-    } catch (e) {
-      answer = { failed: e.message };
-    }
+    const answer = await queryKnowledge(api, q, names);
     // a slower answer to older words never replaces newer ones'
     if (mine !== knowAsked) return;
     known = answer;
