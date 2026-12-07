@@ -27,10 +27,12 @@ export function agoShort(at, now = Date.now()) {
  * framed (`frame`) only where the browser has credentialless frames
  * (Chromium's), which send none of the person's cookies and change none;
  * anywhere else in a tab of its own (`tab`), never a frame that could carry
- * a session of theirs there, or a way to change one.
+ * a session of theirs there, or a way to change one. `beside`: a frame of the
+ * same fragment is open in the page (its app, signed in): one origin, so the
+ * changelog's page could reach into it, and it opens in a tab then too.
  */
-export function openChangelog(href, { frame, tab, iframe = globalThis.HTMLIFrameElement }) {
-  if (iframe && "credentialless" in iframe.prototype) frame(href);
+export function openChangelog(href, { frame, tab, iframe = globalThis.HTMLIFrameElement, beside = false }) {
+  if (!beside && iframe && "credentialless" in iframe.prototype) frame(href);
   else tab(href);
 }
 
