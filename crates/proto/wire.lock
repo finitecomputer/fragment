@@ -152,6 +152,10 @@ bound Secret.revision default null
 bound Secret.setAt range i64
 bound SecretAsk.expiresAt range i64
 bound Seen.unread range u32
+bound SessionPlacementApplied.version range i64
+bound SessionPlacementConfirmed.cleared range u64
+bound SessionPlacementRequest.ifVersion range i64
+bound SessionPlacementState.version range i64
 bound Sharing.guests range u64
 bound Sharing.invites default null
 bound Sharing.invites range u64
@@ -224,9 +228,13 @@ field Command.old required string
 field Command.phase optional Phase|null
 field Command.secrets optional array<SecretKind>
 field Command.stage optional string|null
+field ConfirmedSessionPlacement.key required string
+field ConfirmedSessionPlacement.shard required string
 field Counts.events required integer
 field Counts.files required integer
 field Counts.members required integer
+field CreatedSessionShard.label required string
+field CreatedSessionShard.name required string
 field Docked.dock required boolean
 field Docked.name required string
 field Done.ok required boolean
@@ -540,6 +548,24 @@ field SecretRemoved.name required string
 field SecretRemoved.removed required boolean
 field Seen.name required string
 field Seen.unread required integer
+field SessionArchiveShard.active required boolean
+field SessionArchiveShard.name required string
+field SessionCreateShard.keys required array<string>
+field SessionCreateShard.label required string
+field SessionCreateShard.title required string
+field SessionExistingPlacement.isNew required boolean
+field SessionExistingPlacement.key required string
+field SessionExistingPlacement.shard required string
+field SessionPlacementApplied.created required array<CreatedSessionShard>
+field SessionPlacementApplied.version required integer
+field SessionPlacementConfirm.confirmed required array<ConfirmedSessionPlacement>
+field SessionPlacementConfirmed.cleared required integer
+field SessionPlacementRequest.create required array<SessionCreateShard>
+field SessionPlacementRequest.existing required array<SessionExistingPlacement>
+field SessionPlacementRequest.ifVersion required integer
+field SessionPlacementState.placements required map<string>
+field SessionPlacementState.shards required array<SessionArchiveShard>
+field SessionPlacementState.version required integer
 field SetArchived.archived required boolean
 field SetDock.dock required boolean
 field SetMicrophone.microphone required boolean
@@ -593,7 +619,6 @@ field channels.read.query.before optional integer
 field channels.read.query.limit optional integer
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
-field fragments.list.query.archived optional string
 field fragments.list.query.for optional string
 field fragments.microphone.path.name required string
 field fragments.pin.path.name required string
@@ -623,6 +648,9 @@ field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
 field notices.list.query.field optional string
 field search.find.query.q required string
+field sessions.confirm.query.for optional string
+field sessions.place.query.for optional string
+field sessions.placement.query.for optional string
 field vault.answer.path.ask required string
 field vault.asked.path.ask required string
 field vault.decline.path.ask required string
@@ -851,6 +879,26 @@ route search.find accepts session
 route search.find path search.find.path
 route search.find query search.find.query
 route search.find response SearchAnswer
+route sessions.confirm POST /api/sessions/placement/confirm
+route sessions.confirm accepts nip98
+route sessions.confirm accepts session
+route sessions.confirm path sessions.confirm.path
+route sessions.confirm query sessions.confirm.query
+route sessions.confirm request SessionPlacementConfirm
+route sessions.confirm response SessionPlacementConfirmed
+route sessions.place POST /api/sessions/placement
+route sessions.place accepts nip98
+route sessions.place accepts session
+route sessions.place path sessions.place.path
+route sessions.place query sessions.place.query
+route sessions.place request SessionPlacementRequest
+route sessions.place response SessionPlacementApplied
+route sessions.placement GET /api/sessions/placement
+route sessions.placement accepts nip98
+route sessions.placement accepts session
+route sessions.placement path sessions.placement.path
+route sessions.placement query sessions.placement.query
+route sessions.placement response SessionPlacementState
 route vault.answer POST /api/vault/asks/{ask}
 route vault.answer accepts nip98
 route vault.answer accepts session
@@ -915,7 +963,9 @@ type ChannelRecord out object
 type CodeStatus out object
 type Command out object
 type CommandKind out enum open
+type ConfirmedSessionPlacement in object closed
 type Counts out object
+type CreatedSessionShard out object
 type Docked out object
 type Done out object
 type ErrorBody out object
@@ -1037,6 +1087,14 @@ type SecretKind both enum
 type SecretList out object
 type SecretRemoved out object
 type Seen out object
+type SessionArchiveShard out object
+type SessionCreateShard in object closed
+type SessionExistingPlacement in object closed
+type SessionPlacementApplied out object
+type SessionPlacementConfirm in object closed
+type SessionPlacementConfirmed out object
+type SessionPlacementRequest in object closed
+type SessionPlacementState out object
 type SetArchived in object
 type SetDock in object
 type SetMicrophone in object
@@ -1124,6 +1182,12 @@ type notices.list.path in object
 type notices.list.query in object
 type search.find.path in object
 type search.find.query in object
+type sessions.confirm.path in object
+type sessions.confirm.query in object
+type sessions.place.path in object
+type sessions.place.query in object
+type sessions.placement.path in object
+type sessions.placement.query in object
 type vault.answer.path in object
 type vault.answer.query in object
 type vault.ask.path in object

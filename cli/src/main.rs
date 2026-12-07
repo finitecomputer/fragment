@@ -1492,7 +1492,6 @@ fn to_create(name: &str) -> fragment_proto::CreateFragment {
         template: None,
         title: None,
         agent: None,
-        if_owned_of_kind: None,
     }
 }
 

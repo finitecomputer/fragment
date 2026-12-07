@@ -17,7 +17,8 @@ use anyhow::{Context, Result};
 use fragment_core::chat_rollup::{self, ChatRecord, ShardChoice, ShardState, Speaker, CHUNKS_MAX};
 use fragment_core::session::{self, Entry, Kind, Session};
 use fragment_proto::{
-    Author, ChannelPage, CreateFragment, Created, ErrorBody, ErrorCode, FragmentKind, FragmentList, FragmentStatus, IdentityKind, InviteList, ListedFragment, MemberList, Role, Visibility,
+    Author, ChannelPage, ConfirmedSessionPlacement, ErrorBody, ErrorCode, FragmentKind, FragmentList, FragmentStatus, IdentityKind, InviteList, ListedFragment, MemberList, Role,
+    SessionCreateShard, SessionExistingPlacement, SessionPlacementApplied, SessionPlacementConfirm, SessionPlacementRequest, SessionPlacementState, Visibility,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,9 +32,9 @@ use crate::codestorage::{CodeStorage, Wants};
 const CHANNEL_PAGES_MAX: usize = 500;
 /// Maximum actionable chats rolled up in a single automatic invocation.
 const CHATS_PER_RUN_MAX: usize = 256;
-/// Maximum placement convergence retries when a concurrent roll-up creates a
-/// new archive shard between inspection and shard creation (`409 Conflict`).
-const PLACEMENT_TRIES: usize = 6;
+/// Maximum placement convergence retries when a concurrent roll-up updates
+/// session archive placement between inspection and commit (`409 Conflict`).
+const PLACEMENT_TRIES: usize = 8;
 
 /// Summary returned by `fragment session rollup`.
 #[derive(Debug, Serialize)]
@@ -265,31 +266,32 @@ fn read_speakers(c: &Client, chat: &str) -> Result<BTreeMap<String, Speaker>> {
     Ok(out)
 }
 
-enum CreateShard {
-    Created(String),
+enum PlacementCommit {
+    Applied(SessionPlacementApplied),
     Conflict(String),
 }
 
-fn create_shard(c: &Client, label: &str, title: &str, expected_owned: &[String]) -> Result<CreateShard> {
-    let body = CreateFragment {
-        name: String::new(),
-        label: Some(label.to_string()),
-        visibility: Some(Visibility::Members),
-        template: Some(session::TEMPLATE.to_string()),
-        title: Some(title.to_string()),
-        agent: None,
-        if_owned_of_kind: Some(expected_owned.to_vec()),
-    };
-    let resp = c.post_json("/api/fragments", &body)?;
+fn commit_placement(c: &Client, req: &SessionPlacementRequest) -> Result<PlacementCommit> {
+    let resp = c.post_json("/api/sessions/placement", req)?;
     if resp.status == 409 {
         if let Ok(err) = serde_json::from_slice::<ErrorBody>(&resp.body) {
             if err.error == ErrorCode::Conflict {
-                return Ok(CreateShard::Conflict(err.message));
+                return Ok(PlacementCommit::Conflict(err.message));
             }
         }
     }
-    let made: Created = c.call_as(resp)?;
-    Ok(CreateShard::Created(made.name))
+    let applied: SessionPlacementApplied = c.call_as(resp)?;
+    Ok(PlacementCommit::Applied(applied))
+}
+
+fn confirm_placement(c: &Client, confirmed: Vec<ConfirmedSessionPlacement>) {
+    if confirmed.is_empty() {
+        return;
+    }
+    let body = SessionPlacementConfirm { confirmed };
+    if let Ok(resp) = c.post_json("/api/sessions/placement/confirm", &body) {
+        let _: Result<fragment_proto::SessionPlacementConfirmed> = c.call_as(resp);
+    }
 }
 
 fn merge_search(acc: search::Searched, next: search::Searched, archive: &str, problems: &mut Vec<String>) -> search::Searched {
@@ -317,16 +319,29 @@ fn merge_search(acc: search::Searched, next: search::Searched, archive: &str, pr
 }
 
 pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_run: bool) -> Result<RolledUp> {
-    run_with_hook(c, idle_days, chats, split_at, dry_run, &mut || {})
+    run_with_hooks(c, idle_days, chats, split_at, dry_run, &mut || {}, &mut || {})
 }
 
+#[cfg(test)]
 fn run_with_hook<F: FnMut()>(
     c: &Client,
     idle_days: u64,
     chats: Vec<String>,
     split_at: u64,
     dry_run: bool,
-    on_before_create: &mut F,
+    on_before_commit: &mut F,
+) -> Result<RolledUp> {
+    run_with_hooks(c, idle_days, chats, split_at, dry_run, on_before_commit, &mut || {})
+}
+
+fn run_with_hooks<F: FnMut(), G: FnMut()>(
+    c: &Client,
+    idle_days: u64,
+    chats: Vec<String>,
+    split_at: u64,
+    dry_run: bool,
+    on_before_commit: &mut F,
+    on_after_commit: &mut G,
 ) -> Result<RolledUp> {
     if split_at == 0 {
         return Err(usage("--split-at must be at least 1".to_string()));
@@ -337,30 +352,23 @@ fn run_with_hook<F: FnMut()>(
         }
     }
     let resolved_only: Vec<String> = chats.iter().map(|n| c.fragment(n)).collect::<Result<_>>()?;
-    let mut made_any = false;
 
     'placement: for attempt in 1..=PLACEMENT_TRIES {
     let mut list: FragmentList = c.call_as(c.get("/api/fragments")?)?;
-    // `GET /api/fragments?for=<owner>` strips personal list flags (returning
-    // `archived: false` on every row) so private preferences stay off normal
-    // rows. Query the platform's authoritative `?archived=false` filter when
-    // acting as an agent so owner-archived shards are excluded from receiving
-    // new chats while remaining in `list` for in-place updates.
-    let active_archive_names: Option<BTreeSet<String>> = if c.agent().is_some() {
-        let active: FragmentList = c
-            .call_as(c.get("/api/fragments?archived=false")?)
-            .context("listing active non-archived fragments")?;
-        Some(
-            active
-                .fragments
-                .into_iter()
-                .filter(|f| f.kind == FragmentKind::Sessions && (f.role == Role::Owner || f.owned))
-                .map(|f| f.name)
-                .collect(),
-        )
-    } else {
-        None
-    };
+    // Authoritative owned Session Archive eligibility (`active = !archived`),
+    // monotonic placement version, and pending `(key -> shard)` placements from
+    // the owner's Principal DO. Strictly scoped to owned `kind = "sessions"`
+    // shards so unrelated fragments' archived flags stay private.
+    let placement_state: SessionPlacementState = c
+        .call_as(c.get("/api/sessions/placement")?)
+        .context("reading session archive placement state")?;
+    let active_archive_names: BTreeSet<String> = placement_state
+        .shards
+        .iter()
+        .filter(|s| s.active)
+        .map(|s| s.name.clone())
+        .collect();
+    let pending_placements = placement_state.placements;
     let mut problems = Vec::new();
 
     // When acting as an agent for an owner, `GET /api/fragments?for=...` strips
@@ -397,15 +405,18 @@ fn run_with_hook<F: FnMut()>(
     //   outage can never create cross-shard duplicates or skip retained-prefix merge.
     // - `existing_by_key` covers all owned shards (even shared or archived ones).
     // - Only strictly private (`only_you`) shards can receive writes; archived
-    //   private shards accept in-place updates only, never new chats (O18).
-    let mut owned_archive_rows: Vec<ListedFragment> = list
+    //   private shards accept in-place updates (and already-placed pending keys)
+    //   only, never brand-new chats (O18).
+    let mut listed_owned_by_name: BTreeMap<String, ListedFragment> = list
         .fragments
         .iter()
         .filter(|f| f.kind == FragmentKind::Sessions && (f.role == Role::Owner || f.owned))
-        .cloned()
+        .map(|f| (f.name.clone(), f.clone()))
         .collect();
-    owned_archive_rows.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut expected_owned_shards: Vec<String> = owned_archive_rows.iter().map(|r| r.name.clone()).collect();
+    let mut owned_shard_names: BTreeSet<String> = listed_owned_by_name.keys().cloned().collect();
+    for s in &placement_state.shards {
+        owned_shard_names.insert(s.name.clone());
+    }
 
     let mut row_by_name: BTreeMap<String, ListedFragment> = BTreeMap::new();
     let mut private_shards: BTreeSet<String> = BTreeSet::new();
@@ -415,44 +426,53 @@ fn run_with_hook<F: FnMut()>(
     let mut inspected_storage: BTreeMap<String, (CodeStorage, Option<String>)> = BTreeMap::new();
     let mut needs_index_repair: BTreeSet<String> = BTreeSet::new();
 
-    for row in owned_archive_rows {
-        let is_priv = is_private_archive(c, &row)?;
-        let inspected = inspect_shard(c, &row.name)?;
+    for shard_name in owned_shard_names {
+        let row = listed_owned_by_name.remove(&shard_name);
+        let is_priv = match &row {
+            Some(r) => is_private_archive(c, r)?,
+            None => is_private_archive_by_name(c, &shard_name)?,
+        };
+        let inspected = inspect_shard(c, &shard_name)?;
         for entry in inspected.entries.values() {
             let replace = existing_by_key
                 .get(&entry.key)
                 .is_none_or(|(_, prev)| entry.newer(prev) || (!prev.newer(entry) && entry.ended_at >= prev.ended_at));
             if replace {
-                existing_by_key.insert(entry.key.clone(), (row.name.clone(), entry.clone()));
+                existing_by_key.insert(entry.key.clone(), (shard_name.clone(), entry.clone()));
             }
         }
         if !is_priv {
-            problems.push(format!("{}: skipped as roll-up destination (archive is shared)", row.name));
+            problems.push(format!("{shard_name}: skipped as roll-up destination (archive is shared)"));
             continue;
         }
-        let chunks = shard_chunks(c, &row.name)
-            .with_context(|| format!("reading search index status of archive {}", row.name))?;
+        let chunks = shard_chunks(c, &shard_name)
+            .with_context(|| format!("reading search index status of archive {shard_name}"))?;
+        // Count pending unmaterialized placements targeting this shard toward
+        // its occupied session count so a concurrent run never over-commits
+        // another chat past `SESSIONS_MAX` before the first run's git commit lands.
+        let reserved_unmaterialized = pending_placements
+            .iter()
+            .filter(|(k, sh)| sh.as_str() == shard_name && !inspected.entries.contains_key(k.as_str()))
+            .count();
         let state = ShardState {
-            name: row.name.clone(),
+            name: shard_name.clone(),
             chunks,
-            sessions: inspected.entries.len(),
+            sessions: inspected.entries.len().saturating_add(reserved_unmaterialized),
             bytes: inspected.entries.values().map(|e| e.bytes + e.media).sum(),
             media_files: inspected.media_files,
         };
-        private_shards.insert(row.name.clone());
+        private_shards.insert(shard_name.clone());
         all_private_shards.push(state.clone());
-        let is_active = match &active_archive_names {
-            Some(active) => active.contains(&row.name),
-            None => !row.archived,
-        };
-        if is_active {
+        if active_archive_names.contains(&shard_name) {
             open_for_new_shards.push(state);
         }
         if inspected.needs_index_repair {
-            needs_index_repair.insert(row.name.clone());
+            needs_index_repair.insert(shard_name.clone());
         }
-        inspected_storage.insert(row.name.clone(), (inspected.storage, inspected.head));
-        row_by_name.insert(row.name.clone(), row);
+        inspected_storage.insert(shard_name.clone(), (inspected.storage, inspected.head));
+        if let Some(row) = row {
+            row_by_name.insert(shard_name, row);
+        }
     }
 
     let mut picked = chat_rollup::select_quiet_chats(&list.fragments, now_ms(), idle_days, &resolved_only);
@@ -511,7 +531,7 @@ fn run_with_hook<F: FnMut()>(
     // so empty/interim-only chats never stall forward progress past chat 256.
     let mut kinds = BTreeSet::new();
     kinds.insert(Kind::Chat);
-    let mut plan: BTreeMap<String, Vec<Session>> = BTreeMap::new();
+    let mut plan: BTreeMap<String, Vec<(String, Session, bool)>> = BTreeMap::new();
     let mut new_shards_planned: Vec<(String, String, String)> = Vec::new();
     let mut simulated_open = open_for_new_shards.clone();
     let mut simulated_all: BTreeMap<String, ShardState> = all_private_shards.iter().map(|s| (s.name.clone(), s.clone())).collect();
@@ -590,7 +610,7 @@ fn run_with_hook<F: FnMut()>(
         let sess_bytes = new_entry.bytes + new_entry.media;
 
         let est_chunks = chat_rollup::estimate_session_chunks(&sess);
-        let target_key = if let Some((orig_shard, orig_entry)) = existing_info {
+        let (target_key, is_new_placement) = if let Some((orig_shard, orig_entry)) = existing_info {
             let mut cur_state = simulated_all.get(orig_shard).cloned().unwrap_or(ShardState {
                 name: orig_shard.clone(),
                 chunks: CHUNKS_MAX,
@@ -641,7 +661,42 @@ fn run_with_hook<F: FnMut()>(
                 st.chunks = next_chunks;
                 st.bytes = next_bytes;
             }
-            orig_shard.clone()
+            (orig_shard.clone(), false)
+        } else if let Some(placed_shard) = pending_placements.get(&key) {
+            if !private_shards.contains(placed_shard) {
+                problems.push(format!(
+                    "{}: agreed placement shard {placed_shard} is not a private archive; skipping to avoid cross-shard duplicate",
+                    chat.name
+                ));
+                continue;
+            }
+            let cur_state = simulated_all.get(placed_shard).cloned().unwrap_or(ShardState {
+                name: placed_shard.clone(),
+                chunks: CHUNKS_MAX,
+                sessions: session::SESSIONS_MAX,
+                bytes: session::ARCHIVE_MAX_BYTES,
+                media_files: 0,
+            });
+            // This conversation's slot was already counted in `reserved_unmaterialized`
+            // on `placed_shard`, so check hard ceilings without double-counting `sessions`.
+            let next_chunks = cur_state.chunks.saturating_add(est_chunks);
+            if !cur_state.can_fit_update(next_chunks, 0, sess_bytes) {
+                problems.push(format!(
+                    "{}: agreed placement shard {placed_shard} would exceed archive capacity limits; skipping to avoid cross-shard duplicate",
+                    chat.name
+                ));
+                continue;
+            }
+            let next_bytes = cur_state.bytes.saturating_add(sess_bytes);
+            if let Some(slot) = simulated_all.get_mut(placed_shard) {
+                slot.chunks = next_chunks;
+                slot.bytes = next_bytes;
+            }
+            if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *placed_shard) {
+                st.chunks = next_chunks;
+                st.bytes = next_bytes;
+            }
+            (placed_shard.clone(), false)
         } else {
             let choice = chat_rollup::pick_archive_shard_for_new(
                 &simulated_open,
@@ -662,7 +717,7 @@ fn run_with_hook<F: FnMut()>(
                         slot.sessions = slot.sessions.saturating_add(1);
                         slot.bytes = slot.bytes.saturating_add(sess_bytes);
                     }
-                    name
+                    (name, true)
                 }
                 ShardChoice::CreateNew { label, title } => {
                     let placeholder = format!("(would create {label})");
@@ -676,12 +731,12 @@ fn run_with_hook<F: FnMut()>(
                     simulated_open.push(fresh_state.clone());
                     simulated_all.insert(placeholder.clone(), fresh_state);
                     new_shards_planned.push((placeholder.clone(), label, title));
-                    placeholder
+                    (placeholder, true)
                 }
             }
         };
 
-        plan.entry(target_key).or_default().push(sess);
+        plan.entry(target_key).or_default().push((key, sess, is_new_placement));
         chats_converted += 1;
     }
 
@@ -713,33 +768,72 @@ fn run_with_hook<F: FnMut()>(
         });
     }
 
-    // Materialize any newly planned shards under the owner's Principal DO CAS
-    // precondition (`ifOwnedOfKind`). If a concurrent roll-up creates a shard
-    // first (`409 Conflict`), reload and re-plan so both runs converge onto the
-    // single winning shard instead of creating duplicate shards.
+    // Atomically commit ALL planned conversation destinations (both existing
+    // shards and newly created shards) through the owner's Principal DO
+    // (`POST /api/sessions/placement`) conditioned on `placement_state.version`.
+    // Any concurrent placement or shard change returns `409 Conflict`, causing
+    // this run to reload and converge on the single winning destination per
+    // owner and chat before writing to any shard.
     let mut created_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut made = made_any;
-    if !new_shards_planned.is_empty() {
-        on_before_create();
-        for (placeholder, label, title) in new_shards_planned {
-            match create_shard(c, &label, &title, &expected_owned_shards)? {
-                CreateShard::Created(real) => {
-                    expected_owned_shards.push(real.clone());
-                    expected_owned_shards.sort();
-                    created_map.insert(placeholder, real);
-                    made = true;
-                    made_any = true;
-                }
-                CreateShard::Conflict(why) => {
-                    if attempt < PLACEMENT_TRIES {
-                        std::thread::sleep(Duration::from_millis(50 * attempt as u64));
-                        continue 'placement;
-                    }
-                    anyhow::bail!(crate::api::CodedError {
-                        code: crate::api::Code::Conflict,
-                        msg: format!("archive shard creation conflicted after {PLACEMENT_TRIES} attempts: {why}"),
+    let mut made = false;
+    if !plan.is_empty() {
+        on_before_commit();
+        let planned_placeholders: BTreeSet<&str> = new_shards_planned.iter().map(|(p, _, _)| p.as_str()).collect();
+        let mut existing_req: Vec<SessionExistingPlacement> = Vec::new();
+        for (target_key, items) in &plan {
+            if !planned_placeholders.contains(target_key.as_str()) {
+                for (key, _, is_new) in items {
+                    existing_req.push(SessionExistingPlacement {
+                        key: key.clone(),
+                        shard: target_key.clone(),
+                        is_new: *is_new,
                     });
                 }
+            }
+        }
+        let mut create_req: Vec<SessionCreateShard> = Vec::new();
+        let mut create_placeholders: Vec<String> = Vec::new();
+        for (placeholder, label, title) in &new_shards_planned {
+            if let Some(items) = plan.get(placeholder) {
+                let keys: Vec<String> = items.iter().map(|(k, _, _)| k.clone()).collect();
+                if !keys.is_empty() {
+                    create_req.push(SessionCreateShard {
+                        label: label.clone(),
+                        title: title.clone(),
+                        keys,
+                    });
+                    create_placeholders.push(placeholder.clone());
+                }
+            }
+        }
+        let req = SessionPlacementRequest {
+            if_version: placement_state.version,
+            existing: existing_req,
+            create: create_req,
+        };
+        match commit_placement(c, &req)? {
+            PlacementCommit::Applied(applied) => {
+                anyhow::ensure!(
+                    applied.created.len() == create_placeholders.len(),
+                    "placement response returned {} created shard(s) for {} requested",
+                    applied.created.len(),
+                    create_placeholders.len()
+                );
+                for (placeholder, created) in create_placeholders.into_iter().zip(applied.created) {
+                    created_map.insert(placeholder, created.name);
+                    made = true;
+                }
+                on_after_commit();
+            }
+            PlacementCommit::Conflict(why) => {
+                if attempt < PLACEMENT_TRIES {
+                    std::thread::sleep(Duration::from_millis(50 * attempt as u64));
+                    continue 'placement;
+                }
+                anyhow::bail!(crate::api::CodedError {
+                    code: crate::api::Code::Conflict,
+                    msg: format!("session archive placement conflicted after {PLACEMENT_TRIES} attempts: {why}"),
+                });
             }
         }
     }
@@ -754,31 +848,40 @@ fn run_with_hook<F: FnMut()>(
     let mut merged_search = search::Searched::Skipped { why: "no shards synced".into() };
     let mut primary_archive = String::new();
 
-    for (target_key, sessions) in plan {
+    for (target_key, items) in plan {
         let archive = created_map.get(&target_key).cloned().unwrap_or(target_key);
         if primary_archive.is_empty() {
             primary_archive = archive.clone();
         }
         // Re-verify privacy right before writing to an existing archive (closes TOCTOU window).
-        if let Some(row) = row_by_name.get(&archive) {
-            if !is_private_archive(c, row)? {
+        if private_shards.contains(&archive) {
+            let still_priv = match row_by_name.get(&archive) {
+                Some(row) => is_private_archive(c, row)?,
+                None => is_private_archive_by_name(c, &archive)?,
+            };
+            if !still_priv {
                 rejected_shards.insert(archive.clone());
-                problems.push(format!("{archive}: sharing changed before write; aborted writing {} chat(s)", sessions.len()));
+                problems.push(format!("{archive}: sharing changed before write; aborted writing {} chat(s)", items.len()));
                 continue;
             }
         }
         let mut spool = Spool::new(kinds.clone())?;
-        let mut spooled = 0usize;
-        for sess in sessions {
+        let mut spooled_keys = Vec::with_capacity(items.len());
+        for (key, sess, _) in items {
             if spool.add(sess).context("spooling chat for roll-up")? {
-                spooled += 1;
+                spooled_keys.push(key);
             }
         }
         refused.extend(std::mem::take(&mut spool.refused));
-        if spooled == 0 {
+        if spooled_keys.is_empty() {
             continue;
         }
         let written = super::write(c, &archive, &spool)?;
+        let confirmed: Vec<ConfirmedSessionPlacement> = spooled_keys
+            .into_iter()
+            .map(|key| ConfirmedSessionPlacement { key, shard: archive.clone() })
+            .collect();
+        confirm_placement(c, confirmed);
         written_shards.insert(archive.clone());
         total_added += written.added;
         total_updated += written.updated;
@@ -951,7 +1054,9 @@ mod tests {
         chats: BTreeMap<String, Vec<Value>>,
         search_chunks: BTreeMap<String, u64>,
         created_seq: usize,
-        in_flight_sessions_create: bool,
+        placement_version: i64,
+        placements: BTreeMap<String, String>,
+        in_flight_placement: bool,
         create_delay_ms: u64,
     }
 
@@ -978,7 +1083,9 @@ mod tests {
                 chats: BTreeMap::new(),
                 search_chunks: BTreeMap::new(),
                 created_seq: 0,
-                in_flight_sessions_create: false,
+                placement_version: 0,
+                placements: BTreeMap::new(),
+                in_flight_placement: false,
                 create_delay_ms: 0,
             }));
             let st = Arc::clone(&state);
@@ -1006,6 +1113,35 @@ mod tests {
                 "archived": archived
             }));
             s.search_chunks.insert(name.to_string(), chunks);
+        }
+
+        fn add_brain_with_archived(&self, name: &str, title: &str, archived: bool) {
+            let mut s = self.state.lock().unwrap();
+            s.fragments.push(json!({
+                "name": name,
+                "role": "owner",
+                "owned": true,
+                "kind": "brain",
+                "title": title,
+                "onlyYou": true,
+                "archived": archived
+            }));
+        }
+
+        fn set_archived(&self, name: &str, archived: bool) {
+            let mut s = self.state.lock().unwrap();
+            let mut bumped = false;
+            for f in &mut s.fragments {
+                if f["name"] == name {
+                    f["archived"] = json!(archived);
+                    if f["kind"] == "sessions" && f["role"] == "owner" {
+                        bumped = true;
+                    }
+                }
+            }
+            if bumped {
+                s.placement_version += 1;
+            }
         }
 
         fn set_chat(&self, name: &str, title: &str, preview_at: i64, records: Vec<Value>) {
@@ -1068,26 +1204,16 @@ mod tests {
 
     fn handle(state: &Arc<Mutex<HostState>>, http: &reqwest::blocking::Client, req: &Request) -> Response {
         if req.method == "GET" && req.path == "/api/fragments" {
-            let active_only = match req.query.get("archived").map(String::as_str) {
-                None => false,
-                Some("false") => true,
-                Some(_) => {
-                    return Response::json(
-                        400,
-                        &json!({ "error": "invalid_request", "message": "archived must be false when named: ?archived=false" }),
-                    );
-                }
-            };
             let acting_for_owner = req.query.get("for").map(String::as_str) == Some(OWNER);
             let s = state.lock().unwrap();
             let fragments: Vec<Value> = s
                 .fragments
                 .iter()
-                .filter(|f| !active_only || !f["archived"].as_bool().unwrap_or(false))
                 .map(|f| {
                     if acting_for_owner {
                         // Mirror `cell/src/lib.rs::reachable`: personal list flags
-                        // are stripped (`archived: false`, `previewAt: null`, etc.).
+                        // are stripped (`archived: false`, `previewAt: null`, etc.),
+                        // and `?archived=` is never supported or honored.
                         let mut row = f.clone();
                         let obj = row.as_object_mut().unwrap();
                         obj.insert("role".into(), json!("editor"));
@@ -1104,72 +1230,136 @@ mod tests {
                 .collect();
             return Response::json(200, &json!({ "fragments": fragments }));
         }
-        if req.method == "POST" && req.path == "/api/fragments" {
-            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-            let label = body["label"].as_str().unwrap_or("sessions");
-            let title = body["title"].as_str().unwrap_or("Session Archive");
-            let expected_guard: Option<BTreeSet<String>> = body
-                .get("ifOwnedOfKind")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+        if req.method == "GET" && req.path == "/api/sessions/placement" {
+            let s = state.lock().unwrap();
+            let mut shards: Vec<Value> = s
+                .fragments
+                .iter()
+                .filter(|f| f["kind"] == "sessions" && f["role"] == "owner")
+                .map(|f| {
+                    json!({
+                        "name": f["name"],
+                        "active": !f["archived"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect();
+            shards.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            return Response::json(
+                200,
+                &json!({
+                    "version": s.placement_version,
+                    "shards": shards,
+                    "placements": s.placements,
+                }),
+            );
+        }
+        if req.method == "POST" && req.path == "/api/sessions/placement" {
+            let ask: SessionPlacementRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return Response::json(400, &json!({ "error": "invalid_request", "message": e.to_string() })),
+            };
             let delay_ms = {
                 let mut s = state.lock().unwrap();
-                if let Some(expected) = expected_guard {
-                    if s.in_flight_sessions_create {
-                        return Response::json(
-                            409,
-                            &json!({ "error": "conflict", "message": "another session archive shard creation is already in flight for this owner; reload and retry" }),
-                        );
-                    }
-                    let current: BTreeSet<String> = s
-                        .fragments
-                        .iter()
-                        .filter(|f| f["kind"] == "sessions")
-                        .filter_map(|f| f["name"].as_str().map(str::to_string))
-                        .collect();
-                    if current != expected {
-                        return Response::json(
-                            409,
-                            &json!({ "error": "conflict", "message": "owned session archive shards changed since inspection; reload and retry" }),
-                        );
-                    }
-                    s.in_flight_sessions_create = true;
+                if s.in_flight_placement {
+                    return Response::json(
+                        409,
+                        &json!({ "error": "conflict", "message": "another session archive placement is already in flight for this owner; reload and retry" }),
+                    );
                 }
+                if ask.if_version != s.placement_version {
+                    return Response::json(
+                        409,
+                        &json!({ "error": "conflict", "message": "session archive placement changed since inspection; reload and retry" }),
+                    );
+                }
+                let owned: BTreeMap<String, bool> = s
+                    .fragments
+                    .iter()
+                    .filter(|f| f["kind"] == "sessions" && f["role"] == "owner")
+                    .filter_map(|f| Some((f["name"].as_str()?.to_string(), !f["archived"].as_bool().unwrap_or(false))))
+                    .collect();
+                for e in &ask.existing {
+                    let Some(&active) = owned.get(&e.shard) else {
+                        return Response::json(409, &json!({ "error": "conflict", "message": "target shard not owned" }));
+                    };
+                    if let Some(prev) = s.placements.get(&e.key) {
+                        if prev != &e.shard {
+                            return Response::json(409, &json!({ "error": "conflict", "message": "conversation already placed on another shard" }));
+                        }
+                    } else if e.is_new && !active {
+                        return Response::json(409, &json!({ "error": "conflict", "message": "target shard is archived" }));
+                    }
+                }
+                for c in &ask.create {
+                    for k in &c.keys {
+                        if s.placements.contains_key(k) {
+                            return Response::json(409, &json!({ "error": "conflict", "message": "conversation already placed on a shard" }));
+                        }
+                    }
+                }
+                if ask.create.is_empty() {
+                    for e in &ask.existing {
+                        s.placements.insert(e.key.clone(), e.shard.clone());
+                    }
+                    s.placement_version += 1;
+                    return Response::json(
+                        200,
+                        &json!({ "version": s.placement_version, "created": [] }),
+                    );
+                }
+                s.in_flight_placement = true;
                 s.create_delay_ms
             };
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
             let mut s = state.lock().unwrap();
-            s.created_seq += 1;
-            let suffix = format!("s{:03}", s.created_seq);
-            let name = format!("{label}--{suffix}");
-            s.cs.seed_repo(&name, &[("fragment.json", br#"{"template":"sessions"}"#)]);
-            s.cs.enable_search(&name);
-            s.fragments.push(json!({
-                "name": name,
-                "role": "owner",
-                "owned": true,
-                "kind": "sessions",
-                "title": title,
-                "onlyYou": true,
-                "archived": false
-            }));
-            s.search_chunks.insert(name.clone(), 0);
-            s.in_flight_sessions_create = false;
+            let mut created = Vec::new();
+            for spec in ask.create {
+                s.created_seq += 1;
+                let suffix = format!("s{:03}", s.created_seq);
+                let name = format!("{}--{suffix}", spec.label);
+                s.cs.seed_repo(&name, &[("fragment.json", br#"{"template":"sessions"}"#)]);
+                s.cs.enable_search(&name);
+                s.fragments.push(json!({
+                    "name": name,
+                    "role": "owner",
+                    "owned": true,
+                    "kind": "sessions",
+                    "title": spec.title,
+                    "onlyYou": true,
+                    "archived": false
+                }));
+                s.search_chunks.insert(name.clone(), 0);
+                for k in spec.keys {
+                    s.placements.insert(k, name.clone());
+                }
+                created.push(json!({ "label": spec.label, "name": name }));
+            }
+            for e in ask.existing {
+                s.placements.insert(e.key, e.shard);
+            }
+            s.placement_version += 1;
+            s.in_flight_placement = false;
             return Response::json(
                 200,
-                &json!({
-                    "name": name,
-                    "npub": "npub1frag",
-                    "owner": OWNER,
-                    "visibility": "members",
-                    "viewToken": "vt",
-                    "inboxToken": "it",
-                    "repo": format!("repo-{name}"),
-                    "canonical": format!("http://127.0.0.1/{name}")
-                }),
+                &json!({ "version": s.placement_version, "created": created }),
             );
+        }
+        if req.method == "POST" && req.path == "/api/sessions/placement/confirm" {
+            let ask: SessionPlacementConfirm = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return Response::json(400, &json!({ "error": "invalid_request", "message": e.to_string() })),
+            };
+            let mut s = state.lock().unwrap();
+            let mut cleared = 0u64;
+            for item in ask.confirmed {
+                if s.placements.get(&item.key).is_some_and(|sh| sh == &item.shard) {
+                    s.placements.remove(&item.key);
+                    cleared += 1;
+                }
+            }
+            return Response::json(200, &json!({ "cleared": cleared }));
         }
         if let Some(rest) = req.path.strip_prefix("/api/f/") {
             if let Some((name, tail)) = rest.split_once('/') {
@@ -1672,5 +1862,212 @@ mod tests {
         assert!(host.cs.file_at(new_shard, "main", &existing_path).is_none());
         assert!(host.cs.file_at(archived_shard, "main", &new_path).is_none());
         assert!(host.cs.file_at(new_shard, "main", &new_path).is_some());
+    }
+
+    /// Blocker 1 regression (Alex's exact mixed-batch repro):
+    /// With room for 1 more chat in `shard1` (`SESSIONS_MAX - 1`), Run 1 covering
+    /// `[A, B]` plans `A -> shard1` and `B -> new shard2`. Right before Run 1's
+    /// placement commit, Run 2 covering `[B]` writes `B` into `shard1`.
+    /// Both runs must succeed and agree on ONE destination per chat:
+    /// exactly 1 shard holds B (`shard1`) and exactly 1 shard holds A (`shard2`).
+    #[test]
+    fn concurrent_rollup_mixed_batch_vs_existing_shard_converges_without_duplicates() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", (session::SESSIONS_MAX - 1) as u64);
+        seed_indexed_sessions(&host.cs, shard1, session::SESSIONS_MAX - 1, 0);
+
+        let chat_a = "mix-a--1111";
+        let chat_b = "mix-b--2222";
+        host.set_chat(chat_a, "Mix A", 1_700_000_000_000, vec![chat_rec(1, 1_700_000_000_000, "person", "Chat A body")]);
+        host.set_chat(chat_b, "Mix B", 1_700_000_010_000, vec![chat_rec(1, 1_700_000_010_000, "person", "Chat B body")]);
+
+        let run1_client = host.client();
+        let run2_client = host.agent_client();
+        let mut ran_run2 = false;
+        let mut r2_result: Option<RolledUp> = None;
+
+        let r1 = run_with_hook(
+            &run1_client,
+            0,
+            vec![chat_a.into(), chat_b.into()],
+            chat_rollup::CHUNKS_SPLIT_DEFAULT,
+            false,
+            &mut || {
+                if !ran_run2 {
+                    ran_run2 = true;
+                    let r2 = run(&run2_client, 0, vec![chat_b.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+                        .expect("overlapping single-chat run succeeds");
+                    r2_result = Some(r2);
+                }
+            },
+        )
+        .expect("mixed-batch run succeeds after placement conflict retry");
+
+        let r2 = r2_result.expect("run2 executed inside hook");
+        assert!(ran_run2);
+        assert!(r1.problems.is_empty(), "r1 problems: {:?}", r1.problems);
+        assert!(r2.problems.is_empty(), "r2 problems: {:?}", r2.problems);
+        assert!(!r2.made, "run2 writes B into existing shard1");
+        assert!(r1.made, "run1 creates shard2 for A after reloading");
+
+        let shards = host.owned_session_shards();
+        assert_eq!(shards.len(), 2, "must have shard1 + exactly one shard2, got {:?}", shards);
+        let shard2 = shards.iter().find(|s| s.as_str() != shard1).expect("shard2 exists");
+
+        let path_a = session::session_path(&session::key(chat_rollup::ORIGIN, chat_a).unwrap());
+        let path_b = session::session_path(&session::key(chat_rollup::ORIGIN, chat_b).unwrap());
+        let holders_a: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path_a).is_some()).collect();
+        let holders_b: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path_b).is_some()).collect();
+        assert_eq!(holders_a, vec![shard2], "exactly one shard (shard2) must hold A, got {:?}", holders_a);
+        assert_eq!(holders_b, vec![&shard1.to_string()], "exactly one shard (shard1) must hold B, got {:?}", holders_b);
+    }
+
+    /// Blocker 1 reverse mixed-batch race:
+    /// Run 2 (`[B]`) inspects `shard1` (room for 1 chat) and plans `B -> shard1`,
+    /// pausing right before placement commit. Meanwhile Run 1 (`[A, B]`) commits
+    /// `A -> shard1` and `B -> new shard2` and writes both. When Run 2 resumes,
+    /// its placement commit conflicts and retries, discovering `B` already on
+    /// `shard2` instead of writing a duplicate `B` onto `shard1`.
+    #[test]
+    fn concurrent_rollup_existing_writer_vs_mixed_batch_converges_without_duplicates() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", (session::SESSIONS_MAX - 1) as u64);
+        seed_indexed_sessions(&host.cs, shard1, session::SESSIONS_MAX - 1, 0);
+
+        let chat_a = "rev-a--1111";
+        let chat_b = "rev-b--2222";
+        host.set_chat(chat_a, "Rev A", 1_700_000_000_000, vec![chat_rec(1, 1_700_000_000_000, "person", "Reverse A")]);
+        host.set_chat(chat_b, "Rev B", 1_700_000_010_000, vec![chat_rec(1, 1_700_000_010_000, "person", "Reverse B")]);
+
+        let run1_client = host.client();
+        let run2_client = host.agent_client();
+        let mut ran_run1 = false;
+        let mut r1_result: Option<RolledUp> = None;
+
+        let r2 = run_with_hook(
+            &run2_client,
+            0,
+            vec![chat_b.into()],
+            chat_rollup::CHUNKS_SPLIT_DEFAULT,
+            false,
+            &mut || {
+                if !ran_run1 {
+                    ran_run1 = true;
+                    let r1 = run(&run1_client, 0, vec![chat_a.into(), chat_b.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+                        .expect("mixed-batch run succeeds");
+                    r1_result = Some(r1);
+                }
+            },
+        )
+        .expect("single-chat run succeeds after conflict retry");
+
+        let r1 = r1_result.expect("run1 executed inside hook");
+        assert!(r1.problems.is_empty(), "r1 problems: {:?}", r1.problems);
+        assert!(r2.problems.is_empty(), "r2 problems: {:?}", r2.problems);
+        assert!(r1.made);
+        assert!(!r2.made);
+
+        let shards = host.owned_session_shards();
+        assert_eq!(shards.len(), 2, "must have shard1 + exactly one shard2, got {:?}", shards);
+        let shard2 = shards.iter().find(|s| s.as_str() != shard1).expect("shard2 exists");
+
+        let path_a = session::session_path(&session::key(chat_rollup::ORIGIN, chat_a).unwrap());
+        let path_b = session::session_path(&session::key(chat_rollup::ORIGIN, chat_b).unwrap());
+        let holders_a: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path_a).is_some()).collect();
+        let holders_b: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path_b).is_some()).collect();
+        assert_eq!(holders_a, vec![&shard1.to_string()], "exactly one shard (shard1) must hold A, got {:?}", holders_a);
+        assert_eq!(holders_b, vec![shard2], "exactly one shard (shard2) must hold B, got {:?}", holders_b);
+    }
+
+    /// Mid-write overlap: Run 2 commits placement `B -> shard1` (`SESSIONS_MAX - 1`),
+    /// then PAUSES BEFORE writing `B` to `CodeStorage`. While `B` is still only a
+    /// pending placement (not yet in git), Run 1 (`[A, B]`) inspects, honors the
+    /// pending placement (`B -> shard1`) and its reserved session slot (`shard1` full),
+    /// routes `A -> new shard2`, and both runs complete with zero duplicates.
+    #[test]
+    fn concurrent_rollup_mid_write_pending_placement_prevents_duplication() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", (session::SESSIONS_MAX - 1) as u64);
+        seed_indexed_sessions(&host.cs, shard1, session::SESSIONS_MAX - 1, 0);
+
+        let chat_a = "mid-a--1111";
+        let chat_b = "mid-b--2222";
+        host.set_chat(chat_a, "Mid A", 1_700_000_000_000, vec![chat_rec(1, 1_700_000_000_000, "person", "Mid write A")]);
+        host.set_chat(chat_b, "Mid B", 1_700_000_010_000, vec![chat_rec(1, 1_700_000_010_000, "person", "Mid write B")]);
+
+        let run1_client = host.client();
+        let run2_client = host.agent_client();
+        let mut ran_run1 = false;
+        let mut r1_result: Option<RolledUp> = None;
+
+        // Run 2 commits placement `B -> shard1`, then before Run 2 writes `B`
+        // to CodeStorage, Run 1 runs end-to-end covering `[A, B]`.
+        let r2 = run_with_hooks(
+            &run2_client,
+            0,
+            vec![chat_b.into()],
+            chat_rollup::CHUNKS_SPLIT_DEFAULT,
+            false,
+            &mut || {},
+            &mut || {
+                if !ran_run1 {
+                    ran_run1 = true;
+                    let r1 = run(&run1_client, 0, vec![chat_a.into(), chat_b.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+                        .expect("overlapping mixed-batch run succeeds while B write is in flight");
+                    r1_result = Some(r1);
+                }
+            },
+        )
+        .expect("paused single-chat run finishes cleanly via CodeStorage CAS");
+
+        let r1 = r1_result.expect("run1 executed while run2 write was pending");
+        assert!(r1.problems.is_empty(), "r1 problems: {:?}", r1.problems);
+        assert!(r2.problems.is_empty(), "r2 problems: {:?}", r2.problems);
+
+        let shards = host.owned_session_shards();
+        assert_eq!(shards.len(), 2, "must have shard1 + exactly one shard2, got {:?}", shards);
+        let shard2 = shards.iter().find(|s| s.as_str() != shard1).expect("shard2 exists");
+
+        let path_a = session::session_path(&session::key(chat_rollup::ORIGIN, chat_a).unwrap());
+        let path_b = session::session_path(&session::key(chat_rollup::ORIGIN, chat_b).unwrap());
+        let holders_a: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path_a).is_some()).collect();
+        let holders_b: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path_b).is_some()).collect();
+        assert_eq!(holders_a, vec![shard2], "exactly one shard (shard2) must hold A, got {:?}", holders_a);
+        assert_eq!(holders_b, vec![&shard1.to_string()], "exactly one shard (shard1) must hold B, got {:?}", holders_b);
+    }
+
+    /// Blocker 2 regression: archiving unrelated fragments (chats, brains) must
+    /// remain completely invisible to an agent acting `for=<owner>` across both
+    /// `GET /api/fragments` and `GET /api/sessions/placement` (even `version`
+    /// stays unchanged).
+    #[test]
+    fn archiving_unrelated_fragments_remains_invisible_to_agent() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        let chat = "private-chat--8888";
+        let brain = "notes-brain--9999";
+        host.add_archive(shard1, "Session Archive", 1);
+        host.set_chat(chat, "Private chat", 1_700_000_000_000, vec![chat_rec(1, 1_700_000_000_000, "person", "Secret")]);
+        host.add_brain_with_archived(brain, "My Brain", false);
+
+        let agent = host.agent_client();
+        let frags_before: Value = agent.call_as(agent.get("/api/fragments").unwrap()).unwrap();
+        let place_before: SessionPlacementState = agent.call_as(agent.get("/api/sessions/placement").unwrap()).unwrap();
+
+        // Owner archives both the unrelated chat and the unrelated brain.
+        host.set_archived(chat, true);
+        host.set_archived(brain, true);
+
+        let frags_after: Value = agent.call_as(agent.get("/api/fragments").unwrap()).unwrap();
+        let place_after: SessionPlacementState = agent.call_as(agent.get("/api/sessions/placement").unwrap()).unwrap();
+
+        assert_eq!(frags_before, frags_after, "agent's GET /api/fragments must not change when owner archives unrelated fragments");
+        assert_eq!(place_before, place_after, "agent's GET /api/sessions/placement must not change when owner archives unrelated fragments");
+        assert_eq!(place_after.shards.len(), 1);
+        assert_eq!(place_after.shards[0].name, shard1);
+        assert!(place_after.shards[0].active);
     }
 }

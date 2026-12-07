@@ -21,8 +21,7 @@ use crate::notice::NoticeList;
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
     Archived, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, PostsHeld, PostsHeldAsk, Pinned, PostRecord, Posted, PutDraft, SearchAnswer, Seen,
-    SetArchived,
-    SetDock, SetMicrophone, Microphone, SetPinned,
+    SessionPlacementApplied, SessionPlacementConfirm, SessionPlacementConfirmed, SessionPlacementRequest, SessionPlacementState, SetArchived, SetDock, SetMicrophone, Microphone, SetPinned,
 };
 use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
 
@@ -205,24 +204,66 @@ pub const ROUTES: &[Route] = &[
         path: "/api/fragments",
         summary: "The signer's fragments, a row each.",
         auth: SIGNED,
-        params: &[
-            Param {
-                name: "for",
-                at: ParamAt::Query,
-                required: false,
-                schema: shape::<String>,
-                doc: "An agent's: the identity it acts for. The rows are the fragments that identity holds a role on where the agent or its owner is a member, each with the role the agent acts with there, `owned` on that identity's own, and no `listed`.",
-            },
-            Param {
-                name: "archived",
-                at: ParamAt::Query,
-                required: false,
-                schema: shape::<String>,
-                doc: "Pass `false` to exclude archived fragments server-side.",
-            },
-        ],
+        params: &[Param {
+            name: "for",
+            at: ParamAt::Query,
+            required: false,
+            schema: shape::<String>,
+            doc: "An agent's: the identity it acts for. The rows are the fragments that identity holds a role on where the agent or its owner is a member, each with the role the agent acts with there, `owned` on that identity's own, and no `listed`.",
+        }],
         request: None,
         answer: Answer::Json(ty::<FragmentList>()),
+        errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
+    },
+    Route {
+        operation: "sessions.placement",
+        method: Method::Get,
+        path: "/api/sessions/placement",
+        summary: "Owned Session Archive shard eligibility and pending roll-up placements.",
+        auth: SIGNED,
+        params: &[Param {
+            name: "for",
+            at: ParamAt::Query,
+            required: false,
+            schema: shape::<String>,
+            doc: "An agent's: its own owner's identity. Agents must act for their owner; never exposes archived state for any other fragment kind.",
+        }],
+        request: None,
+        answer: Answer::Json(ty::<SessionPlacementState>()),
+        errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
+    },
+    Route {
+        operation: "sessions.place",
+        method: Method::Post,
+        path: "/api/sessions/placement",
+        summary: "Atomically agree on Session Archive destination shards and create any needed new shards.",
+        auth: SIGNED,
+        params: &[Param {
+            name: "for",
+            at: ParamAt::Query,
+            required: false,
+            schema: shape::<String>,
+            doc: "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+        }],
+        request: Some(Body::Json(ty::<SessionPlacementRequest>())),
+        answer: Answer::Json(ty::<SessionPlacementApplied>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, Conflict, RateLimited, RegistryUnavailable],
+    },
+    Route {
+        operation: "sessions.confirm",
+        method: Method::Post,
+        path: "/api/sessions/placement/confirm",
+        summary: "Confirm conversations durably written to their placed Session Archive shards.",
+        auth: SIGNED,
+        params: &[Param {
+            name: "for",
+            at: ParamAt::Query,
+            required: false,
+            schema: shape::<String>,
+            doc: "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+        }],
+        request: Some(Body::Json(ty::<SessionPlacementConfirm>())),
+        answer: Answer::Json(ty::<SessionPlacementConfirmed>()),
         errors: &[Unauthenticated, Forbidden, InvalidRequest, RegistryUnavailable],
     },
     Route {

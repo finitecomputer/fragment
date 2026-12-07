@@ -1134,17 +1134,6 @@ pub struct CreateFragment {
     /// as it is with a connector's template, and nothing is made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// Optional compare-and-swap precondition on the maker's currently owned
-    /// fragments of the created template's kind (supported with
-    /// `template: "sessions"`): full fragment names the caller observed before
-    /// planning this create.
-    ///
-    /// When present, the platform serializes guarded creates for this owner
-    /// through their `Principal` Durable Object and returns `409 Conflict` if
-    /// another guarded create is in flight or the owner's owned fragments of
-    /// that kind no longer match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub if_owned_of_kind: Option<Vec<String>>,
 }
 
 /// The answer to a create.
@@ -2829,6 +2818,110 @@ fn write_canonical(v: &Value, out: &mut String) {
         }
         scalar => out.push_str(&scalar.to_string()),
     }
+}
+
+/// One owned Session Archive (`kind = "sessions"`) shard and whether the owner
+/// considers it active (`!archived`) for receiving brand-new rolled-up chats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveShard {
+    pub name: String,
+    pub active: bool,
+}
+
+/// `GET /api/sessions/placement`: authoritative placement state for the owner's
+/// personal Session Archive (`kind = "sessions"`) shards alone. Never includes
+/// or exposes archived state for any chat, brain, app, or non-owned fragment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPlacementState {
+    /// Monotonic placement version for optimistic concurrency on `POST /api/sessions/placement`.
+    pub version: i64,
+    /// Owned `kind = "sessions"` shards and whether each is active (not archived).
+    pub shards: Vec<SessionArchiveShard>,
+    /// Agreed pending `(session_key -> shard_name)` destinations for in-flight roll-ups.
+    pub placements: std::collections::BTreeMap<String, String>,
+}
+
+/// One conversation routed to an existing owned Session Archive shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionExistingPlacement {
+    pub key: String,
+    pub shard: String,
+    /// `true` when placing a new conversation not already stored on `shard`
+    /// (requires `shard` to be active / unarchived); `false` for in-place
+    /// updates or already-placed conversations.
+    pub is_new: bool,
+}
+
+/// One new owned Session Archive shard to create atomically with its placed keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCreateShard {
+    pub label: String,
+    pub title: String,
+    pub keys: Vec<String>,
+}
+
+/// `POST /api/sessions/placement`: atomically validates `ifVersion`, creates
+/// any requested new `sessions` shards, and records agreed `(key -> shard)`
+/// destinations through the owner's `Principal` Durable Object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionPlacementRequest {
+    pub if_version: i64,
+    pub existing: Vec<SessionExistingPlacement>,
+    pub create: Vec<SessionCreateShard>,
+}
+
+/// One Session Archive shard created by `POST /api/sessions/placement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedSessionShard {
+    pub label: String,
+    pub name: String,
+}
+
+/// Answer to `POST /api/sessions/placement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPlacementApplied {
+    pub version: i64,
+    pub created: Vec<CreatedSessionShard>,
+}
+
+/// One `(key, shard)` pair confirmed committed to `shard`'s `CodeStorage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfirmedSessionPlacement {
+    pub key: String,
+    pub shard: String,
+}
+
+/// `POST /api/sessions/placement/confirm`: clears pending placement rows whose
+/// conversations have been durably committed to their destination shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionPlacementConfirm {
+    pub confirmed: Vec<ConfirmedSessionPlacement>,
+}
+
+/// Answer to `POST /api/sessions/placement/confirm`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPlacementConfirmed {
+    pub cleared: u64,
 }
 
 pub mod computer;

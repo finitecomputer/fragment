@@ -36,9 +36,8 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 - Credentials: NIP-98, the shell's session
 - Query `for` (`string`, optional): An agent's: the identity it acts for. The rows are the fragments that identity holds a role on where the agent or its owner is a member, each with the role the agent acts with there, `owned` on that identity's own, and no `listed`.
-- Query `archived` (`string`, optional): Pass `false` to exclude archived fragments server-side.
 - Answer: [`FragmentList`](#fragmentlist)
-- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
 #### `fragments.microphone`
 
@@ -540,6 +539,15 @@ out, open. What a command asks. Open (`x-fragment-open`, docs/wire): the mover l
 
 Values: `stop_and_stage`, `retire`, `restart`.
 
+### `ConfirmedSessionPlacement`
+
+in, closed. One `(key, shard)` pair confirmed committed to `shard`'s `CodeStorage`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `key` | `string` | required |  |
+| `shard` | `string` | required |  |
+
 ### `Counts`
 
 out. 
@@ -549,6 +557,15 @@ out.
 | `events` | `integer` | required | Records of its `events` channel. |
 | `files` | `integer` | required | Files at main. |
 | `members` | `integer` | required | Its members. |
+
+### `CreatedSessionShard`
+
+out. One Session Archive shard created by `POST /api/sessions/placement`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `label` | `string` | required |  |
+| `name` | `string` | required |  |
 
 ### `Docked`
 
@@ -1381,6 +1398,80 @@ out. `PUT /api/fragments/{name}/seen`'s answer: the signer has seen the fragment
 | --- | --- | --- | --- |
 | `name` | `string` | required |  |
 | `unread` | `integer` | required | Always 0: none of its messages is unread now. |
+
+### `SessionArchiveShard`
+
+out. One owned Session Archive (`kind = "sessions"`) shard and whether the owner considers it active (`!archived`) for receiving brand-new rolled-up chats.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `active` | `boolean` | required |  |
+| `name` | `string` | required |  |
+
+### `SessionCreateShard`
+
+in, closed. One new owned Session Archive shard to create atomically with its placed keys.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `keys` | `array` of `string` | required |  |
+| `label` | `string` | required |  |
+| `title` | `string` | required |  |
+
+### `SessionExistingPlacement`
+
+in, closed. One conversation routed to an existing owned Session Archive shard.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `isNew` | `boolean` | required | `true` when placing a new conversation not already stored on `shard` (requires `shard` to be active / unarchived); `false` for in-place updates or already-placed conversations. |
+| `key` | `string` | required |  |
+| `shard` | `string` | required |  |
+
+### `SessionPlacementApplied`
+
+out. Answer to `POST /api/sessions/placement`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `created` | `array` of [`CreatedSessionShard`](#createdsessionshard) | required |  |
+| `version` | `integer` | required |  |
+
+### `SessionPlacementConfirm`
+
+in, closed. `POST /api/sessions/placement/confirm`: clears pending placement rows whose conversations have been durably committed to their destination shard.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `confirmed` | `array` of [`ConfirmedSessionPlacement`](#confirmedsessionplacement) | required |  |
+
+### `SessionPlacementConfirmed`
+
+out. Answer to `POST /api/sessions/placement/confirm`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `cleared` | `integer` | required |  |
+
+### `SessionPlacementRequest`
+
+in, closed. `POST /api/sessions/placement`: atomically validates `ifVersion`, creates any requested new `sessions` shards, and records agreed `(key -> shard)` destinations through the owner's `Principal` Durable Object.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `create` | `array` of [`SessionCreateShard`](#sessioncreateshard) | required |  |
+| `existing` | `array` of [`SessionExistingPlacement`](#sessionexistingplacement) | required |  |
+| `ifVersion` | `integer` | required |  |
+
+### `SessionPlacementState`
+
+out. `GET /api/sessions/placement`: authoritative placement state for the owner's personal Session Archive (`kind = "sessions"`) shards alone. Never includes or exposes archived state for any chat, brain, app, or non-owned fragment.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `placements` | `map` of `string` | required | Agreed pending `(session_key -> shard_name)` destinations for in-flight roll-ups. |
+| `shards` | `array` of [`SessionArchiveShard`](#sessionarchiveshard) | required | Owned `kind = "sessions"` shards and whether each is active (not archived). |
+| `version` | `integer` | required | Monotonic placement version for optimistic concurrency on `POST /api/sessions/placement`. |
 
 ### `SetArchived`
 

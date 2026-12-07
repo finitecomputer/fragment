@@ -310,73 +310,206 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "r1": r1, "r2": r2, "r3": r3, "across": across_shards.body, "kept": still_kept.body, "secret": no_secret.body, "agent": agent_archive.body }),
     );
 
-    // ---- authoritative archived-shard eligibility (`?archived=false`) for owner agents + `ifOwnedOfKind` CAS on shard creation
+    // ---- Blocker 2 & Blocker 1: owner-scoped Session Archive placement (`/api/sessions/placement`)
+    // 1. Archiving an unrelated fragment (a chat or Brain) MUST remain completely invisible to the agent
+    //    across both `GET /api/fragments?for=<owner>` (even with `?archived=false`) and
+    //    `GET /api/sessions/placement?for=<owner>` (even its `version` stays unchanged).
+    // 2. Archiving an owned `sessions` shard marks only that owned shard `active: false` in
+    //    `GET /api/sessions/placement?for=<owner>` (preventing new chats from landing there while
+    //    allowing in-place updates).
+    // 3. `POST /api/sessions/placement` enforces `ifVersion`, rejects new chats onto archived shards,
+    //    rejects conflicting placements for the same key, atomically creates new shards, and
+    //    `POST /api/sessions/placement/confirm` clears pending placements once committed.
+    // 4. Bare agents without `?for=<owner>` and agents acting for another person are refused (403).
+    let cli_brain = s.named(api, &cli, "private-brain")?;
+    let made_brain = api.create_with(&cli, json!({ "name": cli_brain, "template": "brain", "title": "Private Notes" }))?;
+    anyhow::ensure!(made_brain.status == 200, "making cli brain failed: {made_brain}");
+    s.owned(&made_brain.body, &cli);
+
+    let agent_frags_before = api.signed(&cli_agent, "GET", &format!("/api/fragments?for={cli_id}"), None)?;
+    let agent_place_before = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
+
+    // Archive unrelated fragments (a chat and a Brain) as cli.
+    let arch_chat2 = api.signed(&cli, "PUT", &format!("/api/fragments/{chat2}/archived"), Some(&json!({ "archived": true })))?;
+    let arch_brain = api.signed(&cli, "PUT", &format!("/api/fragments/{cli_brain}/archived"), Some(&json!({ "archived": true })))?;
+    anyhow::ensure!(arch_chat2.status == 200 && arch_brain.status == 200, "archiving unrelated fragments failed");
+
+    let agent_frags_after = api.signed(&cli_agent, "GET", &format!("/api/fragments?for={cli_id}"), None)?;
+    let agent_frags_with_q = api.signed(&cli_agent, "GET", &format!("/api/fragments?for={cli_id}&archived=false"), None)?;
+    let agent_place_after_unrelated = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
+    let placement_shard_names = |body: &Value| -> Vec<String> {
+        body["shards"].as_array().into_iter().flatten().filter_map(|sh| sh["name"].as_str().map(str::to_string)).collect()
+    };
+    let unrelated_names = placement_shard_names(&agent_place_after_unrelated.body);
+    s.ok(
+        "archiving unrelated fragments (chat, brain) stays completely invisible to the owner's agent across both GET /api/fragments (with or without ?archived=false) and GET /api/sessions/placement",
+        agent_frags_before.status == 200
+            && agent_frags_after.status == 200
+            && agent_frags_with_q.status == 200
+            && agent_frags_before.body == agent_frags_after.body
+            && agent_frags_before.body == agent_frags_with_q.body
+            && agent_place_before.status == 200
+            && agent_place_after_unrelated.status == 200
+            && agent_place_before.body == agent_place_after_unrelated.body
+            && !unrelated_names.contains(&chat2)
+            && !unrelated_names.contains(&cli_brain)
+            && unrelated_names.contains(&shard1)
+            && unrelated_names.contains(&shard2),
+        json!({
+            "placeBefore": agent_place_before.body,
+            "placeAfterUnrelated": agent_place_after_unrelated.body,
+        }),
+    );
+
+    // Now archive owned Session Archive `shard1` and verify ONLY `shard1` becomes `active: false`
+    // in `/api/sessions/placement` while `GET /api/fragments?for=<cli>` still hides `archived`.
     let arch_shard1 = api.signed(&cli, "PUT", &format!("/api/fragments/{shard1}/archived"), Some(&json!({ "archived": true })))?;
     anyhow::ensure!(arch_shard1.status == 200, "archiving {shard1}: {arch_shard1}");
     let agent_all = api.signed(&cli_agent, "GET", &format!("/api/fragments?for={cli_id}"), None)?;
-    let agent_active = api.signed(&cli_agent, "GET", &format!("/api/fragments?for={cli_id}&archived=false"), None)?;
-    let agent_bad_q = api.signed(&cli_agent, "GET", &format!("/api/fragments?for={cli_id}&archived=true"), None)?;
-    let list_names = |body: &Value| -> Vec<String> {
-        body["fragments"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(str::to_string)).collect()
+    let agent_place = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
+    let shard_active = |body: &Value, name: &str| -> Option<bool> {
+        body["shards"].as_array()?.iter().find(|sh| sh["name"] == name)?.get("active")?.as_bool()
     };
-    let all_names = list_names(&agent_all.body);
-    let active_names = list_names(&agent_active.body);
     let shard1_row_archived_hidden = agent_all.body["fragments"]
         .as_array()
         .and_then(|a| a.iter().find(|f| f["name"] == shard1))
         .is_some_and(|f| !f["archived"].as_bool().unwrap_or(false));
+    let v_before = agent_place_after_unrelated.body["version"].as_i64().unwrap_or(-1);
+    let v_after = agent_place.body["version"].as_i64().unwrap_or(-1);
+    let bare_agent_place = api.signed(&cli_agent, "GET", "/api/sessions/placement", None)?;
+    let other_agent_place = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={asker_id}"), None)?;
     s.ok(
-        "GET /api/fragments?for=<owner>&archived=false excludes owner-archived shards while normal ?for=<owner> keeps them reachable with archived:false (and invalid archived=true is 400)",
+        "archiving an owned sessions shard marks only that shard active:false in /api/sessions/placement (bumping version) while GET /api/fragments?for=<owner> keeps archived:false and bare/other-asker agents are 403",
         agent_all.status == 200
-            && agent_active.status == 200
-            && agent_bad_q.status == 400
-            && all_names.contains(&shard1)
-            && all_names.contains(&shard2)
+            && agent_place.status == 200
             && shard1_row_archived_hidden
-            && !active_names.contains(&shard1)
-            && active_names.contains(&shard2),
-        json!({ "all": all_names, "active": active_names, "bad": agent_bad_q.body }),
+            && shard_active(&agent_place.body, &shard1) == Some(false)
+            && shard_active(&agent_place.body, &shard2) == Some(true)
+            && v_after > v_before
+            && bare_agent_place.status == 403
+            && other_agent_place.status == 403,
+        json!({ "place": agent_place.body, "bare": bare_agent_place.body, "other": other_agent_place.body }),
     );
 
-    // `ifOwnedOfKind` CAS guard: stale set -> 409 Conflict; matching set -> 200; replay with prior set -> 409 Conflict; non-sessions template -> 400
-    let mut current_shards = vec![shard1.clone(), shard2.clone()];
-    current_shards.sort();
+    // Placement CAS & convergence contract on `/api/sessions/placement`:
+    // - stale `ifVersion` -> 409 Conflict
+    // - new chat (`isNew: true`) targeting archived `shard1` -> 409 Conflict
+    // - existing-shard placement on active `shard2` -> 200 OK (bumps version, records pending placement)
+    // - replay with prior version -> 409 Conflict
+    // - conflicting placement of same key on another shard (even at current version!) -> 409 Conflict
+    // - atomic shard creation at current version -> 200 OK + confirm clears pending placements
+    let test_key = "fragment-place-test--k111";
+    let test_key2 = "fragment-place-test--k222";
     let cas_stale = api.signed(
         &cli,
         "POST",
-        "/api/fragments",
-        Some(&json!({ "label": "sessions-3", "template": "sessions", "title": "Session Archive 3", "ifOwnedOfKind": [] })),
+        "/api/sessions/placement",
+        Some(&json!({
+            "ifVersion": v_after - 1,
+            "existing": [{ "key": test_key, "shard": shard2, "isNew": true }],
+            "create": []
+        })),
     )?;
-    let cas_bad_tpl = api.signed(
-        &cli,
-        "POST",
-        "/api/fragments",
-        Some(&json!({ "label": "chat-cas", "template": "chat", "ifOwnedOfKind": current_shards })),
-    )?;
-    let cas_ok = api.signed(
+    let cas_archived = api.signed(
         &cli_agent,
         "POST",
-        &format!("/api/fragments?for={cli_id}"),
-        Some(&json!({ "label": "sessions-3", "template": "sessions", "title": "Session Archive 3", "ifOwnedOfKind": current_shards })),
+        &format!("/api/sessions/placement?for={cli_id}"),
+        Some(&json!({
+            "ifVersion": v_after,
+            "existing": [{ "key": test_key, "shard": shard1, "isNew": true }],
+            "create": []
+        })),
     )?;
-    if cas_ok.status == 200 {
-        s.owned(&cas_ok.body, &cli);
-    }
-    let cas_replay = api.signed(
+    let place_existing_ok = api.signed(
+        &cli_agent,
+        "POST",
+        &format!("/api/sessions/placement?for={cli_id}"),
+        Some(&json!({
+            "ifVersion": v_after,
+            "existing": [{ "key": test_key, "shard": shard2, "isNew": true }],
+            "create": []
+        })),
+    )?;
+    let v_after_existing = place_existing_ok.body["version"].as_i64().unwrap_or(-1);
+    let place_replay = api.signed(
         &cli,
         "POST",
-        "/api/fragments",
-        Some(&json!({ "label": "sessions-3", "template": "sessions", "title": "Session Archive 3", "ifOwnedOfKind": current_shards })),
+        "/api/sessions/placement",
+        Some(&json!({
+            "ifVersion": v_after,
+            "existing": [],
+            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [test_key] }]
+        })),
     )?;
+    let place_conflict_key = api.signed(
+        &cli,
+        "POST",
+        "/api/sessions/placement",
+        Some(&json!({
+            "ifVersion": v_after_existing,
+            "existing": [],
+            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [test_key] }]
+        })),
+    )?;
+    let place_create_ok = api.signed(
+        &cli_agent,
+        "POST",
+        &format!("/api/sessions/placement?for={cli_id}"),
+        Some(&json!({
+            "ifVersion": v_after_existing,
+            "existing": [],
+            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [test_key2] }]
+        })),
+    )?;
+    let shard3_name = place_create_ok.body["created"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|c| c["name"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if !shard3_name.is_empty() {
+        s.owned(&json!({ "name": shard3_name }), &cli);
+    }
+    let place_confirm = api.signed(
+        &cli_agent,
+        "POST",
+        &format!("/api/sessions/placement/confirm?for={cli_id}"),
+        Some(&json!({
+            "confirmed": [
+                { "key": test_key, "shard": shard2 },
+                { "key": test_key2, "shard": shard3_name }
+            ]
+        })),
+    )?;
+    let place_after_confirm = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
     s.ok(
-        "POST /api/fragments with ifOwnedOfKind serializes session shard creation through the owner Principal DO (409 on stale/replayed set, 200 on matching set, 400 on non-sessions template)",
+        "POST /api/sessions/placement serializes existing-shard and new-shard placements via Principal DO (409 on stale version, archived new target, replay, or conflicting key; 200 on valid commit + create; confirm clears pending placements)",
         cas_stale.status == 409
             && cas_stale.body["error"] == "conflict"
-            && cas_bad_tpl.status == 400
-            && cas_ok.status == 200
-            && cas_replay.status == 409
-            && cas_replay.body["error"] == "conflict",
-        json!({ "stale": cas_stale.body, "badTpl": cas_bad_tpl.body, "ok": cas_ok.body, "replay": cas_replay.body }),
+            && cas_archived.status == 409
+            && cas_archived.body["error"] == "conflict"
+            && place_existing_ok.status == 200
+            && v_after_existing > v_after
+            && place_replay.status == 409
+            && place_replay.body["error"] == "conflict"
+            && place_conflict_key.status == 409
+            && place_conflict_key.body["error"] == "conflict"
+            && place_create_ok.status == 200
+            && !shard3_name.is_empty()
+            && place_confirm.status == 200
+            && place_confirm.body["cleared"] == 2
+            && place_after_confirm.status == 200
+            && place_after_confirm.body["placements"].as_object().is_some_and(|m| m.is_empty()),
+        json!({
+            "stale": cas_stale.body,
+            "archived": cas_archived.body,
+            "existingOk": place_existing_ok.body,
+            "replay": place_replay.body,
+            "conflictKey": place_conflict_key.body,
+            "createOk": place_create_ok.body,
+            "confirm": place_confirm.body,
+            "afterConfirm": place_after_confirm.body,
+        }),
     );
     Ok(())
 }

@@ -374,6 +374,17 @@ pub fn key(origin: &str, id: &str) -> Result<String, Refused> {
     })
 }
 
+/// Whether `key` is a well-formed session archive conversation key as produced
+/// by [`key`] (`<origin>-<id>` or `<origin>--<32 hex>`).
+pub fn valid_key(key: &str) -> bool {
+    let max_len = ORIGIN_MAX_BYTES + 2 + 100;
+    (3..=max_len).contains(&key.len())
+        && key.as_bytes()[0].is_ascii_lowercase()
+        && key.contains('-')
+        && !key.contains("..")
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 /// Where a conversation's file is.
 pub fn session_path(key: &str) -> String {
     format!("sessions/{key}.json")

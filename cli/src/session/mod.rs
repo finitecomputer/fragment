@@ -476,7 +476,6 @@ fn archive(c: &Client, list: &FragmentList) -> Result<(String, bool)> {
         template: Some(session::TEMPLATE.to_string()),
         title: Some(session::TITLE.to_string()),
         agent: None,
-        if_owned_of_kind: None,
     };
     let made: Created = c.call_as(c.post_json("/api/fragments", &body)?)?;
     Ok((made.name, true))

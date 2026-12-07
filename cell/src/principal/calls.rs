@@ -8,7 +8,7 @@
 //! `principal::watch`.
 
 use fragment_proto::export::{ExportStatus, ExportView};
-use fragment_proto::{FragmentKind, FragmentList, ListedRecord, Role, SearchAnswer, Seen, Sharing};
+use fragment_proto::{ConfirmedSessionPlacement, FragmentKind, FragmentList, ListedRecord, Role, SearchAnswer, Seen, SessionExistingPlacement, SessionPlacementState, Sharing};
 use serde::{Deserialize, Serialize};
 
 /// A call to a list (`routed::Call`): `PATH` names its route, the
@@ -178,35 +178,80 @@ impl Call for Changed {
     type Answer = ();
 }
 
-/// Acquires an exclusive, bounded creation gate on this owner's list for
-/// fragments of `kind` conditioned on the currently owned set matching
-/// `expected`. Returns `409 Conflict` when another guarded create is in flight
-/// or when the owner's owned fragments of `kind` have changed since inspection.
+/// Reads the owner's owned `kind = "sessions"` shards (with each shard's
+/// `active = !archived` eligibility), monotonic placement version, and any
+/// pending `(session_key -> shard)` roll-up placements. Never inspects or
+/// returns any other fragment kind.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct GetSessionPlacement {}
+
+impl Call for GetSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/get";
+    type Answer = SessionPlacementState;
+}
+
+/// Atomically validates `if_version`, shard ownership/active eligibility, and
+/// per-key placement consistency on the owner's `Principal` DO. When
+/// `create_keys` is empty, commits `existing` and bumps the placement version
+/// immediately; otherwise holds a short-lived exclusive creation gate until
+/// `CommitSessionPlacement` or `AbortSessionPlacement`.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct ClaimCreate {
-    pub kind: FragmentKind,
-    pub expected: Vec<String>,
+pub(crate) struct ClaimSessionPlacement {
+    pub if_version: i64,
+    pub existing: Vec<SessionExistingPlacement>,
+    pub create_keys: Vec<String>,
     pub token: String,
 }
 
-impl Call for ClaimCreate {
-    const PATH: &'static str = "/create/claim";
-    type Answer = ();
-}
-
-/// Releases a previously acquired `ClaimCreate` gate and optionally records
-/// the newly created fragment name so concurrent callers still observe the
-/// change even if the fragment's `IndexChange` delivery is transiently delayed.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct ReleaseCreate {
-    pub kind: FragmentKind,
-    pub token: String,
-    pub created: Option<String>,
+pub(crate) enum ClaimSessionPlacementAnswer {
+    Committed { version: i64 },
+    CreateReserved,
 }
 
-impl Call for ReleaseCreate {
-    const PATH: &'static str = "/create/release";
+impl Call for ClaimSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/claim";
+    type Answer = ClaimSessionPlacementAnswer;
+}
+
+/// Finishes a `CreateReserved` placement claim after the router creates the
+/// new `sessions` shard(s), recording all existing and newly created
+/// `(key -> shard)` placements atomically and bumping the placement version.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CommitSessionPlacement {
+    pub token: String,
+    pub existing: Vec<SessionExistingPlacement>,
+    pub created: Vec<(String, Vec<String>)>,
+}
+
+impl Call for CommitSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/commit";
+    type Answer = i64;
+}
+
+/// Releases a `CreateReserved` placement gate after a shard creation error,
+/// recording any partially created shards so retries discover them.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AbortSessionPlacement {
+    pub token: String,
+    pub created: Vec<String>,
+}
+
+impl Call for AbortSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/abort";
     type Answer = ();
+}
+
+/// Clears pending placement rows after their conversations have been durably
+/// committed to their destination shards' `CodeStorage`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ConfirmSessionPlacement {
+    pub confirmed: Vec<ConfirmedSessionPlacement>,
+}
+
+impl Call for ConfirmSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/confirm";
+    type Answer = u64;
 }
 
 /// `POST /api/export`: their export started, or the one building (export.rs).
