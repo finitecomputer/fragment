@@ -993,8 +993,110 @@ restart Fragment while it prepares: the log says `still starting after N
 min` each minute until then, and `ready` when Fragment answers.
 
 **On the Mac,** a LaunchDaemon starts the VM at boot, as `fragment`,
-before anyone logs in, and starts it again if it stops. Write it in your
-home folder first, as `chat.finite.fragment-box-vm.plist`:
+before anyone logs in, and starts it again if it stops. It runs Lima
+through a short script, which also ends Lima when the VM's own process
+dies. Lima keeps running then and still lists the VM as `Running`, so
+without the script the box would stay down. Write the script as
+`~/fragment-box/fragment-box-vm`:
+
+```sh
+#!/bin/sh
+# The box's VM, as its LaunchDaemon runs it: Lima in the foreground, ended
+# when the VM's own process has died, so launchd starts the VM again.
+#
+# The VM runs in Virtualization.framework's process
+# (com.apple.Virtualization.VirtualMachine), apart from Lima's host agent.
+# When that process dies (killed, or ended by macOS under memory pressure),
+# Lima's host agent outlives it: it answers each use of the VM with "Invalid
+# virtual machine state" and `limactl list` still says Running, so
+# `limactl start --foreground` never returns and launchd never starts it
+# again. This script watches that one process, and ends Lima when it's gone.
+#
+# Usage, as the LaunchDaemon's program: fragment-box-vm <instance>
+set -u
+INSTANCE=${1:-box}
+DIR=${LIMA_HOME:-$HOME/.lima}/$INSTANCE
+LOOK_S=5     # how often the VM's process is looked at
+EXIT_S=10    # how long Lima may take to end by itself once it's gone
+BOOT_S=300   # how long the VM's process may take to appear after a start
+HALT_S=15    # how long the VM's process may take to end after Lima did
+
+say() { echo "$(date '+%Y-%m-%d %H:%M:%S') fragment-box-vm: $*"; }
+nap() { sleep "$1" & wait $!; }
+# The VM's process: the one holding the VM's disk (<instance>/disk, as Lima
+# 2 names it) open. Lima's host agent doesn't; Virtualization.framework's
+# process does.
+vm_pid() { lsof -t "$DIR/disk" 2>/dev/null | head -n 1; }
+# Lima's host agent for this VM, running
+lima_runs() { p=$(cat "$DIR/ha.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+# A VM process that outlived its Lima holds the disk, so no start can
+# follow: it gets $1 seconds to end by itself, then it ends.
+end_left() {
+  left=$(vm_pid)
+  [ -n "$left" ] || return 0
+  i=0
+  while [ "$(vm_pid)" = "$left" ] && [ "$i" -lt "$1" ]; do nap 1; i=$((i + 1)); done
+  [ "$(vm_pid)" = "$left" ] || return 0
+  say "the VM's process $left outlived Lima: ending it"
+  kill -KILL "$left"
+  i=0
+  while [ -n "$(vm_pid)" ] && [ "$i" -lt 10 ]; do nap 1; i=$((i + 1)); done
+}
+
+lima= vm=
+# A stop asked for (launchd's SIGTERM): Lima stops the VM as it always did.
+stop_asked() {
+  say "asked to stop: stopping Lima"
+  if [ -n "$lima" ]; then
+    kill -TERM "$lima" 2>/dev/null
+    wait "$lima"
+    say "Lima ended ($?)"
+  fi
+  end_left "$HALT_S"
+  exit 0
+}
+trap stop_asked TERM INT
+
+lima_runs || end_left 0
+limactl start "$INSTANCE" --foreground --tty=false &
+lima=$!
+
+waited=0
+while kill -0 "$lima" 2>/dev/null; do
+  nap "$LOOK_S"
+  if [ -z "$vm" ]; then
+    vm=$(vm_pid)
+    if [ -n "$vm" ]; then
+      say "watching the VM's process $vm"
+      continue
+    fi
+    waited=$((waited + LOOK_S))
+    [ "$waited" -ge "$BOOT_S" ] || continue
+    say "no VM process $BOOT_S s after the start: stopping Lima, so launchd starts the VM again"
+  elif [ "$(vm_pid)" = "$vm" ]; then
+    continue
+  else
+    # a VM that stopped (shut down from inside) ends Lima by itself; one
+    # whose process died doesn't
+    i=0
+    while kill -0 "$lima" 2>/dev/null && [ "$i" -lt "$EXIT_S" ]; do nap 1; i=$((i + 1)); done
+    if ! kill -0 "$lima" 2>/dev/null; then
+      say "the VM stopped, and Lima with it"
+      wait "$lima"; exit $?
+    fi
+    say "the VM's process $vm died, and Lima still runs: stopping Lima, so launchd starts the VM again"
+  fi
+  kill -KILL "$lima"
+  wait "$lima"
+  end_left 0
+  exit 1
+done
+wait "$lima"
+```
+
+Make it executable: `chmod 0755 ~/fragment-box/fragment-box-vm`. Then
+write the LaunchDaemon in your home folder, as
+`chat.finite.fragment-box-vm.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -1005,11 +1107,9 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
   <key>UserName</key><string>fragment</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/fragment/fragment-box/lima/bin/limactl</string>
-    <string>start</string>
+    <string>/bin/sh</string>
+    <string>/Users/fragment/fragment-box/fragment-box-vm</string>
     <string>box</string>
-    <string>--foreground</string>
-    <string>--tty=false</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -1051,6 +1151,8 @@ rm ~/chat.finite.fragment-box-vm.plist
 - on the Mac, `sudo launchctl print system/chat.finite.fragment-box-vm |
   grep 'state ='` prints `state = running`, and `limactl list` shows
   `box` as `Running`;
+- on the Mac, `grep fragment-box-vm: ~/fragment-box/vm.log | tail -1`
+  says `watching the VM's process` and a number;
 - in the box, `systemctl is-active sandcastle-engine macrofiche nginx
   tsidp fragment-box` prints `active` five times;
 - in the box, `journalctl -u fragment-box | grep -c SELF-FENCE` prints
@@ -1090,7 +1192,7 @@ watching:
 7. Install the Fragment CLI on the laptop, and sign in with it:
 
    ```sh
-   mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+   mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/download/v0.15.26/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
    ~/.local/bin/fragment login --host https://chat.example.net
    ```
 

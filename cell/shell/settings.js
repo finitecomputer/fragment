@@ -53,12 +53,13 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   const { getComputer, getAgents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes } = agents;
   // ---- settings: the person's account, credit, computer and agents ----
   const usd = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style: "currency", currency: "USD" });
-  // The CLI's one-line install, for macOS and Linux (cli/SKILL.md's: `cargo
-  // xtask check` holds the two to each other and to the release's assets),
-  // and a coding agent's skill, in Claude Code's folder: behind settings'
+  // The CLI's one-line install, for macOS and Linux, from the exact release
+  // this platform names (its `/cli/`; cli/SKILL.md's line: `cargo xtask
+  // check` holds the two to each other and to the release's assets), and a
+  // coding agent's skill, in Claude Code's folder: behind settings'
   // "Install it yourself", for whoever wants them (a coding agent given the
   // prompt reads /llms.txt and installs it itself).
-  const INSTALL = "mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin";
+  const install = (origin) => `mkdir -p ~/.local/bin && curl -fsSL ${origin}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin`;
   const SKILL = "mkdir -p ~/.claude/skills/fragment && fragment skill > ~/.claude/skills/fragment/SKILL.md";
   // Finite's privacy policy and terms (`/privacy`, `/terms`), small and
   // muted, each in a tab of its own, at the end of Settings' Account (the
@@ -535,7 +536,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     yourself.append(
       fold,
       say("On macOS or Linux (on Windows, in WSL), then pair it with you:"),
-      command(`${INSTALL}\nfragment login --host ${location.origin}`),
+      command(`${install(location.origin)}\nfragment login --host ${location.origin}`),
       say("To give Claude Code its skill:"),
       command(SKILL),
     );

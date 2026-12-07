@@ -2621,6 +2621,37 @@ export function mount(root) {
     newMessages = 0;
     showLatest();
   };
+  // ---- a card of the shell's above the composer (FIN-1056): one of this
+  // chat's agent's, a Vault ask's, drawn on the shell's own page over this
+  // frame, so its field is never this page's. The page keeps the room
+  // (`#dock`, as tall as the shell says) and says where it is (`dock-at`),
+  // to its owner's shell alone (the one that answered `agents`), whenever
+  // the composer under it moves. ----
+  let dockSaid = "";
+  function sayDock() {
+    if (!framed || !rosterOrigin) return;
+    const r = $("dock").getBoundingClientRect();
+    const at = { left: Math.round(r.left), width: Math.round(r.width), bottom: Math.round(innerHeight - r.bottom) };
+    const said = JSON.stringify(at);
+    if (said === dockSaid) return;
+    dockSaid = said;
+    window.parent.postMessage({ fragment: KIND.dockAt, ...at }, rosterOrigin);
+  }
+  // as tall as asked, never more than most of the page: the messages keep
+  // room above it (a page shorter than its card shows it over them)
+  function keepDock(height) {
+    const h = Number.isFinite(height) ? Math.max(0, Math.min(Math.round(height), Math.round(innerHeight * 0.6))) : 0;
+    $("dock").style.height = `${h}px`;
+  }
+  // the reader at the end stays there as the room opens and closes (the
+  // messages' box shrinks or grows under them, frame by frame)
+  const dockMoved = new ResizeObserver(() => {
+    if (stuck) toEnd();
+    sayDock();
+  });
+  dockMoved.observe($("say"));
+  dockMoved.observe($("scroll"));
+  addEventListener("resize", sayDock);
   $("latest").onclick = async () => {
     if (!history.live && !(await toLatest())) return;
     stuck = true;
@@ -3163,6 +3194,11 @@ export function mount(root) {
   }
   function fromShell(event) {
     const d = event.data;
+    // the room the shell's card keeps above the composer (`dock`)
+    if (d?.fragment === KIND.dock && event.origin === rosterOrigin) {
+      keepDock(d.height);
+      return;
+    }
     // what came of an answer this page handed its agent's computer
     if (d?.fragment === KIND.computerAnswered && typeof d.nonce === "string" && event.origin === rosterOrigin) {
       const card = state.toComputer.get(d.nonce);
@@ -3173,6 +3209,7 @@ export function mount(root) {
     }
     if (d?.fragment === KIND.agents && Array.isArray(d.agents)) {
       rosterOrigin = event.origin;
+      sayDock();
       const was = new Map(state.roster.map((a) => [a.identity, a.phase]));
       state.roster = d.agents
         .filter((a) => a && typeof a.identity === "string" && a.identity.startsWith("npub1") && typeof a.name === "string" && HANDLE.test(a.name))

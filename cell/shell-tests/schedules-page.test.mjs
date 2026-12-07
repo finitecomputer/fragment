@@ -388,7 +388,12 @@ test("routine popover supports pause, 402 billing error, inline delete confirmat
   askInput.value = "Move Check inbox to 9am";
   await askForm.onsubmit({ preventDefault() {} });
   assert.equal(t.asked.length, 1);
-  assert.match(t.asked[0], /About my schedules/);
+  assert.match(t.asked[0], /^About my schedules \(/);
+  assert.doesNotMatch(t.asked[0], /\*\*/, "chat displays plain text with no raw Markdown asterisks");
+  const expectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (expectedTz) {
+    assert.ok(t.asked[0].includes(expectedTz), `Ask message includes local IANA timezone ${expectedTz}, got: ${t.asked[0]}`);
+  }
   assert.match(t.asked[0], /Move Check inbox to 9am/);
   assert.equal(askInput.value, "", "clears only after handoff succeeds");
   t.p.close();

@@ -242,6 +242,14 @@ export function localTimeZoneLabel(now = Date.now()) {
   }
 }
 
+export function localTimeZoneId() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+}
+
 export function formatTimeShort(ms) {
   const d = new Date(ms);
   const h = d.getHours();
