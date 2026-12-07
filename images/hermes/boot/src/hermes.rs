@@ -2384,6 +2384,7 @@ mod tests {
         assert!(!clean.contains("Unsynced local fragment folders"), "{clean}");
 
         let dirty = vec![crate::dirty::DirtyCheckout {
+            path: PathBuf::from("/data/work/juniper/home/brains/exec-meta-brain"),
             display_path: "~/brains/exec-meta-brain".into(),
             fragment: "exec-meta-brain--99br".into(),
             changed: 1,
@@ -2393,7 +2394,7 @@ mod tests {
         assert!(
             warned.contains("Unsynced local fragment folders on disk")
                 && warned.contains("~/brains/exec-meta-brain")
-                && warned.contains("fragment sync exec-meta-brain--99br --dir ~/brains/exec-meta-brain"),
+                && warned.contains("fragment sync exec-meta-brain--99br --dir /data/work/juniper/home/brains/exec-meta-brain"),
             "{warned}"
         );
     }

@@ -46,7 +46,9 @@ pub const MAX_REPORTED: usize = 6;
 /// One local synced folder whose files differ from its `.fragment/state.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyCheckout {
-    /// Path as the agent sees it from its terminal (`~/brains/foo` or `./foo`).
+    /// Full filesystem path to the synced checkout (used to build the exact `--dir` shell arg).
+    pub path: PathBuf,
+    /// Shortened, sanitized path as the agent sees it (`~/brains/foo` or `./foo`).
     pub display_path: String,
     /// Fragment name from `.fragment/state.json`.
     pub fragment: String,
@@ -130,7 +132,7 @@ pub fn scan_agent_work(work_dir: &Path) -> Vec<DirtyCheckout> {
         }
     }
 
-    out.sort_by(|a, b| a.display_path.cmp(&b.display_path));
+    out.sort_by(|a, b| a.display_path.cmp(&b.display_path).then_with(|| a.path.cmp(&b.path)));
     out
 }
 
@@ -194,6 +196,34 @@ fn valid_fragment_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+fn relative(root: &Path, path: &Path) -> String {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return String::new();
+    };
+    let segments: Vec<std::borrow::Cow<'_, str>> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    segments.join("/")
+}
+
+/// Same file-selection walk as `cli/src/sync/scan.rs::walk`: takes `syncable`
+/// paths, never follows symlinks, and honors `.gitignore`, `.git/info/exclude`,
+/// global ignore, and parent repository `.gitignore` rules exactly when Git would.
+fn walk(dir: &Path) -> ignore::WalkBuilder {
+    let root = dir.to_path_buf();
+    let mut w = ignore::WalkBuilder::new(dir);
+    w.hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true)
+        .follow_links(false)
+        .sort_by_file_path(|a, b| a.cmp(b));
+    w.filter_entry(move |e| e.depth() == 0 || syncable(&relative(&root, e.path())));
+    w
+}
+
 fn inspect_checkout(dir: &Path, work_dir: &Path, hash_budget: &mut u64) -> Option<DirtyCheckout> {
     if is_sync_locked(dir) {
         return None;
@@ -209,77 +239,57 @@ fn inspect_checkout(dir: &Path, work_dir: &Path, hash_budget: &mut u64) -> Optio
         return None;
     }
 
-    // When a synced folder is also a git repository, `fragment sync` honors
-    // `.gitignore` rules. Still check all tracked files for modifications and
-    // deletions, and only flag untracked new files when there is no `.git`
-    // directory so gitignored build artifacts never cause false warnings.
-    let has_git = fs::symlink_metadata(dir.join(".git")).is_ok();
-
     let mut seen: HashSet<String> = HashSet::new();
     let mut changed_paths: Vec<String> = Vec::new();
     let mut scanned_files = 0usize;
-    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
 
-    while let Some(cur) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&cur) else {
+    for entry in walk(dir).build() {
+        let Ok(entry) = entry else {
             continue;
         };
-        let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for path in entries {
-            let Ok(rel_os) = path.strip_prefix(dir) else {
-                continue;
-            };
-            let Some(rel) = rel_os.to_str() else {
-                continue;
-            };
-            let rel = rel.replace('\\', "/");
-            if !syncable(&rel) {
-                continue;
-            }
-            let Ok(md) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if md.file_type().is_symlink() {
-                continue;
-            }
-            if md.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !md.is_file() {
-                continue;
-            }
-            scanned_files += 1;
-            if scanned_files > MAX_FOLDER_FILES {
-                break;
-            }
-
-            if let Some(tracked) = state.files.get(&rel) {
-                seen.insert(rel.clone());
-                let size = md.len();
-                let mtime_ns = md
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos() as i128)
-                    .unwrap_or(0);
-                if size != tracked.size {
-                    changed_paths.push(rel);
-                } else if mtime_ns != tracked.mtime_ns && size <= *hash_budget {
-                    *hash_budget -= size;
-                    if let Ok(actual_sha) = stream_sha256(&path) {
-                        if actual_sha != tracked.sha256 {
-                            changed_paths.push(rel);
-                        }
-                    }
-                }
-            } else if !has_git {
-                changed_paths.push(rel);
-            }
+        if entry.depth() == 0 {
+            continue;
         }
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if md.file_type().is_symlink() || !md.is_file() {
+            continue;
+        }
+        if path.to_str().is_none() {
+            continue;
+        }
+        let rel = relative(dir, path);
+        if rel.is_empty() || !syncable(&rel) {
+            continue;
+        }
+        scanned_files += 1;
         if scanned_files > MAX_FOLDER_FILES {
             break;
+        }
+
+        if let Some(tracked) = state.files.get(&rel) {
+            seen.insert(rel.clone());
+            let size = md.len();
+            let mtime_ns = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128)
+                .unwrap_or(0);
+            if size != tracked.size {
+                changed_paths.push(rel);
+            } else if mtime_ns != tracked.mtime_ns && size <= *hash_budget {
+                *hash_budget -= size;
+                if let Ok(actual_sha) = stream_sha256(path) {
+                    if actual_sha != tracked.sha256 {
+                        changed_paths.push(rel);
+                    }
+                }
+            }
+        } else {
+            changed_paths.push(rel);
         }
     }
 
@@ -308,6 +318,7 @@ fn inspect_checkout(dir: &Path, work_dir: &Path, hash_budget: &mut u64) -> Optio
         .collect();
 
     Some(DirtyCheckout {
+        path: dir.to_path_buf(),
         display_path: format_display_path(dir, work_dir),
         fragment: state.name,
         changed,
@@ -350,14 +361,54 @@ fn sanitize_snippet(s: &str, max_chars: usize) -> String {
     cleaned.replace("${", "$ {")
 }
 
-fn shell_arg(s: &str) -> String {
+/// Quotes a literal shell argument so Bash evaluates it to the exact input string,
+/// while never emitting `${` (split across adjacent single-quoted strings as `$''{`
+/// so prompt template interpolation cannot touch it) or raw control characters.
+fn shell_literal(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
     {
-        s.to_string()
+        return s.to_string();
+    }
+    if s.chars().any(|c| c.is_control()) {
+        // ANSI-C quoting ($'...') keeps control characters printable while remaining exact in Bash.
+        let mut out = String::from("$'");
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '$' => out.push_str("\\x24"),
+                c if c.is_control() => {
+                    for b in c.to_string().as_bytes() {
+                        out.push_str(&format!("\\x{b:02x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    // Single-quote the literal; escape `'` as `'\''` and split `${` as `$''{` so Bash
+    // reconstructs the exact original bytes without the prompt ever containing `${`.
+    let escaped = s.replace('\'', "'\\''").replace("${", "$''{");
+    format!("'{escaped}'")
+}
+
+/// Formats a filesystem path as a Bash `--dir` argument. Never wraps a leading `~/`
+/// inside quotes (which would disable tilde expansion in Bash).
+fn shell_path_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        "~".to_string()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        format!("~/{}", shell_literal(rest))
     } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+        shell_literal(&raw)
     }
 }
 
@@ -372,26 +423,31 @@ pub fn told_unsynced(dirty: &[DirtyCheckout]) -> String {
         .take(MAX_REPORTED)
         .map(|d| {
             let noun = if d.changed == 1 { "local change" } else { "local changes" };
+            let disp = sanitize_snippet(&d.display_path, 160);
             let detail = if d.sample.is_empty() {
                 String::new()
             } else {
-                format!(" ({})", d.sample.join(", "))
+                let cleaned: Vec<String> = d
+                    .sample
+                    .iter()
+                    .map(|s| sanitize_snippet(s, MAX_SAMPLE_CHARS))
+                    .collect();
+                format!(" ({})", cleaned.join(", "))
             };
-            let arg = shell_arg(&d.display_path);
+            let arg = shell_path_arg(&d.path);
             format!(
                 "{} [{}: {} {}{} — run `fragment sync {} --dir {}` to publish]",
-                d.display_path, d.fragment, d.changed, noun, detail, d.fragment, arg
+                disp, d.fragment, d.changed, noun, detail, d.fragment, arg
             )
         })
         .collect();
     if dirty.len() > MAX_REPORTED {
         items.push(format!("+{} more", dirty.len() - MAX_REPORTED));
     }
-    let text = format!(
+    format!(
         "Unsynced local fragment folders on disk (edits here are NOT on main or in search yet): {}. Never report a brain or fragment as updated until `fragment write` or `fragment sync` succeeds.",
         items.join("; ")
-    );
-    text.replace("${", "$ {")
+    )
 }
 
 #[cfg(test)]
@@ -472,10 +528,11 @@ mod tests {
         assert_eq!(found[0].sample, vec!["executive/wiki/commercial-summary.md"]);
 
         let notice = told_unsynced(&found);
+        let expected_dir = shell_path_arg(&brain);
         assert!(
             notice.contains("NOT on main or in search yet")
                 && notice.contains("~/brains/exec-meta-brain")
-                && notice.contains("fragment sync exec-meta-brain--99br --dir ~/brains/exec-meta-brain")
+                && notice.contains(&format!("fragment sync exec-meta-brain--99br --dir {expected_dir}"))
                 && notice.contains("executive/wiki/commercial-summary.md"),
             "{notice}"
         );
@@ -533,29 +590,123 @@ mod tests {
     }
 
     #[test]
-    fn git_repo_ignores_untracked_build_files_but_catches_tracked_edits() {
-        let work = tmp_work("git");
-        let app = work.join("home/my-app");
-        write_tracked(&app, "my-app--cd34", &[("app.mjs", b"export class App {}")]);
+    fn git_root_detects_publishable_new_page_while_ignoring_gitignored_artifacts() {
+        let work = tmp_work("git-root");
+        let app = work.join("home/my-brain");
+        write_tracked(&app, "my-brain--cd34", &[("wiki/index.md", b"# Index\n")]);
         fs::create_dir_all(app.join(".git")).unwrap();
-        fs::write(app.join("dist-ignored.js"), b"build output").unwrap();
-        assert!(scan_agent_work(&work).is_empty(), "untracked files in .git checkout do not false-positive");
+        fs::write(app.join(".gitignore"), b"dist/\n*.log\n").unwrap();
 
-        fs::write(app.join("app.mjs"), b"export class App { hi() {} }").unwrap();
-        assert_eq!(scan_agent_work(&work).len(), 1, "tracked file edits are still caught");
+        // Ignored artifacts alone stay clean.
+        fs::create_dir_all(app.join("dist")).unwrap();
+        fs::write(app.join("dist/bundle.js"), b"build output").unwrap();
+        fs::write(app.join("debug.log"), b"trace").unwrap();
+        assert!(scan_agent_work(&work).is_empty(), "gitignored artifacts at git root stay clean");
+
+        // A publishable new page alongside those ignored artifacts IS caught!
+        fs::write(app.join("wiki/new-page.md"), b"# New Page\n").unwrap();
+        let found = scan_agent_work(&work);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].changed, 1);
+        assert_eq!(found[0].sample, vec!["wiki/new-page.md"]);
+
         fs::remove_dir_all(&work).ok();
     }
 
     #[test]
-    fn escapes_template_sequences_and_quotes_spaced_paths() {
-        let dirty = vec![DirtyCheckout {
-            display_path: "~/my brains/exec ${bad}".into(),
+    fn nested_checkout_below_git_root_honors_parent_gitignore_and_catches_new_page() {
+        let work = tmp_work("git-nested");
+        let repo = work.join("home/monorepo");
+        let brain = repo.join("ops-brain");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".gitignore"), b"build/\n*.tmp\n").unwrap();
+        write_tracked(&brain, "ops-brain--ef56", &[("wiki/index.md", b"# Ops\n")]);
+
+        // Artifacts excluded by the parent repository's .gitignore stay clean.
+        fs::create_dir_all(brain.join("build")).unwrap();
+        fs::write(brain.join("build/out.js"), b"generated").unwrap();
+        fs::write(brain.join("scratch.tmp"), b"temp").unwrap();
+        assert!(
+            scan_agent_work(&work).is_empty(),
+            "parent .gitignore exclusions must apply to nested checkouts"
+        );
+
+        // A publishable new page inside the nested checkout IS caught!
+        fs::write(brain.join("wiki/runbook.md"), b"# Runbook\n").unwrap();
+        let found = scan_agent_work(&work);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].changed, 1);
+        assert_eq!(found[0].sample, vec!["wiki/runbook.md"]);
+
+        fs::remove_dir_all(&work).ok();
+    }
+
+    fn extract_dir_arg(notice: &str) -> &str {
+        let after = notice.split("--dir ").nth(1).expect("missing --dir in notice");
+        after.split("` to publish").next().expect("missing closing backtick")
+    }
+
+    fn eval_bash_arg(arg: &str, home: &Path) -> PathBuf {
+        let out = std::process::Command::new("bash")
+            .args(["-c", &format!("printf '%s' {arg}")])
+            .env("HOME", home)
+            .output()
+            .expect("bash must run");
+        assert!(out.status.success(), "bash failed: {}", String::from_utf8_lossy(&out.stderr));
+        PathBuf::from(String::from_utf8(out.stdout).expect("utf-8 path"))
+    }
+
+    #[test]
+    fn command_dir_arg_resolves_spaced_home_relative_template_and_long_paths_in_bash() {
+        let work = tmp_work("paths");
+        let home = work.join("home");
+
+        // 1. Spaced path with `${bad}` and single quote under home:
+        let spaced = home.join("my brains").join("o'connor ${bad}");
+        write_tracked(&spaced, "exec-meta-brain--99br", &[("wiki/${x}.md", b"v1")]);
+        fs::write(spaced.join("wiki/${x}.md"), b"v2 edited").unwrap();
+
+        // 2. >160-character path under home (display_path truncates, command arg stays full!):
+        let long_name = format!("very-long-brain-dir-{}", "a".repeat(165));
+        let long_dir = home.join("brains").join(&long_name);
+        write_tracked(&long_dir, "long-brain--12ab", &[("a.md", b"v1")]);
+        fs::write(long_dir.join("a.md"), b"v2 edited").unwrap();
+
+        let found = scan_agent_work(&work);
+        assert_eq!(found.len(), 2);
+
+        for item in &found {
+            let notice = told_unsynced(std::slice::from_ref(item));
+            assert!(!notice.contains("${"), "template syntax must be escaped: {notice}");
+            let dir_arg = extract_dir_arg(&notice);
+            let resolved = eval_bash_arg(dir_arg, &home);
+            assert_eq!(
+                resolved, item.path,
+                "bash arg {dir_arg} must resolve to original checkout (display={})",
+                item.display_path
+            );
+            assert!(resolved.join(".fragment/state.json").is_file());
+        }
+
+        // Verify display_path IS shortened for the >160-char path while the command arg is NOT.
+        let long_item = found.iter().find(|d| d.path == long_dir).unwrap();
+        assert!(long_item.display_path.chars().count() <= 160);
+        assert!(long_item.path.to_string_lossy().len() > 160);
+
+        // 3. Also verify a synthetic `~/...` home-relative path expands `~` in Bash rather than
+        //    passing a literal `'~/...'`!
+        let synthetic = vec![DirtyCheckout {
+            path: PathBuf::from("~/my brains/exec-meta-brain"),
+            display_path: "~/my brains/exec-meta-brain".into(),
             fragment: "exec-meta-brain--99br".into(),
-            changed: 2,
-            sample: vec!["wiki/${x}.md".into()],
+            changed: 1,
+            sample: vec!["a.md".into()],
         }];
-        let notice = told_unsynced(&dirty);
-        assert!(!notice.contains("${"), "template syntax escaped: {notice}");
-        assert!(notice.contains("--dir '~/my brains/exec $ {bad}'"), "spaced path quoted: {notice}");
+        let syn_notice = told_unsynced(&synthetic);
+        let syn_arg = extract_dir_arg(&syn_notice);
+        assert!(!syn_arg.starts_with("'~"), "tilde must stay unquoted for Bash expansion: {syn_arg}");
+        assert_eq!(eval_bash_arg(syn_arg, &home), home.join("my brains/exec-meta-brain"));
+
+        fs::remove_dir_all(&work).ok();
     }
 }
