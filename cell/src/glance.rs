@@ -104,7 +104,7 @@ pub(crate) async fn glance(env: &Env, cfg: &Config, url: &Url) -> CellResult<Adm
 async fn logs(env: &Env, o: &crate::config::ObservabilityConfig, now: i64, day_start: i64) -> Result<(Read, i64, Option<String>), String> {
     let cache = Cache::default();
     // its shape's version: a shape this release cannot read is no kept read
-    let key = format!("https://glance.admin.internal/v1/{}/{day_start}", o.script);
+    let key = format!("https://glance.admin.internal/v2/{}/{day_start}", o.script);
     let stale = match kept(&cache, &key).await {
         Some((at, read)) => match core::kept(at, now) {
             core::Kept::Fresh => return Ok((read, at, None)),
