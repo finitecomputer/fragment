@@ -40,7 +40,8 @@ step Registry 15 connection_imports 862960381fb11120
 step Registry 16 site_signins_by_fragment d3140ee480634970
 step Registry 17 site_lives 72cfce28f7369f0d
 step Registry 18 access_asks c9c3db9d29bef9b9
-step Registry 19 announcements 83002f34c2f6c6a3
+step Registry 19 connection_account_prefs 6c5ec4b30f387730
+step Registry 20 announcements aee33dbdb066f56b
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -162,7 +163,9 @@ Registry index cli_codes_created: CREATE INDEX cli_codes_created ON cli_codes (c
 Registry index cli_codes_key: CREATE INDEX cli_codes_key ON cli_codes (key)
 Registry table cli_misses: CREATE TABLE cli_misses ( identity TEXT PRIMARY KEY, misses INTEGER NOT NULL, since INTEGER NOT NULL)
 Registry index cli_misses_since: CREATE INDEX cli_misses_since ON cli_misses (since)
+Registry table connection_account_defaults: CREATE TABLE connection_account_defaults ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider))
 Registry table connection_account_fences: CREATE TABLE connection_account_fences ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, identifier TEXT NOT NULL, fenced_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, identifier))
+Registry table connection_account_nicknames: CREATE TABLE connection_account_nicknames ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, nickname TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, account))
 Registry table connection_disconnects: CREATE TABLE connection_disconnects ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, account))
 Registry table connection_fences: CREATE TABLE connection_fences ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, fenced_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider))
 Registry table connection_imports: CREATE TABLE connection_imports ( id INTEGER PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, until INTEGER NOT NULL)

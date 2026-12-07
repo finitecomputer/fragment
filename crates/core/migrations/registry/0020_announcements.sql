@@ -1,4 +1,4 @@
--- Registry, step 19: operator-published broadcast announcements
+-- Registry, step 20: operator-published broadcast announcements
 -- (/api/admin/notifications, surfaced in GET /api/notices).
 CREATE TABLE IF NOT EXISTS announcements (
   id TEXT PRIMARY KEY,

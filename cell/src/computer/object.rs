@@ -301,6 +301,9 @@ enum MetaKey {
     /// The test lever's bound on its saves' backups while its shim hangs
     /// (`hang-backups`), in ms.
     HangBackups,
+    /// What its guest last said of reaching what its agents need
+    /// (`fragment_core::computer::reach::Reach`, JSON): its owner's notice.
+    Reach,
     /// The test lever's check of its next start (`alive-check`): `{ms,
     /// freeze}`, taken by that start.
     AliveCheck,
@@ -417,6 +420,7 @@ impl MetaKey {
             MetaKey::SaveNote => "save_note",
             MetaKey::FailSaves => "fail_saves",
             MetaKey::HangBackups => "hang_backups",
+            MetaKey::Reach => "reach",
             MetaKey::AliveCheck => "alive_check",
             MetaKey::WorkosUser => "workos_user",
             MetaKey::Images => "images",
@@ -1179,7 +1183,32 @@ impl ComputerCell {
 
     /// What its owner is told of it now (`fragment_core::computer::notices`).
     fn notices(&self) -> CellResult<Vec<ComputerNotice>> {
-        Ok(notices(&self.lifecycle()?, &self.saves()?, &self.images()?, &self.rules()))
+        self.told(&self.lifecycle()?, &self.saves()?, &self.images()?)
+    }
+
+    /// What its owner is told, the one place each reader asks (its view,
+    /// `GET /api/notices`): its lifecycle's, and its guest's reach (FIN-1108).
+    fn told(&self, life: &Lifecycle, saves: &Saves, images: &Images) -> CellResult<Vec<ComputerNotice>> {
+        let mut told = notices(life, saves, images, &self.rules());
+        told.extend(self.reach()?.notices(self.now(), life.running()));
+        Ok(told)
+    }
+
+    /// What its guest last said of reaching what its agents need (FIN-1108).
+    fn reach(&self) -> CellResult<fragment_core::computer::reach::Reach> {
+        Ok(self.meta(MetaKey::Reach)?.and_then(|r| crate::json_text::<fragment_core::computer::reach::Reach>(&r).ok()).unwrap_or_default())
+    }
+
+    /// Its guest's read on start `life` said `heard`: kept when it changes,
+    /// one row (`MetaKey::Reach`). Whether it changed.
+    fn reach_heard(&self, heard: &fragment_core::computer::reach::Heard, life: u64) -> CellResult<bool> {
+        let (was, now) = (self.reach()?, self.now());
+        let next = was.heard(heard, now, life);
+        if next == was {
+            return Ok(false);
+        }
+        self.set_meta(MetaKey::Reach, &serde_json::to_string(&next).map_err(|e| CellError::host(e.to_string()))?)?;
+        Ok(true)
     }
 
     /// Its storage count as its owner is shown it (`kept`):
@@ -1194,7 +1223,7 @@ impl ComputerCell {
         let (id, life) = (self.must(MetaKey::Id)?, self.lifecycle()?);
         let changelog = self.cfg.changelog_url();
         let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), changelog: changelog.as_deref(), now_ms: self.now() };
-        Ok(said::said(&notices(&life, &self.saves()?, &self.images()?, &self.rules()), &facts))
+        Ok(said::said(&self.told(&life, &self.saves()?, &self.images()?)?, &facts))
     }
 
     /// Operator key `provider`'s calls this hour from this computer: its
@@ -2020,6 +2049,11 @@ impl ComputerCell {
             "FRAGMENT_MODEL": "http://model.fragment.internal",
             "FRAGMENT_IMAGE": image,
         });
+        // the address its runtime's intercepts take every name at: the
+        // guest pins the platform's names to it before it looks one up
+        if let Some(pin) = &self.cfg.computer_pin {
+            env["FRAGMENT_INTERNAL_PIN"] = json!(pin);
+        }
         match plan {
             Restore::Backup => env["RESTORE_PENDING"] = json!("1"),
             // its boot mounts /data from its disk (docs/computers.md, "A disk"),
@@ -3234,6 +3268,7 @@ impl ComputerCell {
                     owner: r["owner"].as_str().unwrap_or_default().to_string(),
                     model_providers: vec![],
                     accounts: unasked.accounts.clone(),
+                    account_sets: unasked.account_sets.clone(),
                     fragment,
                     label,
                     connections: unasked.connections.clone(),
@@ -3264,6 +3299,7 @@ impl ComputerCell {
             agent.model_providers = self.cfg.providers.model_providers(&own, grants.connections.as_deref());
             agent.connections = grants.connections;
             agent.accounts = grants.accounts;
+            agent.account_sets = grants.account_sets;
         }
         Ok(view)
     }
@@ -3408,20 +3444,81 @@ impl ComputerCell {
         for crate::vault::Usable(of, name, hosts) in usable {
             if let Some(agent) = view.agents.iter_mut().find(|a| a.fragment == of) {
                 let tag = keys[0].tag(&view.computer, &agent.fragment, &name);
-                agent.credentials.push(AgentCredential { provider: name.clone(), kind: Kind::Own, env: vec![], placeholder: Placeholder::new(Kind::Own, &name, &tag).text(), hosts, model_base: None });
+                agent.credentials.push(AgentCredential {
+                    provider: name.clone(),
+                    kind: Kind::Own,
+                    env: vec![],
+                    placeholder: Placeholder::new(Kind::Own, &name, &tag).text(),
+                    hosts,
+                    model_base: None,
+                    account_id: None,
+                    account: None,
+                    nickname: None,
+                    default: false,
+                    access: None,
+                    granted: None,
+                });
             }
         }
         if catalog.is_empty() {
             return Ok(view);
         }
         let states = self.connection_states(&view.owner).await;
+        let all_accounts = self.accounts.borrow().clone();
         for agent in &mut view.agents {
+            let agent_grants = Grants { connections: agent.connections.clone(), accounts: agent.accounts.clone(), account_sets: agent.account_sets.clone(), lend: None };
             for p in catalog.providers() {
                 if !grants::allows(agent.connections.as_deref(), &p.name) {
                     continue;
                 }
+                if p.kind == Kind::Connection && p.several() {
+                    let held = all_accounts.get(&p.name).map(Vec::as_slice).unwrap_or_default();
+                    let allowed = agent_grants.allowed_accounts(&p.name, held);
+                    let active = fragment_core::connection_accounts::active_for(allowed.as_deref(), agent.accounts.get(&p.name).map(String::as_str), held);
+                    if !active.is_empty() {
+                        // Provider-level placeholder populates the standard env var (e.g.
+                        // GOOGLE_OAUTH_ACCESS_TOKEN) so unqualified calls from an already-running
+                        // shell always follow the current owner/agent default at swap time.
+                        let tag = keys[0].tag(&view.computer, &agent.fragment, &p.name);
+                        agent.credentials.push(AgentCredential {
+                            provider: p.name.clone(),
+                            kind: p.kind,
+                            env: p.env.clone(),
+                            placeholder: Placeholder::new(p.kind, &p.name, &tag).text(),
+                            hosts: p.hosts.clone(),
+                            model_base: None,
+                            account_id: None,
+                            account: None,
+                            nickname: None,
+                            default: false,
+                            access: None,
+                            granted: None,
+                        });
+                    }
+                    for (acct, is_default) in active {
+                        let tag = keys[0].account_tag(&view.computer, &agent.fragment, &p.name, &acct.id);
+                        agent.credentials.push(AgentCredential {
+                            provider: p.name.clone(),
+                            kind: p.kind,
+                            env: vec![],
+                            placeholder: Placeholder::new(p.kind, &p.name, &tag).text(),
+                            hosts: p.hosts.clone(),
+                            model_base: None,
+                            account_id: Some(acct.id.clone()),
+                            account: acct.account.clone(),
+                            nickname: acct.nickname.clone(),
+                            default: is_default,
+                            access: acct.access,
+                            granted: acct.granted.clone(),
+                        });
+                    }
+                    continue;
+                }
                 let available = match p.kind {
-                    Kind::Connection => states.get(&p.name) == Some(&ProviderState::Connected),
+                    Kind::Connection => {
+                        states.get(&p.name) == Some(&ProviderState::Connected)
+                            && agent_grants.allows_single_account(&p.name, None)
+                    }
                     Kind::Operator => crate::keys::holds_operator_key(&self.env, &p.name),
                     Kind::Own => own.contains(&p.name),
                 };
@@ -3436,6 +3533,12 @@ impl ComputerCell {
                     placeholder: Placeholder::new(p.kind, &p.name, &tag).text(),
                     hosts: p.hosts.clone(),
                     model_base: p.models.as_ref().map(|m| m.base_url.clone()),
+                    account_id: None,
+                    account: None,
+                    nickname: None,
+                    default: false,
+                    access: None,
+                    granted: None,
                 });
             }
         }
@@ -3454,7 +3557,7 @@ impl ComputerCell {
             }
         }
         let told = self.states_told.get();
-        let mut listed = BTreeMap::new();
+        let mut listed = crate::connections::ListedAccounts::default();
         let (states, until) = match crate::connections::connection_states(&self.env, self.cfg, owner, self.workos_user(owner), Some(&mut listed)).await {
             Ok(s) => (s, now + STATES_TTL_MS),
             Err(e) => {
@@ -3567,7 +3670,7 @@ impl ComputerCell {
             phase,
             generation: life.generation(),
             why,
-            notices: notices(&life, &saves, &images, &self.rules()),
+            notices: self.told(&life, &saves, &images)?,
             agents: self.agents()?,
             origin,
             credential_env: vec![],
@@ -3934,6 +4037,12 @@ impl ComputerCell {
                     self.heard_ms.set(Some(now));
                     let disk = Some(DiskFacts { mount_ms: b.disk.mount_ms, misses: b.disk.misses, refetches: b.disk.refetches, slept_unshipped: None }).filter(|d| d.mount_ms.is_some() || d.misses.is_some() || d.refetches.is_some());
                     log_start(self.starts.borrow_mut().heard(now, disk));
+                    // what its guest says of reaching what its agents need, its
+                    // owner's open pages told as it changes (FIN-1108)
+                    let life = self.lifecycle()?;
+                    if !b.reach.is_empty() && self.reach_heard(&b.reach, life.running().unwrap_or(life.generation()))? {
+                        self.tell_owner().await;
+                    }
                 }
                 if b.simplex {
                     self.said_simplex().await?;
@@ -4225,25 +4334,58 @@ impl ComputerCell {
             (Method::Put, ["agents", fragment, "accounts", provider]) => {
                 // a body that forgot the field is not a reset to the default
                 let named = body_json::<AgentAccount>(&mut req).await;
-                let AgentAccount { account } = named.map_err(|e| CellError::invalid(format!("name an account: its id, as GET /api/connections lists it, or null for the default ({})", e.message)))?;
-                if self.cfg.providers.get(provider).is_none_or(|p| p.kind != Kind::Connection || !p.several()) {
+                let AgentAccount { account, mut accounts } = named.map_err(|e| CellError::invalid(format!("name an account: its id, as GET /api/connections lists it, or null for the default ({})", e.message)))?;
+                let row = self.cfg.providers.get(provider).filter(|p| p.kind == Kind::Connection);
+                let clearing = account.is_none() && accounts.is_none();
+                let is_several = row.is_some_and(|p| p.several());
+                if row.is_none() || (!is_several && !clearing) {
                     return Err(CellError::invalid(format!("{provider} is no connection here that takes several accounts")));
                 }
-                if let Some(account) = &account {
-                    // one of the owner's accounts there, as their list names it
-                    let mut listed = BTreeMap::new();
-                    crate::connections::connection_states(&self.env, self.cfg, &who, self.workos_user(&who), Some(&mut listed)).await?;
-                    if !listed.get(*provider).is_some_and(|l| l.iter().any(|a| !a.fenced && a.id.as_deref() == Some(account.as_str()))) {
-                        return Err(CellError::new(ErrorCode::NotFound, format!("no {provider} account {account:?} of yours: GET /api/connections lists them")));
+                if !is_several {
+                    let identity = self.runs(fragment)?;
+                    let current = self.grants_of(fragment, &identity, None).await?;
+                    if !current.has_account_restriction(provider) {
+                        return Err(CellError::invalid(format!("{provider} is no connection here that takes several accounts")));
                     }
-                    if !fragment_core::connection_accounts::valid_account_id(account) {
-                        return Err(CellError::invalid("an account is its id, as GET /api/connections lists it"));
+                }
+                if let Some(list) = accounts.as_mut() {
+                    if list.len() > usize::from(catalog::ACCOUNTS_MAX) || list.iter().any(|a| !fragment_core::connection_accounts::valid_account_id(a)) {
+                        return Err(CellError::invalid(format!("accounts are at most {} account ids, as GET /api/connections lists them", catalog::ACCOUNTS_MAX)));
+                    }
+                    list.sort_unstable();
+                    list.dedup();
+                }
+                if let (Some(def), Some(list)) = (&account, &accounts) {
+                    if !list.iter().any(|a| a == def) {
+                        return Err(CellError::invalid("the agent's default account must be one of its allowed accounts"));
+                    }
+                }
+                let needs_list = account.is_some() || accounts.as_ref().is_some_and(|l| !l.is_empty());
+                if needs_list {
+                    // every named account must be one of the owner's non-fenced accounts there
+                    let mut listed = crate::connections::ListedAccounts::default();
+                    crate::connections::connection_states(&self.env, self.cfg, &who, self.workos_user(&who), Some(&mut listed)).await?;
+                    let theirs = listed.accounts.get(*provider).map(Vec::as_slice).unwrap_or_default();
+                    let owns = |id: &str| theirs.iter().any(|a| !a.fenced && a.id.as_deref() == Some(id));
+                    if let Some(a) = &account {
+                        if !owns(a) {
+                            return Err(CellError::new(ErrorCode::NotFound, format!("no {provider} account {a:?} of yours: GET /api/connections lists them")));
+                        }
+                        if !fragment_core::connection_accounts::valid_account_id(a) {
+                            return Err(CellError::invalid("an account is its id, as GET /api/connections lists it"));
+                        }
+                    }
+                    if let Some(list) = &accounts {
+                        if let Some(bad) = list.iter().find(|a| !owns(a)) {
+                            return Err(CellError::new(ErrorCode::NotFound, format!("no {provider} account {bad:?} of yours: GET /api/connections lists them")));
+                        }
                     }
                 }
                 let identity = self.runs(fragment)?;
-                let change = json!({ "provider": provider, "account": account });
+                let change = json!({ "provider": provider, "account": account, "accounts": accounts });
                 let set = self.grants_of(fragment, &identity, Some((&who, change))).await?;
                 assert_eq!(set.account(provider), account.as_deref(), "its fragment holds the account as its owner picked it");
+                assert_eq!(set.account_set(provider), accounts.as_deref(), "its fragment holds the account set as its owner narrowed it");
                 // its owner's other pages read it again
                 self.tell_owner().await;
                 json_response(&self.view().await?)
@@ -4490,10 +4632,16 @@ impl ComputerCell {
             return Err(CellError::invalid(format!("ask for 1 to {} placeholders", swap::PLACEHOLDERS_MAX)));
         }
         let id = self.must(MetaKey::Id)?;
+        let computer_owner = self.must(MetaKey::Owner)?;
         let rows = self.rows("SELECT fragment, owner, identity FROM agents ORDER BY added_at", vec![])?;
         let fragments: Vec<String> = rows.iter().filter_map(|r| r["fragment"].as_str().map(str::to_string)).collect();
         let keys = crate::keys::tag_keys(&self.env).await?;
+        let has_several = b.placeholders.iter().any(|p| p.connection && self.cfg.providers.named(&p.provider, true).is_some_and(|row| row.several()));
+        if has_several {
+            let _ = self.connection_states(&computer_owner).await;
+        }
         let mut agent: Option<&str> = None;
+        let mut targets: Vec<Option<String>> = Vec::with_capacity(b.placeholders.len());
         for p in &b.placeholders {
             // a key's name no catalog key has is its agent's person's Vault's to answer
             if let Some(provider) = self.cfg.providers.named(&p.provider, p.connection) {
@@ -4501,16 +4649,22 @@ impl ComputerCell {
                     return Err(CellError::new(ErrorCode::Forbidden, format!("{} is for {}, not {}", provider.name, provider.where_taken().join(", "), b.host)));
                 }
             }
-            let named = swap::agent_of(&keys, &id, &fragments, &p.provider, &p.tag).ok_or_else(|| {
+            let held_ids: Vec<String> = if p.connection && self.cfg.providers.named(&p.provider, true).is_some_and(|row| row.several()) {
+                self.accounts.borrow().get(&p.provider).map(|l| l.iter().map(|h| h.id.clone()).collect()).unwrap_or_default()
+            } else {
+                vec![]
+            };
+            let (named, target_account) = swap::target_of(&keys, &id, &fragments, &p.provider, &held_ids, &p.tag).ok_or_else(|| {
                 CellError::new(
                     ErrorCode::Forbidden,
-                    format!("this {} placeholder names no agent on this computer: forged, another computer's, or an agent removed from it (read GET /api/computer again)", p.provider),
+                    format!("this {} placeholder names no agent on this computer: forged, another computer's, an agent removed from it, or an account disconnected since (read GET /api/computer again)", p.provider),
                 )
             })?;
             if agent.is_some_and(|a| a != named) {
                 return Err(CellError::invalid("one request's placeholders name one agent: send another's in a request of its own"));
             }
             agent = Some(named);
+            targets.push(target_account.map(str::to_string));
         }
         let agent = agent.expect("at least one placeholder, each naming an agent");
         let row = rows.iter().find(|r| r["fragment"] == agent).expect("the agent named is one of the rows read");
@@ -4548,7 +4702,7 @@ impl ComputerCell {
         let mut counted: Vec<&str> = vec![];
         // a Vault's secret (a key's name no catalog key has) is its egress's to ask
         // the agent's person's Vault for, this agent's now that its tag says so
-        for p in b.placeholders.iter().filter(|p| self.cfg.providers.named(&p.provider, p.connection).is_some()) {
+        for (p, target_account) in b.placeholders.iter().zip(targets.iter()).filter(|(p, _)| self.cfg.providers.named(&p.provider, p.connection).is_some()) {
             let provider = self.cfg.providers.named(&p.provider, p.connection).expect("a catalog's, filtered so");
             // someone else's ask uses the owner's paid tools when the place
             // lends their credit, and their accounts and keys when it lends
@@ -4576,7 +4730,27 @@ impl ComputerCell {
                         Some(Takes::Account(a)) => Some((a, b.host.as_str())),
                         _ => None,
                     };
-                    self.connection_token(&owner, &provider.name, agent, grants.account(&provider.name), at).await?
+                    let allowed = if provider.several() {
+                        let held = self.accounts.borrow().get(&provider.name).cloned().unwrap_or_default();
+                        if let Some(acct_id) = target_account.as_deref() {
+                            if !grants.allows_account(&provider.name, acct_id, &held) {
+                                return Err(CellError::new(
+                                    ErrorCode::Forbidden,
+                                    format!("{agent} may not use that {} account: its owner narrowed which {} accounts it may use", provider.name, provider.name),
+                                ));
+                            }
+                        }
+                        grants.allowed_accounts(&provider.name, &held)
+                    } else {
+                        if !grants.allows_single_account(&provider.name, None) {
+                            return Err(CellError::new(
+                                ErrorCode::Forbidden,
+                                format!("{agent} may not use {}: its saved account restriction cannot be verified now that {} allows a single account", provider.name, provider.name),
+                            ));
+                        }
+                        None
+                    };
+                    self.connection_token(&owner, &provider.name, agent, allowed.as_deref(), grants.account(&provider.name), target_account.as_deref(), at).await?
                 }
                 // its call gated on its owner's standing and charged after
                 // (`egress_swap`), within its calls an hour here, and counted
@@ -4615,7 +4789,8 @@ impl ComputerCell {
     /// account names that very host (`AccountHost::of_metadata`): a host
     /// under the suffix is anyone's (a Salesforce org anyone makes), so a
     /// token goes to its own account's alone.
-    async fn connection_token(&self, owner: &str, provider: &str, agent: &str, pick: Option<&str>, at: Option<(&AccountHost, &str)>) -> CellResult<String> {
+    #[allow(clippy::too_many_arguments)]
+    async fn connection_token(&self, owner: &str, provider: &str, agent: &str, allowed: Option<&[String]>, pick: Option<&str>, target: Option<&str>, at: Option<(&AccountHost, &str)>) -> CellResult<String> {
         // only one its states say is connected, as the guest's view lists
         // them: one its owner disconnected stays refused, whatever Pipes
         // may hold for it since (an import landed late: registry/
@@ -4628,7 +4803,7 @@ impl ComputerCell {
         let account = match self.cfg.providers.get(provider).is_some_and(|p| p.several()) {
             true => {
                 let held = self.accounts.borrow().get(provider).cloned().unwrap_or_default();
-                match fragment_core::connection_accounts::chosen(pick, &held) {
+                match fragment_core::connection_accounts::chosen_for(allowed, pick, target, &held) {
                     Ok(id) => Some(id.to_string()),
                     Err(Unchosen::NeedsReauthorization) => return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} again: the account {agent} uses needs authorizing again"))),
                     Err(Unchosen::NotConnected) => return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: no account is connected"))),
