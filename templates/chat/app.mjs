@@ -48,9 +48,12 @@ const PAGE_LIMIT = 200;
 // Dirty buckets flushed per `sync_index` call (bounded subrequest/CPU budget).
 const BATCH = 4;
 // Steps budget inside one `index_chat` job run (`JOB_STEPS_MAX` = 256).
-const STEPS_MAX = 180;
-// Rate-limit / transient-error backoffs per run before exiting cleanly.
-const WAITS_MAX = 3;
+export const STEPS_MAX = 180;
+// Rate-limit / transient-error backoffs per run before handing off to a continuation run.
+export const WAITS_MAX = 3;
+// Continuation hops chained via `job.call("index_chat", { hop })` (under `HOP_DEPTH_MAX` = 16,
+// matching `templates/brain/app.mjs`).
+export const HOPS_MAX = 12;
 // Coalesced channel-trigger dwell: 10 x 3.5s = 35s (matches cell COALESCE_WINDOW_MS).
 const COALESCE_TICKS = 10;
 const COALESCE_TICK_MS = 3500;
@@ -528,7 +531,15 @@ export class App extends DurableObject {
       });
     }
 
-    if (full === true || this.#get("full") !== null) {
+    if (full === true) this.#set("full", "1");
+
+    const until = Number(this.#get("waiting") ?? 0);
+    if (until > Date.now()) {
+      return { ...NOTHING_DONE, claimed: 0, pending: this.#pending(), wait: until - Date.now(), more: false };
+    }
+    if (until) this.#unset("waiting");
+
+    if (this.#get("full") !== null) {
       this.ctx.storage.transactionSync(() => {
         const oldMax = sql.exec("SELECT MAX(bucket) AS m FROM chat_buckets").toArray()[0]?.m;
         if (oldMax !== null && oldMax !== undefined) {
@@ -542,12 +553,6 @@ export class App extends DurableObject {
         this.#unset("full");
       });
     }
-
-    const until = Number(this.#get("waiting") ?? 0);
-    if (until > Date.now()) {
-      return { ...NOTHING_DONE, claimed: 0, pending: this.#pending(), wait: until - Date.now(), more: false };
-    }
-    if (until) this.#unset("waiting");
 
     // Phase A: scan new authoritative records from `chat` channel past `cursor_seq`.
     const cursorSeq = Number(this.#get("cursor_seq") ?? 0);
@@ -840,19 +845,31 @@ export class App extends DurableObject {
     return { more: true, wait: 0 };
   }
 
-  /// Triggered on `chat` (coalesced), `installed`, `woke`, or manual `{ full: true }`.
-  /// Drains authoritative channel records via `sync_index` into `SearchIndex`.
-  async index_chat({ full = false } = {}, job) {
-    const allowed = job.via === "channel" || job.via === "installed" || job.via === "woke" || full === true;
-    if (!allowed) return { indexed: 0, why: "only channel/installed/woke trigger or full reindex" };
+  /// Triggered on `chat` (coalesced), `installed`, `woke`, continuation (`job`),
+  /// or manual `{ full: true }`. Drains authoritative channel records via
+  /// `sync_index` into `SearchIndex`, keeping each run bounded by `STEPS_MAX`
+  /// and `WAITS_MAX` and chaining a durable continuation (`job.call("index_chat",
+  /// { hop })`, up to `HOPS_MAX`) whenever retryable work remains.
+  async index_chat({ full = false, hop = 0 } = {}, job) {
+    const allowed =
+      job.via === "channel" ||
+      job.via === "installed" ||
+      job.via === "woke" ||
+      job.via === "job" ||
+      full === true;
+    if (!allowed) return { indexed: 0, why: "only channel/installed/woke/job trigger or full reindex" };
 
+    const curHop = job.via === "job" && Number.isSafeInteger(hop) && hop > 0 ? hop : 0;
     let steps = 0;
     let totalIndexed = 0;
     let waits = 0;
     let firstFull = full === true;
+    let last = { claimed: 0, pending: 0, wait: 0, more: false };
+    let remaining = false;
 
     const drain = async () => {
       let speakers = null;
+      remaining = false;
       while (steps < STEPS_MAX) {
         const input = {};
         if (firstFull) input.full = true;
@@ -860,9 +877,14 @@ export class App extends DurableObject {
         const res = await job.call("sync_index", input);
         firstFull = false;
         speakers = null;
+        last = res;
         steps++;
         totalIndexed += res.indexed ?? 0;
-        if (Array.isArray(res.need_speakers) && res.need_speakers.length > 0 && steps + 3 < STEPS_MAX) {
+        if (Array.isArray(res.need_speakers) && res.need_speakers.length > 0) {
+          if (steps + 3 >= STEPS_MAX) {
+            remaining = true;
+            break;
+          }
           const members = await job.members();
           steps++;
           const people = (await job.people(res.need_speakers)) ?? {};
@@ -877,19 +899,31 @@ export class App extends DurableObject {
           continue;
         }
         if (res.wait > 0) {
-          if (waits >= WAITS_MAX) break;
+          if (waits >= WAITS_MAX || steps >= STEPS_MAX) {
+            remaining = true;
+            break;
+          }
           await job.sleep(res.wait);
           steps++;
           waits++;
           continue;
         }
+        if (!res.more && (res.pending ?? 0) === 0) {
+          remaining = false;
+          break;
+        }
         const progressed = (res.indexed ?? 0) + (res.unchanged ?? 0) + (res.skipped ?? 0) + (res.full ?? 0) + (res.stale ?? 0) > 0;
         if (res.more || (res.claimed > 0 && progressed)) continue;
-        if (res.pending === 0 || (res.claimed > 0 && !progressed)) break;
-        if (waits >= WAITS_MAX) break;
+        if (waits >= WAITS_MAX || steps >= STEPS_MAX) {
+          remaining = true;
+          break;
+        }
         await job.sleep(CLAIM_MS + 5000);
         steps++;
         waits++;
+      }
+      if (!remaining && (last.wait > 0 || last.more === true || (last.pending ?? 0) > 0)) {
+        remaining = true;
       }
     };
 
@@ -898,14 +932,32 @@ export class App extends DurableObject {
     // Coalesce dwell for channel-triggered runs: stay active for ~35s (matching
     // cell COALESCE_WINDOW_MS) while polling every 3.5s so bursts of interim or
     // back-to-back messages index within <= 3.5s without tripping the 120/hr breaker.
-    if (job.via === "channel") {
+    // Skip dwell when exiting early with remaining work so the continuation starts promptly.
+    if (job.via === "channel" && !remaining) {
       for (let t = 0; t < COALESCE_TICKS && steps + 4 < STEPS_MAX; t++) {
         await job.sleep(COALESCE_TICK_MS);
         steps++;
         await drain();
+        if (remaining) break;
       }
     }
 
-    return { indexed: totalIndexed, steps, waits };
+    let next = false;
+    if (remaining) {
+      if (curHop < HOPS_MAX) {
+        const queued = await job.call("index_chat", { hop: curHop + 1 });
+        steps++;
+        if (queued?.status === "blocked") {
+          throw new Error(`index_chat: continuation blocked at hop ${curHop + 1} (pending=${last.pending ?? 0})`);
+        }
+        next = true;
+      } else {
+        throw new Error(
+          `index_chat: retryable work remains after ${HOPS_MAX} continuation hops (pending=${last.pending ?? 0}, wait=${last.wait ?? 0})`,
+        );
+      }
+    }
+
+    return { indexed: totalIndexed, steps, waits, pending: last.pending ?? 0, next };
   }
 }

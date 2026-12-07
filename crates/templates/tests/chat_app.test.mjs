@@ -48,20 +48,39 @@ function makeSqlStorage() {
   };
 }
 
-function makeHarness({ channelRecords = [], upsertImpl } = {}) {
+function makeHarness({ channelRecords = [], upsertImpl, virtualClock = false } = {}) {
   const storage = makeSqlStorage();
   const upserts = [];
+  const queuedRuns = [];
+  let nextRunId = 1;
   const app = new App({ storage }, {});
+  // Keep records ordered for O(log N) slice reads in large-backlog tests while
+  // still supporting tests that push new records onto `channelRecords`.
+  const sortedRecords = () => {
+    for (let i = 1; i < channelRecords.length; i++) {
+      if (channelRecords[i].seq < channelRecords[i - 1].seq) {
+        return [...channelRecords].sort((a, b) => a.seq - b.seq);
+      }
+    }
+    return channelRecords;
+  };
   app.channels = {
     async read(name, { after = 0, limit = 200 } = {}) {
       assert.equal(name, "chat");
-      const matching = channelRecords.filter((r) => r.seq > after).sort((a, b) => a.seq - b.seq);
-      const slice = matching.slice(0, limit);
+      const ordered = sortedRecords();
+      let lo = 0;
+      let hi = ordered.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (ordered[mid].seq <= after) lo = mid + 1;
+        else hi = mid;
+      }
+      const slice = ordered.slice(lo, lo + limit);
       return {
         channel: "chat",
         records: slice,
         next: slice.length ? slice[slice.length - 1].seq : after,
-        more: matching.length > slice.length,
+        more: lo + slice.length < ordered.length,
       };
     },
   };
@@ -77,12 +96,25 @@ function makeHarness({ channelRecords = [], upsertImpl } = {}) {
       return { deleted: true };
     },
   };
-  const makeJob = (via = "channel") => ({
+  let now = Date.now();
+  const tick = (ms) => {
+    now += ms;
+  };
+  const makeJob = (via = "channel", { depth = 0 } = {}) => ({
     via,
+    depth,
     fragment: "launch--a1b2",
     sleeps: [],
     pushes: [],
     async call(op, input) {
+      if (op === "index_chat") {
+        const id = nextRunId++;
+        if (depth + 1 > 16) {
+          return { run: id, status: "blocked" };
+        }
+        queuedRuns.push({ id, op, input, via: "job", depth: depth + 1 });
+        return { run: id, status: "queued" };
+      }
       return app[op](input, { via: "job", role: "editor", principal: "npub1chat" });
     },
     async members() {
@@ -111,10 +143,14 @@ function makeHarness({ channelRecords = [], upsertImpl } = {}) {
     },
     async sleep(ms) {
       this.sleeps.push(ms);
-      storage.sql.exec("DELETE FROM chat_state WHERE k = 'waiting'");
+      if (virtualClock) {
+        tick(ms);
+      } else {
+        storage.sql.exec("DELETE FROM chat_state WHERE k = 'waiting'");
+      }
     },
   });
-  return { app, storage, upserts, deleted, channelRecords, makeJob };
+  return { app, storage, upserts, deleted, channelRecords, queuedRuns, makeJob, getNow: () => now, tick };
 }
 
 test("extractMessage skips interim replies, control records, and empty bodies while keeping attachments", () => {
@@ -502,4 +538,195 @@ test("JSON-escape-heavy exchanges stay under 4 MiB serialized JSON, and stale pr
   await raceHarness.app.index_chat({ full: true }, raceHarness.makeJob("call"));
   assert.ok(raceHarness.deleted.some((d) => d.source === "chat/0002"));
   assert.ok(!raceHarness.deleted.some((d) => d.source === "chat/0001"), "prune deleted concurrently created live chat/0001");
+});
+
+test("wait-budget exhaustion (four 429s then 5th succeeds) schedules durable continuation and indexes quiet chat without another post", async (t) => {
+  for (const via of ["woke", "channel"]) {
+    const realNow = Date.now;
+    let calls = 0;
+    const succeeded = [];
+    const harness = makeHarness({
+      virtualClock: true,
+      channelRecords: [
+        { seq: 1, at: 1_700_000_000_000, principal: "npub1maya", author: "person", body: { text: `Quiet chat recovery needle (${via})` } },
+      ],
+      upsertImpl(payload) {
+        calls++;
+        if (calls <= 4) {
+          throw Object.assign(new Error("rate limited"), { code: "rate_limited", status: 429, retry_after_ms: 5000 });
+        }
+        succeeded.push(payload);
+        return { written: true, cleared: false };
+      },
+    });
+    Date.now = harness.getNow;
+    t.after(() => {
+      Date.now = realNow;
+    });
+
+    const job0 = harness.makeJob(via);
+    const r0 = await harness.app.index_chat({}, job0);
+    assert.equal(r0.indexed, 0, `${via}: run 0 should not have indexed during 429s`);
+    assert.equal(r0.waits, 3, `${via}: run 0 stays bounded at WAITS_MAX = 3 sleeps`);
+    assert.equal(r0.next, true, `${via}: run 0 must schedule a continuation`);
+    assert.equal(calls, 4, `${via}: run 0 stops after 4th 429`);
+    assert.equal(harness.queuedRuns.length, 1, `${via}: exactly one continuation run enqueued`);
+    assert.deepEqual(harness.queuedRuns[0].input, { hop: 1 });
+    assert.equal(harness.queuedRuns[0].via, "job");
+    // Channel-triggered run exiting on wait budget must NOT waste coalesce dwell ticks.
+    assert.equal(job0.sleeps.length, 3, `${via}: no coalesce dwell ticks after wait-budget exit`);
+
+    // Drain queued continuation runs automatically (no new post, no manual reindex).
+    const runs = [r0];
+    while (harness.queuedRuns.length > 0) {
+      const next = harness.queuedRuns.shift();
+      const job = harness.makeJob(next.via, { depth: next.depth });
+      runs.push(await harness.app.index_chat(next.input, job));
+    }
+    assert.equal(runs.length, 2, `${via}: finishes on hop 1`);
+    assert.equal(runs[1].indexed, 1, `${via}: hop 1 indexes the message on 5th call`);
+    assert.equal(runs[1].pending, 0, `${via}: hop 1 leaves zero pending`);
+    assert.equal(runs[1].next, false, `${via}: hop 1 schedules no further continuation`);
+    assert.equal(calls, 5, `${via}: 5th upsert succeeded`);
+    assert.equal(harness.storage.sql.exec("SELECT COUNT(*) AS n FROM chat_buckets WHERE dirty_gen IS NOT NULL").one().n, 0);
+    assert.ok(succeeded.some((u) => u.sections.some((s) => s.text.includes(`Quiet chat recovery needle (${via})`))));
+    Date.now = realNow;
+  }
+});
+
+test("step-budget exhaustion on a large backlog schedules durable continuation until the final message is indexed", async () => {
+  // 1. Scan-heavy backlog exceeding STEPS_MAX (180) sync_index scans (800 records/scan -> 148,000+ records).
+  const scanRecords = [
+    { seq: 1, at: 1_700_000_000_000, principal: "npub1maya", author: "person", body: { text: "Opening message" } },
+  ];
+  for (let s = 2; s <= 148_001; s++) {
+    scanRecords.push({ seq: s, at: 1_700_000_000_000 + s, principal: "npub1juniper", author: "agent", body: { text: "working", interim: true } });
+  }
+  scanRecords.push({
+    seq: 148_002,
+    at: 1_700_000_200_000,
+    principal: "npub1maya",
+    author: "person",
+    body: { text: "Final scan-backlog needle past step budget" },
+  });
+
+  const scanHarness = makeHarness({ channelRecords: scanRecords });
+  const scanRuns = [];
+  scanRuns.push(await scanHarness.app.index_chat({}, scanHarness.makeJob("installed")));
+  assert.equal(scanRuns[0].next, true, "scan backlog must schedule continuation when step budget is hit");
+  assert.ok(scanRuns[0].steps <= 181, `run 0 steps (${scanRuns[0].steps}) must remain strictly bounded`);
+  assert.equal(scanHarness.queuedRuns.length, 1);
+  assert.deepEqual(scanHarness.queuedRuns[0].input, { hop: 1 });
+
+  while (scanHarness.queuedRuns.length > 0) {
+    const next = scanHarness.queuedRuns.shift();
+    const res = await scanHarness.app.index_chat(next.input, scanHarness.makeJob(next.via, { depth: next.depth }));
+    assert.ok(res.steps <= 181, `continuation run steps (${res.steps}) must remain bounded`);
+    scanRuns.push(res);
+  }
+  assert.ok(scanRuns.length >= 2, "took at least 2 bounded runs");
+  assert.equal(scanRuns.at(-1).next, false);
+  assert.equal(scanRuns.at(-1).pending, 0);
+  assert.equal(scanHarness.storage.sql.exec("SELECT COUNT(*) AS n FROM chat_buckets WHERE dirty_gen IS NOT NULL").one().n, 0);
+  const scanText = scanHarness.upserts.flatMap((u) => u.sections.map((s) => s.text)).join("\n");
+  assert.match(scanText, /Opening message/);
+  assert.match(scanText, /Final scan-backlog needle past step budget/);
+
+  // 2. Flush-heavy backlog exceeding STEPS_MAX * BATCH (180 * 4 = 720) dirty buckets.
+  const bucketCount = 735;
+  const flushRecords = [];
+  for (let b = 0; b < bucketCount; b++) {
+    const seq = b + 1;
+    flushRecords.push({
+      seq,
+      at: 1_700_000_000_000 + seq * 1000,
+      principal: "npub1maya",
+      author: "person",
+      body: { text: b === bucketCount - 1 ? "Final dirty-bucket needle past step budget" : `Bucket message ${b}` },
+    });
+  }
+  const flushHarness = makeHarness({ channelRecords: flushRecords });
+  // Pre-seed initialized index state (clear constructor's initial `full` flag) with
+  // cursor at end and 735 dirty single-turn buckets so Phase B alone exceeds STEPS_MAX.
+  flushHarness.storage.sql.exec("DELETE FROM chat_state WHERE k = 'full'");
+  flushHarness.storage.sql.exec("INSERT OR REPLACE INTO chat_state (k, v) VALUES ('cursor_seq', ?)", String(bucketCount));
+  flushHarness.storage.sql.exec("INSERT OR REPLACE INTO chat_speakers (principal, name, at) VALUES ('npub1maya', 'Maya', ?)", Date.now());
+  for (let b = 0; b < bucketCount; b++) {
+    const seq = b + 1;
+    const endSeq = b === bucketCount - 1 ? null : seq;
+    flushHarness.storage.sql.exec(
+      "INSERT INTO chat_buckets (bucket, start_seq, last_seq, end_seq, turn_offset, turn_count, dirty_gen) VALUES (?, ?, ?, ?, ?, 1, 1)",
+      b, seq, seq, endSeq, b,
+    );
+  }
+
+  const flushRuns = [];
+  flushRuns.push(await flushHarness.app.index_chat({}, flushHarness.makeJob("woke")));
+  assert.equal(flushRuns[0].next, true, "dirty-bucket backlog must schedule continuation when step budget is hit");
+  assert.ok(flushRuns[0].steps <= 181, `run 0 steps (${flushRuns[0].steps}) must remain bounded`);
+  assert.equal(flushRuns[0].indexed, 720, "run 0 flushes exactly STEPS_MAX * BATCH = 720 buckets");
+  assert.equal(flushHarness.queuedRuns.length, 1);
+
+  while (flushHarness.queuedRuns.length > 0) {
+    const next = flushHarness.queuedRuns.shift();
+    const res = await flushHarness.app.index_chat(next.input, flushHarness.makeJob(next.via, { depth: next.depth }));
+    assert.ok(res.steps <= 181, `continuation run steps (${res.steps}) must remain bounded`);
+    flushRuns.push(res);
+  }
+  assert.equal(flushRuns.length, 2, "735 buckets drain in 2 bounded hops");
+  assert.equal(flushRuns[1].indexed, 15, "hop 1 flushes the remaining 15 buckets");
+  assert.equal(flushRuns[1].next, false);
+  assert.equal(flushRuns[1].pending, 0);
+  assert.equal(flushHarness.storage.sql.exec("SELECT COUNT(*) AS n FROM chat_buckets WHERE dirty_gen IS NOT NULL").one().n, 0);
+  const finalBucket = flushHarness.upserts.find((u) => u.source === `chat/${String(bucketCount - 1).padStart(4, "0")}`);
+  assert.ok(finalBucket, "final bucket was upserted");
+  assert.match(finalBucket.sections[0].text, /Final dirty-bucket needle past step budget/);
+});
+
+test("terminal hop exhaustion and blocked continuation throw so woke_due restarts later, and direct call with hop is refused", async (t) => {
+  const realNow = Date.now;
+  const harness = makeHarness({
+    virtualClock: true,
+    channelRecords: [
+      { seq: 1, at: 1_700_000_000_000, principal: "npub1maya", author: "person", body: { text: "Persistent outage message" } },
+    ],
+    upsertImpl() {
+      throw Object.assign(new Error("still rate limited"), { code: "rate_limited", status: 429, retry_after_ms: 5000 });
+    },
+  });
+  Date.now = harness.getNow;
+  t.after(() => {
+    Date.now = realNow;
+  });
+
+  // Direct non-job call with { hop: 1 } and full !== true must be refused.
+  const refused = await harness.app.index_chat({ hop: 1 }, harness.makeJob("call"));
+  assert.equal(refused.indexed, 0);
+  assert.match(refused.why, /only/);
+  assert.equal(harness.queuedRuns.length, 0);
+
+  // Persistent 429 across all hops: hops 0..11 succeed with next=true, terminal hop 12 throws (held).
+  let hop = 0;
+  let res = await harness.app.index_chat({}, harness.makeJob("woke"));
+  assert.equal(res.next, true);
+  while (harness.queuedRuns.length > 0) {
+    const next = harness.queuedRuns.shift();
+    hop = next.input.hop;
+    if (hop < 12) {
+      res = await harness.app.index_chat(next.input, harness.makeJob(next.via, { depth: next.depth }));
+      assert.equal(res.next, true);
+    } else {
+      await assert.rejects(
+        () => harness.app.index_chat(next.input, harness.makeJob(next.via, { depth: next.depth })),
+        /retryable work remains/,
+      );
+    }
+  }
+  assert.equal(hop, 12, "reached terminal HOPS_MAX = 12 before throwing");
+
+  // Blocked continuation at HOP_DEPTH_MAX throws instead of silently succeeding with dirty buckets.
+  await assert.rejects(
+    () => harness.app.index_chat({}, harness.makeJob("woke", { depth: 16 })),
+    /continuation blocked/,
+  );
 });
