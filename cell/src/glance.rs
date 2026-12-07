@@ -136,7 +136,7 @@ async fn kept(cache: &Cache, key: &str) -> Option<(i64, Read)> {
     let mut resp = match cache.get(key, true).await {
         Ok(found) => found?,
         Err(e) => {
-            console_error!("{}", serde_json::json!({ "event": "glance.cache-unread", "error": e.to_string() }));
+            console_error!("{}", serde_json::json!({ "event": "glance.cache-unread" }));
             return None;
         }
     };
@@ -158,7 +158,7 @@ async fn keep(cache: &Cache, key: &str, at: i64, read: &Read) {
         cache.put(key, resp).await
     };
     if let Err(e) = kept.await {
-        console_error!("{}", serde_json::json!({ "event": "glance.cache-unkept", "error": e.to_string() }));
+        console_error!("{}", serde_json::json!({ "event": "glance.cache-unkept" }));
     }
 }
 

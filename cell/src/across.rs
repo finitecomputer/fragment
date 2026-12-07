@@ -88,8 +88,9 @@ async fn question_vector(env: &Env, cfg: &Config, who: &Signed, asked: &Across, 
     // document prefix (searchable.rs)
     Ok(match embedded(env, &[cfg.models.embeddings.question(&asked.q)], &payer, agent, None, ctx, None).await? {
         Embedding::Vectors { vectors, .. } => vectors.into_iter().next().map(|v| rules::vector_b64(&v)),
-        Embedding::Refused { status, text, .. } => {
-            console_warn!("{}", json!({ "event": "search.across-unembedded", "status": status, "why": text }));
+        // its status, never the vendor's words, which may echo the query
+        Embedding::Refused { status, .. } => {
+            console_warn!("{}", json!({ "event": "search.across-unembedded", "status": status }));
             None
         }
     })

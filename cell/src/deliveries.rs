@@ -451,7 +451,7 @@ async fn consume_one(raw: RawMessage, env: &Env, cfg: &Config, dead: bool) {
             // one no cell of this release sends (an older one's, say): no
             // receiver can take it; neither retried nor marked, it is acked
             // with its batch, and the rest of the batch goes on
-            console_error!("{}", json!({ "event": "delivery.unreadable", "id": id, "message": e.to_string() }));
+            console_error!("{}", json!({ "event": "delivery.unreadable", "id": id }));
             return;
         }
     };
@@ -488,7 +488,7 @@ async fn asked(env: &Env, d: &Delivery) -> Option<Asked> {
         Ok(true) => Asked::Yes,
         Ok(false) => Asked::No,
         Err(e) => {
-            console_error!("{}", json!({ "event": "delivery.unasked", "fragment": d.fragment, "sub": sub, "message": e.message }));
+            console_error!("{}", json!({ "event": "delivery.unasked", "fragment": d.fragment, "sub": sub, "error": e.code }));
             Asked::Unanswered
         }
     })

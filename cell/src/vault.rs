@@ -450,7 +450,7 @@ async fn asker(env: &Env, signed: &Signed, named: bool) -> CellResult<(String, S
 /// notices again as it reconnects.
 async fn tell(env: &Env, person: &str) {
     if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
-        console_error!("{}", serde_json::json!({ "vault": "told", "error": e.message }));
+        console_error!("{}", serde_json::json!({ "vault": "told", "error": e.code }));
     }
 }
 
