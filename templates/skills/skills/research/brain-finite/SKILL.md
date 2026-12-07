@@ -150,7 +150,8 @@ fragment email confirmation <brain> [--clear]                      # view or dis
   `--allow @partner.org` (`--allow` **replaces** the extra-sender list,
   rather than appending).
 - **Rotatable forwarding address (`<brain>+<token>@<domain>`):** off by
-  default; enable for BYO org forwarding rules (e.g. `comms@org.example` →
+  default (requires `fragment email enable <brain>` first); enable for BYO
+  org forwarding rules (e.g. `comms@org.example` →
   `<brain>+<token>@<domain>`) that forward arbitrary external senders.
   Pass `--alias <org-addr>` to record the origin; the secret token is
   visible only to the owner in person, redacted from captured markdown,
@@ -236,8 +237,9 @@ fragment gardener run <brain> [--force]   # "Garden now"
 
 **Executing a gardening pass:**
 
-1. List unsynthesized captures (`limit` defaults to 50, max 200; repeat
-   while `more: true`):
+1. List unsynthesized captures (`limit` defaults to 50, max 200; while
+   `more: true`, pass `"after": <last-id>` or acknowledge each page before
+   fetching the next):
    ```sh
    fragment call <brain> pending_captures --input '{"wiki": "<wiki>"}'
    ```
@@ -273,14 +275,24 @@ fragment gardener run <brain> [--force]   # "Garden now"
   `google-chute` must stay private (`only_you`) so each person's OAuth
   connection stays private. Teammates who want to feed the shared brain
   create their own private chute and grant it `ingest`.
-- **Live authorization blocking & offboarding:** sharing a chute, letting
-  another person edit its code, removing a teammate from a shared brain,
-  or demoting them below `editor` **immediately blocks** subsequent
-  lent-connection use, `job.invoke` (`ingest`), and `gardener_check`
-  (`403`) on live authorization checks. This blocks future access, not
-  past data: previously captured files and git history remain, and stored
-  grants/lends should still be cleaned up explicitly (`fragment grant rm`,
-  `fragment connection unlend`) when offboarding or retiring a chute.
+- **Live authorization blocking & offboarding:**
+  - **Chute-side (`only_you`):** sharing a pull chute or letting another
+    person edit its code immediately blocks (`403`) its lent-connection
+    use and `job.invoke` (`ingest`), without affecting the brain's
+    Gardener.
+  - **Brain-side (offboarding):** removing a teammate from a shared brain
+    (or demoting them below `editor`) immediately blocks (`403`) their
+    chute's `job.invoke` (`ingest`) into that brain and their Gardener's
+    `gardener_check`. It does **not** revoke their chute's ability to read
+    its own upstream OAuth connection (revoke their org workspace access
+    in Linear/Slack/Google separately), and **demoting to `viewer` retains
+    read access** (remove them completely to stop future reads). Live
+    blocking stops future access, not past captured files or git history.
+    Only a chute's own owner can run `fragment grant rm` / `fragment
+    connection unlend` on that chute — when offboarding another teammate,
+    remove them from the brain (and any digest chat / email allowlist);
+    when retiring your own chute, clean up its stored grant and lend
+    explicitly.
 - **Audience checks (brain AND digest chat):** captured files inherit the
   target brain's visibility and members, and `--digest-chat <chat>`
   delivers synthesized summaries to everyone in that chat (`gardener set`
