@@ -3068,7 +3068,6 @@ impl ComputerCell {
             _ => (SAVE_UNMARK, true),
         };
         if final_unmark && self.lever_take(MetaKey::FailUnmark) {
-            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "unhold": "failed (lever)", "generation": generation }));
             return Some(Event::UnmarkFailed { generation });
         }
         if let Err(e) = self.mark(&g, cmd, UNMARK_EXEC_MS).await {
