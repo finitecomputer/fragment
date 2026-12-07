@@ -299,11 +299,8 @@ export function createSchedulesPage(page, h) {
     }
     const start = new Date(startOfWeek(anchor));
     const end = new Date(addDays(start.getTime(), 6));
-    const sameMonth = start.getMonth() === end.getMonth();
-    const sameYear = start.getFullYear() === end.getFullYear();
-    const a = start.toLocaleDateString([], { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
-    const b = end.toLocaleDateString([], { ...(sameMonth ? {} : { month: "short" }), day: "numeric", year: "numeric" });
-    return `${a} – ${b}`;
+    // the locale's own range: "Dec 7 – 13, 2026", "Dec 28, 2026 – Jan 3, 2027"
+    return new Intl.DateTimeFormat([], { month: "short", day: "numeric", year: "numeric" }).formatRange(start, end);
   }
 
   function stepRange(delta) {
