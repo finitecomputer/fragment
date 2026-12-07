@@ -437,7 +437,6 @@ mod tests {
         ("registry/asks.rs", 1),
         ("registry/invites.rs", 2),
         ("registry/orgs.rs", 2),
-        ("routed.rs", 1),
         ("runs_on.rs", 1),
         ("search.rs", 1),
         ("searchable.rs", 1),
