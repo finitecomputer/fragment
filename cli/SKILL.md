@@ -51,12 +51,11 @@ fragment login --host {{platform}}
 ```
 
 Once per machine. It prints a code and opens {{platform}}/cli, where
-your person signs in and types it (both show the key's ending); it says
-whose account it acts as, and keeps the host. With no browser,
-`--no-wait` prints the code and the page: give both to your person (ten
-minutes, once), then run `fragment login` again; paired, it says whose
-it is. From then on the CLI acts as them. Their account must make apps:
-a guest only edits what is shared with them.
+your person signs in and enters it (both show the key's ending), then
+saves the host. With no browser, `--no-wait` prints the code and URL
+(valid ten minutes, once); give both to your person, then run `fragment
+login` again. Their account must allow creating apps; guests only edit
+shared ones.
 
 ## Build, deploy, share
 
