@@ -1452,8 +1452,11 @@ provider's own hosts.
 - **Who may use what.** An agent may use every provider its owner has
   (decision 44); its owner may narrow it to a list, a specialization
   rather than a wall. Where a connection takes several accounts, each
-  agent uses the one its owner picked, else the oldest connected; its
-  placeholder is the same. Both are the agent fragment's (`meta`
+  agent may use every connected account by default or a subset its owner
+  allows (`account_sets`), with one provider-level placeholder for its
+  default account (its owner's per-agent pick, else the owner's chosen
+  default, else oldest connected) and an account-bound placeholder per
+  allowed connected account for explicit selection. Both are the agent fragment's (`meta`
   `grants`, `fragment_core::grants`), changed only by its owner in
   person through their computer's routes. The computer asks the agent's
   fragment for them at each request it swaps and each read of a view,
