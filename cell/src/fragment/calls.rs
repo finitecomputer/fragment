@@ -113,6 +113,28 @@ impl Call for TargetCheck {
     type Answer = Option<String>;
 }
 
+/// Checks whether a fragment may be lent one of `owner`'s connected accounts
+/// (FIN-1101): verifies ownership, kind, current life (`npub`), `only_you`,
+/// `OthersWrote`, and `Unmade`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AppLendCheck {
+    pub owner: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AppLendInfo {
+    pub life: String,
+    pub kind: FragmentKind,
+    pub only_you: bool,
+    pub others_wrote: bool,
+    pub unmade: bool,
+}
+
+impl Call for AppLendCheck {
+    const PATH: &'static str = "/call/app-lend-check";
+    type Answer = AppLendInfo;
+}
+
 /// What an agent member's owner lends it here for someone else's ask
 /// (members.rs `lend_here`), asked by that agent's fragment at each use
 /// (runs_on.rs `lent_now`): `place` is the key the ask's mandate names, so

@@ -1158,6 +1158,7 @@ impl FragmentCell {
             calls::LifeOf::PATH => reply::<calls::LifeOf>(self.life_of()),
             calls::TargetCheck::PATH => reply::<calls::TargetCheck>(self.target_check(decode(body)?).await),
             calls::InboundEmailCall::PATH => reply::<calls::InboundEmailCall>(self.receive_inbound_email(decode(body)?).await),
+            calls::AppLendCheck::PATH => reply::<calls::AppLendCheck>(self.app_lend_check(&decode(body)?)),
             calls::LendOf::PATH => reply::<calls::LendOf>(self.lend_here(&decode(body)?)),
             calls::AskFor::PATH => reply::<calls::AskFor>(self.ask_for(decode(body)?).await),
             calls::PostAsk::PATH => reply::<calls::PostAsk>(self.post_ask(decode(body)?).await),
@@ -1925,6 +1926,9 @@ impl FragmentCell {
         // its own next try and never fails the alarm.
         self.sweep_due().await?;
         self.fire_cron().await?;
+        // Ephemeral job outputs expire after a short delivery window (60s)
+        // independently of the periodic maintenance pass (`PollAt`).
+        self.scrub_ephemeral_outputs(js::now_ms())?;
         let poll_at: i64 = self.meta(MetaKey::PollAt)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         if poll_at <= js::now_ms() {
             self.trim_audit()?;

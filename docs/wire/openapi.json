@@ -466,6 +466,87 @@
         "x-fragment-direction": "out",
         "x-fragment-open": true
       },
+      "ConnectionLend": {
+        "description": "One connected-account lend to an app owned by the signer: never a token.",
+        "properties": {
+          "account": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accountLabel": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "app": {
+            "type": "string"
+          },
+          "grantedAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "app",
+          "key",
+          "provider",
+          "grantedAt"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ConnectionLendList": {
+        "description": "`GET /api/connections/lends`: every connected-account lend held by the signer.",
+        "properties": {
+          "lends": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectionLend"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lends"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ConnectionLendRemoved": {
+        "description": "`DELETE /api/connections/{provider}/apps/{app}/{key}`: whether a lend was removed.",
+        "properties": {
+          "app": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "provider",
+          "app",
+          "key",
+          "removed"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "Counts": {
         "properties": {
           "events": {
@@ -1182,6 +1263,29 @@
         ],
         "type": "object",
         "x-fragment-direction": "both"
+      },
+      "LendConnection": {
+        "additionalProperties": false,
+        "description": "`PUT /api/connections/{provider}/apps/{app}` (FIN-1101): lends one of\nthe signer's connected accounts at `provider` to their own app `app`\nunder `key`, the placeholder name the app's job code fills (`{{KEY}}`).",
+        "properties": {
+          "account": {
+            "default": null,
+            "description": "The connected account id (`GET /api/connections`'s `accounts[].id`);\nrequired when the provider supports multiple accounts, omitted for\nsingle-account providers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "The placeholder name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
       },
       "LendSecret": {
         "additionalProperties": false,
@@ -2752,7 +2856,7 @@
           },
           "ephemeral": {
             "default": false,
-            "description": "A mutation whose calls leave no ledger row (`\"ephemeral\": true`):\nno replay (the same id runs again) and no effects (docs/api.md, Apps).",
+            "description": "Ephemeral operation (`\"ephemeral\": true`, docs/api.md, Apps):\non a mutation, leaves no ledger row (no replay, no effects);\non a job, restricts `runs.output` to the initiating caller for a short\ndelivery window (60s) and scrubs `output` to NULL at rest on expiry.",
             "type": "boolean"
           },
           "input": {
@@ -4161,6 +4265,393 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
   "paths": {
+    "/api/connections/lends": {
+      "get": {
+        "operationId": "connections.lends",
+        "parameters": [
+          {
+            "description": "Optional app fragment name filter.",
+            "in": "query",
+            "name": "app",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional connection provider filter.",
+            "in": "query",
+            "name": "provider",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionLendList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lists every connected-account lend granted by the signer to their own apps: never a token.",
+        "tags": [
+          "connections"
+        ]
+      }
+    },
+    "/api/connections/{provider}/apps/{app}": {
+      "put": {
+        "operationId": "connections.lend",
+        "parameters": [
+          {
+            "description": "The connection provider's catalog name (for example `google`).",
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The app's fragment name, in full.",
+            "in": "path",
+            "name": "app",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LendConnection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionLend"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lends one of the signer's connected accounts at `provider` to their own private app `app` under `key` (scoped to the exact account and app life).",
+        "tags": [
+          "connections"
+        ]
+      }
+    },
+    "/api/connections/{provider}/apps/{app}/{key}": {
+      "delete": {
+        "operationId": "connections.unlend",
+        "parameters": [
+          {
+            "description": "The connection provider's catalog name (for example `google`).",
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The app's fragment name, in full.",
+            "in": "path",
+            "name": "app",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The placeholder name in the app's job code (`^[A-Z][A-Z0-9_]{0,63}$`).",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionLendRemoved"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Revokes a connected-account lend for `app` under `key`; new job fetches through that grant are refused at once.",
+        "tags": [
+          "connections"
+        ]
+      }
+    },
     "/api/f/{name}/channels/{channel}": {
       "get": {
         "operationId": "channels.read",
@@ -10468,6 +10959,10 @@
     {
       "description": "A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered.",
       "name": "vault"
+    },
+    {
+      "description": "A person's connected external accounts and lends to their owned private apps.",
+      "name": "connections"
     }
   ]
 }

@@ -1112,7 +1112,7 @@ impl Visibility {
     /// keys: FIN-352); anything else anyone with its share link (decision 48).
     pub fn made_from(template: Option<&str>) -> Visibility {
         match template {
-            Some("chat" | "agent" | "sessions" | "telegram" | "simplex" | "slack") => Visibility::Members,
+            Some("chat" | "agent" | "sessions" | "telegram" | "simplex" | "slack" | "linear-chute") => Visibility::Members,
             _ => Visibility::Link,
         }
     }
@@ -2357,8 +2357,10 @@ pub struct OpDecl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub input: Option<Value>,
-    /// A mutation whose calls leave no ledger row (`"ephemeral": true`):
-    /// no replay (the same id runs again) and no effects (docs/api.md, Apps).
+    /// Ephemeral operation (`"ephemeral": true`, docs/api.md, Apps):
+    /// on a mutation, leaves no ledger row (no replay, no effects);
+    /// on a job, restricts `runs.output` to the initiating caller for a short
+    /// delivery window (60s) and scrubs `output` to NULL at rest on expiry.
     #[serde(default, skip_serializing_if = "is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub ephemeral: bool,
@@ -3410,7 +3412,7 @@ mod tests {
         }
         assert!(!old.reach && value(&Sharing { reach: false, ..private }).get("reach").is_none());
         // a chat and an agent are made members only; the rest by link
-        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex"), Some("slack")].map(Visibility::made_from), [Visibility::Members; 6]);
+        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex"), Some("slack"), Some("linear-chute")].map(Visibility::made_from), [Visibility::Members; 7]);
         assert_eq!([None, Some("todo"), Some("brain"), Some("blank"), Some("skills")].map(Visibility::made_from), [Visibility::Link; 5]);
         // a share is the person's and their agents' (Paul, 2026-10-13): no
         // field says otherwise, and one that tries is refused

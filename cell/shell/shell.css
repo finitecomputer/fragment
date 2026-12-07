@@ -1032,6 +1032,17 @@ label.settings-line { cursor: pointer; }
 .provider-switch[aria-pressed="true"] { background: var(--success); }
 .provider-switch[aria-pressed="true"]::after { translate: 14px 0; }
 .provider-switch:disabled { opacity: .6; }
+.provider-app-lend { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
+.provider-app-lend-meta { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.provider-app-lend-name { font: var(--type-control); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.provider-app-lend-sub { color: var(--text-secondary); font: var(--type-caption); }
+.provider-lend-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.provider-lend-pick, .provider-lend-key { height: 30px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-card); color: var(--text-primary); font: var(--type-field); }
+.provider-lend-pick { flex: 1 1 10rem; min-width: 0; max-width: 100%; }
+/* the key's whole name shows (MICROSOFT_TOKEN, E2E_OAUTH_TOKEN): it takes the row's room, not a fixed 150px */
+.provider-lend-key { flex: 1 1 12rem; width: auto; min-width: 0; font-family: var(--font-mono); font-size: 12px; }
+.provider-lend-form > button { flex: none; }
+.provider-lend-form > .form-error { flex-basis: 100%; margin: 0; }
 .provider-facts { display: grid; grid-template-columns: 120px 1fr; gap: 8px 12px; margin: 0; font: var(--type-body-sm); }
 .provider-facts dt { color: var(--text-tertiary); }
 .provider-facts dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; margin: 0; min-width: 0; overflow-wrap: anywhere; }

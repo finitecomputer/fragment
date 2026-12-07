@@ -71,7 +71,7 @@ pub fn agent_doc(text: &str, platform: &str, fragment: &str) -> String {
 /// that names none of them lists them in this order), each copied into
 /// the fragment's repo (cell/src/publish.rs). `notes` stays with the CLI
 /// (`fragment new --template notes`).
-pub static CATALOG: [&Template; 5] = [&BLANK, &TODO, &INBOX, &CALORIES, &DOC];
+pub static CATALOG: [&Template; 6] = [&BLANK, &TODO, &INBOX, &CALORIES, &DOC, &LINEAR_CHUTE];
 
 /// A file of cell/shell/ by its path there: a published one, or a page
 /// (`index.html`, `admin.html`, `about.html`, `privacy.html`, `terms.html`).
@@ -481,7 +481,7 @@ pub(crate) mod tests {
         }
         assert!(SHELL.iter().chain([&SKILL_MD, &GUIDE_MD]).all(|f| hashes.contains(f.sha256)));
         assert!(NOTES.files.iter().all(|f| !hashes.contains(f.sha256)), "notes is the CLI's alone");
-        assert_eq!(CATALOG.map(|t| t.name), ["blank", "todo", "inbox", "calories", "doc"]);
+        assert_eq!(CATALOG.map(|t| t.name), ["blank", "todo", "inbox", "calories", "doc", "linear-chute"]);
     }
 
     /// A doc's text with each run of whitespace one space, so a list it
