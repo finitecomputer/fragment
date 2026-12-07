@@ -15,10 +15,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::fixture::{
-    build_meta_brain_files, chunk_file_ops_requests, commit_key_prefix, commit_message,
-    index_probes_for_revision, probe_matches_snippet, strip_markdown_inline, FileOp, Fixture,
+    build_meta_brain_files, build_meta_brain_files_for_pins, chunk_file_ops_requests,
+    commit_key_prefix, commit_message, index_probes_for_revision, probe_matches_snippet,
+    resolve_meta_brain_pins, strip_markdown_inline, FileOp, Fixture,
 };
-use crate::report::ToolTraceEntry;
+use crate::report::{DispatchIntent, ToolTraceEntry};
 
 fn ensure_verified_computer_image(image: &str, allow_stub: bool, context: &str) -> Result<()> {
     let trimmed = image.trim();
@@ -412,6 +413,7 @@ impl FragmentClient {
 
     /// Finds the computer hosting `agent_fragment` directly from `GET /api/computers` (`ComputerView` list),
     /// propagating lookup failures instead of silently skipping stub verification!
+    #[allow(clippy::type_complexity)]
     pub fn find_computer_for_agent(&self, keys: &Keys, agent_fragment: &str) -> Result<Option<(String, String, BTreeMap<String, String>)>> {
         let r = self.signed(keys, "GET", "/api/computers", None)?;
         ensure!(r.status == 200, "GET /api/computers failed: {} {}", r.status, r.text);
@@ -1377,26 +1379,51 @@ impl FragmentClient {
         }
     }
 
-    /// Triggers either a normal chat turn OR a real `tasks` routine turn and waits for completion.
+    /// Captures a pre-turn ledger snapshot `(balance_micros, agent_spent_micros)` when available.
+    pub fn ledger_snapshot(&self, owner_keys: &Keys, agent_fragment: &str) -> Option<(i64, i64)> {
+        Self::ledger_agent_spent_micros(self.ledger_status(owner_keys).as_ref(), agent_fragment)
+    }
+
+    /// Reads the pre-dispatch high-water sequence numbers on the target dispatch channel,
+    /// the chat's `work` channel, and the chat's `chat` channel BEFORE submitting a turn.
+    pub fn prepare_turn_cursors(
+        &self,
+        owner_keys: &Keys,
+        chat: &str,
+        agent_fragment: &str,
+        trigger: &str,
+    ) -> Result<TurnCursors> {
+        let (_, work_cursor_start) = self.read_channel_after(owner_keys, chat, "work", 0)?;
+        let (_, chat_cursor_start) = self.read_channel_after(owner_keys, chat, "chat", 0)?;
+        let (target_fragment, target_channel, target_cursor_start) = if trigger == "routine" {
+            let (_, tasks_cursor_start) = self.read_channel_after(owner_keys, agent_fragment, "tasks", 0)?;
+            (agent_fragment.to_string(), "tasks".to_string(), tasks_cursor_start)
+        } else {
+            (chat.to_string(), "chat".to_string(), chat_cursor_start)
+        };
+        Ok(TurnCursors {
+            target_fragment,
+            target_channel,
+            target_cursor_start,
+            work_cursor_start,
+            chat_cursor_start,
+        })
+    }
+
+    /// Posts either a chat turn (`{chat}/chat`) or a routine turn (`{agent}/tasks`) using
+    /// Fragment's idempotent `{id, body}` channel POST.
     #[allow(clippy::too_many_arguments)]
-    pub fn run_turn_and_wait(
+    pub fn post_turn_record(
         &self,
         sender_keys: &Keys,
         owner_keys: &Keys,
         chat: &str,
         agent_fragment: &str,
-        agent_identity: &str,
         msg_id: &str,
         trigger: &str,
         text: &str,
-        timeout: Duration,
-    ) -> Result<TurnOutcome> {
-        let ledger_before = Self::ledger_agent_spent_micros(self.ledger_status(owner_keys).as_ref(), agent_fragment);
-        let (_, work_cursor_start) = self.read_channel_after(owner_keys, chat, "work", 0)?;
-        let (_, chat_cursor_start) = self.read_channel_after(owner_keys, chat, "chat", 0)?;
-
-        let started = Instant::now();
-        let (target_frag, target_chan, stop_keys, post_body) = if trigger == "routine" {
+    ) -> Result<DispatchPostOutcome> {
+        let (target_frag, target_chan, post_keys, post_body) = if trigger == "routine" {
             (
                 agent_fragment,
                 "tasks",
@@ -1414,7 +1441,6 @@ impl FragmentClient {
                 json!({ "id": msg_id, "body": { "text": text } }),
             )
         };
-        let post_keys = if trigger == "routine" { owner_keys } else { sender_keys };
         let post_path = format!("/api/f/{target_frag}/channels/{target_chan}");
         // Fragment channel POSTs are idempotent on `{id, body}` (`{record, replayed: true}`),
         // so `signed_idempotent_with_ambiguity` automatically recovers both transient 5xx and
@@ -1422,7 +1448,7 @@ impl FragmentClient {
         // If ALL retries fail:
         // - Definitive 4xx (e.g. 400/403/404 with zero 5xx/408/transport attempts): return Err (`dispatched = false`).
         // - Ambiguous failure (ANY attempt hit 5xx/408/transport, even if a later retry hit 429):
-        //   fail closed as `poll_error` (`dispatched = true`) so `--resume` never hides a duplicate dispatch!
+        //   fail closed as `AmbiguousFailure` (`dispatched = true`) so `--resume` never hides a duplicate dispatch!
         let (post_res, saw_ambiguous) =
             self.signed_idempotent_with_ambiguity(post_keys, "POST", &post_path, Some(&post_body));
         let post_attempt: std::result::Result<i64, (bool, anyhow::Error)> = match post_res {
@@ -1440,27 +1466,125 @@ impl FragmentClient {
             )),
             Err(e) => Err((true, e)),
         };
-        let seq = match post_attempt {
-            Ok(seq) => seq,
-            Err((true, post_err)) => {
-                return Ok(TurnOutcome {
-                    answer: String::new(),
-                    visible_reply_count: 0,
-                    tool_steps: 0,
-                    tools: vec![],
-                    tool_trace: vec![],
-                    wall_latency_ms: started.elapsed().as_millis() as u64,
-                    turn_latency_ms: None,
-                    cost_micros: None,
-                    agent_cost_micros: None,
-                    outcome: "poll_error".to_string(),
-                    poll_error: Some(format!(
-                        "ambiguous dispatch POST failure (possible lost ACK): {post_err:#}"
-                    )),
-                });
+        match post_attempt {
+            Ok(seq) => Ok(DispatchPostOutcome::Accepted { seq }),
+            Err((true, post_err)) => Ok(DispatchPostOutcome::AmbiguousFailure(format!(
+                "ambiguous dispatch POST failure (possible lost ACK): {post_err:#}"
+            ))),
+            Err((false, post_err)) => Err(post_err),
+        }
+    }
+
+    /// Queries Fragment's read-only `POST /api/f/{fragment}/channels/{channel}/held` endpoint
+    /// to test whether the server already accepted `msg_id` from this caller.
+    /// Returns `Ok(Some(true|false))` when supported, `Ok(None)` on 404/405, or `Err` on failure.
+    pub fn check_dispatch_held(
+        &self,
+        keys: &Keys,
+        fragment: &str,
+        channel: &str,
+        msg_id: &str,
+    ) -> Result<Option<bool>> {
+        let path = format!("/api/f/{fragment}/channels/{channel}/held");
+        let r = self.signed(keys, "POST", &path, Some(&json!({ "ids": [msg_id] })))?;
+        if r.status == 404 || r.status == 405 {
+            return Ok(None);
+        }
+        ensure!(
+            r.status == 200,
+            "POST {path} failed: {} {}",
+            r.status,
+            r.text
+        );
+        let held = r.body["held"]
+            .as_array()
+            .with_context(|| format!("POST {path} returned malformed body without held[]: {}", r.text))?;
+        Ok(Some(held.iter().any(|v| v.as_str() == Some(msg_id))))
+    }
+
+    /// Reconciles a persisted pre-dispatch `DispatchIntent` against the live server WITHOUT
+    /// re-posting: checks `/held` (when supported) and reads the target channel after
+    /// `intent.target_cursor_start` to locate the exact accepted record `seq`.
+    pub fn reconcile_dispatched_turn(
+        &self,
+        owner_keys: &Keys,
+        owner_id: &str,
+        intent: &DispatchIntent,
+    ) -> ReconcileLookup {
+        let held_opt = match self.check_dispatch_held(
+            owner_keys,
+            &intent.target_fragment,
+            &intent.target_channel,
+            &intent.msg_id,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                return ReconcileLookup::Unknown(format!(
+                    "cannot verify whether server accepted '{}' on {}/{}: {e:#}",
+                    intent.msg_id, intent.target_fragment, intent.target_channel
+                ));
             }
-            Err((false, post_err)) => return Err(post_err),
         };
+        let recs = match self.read_channel_after(
+            owner_keys,
+            &intent.target_fragment,
+            &intent.target_channel,
+            intent.target_cursor_start,
+        ) {
+            Ok((r, _)) => r,
+            Err(e) => {
+                return ReconcileLookup::Unknown(format!(
+                    "cannot read {}/{} after seq {} to reconcile '{}': {e:#}",
+                    intent.target_fragment, intent.target_channel, intent.target_cursor_start, intent.msg_id
+                ));
+            }
+        };
+        let matching_seqs: Vec<i64> = recs
+            .iter()
+            .filter(|r| record_matches_intent(r, owner_id, intent))
+            .filter_map(|r| r["seq"].as_i64())
+            .collect();
+        match (held_opt, matching_seqs.as_slice()) {
+            (Some(true), [seq]) | (None, [seq]) => ReconcileLookup::Accepted { seq: *seq },
+            (Some(false), []) | (None, []) => ReconcileLookup::NotAccepted,
+            (Some(true), []) => ReconcileLookup::Unknown(format!(
+                "server holds '{}' on {}/{}, but no matching record was found after seq {}",
+                intent.msg_id, intent.target_fragment, intent.target_channel, intent.target_cursor_start
+            )),
+            (Some(false), _) => ReconcileLookup::Unknown(format!(
+                "server reports '{}' not held on {}/{}, yet a matching record appeared after seq {}",
+                intent.msg_id, intent.target_fragment, intent.target_channel, intent.target_cursor_start
+            )),
+            (_, many) => ReconcileLookup::Unknown(format!(
+                "ambiguous reconciliation for '{}' on {}/{}: found {} matching records after seq {}",
+                intent.msg_id,
+                intent.target_fragment,
+                intent.target_channel,
+                many.len(),
+                intent.target_cursor_start
+            )),
+        }
+    }
+
+    /// Polls `(chat, "work")` from `work_cursor_start` until `turn` finishes (or times out),
+    /// then reads agent replies from `(chat, "chat")` after `chat_cursor_start`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_for_turn_outcome(
+        &self,
+        stop_keys: &Keys,
+        owner_keys: &Keys,
+        chat: &str,
+        agent_fragment: &str,
+        agent_identity: &str,
+        target_frag: &str,
+        target_chan: &str,
+        seq: i64,
+        work_cursor_start: i64,
+        chat_cursor_start: i64,
+        ledger_before: Option<(i64, i64)>,
+        started: Instant,
+        timeout: Duration,
+    ) -> TurnOutcome {
         let turn = turn_of(agent_fragment, target_frag, target_chan, seq);
 
         let deadline = started + timeout;
@@ -1475,7 +1599,7 @@ impl FragmentClient {
                 Ok(v) => v,
                 Err(e) => {
                     self.stop_and_settle(stop_keys, owner_keys, chat, &turn, &mut work_cursor, &mut all_work);
-                    return Ok(TurnOutcome {
+                    return TurnOutcome {
                         answer: String::new(),
                         visible_reply_count: 0,
                         tool_steps: 0,
@@ -1487,7 +1611,7 @@ impl FragmentClient {
                         agent_cost_micros: None,
                         outcome: "poll_error".to_string(),
                         poll_error: Some(format!("post-dispatch work-channel poll failed: {e:#}")),
-                    });
+                    };
                 }
             };
             work_cursor = next_wc;
@@ -1580,7 +1704,7 @@ impl FragmentClient {
             Ok(v) => v,
             Err(e) => {
                 self.stop_and_settle(stop_keys, owner_keys, chat, &turn, &mut work_cursor, &mut all_work);
-                return Ok(TurnOutcome {
+                return TurnOutcome {
                     answer: String::new(),
                     visible_reply_count: 0,
                     tool_steps: tools.len(),
@@ -1592,7 +1716,7 @@ impl FragmentClient {
                     agent_cost_micros: None,
                     outcome: "poll_error".to_string(),
                     poll_error: Some(format!("post-dispatch chat-channel read failed: {e:#}")),
-                });
+                };
             }
         };
         let mut final_replies = Vec::new();
@@ -1632,7 +1756,7 @@ impl FragmentClient {
             }
         }
 
-        let ledger_after = Self::ledger_agent_spent_micros(self.ledger_status(owner_keys).as_ref(), agent_fragment);
+        let ledger_after = self.ledger_snapshot(owner_keys, agent_fragment);
         let (cost_micros, agent_cost_micros) = match (ledger_before, ledger_after) {
             (Some((bal_b, ag_b)), Some((bal_a, ag_a))) => {
                 let total_delta = (bal_b - bal_a).max(0);
@@ -1642,7 +1766,7 @@ impl FragmentClient {
             _ => (None, None),
         };
 
-        Ok(TurnOutcome {
+        TurnOutcome {
             answer: replies.join("\n\n"),
             visible_reply_count,
             tool_steps: tools.len(),
@@ -1654,7 +1778,115 @@ impl FragmentClient {
             agent_cost_micros,
             outcome: if timed_out { "timeout".to_string() } else { outcome },
             poll_error: None,
-        })
+        }
+    }
+
+    /// Triggers either a normal chat turn OR a real `tasks` routine turn and waits for completion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_turn_and_wait(
+        &self,
+        sender_keys: &Keys,
+        owner_keys: &Keys,
+        chat: &str,
+        agent_fragment: &str,
+        agent_identity: &str,
+        msg_id: &str,
+        trigger: &str,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<TurnOutcome> {
+        let ledger_before = self.ledger_snapshot(owner_keys, agent_fragment);
+        let cursors = self.prepare_turn_cursors(owner_keys, chat, agent_fragment, trigger)?;
+        let started = Instant::now();
+        let stop_keys = if trigger == "routine" { owner_keys } else { sender_keys };
+        let seq = match self.post_turn_record(sender_keys, owner_keys, chat, agent_fragment, msg_id, trigger, text)? {
+            DispatchPostOutcome::Accepted { seq } => seq,
+            DispatchPostOutcome::AmbiguousFailure(err) => {
+                return Ok(TurnOutcome {
+                    answer: String::new(),
+                    visible_reply_count: 0,
+                    tool_steps: 0,
+                    tools: vec![],
+                    tool_trace: vec![],
+                    wall_latency_ms: started.elapsed().as_millis() as u64,
+                    turn_latency_ms: None,
+                    cost_micros: None,
+                    agent_cost_micros: None,
+                    outcome: "poll_error".to_string(),
+                    poll_error: Some(err),
+                });
+            }
+        };
+        Ok(self.wait_for_turn_outcome(
+            stop_keys,
+            owner_keys,
+            chat,
+            agent_fragment,
+            agent_identity,
+            &cursors.target_fragment,
+            &cursors.target_channel,
+            seq,
+            cursors.work_cursor_start,
+            cursors.chat_cursor_start,
+            ledger_before,
+            started,
+            timeout,
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnCursors {
+    pub target_fragment: String,
+    pub target_channel: String,
+    pub target_cursor_start: i64,
+    pub work_cursor_start: i64,
+    pub chat_cursor_start: i64,
+}
+
+#[derive(Debug)]
+pub enum DispatchPostOutcome {
+    Accepted { seq: i64 },
+    AmbiguousFailure(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReconcileLookup {
+    /// Server already accepted this exact request at `seq`.
+    Accepted { seq: i64 },
+    /// Server positively does not hold this request yet (safe to submit with the same `msg_id`).
+    NotAccepted,
+    /// Could not determine whether the server accepted this request (read error, mismatch, or ambiguity).
+    Unknown(String),
+}
+
+fn record_matches_intent(rec: &Value, owner_id: &str, intent: &DispatchIntent) -> bool {
+    let Some(seq) = rec["seq"].as_i64() else {
+        return false;
+    };
+    if seq <= intent.target_cursor_start {
+        return false;
+    }
+    if let Some(rec_id) = rec["id"].as_str() {
+        if rec_id != intent.msg_id {
+            return false;
+        }
+    }
+    if !owner_id.is_empty() {
+        if let Some(principal) = rec["principal"].as_str() {
+            if principal != owner_id {
+                return false;
+            }
+        }
+    }
+    if intent.trigger == "routine" {
+        rec["body"]["kind"].as_str() == Some("routine")
+            && rec["body"]["text"].as_str() == Some(intent.dispatched_text.as_str())
+            && rec["body"]["chat"].as_str() == Some(intent.target_chat.as_str())
+    } else {
+        rec["body"]["text"].as_str() == Some(intent.dispatched_text.as_str())
+            && rec["body"]["turn"].is_null()
+            && rec["body"]["kind"].is_null()
     }
 }
 
@@ -2175,31 +2407,37 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
 
     // If the fixture uses mixed per-child Meta-Brain pins (`meta_brain_pins`), seed the Meta-Brain
     // now that child commit1/commit2/commit3 SHAs are all known.
+    let mut seeded_meta_pages: BTreeMap<String, u64> = BTreeMap::new();
     if opts.ablate != Some("meta") && defer_meta {
-        let mut pin_shas = BTreeMap::new();
-        for logical in brain_names.keys() {
-            let target = fixture
-                .meta
-                .meta_brain_pins
-                .get(logical)
-                .map(String::as_str)
-                .unwrap_or("commit1");
-            let sha = match target {
-                "commit2" => commit2_shas.get(logical).or_else(|| commit1_shas.get(logical)),
-                "commit3" => commit3_shas.get(logical).or_else(|| commit2_shas.get(logical)).or_else(|| commit1_shas.get(logical)),
-                "head" => head_shas.get(logical),
-                _ => commit1_shas.get(logical),
-            };
-            if let Some(s) = sha {
-                pin_shas.insert(logical.clone(), s.clone());
-            }
-        }
+        let resolved_pins = resolve_meta_brain_pins(
+            fixture,
+            &brain_names,
+            &commit1_shas,
+            &commit2_shas,
+            &commit3_shas,
+            &head_shas,
+        );
+        let effective_pin_revs: BTreeMap<&str, &str> = resolved_pins
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.revision.as_str()))
+            .collect();
         for (logical, brain) in &fixture.brains {
             if !brain.is_meta {
                 continue;
             }
             let full_name = client.create_brain(&owner_keys, logical, &pretty_title(logical))?;
-            let files = build_meta_brain_files(brain, &brain_names, &pin_shas)?;
+            let files = build_meta_brain_files_for_pins(brain, &brain_names, &resolved_pins)?;
+            let meta_pages = files
+                .keys()
+                .filter(|p| {
+                    p.ends_with(".md")
+                        && !p.ends_with("/AGENTS.md")
+                        && *p != "AGENTS.md"
+                        && !p.ends_with("/_index.md")
+                        && *p != "_index.md"
+                })
+                .count() as u64;
+            seeded_meta_pages.insert(logical.clone(), meta_pages);
             let ops: Vec<FileOp> = files
                 .iter()
                 .map(|(p, t)| FileOp::Put { path: p.clone(), text: t.clone() })
@@ -2213,7 +2451,7 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
             )?;
             let role = if editable_set.contains(logical.as_str()) { "editor" } else { "viewer" };
             client.add_own_agent(&owner_keys, &full_name, &agent_identity, role)?;
-            println!("  Meta-Brain {logical} -> {full_name} (mixed pins={:?}, agent_role={role})", fixture.meta.meta_brain_pins);
+            println!("  Meta-Brain {logical} -> {full_name} (mixed pins={effective_pin_revs:?}, agent_role={role})");
             brain_names.insert(logical.clone(), full_name);
             commit1_shas.insert(logical.clone(), sha1.clone());
             head_shas.insert(logical.clone(), sha1);
@@ -2234,7 +2472,9 @@ pub fn seed_fixture(client: &FragmentClient, fixture: &Fixture, opts: SeedOption
             continue;
         }
         let Some(full_name) = brain_names.get(logical) else { continue };
-        let expected = if opts.ablate == Some("commit2") {
+        let expected = if let Some(&meta_pages) = seeded_meta_pages.get(logical) {
+            meta_pages
+        } else if opts.ablate == Some("commit2") {
             brain
                 .commit1
                 .keys()

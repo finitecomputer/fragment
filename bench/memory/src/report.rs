@@ -69,6 +69,38 @@ pub struct DriftMarker {
     pub world_drifted: bool,
 }
 
+/// Pre-dispatch intent appended to `<out>.jsonl` BEFORE posting a chat or routine turn
+/// to the server, so `--resume` after an interruption reconciles the exact already-sent
+/// request (same target chat, channel, and stable `msg_id`) instead of re-submitting a
+/// duplicate turn with a new timestamped message ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchIntent {
+    pub kind: String,
+    pub id: String,
+    pub trial: usize,
+    pub target_chat: String,
+    pub target_fragment: String,
+    pub target_channel: String,
+    pub msg_id: String,
+    pub trigger: String,
+    pub dispatched_text: String,
+    pub target_cursor_start: i64,
+    pub work_cursor_start: i64,
+    pub chat_cursor_start: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_before: Option<(i64, i64)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_turn_pins: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_turn_writes: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_turn_commit_pins: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pre_pin_mismatch: bool,
+    #[serde(default)]
+    pub retried_after_later_mutation: bool,
+}
+
 /// Concise per-step tool invocation metadata captured from `turn.step` records
 /// so trace analysis can distinguish `fragment search` / `fragment write` / `fragment sync`
 /// from raw `grep` or off-platform web calls.
@@ -233,6 +265,7 @@ pub struct EvalReport {
 }
 
 impl EvalReport {
+    #[allow(clippy::type_complexity)]
     pub fn summarize(
         cases: &[CaseRunResult],
     ) -> (

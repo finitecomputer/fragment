@@ -357,6 +357,10 @@ pub struct BrainFixture {
     pub name: String,
     pub wiki_root: String,
     pub commit1: BTreeMap<String, String>,
+    /// Optional Commit-1-consistent fallback files for Meta-Brains (from `commit1-fallback/`)
+    /// used when a child's configured `meta_brain_pins` revision (e.g. `commit3`) is unavailable
+    /// (such as under `--ablate commit2`) so the seeded roll-up never contradicts its cited SHA.
+    pub commit1_fallback: BTreeMap<String, String>,
     pub commit2: BTreeMap<String, String>,
     pub commit2_deletes: Vec<String>,
     pub commit3: BTreeMap<String, String>,
@@ -420,8 +424,7 @@ pub enum FileOp {
 pub fn strip_markdown_inline(s: &str) -> String {
     s.replace("**", "")
         .replace("__", "")
-        .replace('*', "")
-        .replace('`', "")
+        .replace(['*', '`'], "")
 }
 
 /// Returns true if `snippet` (from Fragment Brain search / `fragment_core::search_index::snippet`)
@@ -501,7 +504,7 @@ pub fn is_valid_date(s: &str) -> bool {
     let year: u32 = s[0..4].parse().unwrap_or(0);
     let month: u32 = s[5..7].parse().unwrap_or(0);
     let day: u32 = s[8..10].parse().unwrap_or(0);
-    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -511,13 +514,121 @@ pub fn is_valid_date(s: &str) -> bool {
     (1..=max_day).contains(&day)
 }
 
-/// Builds the full Commit-1 file map for a Meta-Brain, resolving `sources.json`, generating
-/// `incorporated.json`, and appending `*Synthesized from: ...*` citations to each output page.
-/// Shared by both `Fixture::validate()` (sizing checks) and `seed_fixture()`!
+/// Resolved child Brain revision pinned by a Meta-Brain at seed time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedChildPin {
+    pub revision: String,
+    pub sha: String,
+    /// True when the configured `meta_brain_pins` target revision (e.g. `commit2`/`commit3`)
+    /// was unavailable (such as under `--ablate commit2`) and fell back to an earlier revision.
+    pub fell_back: bool,
+}
+
+/// Resolves each child Brain's effective pin revision & SHA for Meta-Brain seeding, recording
+/// whether any child fell back from its configured `world.json: meta_brain_pins` target.
+pub fn resolve_meta_brain_pins(
+    fixture: &Fixture,
+    brain_names: &BTreeMap<String, String>,
+    commit1_shas: &BTreeMap<String, String>,
+    commit2_shas: &BTreeMap<String, String>,
+    commit3_shas: &BTreeMap<String, String>,
+    head_shas: &BTreeMap<String, String>,
+) -> BTreeMap<String, ResolvedChildPin> {
+    let mut out = BTreeMap::new();
+    for logical in brain_names.keys() {
+        let target = fixture
+            .meta
+            .meta_brain_pins
+            .get(logical)
+            .map(String::as_str)
+            .unwrap_or("commit1");
+        let resolved = match target {
+            "commit2" => {
+                if let Some(s) = commit2_shas.get(logical) {
+                    Some(ResolvedChildPin { revision: "commit2".into(), sha: s.clone(), fell_back: false })
+                } else {
+                    commit1_shas.get(logical).map(|s| ResolvedChildPin {
+                        revision: "commit1".into(),
+                        sha: s.clone(),
+                        fell_back: true,
+                    })
+                }
+            }
+            "commit3" => {
+                if let Some(s) = commit3_shas.get(logical) {
+                    Some(ResolvedChildPin { revision: "commit3".into(), sha: s.clone(), fell_back: false })
+                } else if let Some(s) = commit2_shas.get(logical) {
+                    Some(ResolvedChildPin { revision: "commit2".into(), sha: s.clone(), fell_back: true })
+                } else {
+                    commit1_shas.get(logical).map(|s| ResolvedChildPin {
+                        revision: "commit1".into(),
+                        sha: s.clone(),
+                        fell_back: true,
+                    })
+                }
+            }
+            "head" => {
+                let brain_has_later = fixture.brains.get(logical).is_some_and(|b| {
+                    !b.commit2.is_empty() || !b.commit2_deletes.is_empty() || !b.commit3.is_empty()
+                });
+                let fell_back = brain_has_later
+                    && !commit2_shas.contains_key(logical)
+                    && !commit3_shas.contains_key(logical);
+                let rev = if fell_back { "commit1" } else { "head" };
+                head_shas.get(logical).map(|s| ResolvedChildPin {
+                    revision: rev.into(),
+                    sha: s.clone(),
+                    fell_back,
+                })
+            }
+            _ => commit1_shas.get(logical).map(|s| ResolvedChildPin {
+                revision: "commit1".into(),
+                sha: s.clone(),
+                fell_back: false,
+            }),
+        };
+        if let Some(pin) = resolved {
+            out.insert(logical.clone(), pin);
+        }
+    }
+    out
+}
+
+/// Builds the full Commit-1 file map for a Meta-Brain using exact (non-fallback) child SHAs.
 pub fn build_meta_brain_files(
     brain: &BrainFixture,
     child_names: &BTreeMap<String, String>,
     child_shas: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let exact_pins: BTreeMap<String, ResolvedChildPin> = child_shas
+        .iter()
+        .map(|(k, sha)| {
+            (
+                k.clone(),
+                ResolvedChildPin {
+                    revision: "commit1".into(),
+                    sha: sha.clone(),
+                    fell_back: false,
+                },
+            )
+        })
+        .collect();
+    build_meta_brain_files_for_pins(brain, child_names, &exact_pins)
+}
+
+/// Builds the full Commit-1 file map for a Meta-Brain, resolving `sources.json`, generating
+/// `incorporated.json`, and appending `*Synthesized from: ...*` citations to each output page.
+///
+/// When a child Brain's configured pin target fell back to an earlier revision (e.g. Ops Commit 3
+/// falling back to Commit 1 under `--ablate commit2`):
+/// - If `brain.commit1_fallback` provides Commit-1-consistent text for every output of that child,
+///   those consistent pages are seeded and cited against the Commit 1 SHA.
+/// - Otherwise, the unavailable synthesis outputs and their `incorporated.json` pin & citation
+///   are omitted cleanly so the Meta-Brain NEVER stamps a fallback SHA onto contradictory text.
+pub fn build_meta_brain_files_for_pins(
+    brain: &BrainFixture,
+    child_names: &BTreeMap<String, String>,
+    child_pins: &BTreeMap<String, ResolvedChildPin>,
 ) -> Result<BTreeMap<String, String>> {
     let mut files = brain.commit1.clone();
     if let Some(ref sp) = brain.sources_path {
@@ -526,6 +637,9 @@ pub fn build_meta_brain_files(
         let mut resolved_sources = Vec::new();
         let mut incorporated = serde_json::Map::new();
         let mut output_citations: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut applied_fallback_outputs: BTreeSet<String> = BTreeSet::new();
+        let mut omitted_outputs: BTreeSet<String> = BTreeSet::new();
+        let mut any_commit1_fallback = false;
 
         for entry in entries {
             let child_logical = entry["logical"].as_str().unwrap_or_default();
@@ -537,20 +651,56 @@ pub fn build_meta_brain_files(
             resolved_sources.push(serde_json::json!({ "fragment": child_full, "paths": paths }));
             // Restricted children are listed in `sources.json` to test graceful unreadable-source
             // fan-out, without recording restricted SHAs or citations in `incorporated.json`.
-            let has_outputs = outputs.as_array().is_some_and(|a| !a.is_empty());
-            if has_outputs {
-                let child_sha = child_shas.get(child_logical).cloned().unwrap_or_default();
-                incorporated.insert(
-                    child_full.clone(),
-                    serde_json::json!({ "revision": child_sha, "pages": paths, "outputs": outputs }),
-                );
-                if let Some(arr) = outputs.as_array() {
-                    for o in arr.iter().filter_map(serde_json::Value::as_str) {
-                        output_citations
-                            .entry(o.to_string())
-                            .or_default()
-                            .push(format!("{child_full}@{}", &child_sha[..child_sha.len().min(8)]));
+            let output_list: Vec<&str> = outputs
+                .as_array()
+                .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            if output_list.is_empty() {
+                continue;
+            }
+            let Some(pin) = child_pins.get(child_logical) else {
+                for o in &output_list {
+                    files.remove(*o);
+                    omitted_outputs.insert((*o).to_string());
+                }
+                continue;
+            };
+            if pin.fell_back {
+                let has_all_commit1_fallbacks = pin.revision == "commit1"
+                    && output_list.iter().all(|o| brain.commit1_fallback.contains_key(*o));
+                if has_all_commit1_fallbacks {
+                    any_commit1_fallback = true;
+                    for o in &output_list {
+                        if let Some(replacement) = brain.commit1_fallback.get(*o) {
+                            files.insert((*o).to_string(), replacement.clone());
+                            applied_fallback_outputs.insert((*o).to_string());
+                        }
                     }
+                } else {
+                    for o in &output_list {
+                        files.remove(*o);
+                        omitted_outputs.insert((*o).to_string());
+                    }
+                    continue;
+                }
+            }
+            incorporated.insert(
+                child_full.clone(),
+                serde_json::json!({ "revision": pin.sha, "pages": paths, "outputs": outputs }),
+            );
+            for o in output_list {
+                output_citations
+                    .entry(o.to_string())
+                    .or_default()
+                    .push(format!("{child_full}@{}", &pin.sha[..pin.sha.len().min(8)]));
+            }
+        }
+        // Apply any non-output Commit-1 fallback pages (e.g. overview links referencing the synced date)
+        // when at least one child fell back to Commit 1.
+        if any_commit1_fallback {
+            for (path, replacement) in &brain.commit1_fallback {
+                if !applied_fallback_outputs.contains(path) && !omitted_outputs.contains(path) {
+                    files.insert(path.clone(), replacement.clone());
                 }
             }
         }
@@ -558,8 +708,10 @@ pub fn build_meta_brain_files(
         files.insert(sp.clone(), serde_json::to_string_pretty(&resolved_sources)?);
         files.insert(inc_path, serde_json::to_string_pretty(&serde_json::Value::Object(incorporated))?);
         for (out_path, cites) in output_citations {
-            if let Some(text) = files.get_mut(&out_path) {
-                text.push_str(&format!("\n\n*Synthesized from: {}*\n", cites.join(", ")));
+            if !omitted_outputs.contains(&out_path) {
+                if let Some(text) = files.get_mut(&out_path) {
+                    text.push_str(&format!("\n\n*Synthesized from: {}*\n", cites.join(", ")));
+                }
             }
         }
     }
@@ -700,6 +852,8 @@ impl Fixture {
                     commit1.insert(k.clone(), v.clone());
                 }
             }
+            let c1_fb_dir = path.join("commit1-fallback");
+            let commit1_fallback = if c1_fb_dir.is_dir() { read_tree(&c1_fb_dir)? } else { BTreeMap::new() };
             let c2_dir = path.join("commit2");
             let commit2 = if c2_dir.is_dir() { read_tree(&c2_dir)? } else { BTreeMap::new() };
             let c2_del_path = path.join("commit2_deletes.json");
@@ -725,6 +879,7 @@ impl Fixture {
                     name: bname,
                     wiki_root,
                     commit1,
+                    commit1_fallback,
                     commit2,
                     commit2_deletes,
                     commit3,
@@ -1004,9 +1159,22 @@ impl Fixture {
                 brain.wiki_root
             );
 
+            for fb_path in brain.commit1_fallback.keys() {
+                ensure!(
+                    brain.is_meta,
+                    "non-meta brain {} should not define commit1-fallback file '{fb_path}'",
+                    brain.name
+                );
+                ensure!(
+                    brain.commit1.contains_key(fb_path),
+                    "brain {} commit1-fallback file '{fb_path}' does not match any path in commit1/",
+                    brain.name
+                );
+            }
+
             // Verify batching never exceeds Fragment limits using the exact seed request builder
             // and shared 13-digit seed_id / commit messages (including generated Meta-Brain citations!).
-            let c1_map = if brain.is_meta {
+            let (c1_map, ablated_meta_map) = if brain.is_meta {
                 let placeholder_names: BTreeMap<String, String> = self
                     .brains
                     .keys()
@@ -1017,9 +1185,20 @@ impl Fixture {
                     .keys()
                     .map(|k| (k.clone(), "0".repeat(40)))
                     .collect();
-                build_meta_brain_files(brain, &placeholder_names, &placeholder_shas)?
+                let normal = build_meta_brain_files(brain, &placeholder_names, &placeholder_shas)?;
+                let empty = BTreeMap::new();
+                let ablated_pins = resolve_meta_brain_pins(
+                    self,
+                    &placeholder_names,
+                    &placeholder_shas,
+                    &empty,
+                    &empty,
+                    &placeholder_shas,
+                );
+                let ablated = build_meta_brain_files_for_pins(brain, &placeholder_names, &ablated_pins)?;
+                (normal, Some(ablated))
             } else {
-                brain.commit1.clone()
+                (brain.commit1.clone(), None)
             };
             let c1_ops: Vec<FileOp> = c1_map
                 .iter()
@@ -1032,6 +1211,19 @@ impl Fixture {
                     b["files"].as_array().map(|a| a.len()).unwrap_or(0) <= fragment_proto::limits::FILE_WRITES_MAX
                 );
                 ensure!(serde_json::to_vec(b)?.len() <= fragment_proto::limits::BODY_MAX_BYTES);
+            }
+            if let Some(ref ablated) = ablated_meta_map {
+                let ab_ops: Vec<FileOp> = ablated
+                    .iter()
+                    .map(|(p, t)| FileOp::Put { path: p.clone(), text: t.clone() })
+                    .collect();
+                let ab_batches = chunk_file_ops_requests(&ab_ops, &c1_key, commit_message(true, "commit1"))?;
+                for b in &ab_batches {
+                    ensure!(
+                        b["files"].as_array().map(|a| a.len()).unwrap_or(0) <= fragment_proto::limits::FILE_WRITES_MAX
+                    );
+                    ensure!(serde_json::to_vec(b)?.len() <= fragment_proto::limits::BODY_MAX_BYTES);
+                }
             }
             if !brain.commit2.is_empty() || !brain.commit2_deletes.is_empty() {
                 let mut c2_ops: Vec<FileOp> = brain
@@ -1059,7 +1251,7 @@ impl Fixture {
             if !brain.restricted {
                 let mut rev_trees: Vec<(&str, BTreeMap<String, String>)> = vec![
                     ("commit1", brain.commit1.clone()),
-                    ("ablate_commit2", brain.commit1.clone()),
+                    ("ablate_commit2", ablated_meta_map.unwrap_or_else(|| brain.commit1.clone())),
                 ];
                 if !brain.commit2.is_empty() || !brain.commit2_deletes.is_empty() {
                     let mut t2 = brain.commit1.clone();
@@ -1761,5 +1953,144 @@ mod tests {
             let (ok, _) = grade_deterministic(&stuffed, &c.checks).unwrap();
             assert!(!ok, "case {id} must reject stuffed union answer");
         }
+    }
+
+    #[test]
+    fn meta_brain_ablate_commit2_keeps_ops_summary_and_pin_consistent_with_commit1() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/kestrel-v3");
+        let f = Fixture::load(&root, 0, 42).unwrap();
+        let meta = &f.brains["exec-meta-brain"];
+
+        let child_names: BTreeMap<String, String> = f
+            .brains
+            .keys()
+            .filter(|k| *k != "exec-meta-brain")
+            .map(|k| (k.clone(), format!("{k}-a1b2c3d4")))
+            .collect();
+        let commit1_shas: BTreeMap<String, String> = child_names
+            .keys()
+            .map(|k| (k.clone(), format!("{:0<40}", format!("c1{}", k.replace('-', "")))))
+            .collect();
+        let commit2_shas: BTreeMap<String, String> = [
+            ("ops-brain".to_string(), "2222222222222222222222222222222222222222".to_string()),
+            ("sales-brain".to_string(), "2222222222222222222222222222222222222223".to_string()),
+            ("eng-brain".to_string(), "2222222222222222222222222222222222222224".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let commit3_shas: BTreeMap<String, String> = [
+            ("ops-brain".to_string(), "3333333333333333333333333333333333333333".to_string()),
+            ("eng-brain".to_string(), "3333333333333333333333333333333333333334".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let full_head_shas: BTreeMap<String, String> = child_names
+            .keys()
+            .map(|k| {
+                let s = commit3_shas
+                    .get(k)
+                    .or_else(|| commit2_shas.get(k))
+                    .unwrap_or(&commit1_shas[k])
+                    .clone();
+                (k.clone(), s)
+            })
+            .collect();
+
+        // 1. Normal (non-ablated) kestrel-v3: ops-brain pins Commit 3 and ops-summary reflects Oct 29 / IronGate primary.
+        let normal_pins = resolve_meta_brain_pins(
+            &f,
+            &child_names,
+            &commit1_shas,
+            &commit2_shas,
+            &commit3_shas,
+            &full_head_shas,
+        );
+        assert_eq!(normal_pins["ops-brain"].revision, "commit3");
+        assert!(!normal_pins["ops-brain"].fell_back);
+        let normal_files = build_meta_brain_files_for_pins(meta, &child_names, &normal_pins).unwrap();
+        let normal_ops = &normal_files["executive/wiki/ops-summary.md"];
+        assert!(normal_ops.contains("IronGate Enclosures** is active primary"));
+        assert!(normal_ops.contains("SUSPENDED"));
+        assert!(normal_ops.contains("*Synthesized from: ops-brain-a1b2c3d4@33333333*"));
+        let normal_inc: serde_json::Value =
+            serde_json::from_str(&normal_files["executive/datasets/incorporated.json"]).unwrap();
+        assert_eq!(
+            normal_inc["ops-brain-a1b2c3d4"]["revision"].as_str(),
+            Some("3333333333333333333333333333333333333333")
+        );
+
+        // 2. `--ablate commit2`: Commit 2 & Commit 3 are absent -> ops-brain falls back to Commit 1,
+        //    and BOTH ops-summary.md text AND its pin/citation MUST match Commit 1 (Pacific primary, IronGate backup).
+        let empty = BTreeMap::new();
+        let ablated_pins = resolve_meta_brain_pins(
+            &f,
+            &child_names,
+            &commit1_shas,
+            &empty,
+            &empty,
+            &commit1_shas,
+        );
+        assert_eq!(ablated_pins["ops-brain"].revision, "commit1");
+        assert!(ablated_pins["ops-brain"].fell_back);
+        assert_eq!(ablated_pins["ops-brain"].sha, commit1_shas["ops-brain"]);
+        assert!(!ablated_pins["sales-brain"].fell_back);
+        assert!(!ablated_pins["eng-brain"].fell_back);
+
+        let ablated_files = build_meta_brain_files_for_pins(meta, &child_names, &ablated_pins).unwrap();
+        let ablated_ops = &ablated_files["executive/wiki/ops-summary.md"];
+        let c1_prefix = &commit1_shas["ops-brain"][..8];
+        assert!(
+            ablated_ops.contains("**Pacific Moldings** is active primary"),
+            "ablated ops-summary.md must match Commit 1 vendor policy (Pacific Moldings primary), got:\n{ablated_ops}"
+        );
+        assert!(
+            ablated_ops.contains("**IronGate Enclosures** is backup"),
+            "ablated ops-summary.md must match Commit 1 vendor policy (IronGate backup), got:\n{ablated_ops}"
+        );
+        assert!(
+            !ablated_ops.to_lowercase().contains("suspended")
+                && !ablated_ops.to_lowercase().contains("salt-fog")
+                && !ablated_ops.contains("Oct 29")
+                && !ablated_ops.contains("2026-10-29"),
+            "ablated ops-summary.md must NOT retain Commit 2/3 suspension or Oct 29 claims, got:\n{ablated_ops}"
+        );
+        assert!(
+            ablated_ops.contains(&format!("*Synthesized from: ops-brain-a1b2c3d4@{c1_prefix}*")),
+            "ablated ops-summary.md citation must match Commit 1 SHA prefix {c1_prefix}, got:\n{ablated_ops}"
+        );
+        let ablated_inc: serde_json::Value =
+            serde_json::from_str(&ablated_files["executive/datasets/incorporated.json"]).unwrap();
+        assert_eq!(
+            ablated_inc["ops-brain-a1b2c3d4"]["revision"].as_str(),
+            Some(commit1_shas["ops-brain"].as_str()),
+            "incorporated.json must pin ops-brain to its Commit 1 SHA"
+        );
+        let ablated_overview = &ablated_files["executive/wiki/q4-company-overview.md"];
+        assert!(
+            !ablated_overview.contains("Oct 29"),
+            "ablated overview must not claim synced Oct 29 posture, got:\n{ablated_overview}"
+        );
+
+        // 3. Fallback without a commit1-fallback override MUST omit the stale output and its pin/citation
+        //    rather than stamping a mismatched Commit 1 SHA onto contradictory synthesis text!
+        let mut meta_no_fallback = meta.clone();
+        meta_no_fallback.commit1_fallback.clear();
+        let omitted_files =
+            build_meta_brain_files_for_pins(&meta_no_fallback, &child_names, &ablated_pins).unwrap();
+        assert!(
+            !omitted_files.contains_key("executive/wiki/ops-summary.md"),
+            "unavailable synthesis without commit1-fallback must be omitted"
+        );
+        let omitted_inc: serde_json::Value =
+            serde_json::from_str(&omitted_files["executive/datasets/incorporated.json"]).unwrap();
+        assert!(
+            omitted_inc.get("ops-brain-a1b2c3d4").is_none(),
+            "omitted child synthesis must not appear in incorporated.json"
+        );
+        assert!(
+            omitted_inc.get("sales-brain-a1b2c3d4").is_some()
+                && omitted_inc.get("eng-brain-a1b2c3d4").is_some(),
+            "unaffected Commit-1 children must remain incorporated"
+        );
     }
 }

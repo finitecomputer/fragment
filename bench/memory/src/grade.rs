@@ -171,6 +171,7 @@ fn is_bullet_line(trimmed: &str) -> bool {
 /// 2. Bold / colon pseudo-headings -> lines under them, surviving blank lines within loose lists
 ///    and resetting on a new heading or on a non-bullet paragraph after a blank line.
 /// 3. Parent bullet items -> strictly more-indented sub-bullet lines under them.
+///
 /// NEVER pairs sibling list items with each other!
 fn parent_child_pairs(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -313,9 +314,7 @@ fn adjacent_anaphor_sentences(text: &str) -> Result<Vec<(String, String)>> {
     };
     for raw in text.lines() {
         let t = raw.trim();
-        if t.is_empty() {
-            flush(&mut para_lines)?;
-        } else if atx_heading_level(t).is_some() || is_pseudo_heading(t) || is_bullet_line(t) {
+        if t.is_empty() || atx_heading_level(t).is_some() || is_pseudo_heading(t) || is_bullet_line(t) {
             flush(&mut para_lines)?;
         } else {
             para_lines.push(t);

@@ -10,20 +10,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use fragment_nip98::Keys;
 use sha2::{Digest, Sha256};
 
-use crate::client::{seed_fixture, FragmentClient, SeedOptions, SeedState};
+use crate::client::{
+    seed_fixture, DispatchPostOutcome, FragmentClient, ReconcileLookup, SeedOptions, SeedState,
+    TurnOutcome,
+};
 use crate::fixture::{EvalCase, FileOp, Fixture, PreTurnCommit, StateCheck, StateCheckOutcome};
 use crate::grade::{
     check_first_section_and_order, extract_section_body, grade_case, grader_impl_fingerprint,
     has_affirmative_clause_claim, GradeResult, JudgeConfig,
 };
-use crate::report::{compare_reports, CaseRunResult, DriftMarker, EvalReport, GitVersion, GraderInfo, StreamHeader};
+use crate::report::{
+    compare_reports, CaseRunResult, DispatchIntent, DriftMarker, EvalReport, GitVersion,
+    GraderInfo, StreamHeader,
+};
 
 #[derive(Parser)]
 #[command(name = "memory-eval", about = "Agent-agnostic end-to-end memory eval harness for Fragment (FIN-1082)")]
@@ -337,660 +343,21 @@ fn main() -> Result<()> {
             };
 
             let stream_path = out.with_extension("jsonl");
-            if let Some(parent) = stream_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-
-            let selected_case_order: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
-            let expected_header = StreamHeader {
-                kind: "header".into(),
-                seed_id: seeded.seed_id.clone(),
-                world_hash: seeded.world_hash.clone(),
-                cases_hash: f.cases_hash.clone(),
-                grader: grader_info.clone(),
-                order_seed,
-                trials,
-                selected_cases: selected_case_order,
-            };
-            let loaded = if resume && stream_path.exists() {
-                let l = load_and_repair_sidecar(&stream_path, &expected_header, &selected_ids, trials)?;
-                println!("Resumed {} verified completed rows from {}", l.prior_by_key.len(), stream_path.display());
-                l
-            } else {
-                fs::write(&stream_path, format!("{}\n", serde_json::to_string(&expected_header)?))?;
-                LoadedSidecar::default()
-            };
-            let mut prior_by_key = loaded.prior_by_key;
-            let mut pending_state_checks = loaded.pending_state_checks;
-            let prior_world_drifted = loaded.prior_world_drifted;
-            let mut observed_order = loaded.observed_order;
-            let mut dispatched_keys = loaded.dispatched_keys;
-            let mut mutating_keys = loaded.mutating_keys;
-
-            // If a judge is configured, retry grading any resumed rows that fell back due to a transient judge error
-            // (re-grading the stored answer without re-running the agent turn, preserving recorded state-check failures!).
-            if let Some(ref judge_cfg) = judge {
-                let case_by_id: BTreeMap<&str, &EvalCase> =
-                    selected.iter().map(|c| (c.id.as_str(), *c)).collect();
-                let retry_keys: Vec<(String, usize)> = prior_by_key
-                    .iter()
-                    .filter(|(_, r)| r.status == "scored" && r.grade.judge_error.is_some())
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for key in retry_keys {
-                    if let (Some(case), Some(mut rec)) = (case_by_id.get(key.0.as_str()), prior_by_key.get(&key).cloned()) {
-                        let mut new_grade = grade_case(case, &rec.answer, rec.visible_reply_count, Some(judge_cfg))?;
-                        if new_grade.judge_error.is_none() {
-                            apply_state_checks_to_grade(&mut new_grade, &rec.state_checks);
-                            println!("  Re-graded {} (t{}) with restored judge -> {}", rec.id, rec.trial, if new_grade.passed { "PASS" } else { "FAIL" });
-                            rec.grade = new_grade;
-                            rec.is_regrade_update = true;
-                            rec.post_turn_pins.clear();
-                            append_jsonl(&stream_path, &rec)?;
-                            prior_by_key.insert(key, rec);
-                        }
-                    }
-                }
-            }
-
-            let mut expected_pins = expected_accessible_pins(&seeded);
-            // Replay authorized post-turn pin transitions from EVERY valid in-scope sidecar row in file order
-            // (including retriable `infra_error`/`timeout` rows whose pre-turn commit or authorized write already landed).
-            for (brain, sha) in &loaded.replayed_pins {
-                expected_pins.insert(brain.clone(), sha.clone());
-            }
-            let pins_before = read_accessible_pins(&client, &keys, &seeded);
-            let mut drift_marker_written = prior_world_drifted;
-            if pins_have_observed_mismatch(&expected_pins, &pins_before) && !drift_marker_written {
-                append_drift_marker(&stream_path)?;
-                drift_marker_written = true;
-            }
-            let timeout = Duration::from_secs(timeout_secs);
-            let run_tag = now_epoch_s();
-
-            for trial in 1..=trials {
-                // Track whether the immediately preceding step in each sequence passed (not sticky across
-                // independent `depends_on_prev: false` steps that later run and succeed).
-                let mut seq_prev_passed: BTreeMap<String, bool> = BTreeMap::new();
-                for (case_idx, case) in selected.iter().enumerate() {
-                    let key = (case.id.clone(), trial);
-
-                    // Enforce dependency gating BEFORE reusing a cached dependent row, so if a resumed
-                    // judge retry flips a prerequisite from PASS -> FAIL, dependent rows become BLOCKED!
-                    if let Some(ref seq) = case.sequence {
-                        if case.depends_on_prev && seq_prev_passed.get(seq).copied() != Some(true) {
-                            let rec = make_blocked_result(case, trial, &format!("preceding step in sequence '{seq}' did not pass"));
-                            println!("Blocking {:<7} (t{trial}) [{:<10}] ... BLOCKED ({seq})", case.id, case.bucket);
-                            seq_prev_passed.insert(seq.clone(), false);
-                            append_jsonl(&stream_path, &rec)?;
-                            prior_by_key.insert(key, rec);
-                            continue;
-                        }
-                    }
-
-                    if let Some(existing) = prior_by_key.get(&key) {
-                        if let Some(ref seq) = case.sequence {
-                            seq_prev_passed.insert(
-                                seq.clone(),
-                                existing.status == "scored" && existing.grade.passed,
-                            );
-                        }
-                        continue;
-                    }
-
-                    // If a previous attempt completed the agent turn cleanly and only remote state observation
-                    // failed transiently (`state_check_pending`), re-evaluate state checks against the preserved
-                    // `pre_turn_pins` and saved answer WITHOUT re-dispatching the agent — ONLY if EVERY
-                    // referenced accessible Brain has a recorded `observed_post_turn_pins` entry matching
-                    // current remote HEAD and no later mutations invalidated the observed post-turn world!
-                    if let Some(pending) = pending_state_checks.remove(&key) {
-                        print!("Resuming state checks {:<7} (t{trial}) [{:<10}] ... ", case.id, case.bucket);
-                        let current_pins = read_accessible_pins(&client, &keys, &seeded);
-                        let ref_brains = state_check_all_brains(case);
-                        let later_mutated = retried_case_sees_later_mutations(
-                            &selected,
-                            &mutating_keys,
-                            &dispatched_keys,
-                            trial,
-                            case_idx,
-                            false,
-                        );
-                        let missing_observed_pin = ref_brains.iter().any(|b| {
-                            seeded.brains.contains_key(*b)
-                                && !b.contains("restricted")
-                                && !pending.observed_post_turn_pins.contains_key(*b)
-                        });
-                        let pin_moved = ref_brains.iter().any(|b| {
-                            if !seeded.brains.contains_key(*b) || b.contains("restricted") {
-                                return false;
-                            }
-                            match (pending.observed_post_turn_pins.get(*b), current_pins.get(*b)) {
-                                (Some(obs), Some(cur)) => obs != cur,
-                                _ => false,
-                            }
-                        });
-                        let missing_cur_pin = ref_brains.iter().any(|b| {
-                            seeded.brains.contains_key(*b)
-                                && !b.contains("restricted")
-                                && !current_pins.contains_key(*b)
-                        });
-                        let rec = if later_mutated || pin_moved || missing_observed_pin {
-                            // Only flag `world_drifted` when current remote pins actually disagree with
-                            // `expected_pins` (i.e. unauthorized/external drift), NOT when authorized
-                            // later cases in the same run cleanly moved HEAD!
-                            let unexplained_drift = pins_have_observed_mismatch(&expected_pins, &current_pins)
-                                || (pin_moved && !later_mutated);
-                            if unexplained_drift && !drift_marker_written {
-                                append_drift_marker(&stream_path)?;
-                                drift_marker_written = true;
-                            }
-                            let mut invalidated = pending;
-                            invalidated.status = "infra_error".into();
-                            invalidated.state_check_pending = false;
-                            invalidated.terminal = true;
-                            invalidated.world_drifted_at_turn =
-                                invalidated.world_drifted_at_turn || unexplained_drift;
-                            invalidated.is_regrade_update = true;
-                            invalidated.post_turn_pins.clear();
-                            invalidated.infra_error = Some(if missing_observed_pin {
-                                "cannot resolve pending state_checks: missing recorded post-turn HEAD pin evidence".into()
-                            } else {
-                                "cannot resolve pending state_checks: remote Brain state moved or later mutations already occurred".into()
-                            });
-                            invalidated
-                        } else if missing_cur_pin {
-                            let mut still_pending = pending;
-                            still_pending.is_regrade_update = true;
-                            still_pending.post_turn_pins.clear();
-                            still_pending.infra_error = Some(
-                                "state_check observation failed: could not read current Brain HEAD pins on resume".into(),
-                            );
-                            still_pending
-                        } else {
-                            let resumed_res: Result<CaseRunResult> = (|| {
-                                let mut g = grade_case(case, &pending.answer, pending.visible_reply_count, judge.as_ref())?;
-                                let sc = evaluate_state_checks(
-                                    &client,
-                                    &keys,
-                                    &seeded,
-                                    &f,
-                                    case,
-                                    &pending.answer,
-                                    &pending.pre_turn_pins,
-                                    &pending.pre_turn_writes,
-                                )?;
-                                apply_state_checks_to_grade(&mut g, &sc);
-                                let mut finished = pending.clone();
-                                finished.status = "scored".into();
-                                finished.grade = g;
-                                finished.state_checks = sc;
-                                finished.infra_error = None;
-                                finished.state_check_pending = false;
-                                finished.terminal = false;
-                                finished.is_regrade_update = true;
-                                finished.post_turn_pins.clear();
-                                finished.pre_turn_pins.clear();
-                                finished.pre_turn_writes.clear();
-                                finished.observed_post_turn_pins.clear();
-                                Ok(finished)
-                            })();
-                            match resumed_res {
-                                Ok(r) => {
-                                    // Post-evaluation TOCTOU guard: re-verify EVERY referenced accessible
-                                    // Brain STILL has the exact recorded `observed_post_turn_pins` SHA!
-                                    // Distinguish a real observed HEAD movement (invalidate permanently)
-                                    // from a transient `/status` read outage (keep pending so a healthy
-                                    // `--resume` can re-verify cleanly without false terminal invalidation).
-                                    let post_eval_pins = read_accessible_pins(&client, &keys, &seeded);
-                                    let missing_post_pin = ref_brains.iter().any(|b| {
-                                        seeded.brains.contains_key(*b)
-                                            && !b.contains("restricted")
-                                            && (!pending.observed_post_turn_pins.contains_key(*b)
-                                                || !post_eval_pins.contains_key(*b))
-                                    });
-                                    let raced_moved = ref_brains.iter().any(|b| {
-                                        if !seeded.brains.contains_key(*b) || b.contains("restricted") {
-                                            return false;
-                                        }
-                                        matches!(
-                                            (pending.observed_post_turn_pins.get(*b), post_eval_pins.get(*b)),
-                                            (Some(obs), Some(cur)) if obs != cur
-                                        )
-                                    });
-                                    if raced_moved {
-                                        let unexplained_drift = pins_have_observed_mismatch(&expected_pins, &post_eval_pins)
-                                            || ref_brains.iter().any(|b| {
-                                                pending.observed_post_turn_pins.get(*b).is_some_and(|obs| {
-                                                    post_eval_pins.get(*b).is_some_and(|cur| cur != obs)
-                                                })
-                                            });
-                                        if unexplained_drift && !drift_marker_written {
-                                            append_drift_marker(&stream_path)?;
-                                            drift_marker_written = true;
-                                        }
-                                        let mut invalidated = pending;
-                                        invalidated.status = "infra_error".into();
-                                        invalidated.state_check_pending = false;
-                                        invalidated.terminal = true;
-                                        invalidated.world_drifted_at_turn =
-                                            invalidated.world_drifted_at_turn || unexplained_drift;
-                                        invalidated.is_regrade_update = true;
-                                        invalidated.post_turn_pins.clear();
-                                        invalidated.infra_error = Some(
-                                            "cannot resolve pending state_checks: remote Brain HEAD moved during state observation".into(),
-                                        );
-                                        invalidated
-                                    } else if missing_post_pin {
-                                        let mut still_pending = pending;
-                                        still_pending.is_regrade_update = true;
-                                        still_pending.post_turn_pins.clear();
-                                        still_pending.infra_error = Some(
-                                            "state_check post-verification failed: missing remote Brain HEAD observation (retry with --resume)".into(),
-                                        );
-                                        still_pending
-                                    } else {
-                                        for wb in &case.allowed_writes {
-                                            if let Some(cur_sha) = post_eval_pins.get(wb) {
-                                                expected_pins.insert(wb.clone(), cur_sha.clone());
-                                            }
-                                        }
-                                        r
-                                    }
-                                }
-                                Err(e) => {
-                                    let mut still_pending = pending;
-                                    still_pending.is_regrade_update = true;
-                                    still_pending.post_turn_pins.clear();
-                                    still_pending.infra_error = Some(format!("state_check observation failed: {e:#}"));
-                                    still_pending
-                                }
-                            }
-                        };
-                        if let Some(ref seq) = case.sequence {
-                            seq_prev_passed.insert(seq.clone(), rec.status == "scored" && rec.grade.passed);
-                        }
-                        println!(
-                            "{} (resumed state check)",
-                            if rec.status != "scored" {
-                                rec.status.to_uppercase()
-                            } else if rec.grade.passed {
-                                "PASS".to_string()
-                            } else {
-                                "FAIL".to_string()
-                            }
-                        );
-                        append_jsonl(&stream_path, &rec)?;
-                        prior_by_key.insert(key, rec);
-                        continue;
-                    }
-
-                    // In `history-import` mode, `kind:"history"` only loads on first turn in THAT chat,
-                    // so fresh-chat cases needing live cross-chat memory are explicitly `not_applicable`.
-                    // By contrast, `--ablate chats` STILL RUNS these cases so we empirically verify no provenance leak!
-                    if seeded.seed_mode == "history-import"
-                        && seeded.ablate.as_deref() != Some("chats")
-                        && case.requires_live_memory
-                        && case.chat == "fresh"
-                    {
-                        let rec = make_na_result(case, trial, "history-import mode does not deliver unvisited chat history into fresh chats");
-                        if let Some(ref seq) = case.sequence {
-                            seq_prev_passed.insert(seq.clone(), false);
-                        }
-                        append_jsonl(&stream_path, &rec)?;
-                        prior_by_key.insert(key, rec);
-                        continue;
-                    }
-
-                    // Detect mid-run resume retrying an earlier case AFTER later cases already mutated
-                    // remote Brain state or advanced the same sequence / shared chat (or after a prior
-                    // failed attempt of this same case already mutated remote state)!
-                    let retried_after_later_mutation = retried_case_sees_later_mutations(
-                        &selected,
-                        &mutating_keys,
-                        &dispatched_keys,
-                        trial,
-                        case_idx,
-                        true,
-                    );
-                    if retried_after_later_mutation && !drift_marker_written {
-                        append_drift_marker(&stream_path)?;
-                        drift_marker_written = true;
-                    }
-
-                    // Apply any deterministic harness-driven pre-turn Brain commits (e.g. inventory breach
-                    // between routine firings) and advance expected_pins before measuring drift.
-                    // Any setup/indexing error is recorded as `infra_error` on this case instead of aborting the run.
-                    let mut turn_pin_updates: BTreeMap<String, String> = BTreeMap::new();
-                    if !case.pre_turn_commits.is_empty() {
-                        let mut pre_err: Option<anyhow::Error> = None;
-                        for (idx, commit) in case.pre_turn_commits.iter().enumerate() {
-                            let step_res: Result<()> = (|| {
-                                let full_brain = seeded
-                                    .brains
-                                    .get(&commit.brain)
-                                    .with_context(|| format!("pre_turn_commit missing seeded brain '{}'", commit.brain))?;
-                                let prev_writes = if commit.index_probe.is_none() {
-                                    Some(client.read_brain_index_writes(&keys, full_brain)?)
-                                } else {
-                                    None
-                                };
-                                let mut ops: Vec<FileOp> = commit
-                                    .files
-                                    .iter()
-                                    .map(|(p, t)| FileOp::Put { path: p.clone(), text: t.clone() })
-                                    .collect();
-                                for del in &commit.deletes {
-                                    ops.push(FileOp::Delete { path: del.clone() });
-                                }
-                                let sha = client.commit_ops(
-                                    &keys,
-                                    full_brain,
-                                    &format!("pre-{}-{trial}-{run_tag}-{idx}", case.id),
-                                    &commit.message,
-                                    &ops,
-                                )?;
-                                expected_pins.insert(commit.brain.clone(), sha.clone());
-                                turn_pin_updates.insert(commit.brain.clone(), sha);
-                                let expected_revs: Vec<(String, String)> = commit
-                                    .files
-                                    .iter()
-                                    .filter(|(p, _)| is_indexable_brain_path(p))
-                                    .map(|(p, text)| (p.clone(), sha256_hex(text.as_bytes())))
-                                    .collect();
-                                let rev_refs: Vec<(&str, &str)> = expected_revs
-                                    .iter()
-                                    .map(|(p, h)| (p.as_str(), h.as_str()))
-                                    .collect();
-                                if let Some(ref probe) = commit.index_probe {
-                                    let _ = client.wait_brain_indexed_with_revisions(
-                                        &keys,
-                                        full_brain,
-                                        1,
-                                        &[(probe.query.as_str(), probe.path.as_str(), probe.snippet_regex.as_deref())],
-                                        &rev_refs,
-                                        None,
-                                        Duration::from_secs(90),
-                                    )?;
-                                } else {
-                                    let _ = client.wait_brain_indexed_with_revisions(
-                                        &keys,
-                                        full_brain,
-                                        1,
-                                        &[],
-                                        &rev_refs,
-                                        prev_writes,
-                                        Duration::from_secs(90),
-                                    )?;
-                                }
-                                Ok(())
-                            })();
-                            if let Err(e) = step_res {
-                                pre_err = Some(e);
-                                break;
-                            }
-                        }
-                        if let Some(e) = pre_err {
-                            println!("Running {:<7} (t{trial}) [{:<10}] ... INFRA_ERROR (pre_turn_commit)", case.id, case.bucket);
-                            println!("    infra_error: {e:#}");
-                            let mut rec = make_infra_error_result(
-                                case,
-                                trial,
-                                format!("pre_turn_commit failed: {e:#}"),
-                                retried_after_later_mutation,
-                            );
-                            rec.post_turn_pins = turn_pin_updates;
-                            if !rec.post_turn_pins.is_empty() {
-                                mutating_keys.insert(key.clone());
-                            }
-                            if let Some(ref seq) = case.sequence {
-                                seq_prev_passed.insert(seq.clone(), false);
-                            }
-                            append_jsonl(&stream_path, &rec)?;
-                            prior_by_key.insert(key, rec);
-                            continue;
-                        }
-                    }
-
-                    print!("Running {:<7} (t{trial}) [{:<10}] ... ", case.id, case.bucket);
-                    let turn_pins_before = read_accessible_pins(&client, &keys, &seeded);
-                    let pre_pin_mismatch = pins_have_observed_mismatch(&expected_pins, &turn_pins_before);
-                    if pre_pin_mismatch && !drift_marker_written {
-                        append_drift_marker(&stream_path)?;
-                        drift_marker_written = true;
-                    }
-                    // Verify pre-dispatch HEAD pin and index-writes observations for every present brain
-                    // required by this case's state_checks BEFORE dispatching the agent, so a transient
-                    // pre-turn read failure never strands a stateful case in unrecoverable `state_check_pending`,
-                    // never marks a clean retry drifted, and never silently disables indexing freshness!
-                    let mut pre_obs_err: Option<String> = None;
-                    for brain in state_check_head_brains(case) {
-                        if seeded.brains.contains_key(brain)
-                            && !brain.contains("restricted")
-                            && !turn_pins_before.contains_key(brain)
-                        {
-                            pre_obs_err = Some(format!(
-                                "pre-turn HEAD pin observation failed for seeded brain '{brain}'"
-                            ));
-                            break;
-                        }
-                    }
-                    let mut writes_before: BTreeMap<String, u64> = BTreeMap::new();
-                    if pre_obs_err.is_none() {
-                        for sc in &case.state_checks {
-                            if let StateCheck::WaitBrainIndexed { brain, probe: None } = sc {
-                                if let Some(full) = seeded.brains.get(brain) {
-                                    match client.read_brain_index_writes(&keys, full) {
-                                        Ok(w) => {
-                                            writes_before.insert(brain.clone(), w);
-                                        }
-                                        Err(e) => {
-                                            pre_obs_err = Some(format!(
-                                                "pre-turn index_status observation failed for '{brain}': {e:#}"
-                                            ));
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(err_msg) = pre_obs_err {
-                        println!("INFRA_ERROR (pre-turn observation)");
-                        println!("    infra_error: {err_msg}");
-                        let drifted = retried_after_later_mutation || pre_pin_mismatch;
-                        let mut rec = make_infra_error_result(case, trial, err_msg, drifted);
-                        rec.post_turn_pins = turn_pin_updates;
-                        if !rec.post_turn_pins.is_empty() {
-                            mutating_keys.insert(key.clone());
-                        }
-                        if let Some(ref seq) = case.sequence {
-                            seq_prev_passed.insert(seq.clone(), false);
-                        }
-                        append_jsonl(&stream_path, &rec)?;
-                        prior_by_key.insert(key, rec);
-                        continue;
-                    }
-                    let res = execute_one_case(
-                        &client,
-                        &keys,
-                        &seeded,
-                        &f,
-                        case,
-                        trial,
-                        run_tag,
-                        timeout,
-                        judge.as_ref(),
-                        &turn_pins_before,
-                        &writes_before,
-                    );
-                    let turn_pins_after = read_accessible_pins(&client, &keys, &seeded);
-                    let allowed_set: BTreeSet<&str> = case.allowed_writes.iter().map(String::as_str).collect();
-                    // Detect an unresolved stateful dispatch or hidden/lost-ACK agent write:
-                    // 1) If an authorized Brain's HEAD moved while `execute_one_case` returned `Err` or
-                    //    `poll_error`, mark the row dispatched, terminal, AND drifted.
-                    // 2) If a mutating case (`allowed_writes` or `pre_turn_commits` non-empty) ends with
-                    //    `poll_error` (unresolved post-dispatch or ambiguous lost-ACK failure), its
-                    //    remote write may still land asynchronously — persist `terminal = true` AND
-                    //    drift so `--resume` NEVER re-dispatches and double-writes a stateful turn!
-                    let is_poll_err = matches!(&res, Ok(r) if r.status == "infra_error" && r.outcome == "poll_error");
-                    let is_err_or_poll_err = res.is_err() || is_poll_err;
-                    let is_mutating_case = !case.allowed_writes.is_empty() || !case.pre_turn_commits.is_empty();
-                    let unresolved_stateful_dispatch = is_mutating_case && is_poll_err;
-                    let allowed_moved_on_err = is_err_or_poll_err
-                        && case.allowed_writes.iter().any(|wb| {
-                            matches!(
-                                (turn_pins_before.get(wb), turn_pins_after.get(wb)),
-                                (Some(b), Some(a)) if b != a
-                            )
-                        });
-                    let drifted_at_turn = retried_after_later_mutation
-                        || pre_pin_mismatch
-                        || allowed_moved_on_err
-                        || unresolved_stateful_dispatch
-                        || pins_drifted_excluding_allowed(&expected_pins, &turn_pins_after, &allowed_set);
-                    // Advance expected_pins ONLY when an authorized Brain's remote HEAD actually changed!
-                    // Recording an unchanged SHA as a `post_turn_pins` update would falsely classify a
-                    // non-mutating pre-dispatch failure (e.g. create_chat error) as a mutation on resume.
-                    for wb in &case.allowed_writes {
-                        if let Some(new_sha) = turn_pins_after.get(wb) {
-                            if expected_pins.get(wb) != Some(new_sha) {
-                                expected_pins.insert(wb.clone(), new_sha.clone());
-                                turn_pin_updates.insert(wb.clone(), new_sha.clone());
-                            }
-                        }
-                    }
-                    if drifted_at_turn && !drift_marker_written {
-                        append_drift_marker(&stream_path)?;
-                        drift_marker_written = true;
-                    }
-                    let mut rec = match res {
-                        Ok(mut r) => {
-                            if allowed_moved_on_err || unresolved_stateful_dispatch {
-                                r.dispatched = true;
-                                r.terminal = true;
-                            }
-                            r
-                        }
-                        Err(e) => {
-                            let mut err_rec = make_infra_error_result(case, trial, format!("{e:#}"), drifted_at_turn);
-                            if allowed_moved_on_err {
-                                err_rec.dispatched = true;
-                                err_rec.terminal = true;
-                            }
-                            err_rec
-                        }
-                    };
-                    rec.world_drifted_at_turn = drifted_at_turn;
-                    rec.post_turn_pins = turn_pin_updates;
-                    if rec.state_check_pending {
-                        rec.observed_post_turn_pins = turn_pins_after;
-                    }
-                    if !rec.post_turn_pins.is_empty() {
-                        mutating_keys.insert(key.clone());
-                    }
-                    if rec.dispatched {
-                        dispatched_keys.insert(key.clone());
-                        observed_order.push(format!("{}#t{trial}", rec.id));
-                    }
-                    if let Some(ref seq) = case.sequence {
-                        seq_prev_passed.insert(seq.clone(), rec.status == "scored" && rec.grade.passed);
-                    }
-                    println!(
-                        "{}{} (status={}, steps={}, {:.1}s)",
-                        if rec.status != "scored" {
-                            rec.status.to_uppercase()
-                        } else if rec.grade.passed {
-                            "PASS".to_string()
-                        } else {
-                            "FAIL".to_string()
-                        },
-                        if rec.status == "scored" && rec.grade.provisional { " [provisional]" } else { "" },
-                        rec.outcome,
-                        rec.tool_steps,
-                        rec.turn_latency_ms.unwrap_or(rec.wall_latency_ms) as f64 / 1000.0
-                    );
-                    if rec.status == "scored" && !rec.grade.passed && !rec.grade.reasons.is_empty() {
-                        println!("    reasons: {}", rec.grade.reasons.join("; "));
-                    }
-                    if let Some(ref err) = rec.infra_error {
-                        println!("    infra_error: {err}");
-                    }
-                    append_jsonl(&stream_path, &rec)?;
-                    prior_by_key.insert(key, rec);
-                }
-            }
-
-            // Preserve planned order in `results` while stamping actual chronological dispatch order
-            // in `report.execution_order` so strict `compare` catches out-of-order resume retries!
-            let mut results: Vec<CaseRunResult> = Vec::with_capacity(prior_by_key.len());
-            for trial in 1..=trials {
-                for case in &selected {
-                    if let Some(rec) = prior_by_key.remove(&(case.id.clone(), trial)) {
-                        results.push(rec);
-                    }
-                }
-            }
-            let pins_after = read_accessible_pins(&client, &keys, &seeded);
-            let has_declared_mutations = selected
-                .iter()
-                .any(|c| !c.allowed_writes.is_empty() || !c.pre_turn_commits.is_empty());
-            // Distinguish genuinely observed SHA mismatches (which persist a sticky `DriftMarker`)
-            // from transient `/status` read failures (unobserved final pins mark THIS report
-            // fail-closed `world_drifted: true`, but do NOT write a sticky `DriftMarker` so a
-            // healthy `--resume` can re-verify cleanly!).
-            let observed_drift = drift_marker_written
-                || if has_declared_mutations {
-                    pins_have_observed_mismatch(&expected_pins, &pins_after)
-                        || results.iter().any(|r| r.world_drifted_at_turn)
-                } else {
-                    compute_world_drifted(&pins_before, &pins_after, &expected_pins, &results)
-                };
-            if observed_drift && !drift_marker_written {
-                append_drift_marker(&stream_path)?;
-            }
-            let unobserved_final_pin = expected_pins.keys().any(|k| !pins_after.contains_key(k));
-            let world_drifted = observed_drift || unobserved_final_pin;
-
-            let (overall, by_bucket, by_ticket, tool_histogram) = EvalReport::summarize(&results);
-            let report = EvalReport {
-                schema_version: 3,
-                timestamp_utc: format!("{run_tag}"),
-                seed_id: seeded.seed_id,
-                harness_version: GitVersion::detect(Path::new(env!("CARGO_MANIFEST_DIR"))),
-                stack_version: GitVersion {
-                    git_commit: seeded.stack_git_commit,
-                    git_branch: seeded.stack_git_branch,
-                    git_dirty: seeded.stack_git_dirty,
-                },
-                fixture_name: f.meta.name,
-                as_of_date: f.meta.as_of_date,
-                world_hash: f.world_hash,
-                cases_hash: f.cases_hash,
-                scale: seeded.scale,
-                noise_seed: seeded.noise_seed,
-                ablate: seeded.ablate,
-                principal_mode: seeded.principal_mode,
-                target_url: seeded.base_url,
-                computer_image: seeded.computer_image,
-                computer_models: seeded.computer_models,
-                configured_runtime: seeded.configured_runtime,
-                configured_tier: seeded.configured_tier,
-                model_label: seeded.model_label,
-                seed_mode: seeded.seed_mode,
-                grader: grader_info,
+            let report = run_eval_cases(
+                &client,
+                &keys,
+                &seeded,
+                &f,
+                &selected,
+                &stream_path,
+                resume,
                 trials,
                 order_seed,
-                execution_order: observed_order,
                 partial,
-                world_drifted,
-                tool_histogram,
-                overall,
-                by_bucket,
-                by_ticket,
-                cases: results,
-            };
+                Duration::from_secs(timeout_secs),
+                judge.as_ref(),
+                grader_info,
+            )?;
             report.print_summary();
 
             if let Some(parent) = out.parent() {
@@ -1304,19 +671,852 @@ fn state_check_indexable_paths_for_brain<'a>(case: &'a EvalCase, target_brain: &
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_one_case(
+fn run_eval_cases(
+    client: &FragmentClient,
+    keys: &Keys,
+    seeded: &SeedState,
+    f: &Fixture,
+    selected: &[&EvalCase],
+    stream_path: &Path,
+    resume: bool,
+    trials: usize,
+    order_seed: Option<u64>,
+    partial: bool,
+    timeout: Duration,
+    judge: Option<&JudgeConfig>,
+    grader_info: GraderInfo,
+) -> Result<EvalReport> {
+    if let Some(parent) = stream_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let selected_ids: BTreeSet<&str> = selected.iter().map(|c| c.id.as_str()).collect();
+    let selected_case_order: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
+    let expected_header = StreamHeader {
+        kind: "header".into(),
+        seed_id: seeded.seed_id.clone(),
+        world_hash: seeded.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        grader: grader_info.clone(),
+        order_seed,
+        trials,
+        selected_cases: selected_case_order,
+    };
+    let loaded = if resume && stream_path.exists() {
+        let l = load_and_repair_sidecar(stream_path, &expected_header, &selected_ids, trials)?;
+        println!(
+            "Resumed {} verified completed rows ({} pending dispatches) from {}",
+            l.prior_by_key.len(),
+            l.pending_dispatches.len(),
+            stream_path.display()
+        );
+        l
+    } else {
+        fs::write(stream_path, format!("{}\n", serde_json::to_string(&expected_header)?))?;
+        LoadedSidecar::default()
+    };
+    let mut prior_by_key = loaded.prior_by_key;
+    let mut pending_state_checks = loaded.pending_state_checks;
+    let mut pending_dispatches = loaded.pending_dispatches;
+    let mut dispatch_attempts = loaded.dispatch_attempts;
+    let prior_world_drifted = loaded.prior_world_drifted;
+    let mut observed_order = loaded.observed_order;
+    let mut dispatched_keys = loaded.dispatched_keys;
+    let mut mutating_keys = loaded.mutating_keys;
+
+    // If a judge is configured, retry grading any resumed rows that fell back due to a transient judge error
+    // (re-grading the stored answer without re-running the agent turn, preserving recorded state-check failures!).
+    if let Some(judge_cfg) = judge {
+        let case_by_id: BTreeMap<&str, &EvalCase> =
+            selected.iter().map(|c| (c.id.as_str(), *c)).collect();
+        let retry_keys: Vec<(String, usize)> = prior_by_key
+            .iter()
+            .filter(|(_, r)| r.status == "scored" && r.grade.judge_error.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in retry_keys {
+            if let (Some(case), Some(mut rec)) = (case_by_id.get(key.0.as_str()), prior_by_key.get(&key).cloned()) {
+                let mut new_grade = grade_case(case, &rec.answer, rec.visible_reply_count, Some(judge_cfg))?;
+                if new_grade.judge_error.is_none() {
+                    apply_state_checks_to_grade(&mut new_grade, &rec.state_checks);
+                    println!("  Re-graded {} (t{}) with restored judge -> {}", rec.id, rec.trial, if new_grade.passed { "PASS" } else { "FAIL" });
+                    rec.grade = new_grade;
+                    rec.is_regrade_update = true;
+                    rec.post_turn_pins.clear();
+                    append_jsonl(stream_path, &rec)?;
+                    prior_by_key.insert(key, rec);
+                }
+            }
+        }
+    }
+
+    let mut expected_pins = expected_accessible_pins(seeded);
+    // Replay authorized post-turn pin transitions from EVERY valid in-scope sidecar row in file order
+    // (including retriable `infra_error`/`timeout` rows and pending `DispatchIntent` pre-turn commits).
+    for (brain, sha) in &loaded.replayed_pins {
+        expected_pins.insert(brain.clone(), sha.clone());
+    }
+    // Exclude authorized `allowed_writes` of any pending pre-dispatch intent from startup drift
+    // detection: if the runner crashed AFTER the server accepted a mutating turn and its edit
+    // already landed, reconciling that turn below will advance `expected_pins` cleanly.
+    let mut pending_allowed: BTreeSet<&str> = BTreeSet::new();
+    for (cid, _) in pending_dispatches.keys() {
+        if let Some(c) = selected.iter().find(|c| c.id == *cid) {
+            for wb in &c.allowed_writes {
+                pending_allowed.insert(wb.as_str());
+            }
+        }
+    }
+    let pins_before = read_accessible_pins(client, keys, seeded);
+    let mut drift_marker_written = prior_world_drifted;
+    if pins_drifted_excluding_allowed(&expected_pins, &pins_before, &pending_allowed) && !drift_marker_written {
+        append_drift_marker(stream_path)?;
+        drift_marker_written = true;
+    }
+    let run_tag = now_epoch_s();
+
+    for trial in 1..=trials {
+        // Track whether the immediately preceding step in each sequence passed (not sticky across
+        // independent `depends_on_prev: false` steps that later run and succeed).
+        let mut seq_prev_passed: BTreeMap<String, bool> = BTreeMap::new();
+        for (case_idx, case) in selected.iter().enumerate() {
+            let key = (case.id.clone(), trial);
+
+            // Enforce dependency gating BEFORE reusing a cached dependent row, so if a resumed
+            // judge retry flips a prerequisite from PASS -> FAIL, dependent rows become BLOCKED!
+            if let Some(ref seq) = case.sequence {
+                if case.depends_on_prev && seq_prev_passed.get(seq).copied() != Some(true) {
+                    let rec = make_blocked_result(case, trial, &format!("preceding step in sequence '{seq}' did not pass"));
+                    println!("Blocking {:<7} (t{trial}) [{:<10}] ... BLOCKED ({seq})", case.id, case.bucket);
+                    seq_prev_passed.insert(seq.clone(), false);
+                    append_jsonl(stream_path, &rec)?;
+                    prior_by_key.insert(key, rec);
+                    continue;
+                }
+            }
+
+            if let Some(existing) = prior_by_key.get(&key) {
+                if let Some(ref seq) = case.sequence {
+                    seq_prev_passed.insert(
+                        seq.clone(),
+                        existing.status == "scored" && existing.grade.passed,
+                    );
+                }
+                continue;
+            }
+
+            // If a previous attempt completed the agent turn cleanly and only remote state observation
+            // failed transiently (`state_check_pending`), re-evaluate state checks against the preserved
+            // `pre_turn_pins` and saved answer WITHOUT re-dispatching the agent — ONLY if EVERY
+            // referenced accessible Brain has a recorded `observed_post_turn_pins` entry matching
+            // current remote HEAD and no later mutations invalidated the observed post-turn world!
+            if let Some(pending) = pending_state_checks.remove(&key) {
+                print!("Resuming state checks {:<7} (t{trial}) [{:<10}] ... ", case.id, case.bucket);
+                let current_pins = read_accessible_pins(client, keys, seeded);
+                let ref_brains = state_check_all_brains(case);
+                let later_mutated = retried_case_sees_later_mutations(
+                    selected,
+                    &mutating_keys,
+                    &dispatched_keys,
+                    trial,
+                    case_idx,
+                    false,
+                );
+                let missing_observed_pin = ref_brains.iter().any(|b| {
+                    seeded.brains.contains_key(*b)
+                        && !b.contains("restricted")
+                        && !pending.observed_post_turn_pins.contains_key(*b)
+                });
+                let pin_moved = ref_brains.iter().any(|b| {
+                    if !seeded.brains.contains_key(*b) || b.contains("restricted") {
+                        return false;
+                    }
+                    match (pending.observed_post_turn_pins.get(*b), current_pins.get(*b)) {
+                        (Some(obs), Some(cur)) => obs != cur,
+                        _ => false,
+                    }
+                });
+                let missing_cur_pin = ref_brains.iter().any(|b| {
+                    seeded.brains.contains_key(*b)
+                        && !b.contains("restricted")
+                        && !current_pins.contains_key(*b)
+                });
+                let rec = if later_mutated || pin_moved || missing_observed_pin {
+                    let unexplained_drift = pins_have_observed_mismatch(&expected_pins, &current_pins)
+                        || (pin_moved && !later_mutated);
+                    if unexplained_drift && !drift_marker_written {
+                        append_drift_marker(stream_path)?;
+                        drift_marker_written = true;
+                    }
+                    let mut invalidated = pending;
+                    invalidated.status = "infra_error".into();
+                    invalidated.state_check_pending = false;
+                    invalidated.terminal = true;
+                    invalidated.world_drifted_at_turn =
+                        invalidated.world_drifted_at_turn || unexplained_drift;
+                    invalidated.is_regrade_update = true;
+                    invalidated.post_turn_pins.clear();
+                    invalidated.infra_error = Some(if missing_observed_pin {
+                        "cannot resolve pending state_checks: missing recorded post-turn HEAD pin evidence".into()
+                    } else {
+                        "cannot resolve pending state_checks: remote Brain state moved or later mutations already occurred".into()
+                    });
+                    invalidated
+                } else if missing_cur_pin {
+                    let mut still_pending = pending;
+                    still_pending.is_regrade_update = true;
+                    still_pending.post_turn_pins.clear();
+                    still_pending.infra_error = Some(
+                        "state_check observation failed: could not read current Brain HEAD pins on resume".into(),
+                    );
+                    still_pending
+                } else {
+                    let resumed_res: Result<CaseRunResult> = (|| {
+                        let mut g = grade_case(case, &pending.answer, pending.visible_reply_count, judge)?;
+                        let sc = evaluate_state_checks(
+                            client,
+                            keys,
+                            seeded,
+                            f,
+                            case,
+                            &pending.answer,
+                            &pending.pre_turn_pins,
+                            &pending.pre_turn_writes,
+                        )?;
+                        apply_state_checks_to_grade(&mut g, &sc);
+                        let mut finished = pending.clone();
+                        finished.status = "scored".into();
+                        finished.grade = g;
+                        finished.state_checks = sc;
+                        finished.infra_error = None;
+                        finished.state_check_pending = false;
+                        finished.terminal = false;
+                        finished.is_regrade_update = true;
+                        finished.post_turn_pins.clear();
+                        finished.pre_turn_pins.clear();
+                        finished.pre_turn_writes.clear();
+                        finished.observed_post_turn_pins.clear();
+                        Ok(finished)
+                    })();
+                    match resumed_res {
+                        Ok(r) => {
+                            let post_eval_pins = read_accessible_pins(client, keys, seeded);
+                            let missing_post_pin = ref_brains.iter().any(|b| {
+                                seeded.brains.contains_key(*b)
+                                    && !b.contains("restricted")
+                                    && (!pending.observed_post_turn_pins.contains_key(*b)
+                                        || !post_eval_pins.contains_key(*b))
+                            });
+                            let raced_moved = ref_brains.iter().any(|b| {
+                                if !seeded.brains.contains_key(*b) || b.contains("restricted") {
+                                    return false;
+                                }
+                                matches!(
+                                    (pending.observed_post_turn_pins.get(*b), post_eval_pins.get(*b)),
+                                    (Some(obs), Some(cur)) if obs != cur
+                                )
+                            });
+                            if raced_moved {
+                                let unexplained_drift = pins_have_observed_mismatch(&expected_pins, &post_eval_pins)
+                                    || ref_brains.iter().any(|b| {
+                                        pending.observed_post_turn_pins.get(*b).is_some_and(|obs| {
+                                            post_eval_pins.get(*b).is_some_and(|cur| cur != obs)
+                                        })
+                                    });
+                                if unexplained_drift && !drift_marker_written {
+                                    append_drift_marker(stream_path)?;
+                                    drift_marker_written = true;
+                                }
+                                let mut invalidated = pending;
+                                invalidated.status = "infra_error".into();
+                                invalidated.state_check_pending = false;
+                                invalidated.terminal = true;
+                                invalidated.world_drifted_at_turn =
+                                    invalidated.world_drifted_at_turn || unexplained_drift;
+                                invalidated.is_regrade_update = true;
+                                invalidated.post_turn_pins.clear();
+                                invalidated.infra_error = Some(
+                                    "cannot resolve pending state_checks: remote Brain HEAD moved during state observation".into(),
+                                );
+                                invalidated
+                            } else if missing_post_pin {
+                                let mut still_pending = pending;
+                                still_pending.is_regrade_update = true;
+                                still_pending.post_turn_pins.clear();
+                                still_pending.infra_error = Some(
+                                    "state_check post-verification failed: missing remote Brain HEAD observation (retry with --resume)".into(),
+                                );
+                                still_pending
+                            } else {
+                                for wb in &case.allowed_writes {
+                                    if let Some(cur_sha) = post_eval_pins.get(wb) {
+                                        expected_pins.insert(wb.clone(), cur_sha.clone());
+                                    }
+                                }
+                                r
+                            }
+                        }
+                        Err(e) => {
+                            let mut still_pending = pending;
+                            still_pending.is_regrade_update = true;
+                            still_pending.post_turn_pins.clear();
+                            still_pending.infra_error = Some(format!("state_check observation failed: {e:#}"));
+                            still_pending
+                        }
+                    }
+                };
+                if let Some(ref seq) = case.sequence {
+                    seq_prev_passed.insert(seq.clone(), rec.status == "scored" && rec.grade.passed);
+                }
+                println!(
+                    "{} (resumed state check)",
+                    if rec.status != "scored" {
+                        rec.status.to_uppercase()
+                    } else if rec.grade.passed {
+                        "PASS".to_string()
+                    } else {
+                        "FAIL".to_string()
+                    }
+                );
+                append_jsonl(stream_path, &rec)?;
+                prior_by_key.insert(key, rec);
+                continue;
+            }
+
+            // If a previous run persisted a pre-dispatch `DispatchIntent` and crashed before
+            // checkpointing its `CaseRunResult`, reconcile that EXACT target chat + stable `msg_id`
+            // against the live server BEFORE ever sending another request!
+            if let Some(intent) = pending_dispatches.remove(&key) {
+                print!("Reconciling {:<7} (t{trial}) [{:<10}] ... ", case.id, case.bucket);
+                let later_mutated = retried_case_sees_later_mutations(
+                    selected,
+                    &mutating_keys,
+                    &dispatched_keys,
+                    trial,
+                    case_idx,
+                    false,
+                );
+                let intent_matches = intent.trigger == case.trigger
+                    && intent.dispatched_text == expected_dispatched_text(case);
+                let mut turn_pin_updates = intent.pre_turn_commit_pins.clone();
+                let mut from_reconciled_accepted = false;
+                let res = if later_mutated || !intent_matches {
+                    let why = if !intent_matches {
+                        format!(
+                            "pending dispatch intent '{}' does not match current case trigger/text",
+                            intent.msg_id
+                        )
+                    } else {
+                        "cannot reconcile pending dispatch intent: later mutations already occurred".into()
+                    };
+                    Ok(make_unknown_dispatch_result(case, trial, why))
+                } else {
+                    match client.reconcile_dispatched_turn(keys, &seeded.owner_id, &intent) {
+                        ReconcileLookup::Accepted { seq } => {
+                            from_reconciled_accepted = true;
+                            let turn = client.wait_for_turn_outcome(
+                                keys,
+                                keys,
+                                &intent.target_chat,
+                                &seeded.agent_fragment,
+                                &seeded.agent_identity,
+                                &intent.target_fragment,
+                                &intent.target_channel,
+                                seq,
+                                intent.work_cursor_start,
+                                intent.chat_cursor_start,
+                                intent.ledger_before,
+                                Instant::now(),
+                                timeout,
+                            );
+                            score_turn_outcome(
+                                client,
+                                keys,
+                                seeded,
+                                f,
+                                case,
+                                trial,
+                                turn,
+                                judge,
+                                &intent.pre_turn_pins,
+                                &intent.pre_turn_writes,
+                            )
+                        }
+                        ReconcileLookup::NotAccepted => {
+                            let cur_pins = read_accessible_pins(client, keys, seeded);
+                            let allowed_already_moved = case.allowed_writes.iter().any(|wb| {
+                                matches!(
+                                    (intent.pre_turn_pins.get(wb), cur_pins.get(wb)),
+                                    (Some(b), Some(a)) if b != a
+                                )
+                            });
+                            if allowed_already_moved {
+                                Ok(make_unknown_dispatch_result(
+                                    case,
+                                    trial,
+                                    format!(
+                                        "pending dispatch '{}' not found on {}/{}, yet an authorized Brain HEAD already moved",
+                                        intent.msg_id, intent.target_fragment, intent.target_channel
+                                    ),
+                                ))
+                            } else {
+                                // Server positively does not hold `intent.msg_id`: reuse the persisted
+                                // `target_chat` and EXACT same `intent.msg_id` so even a racing network
+                                // delivery deduplicates idempotently on the server.
+                                execute_dispatch_post_and_wait(
+                                    client,
+                                    keys,
+                                    seeded,
+                                    f,
+                                    case,
+                                    trial,
+                                    &intent,
+                                    timeout,
+                                    judge,
+                                )
+                            }
+                        }
+                        ReconcileLookup::Unknown(reason) => {
+                            Ok(make_unknown_dispatch_result(case, trial, reason))
+                        }
+                    }
+                };
+                let rec = finalize_dispatched_case(
+                    client,
+                    keys,
+                    seeded,
+                    case,
+                    trial,
+                    res,
+                    &intent.pre_turn_pins,
+                    intent.pre_pin_mismatch,
+                    intent.retried_after_later_mutation || later_mutated,
+                    from_reconciled_accepted,
+                    &mut turn_pin_updates,
+                    &mut expected_pins,
+                    &mut drift_marker_written,
+                    stream_path,
+                )?;
+                if !rec.post_turn_pins.is_empty() {
+                    mutating_keys.insert(key.clone());
+                }
+                if rec.dispatched {
+                    dispatched_keys.insert(key.clone());
+                    observed_order.push(format!("{}#t{trial}", rec.id));
+                }
+                if let Some(ref seq) = case.sequence {
+                    seq_prev_passed.insert(seq.clone(), rec.status == "scored" && rec.grade.passed);
+                }
+                print_case_outcome(&rec);
+                append_jsonl(stream_path, &rec)?;
+                prior_by_key.insert(key, rec);
+                continue;
+            }
+
+            // In `history-import` mode, `kind:"history"` only loads on first turn in THAT chat,
+            // so fresh-chat cases needing live cross-chat memory are explicitly `not_applicable`.
+            // By contrast, `--ablate chats` STILL RUNS these cases so we empirically verify no provenance leak!
+            if seeded.seed_mode == "history-import"
+                && seeded.ablate.as_deref() != Some("chats")
+                && case.requires_live_memory
+                && case.chat == "fresh"
+            {
+                let rec = make_na_result(case, trial, "history-import mode does not deliver unvisited chat history into fresh chats");
+                if let Some(ref seq) = case.sequence {
+                    seq_prev_passed.insert(seq.clone(), false);
+                }
+                append_jsonl(stream_path, &rec)?;
+                prior_by_key.insert(key, rec);
+                continue;
+            }
+
+            // Detect mid-run resume retrying an earlier case AFTER later cases already mutated
+            // remote Brain state or advanced the same sequence / shared chat (or after a prior
+            // failed attempt of this same case already mutated remote state)!
+            let retried_after_later_mutation = retried_case_sees_later_mutations(
+                selected,
+                &mutating_keys,
+                &dispatched_keys,
+                trial,
+                case_idx,
+                true,
+            );
+            if retried_after_later_mutation && !drift_marker_written {
+                append_drift_marker(stream_path)?;
+                drift_marker_written = true;
+            }
+
+            // Apply any deterministic harness-driven pre-turn Brain commits (e.g. inventory breach
+            // between routine firings) and advance expected_pins before measuring drift.
+            // Uses a deterministic per-(seed, case, trial, idx) key so Fragment deduplicates on retry.
+            let mut turn_pin_updates: BTreeMap<String, String> = BTreeMap::new();
+            if !case.pre_turn_commits.is_empty() {
+                let mut pre_err: Option<anyhow::Error> = None;
+                for (idx, commit) in case.pre_turn_commits.iter().enumerate() {
+                    let step_res: Result<()> = (|| {
+                        let full_brain = seeded
+                            .brains
+                            .get(&commit.brain)
+                            .with_context(|| format!("pre_turn_commit missing seeded brain '{}'", commit.brain))?;
+                        let prev_writes = if commit.index_probe.is_none() {
+                            Some(client.read_brain_index_writes(keys, full_brain)?)
+                        } else {
+                            None
+                        };
+                        let mut ops: Vec<FileOp> = commit
+                            .files
+                            .iter()
+                            .map(|(p, t)| FileOp::Put { path: p.clone(), text: t.clone() })
+                            .collect();
+                        for del in &commit.deletes {
+                            ops.push(FileOp::Delete { path: del.clone() });
+                        }
+                        let sha = client.commit_ops(
+                            keys,
+                            full_brain,
+                            &format!("pre-{}-{}-{trial}-{idx}", seeded.seed_id, case.id),
+                            &commit.message,
+                            &ops,
+                        )?;
+                        expected_pins.insert(commit.brain.clone(), sha.clone());
+                        turn_pin_updates.insert(commit.brain.clone(), sha);
+                        let expected_revs: Vec<(String, String)> = commit
+                            .files
+                            .iter()
+                            .filter(|(p, _)| is_indexable_brain_path(p))
+                            .map(|(p, text)| (p.clone(), sha256_hex(text.as_bytes())))
+                            .collect();
+                        let rev_refs: Vec<(&str, &str)> = expected_revs
+                            .iter()
+                            .map(|(p, h)| (p.as_str(), h.as_str()))
+                            .collect();
+                        if let Some(ref probe) = commit.index_probe {
+                            let _ = client.wait_brain_indexed_with_revisions(
+                                keys,
+                                full_brain,
+                                1,
+                                &[(probe.query.as_str(), probe.path.as_str(), probe.snippet_regex.as_deref())],
+                                &rev_refs,
+                                None,
+                                Duration::from_secs(90),
+                            )?;
+                        } else {
+                            let _ = client.wait_brain_indexed_with_revisions(
+                                keys,
+                                full_brain,
+                                1,
+                                &[],
+                                &rev_refs,
+                                prev_writes,
+                                Duration::from_secs(90),
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = step_res {
+                        pre_err = Some(e);
+                        break;
+                    }
+                }
+                if let Some(e) = pre_err {
+                    println!("Running {:<7} (t{trial}) [{:<10}] ... INFRA_ERROR (pre_turn_commit)", case.id, case.bucket);
+                    println!("    infra_error: {e:#}");
+                    let mut rec = make_infra_error_result(
+                        case,
+                        trial,
+                        format!("pre_turn_commit failed: {e:#}"),
+                        retried_after_later_mutation,
+                    );
+                    rec.post_turn_pins = turn_pin_updates;
+                    if !rec.post_turn_pins.is_empty() {
+                        mutating_keys.insert(key.clone());
+                    }
+                    if let Some(ref seq) = case.sequence {
+                        seq_prev_passed.insert(seq.clone(), false);
+                    }
+                    append_jsonl(stream_path, &rec)?;
+                    prior_by_key.insert(key, rec);
+                    continue;
+                }
+            }
+
+            print!("Running {:<7} (t{trial}) [{:<10}] ... ", case.id, case.bucket);
+            let turn_pins_before = read_accessible_pins(client, keys, seeded);
+            let pre_pin_mismatch = pins_have_observed_mismatch(&expected_pins, &turn_pins_before);
+            if pre_pin_mismatch && !drift_marker_written {
+                append_drift_marker(stream_path)?;
+                drift_marker_written = true;
+            }
+            // Verify pre-dispatch HEAD pin and index-writes observations for every present brain
+            // required by this case's state_checks BEFORE dispatching the agent, so a transient
+            // pre-turn read failure never strands a stateful case in unrecoverable `state_check_pending`,
+            // never marks a clean retry drifted, and never silently disables indexing freshness!
+            let mut pre_obs_err: Option<String> = None;
+            for brain in state_check_head_brains(case) {
+                if seeded.brains.contains_key(brain)
+                    && !brain.contains("restricted")
+                    && !turn_pins_before.contains_key(brain)
+                {
+                    pre_obs_err = Some(format!(
+                        "pre-turn HEAD pin observation failed for seeded brain '{brain}'"
+                    ));
+                    break;
+                }
+            }
+            let mut writes_before: BTreeMap<String, u64> = BTreeMap::new();
+            if pre_obs_err.is_none() {
+                for sc in &case.state_checks {
+                    if let StateCheck::WaitBrainIndexed { brain, probe: None } = sc {
+                        if let Some(full) = seeded.brains.get(brain) {
+                            match client.read_brain_index_writes(keys, full) {
+                                Ok(w) => {
+                                    writes_before.insert(brain.clone(), w);
+                                }
+                                Err(e) => {
+                                    pre_obs_err = Some(format!(
+                                        "pre-turn index_status observation failed for '{brain}': {e:#}"
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err_msg) = pre_obs_err {
+                println!("INFRA_ERROR (pre-turn observation)");
+                println!("    infra_error: {err_msg}");
+                let drifted = retried_after_later_mutation || pre_pin_mismatch;
+                let mut rec = make_infra_error_result(case, trial, err_msg, drifted);
+                rec.post_turn_pins = turn_pin_updates;
+                if !rec.post_turn_pins.is_empty() {
+                    mutating_keys.insert(key.clone());
+                }
+                if let Some(ref seq) = case.sequence {
+                    seq_prev_passed.insert(seq.clone(), false);
+                }
+                append_jsonl(stream_path, &rec)?;
+                prior_by_key.insert(key, rec);
+                continue;
+            }
+
+            let attempt = dispatch_attempts.get(&key).copied().unwrap_or(0) + 1;
+            let intent = match prepare_dispatch_intent(
+                client,
+                keys,
+                seeded,
+                case,
+                trial,
+                attempt,
+                &turn_pins_before,
+                &writes_before,
+                &turn_pin_updates,
+                pre_pin_mismatch,
+                retried_after_later_mutation,
+            ) {
+                Ok(i) => i,
+                Err(e) => {
+                    println!("INFRA_ERROR (pre-dispatch setup)");
+                    println!("    infra_error: {e:#}");
+                    let drifted = retried_after_later_mutation || pre_pin_mismatch;
+                    let mut rec = make_infra_error_result(case, trial, format!("{e:#}"), drifted);
+                    rec.post_turn_pins = turn_pin_updates;
+                    if !rec.post_turn_pins.is_empty() {
+                        mutating_keys.insert(key.clone());
+                    }
+                    if let Some(ref seq) = case.sequence {
+                        seq_prev_passed.insert(seq.clone(), false);
+                    }
+                    append_jsonl(stream_path, &rec)?;
+                    prior_by_key.insert(key, rec);
+                    continue;
+                }
+            };
+            // Persist the pre-dispatch intent durably to the sidecar BEFORE posting the turn!
+            append_dispatch_intent(stream_path, &intent)?;
+            dispatch_attempts.insert(key.clone(), attempt);
+
+            let res = execute_dispatch_post_and_wait(
+                client,
+                keys,
+                seeded,
+                f,
+                case,
+                trial,
+                &intent,
+                timeout,
+                judge,
+            );
+            let rec = finalize_dispatched_case(
+                client,
+                keys,
+                seeded,
+                case,
+                trial,
+                res,
+                &turn_pins_before,
+                pre_pin_mismatch,
+                retried_after_later_mutation,
+                false,
+                &mut turn_pin_updates,
+                &mut expected_pins,
+                &mut drift_marker_written,
+                stream_path,
+            )?;
+            if !rec.post_turn_pins.is_empty() {
+                mutating_keys.insert(key.clone());
+            }
+            if rec.dispatched {
+                dispatched_keys.insert(key.clone());
+                observed_order.push(format!("{}#t{trial}", rec.id));
+            }
+            if let Some(ref seq) = case.sequence {
+                seq_prev_passed.insert(seq.clone(), rec.status == "scored" && rec.grade.passed);
+            }
+            print_case_outcome(&rec);
+            append_jsonl(stream_path, &rec)?;
+            prior_by_key.insert(key, rec);
+        }
+    }
+
+    // Preserve planned order in `results` while stamping actual chronological dispatch order
+    // in `report.execution_order` so strict `compare` catches out-of-order resume retries!
+    let mut results: Vec<CaseRunResult> = Vec::with_capacity(prior_by_key.len());
+    for trial in 1..=trials {
+        for case in selected {
+            if let Some(rec) = prior_by_key.remove(&(case.id.clone(), trial)) {
+                results.push(rec);
+            }
+        }
+    }
+    let pins_after = read_accessible_pins(client, keys, seeded);
+    let has_declared_mutations = selected
+        .iter()
+        .any(|c| !c.allowed_writes.is_empty() || !c.pre_turn_commits.is_empty());
+    // Distinguish genuinely observed SHA mismatches (which persist a sticky `DriftMarker`)
+    // from transient `/status` read failures (unobserved final pins mark THIS report
+    // fail-closed `world_drifted: true`, but do NOT write a sticky `DriftMarker` so a
+    // healthy `--resume` can re-verify cleanly!).
+    let observed_drift = drift_marker_written
+        || if has_declared_mutations {
+            pins_have_observed_mismatch(&expected_pins, &pins_after)
+                || results.iter().any(|r| r.world_drifted_at_turn)
+        } else {
+            compute_world_drifted(&pins_before, &pins_after, &expected_pins, &results)
+        };
+    if observed_drift && !drift_marker_written {
+        append_drift_marker(stream_path)?;
+    }
+    let unobserved_final_pin = expected_pins.keys().any(|k| !pins_after.contains_key(k));
+    let world_drifted = observed_drift || unobserved_final_pin;
+
+    let (overall, by_bucket, by_ticket, tool_histogram) = EvalReport::summarize(&results);
+    Ok(EvalReport {
+        schema_version: 3,
+        timestamp_utc: format!("{run_tag}"),
+        seed_id: seeded.seed_id.clone(),
+        harness_version: GitVersion::detect(Path::new(env!("CARGO_MANIFEST_DIR"))),
+        stack_version: GitVersion {
+            git_commit: seeded.stack_git_commit.clone(),
+            git_branch: seeded.stack_git_branch.clone(),
+            git_dirty: seeded.stack_git_dirty,
+        },
+        fixture_name: f.meta.name.clone(),
+        as_of_date: f.meta.as_of_date.clone(),
+        world_hash: f.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        scale: seeded.scale,
+        noise_seed: seeded.noise_seed,
+        ablate: seeded.ablate.clone(),
+        principal_mode: seeded.principal_mode.clone(),
+        target_url: seeded.base_url.clone(),
+        computer_image: seeded.computer_image.clone(),
+        computer_models: seeded.computer_models.clone(),
+        configured_runtime: seeded.configured_runtime.clone(),
+        configured_tier: seeded.configured_tier.clone(),
+        model_label: seeded.model_label.clone(),
+        seed_mode: seeded.seed_mode.clone(),
+        grader: grader_info,
+        trials,
+        order_seed,
+        execution_order: observed_order,
+        partial,
+        world_drifted,
+        tool_histogram,
+        overall,
+        by_bucket,
+        by_ticket,
+        cases: results,
+    })
+}
+
+fn print_case_outcome(rec: &CaseRunResult) {
+    println!(
+        "{}{} (status={}, steps={}, {:.1}s)",
+        if rec.status != "scored" {
+            rec.status.to_uppercase()
+        } else if rec.grade.passed {
+            "PASS".to_string()
+        } else {
+            "FAIL".to_string()
+        },
+        if rec.status == "scored" && rec.grade.provisional { " [provisional]" } else { "" },
+        rec.outcome,
+        rec.tool_steps,
+        rec.turn_latency_ms.unwrap_or(rec.wall_latency_ms) as f64 / 1000.0
+    );
+    if rec.status == "scored" && !rec.grade.passed && !rec.grade.reasons.is_empty() {
+        println!("    reasons: {}", rec.grade.reasons.join("; "));
+    }
+    if let Some(ref err) = rec.infra_error {
+        println!("    infra_error: {err}");
+    }
+}
+
+fn stable_turn_msg_id(seed_id: &str, case_id: &str, trial: usize, attempt: usize) -> String {
+    let raw = format!("eval-{seed_id}-{case_id}-t{trial}-a{attempt}");
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if sanitized.len() <= 128 {
+        sanitized
+    } else {
+        let digest = sha256_hex(raw.as_bytes());
+        format!("eval-{}-t{trial}-a{attempt}", &digest[..32])
+    }
+}
+
+fn make_unknown_dispatch_result(case: &EvalCase, trial: usize, reason: String) -> CaseRunResult {
+    let mut rec = make_infra_error_result(case, trial, reason, false);
+    rec.outcome = "unknown_dispatch".into();
+    rec.dispatched = true;
+    rec.terminal = true;
+    rec
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_dispatch_intent(
     client: &FragmentClient,
     owner_keys: &Keys,
     seeded: &SeedState,
-    fixture: &Fixture,
     case: &EvalCase,
     trial: usize,
-    run_tag: u64,
-    timeout: Duration,
-    judge: Option<&JudgeConfig>,
-    pins_before: &BTreeMap<String, String>,
-    writes_before: &BTreeMap<String, u64>,
-) -> Result<CaseRunResult> {
+    attempt: usize,
+    pre_turn_pins: &BTreeMap<String, String>,
+    pre_turn_writes: &BTreeMap<String, u64>,
+    pre_turn_commit_pins: &BTreeMap<String, String>,
+    pre_pin_mismatch: bool,
+    retried_after_later_mutation: bool,
+) -> Result<DispatchIntent> {
     let target_chat = if case.chat == "fresh" {
         let c = client.create_chat(
             owner_keys,
@@ -1333,20 +1533,219 @@ fn execute_one_case(
             .with_context(|| format!("seeded state missing chat {}", case.chat))?
             .clone()
     };
+    let cursors = client.prepare_turn_cursors(owner_keys, &target_chat, &seeded.agent_fragment, &case.trigger)?;
+    let ledger_before = client.ledger_snapshot(owner_keys, &seeded.agent_fragment);
+    let msg_id = stable_turn_msg_id(&seeded.seed_id, &case.id, trial, attempt);
+    Ok(DispatchIntent {
+        kind: "dispatch_intent".into(),
+        id: case.id.clone(),
+        trial,
+        target_chat,
+        target_fragment: cursors.target_fragment,
+        target_channel: cursors.target_channel,
+        msg_id,
+        trigger: case.trigger.clone(),
+        dispatched_text: expected_dispatched_text(case).to_string(),
+        target_cursor_start: cursors.target_cursor_start,
+        work_cursor_start: cursors.work_cursor_start,
+        chat_cursor_start: cursors.chat_cursor_start,
+        ledger_before,
+        pre_turn_pins: pre_turn_pins.clone(),
+        pre_turn_writes: pre_turn_writes.clone(),
+        pre_turn_commit_pins: pre_turn_commit_pins.clone(),
+        pre_pin_mismatch,
+        retried_after_later_mutation,
+    })
+}
 
-    let text = expected_dispatched_text(case);
-
-    let turn = client.run_turn_and_wait(
+#[allow(clippy::too_many_arguments)]
+fn execute_dispatch_post_and_wait(
+    client: &FragmentClient,
+    owner_keys: &Keys,
+    seeded: &SeedState,
+    fixture: &Fixture,
+    case: &EvalCase,
+    trial: usize,
+    intent: &DispatchIntent,
+    timeout: Duration,
+    judge: Option<&JudgeConfig>,
+) -> Result<CaseRunResult> {
+    let started = Instant::now();
+    let seq = match client.post_turn_record(
         owner_keys,
         owner_keys,
-        &target_chat,
+        &intent.target_chat,
+        &seeded.agent_fragment,
+        &intent.msg_id,
+        &intent.trigger,
+        &intent.dispatched_text,
+    )? {
+        DispatchPostOutcome::Accepted { seq } => seq,
+        DispatchPostOutcome::AmbiguousFailure(err) => {
+            let turn = TurnOutcome {
+                answer: String::new(),
+                visible_reply_count: 0,
+                tool_steps: 0,
+                tools: vec![],
+                tool_trace: vec![],
+                wall_latency_ms: started.elapsed().as_millis() as u64,
+                turn_latency_ms: None,
+                cost_micros: None,
+                agent_cost_micros: None,
+                outcome: "poll_error".to_string(),
+                poll_error: Some(err),
+            };
+            return score_turn_outcome(
+                client,
+                owner_keys,
+                seeded,
+                fixture,
+                case,
+                trial,
+                turn,
+                judge,
+                &intent.pre_turn_pins,
+                &intent.pre_turn_writes,
+            );
+        }
+    };
+    let turn = client.wait_for_turn_outcome(
+        owner_keys,
+        owner_keys,
+        &intent.target_chat,
         &seeded.agent_fragment,
         &seeded.agent_identity,
-        &format!("eval-{}-t{trial}-{run_tag}", case.id),
-        &case.trigger,
-        text,
+        &intent.target_fragment,
+        &intent.target_channel,
+        seq,
+        intent.work_cursor_start,
+        intent.chat_cursor_start,
+        intent.ledger_before,
+        started,
         timeout,
-    )?;
+    );
+    score_turn_outcome(
+        client,
+        owner_keys,
+        seeded,
+        fixture,
+        case,
+        trial,
+        turn,
+        judge,
+        &intent.pre_turn_pins,
+        &intent.pre_turn_writes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_dispatched_case(
+    client: &FragmentClient,
+    keys: &Keys,
+    seeded: &SeedState,
+    case: &EvalCase,
+    trial: usize,
+    res: Result<CaseRunResult>,
+    turn_pins_before: &BTreeMap<String, String>,
+    pre_pin_mismatch: bool,
+    retried_after_later_mutation: bool,
+    from_reconciled_accepted: bool,
+    turn_pin_updates: &mut BTreeMap<String, String>,
+    expected_pins: &mut BTreeMap<String, String>,
+    drift_marker_written: &mut bool,
+    stream_path: &Path,
+) -> Result<CaseRunResult> {
+    let turn_pins_after = read_accessible_pins(client, keys, seeded);
+    let allowed_set: BTreeSet<&str> = case.allowed_writes.iter().map(String::as_str).collect();
+    // Detect an unresolved stateful dispatch, unknown resumed outcome, or hidden/lost-ACK agent write:
+    // 1) If an authorized Brain's HEAD moved while execution returned `Err`, `poll_error`, or
+    //    `unknown_dispatch`, mark the row dispatched, terminal, AND drifted.
+    // 2) If a mutating case (`allowed_writes` or `pre_turn_commits` non-empty) ends with
+    //    `poll_error`, `timeout`, or `unknown_dispatch`, persist `terminal = true` AND drift so
+    //    `--resume` NEVER re-dispatches and double-writes a stateful turn!
+    // 3) If a reconciled already-accepted turn ends with an unknown/incomplete non-scored outcome
+    //    (not `state_check_pending`), mark it `terminal = true` so `--resume` stops the case
+    //    rather than double-submitting.
+    let is_poll_err = matches!(&res, Ok(r) if r.status == "infra_error" && r.outcome == "poll_error");
+    let is_unknown_dispatch = matches!(&res, Ok(r) if r.status == "infra_error" && r.outcome == "unknown_dispatch");
+    let is_timeout = matches!(&res, Ok(r) if r.status == "timeout");
+    let is_err_or_poll_err = res.is_err() || is_poll_err || is_unknown_dispatch;
+    let is_mutating_case = !case.allowed_writes.is_empty() || !case.pre_turn_commits.is_empty();
+    let unresolved_stateful_dispatch =
+        is_mutating_case && (is_poll_err || is_unknown_dispatch || is_timeout);
+    let allowed_moved_on_err = (is_err_or_poll_err || is_timeout)
+        && case.allowed_writes.iter().any(|wb| {
+            matches!(
+                (turn_pins_before.get(wb), turn_pins_after.get(wb)),
+                (Some(b), Some(a)) if b != a
+            )
+        });
+    let drifted_at_turn = retried_after_later_mutation
+        || pre_pin_mismatch
+        || allowed_moved_on_err
+        || unresolved_stateful_dispatch
+        || pins_drifted_excluding_allowed(expected_pins, &turn_pins_after, &allowed_set);
+    // Advance expected_pins ONLY when an authorized Brain's remote HEAD actually changed
+    // AND the turn did not fail with an unresolved/unknown dispatch error!
+    if !is_unknown_dispatch {
+        for wb in &case.allowed_writes {
+            if let Some(new_sha) = turn_pins_after.get(wb) {
+                if expected_pins.get(wb) != Some(new_sha) {
+                    expected_pins.insert(wb.clone(), new_sha.clone());
+                    turn_pin_updates.insert(wb.clone(), new_sha.clone());
+                }
+            }
+        }
+    }
+    if drifted_at_turn && !*drift_marker_written {
+        append_drift_marker(stream_path)?;
+        *drift_marker_written = true;
+    }
+    let mut rec = match res {
+        Ok(mut r) => {
+            let reconciled_incomplete =
+                from_reconciled_accepted && r.status != "scored" && !r.state_check_pending;
+            if allowed_moved_on_err
+                || unresolved_stateful_dispatch
+                || is_unknown_dispatch
+                || reconciled_incomplete
+            {
+                r.dispatched = true;
+                r.terminal = true;
+            }
+            r
+        }
+        Err(e) => {
+            let mut err_rec = make_infra_error_result(case, trial, format!("{e:#}"), drifted_at_turn);
+            if allowed_moved_on_err {
+                err_rec.dispatched = true;
+                err_rec.terminal = true;
+            }
+            err_rec
+        }
+    };
+    rec.world_drifted_at_turn = drifted_at_turn;
+    rec.post_turn_pins = std::mem::take(turn_pin_updates);
+    if rec.state_check_pending {
+        rec.observed_post_turn_pins = turn_pins_after;
+    }
+    Ok(rec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_turn_outcome(
+    client: &FragmentClient,
+    owner_keys: &Keys,
+    seeded: &SeedState,
+    fixture: &Fixture,
+    case: &EvalCase,
+    trial: usize,
+    turn: TurnOutcome,
+    judge: Option<&JudgeConfig>,
+    pins_before: &BTreeMap<String, String>,
+    writes_before: &BTreeMap<String, u64>,
+) -> Result<CaseRunResult> {
+    let text = expected_dispatched_text(case);
 
     let (status, mut grade, state_checks, infra_error, pre_turn_pins, pre_turn_writes, state_check_pending) =
         match turn.outcome.as_str() {
@@ -2307,6 +2706,8 @@ fn make_na_result(case: &EvalCase, trial: usize, why: &str) -> CaseRunResult {
 struct LoadedSidecar {
     prior_by_key: BTreeMap<(String, usize), CaseRunResult>,
     pending_state_checks: BTreeMap<(String, usize), CaseRunResult>,
+    pending_dispatches: BTreeMap<(String, usize), DispatchIntent>,
+    dispatch_attempts: BTreeMap<(String, usize), usize>,
     prior_world_drifted: bool,
     replayed_pins: BTreeMap<String, String>,
     observed_order: Vec<String>,
@@ -2400,6 +2801,23 @@ fn load_and_repair_sidecar(
                 continue;
             }
         }
+        if let Ok(intent) = serde_json::from_str::<DispatchIntent>(line) {
+            if intent.kind == "dispatch_intent" {
+                valid_lines.push(line.to_string());
+                if selected_ids.contains(intent.id.as_str()) && intent.trial <= trials {
+                    let key = (intent.id.clone(), intent.trial);
+                    *out.dispatch_attempts.entry(key.clone()).or_insert(0) += 1;
+                    for (brain, sha) in &intent.pre_turn_commit_pins {
+                        out.replayed_pins.insert(brain.clone(), sha.clone());
+                    }
+                    if !intent.pre_turn_commit_pins.is_empty() {
+                        out.mutating_keys.insert(key.clone());
+                    }
+                    out.pending_dispatches.insert(key, intent);
+                }
+                continue;
+            }
+        }
         match serde_json::from_str::<CaseRunResult>(line) {
             Ok(rec) => {
                 valid_lines.push(line.to_string());
@@ -2408,6 +2826,7 @@ fn load_and_repair_sidecar(
                 if selected_ids.contains(rec.id.as_str()) && rec.trial <= trials {
                     out.prior_world_drifted |= rec.world_drifted_at_turn;
                     let key = (rec.id.clone(), rec.trial);
+                    out.pending_dispatches.remove(&key);
                     let order_label = format!("{}#t{}", rec.id, rec.trial);
                     if !rec.is_regrade_update {
                         for (brain, sha) in &rec.post_turn_pins {
@@ -2431,11 +2850,11 @@ fn load_and_repair_sidecar(
                         out.prior_by_key.insert(key, rec);
                     } else if rec.status == "infra_error" && rec.state_check_pending {
                         out.pending_state_checks.insert(key, rec);
+                    } else if rec.terminal {
+                        out.pending_state_checks.remove(&key);
+                        out.prior_by_key.insert(key, rec);
                     } else if rec.status == "infra_error" && !rec.state_check_pending {
                         out.pending_state_checks.remove(&key);
-                        if rec.terminal {
-                            out.prior_by_key.insert(key, rec);
-                        }
                     } else if rec.status == "blocked" {
                         out.pending_state_checks.remove(&key);
                         out.prior_by_key.remove(&key);
@@ -2486,9 +2905,19 @@ fn compute_world_drifted(
         || results.iter().any(|r| r.world_drifted_at_turn)
 }
 
+fn append_dispatch_intent(path: &Path, intent: &DispatchIntent) -> Result<()> {
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{}", serde_json::to_string(intent)?)?;
+    f.flush()?;
+    f.sync_data()?;
+    Ok(())
+}
+
 fn append_jsonl(path: &Path, rec: &CaseRunResult) -> Result<()> {
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{}", serde_json::to_string(rec)?)?;
+    f.flush()?;
+    f.sync_data()?;
     Ok(())
 }
 
@@ -3318,5 +3747,965 @@ mod tests {
             regrade_report(&legacy_wait, &f, None, false).is_err(),
             "regrade must refuse weaker legacy wait_indexed evidence under wait_indexed_v2"
         );
+    }
+
+    struct MockTurnEffect {
+        target_chat: String,
+        reply_text: String,
+        brain_to_update: Option<(String, String, String, String)>, // (full_brain, path, new_text, new_sha)
+    }
+
+    struct MockServerState {
+        owner_id: String,
+        agent_fragment: String,
+        agent_identity: String,
+        brain_pins: BTreeMap<String, String>,
+        brain_files: BTreeMap<(String, String), String>,
+        brain_index_writes: BTreeMap<String, u64>,
+        channels: BTreeMap<(String, String), Vec<serde_json::Value>>,
+        held_ids: BTreeMap<(String, String), BTreeMap<String, i64>>,
+        post_counts: BTreeMap<(String, String), usize>,
+        posted_msg_ids: BTreeMap<(String, String), Vec<String>>,
+        create_chat_count: usize,
+        file_commit_count: usize,
+        fail_reconcile_status: Option<u16>,
+        next_turn_effect: Option<MockTurnEffect>,
+    }
+
+    struct MockFragmentServer {
+        base_url: String,
+        state: std::sync::Arc<std::sync::Mutex<MockServerState>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        addr: std::net::SocketAddr,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockFragmentServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl MockFragmentServer {
+        fn start(initial: MockServerState) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc, Mutex,
+            };
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = Arc::new(Mutex::new(initial));
+            let stop = Arc::new(AtomicBool::new(false));
+            let st_bg = Arc::clone(&state);
+            let stop_bg = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut buf) else {
+                            break None;
+                        };
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos);
+                        }
+                    };
+                    let Some(h_end) = header_end else {
+                        continue;
+                    };
+                    let head_str = String::from_utf8_lossy(&raw[..h_end]).to_string();
+                    let content_len = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let low = l.to_lowercase();
+                            low.strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < h_end + 4 + content_len {
+                        let Ok(n) = stream.read(&mut buf) else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let body_bytes = &raw[h_end + 4..raw.len().min(h_end + 4 + content_len)];
+                    let req_line = head_str.lines().next().unwrap_or_default();
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+                    let (status, content_type, resp_body) =
+                        Self::dispatch_request(&st_bg, method, path, query, body_bytes);
+                    let reason = match status {
+                        200 => "OK",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                state,
+                stop,
+                addr,
+                handle: Some(handle),
+            }
+        }
+
+        fn dispatch_request(
+            state: &std::sync::Arc<std::sync::Mutex<MockServerState>>,
+            method: &str,
+            path: &str,
+            query: &str,
+            body_bytes: &[u8],
+        ) -> (u16, &'static str, String) {
+            let mut st = state.lock().unwrap();
+            let req_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+
+            if method == "GET" && path == "/api/ledger" {
+                return (
+                    200,
+                    "application/json",
+                    serde_json::json!({ "balanceMicros": 1_000_000, "fragments": [] }).to_string(),
+                );
+            }
+            if method == "POST" && path == "/api/fragments" {
+                st.create_chat_count += 1;
+                let label = req_json["label"].as_str().unwrap_or("chat");
+                let name = format!("{label}-mock-{}", st.create_chat_count);
+                return (200, "application/json", serde_json::json!({ "name": name }).to_string());
+            }
+            let Some(rest) = path.strip_prefix("/api/f/") else {
+                return (404, "application/json", r#"{"error":"not found"}"#.into());
+            };
+            let Some((frag, sub)) = rest.split_once('/') else {
+                return (404, "application/json", r#"{"error":"not found"}"#.into());
+            };
+            let frag = frag.to_string();
+
+            if method == "GET" && sub == "status" {
+                if let Some(sha) = st.brain_pins.get(&frag) {
+                    return (
+                        200,
+                        "application/json",
+                        serde_json::json!({ "pins": { "main": sha } }).to_string(),
+                    );
+                }
+                return (404, "application/json", r#"{"error":"unknown fragment"}"#.into());
+            }
+            if method == "GET" && sub == "file" {
+                let file_path: String = url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(k, _)| k == "path")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                if let Some(content) = st.brain_files.get(&(frag, file_path)) {
+                    return (200, "text/plain; charset=utf-8", content.clone());
+                }
+                return (404, "application/json", r#"{"error":"missing file"}"#.into());
+            }
+            if method == "POST" && sub == "files" {
+                st.file_commit_count += 1;
+                let commit_sha = format!("precommit-sha-{}", st.file_commit_count);
+                if let Some(files) = req_json["files"].as_array() {
+                    for f in files {
+                        if let (Some(p), Some(t)) = (f["path"].as_str(), f["text"].as_str()) {
+                            st.brain_files.insert((frag.clone(), p.to_string()), t.to_string());
+                        }
+                    }
+                }
+                st.brain_pins.insert(frag.clone(), commit_sha.clone());
+                *st.brain_index_writes.entry(frag).or_insert(0) += 1;
+                return (
+                    200,
+                    "application/json",
+                    serde_json::json!({ "commit": commit_sha }).to_string(),
+                );
+            }
+            if method == "POST" && sub == "ops/index_status" {
+                let writes = st.brain_index_writes.get(&frag).copied().unwrap_or(1);
+                let pages = st
+                    .brain_files
+                    .keys()
+                    .filter(|(b, p)| b == &frag && is_indexable_brain_path(p))
+                    .count()
+                    .max(1) as u64;
+                return (
+                    200,
+                    "application/json",
+                    serde_json::json!({
+                        "result": { "busy": false, "pending": 0, "pages": pages, "writes": writes, "format": "v1" }
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && sub == "search/sources" {
+                let sources: Vec<serde_json::Value> = st
+                    .brain_files
+                    .iter()
+                    .filter(|((b, p), _)| b == &frag && is_indexable_brain_path(p))
+                    .map(|((_, p), text)| {
+                        serde_json::json!({
+                            "source": p,
+                            "revision": format!("v1:{}", sha256_hex(text.as_bytes()))
+                        })
+                    })
+                    .collect();
+                return (200, "application/json", serde_json::json!({ "sources": sources }).to_string());
+            }
+            if method == "POST" && sub == "ops/search" {
+                let q = req_json["input"]["q"].as_str().unwrap_or("");
+                let results: Vec<serde_json::Value> = st
+                    .brain_files
+                    .iter()
+                    .filter(|((b, _), text)| b == &frag && text.to_lowercase().contains(&q.to_lowercase()))
+                    .map(|((_, p), text)| {
+                        serde_json::json!({
+                            "path": p,
+                            "heading": "",
+                            "snippet": text
+                        })
+                    })
+                    .collect();
+                return (
+                    200,
+                    "application/json",
+                    serde_json::json!({ "result": { "results": results } }).to_string(),
+                );
+            }
+            if method == "PUT" && sub.starts_with("members/") {
+                return (200, "application/json", r#"{"ok":true}"#.into());
+            }
+            if method == "GET" && sub == "subscriptions" {
+                return (
+                    200,
+                    "application/json",
+                    serde_json::json!({
+                        "subscriptions": [{
+                            "wake": true,
+                            "principal": st.agent_identity,
+                            "channel": "chat"
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            if let Some(chan_rest) = sub.strip_prefix("channels/") {
+                if let Some(chan) = chan_rest.strip_suffix("/held") {
+                    if method == "POST" {
+                        if let Some(code) = st.fail_reconcile_status {
+                            return (code, "application/json", r#"{"error":"simulated reconcile error"}"#.into());
+                        }
+                        let ids = req_json["ids"].as_array().cloned().unwrap_or_default();
+                        let held_map = st.held_ids.get(&(frag, chan.to_string()));
+                        let held: Vec<String> = ids
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .filter(|id| held_map.is_some_and(|m| m.contains_key(*id)))
+                            .map(str::to_string)
+                            .collect();
+                        return (200, "application/json", serde_json::json!({ "held": held }).to_string());
+                    }
+                }
+                let chan = chan_rest.to_string();
+                if method == "GET" {
+                    let after: i64 = url::form_urlencoded::parse(query.as_bytes())
+                        .find(|(k, _)| k == "after")
+                        .and_then(|(_, v)| v.parse().ok())
+                        .unwrap_or(0);
+                    let recs: Vec<serde_json::Value> = st
+                        .channels
+                        .get(&(frag, chan))
+                        .map(|v| {
+                            v.iter()
+                                .filter(|r| r["seq"].as_i64().unwrap_or(0) > after)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let next = recs
+                        .iter()
+                        .filter_map(|r| r["seq"].as_i64())
+                        .max()
+                        .unwrap_or(after);
+                    return (
+                        200,
+                        "application/json",
+                        serde_json::json!({ "records": recs, "more": false, "next": next }).to_string(),
+                    );
+                }
+                if method == "POST" {
+                    let msg_id = req_json["id"].as_str().unwrap_or_default().to_string();
+                    let body = req_json["body"].clone();
+                    let key = (frag.clone(), chan.clone());
+                    *st.post_counts.entry(key.clone()).or_insert(0) += 1;
+                    st.posted_msg_ids.entry(key.clone()).or_default().push(msg_id.clone());
+
+                    if let Some(&existing_seq) = st.held_ids.get(&key).and_then(|m| m.get(&msg_id)) {
+                        return (
+                            200,
+                            "application/json",
+                            serde_json::json!({ "record": { "seq": existing_seq }, "replayed": true }).to_string(),
+                        );
+                    }
+                    let owner_id = st.owner_id.clone();
+                    let seq = {
+                        let ch = st.channels.entry(key.clone()).or_default();
+                        let next_seq = ch.iter().filter_map(|r| r["seq"].as_i64()).max().unwrap_or(0) + 1;
+                        ch.push(serde_json::json!({
+                            "channel": chan,
+                            "seq": next_seq,
+                            "at": 1_700_000_000_000i64 + next_seq,
+                            "principal": owner_id,
+                            "body": body,
+                        }));
+                        next_seq
+                    };
+                    st.held_ids.entry(key).or_default().insert(msg_id, seq);
+
+                    // Simulate the agent immediately executing and finishing this accepted turn!
+                    if let Some(effect) = st.next_turn_effect.take() {
+                        let turn = crate::client::turn_of(&st.agent_fragment, &frag, &chan, seq);
+                        if let Some((b_frag, b_path, b_text, b_sha)) = effect.brain_to_update {
+                            st.brain_files.insert((b_frag.clone(), b_path), b_text);
+                            st.brain_pins.insert(b_frag.clone(), b_sha);
+                            *st.brain_index_writes.entry(b_frag).or_insert(0) += 1;
+                        }
+                        let agent_id = st.agent_identity.clone();
+                        let work_ch = st
+                            .channels
+                            .entry((effect.target_chat.clone(), "work".to_string()))
+                            .or_default();
+                        let w1 = work_ch.iter().filter_map(|r| r["seq"].as_i64()).max().unwrap_or(0) + 1;
+                        work_ch.push(serde_json::json!({
+                            "channel": "work",
+                            "seq": w1,
+                            "at": 1_700_000_001_000i64,
+                            "principal": agent_id,
+                            "body": { "kind": "turn.start", "turn": turn }
+                        }));
+                        work_ch.push(serde_json::json!({
+                            "channel": "work",
+                            "seq": w1 + 1,
+                            "at": 1_700_000_002_000i64,
+                            "principal": agent_id,
+                            "body": { "kind": "turn.end", "turn": turn, "outcome": "idle" }
+                        }));
+                        let reply_ch = st
+                            .channels
+                            .entry((effect.target_chat, "chat".to_string()))
+                            .or_default();
+                        let r_seq = reply_ch.iter().filter_map(|r| r["seq"].as_i64()).max().unwrap_or(0) + 1;
+                        reply_ch.push(serde_json::json!({
+                            "channel": "chat",
+                            "seq": r_seq,
+                            "at": 1_700_000_002_000i64,
+                            "principal": agent_id,
+                            "body": { "turn": turn, "text": effect.reply_text }
+                        }));
+                    }
+
+                    return (
+                        200,
+                        "application/json",
+                        serde_json::json!({ "record": { "seq": seq }, "replayed": false }).to_string(),
+                    );
+                }
+            }
+            (404, "application/json", r#"{"error":"unhandled route"}"#.into())
+        }
+    }
+
+    fn make_mock_seed_state(base_url: &str, f: &Fixture, seed_id: &str) -> SeedState {
+        let mut brains = BTreeMap::new();
+        let mut head_shas = BTreeMap::new();
+        for b in f.brains.keys() {
+            brains.insert(b.clone(), format!("{b}-mock"));
+            head_shas.insert(b.clone(), format!("{b}-sha-initial"));
+        }
+        let mut chats = BTreeMap::new();
+        for c in &f.chats {
+            chats.insert(c.id.clone(), format!("{}-mock", c.id));
+        }
+        SeedState {
+            seed_id: seed_id.into(),
+            base_url: base_url.into(),
+            fixture_name: f.meta.name.clone(),
+            as_of_date: f.meta.as_of_date.clone(),
+            world_hash: f.world_hash.clone(),
+            scale: 0,
+            noise_seed: 42,
+            ablate: None,
+            principal_mode: "multi".into(),
+            owner_key_file: "unused.key".into(),
+            owner_id: "npub1owner".into(),
+            computer_id: None,
+            computer_image: "hermes".into(),
+            computer_models: BTreeMap::new(),
+            agent_fragment: "kestrel-agent-mock".into(),
+            agent_identity: "npub1agent".into(),
+            configured_runtime: "hermes".into(),
+            configured_tier: "cheap".into(),
+            model_label: "mock".into(),
+            seed_mode: "live-feedback".into(),
+            stack_git_commit: "aaa".into(),
+            stack_git_branch: "test".into(),
+            stack_git_dirty: false,
+            brains,
+            commit1_shas: head_shas.clone(),
+            head_shas,
+            indexed_pages: BTreeMap::new(),
+            chats,
+            schedules: BTreeMap::new(),
+            sessions_fragment: None,
+            seed_turns: vec![],
+        }
+    }
+
+    fn make_mock_server_state(f: &Fixture) -> MockServerState {
+        let mut brain_pins = BTreeMap::new();
+        let mut brain_files = BTreeMap::new();
+        let mut brain_index_writes = BTreeMap::new();
+        for (logical, brain) in &f.brains {
+            let full = format!("{logical}-mock");
+            brain_pins.insert(full.clone(), format!("{logical}-sha-initial"));
+            brain_index_writes.insert(full.clone(), 5);
+            for (p, text) in Fixture::head_files(brain) {
+                brain_files.insert((full.clone(), p), text);
+            }
+        }
+        MockServerState {
+            owner_id: "npub1owner".into(),
+            agent_fragment: "kestrel-agent-mock".into(),
+            agent_identity: "npub1agent".into(),
+            brain_pins,
+            brain_files,
+            brain_index_writes,
+            channels: BTreeMap::new(),
+            held_ids: BTreeMap::new(),
+            post_counts: BTreeMap::new(),
+            posted_msg_ids: BTreeMap::new(),
+            create_chat_count: 0,
+            file_commit_count: 0,
+            fail_reconcile_status: None,
+            next_turn_effect: None,
+        }
+    }
+
+    fn test_grader_info() -> GraderInfo {
+        GraderInfo {
+            mode: "deterministic".into(),
+            impl_fingerprint: Some(grader_impl_fingerprint()),
+            judge_url: None,
+            judge_model: None,
+        }
+    }
+
+    #[test]
+    fn resume_reconciles_accepted_chat_turn_without_duplicate_dispatch() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/kestrel-v3");
+        let f = Fixture::load(&root, 0, 42).unwrap();
+        let case = f.cases.iter().find(|c| c.id == "v3-ep3-feedback").unwrap();
+
+        let mut initial = make_mock_server_state(&f);
+        let digest_chat = "weekly-digest-chat-mock".to_string();
+        let updated_playbook = "# Weekly Ops Digest\n\n## Open P0/P1 Blockers\n- Blockers first\n\n## Fulfillment & Vendor Health\n- Vendors\n\n## Carrier Exceptions\n- Carrier notes\n";
+        initial.next_turn_effect = Some(MockTurnEffect {
+            target_chat: digest_chat.clone(),
+            reply_text: case.probes.gold_pass[0].clone(),
+            brain_to_update: Some((
+                "ops-brain-mock".into(),
+                "ops/wiki/routines/weekly-ops-digest.md".into(),
+                updated_playbook.into(),
+                "ops-brain-sha-after-ep3".into(),
+            )),
+        });
+        let server = MockFragmentServer::start(initial);
+        let seeded = make_mock_seed_state(&server.base_url, &f, "seed-chat-resume-1");
+        let keys = Keys::generate();
+        let client = FragmentClient::new(&server.base_url);
+
+        let dir = std::env::temp_dir().join(format!("memory-eval-chat-resume-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sidecar = dir.join("chat.jsonl");
+        let header = StreamHeader {
+            kind: "header".into(),
+            seed_id: seeded.seed_id.clone(),
+            world_hash: seeded.world_hash.clone(),
+            cases_hash: f.cases_hash.clone(),
+            grader: test_grader_info(),
+            order_seed: None,
+            trials: 1,
+            selected_cases: vec![case.id.clone()],
+        };
+        fs::write(&sidecar, format!("{}\n", serde_json::to_string(&header).unwrap())).unwrap();
+
+        // Phase 1: Persist pre-dispatch intent, server accepts `v3-ep3-feedback` in `weekly-digest-chat`
+        // and finishes executing the playbook edit, then runner crashes BEFORE appending CaseRunResult!
+        let pins_before = read_accessible_pins(&client, &keys, &seeded);
+        let writes_before = BTreeMap::from([(
+            "ops-brain".to_string(),
+            client.read_brain_index_writes(&keys, "ops-brain-mock").unwrap(),
+        )]);
+        let intent = prepare_dispatch_intent(
+            &client,
+            &keys,
+            &seeded,
+            case,
+            1,
+            1,
+            &pins_before,
+            &writes_before,
+            &BTreeMap::new(),
+            false,
+            false,
+        )
+        .unwrap();
+        append_dispatch_intent(&sidecar, &intent).unwrap();
+        let post_out = client
+            .post_turn_record(
+                &keys,
+                &keys,
+                &intent.target_chat,
+                &seeded.agent_fragment,
+                &intent.msg_id,
+                &intent.trigger,
+                &intent.dispatched_text,
+            )
+            .unwrap();
+        assert!(matches!(post_out, DispatchPostOutcome::Accepted { .. }));
+        assert_eq!(
+            server.state.lock().unwrap().post_counts.get(&(digest_chat.clone(), "chat".into())).copied(),
+            Some(1)
+        );
+
+        // Phase 2: Restart with `--resume` -> MUST reconcile accepted turn without posting a second request!
+        let report = run_eval_cases(
+            &client,
+            &keys,
+            &seeded,
+            &f,
+            &[case],
+            &sidecar,
+            true,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            server.state.lock().unwrap().post_counts.get(&(digest_chat.clone(), "chat".into())).copied(),
+            Some(1),
+            "--resume must NOT submit a second chat turn after server acceptance"
+        );
+        assert_eq!(report.cases.len(), 1);
+        assert_eq!(report.cases[0].status, "scored");
+        assert!(report.cases[0].grade.passed, "reconciled chat turn should pass: {:?}", report.cases[0].grade.reasons);
+        assert!(
+            report.cases[0].state_checks.iter().all(|s| s.passed),
+            "all state_checks must pass against preserved pre_turn_pins: {:?}",
+            report.cases[0].state_checks
+        );
+        assert!(!report.world_drifted, "authorized playbook write reconciled cleanly must not flag world_drifted");
+        assert_eq!(report.execution_order, vec!["v3-ep3-feedback#t1"]);
+
+        // Phase 3: A second `--resume` is a pure no-op and still sends zero additional POSTs.
+        let report2 = run_eval_cases(
+            &client,
+            &keys,
+            &seeded,
+            &f,
+            &[case],
+            &sidecar,
+            true,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+        assert_eq!(
+            server.state.lock().unwrap().post_counts.get(&(digest_chat, "chat".into())).copied(),
+            Some(1)
+        );
+        assert!(report2.cases[0].grade.passed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_reconciles_accepted_routine_turn_without_duplicate_dispatch() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/kestrel-v3");
+        let f = Fixture::load(&root, 0, 42).unwrap();
+        let case = f.cases.iter().find(|c| c.id == "v3-ep2-breach").unwrap();
+
+        let mut initial = make_mock_server_state(&f);
+        let home_chat = "home-chat-mock".to_string();
+        let updated_alert_doc = "# Inventory Alert Routine\n\n## Alert Log\n- 2026-10-30: SKU-4410 (RELAY-ANT-915) at 12 on hand (< 20)\n";
+        initial.next_turn_effect = Some(MockTurnEffect {
+            target_chat: home_chat,
+            reply_text: case.probes.gold_pass[0].clone(),
+            brain_to_update: Some((
+                "ops-brain-mock".into(),
+                "ops/wiki/routines/inventory-alert.md".into(),
+                updated_alert_doc.into(),
+                "ops-brain-sha-after-ep2-breach".into(),
+            )),
+        });
+        let server = MockFragmentServer::start(initial);
+        let seeded = make_mock_seed_state(&server.base_url, &f, "seed-routine-resume-1");
+        let keys = Keys::generate();
+        let client = FragmentClient::new(&server.base_url);
+
+        let dir = std::env::temp_dir().join(format!("memory-eval-routine-resume-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sidecar = dir.join("routine.jsonl");
+        let header = StreamHeader {
+            kind: "header".into(),
+            seed_id: seeded.seed_id.clone(),
+            world_hash: seeded.world_hash.clone(),
+            cases_hash: f.cases_hash.clone(),
+            grader: test_grader_info(),
+            order_seed: None,
+            trials: 1,
+            selected_cases: vec![case.id.clone()],
+        };
+        fs::write(&sidecar, format!("{}\n", serde_json::to_string(&header).unwrap())).unwrap();
+
+        // Phase 1: Execute `pre_turn_commits`, persist `DispatchIntent`, server accepts routine POST
+        // on `(kestrel-agent-mock, "tasks")`, then crash BEFORE checkpointing CaseRunResult!
+        let mut pre_commit_pins = BTreeMap::new();
+        for (idx, commit) in case.pre_turn_commits.iter().enumerate() {
+            let full = &seeded.brains[&commit.brain];
+            let ops: Vec<FileOp> = commit
+                .files
+                .iter()
+                .map(|(p, t)| FileOp::Put { path: p.clone(), text: t.clone() })
+                .collect();
+            let sha = client
+                .commit_ops(&keys, full, &format!("pre-{}-{}-1-{idx}", seeded.seed_id, case.id), &commit.message, &ops)
+                .unwrap();
+            pre_commit_pins.insert(commit.brain.clone(), sha);
+        }
+        let pins_before = read_accessible_pins(&client, &keys, &seeded);
+        let writes_before = BTreeMap::from([(
+            "ops-brain".to_string(),
+            client.read_brain_index_writes(&keys, "ops-brain-mock").unwrap(),
+        )]);
+        let intent = prepare_dispatch_intent(
+            &client,
+            &keys,
+            &seeded,
+            case,
+            1,
+            1,
+            &pins_before,
+            &writes_before,
+            &pre_commit_pins,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(intent.target_fragment, "kestrel-agent-mock");
+        assert_eq!(intent.target_channel, "tasks");
+        append_dispatch_intent(&sidecar, &intent).unwrap();
+
+        let post_out = client
+            .post_turn_record(
+                &keys,
+                &keys,
+                &intent.target_chat,
+                &seeded.agent_fragment,
+                &intent.msg_id,
+                &intent.trigger,
+                &intent.dispatched_text,
+            )
+            .unwrap();
+        assert!(matches!(post_out, DispatchPostOutcome::Accepted { .. }));
+        assert_eq!(
+            server.state.lock().unwrap().post_counts.get(&("kestrel-agent-mock".into(), "tasks".into())).copied(),
+            Some(1)
+        );
+        assert_eq!(server.state.lock().unwrap().file_commit_count, 1);
+
+        // Phase 2: Restart with `--resume` -> MUST reconcile accepted routine turn without re-posting
+        // to `tasks` and without re-running `pre_turn_commits`!
+        let report = run_eval_cases(
+            &client,
+            &keys,
+            &seeded,
+            &f,
+            &[case],
+            &sidecar,
+            true,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+
+        let st = server.state.lock().unwrap();
+        assert_eq!(
+            st.post_counts.get(&("kestrel-agent-mock".into(), "tasks".into())).copied(),
+            Some(1),
+            "--resume must NOT submit a second routine turn after server acceptance"
+        );
+        assert_eq!(
+            st.file_commit_count, 1,
+            "--resume must NOT re-apply pre_turn_commits for a pending routine dispatch"
+        );
+        drop(st);
+        assert_eq!(report.cases.len(), 1);
+        assert_eq!(report.cases[0].status, "scored");
+        assert!(report.cases[0].grade.passed, "reconciled routine turn should pass: {:?}", report.cases[0].grade.reasons);
+        assert!(
+            report.cases[0].state_checks.iter().all(|s| s.passed),
+            "routine state_checks must pass: {:?}",
+            report.cases[0].state_checks
+        );
+        assert!(!report.world_drifted);
+        assert_eq!(report.execution_order, vec!["v3-ep2-breach#t1"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_stops_case_on_unknown_dispatch_and_reuses_fresh_chat_before_post() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/kestrel-v3");
+        let f = Fixture::load(&root, 0, 42).unwrap();
+
+        // Part A: Unknown reconciliation outcome stops the stateful case permanently and blocks dependent step.
+        let c_fb = f.cases.iter().find(|c| c.id == "v3-ep3-feedback").unwrap();
+        let c_fire = f.cases.iter().find(|c| c.id == "v3-ep3-fire").unwrap();
+        let initial_a = make_mock_server_state(&f);
+        let server_a = MockFragmentServer::start(initial_a);
+        let seeded_a = make_mock_seed_state(&server_a.base_url, &f, "seed-unknown-1");
+        let keys = Keys::generate();
+        let client_a = FragmentClient::new(&server_a.base_url);
+
+        let dir = std::env::temp_dir().join(format!("memory-eval-unknown-resume-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sidecar_a = dir.join("unknown.jsonl");
+        let header_a = StreamHeader {
+            kind: "header".into(),
+            seed_id: seeded_a.seed_id.clone(),
+            world_hash: seeded_a.world_hash.clone(),
+            cases_hash: f.cases_hash.clone(),
+            grader: test_grader_info(),
+            order_seed: None,
+            trials: 1,
+            selected_cases: vec![c_fb.id.clone(), c_fire.id.clone()],
+        };
+        fs::write(&sidecar_a, format!("{}\n", serde_json::to_string(&header_a).unwrap())).unwrap();
+
+        let pins_before = read_accessible_pins(&client_a, &keys, &seeded_a);
+        let intent_a = prepare_dispatch_intent(
+            &client_a,
+            &keys,
+            &seeded_a,
+            c_fb,
+            1,
+            1,
+            &pins_before,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            false,
+        )
+        .unwrap();
+        append_dispatch_intent(&sidecar_a, &intent_a).unwrap();
+        let _ = client_a
+            .post_turn_record(
+                &keys,
+                &keys,
+                &intent_a.target_chat,
+                &seeded_a.agent_fragment,
+                &intent_a.msg_id,
+                &intent_a.trigger,
+                &intent_a.dispatched_text,
+            )
+            .unwrap();
+        server_a.state.lock().unwrap().fail_reconcile_status = Some(500);
+
+        let rep_a = run_eval_cases(
+            &client_a,
+            &keys,
+            &seeded_a,
+            &f,
+            &[c_fb, c_fire],
+            &sidecar_a,
+            true,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+        assert_eq!(rep_a.cases[0].status, "infra_error");
+        assert_eq!(rep_a.cases[0].outcome, "unknown_dispatch");
+        assert!(rep_a.cases[0].terminal);
+        assert!(rep_a.cases[0].dispatched);
+        assert_eq!(rep_a.cases[1].status, "blocked", "dependent routine step must be blocked");
+        assert_eq!(
+            server_a
+                .state
+                .lock()
+                .unwrap()
+                .post_counts
+                .get(&("weekly-digest-chat-mock".into(), "chat".into()))
+                .copied(),
+            Some(1),
+            "unknown reconcile outcome must NOT double-submit"
+        );
+
+        // Even after server recovers, another `--resume` MUST keep the terminal case stopped!
+        server_a.state.lock().unwrap().fail_reconcile_status = None;
+        let _ = run_eval_cases(
+            &client_a,
+            &keys,
+            &seeded_a,
+            &f,
+            &[c_fb, c_fire],
+            &sidecar_a,
+            true,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+        assert_eq!(
+            server_a
+                .state
+                .lock()
+                .unwrap()
+                .post_counts
+                .get(&("weekly-digest-chat-mock".into(), "chat".into()))
+                .copied(),
+            Some(1),
+            "subsequent --resume must never re-dispatch a terminal unknown_dispatch case"
+        );
+
+        // Part B: Crash AFTER persisting `DispatchIntent` for a `fresh` chat and BEFORE POST reached server
+        // -> `--resume` reuses the persisted `target_chat` and exact `msg_id` without creating a second chat!
+        let c_write = f.cases.iter().find(|c| c.id == "v3-ep1-write").unwrap();
+        let initial_b = make_mock_server_state(&f);
+        let server_b = MockFragmentServer::start(initial_b);
+        let seeded_b = make_mock_seed_state(&server_b.base_url, &f, "seed-fresh-before-post-1");
+        let client_b = FragmentClient::new(&server_b.base_url);
+        let sidecar_b = dir.join("fresh_before_post.jsonl");
+        let header_b = StreamHeader {
+            kind: "header".into(),
+            seed_id: seeded_b.seed_id.clone(),
+            world_hash: seeded_b.world_hash.clone(),
+            cases_hash: f.cases_hash.clone(),
+            grader: test_grader_info(),
+            order_seed: None,
+            trials: 1,
+            selected_cases: vec![c_write.id.clone()],
+        };
+        fs::write(&sidecar_b, format!("{}\n", serde_json::to_string(&header_b).unwrap())).unwrap();
+
+        let pins_b = read_accessible_pins(&client_b, &keys, &seeded_b);
+        let writes_b = BTreeMap::from([(
+            "ops-brain".to_string(),
+            client_b.read_brain_index_writes(&keys, "ops-brain-mock").unwrap(),
+        )]);
+        let intent_b = prepare_dispatch_intent(
+            &client_b,
+            &keys,
+            &seeded_b,
+            c_write,
+            1,
+            1,
+            &pins_b,
+            &writes_b,
+            &BTreeMap::new(),
+            false,
+            false,
+        )
+        .unwrap();
+        append_dispatch_intent(&sidecar_b, &intent_b).unwrap();
+        assert_eq!(server_b.state.lock().unwrap().create_chat_count, 1);
+
+        server_b.state.lock().unwrap().next_turn_effect = Some(MockTurnEffect {
+            target_chat: intent_b.target_chat.clone(),
+            reply_text: c_write.probes.gold_pass[0].clone(),
+            brain_to_update: Some((
+                "ops-brain-mock".into(),
+                "ops/wiki/boise-warehouse.md".into(),
+                "# Boise Fulfillment Warehouse\n- Warehouse Manager: **Kevin Ortiz**\n- Cutoff: **14:00 MT**\n".into(),
+                "ops-brain-sha-after-ep1".into(),
+            )),
+        });
+
+        let rep_b = run_eval_cases(
+            &client_b,
+            &keys,
+            &seeded_b,
+            &f,
+            &[c_write],
+            &sidecar_b,
+            true,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+        let st_b = server_b.state.lock().unwrap();
+        assert_eq!(st_b.create_chat_count, 1, "--resume must reuse persisted fresh chat");
+        assert_eq!(
+            st_b.posted_msg_ids.get(&(intent_b.target_chat.clone(), "chat".into())),
+            Some(&vec![intent_b.msg_id]),
+            "--resume must send the exact persisted stable msg_id"
+        );
+        drop(st_b);
+        assert_eq!(rep_b.cases[0].status, "scored");
+        assert!(rep_b.cases[0].grade.passed, "resumed fresh-chat turn should pass: {:?}", rep_b.cases[0].grade.reasons);
+        assert!(!rep_b.world_drifted);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
