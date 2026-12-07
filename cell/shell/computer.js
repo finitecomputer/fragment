@@ -272,7 +272,6 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       counting.push({ u: n.until, line });
       copy.append(line);
     }
-    if (failed.has(n.id)) copy.append(el("p", null, failed.get(n.id).said));
     if (n.detail) copy.append(el("p", "notice-detail", n.detail));
     if (n.field) {
       // the band has no eye to hide it again: a field revealed while docked
@@ -281,6 +280,11 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       input.type = "password";
       copy.append(input);
     }
+    // why its last action failed, drawn as a failure under its field (what
+    // a Save refused: a Vault ask's paste), else under its words: never a
+    // line like its own, which a person reads past (2026-12-04: a Vault
+    // refused a paste on production, and no error was seen)
+    if (failed.has(n.id)) copy.append(el("p", "notice-failed", failed.get(n.id).said));
     // one about an agent whose chat isn't open (`agentChat`: none when it
     // is, or the agent isn't the person's): a way there, where it docks
     const toChat = n.agent && !n.mustAnswer ? agentChat(n.agent) : null;
