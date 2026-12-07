@@ -54,7 +54,11 @@ it to sleep, a few seconds each. Its log says what became of each
 (`fragment-box stop: … saved (save N)`). When Fragment starts again, it
 wakes those computers from those saves (`fragment-box: woke … awake`).
 A stop waits 14 minutes at most for the saves. A computer that wasn't
-saved still stops, and starts again from its last save.
+saved keeps running while Fragment is down, and its agent takes it back,
+as it was, when Fragment starts again. So does every running computer
+when Fragment crashes. The exception is a computer whose saves have
+failed for 30 minutes, the longest one runs unsaved: it stops then,
+whatever Fragment does, and starts again from its last save.
 
 macrofiche, which keeps every app's source, is a service of its own:
 restarting Fragment leaves it running. Stop it only with Fragment
@@ -514,17 +518,18 @@ run the service now.
 ## Upgrades
 
 Each new release is on
-[github.com/finitecomputer/fragment/releases](https://github.com/finitecomputer/fragment/releases),
+[github.com/finitecomputer/fragment-in-a-box/releases](https://github.com/finitecomputer/fragment-in-a-box/releases),
 named `box-` and its date: its file and its checksum
 ([install.md Step 6](install.md#step-6-fragment)). Its notes say whether
 the engine or macrofiche changed with it, and name the commits to build.
 To be emailed each new release, choose **Watch → Custom → Releases** on
-github.com/finitecomputer/fragment. `activate` and `rollback` also
+github.com/finitecomputer/fragment-in-a-box. `activate` and `rollback` also
 write the release's agents' system image to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
 1. Take a backup.
-2. In the box, put both files in `~/fragment-box/`, then check, unpack
+2. In the box, download both files into `~/fragment-box/`, as
+   [install.md Step 6](install.md#step-6-fragment) does, then check, unpack
    and make the release current:
 
    ```sh
@@ -601,7 +606,9 @@ sudo systemctl restart fragment-box
 ```
 
 `rollback` makes the release before current again, and its agents'
-system image the engine's. It refuses when the
+system image the engine's. The older release then stops and starts as it
+did: if it predates keeping computers across restarts, a computer still
+running at the restart starts again from its last save. It refuses when the
 two releases store data differently, because the newer one may already
 have changed your data. Then restore the backup taken before the upgrade
 instead ([Restore](#restore)).
@@ -632,6 +639,42 @@ everything since that backup.
 
 Operators also have the operators' page, at
 `https://chat.example.net/admin`, for people's plans and credit.
+
+## A public copy of an app
+
+Your box serves apps to your tailnet only. A person who wants people
+outside your organisation to see an app can copy it to Finite's hosted
+service, with their own account at `https://finite.chat`. Whether to
+do this is your organisation's choice, app by app.
+
+The copy is a separate app on Finite's service. It takes the app's code
+and the files in its folder, including any the app wrote there. It
+doesn't take the rest of what the app stored as people used it, or its
+secrets. Whatever the copy stores from then on stays on Finite's
+service, and later changes to one copy don't reach the other.
+
+On the person's laptop, with the Fragment CLI signed in to your box
+([install.md Step 12](install.md#step-12-first-sign-in-and-a-smoke-test)),
+in a new, empty folder. Stop if any step fails:
+
+```sh
+mkdir -p ~/public && mkdir ~/public/<label>                   # mkdir refuses a folder that's already there
+fragment sync <its full name> --dir ~/public/<label> --live   # the app as your box serves it
+rm -rf ~/public/<label>/.fragment                            # the copy is no longer the box's
+```
+
+Look through `~/public/<label>` before you go on: everything in it will
+be public. Remove anything private. Then:
+
+```sh
+export FRAGMENT_HOST=https://finite.chat                     # this shell only
+fragment login                                               # once, as their finite.chat account
+fragment create <label> --visibility public                  # prints the copy's full name
+fragment deploy <the copy's full name> --dir ~/public/<label>
+```
+
+`FRAGMENT_HOST` points only that shell at Finite's service. Everywhere
+else the CLI still talks to your box.
 
 ## Keeping software up to date
 

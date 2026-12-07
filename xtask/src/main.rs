@@ -461,6 +461,9 @@ fn dev(args: &[String]) -> Result<()> {
         doors: false,
         computer_internet: true,
         door_internet: true,
+        // workerd's sidecar's address for the platform's names; celld's
+        // engine answers each name itself
+        computer_pin: celld.is_none().then(|| devstack::containers::WORKERD_PIN.into()),
         computer_unsaved_max_ms: None,
         computer_disks: None,
         // with the WorkOS fake (dev's default), its stand-in provider; a real

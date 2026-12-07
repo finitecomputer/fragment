@@ -684,6 +684,13 @@ impl Suite {
         self.celld.is_some()
     }
 
+    /// Whether the run names the computer-dns section: its computers then
+    /// reach the internet (`Fleet::computer_internet`), as a deployment's
+    /// do, so their sidecar asks public DNS first, which the section drops.
+    fn reaches_internet(&self) -> bool {
+        self.only.as_ref().is_some_and(|only| only.iter().any(|o| o == lanes::dns::SECTION))
+    }
+
     /// Whether the run names a real SimpleX link (`simplex-link`): its
     /// doors then reach the internet (`Fleet::door_internet`).
     fn links_simplex(&self) -> bool {
@@ -1102,8 +1109,9 @@ impl Suite {
                     _ => vec![],
                 }
             },
-            mail_url: Some(self.mail.node().url.clone()),
-            mail_from: Some(MAIL_FROM.into()),
+            // a self-hosted box has no mailer (crates/box), nor a node shaped as one
+            mail_url: (self.shape != Shape::Door).then(|| self.mail.node().url.clone()),
+            mail_from: (self.shape != Shape::Door).then(|| MAIL_FROM.into()),
             default_plan: Some(DEFAULT_PLAN.into()),
             delivery_retry_s: Some(1),
             workos: Some(match self.shape {
@@ -1160,9 +1168,11 @@ impl Suite {
             computers: self.node_computers,
             doors: self.node_doors,
             // a run must not depend on public DNS (devstack::Fleet), but
-            // for a door that links to SimpleX's servers for real
-            computer_internet: false,
+            // for a door that links to SimpleX's servers for real, and a
+            // computer-dns run's computers, whose public DNS it drops
+            computer_internet: self.reaches_internet(),
             door_internet: self.links_simplex(),
+            computer_pin: (!self.on_celld()).then(|| devstack::containers::WORKERD_PIN.into()),
             computer_unsaved_max_ms: Some(if self.shape == Shape::Disks { DISKS_UNSAVED_MAX_MS } else { UNSAVED_MAX_MS }),
             computer_disks: (self.shape == Shape::Disks).then(|| "stub".into()),
             providers: Some({
@@ -1233,12 +1243,49 @@ impl Suite {
         self.node.take().expect("a running node").crash()
     }
 
+    /// The node's containers on celld's krun engine, each as the engine
+    /// lists it (devstack::celld `Engine::containers_of`).
+    pub fn engine_containers(&self) -> Result<Vec<Value>> {
+        let celld = self.celld.as_ref().context("only celld's node runs its containers on the krun engine")?;
+        celld.engine.containers_of(&self.project)
+    }
+
+    /// Starts a container by `name`, one of the node's, on celld's krun
+    /// engine, as celld starts one (devstack::celld `Engine::start_named`):
+    /// a stand-in for one a crash of the node left running.
+    pub fn engine_start_named(&self, name: &str, launch: &Value) -> Result<()> {
+        let celld = self.celld.as_ref().context("only celld's node runs its containers on the krun engine")?;
+        celld.engine.start_named(&self.project, name, launch)
+    }
+
+    /// Starts the node again, as `start(false)` does, keeping what its
+    /// last process left on celld's krun engine for its objects to take
+    /// back, as a box's node does (`CELLD_KEEP_CONTAINERS=1`, crates/box
+    /// `KEEP_VAR`). This start alone: later ones start clean, as dev's.
+    pub fn start_keeping(&mut self) -> Result<Api> {
+        const KEEP: &str = "CELLD_KEEP_CONTAINERS";
+        self.celld.as_mut().context("only celld's node keeps its containers")?.settings.push((KEEP.into(), "1".into()));
+        let started = self.start(false);
+        if let Some(celld) = self.celld.as_mut() {
+            celld.settings.retain(|(k, _)| k != KEEP);
+        }
+        started
+    }
+
     /// Has the run's computers that are up drop every query they would
     /// send public DNS (devstack::containers::drop_public_dns): the sidecars
     /// dropping, for `public_dns_asked`.
     pub fn drop_public_dns(&self) -> Result<Vec<String>> {
         anyhow::ensure!(!self.hosted_rules, "the hosted lane reaches no container: a section that does declares Need::Node");
         devstack::containers::drop_public_dns(&self.project)
+    }
+
+    /// Has each of the run's computers that starts from now drop every query
+    /// it would send public DNS from its start, until the watch's `stop`
+    /// (devstack::containers::drop_public_dns_at_start).
+    pub fn drop_public_dns_at_start(&self) -> Result<devstack::containers::DroppingAtStart> {
+        anyhow::ensure!(!self.hosted_rules && !self.on_celld(), "only a local run's computers are Docker's to reach: a section that does declares Need::LocalDocker");
+        devstack::containers::drop_public_dns_at_start(&self.project)
     }
 
     /// What the guest of `computer` wrote since its container started

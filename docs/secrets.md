@@ -259,8 +259,12 @@ way T3 Code's secret prompt does: the agent never sees what they give.
   draws above their chat, and at its own link on the platform
   (`SecretAsk.url`, `/vault/ask/{id}`): an agent chatting through Telegram
   or SimpleX asks with `--no-wait`, sends the link, and waits with
-  `fragment vault wait <id>`. A client that draws no field (iOS today)
-  is sent that link (Open) in place of the field and the grant, so
+  `fragment vault wait <id>`. In Finite's own chat it sends no link: the
+  card is already on the person's screen, and the link would only open
+  the page they are on (FIN-1057). An agent asks once for every host the
+  secret's API uses, and for another host later asks again by the same
+  name, which is an Allow, never a second paste. A client that draws no
+  field (iOS today) is sent that link (Open) in place of the field and the grant, so
   nothing is granted from a card that may hide what it grants. A chat, an
   app or a fork of either draws no part of the card, so no app code ever
   has the field.
@@ -272,8 +276,9 @@ way T3 Code's secret prompt does: the agent never sees what they give.
 - **Only the person asked answers**, from their own session; an agent,
   theirs or another's, is refused, and anyone else finds no ask.
 - **A new secret, or one already kept.** For a new name (`held: "none"`)
-  the card has the masked field, Save and Decline: Save makes the secret
-  toward the hosts asked, for the asking agent alone. For a name the
+  the card has the masked field, Save to Vault and Decline: Save to
+  Vault makes the secret toward the hosts asked, for the asking agent
+  alone. For a name the
   person keeps, it has Allow and Decline and no field, and says what an
   Allow adds (this agent, new hosts, and that its other agents could send
   there too): Allow keeps the sealed value and its place. Either answer
