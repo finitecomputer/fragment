@@ -406,6 +406,12 @@ pub mod limits {
     pub const SEARCH_MESSAGES_MAX: usize = 50;
     /// A hit's snippet of its message.
     pub const SEARCH_SNIPPET_MAX_BYTES: usize = 300;
+    /// Maximum conversation placements or confirmations accepted in a single
+    /// `/api/sessions/placement*` call.
+    pub const SESSION_PLACEMENT_BATCH_MAX: usize = 1024;
+    /// Maximum new `sessions` archive shards created in a single
+    /// `POST /api/sessions/placement` call.
+    pub const SESSION_PLACEMENT_CREATE_MAX: usize = 16;
 }
 
 // A person's list keeps every entry one fragment sends it, and room for
@@ -2830,6 +2836,24 @@ pub struct SessionArchiveShard {
     pub active: bool,
 }
 
+/// One pending session archive placement reserved in the owner's `Principal` DO.
+/// Tracks both the agreed destination shard and the reserved capacity budget
+/// (`bytes`, `chunks`, `files`) so overlapping roll-up runs account for
+/// unmaterialized writes against `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`,
+/// `CHUNKS_SPLIT`, `CHUNKS_MAX`, and `FILES_MAX`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSessionPlacement {
+    pub shard: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub chunks: u64,
+    #[serde(default)]
+    pub files: u64,
+}
+
 /// `GET /api/sessions/placement`: authoritative placement state for the owner's
 /// personal Session Archive (`kind = "sessions"`) shards alone. Never includes
 /// or exposes archived state for any chat, brain, app, or non-owned fragment.
@@ -2841,8 +2865,8 @@ pub struct SessionPlacementState {
     pub version: i64,
     /// Owned `kind = "sessions"` shards and whether each is active (not archived).
     pub shards: Vec<SessionArchiveShard>,
-    /// Agreed pending `(session_key -> shard_name)` destinations for in-flight roll-ups.
-    pub placements: std::collections::BTreeMap<String, String>,
+    /// Agreed pending `(session_key -> pending reservation)` destinations for in-flight roll-ups.
+    pub placements: std::collections::BTreeMap<String, PendingSessionPlacement>,
 }
 
 /// One conversation routed to an existing owned Session Archive shard.
@@ -2856,16 +2880,53 @@ pub struct SessionExistingPlacement {
     /// (requires `shard` to be active / unarchived); `false` for in-place
     /// updates or already-placed conversations.
     pub is_new: bool,
+    /// Reserved serialized + media byte budget for this conversation.
+    #[serde(default)]
+    pub bytes: u64,
+    /// Reserved estimated search chunk count for this conversation.
+    #[serde(default)]
+    pub chunks: u64,
+    /// Reserved total file count for this conversation (1 session file + media files).
+    #[serde(default)]
+    pub files: u64,
+    /// When safely moving an unmaterialized pending reservation whose previous
+    /// shard can no longer accept it (capacity exceeded or shard shared), names
+    /// the expected currently-placed shard so the move is compare-and-swapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub replace_from: Option<String>,
 }
 
-/// One new owned Session Archive shard to create atomically with its placed keys.
+/// One conversation routed to a newly created Session Archive shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCreatePlacement {
+    pub key: String,
+    /// Reserved serialized + media byte budget for this conversation.
+    #[serde(default)]
+    pub bytes: u64,
+    /// Reserved estimated search chunk count for this conversation.
+    #[serde(default)]
+    pub chunks: u64,
+    /// Reserved total file count for this conversation (1 session file + media files).
+    #[serde(default)]
+    pub files: u64,
+    /// When safely moving an unmaterialized pending reservation whose previous
+    /// shard can no longer accept it, names the expected currently-placed shard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub replace_from: Option<String>,
+}
+
+/// One new owned Session Archive shard to create atomically with its placed conversations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionCreateShard {
     pub label: String,
     pub title: String,
-    pub keys: Vec<String>,
+    pub keys: Vec<SessionCreatePlacement>,
 }
 
 /// `POST /api/sessions/placement`: atomically validates `ifVersion`, creates

@@ -17,8 +17,9 @@ use anyhow::{Context, Result};
 use fragment_core::chat_rollup::{self, ChatRecord, ShardChoice, ShardState, Speaker, CHUNKS_MAX};
 use fragment_core::session::{self, Entry, Kind, Session};
 use fragment_proto::{
-    Author, ChannelPage, ConfirmedSessionPlacement, ErrorBody, ErrorCode, FragmentKind, FragmentList, FragmentStatus, IdentityKind, InviteList, ListedFragment, MemberList, Role,
-    SessionCreateShard, SessionExistingPlacement, SessionPlacementApplied, SessionPlacementConfirm, SessionPlacementRequest, SessionPlacementState, Visibility,
+    limits, Author, ChannelPage, ConfirmedSessionPlacement, ErrorBody, ErrorCode, FragmentKind, FragmentList, FragmentStatus, IdentityKind, InviteList, ListedFragment, MemberList,
+    PendingSessionPlacement, Role, SessionCreatePlacement, SessionCreateShard, SessionExistingPlacement, SessionPlacementApplied, SessionPlacementConfirm, SessionPlacementRequest,
+    SessionPlacementState, Visibility,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +36,30 @@ const CHATS_PER_RUN_MAX: usize = 256;
 /// Maximum placement convergence retries when a concurrent roll-up updates
 /// session archive placement between inspection and commit (`409 Conflict`).
 const PLACEMENT_TRIES: usize = 8;
+
+/// Server batch caps enforced on each `POST /api/sessions/placement` wave.
+#[derive(Clone, Copy)]
+struct PlacementLimits {
+    create_max: usize,
+    batch_max: usize,
+}
+
+impl PlacementLimits {
+    const SERVER: Self = Self {
+        create_max: limits::SESSION_PLACEMENT_CREATE_MAX,
+        batch_max: limits::SESSION_PLACEMENT_BATCH_MAX,
+    };
+}
+
+struct PlannedItem {
+    key: String,
+    session: Session,
+    is_new: bool,
+    bytes: u64,
+    chunks: u64,
+    files: u64,
+    replace_from: Option<String>,
+}
 
 /// Summary returned by `fragment session rollup`.
 #[derive(Debug, Serialize)]
@@ -285,12 +310,14 @@ fn commit_placement(c: &Client, req: &SessionPlacementRequest) -> Result<Placeme
 }
 
 fn confirm_placement(c: &Client, confirmed: Vec<ConfirmedSessionPlacement>) {
-    if confirmed.is_empty() {
-        return;
-    }
-    let body = SessionPlacementConfirm { confirmed };
-    if let Ok(resp) = c.post_json("/api/sessions/placement/confirm", &body) {
-        let _: Result<fragment_proto::SessionPlacementConfirmed> = c.call_as(resp);
+    for chunk in confirmed.chunks(limits::SESSION_PLACEMENT_BATCH_MAX) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let body = SessionPlacementConfirm { confirmed: chunk.to_vec() };
+        if let Ok(resp) = c.post_json("/api/sessions/placement/confirm", &body) {
+            let _: Result<fragment_proto::SessionPlacementConfirmed> = c.call_as(resp);
+        }
     }
 }
 
@@ -318,8 +345,31 @@ fn merge_search(acc: search::Searched, next: search::Searched, archive: &str, pr
     }
 }
 
+fn release_pending_from_shard(state: &mut ShardState, placed: &PendingSessionPlacement) {
+    let extra_files = usize::try_from(placed.files).unwrap_or(usize::MAX).saturating_sub(1);
+    state.sessions = state.sessions.saturating_sub(1);
+    state.bytes = state.bytes.saturating_sub(placed.bytes);
+    state.chunks = state.chunks.saturating_sub(placed.chunks);
+    state.media_files = state.media_files.saturating_sub(extra_files);
+}
+
+struct RollupHooks<'a> {
+    before_commit: &'a mut dyn FnMut(),
+    after_commit: &'a mut dyn FnMut(),
+}
+
 pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_run: bool) -> Result<RolledUp> {
-    run_with_hooks(c, idle_days, chats, split_at, dry_run, &mut || {}, &mut || {})
+    let mut noop1 = || {};
+    let mut noop2 = || {};
+    run_with_options(
+        c,
+        idle_days,
+        chats,
+        split_at,
+        dry_run,
+        PlacementLimits::SERVER,
+        RollupHooks { before_commit: &mut noop1, after_commit: &mut noop2 },
+    )
 }
 
 #[cfg(test)]
@@ -331,9 +381,19 @@ fn run_with_hook<F: FnMut()>(
     dry_run: bool,
     on_before_commit: &mut F,
 ) -> Result<RolledUp> {
-    run_with_hooks(c, idle_days, chats, split_at, dry_run, on_before_commit, &mut || {})
+    let mut noop = || {};
+    run_with_options(
+        c,
+        idle_days,
+        chats,
+        split_at,
+        dry_run,
+        PlacementLimits::SERVER,
+        RollupHooks { before_commit: on_before_commit, after_commit: &mut noop },
+    )
 }
 
+#[cfg(test)]
 fn run_with_hooks<F: FnMut(), G: FnMut()>(
     c: &Client,
     idle_days: u64,
@@ -342,6 +402,26 @@ fn run_with_hooks<F: FnMut(), G: FnMut()>(
     dry_run: bool,
     on_before_commit: &mut F,
     on_after_commit: &mut G,
+) -> Result<RolledUp> {
+    run_with_options(
+        c,
+        idle_days,
+        chats,
+        split_at,
+        dry_run,
+        PlacementLimits::SERVER,
+        RollupHooks { before_commit: on_before_commit, after_commit: on_after_commit },
+    )
+}
+
+fn run_with_options(
+    c: &Client,
+    idle_days: u64,
+    chats: Vec<String>,
+    split_at: u64,
+    dry_run: bool,
+    placement_limits: PlacementLimits,
+    hooks: RollupHooks<'_>,
 ) -> Result<RolledUp> {
     if split_at == 0 {
         return Err(usage("--split-at must be at least 1".to_string()));
@@ -352,585 +432,742 @@ fn run_with_hooks<F: FnMut(), G: FnMut()>(
         }
     }
     let resolved_only: Vec<String> = chats.iter().map(|n| c.fragment(n)).collect::<Result<_>>()?;
-
-    'placement: for attempt in 1..=PLACEMENT_TRIES {
-    let mut list: FragmentList = c.call_as(c.get("/api/fragments")?)?;
-    // Authoritative owned Session Archive eligibility (`active = !archived`),
-    // monotonic placement version, and pending `(key -> shard)` placements from
-    // the owner's Principal DO. Strictly scoped to owned `kind = "sessions"`
-    // shards so unrelated fragments' archived flags stay private.
-    let placement_state: SessionPlacementState = c
-        .call_as(c.get("/api/sessions/placement")?)
-        .context("reading session archive placement state")?;
-    let active_archive_names: BTreeSet<String> = placement_state
-        .shards
-        .iter()
-        .filter(|s| s.active)
-        .map(|s| s.name.clone())
-        .collect();
-    let pending_placements = placement_state.placements;
-    let mut problems = Vec::new();
-
-    // When acting as an agent for an owner, `GET /api/fragments?for=...` strips
-    // `preview_at`. Fill missing activity timestamps (and last indexable seqs)
-    // from the chat channel so automatic quiet-chat selection works for agents
-    // and breaks same-millisecond timestamp ties.
-    let mut newest_seq_by_chat: BTreeMap<String, i64> = BTreeMap::new();
-    if resolved_only.is_empty() {
-        for f in &mut list.fragments {
-            if f.kind == FragmentKind::Chat && f.chat_release && f.preview_at.is_none() {
-                match newest_chat_activity(c, &f.name) {
-                    Ok(Some((at, seq))) => {
-                        f.preview_at = Some(at);
-                        if let Some(seq) = seq {
-                            newest_seq_by_chat.insert(f.name.clone(), seq);
-                        }
-                    }
-                    Ok(None) => f.preview_at = None,
-                    Err(e) => problems.push(format!("{}: could not read last activity ({e:#})", f.name)),
-                }
-            }
-        }
-    } else {
-        let known: BTreeSet<&str> = list.fragments.iter().filter(|f| f.kind == FragmentKind::Chat).map(|f| f.name.as_str()).collect();
-        for name in &resolved_only {
-            if !known.contains(name.as_str()) {
-                problems.push(format!("{name}: not found as an accessible chat fragment"));
-            }
-        }
-    }
-
-    // Inspect EVERY owned Session Archive shard fail-closed:
-    // - Any inspection or index read error aborts before writing so a transient
-    //   outage can never create cross-shard duplicates or skip retained-prefix merge.
-    // - `existing_by_key` covers all owned shards (even shared or archived ones).
-    // - Only strictly private (`only_you`) shards can receive writes; archived
-    //   private shards accept in-place updates (and already-placed pending keys)
-    //   only, never brand-new chats (O18).
-    let mut listed_owned_by_name: BTreeMap<String, ListedFragment> = list
-        .fragments
-        .iter()
-        .filter(|f| f.kind == FragmentKind::Sessions && (f.role == Role::Owner || f.owned))
-        .map(|f| (f.name.clone(), f.clone()))
-        .collect();
-    let mut owned_shard_names: BTreeSet<String> = listed_owned_by_name.keys().cloned().collect();
-    for s in &placement_state.shards {
-        owned_shard_names.insert(s.name.clone());
-    }
-
-    let mut row_by_name: BTreeMap<String, ListedFragment> = BTreeMap::new();
-    let mut private_shards: BTreeSet<String> = BTreeSet::new();
-    let mut open_for_new_shards: Vec<ShardState> = Vec::new();
-    let mut all_private_shards: Vec<ShardState> = Vec::new();
-    let mut existing_by_key: BTreeMap<String, (String, Entry)> = BTreeMap::new();
-    let mut inspected_storage: BTreeMap<String, (CodeStorage, Option<String>)> = BTreeMap::new();
-    let mut needs_index_repair: BTreeSet<String> = BTreeSet::new();
-
-    for shard_name in owned_shard_names {
-        let row = listed_owned_by_name.remove(&shard_name);
-        let is_priv = match &row {
-            Some(r) => is_private_archive(c, r)?,
-            None => is_private_archive_by_name(c, &shard_name)?,
-        };
-        let inspected = inspect_shard(c, &shard_name)?;
-        for entry in inspected.entries.values() {
-            let replace = existing_by_key
-                .get(&entry.key)
-                .is_none_or(|(_, prev)| entry.newer(prev) || (!prev.newer(entry) && entry.ended_at >= prev.ended_at));
-            if replace {
-                existing_by_key.insert(entry.key.clone(), (shard_name.clone(), entry.clone()));
-            }
-        }
-        if !is_priv {
-            problems.push(format!("{shard_name}: skipped as roll-up destination (archive is shared)"));
-            continue;
-        }
-        let chunks = shard_chunks(c, &shard_name)
-            .with_context(|| format!("reading search index status of archive {shard_name}"))?;
-        // Count pending unmaterialized placements targeting this shard toward
-        // its occupied session count so a concurrent run never over-commits
-        // another chat past `SESSIONS_MAX` before the first run's git commit lands.
-        let reserved_unmaterialized = pending_placements
-            .iter()
-            .filter(|(k, sh)| sh.as_str() == shard_name && !inspected.entries.contains_key(k.as_str()))
-            .count();
-        let state = ShardState {
-            name: shard_name.clone(),
-            chunks,
-            sessions: inspected.entries.len().saturating_add(reserved_unmaterialized),
-            bytes: inspected.entries.values().map(|e| e.bytes + e.media).sum(),
-            media_files: inspected.media_files,
-        };
-        private_shards.insert(shard_name.clone());
-        all_private_shards.push(state.clone());
-        if active_archive_names.contains(&shard_name) {
-            open_for_new_shards.push(state);
-        }
-        if inspected.needs_index_repair {
-            needs_index_repair.insert(shard_name.clone());
-        }
-        inspected_storage.insert(shard_name.clone(), (inspected.storage, inspected.head));
-        if let Some(row) = row {
-            row_by_name.insert(shard_name, row);
-        }
-    }
-
-    let mut picked = chat_rollup::select_quiet_chats(&list.fragments, now_ms(), idle_days, &resolved_only);
-
-    // For automatic runs:
-    // 1. Skip chats whose existing archived copy already covers `preview_at`.
-    // 2. Prioritize never-archived chats before already-archived ones (so
-    //    trailing non-message records on old chats never starve new chats).
-    let mut unchanged = 0usize;
-    if resolved_only.is_empty() {
-        picked.retain(|chat| {
-            let Ok(key) = session::key(chat_rollup::ORIGIN, &chat.name) else {
-                return true;
-            };
-            let Some((_, entry)) = existing_by_key.get(&key) else {
-                return true;
-            };
-            let Some(last_iso) = chat.preview_at.and_then(|ms| session::iso(ms as f64 / 1000.0)) else {
-                return true;
-            };
-            let same_or_older_time = entry.ended_at.as_deref().is_some_and(|archived_end| archived_end >= last_iso.as_str());
-            let mut newer_seq_at_same_ms = false;
-            if entry.ended_at.as_deref() == Some(last_iso.as_str()) {
-                if !newest_seq_by_chat.contains_key(&chat.name) && entry.last_seq.is_some() {
-                    if let Ok(Some((_, Some(seq)))) = newest_chat_activity(c, &chat.name) {
-                        newest_seq_by_chat.insert(chat.name.clone(), seq);
-                    }
-                }
-                newer_seq_at_same_ms = newest_seq_by_chat
-                    .get(&chat.name)
-                    .is_some_and(|&seq| entry.last_seq.is_some_and(|archived_seq| seq > archived_seq));
-            }
-            if same_or_older_time && !newer_seq_at_same_ms {
-                unchanged += 1;
-                false
-            } else {
-                true
-            }
-        });
-        picked.sort_by(|a, b| {
-            let a_seen = session::key(chat_rollup::ORIGIN, &a.name).ok().is_some_and(|k| existing_by_key.contains_key(&k));
-            let b_seen = session::key(chat_rollup::ORIGIN, &b.name).ok().is_some_and(|k| existing_by_key.contains_key(&k));
-            a_seen
-                .cmp(&b_seen)
-                .then_with(|| a.preview_at.unwrap_or(0).cmp(&b.preview_at.unwrap_or(0)))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-    }
-
-    // Plan sessions and route each one to either its existing private shard
-    // (update in place, preserving retained prefix and checking hard limits) or
-    // an open unarchived private/new shard respecting `split_at`, `CHUNKS_MAX`,
-    // `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`, and `FILES_MAX` across all stored
-    // and planned sessions.
-    // In automatic mode, `CHATS_PER_RUN_MAX` bounds actionable (converted) chats
-    // so empty/interim-only chats never stall forward progress past chat 256.
+    let auto_mode = resolved_only.is_empty();
     let mut kinds = BTreeSet::new();
     kinds.insert(Kind::Chat);
-    let mut plan: BTreeMap<String, Vec<(String, Session, bool)>> = BTreeMap::new();
-    let mut new_shards_planned: Vec<(String, String, String)> = Vec::new();
-    let mut simulated_open = open_for_new_shards.clone();
-    let mut simulated_all: BTreeMap<String, ShardState> = all_private_shards.iter().map(|s| (s.name.clone(), s.clone())).collect();
-    let mut indexed_source_chunks: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
-    let mut uncredited_replacements: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut chats_considered = 0usize;
-    let mut chats_converted = 0usize;
-    let mut skipped_empty = 0usize;
-    let mut refused = Vec::new();
-    let auto_mode = resolved_only.is_empty();
 
-    for (idx, chat) in picked.iter().enumerate() {
-        if auto_mode && chats_converted >= CHATS_PER_RUN_MAX {
-            let deferred = picked.len() - idx;
-            problems.push(format!("{deferred} additional quiet chats deferred past the {CHATS_PER_RUN_MAX}-chat per-run cap; re-run rollup to continue"));
-            break;
-        }
-        chats_considered += 1;
-        let records = match read_chat_records(c, &chat.name) {
-            Ok(r) => r,
-            Err(e) => {
-                problems.push(format!("{}: could not read chat records ({e:#})", chat.name));
-                continue;
-            }
-        };
-        let speakers = match read_speakers(c, &chat.name) {
-            Ok(s) => s,
-            Err(e) => {
-                problems.push(format!("{}: could not read members ({e:#}); using author stamps alone", chat.name));
-                BTreeMap::new()
-            }
-        };
-        let Some(mut sess) = chat_rollup::chat_to_session(&chat.name, chat.title.as_deref(), &records, &speakers) else {
-            skipped_empty += 1;
-            continue;
-        };
-        let Ok(key) = session::key(&sess.origin, &sess.id) else {
-            problems.push(format!("{}: invalid session archive key", chat.name));
-            continue;
-        };
-
-        let existing_info = existing_by_key.get(&key);
-        if let Some((orig_shard, _)) = existing_info {
-            if !private_shards.contains(orig_shard) {
-                problems.push(format!("{}: existing snapshot lives in non-private archive {orig_shard}; skipping to avoid cross-shard duplicate", chat.name));
-                continue;
-            }
-            let Some((storage, Some(head))) = inspected_storage.get(orig_shard) else {
-                problems.push(format!("{}: inspected revision for {orig_shard} is missing; skipping to avoid prefix loss", chat.name));
-                continue;
-            };
-            match read_stored_session(c, orig_shard, storage, head, &key) {
-                Ok(prev_sess) => {
-                    sess = chat_rollup::merge_retained_prefix(&prev_sess, sess);
-                }
-                Err(e) => {
-                    problems.push(format!("{}: could not read existing snapshot from {orig_shard} ({e:#}); skipping to avoid prefix loss", chat.name));
-                    continue;
-                }
-            }
-        }
-
-        let new_entry = match sess.filed() {
-            Ok((entry, _)) => entry,
-            Err(why) => {
-                refused.push(super::RefusedOne { id: super::said_id(&sess.id), why: why.to_string() });
-                continue;
-            }
-        };
-        if let Some((_, orig_entry)) = existing_info {
-            if new_entry.sha256 == orig_entry.sha256 || !new_entry.newer(orig_entry) {
-                unchanged += 1;
-                continue;
-            }
-        }
-        let sess_bytes = new_entry.bytes + new_entry.media;
-
-        let est_chunks = chat_rollup::estimate_session_chunks(&sess);
-        let (target_key, is_new_placement) = if let Some((orig_shard, orig_entry)) = existing_info {
-            let mut cur_state = simulated_all.get(orig_shard).cloned().unwrap_or(ShardState {
-                name: orig_shard.clone(),
-                chunks: CHUNKS_MAX,
-                sessions: session::SESSIONS_MAX,
-                bytes: session::ARCHIVE_MAX_BYTES,
-                media_files: 0,
-            });
-            let source_path = session::session_path(&key);
-            // If adding the full replacement estimate would exceed `CHUNKS_MAX` (or
-            // `/search/sources` was already loaded for this shard), subtract the
-            // verified indexed chunk count of every planned replacement on this
-            // shard (`0` when absent), so multi-replacement batches fit cleanly up
-            // to 50,000 while missing sources never overshoot.
-            let prev_indexed = if indexed_source_chunks.contains_key(orig_shard) || cur_state.chunks.saturating_add(est_chunks) > CHUNKS_MAX {
-                let by_source = indexed_source_chunks
-                    .entry(orig_shard.clone())
-                    .or_insert_with(|| shard_source_chunks(c, orig_shard).unwrap_or_default());
-                if let Some(earlier) = uncredited_replacements.remove(orig_shard) {
-                    let earlier_credit: u64 = earlier.iter().filter_map(|p| by_source.get(p).copied()).sum();
-                    cur_state.chunks = cur_state.chunks.saturating_sub(earlier_credit);
-                    if let Some(slot) = simulated_all.get_mut(orig_shard) {
-                        slot.chunks = cur_state.chunks;
-                    }
-                    if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *orig_shard) {
-                        st.chunks = cur_state.chunks;
-                    }
-                }
-                by_source.get(&source_path).copied().unwrap_or(0)
-            } else {
-                uncredited_replacements.entry(orig_shard.clone()).or_default().push(source_path);
-                0
-            };
-            let next_chunks = cur_state.chunks.saturating_sub(prev_indexed).saturating_add(est_chunks);
-            let old_bytes = orig_entry.bytes + orig_entry.media;
-            if !cur_state.can_fit_update(next_chunks, old_bytes, sess_bytes) {
-                problems.push(format!(
-                    "{}: updating in place on {orig_shard} would exceed archive capacity limits; skipping to avoid cross-shard duplicate",
-                    chat.name
-                ));
-                continue;
-            }
-            let next_bytes = cur_state.bytes.saturating_sub(old_bytes).saturating_add(sess_bytes);
-            if let Some(slot) = simulated_all.get_mut(orig_shard) {
-                slot.chunks = next_chunks;
-                slot.bytes = next_bytes;
-            }
-            if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *orig_shard) {
-                st.chunks = next_chunks;
-                st.bytes = next_bytes;
-            }
-            (orig_shard.clone(), false)
-        } else if let Some(placed_shard) = pending_placements.get(&key) {
-            if !private_shards.contains(placed_shard) {
-                problems.push(format!(
-                    "{}: agreed placement shard {placed_shard} is not a private archive; skipping to avoid cross-shard duplicate",
-                    chat.name
-                ));
-                continue;
-            }
-            let cur_state = simulated_all.get(placed_shard).cloned().unwrap_or(ShardState {
-                name: placed_shard.clone(),
-                chunks: CHUNKS_MAX,
-                sessions: session::SESSIONS_MAX,
-                bytes: session::ARCHIVE_MAX_BYTES,
-                media_files: 0,
-            });
-            // This conversation's slot was already counted in `reserved_unmaterialized`
-            // on `placed_shard`, so check hard ceilings without double-counting `sessions`.
-            let next_chunks = cur_state.chunks.saturating_add(est_chunks);
-            if !cur_state.can_fit_update(next_chunks, 0, sess_bytes) {
-                problems.push(format!(
-                    "{}: agreed placement shard {placed_shard} would exceed archive capacity limits; skipping to avoid cross-shard duplicate",
-                    chat.name
-                ));
-                continue;
-            }
-            let next_bytes = cur_state.bytes.saturating_add(sess_bytes);
-            if let Some(slot) = simulated_all.get_mut(placed_shard) {
-                slot.chunks = next_chunks;
-                slot.bytes = next_bytes;
-            }
-            if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *placed_shard) {
-                st.chunks = next_chunks;
-                st.bytes = next_bytes;
-            }
-            (placed_shard.clone(), false)
-        } else {
-            let choice = chat_rollup::pick_archive_shard_for_new(
-                &simulated_open,
-                est_chunks,
-                sess_bytes,
-                split_at,
-                all_private_shards.len() + new_shards_planned.len(),
-            );
-            match choice {
-                ShardChoice::Existing(name) => {
-                    if let Some(st) = simulated_open.iter_mut().find(|s| s.name == name) {
-                        st.chunks = st.chunks.saturating_add(est_chunks);
-                        st.sessions = st.sessions.saturating_add(1);
-                        st.bytes = st.bytes.saturating_add(sess_bytes);
-                    }
-                    if let Some(slot) = simulated_all.get_mut(&name) {
-                        slot.chunks = slot.chunks.saturating_add(est_chunks);
-                        slot.sessions = slot.sessions.saturating_add(1);
-                        slot.bytes = slot.bytes.saturating_add(sess_bytes);
-                    }
-                    (name, true)
-                }
-                ShardChoice::CreateNew { label, title } => {
-                    let placeholder = format!("(would create {label})");
-                    let fresh_state = ShardState {
-                        name: placeholder.clone(),
-                        chunks: est_chunks,
-                        sessions: 1,
-                        bytes: sess_bytes,
-                        media_files: 0,
-                    };
-                    simulated_open.push(fresh_state.clone());
-                    simulated_all.insert(placeholder.clone(), fresh_state);
-                    new_shards_planned.push((placeholder.clone(), label, title));
-                    (placeholder, true)
-                }
-            }
-        };
-
-        plan.entry(target_key).or_default().push((key, sess, is_new_placement));
-        chats_converted += 1;
-    }
-
-    if dry_run {
-        let preview_choice = chat_rollup::pick_archive_shard(&open_for_new_shards, None, split_at);
-        let archive = plan.keys().next().cloned().unwrap_or_else(|| match &preview_choice {
-            ShardChoice::Existing(name) => name.clone(),
-            ShardChoice::CreateNew { .. } => {
-                let (label, _) = chat_rollup::next_shard_identity(all_private_shards.len());
-                format!("(would create {label})")
-            }
-        });
-        return Ok(RolledUp {
-            dry_run: true,
-            idle_days,
-            split_at,
-            chats_considered,
-            chats_converted,
-            skipped_empty,
-            archive,
-            made: false,
-            shards: all_private_shards,
-            added: 0,
-            updated: 0,
-            unchanged,
-            refused,
-            problems,
-            search: search::Searched::Skipped { why: "dry run".into() },
-        });
-    }
-
-    // Atomically commit ALL planned conversation destinations (both existing
-    // shards and newly created shards) through the owner's Principal DO
-    // (`POST /api/sessions/placement`) conditioned on `placement_state.version`.
-    // Any concurrent placement or shard change returns `409 Conflict`, causing
-    // this run to reload and converge on the single winning destination per
-    // owner and chat before writing to any shard.
-    let mut created_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut made = false;
-    if !plan.is_empty() {
-        on_before_commit();
-        let planned_placeholders: BTreeSet<&str> = new_shards_planned.iter().map(|(p, _, _)| p.as_str()).collect();
-        let mut existing_req: Vec<SessionExistingPlacement> = Vec::new();
-        for (target_key, items) in &plan {
-            if !planned_placeholders.contains(target_key.as_str()) {
-                for (key, _, is_new) in items {
-                    existing_req.push(SessionExistingPlacement {
-                        key: key.clone(),
-                        shard: target_key.clone(),
-                        is_new: *is_new,
-                    });
-                }
-            }
-        }
-        let mut create_req: Vec<SessionCreateShard> = Vec::new();
-        let mut create_placeholders: Vec<String> = Vec::new();
-        for (placeholder, label, title) in &new_shards_planned {
-            if let Some(items) = plan.get(placeholder) {
-                let keys: Vec<String> = items.iter().map(|(k, _, _)| k.clone()).collect();
-                if !keys.is_empty() {
-                    create_req.push(SessionCreateShard {
-                        label: label.clone(),
-                        title: title.clone(),
-                        keys,
-                    });
-                    create_placeholders.push(placeholder.clone());
-                }
-            }
-        }
-        let req = SessionPlacementRequest {
-            if_version: placement_state.version,
-            existing: existing_req,
-            create: create_req,
-        };
-        match commit_placement(c, &req)? {
-            PlacementCommit::Applied(applied) => {
-                anyhow::ensure!(
-                    applied.created.len() == create_placeholders.len(),
-                    "placement response returned {} created shard(s) for {} requested",
-                    applied.created.len(),
-                    create_placeholders.len()
-                );
-                for (placeholder, created) in create_placeholders.into_iter().zip(applied.created) {
-                    created_map.insert(placeholder, created.name);
-                    made = true;
-                }
-                on_after_commit();
-            }
-            PlacementCommit::Conflict(why) => {
-                if attempt < PLACEMENT_TRIES {
-                    std::thread::sleep(Duration::from_millis(50 * attempt as u64));
-                    continue 'placement;
-                }
-                anyhow::bail!(crate::api::CodedError {
-                    code: crate::api::Code::Conflict,
-                    msg: format!("session archive placement conflicted after {PLACEMENT_TRIES} attempts: {why}"),
-                });
-            }
-        }
-    }
-
-    let mut updated_shards = all_private_shards;
+    // Cross-wave accumulators so large runs (creating >16 shards or placing
+    // >1,024 keys) commit bounded placement waves and reload fresh placement
+    // state between waves without losing progress or double-counting.
+    let mut handled_chats: BTreeSet<String> = BTreeSet::new();
+    let mut reported_shared_shards: BTreeSet<String> = BTreeSet::new();
     let mut written_shards: BTreeSet<String> = BTreeSet::new();
     let mut synced_shards: BTreeSet<String> = BTreeSet::new();
     let mut rejected_shards: BTreeSet<String> = BTreeSet::new();
+    let mut total_chats_considered = 0usize;
+    let mut total_chats_converted = 0usize;
+    let mut total_skipped_empty = 0usize;
     let mut total_added = 0usize;
     let mut total_updated = 0usize;
-    let mut total_unchanged = unchanged;
+    let mut total_unchanged = 0usize;
+    let mut total_made = false;
+    let mut total_refused: Vec<super::RefusedOne> = Vec::new();
+    let mut total_problems: Vec<String> = Vec::new();
     let mut merged_search = search::Searched::Skipped { why: "no shards synced".into() };
     let mut primary_archive = String::new();
 
-    for (target_key, items) in plan {
-        let archive = created_map.get(&target_key).cloned().unwrap_or(target_key);
-        if primary_archive.is_empty() {
-            primary_archive = archive.clone();
-        }
-        // Re-verify privacy right before writing to an existing archive (closes TOCTOU window).
-        if private_shards.contains(&archive) {
-            let still_priv = match row_by_name.get(&archive) {
-                Some(row) => is_private_archive(c, row)?,
-                None => is_private_archive_by_name(c, &archive)?,
-            };
-            if !still_priv {
-                rejected_shards.insert(archive.clone());
-                problems.push(format!("{archive}: sharing changed before write; aborted writing {} chat(s)", items.len()));
-                continue;
-            }
-        }
-        let mut spool = Spool::new(kinds.clone())?;
-        let mut spooled_keys = Vec::with_capacity(items.len());
-        for (key, sess, _) in items {
-            if spool.add(sess).context("spooling chat for roll-up")? {
-                spooled_keys.push(key);
-            }
-        }
-        refused.extend(std::mem::take(&mut spool.refused));
-        if spooled_keys.is_empty() {
-            continue;
-        }
-        let written = super::write(c, &archive, &spool)?;
-        let confirmed: Vec<ConfirmedSessionPlacement> = spooled_keys
-            .into_iter()
-            .map(|key| ConfirmedSessionPlacement { key, shard: archive.clone() })
-            .collect();
-        confirm_placement(c, confirmed);
-        written_shards.insert(archive.clone());
-        total_added += written.added;
-        total_updated += written.updated;
-        total_unchanged += written.unchanged;
-        let after_sessions = written.entries.len();
-        let after_bytes: u64 = written.entries.values().map(|e| e.bytes + e.media).sum();
-        // Re-verify privacy right before indexing (covers both existing and newly created shards).
-        if !is_private_archive_by_name(c, &archive)? {
-            rejected_shards.insert(archive.clone());
-            problems.push(format!("{archive}: sharing changed before search sync; skipped indexing"));
-            continue;
-        }
-        let synced = search::sync(c, &archive, &spool);
-        synced_shards.insert(archive.clone());
-        merged_search = merge_search(merged_search, synced, &archive, &mut problems);
+    let (mut final_shards, final_open_for_new, final_needs_index_repair) = 'waves: loop {
+        let mut attempt = 0usize;
+        let (wave_more, updated_shards, open_for_new_shards, needs_index_repair) = 'placement: loop {
+            attempt += 1;
+            let mut list: FragmentList = c.call_as(c.get("/api/fragments")?)?;
+            // Authoritative owned Session Archive eligibility (`active = !archived`),
+            // monotonic placement version, and pending `(key -> reservation)` placements
+            // from the owner's Principal DO. Strictly scoped to owned `kind = "sessions"`
+            // shards so unrelated fragments' archived flags stay private.
+            let placement_state: SessionPlacementState = c
+                .call_as(c.get("/api/sessions/placement")?)
+                .context("reading session archive placement state")?;
+            let active_archive_names: BTreeSet<String> = placement_state
+                .shards
+                .iter()
+                .filter(|s| s.active)
+                .map(|s| s.name.clone())
+                .collect();
+            let pending_placements = placement_state.placements;
+            let mut wave_problems = Vec::new();
+            let mut wave_shared_reported: BTreeSet<String> = BTreeSet::new();
+            let mut wave_handled: BTreeSet<String> = BTreeSet::new();
 
-        let after_chunks = shard_chunks(c, &archive).unwrap_or_else(|_| {
-            updated_shards.iter().find(|s| s.name == archive).map_or(0, |s| s.chunks)
-        });
-        if let Some(s) = updated_shards.iter_mut().find(|s| s.name == archive) {
-            s.chunks = after_chunks;
-            s.sessions = after_sessions;
-            s.bytes = after_bytes;
-        } else {
-            updated_shards.push(ShardState {
-                name: archive,
-                chunks: after_chunks,
-                sessions: after_sessions,
-                bytes: after_bytes,
-                media_files: 0,
-            });
+            // When acting as an agent for an owner, `GET /api/fragments?for=...` strips
+            // `preview_at`. Fill missing activity timestamps (and last indexable seqs)
+            // from the chat channel so automatic quiet-chat selection works for agents
+            // and breaks same-millisecond timestamp ties.
+            let mut newest_seq_by_chat: BTreeMap<String, i64> = BTreeMap::new();
+            if resolved_only.is_empty() {
+                for f in &mut list.fragments {
+                    if f.kind == FragmentKind::Chat && f.chat_release && f.preview_at.is_none() && !handled_chats.contains(&f.name) {
+                        match newest_chat_activity(c, &f.name) {
+                            Ok(Some((at, seq))) => {
+                                f.preview_at = Some(at);
+                                if let Some(seq) = seq {
+                                    newest_seq_by_chat.insert(f.name.clone(), seq);
+                                }
+                            }
+                            Ok(None) => f.preview_at = None,
+                            Err(e) => wave_problems.push(format!("{}: could not read last activity ({e:#})", f.name)),
+                        }
+                    }
+                }
+            } else {
+                let known: BTreeSet<&str> = list.fragments.iter().filter(|f| f.kind == FragmentKind::Chat).map(|f| f.name.as_str()).collect();
+                for name in &resolved_only {
+                    if !handled_chats.contains(name) && !known.contains(name.as_str()) {
+                        wave_problems.push(format!("{name}: not found as an accessible chat fragment"));
+                        wave_handled.insert(name.clone());
+                    }
+                }
+            }
+
+            // Inspect EVERY owned Session Archive shard fail-closed:
+            // - Any inspection or index read error aborts before writing so a transient
+            //   outage can never create cross-shard duplicates or skip retained-prefix merge.
+            // - `existing_by_key` covers all owned shards (even shared or archived ones).
+            // - Only strictly private (`only_you`) shards can receive writes; archived
+            //   private shards accept in-place updates (and already-placed pending keys)
+            //   only, never brand-new chats (O18).
+            let mut listed_owned_by_name: BTreeMap<String, ListedFragment> = list
+                .fragments
+                .iter()
+                .filter(|f| f.kind == FragmentKind::Sessions && (f.role == Role::Owner || f.owned))
+                .map(|f| (f.name.clone(), f.clone()))
+                .collect();
+            let mut owned_shard_names: BTreeSet<String> = listed_owned_by_name.keys().cloned().collect();
+            for s in &placement_state.shards {
+                owned_shard_names.insert(s.name.clone());
+            }
+
+            let mut private_shards: BTreeSet<String> = BTreeSet::new();
+            let mut open_for_new_shards: Vec<ShardState> = Vec::new();
+            let mut all_private_shards: Vec<ShardState> = Vec::new();
+            let mut existing_by_key: BTreeMap<String, (String, Entry)> = BTreeMap::new();
+            let mut inspected_storage: BTreeMap<String, (CodeStorage, Option<String>)> = BTreeMap::new();
+            let mut needs_index_repair: BTreeSet<String> = BTreeSet::new();
+
+            for shard_name in owned_shard_names {
+                let row = listed_owned_by_name.remove(&shard_name);
+                let is_priv = match &row {
+                    Some(r) => is_private_archive(c, r)?,
+                    None => is_private_archive_by_name(c, &shard_name)?,
+                };
+                let inspected = inspect_shard(c, &shard_name)?;
+                for entry in inspected.entries.values() {
+                    let replace = existing_by_key
+                        .get(&entry.key)
+                        .is_none_or(|(_, prev)| entry.newer(prev) || (!prev.newer(entry) && entry.ended_at >= prev.ended_at));
+                    if replace {
+                        existing_by_key.insert(entry.key.clone(), (shard_name.clone(), entry.clone()));
+                    }
+                }
+                if !is_priv {
+                    if !reported_shared_shards.contains(&shard_name) {
+                        wave_problems.push(format!("{shard_name}: skipped as roll-up destination (archive is shared)"));
+                        wave_shared_reported.insert(shard_name.clone());
+                    }
+                    continue;
+                }
+                let chunks = shard_chunks(c, &shard_name)
+                    .with_context(|| format!("reading search index status of archive {shard_name}"))?;
+                // Account for unmaterialized pending placements targeting this shard
+                // across sessions, bytes, chunks, and extra files so concurrent runs
+                // never over-commit past `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`,
+                // `split_at`/`CHUNKS_MAX`, or `FILES_MAX` before the first run writes.
+                let mut reserved_sessions = 0usize;
+                let mut reserved_bytes = 0u64;
+                let mut reserved_chunks = 0u64;
+                let mut reserved_media_files = 0usize;
+                for (k, p) in &pending_placements {
+                    if p.shard == shard_name && !inspected.entries.contains_key(k.as_str()) {
+                        reserved_sessions = reserved_sessions.saturating_add(1);
+                        reserved_bytes = reserved_bytes.saturating_add(p.bytes);
+                        reserved_chunks = reserved_chunks.saturating_add(p.chunks);
+                        let extra_files = usize::try_from(p.files).unwrap_or(usize::MAX).saturating_sub(1);
+                        reserved_media_files = reserved_media_files.saturating_add(extra_files);
+                    }
+                }
+                let committed_bytes: u64 = inspected.entries.values().map(|e| e.bytes + e.media).sum();
+                let state = ShardState {
+                    name: shard_name.clone(),
+                    chunks: chunks.saturating_add(reserved_chunks),
+                    sessions: inspected.entries.len().saturating_add(reserved_sessions),
+                    bytes: committed_bytes.saturating_add(reserved_bytes),
+                    media_files: inspected.media_files.saturating_add(reserved_media_files),
+                };
+                private_shards.insert(shard_name.clone());
+                all_private_shards.push(state.clone());
+                if active_archive_names.contains(&shard_name) {
+                    open_for_new_shards.push(state);
+                }
+                if inspected.needs_index_repair {
+                    needs_index_repair.insert(shard_name.clone());
+                }
+                inspected_storage.insert(shard_name, (inspected.storage, inspected.head));
+            }
+
+            let mut picked = chat_rollup::select_quiet_chats(&list.fragments, now_ms(), idle_days, &resolved_only);
+            picked.retain(|chat| !handled_chats.contains(&chat.name));
+
+            // For automatic runs:
+            // 1. Skip chats whose existing archived copy already covers `preview_at`.
+            // 2. Prioritize never-archived chats before already-archived ones (so
+            //    trailing non-message records on old chats never starve new chats).
+            let mut wave_unchanged = 0usize;
+            if resolved_only.is_empty() {
+                picked.retain(|chat| {
+                    let Ok(key) = session::key(chat_rollup::ORIGIN, &chat.name) else {
+                        return true;
+                    };
+                    let Some((_, entry)) = existing_by_key.get(&key) else {
+                        return true;
+                    };
+                    let Some(last_iso) = chat.preview_at.and_then(|ms| session::iso(ms as f64 / 1000.0)) else {
+                        return true;
+                    };
+                    let same_or_older_time = entry.ended_at.as_deref().is_some_and(|archived_end| archived_end >= last_iso.as_str());
+                    let mut newer_seq_at_same_ms = false;
+                    if entry.ended_at.as_deref() == Some(last_iso.as_str()) {
+                        if !newest_seq_by_chat.contains_key(&chat.name) && entry.last_seq.is_some() {
+                            if let Ok(Some((_, Some(seq)))) = newest_chat_activity(c, &chat.name) {
+                                newest_seq_by_chat.insert(chat.name.clone(), seq);
+                            }
+                        }
+                        newer_seq_at_same_ms = newest_seq_by_chat
+                            .get(&chat.name)
+                            .is_some_and(|&seq| entry.last_seq.is_some_and(|archived_seq| seq > archived_seq));
+                    }
+                    if same_or_older_time && !newer_seq_at_same_ms {
+                        wave_unchanged += 1;
+                        wave_handled.insert(chat.name.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                picked.sort_by(|a, b| {
+                    let a_seen = session::key(chat_rollup::ORIGIN, &a.name).ok().is_some_and(|k| existing_by_key.contains_key(&k));
+                    let b_seen = session::key(chat_rollup::ORIGIN, &b.name).ok().is_some_and(|k| existing_by_key.contains_key(&k));
+                    a_seen
+                        .cmp(&b_seen)
+                        .then_with(|| a.preview_at.unwrap_or(0).cmp(&b.preview_at.unwrap_or(0)))
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+            }
+
+            // Plan one bounded wave of sessions:
+            // - Each conversation routes to its existing private shard (update in place),
+            //   its unmaterialized pending shard (or safely moves off it if that shard
+            //   became full or non-private), or an open/new private shard respecting
+            //   `split_at`, `CHUNKS_MAX`, `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`, and `FILES_MAX`.
+            // - Non-dry-run waves respect server placement caps (`create_max = 16`,
+            //   `batch_max = 1024`), committing and reloading state between waves.
+            // - In automatic mode, `CHATS_PER_RUN_MAX` bounds actionable chats across
+            //   all waves of the run.
+            let mut plan: BTreeMap<String, Vec<PlannedItem>> = BTreeMap::new();
+            let mut new_shards_planned: Vec<(String, String, String)> = Vec::new();
+            let mut simulated_open = open_for_new_shards.clone();
+            let mut simulated_all: BTreeMap<String, ShardState> = all_private_shards.iter().map(|s| (s.name.clone(), s.clone())).collect();
+            let mut indexed_source_chunks: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+            let mut uncredited_replacements: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut wave_chats_considered = 0usize;
+            let mut wave_chats_converted = 0usize;
+            let mut wave_skipped_empty = 0usize;
+            let mut wave_planned_keys = 0usize;
+            let mut wave_refused = Vec::new();
+            let mut wave_more = false;
+
+            for (idx, chat) in picked.iter().enumerate() {
+                if !dry_run && wave_planned_keys >= placement_limits.batch_max {
+                    wave_more = true;
+                    break;
+                }
+                if auto_mode && total_chats_converted + wave_chats_converted >= CHATS_PER_RUN_MAX {
+                    let deferred = picked.len() - idx;
+                    wave_problems.push(format!("{deferred} additional quiet chats deferred past the {CHATS_PER_RUN_MAX}-chat per-run cap; re-run rollup to continue"));
+                    break;
+                }
+                let records = match read_chat_records(c, &chat.name) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        wave_chats_considered += 1;
+                        wave_handled.insert(chat.name.clone());
+                        wave_problems.push(format!("{}: could not read chat records ({e:#})", chat.name));
+                        continue;
+                    }
+                };
+                let speakers = match read_speakers(c, &chat.name) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        wave_problems.push(format!("{}: could not read members ({e:#}); using author stamps alone", chat.name));
+                        BTreeMap::new()
+                    }
+                };
+                let Some(mut sess) = chat_rollup::chat_to_session(&chat.name, chat.title.as_deref(), &records, &speakers) else {
+                    wave_chats_considered += 1;
+                    wave_skipped_empty += 1;
+                    wave_handled.insert(chat.name.clone());
+                    continue;
+                };
+                let Ok(key) = session::key(&sess.origin, &sess.id) else {
+                    wave_chats_considered += 1;
+                    wave_handled.insert(chat.name.clone());
+                    wave_problems.push(format!("{}: invalid session archive key", chat.name));
+                    continue;
+                };
+
+                let existing_info = existing_by_key.get(&key);
+                if let Some((orig_shard, _)) = existing_info {
+                    if !private_shards.contains(orig_shard) {
+                        wave_chats_considered += 1;
+                        wave_handled.insert(chat.name.clone());
+                        wave_problems.push(format!("{}: existing snapshot lives in non-private archive {orig_shard}; skipping to avoid cross-shard duplicate", chat.name));
+                        continue;
+                    }
+                    let Some((storage, Some(head))) = inspected_storage.get(orig_shard) else {
+                        wave_chats_considered += 1;
+                        wave_handled.insert(chat.name.clone());
+                        wave_problems.push(format!("{}: inspected revision for {orig_shard} is missing; skipping to avoid prefix loss", chat.name));
+                        continue;
+                    };
+                    match read_stored_session(c, orig_shard, storage, head, &key) {
+                        Ok(prev_sess) => {
+                            sess = chat_rollup::merge_retained_prefix(&prev_sess, sess);
+                        }
+                        Err(e) => {
+                            wave_chats_considered += 1;
+                            wave_handled.insert(chat.name.clone());
+                            wave_problems.push(format!("{}: could not read existing snapshot from {orig_shard} ({e:#}); skipping to avoid prefix loss", chat.name));
+                            continue;
+                        }
+                    }
+                }
+
+                let new_entry = match sess.filed() {
+                    Ok((entry, _)) => entry,
+                    Err(why) => {
+                        wave_chats_considered += 1;
+                        wave_handled.insert(chat.name.clone());
+                        wave_refused.push(super::RefusedOne { id: super::said_id(&sess.id), why: why.to_string() });
+                        continue;
+                    }
+                };
+                if let Some((_, orig_entry)) = existing_info {
+                    if new_entry.sha256 == orig_entry.sha256 || !new_entry.newer(orig_entry) {
+                        wave_chats_considered += 1;
+                        wave_unchanged += 1;
+                        wave_handled.insert(chat.name.clone());
+                        continue;
+                    }
+                }
+                let sess_bytes = new_entry.bytes + new_entry.media;
+                let est_chunks = chat_rollup::estimate_session_chunks(&sess);
+                let sess_media_files = 0usize;
+                let sess_files = 1u64 + sess_media_files as u64;
+
+                let (target_key, is_new_placement, replace_from) = if let Some((orig_shard, orig_entry)) = existing_info {
+                    let mut cur_state = simulated_all.get(orig_shard).cloned().unwrap_or(ShardState {
+                        name: orig_shard.clone(),
+                        chunks: CHUNKS_MAX,
+                        sessions: session::SESSIONS_MAX,
+                        bytes: session::ARCHIVE_MAX_BYTES,
+                        media_files: 0,
+                    });
+                    let source_path = session::session_path(&key);
+                    // If adding the full replacement estimate would exceed `CHUNKS_MAX` (or
+                    // `/search/sources` was already loaded for this shard), subtract the
+                    // verified indexed chunk count of every planned replacement on this
+                    // shard (`0` when absent), so multi-replacement batches fit cleanly up
+                    // to 50,000 while missing sources never overshoot.
+                    let prev_indexed = if indexed_source_chunks.contains_key(orig_shard) || cur_state.chunks.saturating_add(est_chunks) > CHUNKS_MAX {
+                        let by_source = indexed_source_chunks
+                            .entry(orig_shard.clone())
+                            .or_insert_with(|| shard_source_chunks(c, orig_shard).unwrap_or_default());
+                        if let Some(earlier) = uncredited_replacements.remove(orig_shard) {
+                            let earlier_credit: u64 = earlier.iter().filter_map(|p| by_source.get(p).copied()).sum();
+                            cur_state.chunks = cur_state.chunks.saturating_sub(earlier_credit);
+                            if let Some(slot) = simulated_all.get_mut(orig_shard) {
+                                slot.chunks = cur_state.chunks;
+                            }
+                            if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *orig_shard) {
+                                st.chunks = cur_state.chunks;
+                            }
+                        }
+                        by_source.get(&source_path).copied().unwrap_or(0)
+                    } else {
+                        uncredited_replacements.entry(orig_shard.clone()).or_default().push(source_path);
+                        0
+                    };
+                    let next_chunks = cur_state.chunks.saturating_sub(prev_indexed).saturating_add(est_chunks);
+                    let old_bytes = orig_entry.bytes + orig_entry.media;
+                    if !cur_state.can_fit_update(next_chunks, old_bytes, sess_bytes) {
+                        wave_chats_considered += 1;
+                        wave_handled.insert(chat.name.clone());
+                        wave_problems.push(format!(
+                            "{}: updating in place on {orig_shard} would exceed archive capacity limits; skipping to avoid cross-shard duplicate",
+                            chat.name
+                        ));
+                        continue;
+                    }
+                    let next_bytes = cur_state.bytes.saturating_sub(old_bytes).saturating_add(sess_bytes);
+                    if let Some(slot) = simulated_all.get_mut(orig_shard) {
+                        slot.chunks = next_chunks;
+                        slot.bytes = next_bytes;
+                    }
+                    if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *orig_shard) {
+                        st.chunks = next_chunks;
+                        st.bytes = next_bytes;
+                    }
+                    (orig_shard.clone(), false, None)
+                } else if let Some(placed) = pending_placements.get(&key) {
+                    let placed_extra_files = usize::try_from(placed.files).unwrap_or(usize::MAX).saturating_sub(1);
+                    let fits_on_placed = private_shards.contains(&placed.shard)
+                        && simulated_all.get(&placed.shard).is_some_and(|cur| {
+                            let next_chunks = cur.chunks.saturating_sub(placed.chunks).saturating_add(est_chunks);
+                            let mut adj = cur.clone();
+                            adj.media_files = adj.media_files.saturating_sub(placed_extra_files).saturating_add(sess_media_files);
+                            adj.can_fit_update(next_chunks, placed.bytes, sess_bytes)
+                        });
+                    if fits_on_placed {
+                        // This conversation's slot, bytes, chunks, and files were already
+                        // counted from `pending_placements` on `placed.shard`; replace its
+                        // reserved estimate with the freshly computed size without double-counting.
+                        if let Some(cur) = simulated_all.get(&placed.shard).cloned() {
+                            let next_chunks = cur.chunks.saturating_sub(placed.chunks).saturating_add(est_chunks);
+                            let next_bytes = cur.bytes.saturating_sub(placed.bytes).saturating_add(sess_bytes);
+                            let next_media = cur.media_files.saturating_sub(placed_extra_files).saturating_add(sess_media_files);
+                            if let Some(slot) = simulated_all.get_mut(&placed.shard) {
+                                slot.chunks = next_chunks;
+                                slot.bytes = next_bytes;
+                                slot.media_files = next_media;
+                            }
+                            if let Some(st) = simulated_open.iter_mut().find(|s| s.name == placed.shard) {
+                                st.chunks = next_chunks;
+                                st.bytes = next_bytes;
+                                st.media_files = next_media;
+                            }
+                        }
+                        (placed.shard.clone(), false, None)
+                    } else {
+                        // Unmaterialized pending reservation whose pinned shard is now
+                        // full or non-private: safely move the reservation via CAS
+                        // (`replace_from`) onto an open or freshly created private shard.
+                        let candidate_open: Vec<ShardState> = simulated_open
+                            .iter()
+                            .filter(|s| s.name != placed.shard)
+                            .cloned()
+                            .collect();
+                        let choice = chat_rollup::pick_archive_shard_for_new(
+                            &candidate_open,
+                            est_chunks,
+                            sess_bytes,
+                            split_at,
+                            all_private_shards.len() + new_shards_planned.len(),
+                        );
+                        if matches!(choice, ShardChoice::CreateNew { .. })
+                            && !dry_run
+                            && new_shards_planned.len() >= placement_limits.create_max
+                        {
+                            wave_more = true;
+                            break;
+                        }
+                        if let Some(slot) = simulated_all.get_mut(&placed.shard) {
+                            release_pending_from_shard(slot, placed);
+                        }
+                        if let Some(st) = simulated_open.iter_mut().find(|s| s.name == placed.shard) {
+                            release_pending_from_shard(st, placed);
+                        }
+                        match choice {
+                            ShardChoice::Existing(name) => {
+                                if let Some(st) = simulated_open.iter_mut().find(|s| s.name == name) {
+                                    st.chunks = st.chunks.saturating_add(est_chunks);
+                                    st.sessions = st.sessions.saturating_add(1);
+                                    st.bytes = st.bytes.saturating_add(sess_bytes);
+                                    st.media_files = st.media_files.saturating_add(sess_media_files);
+                                }
+                                if let Some(slot) = simulated_all.get_mut(&name) {
+                                    slot.chunks = slot.chunks.saturating_add(est_chunks);
+                                    slot.sessions = slot.sessions.saturating_add(1);
+                                    slot.bytes = slot.bytes.saturating_add(sess_bytes);
+                                    slot.media_files = slot.media_files.saturating_add(sess_media_files);
+                                }
+                                (name, true, Some(placed.shard.clone()))
+                            }
+                            ShardChoice::CreateNew { label, title } => {
+                                let placeholder = format!("(would create {label})");
+                                let fresh_state = ShardState {
+                                    name: placeholder.clone(),
+                                    chunks: est_chunks,
+                                    sessions: 1,
+                                    bytes: sess_bytes,
+                                    media_files: sess_media_files,
+                                };
+                                simulated_open.push(fresh_state.clone());
+                                simulated_all.insert(placeholder.clone(), fresh_state);
+                                new_shards_planned.push((placeholder.clone(), label, title));
+                                (placeholder, true, Some(placed.shard.clone()))
+                            }
+                        }
+                    }
+                } else {
+                    let choice = chat_rollup::pick_archive_shard_for_new(
+                        &simulated_open,
+                        est_chunks,
+                        sess_bytes,
+                        split_at,
+                        all_private_shards.len() + new_shards_planned.len(),
+                    );
+                    if matches!(choice, ShardChoice::CreateNew { .. })
+                        && !dry_run
+                        && new_shards_planned.len() >= placement_limits.create_max
+                    {
+                        wave_more = true;
+                        break;
+                    }
+                    match choice {
+                        ShardChoice::Existing(name) => {
+                            if let Some(st) = simulated_open.iter_mut().find(|s| s.name == name) {
+                                st.chunks = st.chunks.saturating_add(est_chunks);
+                                st.sessions = st.sessions.saturating_add(1);
+                                st.bytes = st.bytes.saturating_add(sess_bytes);
+                                st.media_files = st.media_files.saturating_add(sess_media_files);
+                            }
+                            if let Some(slot) = simulated_all.get_mut(&name) {
+                                slot.chunks = slot.chunks.saturating_add(est_chunks);
+                                slot.sessions = slot.sessions.saturating_add(1);
+                                slot.bytes = slot.bytes.saturating_add(sess_bytes);
+                                slot.media_files = slot.media_files.saturating_add(sess_media_files);
+                            }
+                            (name, true, None)
+                        }
+                        ShardChoice::CreateNew { label, title } => {
+                            let placeholder = format!("(would create {label})");
+                            let fresh_state = ShardState {
+                                name: placeholder.clone(),
+                                chunks: est_chunks,
+                                sessions: 1,
+                                bytes: sess_bytes,
+                                media_files: sess_media_files,
+                            };
+                            simulated_open.push(fresh_state.clone());
+                            simulated_all.insert(placeholder.clone(), fresh_state);
+                            new_shards_planned.push((placeholder.clone(), label, title));
+                            (placeholder, true, None)
+                        }
+                    }
+                };
+
+                wave_chats_considered += 1;
+                wave_handled.insert(chat.name.clone());
+                plan.entry(target_key).or_default().push(PlannedItem {
+                    key,
+                    session: sess,
+                    is_new: is_new_placement,
+                    bytes: sess_bytes,
+                    chunks: est_chunks,
+                    files: sess_files,
+                    replace_from,
+                });
+                wave_chats_converted += 1;
+                wave_planned_keys += 1;
+            }
+
+            if dry_run {
+                let preview_choice = chat_rollup::pick_archive_shard(&open_for_new_shards, None, split_at);
+                let archive = plan.keys().next().cloned().unwrap_or_else(|| match &preview_choice {
+                    ShardChoice::Existing(name) => name.clone(),
+                    ShardChoice::CreateNew { .. } => {
+                        let (label, _) = chat_rollup::next_shard_identity(all_private_shards.len());
+                        format!("(would create {label})")
+                    }
+                });
+                return Ok(RolledUp {
+                    dry_run: true,
+                    idle_days,
+                    split_at,
+                    chats_considered: wave_chats_considered,
+                    chats_converted: wave_chats_converted,
+                    skipped_empty: wave_skipped_empty,
+                    archive,
+                    made: false,
+                    shards: all_private_shards,
+                    added: 0,
+                    updated: 0,
+                    unchanged: wave_unchanged,
+                    refused: wave_refused,
+                    problems: wave_problems,
+                    search: search::Searched::Skipped { why: "dry run".into() },
+                });
+            }
+
+            // Atomically commit this wave's planned conversation destinations (both
+            // existing shards and newly created shards) through the owner's Principal
+            // DO (`POST /api/sessions/placement`) conditioned on `placement_state.version`.
+            let mut created_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut wave_made = false;
+            if !plan.is_empty() {
+                (hooks.before_commit)();
+                let planned_placeholders: BTreeSet<&str> = new_shards_planned.iter().map(|(p, _, _)| p.as_str()).collect();
+                let mut existing_req: Vec<SessionExistingPlacement> = Vec::new();
+                for (target_key, items) in &plan {
+                    if !planned_placeholders.contains(target_key.as_str()) {
+                        for item in items {
+                            existing_req.push(SessionExistingPlacement {
+                                key: item.key.clone(),
+                                shard: target_key.clone(),
+                                is_new: item.is_new,
+                                bytes: item.bytes,
+                                chunks: item.chunks,
+                                files: item.files,
+                                replace_from: item.replace_from.clone(),
+                            });
+                        }
+                    }
+                }
+                let mut create_req: Vec<SessionCreateShard> = Vec::new();
+                let mut create_placeholders: Vec<String> = Vec::new();
+                for (placeholder, label, title) in &new_shards_planned {
+                    if let Some(items) = plan.get(placeholder) {
+                        let keys: Vec<SessionCreatePlacement> = items
+                            .iter()
+                            .map(|item| SessionCreatePlacement {
+                                key: item.key.clone(),
+                                bytes: item.bytes,
+                                chunks: item.chunks,
+                                files: item.files,
+                                replace_from: item.replace_from.clone(),
+                            })
+                            .collect();
+                        if !keys.is_empty() {
+                            create_req.push(SessionCreateShard {
+                                label: label.clone(),
+                                title: title.clone(),
+                                keys,
+                            });
+                            create_placeholders.push(placeholder.clone());
+                        }
+                    }
+                }
+                assert!(create_req.len() <= placement_limits.create_max, "placement wave exceeds shard creation cap");
+                assert!(
+                    existing_req.len() + create_req.iter().map(|c| c.keys.len()).sum::<usize>() <= placement_limits.batch_max,
+                    "placement wave exceeds key batch cap"
+                );
+                let req = SessionPlacementRequest {
+                    if_version: placement_state.version,
+                    existing: existing_req,
+                    create: create_req,
+                };
+                match commit_placement(c, &req)? {
+                    PlacementCommit::Applied(applied) => {
+                        anyhow::ensure!(
+                            applied.created.len() == create_placeholders.len(),
+                            "placement response returned {} created shard(s) for {} requested",
+                            applied.created.len(),
+                            create_placeholders.len()
+                        );
+                        for (placeholder, created) in create_placeholders.into_iter().zip(applied.created) {
+                            created_map.insert(placeholder, created.name);
+                            wave_made = true;
+                        }
+                        (hooks.after_commit)();
+                    }
+                    PlacementCommit::Conflict(why) => {
+                        if attempt < PLACEMENT_TRIES {
+                            std::thread::sleep(Duration::from_millis(50 * attempt as u64));
+                            continue 'placement;
+                        }
+                        anyhow::bail!(crate::api::CodedError {
+                            code: crate::api::Code::Conflict,
+                            msg: format!("session archive placement conflicted after {PLACEMENT_TRIES} attempts: {why}"),
+                        });
+                    }
+                }
+            }
+
+            let mut updated_shards = all_private_shards;
+            for (target_key, items) in plan {
+                let archive = created_map.get(&target_key).cloned().unwrap_or(target_key);
+                if primary_archive.is_empty() {
+                    primary_archive = archive.clone();
+                }
+                // Re-verify privacy live right before writing to EVERY destination shard
+                // (both existing and newly created) so sharing a newly created shard
+                // between placement and write never leaks a conversation file.
+                if !is_private_archive_by_name(c, &archive)? {
+                    rejected_shards.insert(archive.clone());
+                    wave_problems.push(format!("{archive}: sharing changed before write; aborted writing {} chat(s)", items.len()));
+                    continue;
+                }
+                let mut spool = Spool::new(kinds.clone())?;
+                let mut spooled_keys = Vec::with_capacity(items.len());
+                for item in items {
+                    if spool.add(item.session).context("spooling chat for roll-up")? {
+                        spooled_keys.push(item.key);
+                    }
+                }
+                wave_refused.extend(std::mem::take(&mut spool.refused));
+                if spooled_keys.is_empty() {
+                    continue;
+                }
+                let written = super::write(c, &archive, &spool)?;
+                let confirmed: Vec<ConfirmedSessionPlacement> = spooled_keys
+                    .into_iter()
+                    .map(|key| ConfirmedSessionPlacement { key, shard: archive.clone() })
+                    .collect();
+                confirm_placement(c, confirmed);
+                written_shards.insert(archive.clone());
+                total_added += written.added;
+                total_updated += written.updated;
+                total_unchanged += written.unchanged;
+                let after_sessions = written.entries.len();
+                let after_bytes: u64 = written.entries.values().map(|e| e.bytes + e.media).sum();
+                // Re-verify privacy right before indexing (covers both existing and newly created shards).
+                if !is_private_archive_by_name(c, &archive)? {
+                    rejected_shards.insert(archive.clone());
+                    wave_problems.push(format!("{archive}: sharing changed before search sync; skipped indexing"));
+                    continue;
+                }
+                let synced = search::sync(c, &archive, &spool);
+                synced_shards.insert(archive.clone());
+                merged_search = merge_search(merged_search, synced, &archive, &mut wave_problems);
+
+                let after_chunks = shard_chunks(c, &archive).unwrap_or_else(|_| {
+                    updated_shards.iter().find(|s| s.name == archive).map_or(0, |s| s.chunks)
+                });
+                if let Some(s) = updated_shards.iter_mut().find(|s| s.name == archive) {
+                    s.chunks = after_chunks;
+                    s.sessions = after_sessions;
+                    s.bytes = after_bytes;
+                } else {
+                    updated_shards.push(ShardState {
+                        name: archive,
+                        chunks: after_chunks,
+                        sessions: after_sessions,
+                        bytes: after_bytes,
+                        media_files: 0,
+                    });
+                }
+            }
+
+            handled_chats.extend(wave_handled);
+            reported_shared_shards.extend(wave_shared_reported);
+            total_chats_considered += wave_chats_considered;
+            total_chats_converted += wave_chats_converted;
+            total_skipped_empty += wave_skipped_empty;
+            total_unchanged += wave_unchanged;
+            total_made |= wave_made;
+            total_refused.extend(wave_refused);
+            total_problems.extend(wave_problems);
+            break 'placement (wave_more, updated_shards, open_for_new_shards, needs_index_repair);
+        };
+
+        if !wave_more {
+            break 'waves (updated_shards, open_for_new_shards, needs_index_repair);
         }
-    }
+    };
 
     // Repair missing/stale indexes on private shards that had unindexed
     // committed files from an interrupted run even when no new chats landed.
-    let repair_shards: Vec<String> = needs_index_repair
+    let repair_shards: Vec<String> = final_needs_index_repair
         .into_iter()
         .filter(|name| !written_shards.contains(name) && !rejected_shards.contains(name))
         .collect();
     if !repair_shards.is_empty() {
         let empty_spool = Spool::new(kinds.clone())?;
         for archive in repair_shards {
-            if let Some(row) = row_by_name.get(&archive) {
-                if !is_private_archive(c, row)? {
-                    rejected_shards.insert(archive.clone());
-                    problems.push(format!("{archive}: sharing changed before index repair; skipped"));
-                    continue;
-                }
+            if !is_private_archive_by_name(c, &archive)? {
+                rejected_shards.insert(archive.clone());
+                total_problems.push(format!("{archive}: sharing changed before index repair; skipped"));
+                continue;
             }
             super::write(c, &archive, &empty_spool)?;
         }
@@ -939,7 +1176,7 @@ fn run_with_hooks<F: FnMut(), G: FnMut()>(
     // Reconcile search indexes on existing private shards even when no files
     // changed, so a retry always repairs a previously failed search write.
     // Never reconcile shards that failed the pre-write privacy re-check.
-    let existing_to_sync: Vec<String> = updated_shards
+    let existing_to_sync: Vec<String> = final_shards
         .iter()
         .map(|s| s.name.clone())
         .filter(|name| !synced_shards.contains(name) && !rejected_shards.contains(name))
@@ -947,19 +1184,17 @@ fn run_with_hooks<F: FnMut(), G: FnMut()>(
     if !existing_to_sync.is_empty() {
         let empty_spool = Spool::new(kinds)?;
         for archive in existing_to_sync {
-            if let Some(row) = row_by_name.get(&archive) {
-                if !is_private_archive(c, row)? {
-                    problems.push(format!("{archive}: sharing changed before search sync; skipped"));
-                    continue;
-                }
+            if !is_private_archive_by_name(c, &archive)? {
+                total_problems.push(format!("{archive}: sharing changed before search sync; skipped"));
+                continue;
             }
             if primary_archive.is_empty() {
                 primary_archive = archive.clone();
             }
             let synced = search::sync(c, &archive, &empty_spool);
-            merged_search = merge_search(merged_search, synced, &archive, &mut problems);
+            merged_search = merge_search(merged_search, synced, &archive, &mut total_problems);
             if let Ok(after_chunks) = shard_chunks(c, &archive) {
-                if let Some(s) = updated_shards.iter_mut().find(|s| s.name == archive) {
+                if let Some(s) = final_shards.iter_mut().find(|s| s.name == archive) {
                     s.chunks = after_chunks;
                 }
             }
@@ -967,35 +1202,33 @@ fn run_with_hooks<F: FnMut(), G: FnMut()>(
     }
 
     if primary_archive.is_empty() {
-        let preview_choice = chat_rollup::pick_archive_shard(&open_for_new_shards, None, split_at);
+        let preview_choice = chat_rollup::pick_archive_shard(&final_open_for_new, None, split_at);
         primary_archive = match preview_choice {
             ShardChoice::Existing(name) => name,
             ShardChoice::CreateNew { .. } => {
-                let (label, _) = chat_rollup::next_shard_identity(updated_shards.len());
+                let (label, _) = chat_rollup::next_shard_identity(final_shards.len());
                 format!("(none; would create {label})")
             }
         };
     }
 
-    return Ok(RolledUp {
+    Ok(RolledUp {
         dry_run: false,
         idle_days,
         split_at,
-        chats_considered,
-        chats_converted,
-        skipped_empty,
+        chats_considered: total_chats_considered,
+        chats_converted: total_chats_converted,
+        skipped_empty: total_skipped_empty,
         archive: primary_archive,
-        made,
-        shards: updated_shards,
+        made: total_made,
+        shards: final_shards,
         added: total_added,
         updated: total_updated,
         unchanged: total_unchanged,
-        refused,
-        problems,
+        refused: total_refused,
+        problems: total_problems,
         search: merged_search,
-    });
-    }
-    unreachable!("placement loop always returns or bails on the final attempt")
+    })
 }
 
 pub fn print(r: &RolledUp) {
@@ -1053,9 +1286,11 @@ mod tests {
         fragments: Vec<Value>,
         chats: BTreeMap<String, Vec<Value>>,
         search_chunks: BTreeMap<String, u64>,
+        shared_shards: BTreeSet<String>,
         created_seq: usize,
         placement_version: i64,
-        placements: BTreeMap<String, String>,
+        placements: BTreeMap<String, PendingSessionPlacement>,
+        placement_posts: Vec<(usize, usize)>,
         in_flight_placement: bool,
         create_delay_ms: u64,
     }
@@ -1082,9 +1317,11 @@ mod tests {
                 fragments: Vec::new(),
                 chats: BTreeMap::new(),
                 search_chunks: BTreeMap::new(),
+                shared_shards: BTreeSet::new(),
                 created_seq: 0,
                 placement_version: 0,
                 placements: BTreeMap::new(),
+                placement_posts: Vec::new(),
                 in_flight_placement: false,
                 create_delay_ms: 0,
             }));
@@ -1141,6 +1378,17 @@ mod tests {
             }
             if bumped {
                 s.placement_version += 1;
+            }
+        }
+
+        fn share_archive(&self, name: &str) {
+            let mut s = self.state.lock().unwrap();
+            s.shared_shards.insert(name.to_string());
+            for f in &mut s.fragments {
+                if f["name"] == name {
+                    f["onlyYou"] = json!(false);
+                    f["sharing"] = json!({ "visibility": "members", "members": 2, "guests": 0 });
+                }
             }
         }
 
@@ -1258,6 +1506,22 @@ mod tests {
                 Ok(v) => v,
                 Err(e) => return Response::json(400, &json!({ "error": "invalid_request", "message": e.to_string() })),
             };
+            if ask.existing.is_empty() && ask.create.is_empty() {
+                return Response::json(400, &json!({ "error": "invalid_request", "message": "placement request must include at least one placement" }));
+            }
+            if ask.create.len() > limits::SESSION_PLACEMENT_CREATE_MAX {
+                return Response::json(
+                    400,
+                    &json!({ "error": "invalid_request", "message": format!("placement request may create at most {} archive shards at once", limits::SESSION_PLACEMENT_CREATE_MAX) }),
+                );
+            }
+            let total_keys = ask.existing.len() + ask.create.iter().map(|c| c.keys.len()).sum::<usize>();
+            if total_keys == 0 || total_keys > limits::SESSION_PLACEMENT_BATCH_MAX {
+                return Response::json(
+                    400,
+                    &json!({ "error": "invalid_request", "message": format!("placement request must name between 1 and {} conversation keys", limits::SESSION_PLACEMENT_BATCH_MAX) }),
+                );
+            }
             let delay_ms = {
                 let mut s = state.lock().unwrap();
                 if s.in_flight_placement {
@@ -1283,24 +1547,47 @@ mod tests {
                         return Response::json(409, &json!({ "error": "conflict", "message": "target shard not owned" }));
                     };
                     if let Some(prev) = s.placements.get(&e.key) {
-                        if prev != &e.shard {
-                            return Response::json(409, &json!({ "error": "conflict", "message": "conversation already placed on another shard" }));
+                        if prev.shard != e.shard {
+                            if e.replace_from.as_deref() != Some(prev.shard.as_str()) {
+                                return Response::json(409, &json!({ "error": "conflict", "message": "conversation already placed on another shard" }));
+                            }
+                            if !active {
+                                return Response::json(409, &json!({ "error": "conflict", "message": "target shard is archived" }));
+                            }
                         }
-                    } else if e.is_new && !active {
-                        return Response::json(409, &json!({ "error": "conflict", "message": "target shard is archived" }));
+                    } else {
+                        if e.replace_from.is_some() {
+                            return Response::json(409, &json!({ "error": "conflict", "message": "pending placement to move no longer exists" }));
+                        }
+                        if e.is_new && !active {
+                            return Response::json(409, &json!({ "error": "conflict", "message": "target shard is archived" }));
+                        }
                     }
                 }
                 for c in &ask.create {
-                    for k in &c.keys {
-                        if s.placements.contains_key(k) {
-                            return Response::json(409, &json!({ "error": "conflict", "message": "conversation already placed on a shard" }));
+                    for item in &c.keys {
+                        if let Some(prev) = s.placements.get(&item.key) {
+                            if item.replace_from.as_deref() != Some(prev.shard.as_str()) {
+                                return Response::json(409, &json!({ "error": "conflict", "message": "conversation already placed on a shard" }));
+                            }
+                        } else if item.replace_from.is_some() {
+                            return Response::json(409, &json!({ "error": "conflict", "message": "pending placement to move no longer exists" }));
                         }
                     }
                 }
                 if ask.create.is_empty() {
                     for e in &ask.existing {
-                        s.placements.insert(e.key.clone(), e.shard.clone());
+                        s.placements.insert(
+                            e.key.clone(),
+                            PendingSessionPlacement {
+                                shard: e.shard.clone(),
+                                bytes: e.bytes,
+                                chunks: e.chunks,
+                                files: e.files,
+                            },
+                        );
                     }
+                    s.placement_posts.push((0, total_keys));
                     s.placement_version += 1;
                     return Response::json(
                         200,
@@ -1315,6 +1602,7 @@ mod tests {
             }
             let mut s = state.lock().unwrap();
             let mut created = Vec::new();
+            let created_count = ask.create.len();
             for spec in ask.create {
                 s.created_seq += 1;
                 let suffix = format!("s{:03}", s.created_seq);
@@ -1331,14 +1619,31 @@ mod tests {
                     "archived": false
                 }));
                 s.search_chunks.insert(name.clone(), 0);
-                for k in spec.keys {
-                    s.placements.insert(k, name.clone());
+                for item in spec.keys {
+                    s.placements.insert(
+                        item.key,
+                        PendingSessionPlacement {
+                            shard: name.clone(),
+                            bytes: item.bytes,
+                            chunks: item.chunks,
+                            files: item.files,
+                        },
+                    );
                 }
                 created.push(json!({ "label": spec.label, "name": name }));
             }
             for e in ask.existing {
-                s.placements.insert(e.key, e.shard);
+                s.placements.insert(
+                    e.key,
+                    PendingSessionPlacement {
+                        shard: e.shard,
+                        bytes: e.bytes,
+                        chunks: e.chunks,
+                        files: e.files,
+                    },
+                );
             }
+            s.placement_posts.push((created_count, total_keys));
             s.placement_version += 1;
             s.in_flight_placement = false;
             return Response::json(
@@ -1351,10 +1656,16 @@ mod tests {
                 Ok(v) => v,
                 Err(e) => return Response::json(400, &json!({ "error": "invalid_request", "message": e.to_string() })),
             };
+            if ask.confirmed.len() > limits::SESSION_PLACEMENT_BATCH_MAX {
+                return Response::json(
+                    400,
+                    &json!({ "error": "invalid_request", "message": format!("confirmation request may name at most {} conversations", limits::SESSION_PLACEMENT_BATCH_MAX) }),
+                );
+            }
             let mut s = state.lock().unwrap();
             let mut cleared = 0u64;
             for item in ask.confirmed {
-                if s.placements.get(&item.key).is_some_and(|sh| sh == &item.shard) {
+                if s.placements.get(&item.key).is_some_and(|p| p.shard == item.shard) {
                     s.placements.remove(&item.key);
                     cleared += 1;
                 }
@@ -1384,19 +1695,26 @@ mod tests {
                     );
                 }
                 if req.method == "GET" && tail == "members" {
-                    return Response::json(
-                        200,
-                        &json!({
-                            "members": [{
-                                "principal": OWNER,
-                                "role": "owner",
-                                "addedBy": OWNER,
-                                "addedAt": 1_700_000_000_000i64,
-                                "kind": "person",
-                                "email": "maya@example.com"
-                            }]
-                        }),
-                    );
+                    let is_shared = state.lock().unwrap().shared_shards.contains(name);
+                    let mut members = vec![json!({
+                        "principal": OWNER,
+                        "role": "owner",
+                        "addedBy": OWNER,
+                        "addedAt": 1_700_000_000_000i64,
+                        "kind": "person",
+                        "email": "maya@example.com"
+                    })];
+                    if is_shared {
+                        members.push(json!({
+                            "principal": "npub1other",
+                            "role": "editor",
+                            "addedBy": OWNER,
+                            "addedAt": 1_700_000_000_001i64,
+                            "kind": "person",
+                            "email": "other@example.com"
+                        }));
+                    }
+                    return Response::json(200, &json!({ "members": members }));
                 }
                 if req.method == "GET" && tail == "invites" {
                     return Response::json(200, &json!({ "invites": [] }));
@@ -2069,5 +2387,294 @@ mod tests {
         assert_eq!(place_after.shards.len(), 1);
         assert_eq!(place_after.shards[0].name, shard1);
         assert!(place_after.shards[0].active);
+    }
+
+    /// Review Blocker 1 regression (mid-write byte ceiling overlap):
+    /// `shard1` has enough remaining capacity below `ARCHIVE_MAX_BYTES` for
+    /// EITHER `chat_a` OR `chat_b` individually, NOT both together.
+    /// Run 2 commits placement `B -> shard1` (reserving its byte/chunk/file
+    /// budget) and pauses BEFORE writing `B` to `CodeStorage`. While `B` is
+    /// still unmaterialized, Run 1 (`[A, B]`) runs end-to-end: it accounts for
+    /// `B`'s reserved bytes on `shard1`, routes `A -> new shard2` instead of
+    /// over-committing `shard1`, keeps `B -> shard1`, and writes both. Then
+    /// Run 2 finishes cleanly. Both chats must be archived exactly once with
+    /// zero skips, zero problems, and zero cross-shard duplicates.
+    #[test]
+    fn concurrent_rollup_mid_write_pending_bytes_prevents_byte_ceiling_skip() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", 1);
+
+        let chat_a = "bytes-mid-a--1111";
+        let chat_b = "bytes-mid-b--2222";
+        let payload_a = "A".repeat(4_000);
+        let payload_b = "B".repeat(4_000);
+        let rec_a = vec![chat_rec(1, 1_700_000_000_000, "person", &payload_a)];
+        let rec_b = vec![chat_rec(1, 1_700_000_010_000, "person", &payload_b)];
+        host.set_chat(chat_a, "Bytes Mid A", 1_700_000_000_000, rec_a);
+        host.set_chat(chat_b, "Bytes Mid B", 1_700_000_010_000, rec_b);
+
+        // Compute exact serialized byte size of chat_a and chat_b so shard1
+        // has room for either individually (~6 KiB free), never both (~9 KiB).
+        let sess_a = chat_rollup::chat_to_session(
+            chat_a,
+            Some("Bytes Mid A"),
+            &[ChatRecord { seq: 1, at: 1_700_000_000_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": payload_a }) }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let sess_b = chat_rollup::chat_to_session(
+            chat_b,
+            Some("Bytes Mid B"),
+            &[ChatRecord { seq: 1, at: 1_700_000_010_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": payload_b }) }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let bytes_a = sess_a.filed().unwrap().0.bytes;
+        let bytes_b = sess_b.filed().unwrap().0.bytes;
+        let room = bytes_a.max(bytes_b) + 1_000;
+        assert!(room < bytes_a + bytes_b, "room ({room}) must fit one chat ({bytes_a}/{bytes_b}), not both");
+        // Seed 1 existing session whose `bytes + media` leaves exactly `room` bytes free.
+        let dummy_len = b"{}".len() as u64;
+        seed_indexed_sessions(&host.cs, shard1, 1, session::ARCHIVE_MAX_BYTES - room - dummy_len);
+
+        let run1_client = host.client();
+        let run2_client = host.agent_client();
+        let mut ran_run1 = false;
+        let mut r1_result: Option<RolledUp> = None;
+
+        let r2 = run_with_hooks(
+            &run2_client,
+            0,
+            vec![chat_b.into()],
+            chat_rollup::CHUNKS_SPLIT_DEFAULT,
+            false,
+            &mut || {},
+            &mut || {
+                if !ran_run1 {
+                    ran_run1 = true;
+                    let r1 = run(&run1_client, 0, vec![chat_a.into(), chat_b.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+                        .expect("overlapping run succeeds while B write is pending");
+                    r1_result = Some(r1);
+                }
+            },
+        )
+        .expect("paused run finishes cleanly via CAS");
+
+        let r1 = r1_result.expect("run1 executed while run2 write was pending");
+        assert!(r1.problems.is_empty(), "r1 problems: {:?}", r1.problems);
+        assert!(r2.problems.is_empty(), "r2 problems: {:?}", r2.problems);
+        assert!(r1.made, "run1 must create shard2 for chat A because B's pending bytes fill shard1");
+        assert!(!r2.made);
+
+        let shards = host.owned_session_shards();
+        assert_eq!(shards.len(), 2, "must have shard1 + exactly one shard2, got {:?}", shards);
+        let shard2 = shards.iter().find(|s| s.as_str() != shard1).expect("shard2 exists");
+
+        let path_a = session::session_path(&session::key(chat_rollup::ORIGIN, chat_a).unwrap());
+        let path_b = session::session_path(&session::key(chat_rollup::ORIGIN, chat_b).unwrap());
+        let holders_a: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path_a).is_some()).collect();
+        let holders_b: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path_b).is_some()).collect();
+        assert_eq!(holders_a, vec![shard2], "chat A must live once on shard2, got {:?}", holders_a);
+        assert_eq!(holders_b, vec![&shard1.to_string()], "chat B must live once on shard1, got {:?}", holders_b);
+        assert!(host.state.lock().unwrap().placements.is_empty(), "all pending placements must be confirmed and cleared");
+    }
+
+    /// Review Blocker 1 (belt + suspenders): if an unmaterialized pending
+    /// placement is pinned to a shard that later fills past `ARCHIVE_MAX_BYTES`
+    /// (e.g. an external write or legacy zero-byte reservation), retry safely
+    /// moves the unwritten reservation via `replace_from` onto a fresh shard
+    /// instead of skipping the conversation forever.
+    #[test]
+    fn unmaterialized_pending_placement_moves_safely_when_pinned_shard_exceeds_byte_limit() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", 1);
+        seed_indexed_sessions(&host.cs, shard1, 1, session::ARCHIVE_MAX_BYTES - 100);
+
+        let chat = "stuck-pending--3333";
+        host.set_chat(
+            chat,
+            "Stuck pending chat",
+            1_700_000_000_000,
+            vec![chat_rec(1, 1_700_000_000_000, "person", "Well over 100 bytes so it cannot fit on full shard1")],
+        );
+        let key = session::key(chat_rollup::ORIGIN, chat).unwrap();
+        // Inject an unmaterialized pending placement pinning `chat` to full `shard1`.
+        host.state.lock().unwrap().placements.insert(
+            key.clone(),
+            PendingSessionPlacement { shard: shard1.into(), bytes: 0, chunks: 0, files: 0 },
+        );
+
+        let res = run(&host.client(), 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+            .expect("rollup safely moves unmaterialized pending placement to fresh shard");
+        assert!(res.made, "must create fresh shard2 for moved reservation");
+        assert_eq!(res.added, 1);
+        assert!(res.problems.is_empty(), "must not skip chat: {:?}", res.problems);
+        assert_ne!(res.archive, shard1);
+        let path = session::session_path(&key);
+        assert!(host.cs.file_at(shard1, "main", &path).is_none(), "full shard1 must not receive file");
+        assert!(host.cs.file_at(&res.archive, "main", &path).is_some(), "fresh shard2 must hold moved chat");
+        assert!(host.state.lock().unwrap().placements.is_empty(), "moved placement must be confirmed and cleared");
+    }
+
+    /// Review Blocker 2 regression: 17 quiet, nonempty chats with zero existing
+    /// archives and `--split-at 1` must create 17 shards cleanly across bounded
+    /// placement waves (`<= 16` creates per POST), reloading state between waves,
+    /// and land + confirm the 17th chat without server rejection.
+    #[test]
+    fn rollup_batches_seventeen_shard_creations_across_placement_waves() {
+        let host = MockHost::start();
+        let mut chat_names = Vec::new();
+        for i in 1..=17usize {
+            let name = format!("quiet-{i:02}--{:04}", 1000 + i);
+            host.set_chat(
+                &name,
+                &format!("Quiet chat {i}"),
+                1_700_000_000_000 + (i as i64) * 1_000,
+                vec![chat_rec(1, 1_700_000_000_000 + (i as i64) * 1_000, "person", &format!("Unique message for chat {i}"))],
+            );
+            chat_names.push(name);
+        }
+
+        let res = run(&host.client(), 0, Vec::new(), 1, false).expect("17-shard rollup succeeds across waves");
+        assert!(res.made);
+        assert_eq!(res.chats_considered, 17);
+        assert_eq!(res.chats_converted, 17);
+        assert_eq!(res.added, 17);
+        assert!(res.problems.is_empty(), "no problems expected: {:?}", res.problems);
+
+        let shards = host.owned_session_shards();
+        assert_eq!(shards.len(), 17, "must create all 17 shards, got {}", shards.len());
+        let posts = host.state.lock().unwrap().placement_posts.clone();
+        assert_eq!(posts, vec![(16, 16), (1, 1)], "must split into 16+1 shard-creation POST waves, got {:?}", posts);
+        assert!(host.state.lock().unwrap().placements.is_empty(), "all 17 pending placements must be confirmed");
+
+        // Verify every single chat, including the 17th, landed on exactly one shard.
+        for name in &chat_names {
+            let path = session::session_path(&session::key(chat_rollup::ORIGIN, name).unwrap());
+            let holders: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path).is_some()).collect();
+            assert_eq!(holders.len(), 1, "chat {name} must land on exactly one shard, got {:?}", holders);
+        }
+    }
+
+    /// Review Blocker 2 regression (key batch limit): explicit `--chat` selections
+    /// exceeding the per-POST key limit must commit in bounded waves, reloading
+    /// placement state between waves, and never send a POST exceeding server caps.
+    #[test]
+    fn rollup_batches_explicit_chat_keys_across_waves_and_reloads_state() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", 0);
+
+        let mut chat_names = Vec::new();
+        for i in 1..=7usize {
+            let name = format!("keywave-{i:02}--{:04}", 2000 + i);
+            host.set_chat(
+                &name,
+                &format!("Key wave {i}"),
+                1_700_000_000_000 + (i as i64) * 1_000,
+                vec![chat_rec(1, 1_700_000_000_000 + (i as i64) * 1_000, "person", &format!("Key wave body {i}"))],
+            );
+            chat_names.push(name);
+        }
+
+        let mut noop1 = || {};
+        let mut noop2 = || {};
+        let res = run_with_options(
+            &host.client(),
+            0,
+            chat_names.clone(),
+            chat_rollup::CHUNKS_SPLIT_DEFAULT,
+            false,
+            PlacementLimits { create_max: limits::SESSION_PLACEMENT_CREATE_MAX, batch_max: 3 },
+            RollupHooks { before_commit: &mut noop1, after_commit: &mut noop2 },
+        )
+        .expect("wave-batched key rollup succeeds");
+        assert!(!res.made);
+        assert_eq!(res.chats_considered, 7);
+        assert_eq!(res.chats_converted, 7);
+        assert_eq!(res.added, 7);
+        assert!(res.problems.is_empty(), "{:?}", res.problems);
+
+        let posts = host.state.lock().unwrap().placement_posts.clone();
+        assert_eq!(posts, vec![(0, 3), (0, 3), (0, 1)], "must batch keys 3+3+1 across waves, got {:?}", posts);
+        assert!(host.state.lock().unwrap().placements.is_empty(), "all pending placements confirmed");
+        for name in &chat_names {
+            let path = session::session_path(&session::key(chat_rollup::ORIGIN, name).unwrap());
+            assert!(host.cs.file_at(shard1, "main", &path).is_some(), "chat {name} must land in {shard1}");
+        }
+    }
+
+    /// Review Blocker 3 regression: if the owner shares a NEWLY CREATED archive
+    /// shard between `POST /api/sessions/placement` and `super::write`, the
+    /// live pre-write privacy check must abort before writing so ZERO
+    /// conversation files land in the shared shard. A subsequent retry then
+    /// safely moves the unwritten pending placement onto a fresh private shard.
+    #[test]
+    fn newly_created_shard_shared_between_placement_and_write_receives_no_files() {
+        let host = MockHost::start();
+        let chat = "private-secret--9001";
+        host.set_chat(
+            chat,
+            "Strictly private chat",
+            1_700_000_000_000,
+            vec![chat_rec(1, 1_700_000_000_000, "person", "Top-secret message that must never land in a shared shard")],
+        );
+
+        let key = session::key(chat_rollup::ORIGIN, chat).unwrap();
+        let path = session::session_path(&key);
+        let mut shared_shard_name = String::new();
+
+        let r1 = run_with_hooks(
+            &host.client(),
+            0,
+            vec![chat.into()],
+            chat_rollup::CHUNKS_SPLIT_DEFAULT,
+            false,
+            &mut || {},
+            &mut || {
+                // Simulate the owner sharing the brand-new shard right after
+                // placement creates it and before `super::write` executes.
+                let shards = host.owned_session_shards();
+                assert_eq!(shards.len(), 1, "placement must have created the new shard");
+                shared_shard_name = shards[0].clone();
+                host.share_archive(&shared_shard_name);
+            },
+        )
+        .expect("rollup completes without panicking when new shard is shared");
+
+        assert!(!shared_shard_name.is_empty());
+        assert_eq!(r1.added, 0, "must not write to newly created shard after it was shared");
+        assert!(
+            r1.problems.iter().any(|p| p.contains(&shared_shard_name) && p.contains("sharing changed before write")),
+            "expected pre-write sharing-changed problem, got {:?}",
+            r1.problems
+        );
+        assert!(
+            host.cs.file_at(&shared_shard_name, "main", &path).is_none(),
+            "ZERO conversation files may land in the newly shared shard"
+        );
+        assert!(
+            host.cs.file_at(&shared_shard_name, "main", &session::index_path(&Kind::Chat)).is_none(),
+            "no chat index may land in the newly shared shard"
+        );
+
+        // Retrying roll-up now sees the unmaterialized pending placement on the
+        // shared shard, safely moves it to a fresh private shard, and archives it.
+        let r2 = run(&host.client(), 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+            .expect("retry moves unwritten reservation off shared shard");
+        assert!(r2.made);
+        assert_eq!(r2.added, 1);
+        assert_ne!(r2.archive, shared_shard_name);
+        assert!(
+            host.cs.file_at(&shared_shard_name, "main", &path).is_none(),
+            "shared shard must still hold zero conversation files after retry"
+        );
+        assert!(
+            host.cs.file_at(&r2.archive, "main", &path).is_some(),
+            "fresh private shard must hold the conversation after retry"
+        );
+        assert!(host.state.lock().unwrap().placements.is_empty(), "pending placement cleared after retry commit");
     }
 }

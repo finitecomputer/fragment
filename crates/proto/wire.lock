@@ -115,6 +115,12 @@ bound OpDecl.input default null
 bound PageError.source default null
 bound PageReport.at range i64
 bound PageReport.dropped range u32
+bound PendingSessionPlacement.bytes default 0
+bound PendingSessionPlacement.bytes range u64
+bound PendingSessionPlacement.chunks default 0
+bound PendingSessionPlacement.chunks range u64
+bound PendingSessionPlacement.files default 0
+bound PendingSessionPlacement.files range u64
 bound Place.basic default null
 bound Place.format default null
 bound Place.header default null
@@ -152,6 +158,20 @@ bound Secret.revision default null
 bound Secret.setAt range i64
 bound SecretAsk.expiresAt range i64
 bound Seen.unread range u32
+bound SessionCreatePlacement.bytes default 0
+bound SessionCreatePlacement.bytes range u64
+bound SessionCreatePlacement.chunks default 0
+bound SessionCreatePlacement.chunks range u64
+bound SessionCreatePlacement.files default 0
+bound SessionCreatePlacement.files range u64
+bound SessionCreatePlacement.replaceFrom default null
+bound SessionExistingPlacement.bytes default 0
+bound SessionExistingPlacement.bytes range u64
+bound SessionExistingPlacement.chunks default 0
+bound SessionExistingPlacement.chunks range u64
+bound SessionExistingPlacement.files default 0
+bound SessionExistingPlacement.files range u64
+bound SessionExistingPlacement.replaceFrom default null
 bound SessionPlacementApplied.version range i64
 bound SessionPlacementConfirmed.cleared range u64
 bound SessionPlacementRequest.ifVersion range i64
@@ -466,6 +486,10 @@ field PageReport.at required integer
 field PageReport.dropped required integer
 field PageReport.errors required array<PageError>
 field PageReport.live required string
+field PendingSessionPlacement.bytes required integer
+field PendingSessionPlacement.chunks required integer
+field PendingSessionPlacement.files required integer
+field PendingSessionPlacement.shard required string
 field Pinned.name required string
 field Pinned.pinned required boolean
 field Pins.live required string|null
@@ -550,11 +574,20 @@ field Seen.name required string
 field Seen.unread required integer
 field SessionArchiveShard.active required boolean
 field SessionArchiveShard.name required string
-field SessionCreateShard.keys required array<string>
+field SessionCreatePlacement.bytes optional integer
+field SessionCreatePlacement.chunks optional integer
+field SessionCreatePlacement.files optional integer
+field SessionCreatePlacement.key required string
+field SessionCreatePlacement.replaceFrom optional string|null
+field SessionCreateShard.keys required array<SessionCreatePlacement>
 field SessionCreateShard.label required string
 field SessionCreateShard.title required string
+field SessionExistingPlacement.bytes optional integer
+field SessionExistingPlacement.chunks optional integer
+field SessionExistingPlacement.files optional integer
 field SessionExistingPlacement.isNew required boolean
 field SessionExistingPlacement.key required string
+field SessionExistingPlacement.replaceFrom optional string|null
 field SessionExistingPlacement.shard required string
 field SessionPlacementApplied.created required array<CreatedSessionShard>
 field SessionPlacementApplied.version required integer
@@ -563,7 +596,7 @@ field SessionPlacementConfirmed.cleared required integer
 field SessionPlacementRequest.create required array<SessionCreateShard>
 field SessionPlacementRequest.existing required array<SessionExistingPlacement>
 field SessionPlacementRequest.ifVersion required integer
-field SessionPlacementState.placements required map<string>
+field SessionPlacementState.placements required map<PendingSessionPlacement>
 field SessionPlacementState.shards required array<SessionArchiveShard>
 field SessionPlacementState.version required integer
 field SetArchived.archived required boolean
@@ -1059,6 +1092,7 @@ type OpKind out enum
 type PageError out object
 type PageErrorKind out enum
 type PageReport out object
+type PendingSessionPlacement out object
 type Phase both enum
 type Pinned out object
 type Pins out object
@@ -1088,6 +1122,7 @@ type SecretList out object
 type SecretRemoved out object
 type Seen out object
 type SessionArchiveShard out object
+type SessionCreatePlacement in object closed
 type SessionCreateShard in object closed
 type SessionExistingPlacement in object closed
 type SessionPlacementApplied out object

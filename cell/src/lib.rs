@@ -739,11 +739,6 @@ fn proven_key(proof: &str, req: &Request, url: &Url, signer_key: &str) -> CellRe
 
 pub(crate) use json_response::{json_answer, json_passed};
 
-/// Maximum placements or confirmations accepted in a single `/api/sessions/placement*` call.
-const SESSION_PLACEMENT_BATCH_MAX: usize = 1024;
-/// Maximum new `sessions` archive shards created in a single `POST /api/sessions/placement` call.
-const SESSION_PLACEMENT_CREATE_MAX: usize = 16;
-
 /// Resolves the owner whose Session Archive placement is addressed by
 /// `/api/sessions/placement*`. Only the owner themselves or their own agent
 /// acting explicitly `for=<owner>` (and at editor role or above for mutations)
@@ -787,12 +782,12 @@ async fn sessions_placement_commit(
     if ask.existing.is_empty() && ask.create.is_empty() {
         return Err(CellError::invalid("placement request must include at least one existing or created shard placement"));
     }
-    if ask.create.len() > SESSION_PLACEMENT_CREATE_MAX {
-        return Err(CellError::invalid(format!("placement request may create at most {SESSION_PLACEMENT_CREATE_MAX} archive shards at once")));
+    if ask.create.len() > limits::SESSION_PLACEMENT_CREATE_MAX {
+        return Err(CellError::invalid(format!("placement request may create at most {} archive shards at once", limits::SESSION_PLACEMENT_CREATE_MAX)));
     }
     let total_keys = ask.existing.len() + ask.create.iter().map(|c| c.keys.len()).sum::<usize>();
-    if total_keys == 0 || total_keys > SESSION_PLACEMENT_BATCH_MAX {
-        return Err(CellError::invalid(format!("placement request must name between 1 and {SESSION_PLACEMENT_BATCH_MAX} conversation keys")));
+    if total_keys == 0 || total_keys > limits::SESSION_PLACEMENT_BATCH_MAX {
+        return Err(CellError::invalid(format!("placement request must name between 1 and {} conversation keys", limits::SESSION_PLACEMENT_BATCH_MAX)));
     }
     let mut seen_keys = std::collections::HashSet::with_capacity(total_keys);
     for e in &ask.existing {
@@ -802,11 +797,19 @@ async fn sessions_placement_commit(
         if !valid_fragment_name(&e.shard) {
             return Err(CellError::invalid(format!("{:?} is not a fragment's name (<label>--<suffix>)", e.shard)));
         }
+        if let Some(from) = &e.replace_from {
+            if !valid_fragment_name(from) {
+                return Err(CellError::invalid(format!("{from:?} is not a fragment's name (<label>--<suffix>)")));
+            }
+        }
+        if i64::try_from(e.bytes).is_err() || i64::try_from(e.chunks).is_err() || i64::try_from(e.files).is_err() {
+            return Err(CellError::invalid(format!("placement budget for {:?} exceeds supported integer range", e.key)));
+        }
         if !seen_keys.insert(e.key.as_str()) {
             return Err(CellError::invalid(format!("duplicate session key {:?} in placement request", e.key)));
         }
     }
-    let mut create_keys = Vec::new();
+    let mut create_items = Vec::new();
     for c in &ask.create {
         if c.keys.is_empty() {
             return Err(CellError::invalid("each new archive shard in a placement request must name at least one conversation key"));
@@ -820,14 +823,22 @@ async fn sessions_placement_commit(
         if c.title.trim().is_empty() || c.title.chars().count() > limits::TITLE_MAX_CHARS {
             return Err(CellError::invalid(format!("a title is 1 to {} characters", limits::TITLE_MAX_CHARS)));
         }
-        for k in &c.keys {
-            if !fragment_core::session::valid_key(k) {
-                return Err(CellError::invalid(format!("{k:?} is not a valid session archive key")));
+        for item in &c.keys {
+            if !fragment_core::session::valid_key(&item.key) {
+                return Err(CellError::invalid(format!("{:?} is not a valid session archive key", item.key)));
             }
-            if !seen_keys.insert(k.as_str()) {
-                return Err(CellError::invalid(format!("duplicate session key {k:?} in placement request")));
+            if let Some(from) = &item.replace_from {
+                if !valid_fragment_name(from) {
+                    return Err(CellError::invalid(format!("{from:?} is not a fragment's name (<label>--<suffix>)")));
+                }
             }
-            create_keys.push(k.clone());
+            if i64::try_from(item.bytes).is_err() || i64::try_from(item.chunks).is_err() || i64::try_from(item.files).is_err() {
+                return Err(CellError::invalid(format!("placement budget for {:?} exceeds supported integer range", item.key)));
+            }
+            if !seen_keys.insert(item.key.as_str()) {
+                return Err(CellError::invalid(format!("duplicate session key {:?} in placement request", item.key)));
+            }
+            create_items.push(item.clone());
         }
     }
     if !ask.create.is_empty() {
@@ -840,7 +851,7 @@ async fn sessions_placement_commit(
         &principal::calls::ClaimSessionPlacement {
             if_version: ask.if_version,
             existing: ask.existing.clone(),
-            create_keys,
+            create_items,
             token: token.clone(),
         },
     )
@@ -850,7 +861,7 @@ async fn sessions_placement_commit(
             json_answer(&fragment_proto::SessionPlacementApplied { version, created: vec![] })
         }
         principal::calls::ClaimSessionPlacementAnswer::CreateReserved => {
-            let mut created_pairs: Vec<(String, Vec<String>)> = Vec::with_capacity(ask.create.len());
+            let mut created_pairs: Vec<(String, Vec<fragment_proto::SessionCreatePlacement>)> = Vec::with_capacity(ask.create.len());
             let mut created_summary: Vec<fragment_proto::CreatedSessionShard> = Vec::with_capacity(ask.create.len());
             let made: CellResult<()> = async {
                 for spec in ask.create {
@@ -1696,8 +1707,8 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             let ask: fragment_proto::SessionPlacementConfirm = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
             let principal = signer_for(env, &req, &url, &body).await?;
             let owner = session_placement_owner(&principal, true)?;
-            if ask.confirmed.len() > SESSION_PLACEMENT_BATCH_MAX {
-                return Err(CellError::invalid(format!("confirmation request may name at most {SESSION_PLACEMENT_BATCH_MAX} conversations")));
+            if ask.confirmed.len() > limits::SESSION_PLACEMENT_BATCH_MAX {
+                return Err(CellError::invalid(format!("confirmation request may name at most {} conversations", limits::SESSION_PLACEMENT_BATCH_MAX)));
             }
             for item in &ask.confirmed {
                 if !fragment_core::session::valid_key(&item.key) {

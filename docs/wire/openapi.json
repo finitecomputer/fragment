@@ -2642,6 +2642,40 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "PendingSessionPlacement": {
+        "description": "One pending session archive placement reserved in the owner's `Principal` DO.\nTracks both the agreed destination shard and the reserved capacity budget\n(`bytes`, `chunks`, `files`) so overlapping roll-up runs account for\nunmaterialized writes against `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`,\n`CHUNKS_SPLIT`, `CHUNKS_MAX`, and `FILES_MAX`.",
+        "properties": {
+          "bytes": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "chunks": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shard": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "shard",
+          "bytes",
+          "chunks",
+          "files"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "Phase": {
         "description": "Which phase a stage is of: one the person asked for (`p1`), or one we\nmade at the cutoff for someone who never answered (`p2`).",
         "enum": [
@@ -3453,13 +3487,56 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "SessionCreatePlacement": {
+        "additionalProperties": false,
+        "description": "One conversation routed to a newly created Session Archive shard.",
+        "properties": {
+          "bytes": {
+            "default": 0,
+            "description": "Reserved serialized + media byte budget for this conversation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "chunks": {
+            "default": 0,
+            "description": "Reserved estimated search chunk count for this conversation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "default": 0,
+            "description": "Reserved total file count for this conversation (1 session file + media files).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "replaceFrom": {
+            "default": null,
+            "description": "When safely moving an unmaterialized pending reservation whose previous\nshard can no longer accept it, names the expected currently-placed shard.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "SessionCreateShard": {
         "additionalProperties": false,
-        "description": "One new owned Session Archive shard to create atomically with its placed keys.",
+        "description": "One new owned Session Archive shard to create atomically with its placed conversations.",
         "properties": {
           "keys": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/SessionCreatePlacement"
             },
             "type": "array"
           },
@@ -3482,12 +3559,41 @@
         "additionalProperties": false,
         "description": "One conversation routed to an existing owned Session Archive shard.",
         "properties": {
+          "bytes": {
+            "default": 0,
+            "description": "Reserved serialized + media byte budget for this conversation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "chunks": {
+            "default": 0,
+            "description": "Reserved estimated search chunk count for this conversation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "default": 0,
+            "description": "Reserved total file count for this conversation (1 session file + media files).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "isNew": {
             "description": "`true` when placing a new conversation not already stored on `shard`\n(requires `shard` to be active / unarchived); `false` for in-place\nupdates or already-placed conversations.",
             "type": "boolean"
           },
           "key": {
             "type": "string"
+          },
+          "replaceFrom": {
+            "default": null,
+            "description": "When safely moving an unmaterialized pending reservation whose previous\nshard can no longer accept it (capacity exceeded or shard shared), names\nthe expected currently-placed shard so the move is compare-and-swapped.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "shard": {
             "type": "string"
@@ -3588,9 +3694,9 @@
         "properties": {
           "placements": {
             "additionalProperties": {
-              "type": "string"
+              "$ref": "#/components/schemas/PendingSessionPlacement"
             },
-            "description": "Agreed pending `(session_key -> shard_name)` destinations for in-flight roll-ups.",
+            "description": "Agreed pending `(session_key -> pending reservation)` destinations for in-flight roll-ups.",
             "type": "object"
           },
           "shards": {
@@ -9640,6 +9746,10 @@
     {
       "description": "A signer's list of the fragments they hold a role on, and their own view of each.",
       "name": "fragments"
+    },
+    {
+      "description": "Personal Session Archive roll-up placement: owned shard eligibility, atomic destination agreement, and write confirmation.",
+      "name": "sessions"
     },
     {
       "description": "What the platform tells a person, each in its own words, with what they may do about it.",

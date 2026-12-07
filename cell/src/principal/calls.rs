@@ -8,7 +8,9 @@
 //! `principal::watch`.
 
 use fragment_proto::export::{ExportStatus, ExportView};
-use fragment_proto::{ConfirmedSessionPlacement, FragmentKind, FragmentList, ListedRecord, Role, SearchAnswer, Seen, SessionExistingPlacement, SessionPlacementState, Sharing};
+use fragment_proto::{
+    ConfirmedSessionPlacement, FragmentKind, FragmentList, ListedRecord, Role, SearchAnswer, Seen, SessionCreatePlacement, SessionExistingPlacement, SessionPlacementState, Sharing,
+};
 use serde::{Deserialize, Serialize};
 
 /// A call to a list (`routed::Call`): `PATH` names its route, the
@@ -199,7 +201,7 @@ impl Call for GetSessionPlacement {
 pub(crate) struct ClaimSessionPlacement {
     pub if_version: i64,
     pub existing: Vec<SessionExistingPlacement>,
-    pub create_keys: Vec<String>,
+    pub create_items: Vec<SessionCreatePlacement>,
     pub token: String,
 }
 
@@ -221,7 +223,7 @@ impl Call for ClaimSessionPlacement {
 pub(crate) struct CommitSessionPlacement {
     pub token: String,
     pub existing: Vec<SessionExistingPlacement>,
-    pub created: Vec<(String, Vec<String>)>,
+    pub created: Vec<(String, Vec<SessionCreatePlacement>)>,
 }
 
 impl Call for CommitSessionPlacement {

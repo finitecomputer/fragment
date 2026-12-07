@@ -88,7 +88,8 @@ use std::collections::BTreeMap;
 use fragment_core::npub;
 use fragment_core::search::{self, Query};
 use fragment_proto::{
-    limits, valid_channel_name, ErrorCode, FragmentKind, FragmentList, ListedFragment, ListedRecord, MessageHit, Role, SearchAnswer, Seen, SessionArchiveShard, SessionPlacementState, Sharing,
+    limits, valid_channel_name, ErrorCode, FragmentKind, FragmentList, ListedFragment, ListedRecord, MessageHit, PendingSessionPlacement, Role, SearchAnswer, Seen, SessionArchiveShard,
+    SessionCreatePlacement, SessionExistingPlacement, SessionPlacementState, Sharing,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -627,15 +628,23 @@ impl PrincipalCell {
         Ok(owned)
     }
 
-    fn stored_session_placements(&self) -> CellResult<BTreeMap<String, String>> {
+    fn stored_session_placements(&self) -> CellResult<BTreeMap<String, PendingSessionPlacement>> {
         let rows = self.rows(
-            "SELECT key, shard FROM session_placements ORDER BY key LIMIT ?",
+            "SELECT key, shard, bytes, chunks, files FROM session_placements ORDER BY key LIMIT ?",
             vec![SqlStorageValue::Integer(SESSION_PLACEMENTS_MAX as i64)],
         )?;
         let mut out = BTreeMap::new();
         for r in rows {
             if let (Some(key), Some(shard)) = (r["key"].as_str(), r["shard"].as_str()) {
-                out.insert(key.to_string(), shard.to_string());
+                out.insert(
+                    key.to_string(),
+                    PendingSessionPlacement {
+                        shard: shard.to_string(),
+                        bytes: u64::try_from(r["bytes"].as_i64().unwrap_or(0).max(0)).unwrap_or(0),
+                        chunks: u64::try_from(r["chunks"].as_i64().unwrap_or(0).max(0)).unwrap_or(0),
+                        files: u64::try_from(r["files"].as_i64().unwrap_or(0).max(0)).unwrap_or(0),
+                    },
+                );
             }
         }
         Ok(out)
@@ -646,10 +655,10 @@ impl PrincipalCell {
         let version = self.placement_version()?;
         let owned = self.owned_session_shards(now)?;
         let shards: Vec<SessionArchiveShard> = owned.iter().map(|(name, &active)| SessionArchiveShard { name: name.clone(), active }).collect();
-        let placements: BTreeMap<String, String> = self
+        let placements: BTreeMap<String, PendingSessionPlacement> = self
             .stored_session_placements()?
             .into_iter()
-            .filter(|(_, shard)| owned.contains_key(shard))
+            .filter(|(_, p)| owned.contains_key(&p.shard))
             .collect();
         assert!(placements.len() <= SESSION_PLACEMENTS_MAX, "session placements stay within bound");
         Ok(SessionPlacementState { version, shards, placements })
@@ -657,9 +666,9 @@ impl PrincipalCell {
 
     fn validate_session_placements(
         owned: &BTreeMap<String, bool>,
-        placed: &BTreeMap<String, String>,
-        existing: &[fragment_proto::SessionExistingPlacement],
-        create_keys: &[String],
+        placed: &BTreeMap<String, PendingSessionPlacement>,
+        existing: &[SessionExistingPlacement],
+        create_items: &[SessionCreatePlacement],
     ) -> CellResult<()> {
         for e in existing {
             let Some(&active) = owned.get(&e.shard) else {
@@ -669,27 +678,69 @@ impl PrincipalCell {
                 ));
             };
             if let Some(prev) = placed.get(&e.key) {
-                if prev != &e.shard {
+                if prev.shard != e.shard {
+                    if e.replace_from.as_deref() != Some(prev.shard.as_str()) {
+                        return Err(CellError::new(
+                            ErrorCode::Conflict,
+                            "conversation is already placed on another session archive shard; reload and retry",
+                        ));
+                    }
+                    if !active {
+                        return Err(CellError::new(
+                            ErrorCode::Conflict,
+                            "target session archive shard is archived; reload and retry",
+                        ));
+                    }
+                }
+            } else {
+                if e.replace_from.is_some() {
                     return Err(CellError::new(
                         ErrorCode::Conflict,
-                        "conversation is already placed on another session archive shard; reload and retry",
+                        "pending placement to move no longer exists; reload and retry",
                     ));
                 }
-            } else if e.is_new && !active {
+                if e.is_new && !active {
+                    return Err(CellError::new(
+                        ErrorCode::Conflict,
+                        "target session archive shard is archived; reload and retry",
+                    ));
+                }
+            }
+        }
+        for c in create_items {
+            if let Some(prev) = placed.get(&c.key) {
+                if c.replace_from.as_deref() != Some(prev.shard.as_str()) {
+                    return Err(CellError::new(
+                        ErrorCode::Conflict,
+                        "conversation is already placed on a session archive shard; reload and retry",
+                    ));
+                }
+            } else if c.replace_from.is_some() {
                 return Err(CellError::new(
                     ErrorCode::Conflict,
-                    "target session archive shard is archived; reload and retry",
+                    "pending placement to move no longer exists; reload and retry",
                 ));
             }
         }
-        for k in create_keys {
-            if placed.contains_key(k) {
-                return Err(CellError::new(
-                    ErrorCode::Conflict,
-                    "conversation is already placed on a session archive shard; reload and retry",
-                ));
-            }
-        }
+        Ok(())
+    }
+
+    fn upsert_session_placement(&self, key: &str, shard: &str, bytes: u64, chunks: u64, files: u64, now: i64) -> CellResult<()> {
+        let bytes_i64 = i64::try_from(bytes).unwrap_or(i64::MAX);
+        let chunks_i64 = i64::try_from(chunks).unwrap_or(i64::MAX);
+        let files_i64 = i64::try_from(files).unwrap_or(i64::MAX);
+        self.rows(
+            "INSERT INTO session_placements (key, shard, bytes, chunks, files, at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (key) DO UPDATE SET shard = excluded.shard, bytes = excluded.bytes, chunks = excluded.chunks, files = excluded.files, at = excluded.at",
+            vec![
+                key.into(),
+                shard.into(),
+                SqlStorageValue::Integer(bytes_i64),
+                SqlStorageValue::Integer(chunks_i64),
+                SqlStorageValue::Integer(files_i64),
+                SqlStorageValue::Integer(now),
+            ],
+        )?;
         Ok(())
     }
 
@@ -716,9 +767,10 @@ impl PrincipalCell {
         }
         let owned = self.owned_session_shards(now)?;
         let placed = self.stored_session_placements()?;
-        Self::validate_session_placements(&owned, &placed, &req.existing, &req.create_keys)?;
+        Self::validate_session_placements(&owned, &placed, &req.existing, &req.create_items)?;
 
-        let new_keys = req.existing.iter().filter(|e| !placed.contains_key(&e.key)).count() + req.create_keys.len();
+        let new_keys = req.existing.iter().filter(|e| !placed.contains_key(&e.key)).count()
+            + req.create_items.iter().filter(|c| !placed.contains_key(&c.key)).count();
         if placed.len() + new_keys > SESSION_PLACEMENTS_MAX {
             self.rows(
                 "DELETE FROM session_placements WHERE at < ?",
@@ -733,12 +785,9 @@ impl PrincipalCell {
             }
         }
 
-        if req.create_keys.is_empty() {
+        if req.create_items.is_empty() {
             for e in &req.existing {
-                self.rows(
-                    "INSERT INTO session_placements (key, shard, at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET at = excluded.at WHERE shard = excluded.shard",
-                    vec![e.key.as_str().into(), e.shard.as_str().into(), SqlStorageValue::Integer(now)],
-                )?;
+                self.upsert_session_placement(&e.key, &e.shard, e.bytes, e.chunks, e.files, now)?;
             }
             let version = self.bump_placement_version()?;
             return Ok(ClaimSessionPlacementAnswer::Committed { version });
@@ -777,23 +826,17 @@ impl PrincipalCell {
         }
         let owned = self.owned_session_shards(now)?;
         let placed = self.stored_session_placements()?;
-        let create_keys: Vec<String> = req.created.iter().flat_map(|(_, ks)| ks.iter().cloned()).collect();
-        if let Err(err) = Self::validate_session_placements(&owned, &placed, &req.existing, &create_keys) {
+        let create_items: Vec<SessionCreatePlacement> = req.created.iter().flat_map(|(_, ks)| ks.iter().cloned()).collect();
+        if let Err(err) = Self::validate_session_placements(&owned, &placed, &req.existing, &create_items) {
             let _ = self.bump_placement_version()?;
             return Err(err);
         }
         for e in &req.existing {
-            self.rows(
-                "INSERT INTO session_placements (key, shard, at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET at = excluded.at WHERE shard = excluded.shard",
-                vec![e.key.as_str().into(), e.shard.as_str().into(), SqlStorageValue::Integer(now)],
-            )?;
+            self.upsert_session_placement(&e.key, &e.shard, e.bytes, e.chunks, e.files, now)?;
         }
-        for (shard, keys) in &req.created {
-            for k in keys {
-                self.rows(
-                    "INSERT INTO session_placements (key, shard, at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET at = excluded.at WHERE shard = excluded.shard",
-                    vec![k.as_str().into(), shard.as_str().into(), SqlStorageValue::Integer(now)],
-                )?;
+        for (shard, items) in &req.created {
+            for item in items {
+                self.upsert_session_placement(&item.key, shard, item.bytes, item.chunks, item.files, now)?;
             }
         }
         self.bump_placement_version()

@@ -164,8 +164,9 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 8] = [
+pub const TAGS: [(&str, &str); 9] = [
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
+    ("sessions", "Personal Session Archive roll-up placement: owned shard eligibility, atomic destination agreement, and write confirmation."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
     ("members", "Who is in a fragment."),

@@ -406,7 +406,7 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         "/api/sessions/placement",
         Some(&json!({
             "ifVersion": v_after - 1,
-            "existing": [{ "key": test_key, "shard": shard2, "isNew": true }],
+            "existing": [{ "key": test_key, "shard": shard2, "isNew": true, "bytes": 1024, "chunks": 2, "files": 1 }],
             "create": []
         })),
     )?;
@@ -416,7 +416,7 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         &format!("/api/sessions/placement?for={cli_id}"),
         Some(&json!({
             "ifVersion": v_after,
-            "existing": [{ "key": test_key, "shard": shard1, "isNew": true }],
+            "existing": [{ "key": test_key, "shard": shard1, "isNew": true, "bytes": 1024, "chunks": 2, "files": 1 }],
             "create": []
         })),
     )?;
@@ -426,11 +426,13 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         &format!("/api/sessions/placement?for={cli_id}"),
         Some(&json!({
             "ifVersion": v_after,
-            "existing": [{ "key": test_key, "shard": shard2, "isNew": true }],
+            "existing": [{ "key": test_key, "shard": shard2, "isNew": true, "bytes": 4096, "chunks": 3, "files": 1 }],
             "create": []
         })),
     )?;
     let v_after_existing = place_existing_ok.body["version"].as_i64().unwrap_or(-1);
+    let place_mid_read = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
+    let mid_entry = &place_mid_read.body["placements"][test_key];
     let place_replay = api.signed(
         &cli,
         "POST",
@@ -438,7 +440,7 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         Some(&json!({
             "ifVersion": v_after,
             "existing": [],
-            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [test_key] }]
+            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [{ "key": test_key, "bytes": 4096, "chunks": 3, "files": 1 }] }]
         })),
     )?;
     let place_conflict_key = api.signed(
@@ -448,7 +450,17 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         Some(&json!({
             "ifVersion": v_after_existing,
             "existing": [],
-            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [test_key] }]
+            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [{ "key": test_key, "bytes": 4096, "chunks": 3, "files": 1 }] }]
+        })),
+    )?;
+    let place_bad_replace = api.signed(
+        &cli,
+        "POST",
+        "/api/sessions/placement",
+        Some(&json!({
+            "ifVersion": v_after_existing,
+            "existing": [],
+            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [{ "key": test_key, "bytes": 4096, "chunks": 3, "files": 1, "replaceFrom": shard1 }] }]
         })),
     )?;
     let place_create_ok = api.signed(
@@ -458,9 +470,10 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         Some(&json!({
             "ifVersion": v_after_existing,
             "existing": [],
-            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [test_key2] }]
+            "create": [{ "label": "sessions-3", "title": "Session Archive 3", "keys": [{ "key": test_key2, "bytes": 2048, "chunks": 2, "files": 1 }] }]
         })),
     )?;
+    let v_after_create = place_create_ok.body["version"].as_i64().unwrap_or(-1);
     let shard3_name = place_create_ok.body["created"]
         .as_array()
         .and_then(|a| a.first())
@@ -470,32 +483,51 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
     if !shard3_name.is_empty() {
         s.owned(&json!({ "name": shard3_name }), &cli);
     }
+    // Safely move unmaterialized `test_key` from `shard2` to `shard3_name` via `replaceFrom`.
+    let place_move_ok = api.signed(
+        &cli_agent,
+        "POST",
+        &format!("/api/sessions/placement?for={cli_id}"),
+        Some(&json!({
+            "ifVersion": v_after_create,
+            "existing": [{ "key": test_key, "shard": shard3_name, "isNew": true, "bytes": 4096, "chunks": 3, "files": 1, "replaceFrom": shard2 }],
+            "create": []
+        })),
+    )?;
     let place_confirm = api.signed(
         &cli_agent,
         "POST",
         &format!("/api/sessions/placement/confirm?for={cli_id}"),
         Some(&json!({
             "confirmed": [
-                { "key": test_key, "shard": shard2 },
+                { "key": test_key, "shard": shard3_name },
                 { "key": test_key2, "shard": shard3_name }
             ]
         })),
     )?;
     let place_after_confirm = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
     s.ok(
-        "POST /api/sessions/placement serializes existing-shard and new-shard placements via Principal DO (409 on stale version, archived new target, replay, or conflicting key; 200 on valid commit + create; confirm clears pending placements)",
+        "POST /api/sessions/placement serializes existing-shard and new-shard placements with pending budgets via Principal DO (409 on stale version, archived new target, replay, conflicting key, or wrong replaceFrom; 200 on commit, create, CAS move, and confirm)",
         cas_stale.status == 409
             && cas_stale.body["error"] == "conflict"
             && cas_archived.status == 409
             && cas_archived.body["error"] == "conflict"
             && place_existing_ok.status == 200
             && v_after_existing > v_after
+            && place_mid_read.status == 200
+            && mid_entry["shard"] == shard2
+            && mid_entry["bytes"] == 4096
+            && mid_entry["chunks"] == 3
+            && mid_entry["files"] == 1
             && place_replay.status == 409
             && place_replay.body["error"] == "conflict"
             && place_conflict_key.status == 409
             && place_conflict_key.body["error"] == "conflict"
+            && place_bad_replace.status == 409
+            && place_bad_replace.body["error"] == "conflict"
             && place_create_ok.status == 200
             && !shard3_name.is_empty()
+            && place_move_ok.status == 200
             && place_confirm.status == 200
             && place_confirm.body["cleared"] == 2
             && place_after_confirm.status == 200
@@ -503,6 +535,9 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         json!({
             "stale": cas_stale.body,
             "archived": cas_archived.body,
+            "midRead": place_mid_read.body,
+            "badReplace": place_bad_replace.body,
+            "moveOk": place_move_ok.body,
             "existingOk": place_existing_ok.body,
             "replay": place_replay.body,
             "conflictKey": place_conflict_key.body,
