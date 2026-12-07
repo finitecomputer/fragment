@@ -1039,6 +1039,7 @@ out. One thing a person is told, in the server's words, with what they may do ab
 | field | type | | |
 | --- | --- | --- | --- |
 | `actions` | `array` of [`NoticeAction`](#noticeaction) | required | What the person may do about it; the first is the main one. |
+| `agent` | `string` or `null` | optional | The agent it is about, by its fragment's name (a Vault ask's: the agent asking, FIN-1056): a client may show it in that agent's open chat, above where the person types to it, rather than in its list. A client from before it shows it in its list. |
 | `detail` | `string` or `null` | optional | The platform's own words, small, for whoever helps (why a start failed, as it said it). |
 | `field` | [`NoticeField`](#noticefield) or `null` | optional | A field the person pastes a secret into (a Vault ask's, FIN-466): masked, never shown again, kept nowhere but the page's own input; an action that takes it (`NoticeAction::field`) sends what it holds. A client from before it shows none, so such an action is refused. |
 | `id` | `string` | required | Unique among the person's notices, and the same across reads while it tells the same thing: what a client keys its row by. |
@@ -1057,6 +1058,7 @@ out. What a person may do about a notice: `post` its `body` to a platform route 
 | field | type | | |
 | --- | --- | --- | --- |
 | `body` | `any` | optional | The JSON `post` sends (none: `{}`). |
+| `done` | `string` or `null` | optional | What a client may say a moment once the post is taken ("github saved to your Vault"), in the server's words. None: it says nothing of its own, or a word of its own ("Done"). |
 | `field` | `boolean` | optional | A post that sends its notice's field (`Notice::field`): what the person typed, as `value` beside `body`'s own fields. Empty, the client posts nothing and says so. |
 | `label` | `string` | required |  |
 | `open` | `string` or `null` | optional | An `https:` page or a `mailto:` address. |

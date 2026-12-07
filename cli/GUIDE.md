@@ -18,7 +18,7 @@ You drive fragments with the `fragment` CLI. On macOS or Linux, with no
 sudo (on Windows, in WSL; the same command updates it):
 
 ```
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 ```
 
 If `fragment` is then not found, run it as `~/.local/bin/fragment`, or
@@ -1276,11 +1276,18 @@ a key's of the same name (`fck_`). Each connection's skill says its
 addresses and quirks; the command is the same for all of them:
 
 ```
+fragment connection accounts google
 fragment connection call linear POST https://api.linear.app/graphql --query 'query { viewer { name } }'
-fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10
+fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10 --account Work
 fragment connection call hubspot POST https://api.hubapi.com/crm/v3/objects/contacts --body '{"properties": {"email": "ada@example.com"}}'
 fragment connection call dropbox POST https://content.dropboxapi.com/2/files/download --header 'Dropbox-API-Arg: {"path": "/plan.pdf"}' --out plan.pdf
 ```
+
+When an owner connects several accounts for one provider (such as Google),
+`fragment connection accounts <provider>` lists the accounts this agent may
+use (email, nickname, default, access, scopes — never tokens), and
+`--account <email|nickname|id>` (or `FRAGMENT_CONNECTION_ACCOUNT`) targets
+a specific account without falling back to the default on a miss.
 
 A refusal is one line of JSON on stderr, `{error, status, message, hint,
 body}`, and exit 1. `body` is what the service answered, as it came: read
@@ -1317,7 +1324,8 @@ fragment new <dir> [--template T]        fragment triggers <name>
 fragment new --list                      fragment pause|unpause <name> <op>
 fragment create <name> [--visibility V] [--template T [--title T]] [--show-tokens]
 fragment inbox <name> --payload JSON [--source S]   # the token from $FRAGMENT_INBOX_TOKEN, else stdin
-fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR]   # a connected service's API, as an agent
+fragment connection accounts <connection>   # list connected accounts this agent may use (multi-account providers)
+fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR] [--account SELECTOR]   # a connected service's API, as an agent
 fragment connection lends [--app <name>] [--provider <provider>]   # connected accounts lent to your private apps
 fragment connection lend <provider> <app> <key> [--account <id>]   # lend a connected account to an owned private app as {{<key>}}
 fragment connection unlend <provider> <app> <key>                  # revoke a connected-account lend from an app

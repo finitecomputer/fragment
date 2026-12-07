@@ -2284,6 +2284,14 @@
             },
             "type": "array"
           },
+          "agent": {
+            "default": null,
+            "description": "The agent it is about, by its fragment's name (a Vault ask's: the\nagent asking, FIN-1056): a client may show it in that agent's open\nchat, above where the person types to it, rather than in its list.\nA client from before it shows it in its list.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "detail": {
             "default": null,
             "description": "The platform's own words, small, for whoever helps (why a start\nfailed, as it said it).",
@@ -2369,6 +2377,14 @@
           "body": {
             "default": null,
             "description": "The JSON `post` sends (none: `{}`)."
+          },
+          "done": {
+            "default": null,
+            "description": "What a client may say a moment once the post is taken (\"github\nsaved to your Vault\"), in the server's words. None: it says nothing\nof its own, or a word of its own (\"Done\").",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "field": {
             "default": false,

@@ -98,6 +98,7 @@ bound Member.owner default null
 bound MessageHit.at range i64
 bound MessageHit.seq range i64
 bound Notice.actions default []
+bound Notice.agent default null
 bound Notice.detail default null
 bound Notice.field default null
 bound Notice.image default null
@@ -105,6 +106,7 @@ bound Notice.mustAnswer default false
 bound Notice.text default null
 bound Notice.until default null
 bound NoticeAction.body default null
+bound NoticeAction.done default null
 bound NoticeAction.field default false
 bound NoticeAction.open default null
 bound NoticeAction.post default null
@@ -431,6 +433,7 @@ field Microphone.microphone required boolean
 field Microphone.name required string
 field MoveAt.state required MoveState
 field Notice.actions required array<NoticeAction>
+field Notice.agent optional string|null
 field Notice.detail optional string|null
 field Notice.field optional NoticeField|null
 field Notice.id required string
@@ -442,6 +445,7 @@ field Notice.text optional string|null
 field Notice.title required string
 field Notice.until optional Until|null
 field NoticeAction.body optional any
+field NoticeAction.done optional string|null
 field NoticeAction.field optional boolean
 field NoticeAction.label required string
 field NoticeAction.open optional string|null
