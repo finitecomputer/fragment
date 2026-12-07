@@ -276,7 +276,8 @@ async fn the_stub_image() {
     eprintln!("stub: marker to following: {} ms", opened.elapsed().as_millis());
 }
 
-/// Goal (FIN-1065; docs/computers.md, "The platform's names"): where the
+/// Goal (FIN-1065; docs/computers.md, "The platform's names"; named
+/// `the_stub_image…`, as the stub image's Docker job runs them): where the
 /// runtime mounts the hosts file read-only and gives PID 1 CAP_SYS_ADMIN,
 /// as Cloudflare's does (measured on preview, 2026-12-04), the stub still
 /// pins the platform's names, its copy bound over the file, and reaches
@@ -284,7 +285,7 @@ async fn the_stub_image() {
 /// container mounts itself, and no DNS knows the names.
 #[tokio::test]
 #[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
-async fn on_a_read_only_hosts_file_the_stub_pins_the_platforms_names() {
+async fn the_stub_image_pins_the_platforms_names_on_a_read_only_hosts_file() {
     build(&repo_dir(), "images/stub/Dockerfile", "fragment-stub:test");
     let fake = Fake::start("0.0.0.0:0", &["juniper"]).await;
     let model = Model::start("0.0.0.0:0").await;
