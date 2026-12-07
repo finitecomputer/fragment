@@ -195,6 +195,53 @@ Who is in a fragment.
 - Answer: [`MemberList`](#memberlist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
+### schedules
+
+A fragment's scheduled records, with optional pre-fire guards and manual triggers.
+
+#### `schedules.add`
+
+`POST /api/f/{name}/schedules`: Add a scheduled record (with an optional generic pre-fire `when` query guard) on a postable channel.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`AddSchedule`](#addschedule)
+- Answer: [`ScheduleAdded`](#scheduleadded)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 413 `too_large`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.fire`
+
+`POST /api/f/{name}/schedules/{id}/fire`: Trigger a scheduled record immediately, evaluating any `when` guard (or bypassing its field check when `force` is true while still enforcing target access).
+
+- Credentials: NIP-98, the shell's session
+- Body: [`FireSchedule`](#fireschedule)
+- Answer: [`ScheduleFired`](#schedulefired)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.list`
+
+`GET /api/f/{name}/schedules`: A fragment's scheduled records whose channels the caller may read, oldest first.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`ScheduleList`](#schedulelist)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.remove`
+
+`DELETE /api/f/{name}/schedules/{id}`: Remove a scheduled record.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`ScheduleRemoved`](#scheduleremoved)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.set`
+
+`PUT /api/f/{name}/schedules/{id}`: Pause or resume a scheduled record.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`SetSchedule`](#setschedule)
+- Answer: [`ScheduleUpdated`](#scheduleupdated)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
 ### channels
 
 A fragment's channels: its records, read, posted and drafted.
@@ -519,6 +566,17 @@ Each says who writes it: the cell (out: a client reads it), a client
 (in: the cell reads it), or both. An open one's readers read past a
 value they do not know; a closed object refuses a field it does not know.
 
+### `AddSchedule`
+
+in, closed. `POST /api/f/<name>/schedules` (editor): a scheduled record (docs/api.md, "Scheduled records"): at each minute `cron` names (UTC), the fragment appends `record` to its channel `channel`, as itself (when `when`, if set, matches).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `channel` | `string` | required |  |
+| `cron` | `string` | required |  |
+| `record` | `any` | required |  |
+| `when` | [`ScheduleWhen`](#schedulewhen) or `null` | optional | Optional pre-fire query guard evaluated as the schedule's asker. |
+
 ### `AnswerAsk`
 
 in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a new secret, or `allow: true` to share or widen a secret they already keep.
@@ -774,6 +832,14 @@ out.
 out, open. Every refusal the platform answers with, as `{"error": code, "message"}`. Open (`x-fragment-open`, docs/wire): a code this reader does not know is read by its HTTP status (the CLI's `Resp::refusal`), so one is added without breaking a shipped client.
 
 Values: `invalid_request`, `unauthenticated`, `forbidden`, `not_found`, `unknown_operation`, `no_code`, `already_exists`, `conflicting_body`, `conflict`, `too_large`, `app_failed`, `rate_limited`, `host_failed`, `upstream_failed`, `registry_unavailable`, `budget_used_up`, `storage_full`, `node_full`, `wont_wake`, `not_connected`, `schema_refused`, `deploying`.
+
+### `FireSchedule`
+
+in, closed. `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled record immediately outside its regular cron tick.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `force` | `boolean` | optional | When true, bypass the `when.field` truthiness check while still enforcing live target access and role checks. |
 
 ### `FragmentKind`
 
@@ -1547,6 +1613,81 @@ in, closed. `POST /api/f/<name>/email/rotate` (owner, in person): generate or ro
 | --- | --- | --- | --- |
 | `forwardingAlias` | `string` or `null` | optional |  |
 
+### `Schedule`
+
+out. A scheduled record, as a fragment's viewers read it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `channel` | `string` | required |  |
+| `createdAt` | `integer` | required |  |
+| `createdBy` | `string` | required | Who added it (an editor). |
+| `cron` | `string` | required |  |
+| `id` | `integer` | required |  |
+| `lastAt` | `integer` or `null` | optional | When it last fired; none before its first. |
+| `nextAt` | `integer` or `null` | optional | When it fires next (ms since the epoch); none while paused. |
+| `paused` | `boolean` | required |  |
+| `record` | `any` | required | The record's body each fire appends. |
+| `said` | `string` | required | Its schedule in words (`fragment_core::schedule::said`). |
+| `when` | [`ScheduleWhen`](#schedulewhen) or `null` | optional | Optional pre-fire query guard, when set. |
+
+### `ScheduleAdded`
+
+out. An add's answer: the schedule, and whether the same one was there already (the same cron, channel, record, and `when` guard: added again, it is that one).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `replayed` | `boolean` | required |  |
+| `schedule` | [`Schedule`](#schedule) | required |  |
+
+### `ScheduleFired`
+
+out. `POST /api/f/<name>/schedules/<id>/fire` answer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `fired` | `boolean` | required |  |
+| `reason` | `string` or `null` | optional |  |
+| `record` | [`ChannelRecord`](#channelrecord) or `null` | optional |  |
+| `schedule` | [`Schedule`](#schedule) | required |  |
+| `skipped` | `boolean` | required |  |
+
+### `ScheduleList`
+
+out. `GET /api/f/<name>/schedules` (viewer): oldest first.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `schedules` | `array` of [`Schedule`](#schedule) | required |  |
+
+### `ScheduleRemoved`
+
+out. `DELETE /api/f/<name>/schedules/<id>` answer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ok` | `boolean` | required |  |
+| `removed` | `integer` | required |  |
+
+### `ScheduleUpdated`
+
+out. `PUT /api/f/<name>/schedules/<id>` answer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `schedule` | [`Schedule`](#schedule) | required |  |
+
+### `ScheduleWhen`
+
+both, closed. Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`, `Schedule.when`): before a tick appends its record, the platform runs read-only query `op` on `fragment` (or this fragment when omitted) as the schedule's asker, and fires only when `field` in the query's JSON answer is truthy (`true`, a finite number > 0, or a non-empty string, array, or object).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `field` | `string` | required | Dotted JSON field path in the query result (e.g. `"pending"` or `"counts.due"`). |
+| `fragment` | `string` or `null` | optional | Target fragment (`<label>--<suffix>`). Omit to query this fragment itself. |
+| `input` | `any` | optional | Optional JSON object passed as input to the query (defaults to `{}`). |
+| `op` | `string` | required | Declared `query` operation on the target fragment. |
+
 ### `SearchAnswer`
 
 out. `GET /api/search?q=` (any signer): the signer's fragments whose title or name match every word of the query, then the messages that do, newest first, from the fragments they hold a role on now.
@@ -1646,6 +1787,14 @@ in. `PUT /api/fragments/{name}/pinned`: the signer's own choice of whether a fra
 | field | type | | |
 | --- | --- | --- | --- |
 | `pinned` | `boolean` | required |  |
+
+### `SetSchedule`
+
+in, closed. `PUT /api/f/<name>/schedules/<id>` (editor): a schedule paused (it fires no more until resumed) or resumed (from its next minute after now).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `paused` | `boolean` | required |  |
 
 ### `Sharing`
 

@@ -726,7 +726,7 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "index": index(api, &keys, &name), "gale": stands.body }),
     );
     parent::run(s, api, &keys)?;
-    ingest::run(s, api, &keys)?;
+    ingest::run(s, api, &keys, &home)?;
     email::run(s, api, &keys)?;
     linear_chute::run(s, api)?;
     Ok(())

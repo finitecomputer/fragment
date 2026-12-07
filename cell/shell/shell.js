@@ -2358,6 +2358,7 @@ const shelfHelpers = {
   retitle,
   originOf,
   openApp,
+  primaryAgent,
   reload: () => load(),
   state,
 };
