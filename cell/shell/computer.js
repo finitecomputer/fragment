@@ -377,10 +377,10 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // as a change told this page: only the cards whose rows it touched read again
     // its main answer, taken, from the docked card: said there a moment, in
     // the server's words (`done`), as the read after it takes the card away
-    // (kept across a brief frame resize while POST is out, as long as we stay
-    // on that chat and its room fits again within DONE_MS)
+    // (kept across a brief frame resize while POST is out; the DONE_MS expiry
+    // clock starts only if the confirmation is waiting for dock space)
     if (fromDock && !failed.has(n.id) && a === (n.actions ?? [])[0]) {
-      doneSaid = { id: n.id, frame: fromDock, said: a.done ?? "Done", at: now() };
+      doneSaid = { id: n.id, frame: fromDock, said: a.done ?? "Done", deferredAt: null };
     }
     await load(true).catch(() => {});
     pending.delete(n.id);
@@ -487,7 +487,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   }
   function liveDone(d) {
     if (!doneSaid) return null;
-    if (!d || d.frame !== doneSaid.frame || now() - doneSaid.at > DONE_MS) {
+    if (!d || d.frame !== doneSaid.frame || (doneSaid.deferredAt !== null && now() - doneSaid.deferredAt > DONE_MS)) {
       doneSaid = null;
       return null;
     }
@@ -682,6 +682,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         showDone(box, room, pendingDone.said);
       } else {
         if (pendingDone?.id !== was || d?.frame !== pendingDone.frame) doneSaid = null;
+        else if (!pending.has(pendingDone.id)) pendingDone.deferredAt ??= now();
         if (room && d.frame === dockedFrame) {
           // gone otherwise (declined, expired, answered elsewhere): it folds away
           box.firstElementChild?.classList.add("leaving");
@@ -695,10 +696,13 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     }
     // saved from the dock, then briefly hidden by a frame resize while POST
     // was in flight: show the confirmation once this chat's room fits again
-    if (pendingDone && !pending.has(pendingDone.id) && room) {
-      doneSaid = null;
-      showDone(box, room, pendingDone.said);
-      return null;
+    if (pendingDone && !pending.has(pendingDone.id)) {
+      if (room) {
+        doneSaid = null;
+        showDone(box, room, pendingDone.said);
+        return null;
+      }
+      pendingDone.deferredAt ??= now();
     }
     // nothing to show, and nothing leaving (or the chat a confirmation was
     // drawn over closed / no longer fits): none there, and its room closed

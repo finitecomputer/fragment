@@ -560,3 +560,23 @@ test("a deferred Save confirmation clears if the user leaves the chat or waits p
   p2.ui.placeDock();
   assert.equal(p2.dockBox.hidden, true, "no stale confirmation after DONE_MS elapsed");
 });
+
+test("a slow notice refresh (> DONE_MS) on a continuously fitting dock still shows the Save confirmation", async (t) => {
+  const p = page(t, [ask()]);
+  p.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  // notice refresh takes longer than DONE_MS without any resize
+  p.c.tick(3_000);
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  p.render();
+  assert.equal(p.dockBox.hidden, false);
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"], "slow refresh still confirms");
+  p.c.tick(2_600);
+  assert.ok(p.dockBox.children[0].classList.contains("leaving"));
+  p.c.tick(200);
+  assert.equal(p.dockBox.hidden, true);
+  assert.deepEqual(p.told.at(-1), ["chat", 0]);
+});
