@@ -262,16 +262,18 @@ When using generic web skills, keep Fragment's platform contract:
   heading unless the human asks for one. The shell already frames the
   app with its title. Start with useful content; headings may name
   content or sections.
-- Link `./__fragment.css` for the platform's look: Funnel Sans, warm
-  greys, one blue accent, light and dark, and solid pill buttons. Build
-  on its variables (`--bg`, `--fg`, `--surface`, `--soft`, `--muted`,
-  `--line`, `--accent`, `--font`, `--radius`) and override its base styles
-  as the job needs. It is optional and never injected into a page.
-- Avoid interchangeable AI-looking layouts.
-- Use a quiet type hierarchy and intentional spacing: more space between
-  groups than within them. Design for narrow panes and phones first.
-- Use real imagery, diagrams, or illustration when they help the job.
-- Make dashboards feel like products, not admin templates.
+- `./__fragment.css` is optional base styling and CSS tokens (`--bg`,
+  `--fg`, `--surface`, `--soft`, `--muted`, `--faint`, `--line`,
+  `--accent`, `--font`, `--font-display`, `--font-mono`, `--radius`,
+  `--main-max`), never injected automatically. Link it when a quick
+  utility wants Fragment's default theme or as a low-specificity reset
+  whose tokens you immediately redefine; omit it when building a custom
+  page from scratch.
+- Let `design-finite` own visual identity, palette, typography, and
+  layout composition. Support both narrow shell panes (~360px) and full
+  browser tabs (~1440px); set `--main-max` (e.g. `76rem` or `none`) on
+  `:root` when a wide workspace, board, or multi-column layout needs
+  the viewport width.
 - Treat screenshots as product review, not just bug checks, and use them to
   align with the human early.
 

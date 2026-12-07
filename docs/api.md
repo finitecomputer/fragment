@@ -2428,7 +2428,8 @@ none. Its variables follow `prefers-color-scheme` through `light-dark()`
 `"dark"` on `<html>`): `--bg`, `--fg`, `--muted`, `--faint`, `--line`,
 `--line-strong`, `--surface`, `--soft`, `--accent`, `--on-accent`,
 `--success`, `--danger`, `--font`, `--font-display`, `--font-mono`,
-`--text-sm`, `--text-lg`, `--text-xl`, `--radius`. Their names hold across
+`--text-sm`, `--text-lg`, `--text-xl`, `--radius`, and `--main-max`
+(optional, defaulting to `40rem` on `:where(main)`). Their names hold across
 releases; their values and the base styles may change. Base styles use
 `:where()`, so a page's rules win. It imports its fonts from the
 fragment's own origin (`__fonts/fonts.css`): no page of the platform's
