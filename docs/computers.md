@@ -577,7 +577,9 @@ made the work whole (what the guest already claimed writes to it during
 any save, and nothing in it is copied under the hold). `/run/computer/saving`
 stays in place until `/data/work` and the post-save disk read finish, so
 the guest's load watcher ignores the backup's own CPU and network without
-blocking new claims; the DO removes it when the save ends or fails. A
+blocking new claims; the DO removes it when the save ends or fails, and
+retries via the lifecycle alarm if that cleanup fails transiently or an
+isolate restarts mid-cleanup (never touching a newer save's marker). A
 sleep keeps both until its container is gone. A guest that never answers
 is saved anyway, the save recorded as not `held`. What the guest already
 claimed may run on. A fresh container never has the files: the DO removes

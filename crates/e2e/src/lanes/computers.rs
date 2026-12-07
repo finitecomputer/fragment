@@ -1576,11 +1576,12 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
 
 /// The checks of a wake into an idle sleep (docs/computers.md, Lifecycle),
 /// each skipped off the stub and the fakes.
-const CANCEL_CHECKS: [&str; 4] = [
+const CANCEL_CHECKS: [&str; 5] = [
     "with nothing holding it, it goes to sleep on its own, its sleep's save under way (held there by the lever's hold-saves)",
     "a message as its idle sleep saves cancels the sleep: awake on the same container, the save going on and its guest still held, the message not yet taken",
     "its save let go, it answers the message on that container with no start made, its sleep's save kept as its newest, no failure told",
     "its owner's sleep asked as a save's let-go is in flight (the lever's stall-unhold): that let-go lands before the sleep's hold, never after, so a message during the sleep's held save is not taken there, and is answered once it slept and woke",
+    "a failed final unmark after HomeSaved retries on the alarm without starting another save, then clears unmarkDue cleanly",
 ];
 /// The lever's `stall-unhold` in the cancel checks: how long a save's
 /// let-go of its hold waits between its look and its command.
@@ -1683,7 +1684,7 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
         std::thread::sleep(left);
     }
     let before = replies().len();
-    say(42, "are you held?")?;
+    let held_msg = say(42, "are you held?")?;
     let quiet = !s.eventually(Duration::from_secs(10), || replies().len() > before);
     let let_go = lever_with(api, c.id, json!({ "op": "hold-saves", "on": false }))?;
     let answered = s.eventually(c.wake, || replies().len() > before);
@@ -1704,6 +1705,36 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
             && replies().last().is_some_and(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("are you held?")))
             && after["generation"].as_u64() > woke["generation"].as_u64(),
         json!({ "settling": settling, "sleeping": sleeping, "quiet": quiet, "after": after }),
+    );
+    // Goal (FIN-1134): if final cleanup (`SAVE_UNMARK`) fails after `HomeSaved`,
+    // the lifecycle retries it on the alarm without starting a second save.
+    let save_before = newest_save(api, c.id);
+    let fail_unmark = lever_with(api, c.id, json!({ "op": "fail-unmark", "times": 1 }))?;
+    let (due_unmark, _) = drive_settle(s, api, c.id, held_msg.body["record"]["at"].as_i64().unwrap_or(i64::MAX))?;
+    let mut after_failed_unmark = Value::Null;
+    let saved_with_pending = due_unmark
+        && s.eventually(SAVE_TAKEN, || {
+            after_failed_unmark = saves_of(api, c.id);
+            after_failed_unmark["saving"].is_null()
+                && after_failed_unmark["saves"][0]["id"] != save_before["id"]
+                && after_failed_unmark["unmarkDue"].is_i64()
+        });
+    let saved_id = after_failed_unmark["saves"][0]["id"].clone();
+    let moved_retry = lever_with(api, c.id, json!({ "op": "clock", "ms": fragment_core::computer::UNMARK_RETRY_MS as u64 }))?;
+    let mut after_retry = Value::Null;
+    let cleared = s.eventually(Duration::from_secs(30), || {
+        after_retry = saves_of(api, c.id);
+        after_retry["unmarkDue"].is_null()
+    });
+    s.ok(
+        CANCEL_CHECKS[4],
+        fail_unmark.status == 200
+            && saved_with_pending
+            && moved_retry.status == 200
+            && cleared
+            && after_retry["saving"].is_null()
+            && after_retry["saves"][0]["id"] == saved_id,
+        json!({ "afterFailedUnmark": after_failed_unmark, "afterRetry": after_retry }),
     );
     // asleep, as the checks after it begin
     std::thread::sleep(QUEUE_DRAIN);

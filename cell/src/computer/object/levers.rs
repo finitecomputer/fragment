@@ -148,10 +148,16 @@ impl ComputerCell {
                 console_log!("{}", json!({ "computer": id, "lever": b.op, "ms": ms }));
                 Ok(json!({ "computer": id, "slowTell": ms }))
             }
-            "fail-starts" | "fail-takeover-destroys" => {
+            "fail-starts" | "fail-takeover-destroys" | "fail-unmark" => {
                 // the next `times` starts fail with their container up, or
-                // the next takeovers' destroys leave it running (0: none)
-                let key = if b.op == "fail-starts" { MetaKey::FailStarts } else { MetaKey::FailTakeOverDestroys };
+                // the next takeovers' destroys leave it running, or the next
+                // final save unmarks fail before removing `/run/computer/saving`
+                // (0: none)
+                let key = match b.op.as_str() {
+                    "fail-starts" => MetaKey::FailStarts,
+                    "fail-unmark" => MetaKey::FailUnmark,
+                    _ => MetaKey::FailTakeOverDestroys,
+                };
                 let times = b.times.filter(|t| *t <= LEVER_FAILS_MAX).ok_or_else(|| CellError::invalid("it names its times, 0 to 10"))?;
                 self.set_meta(key, &times.to_string())?;
                 Ok(json!({ "computer": id }))
@@ -384,6 +390,7 @@ impl ComputerCell {
                 v["heard"] = json!(self.heard_ms.get());
                 v["heldUntil"] = json!(life.held_until_ms());
                 v["saveDue"] = json!(life.save_due_ms());
+                v["unmarkDue"] = json!(life.unmark_due_ms());
                 v["phase"] = json!(life.phase);
                 v["failures"] = json!(life.failures());
                 // a container runs for this object, whichever start's

@@ -378,6 +378,9 @@ enum MetaKey {
     /// The test lever's wait in its next let-go of a hold (`stall-unhold`),
     /// between its look and its command, in ms.
     StallUnhold,
+    /// The test lever's final save unmarks (`SAVE_UNMARK`) still to fail
+    /// (`fail-unmark`), leaving `/run/computer/saving` up until the retry alarm.
+    FailUnmark,
     /// The test lever's save whose restore stops for want of room
     /// (`fail-restore`): its number.
     FailRestore,
@@ -454,6 +457,7 @@ impl MetaKey {
             MetaKey::GrantsOwed => "grants_owed",
             MetaKey::HoldSaves => "hold_saves",
             MetaKey::StallUnhold => "stall_unhold",
+            MetaKey::FailUnmark => "fail_unmark",
             MetaKey::FailRestore => "fail_restore",
             MetaKey::Sizes => "sizes",
             MetaKey::SimplexMoves => "simplex_moves",
@@ -1549,6 +1553,12 @@ impl ComputerCell {
         let id = self.must(MetaKey::Id)?;
         let hosts = self.swap_hosts().await?;
         self.arm(generation, &id, hosts).await?;
+        // If the previous isolate went while final `/run/computer/saving`
+        // cleanup was still owed (and no newer save is under way), recover it
+        // now so the guest's load watcher is never left blind (FIN-1134).
+        if life.unmark_owed() && life.saving().is_none() {
+            return Ok(self.unhold(generation, true).await);
+        }
         Ok(None)
     }
 
@@ -1584,7 +1594,7 @@ impl ComputerCell {
                 Action::Sleep { generation } => reported.extend(self.hold(generation, true).await),
                 Action::Hold { generation } => reported.extend(self.hold(generation, false).await),
                 Action::Save { generation, held, seq } => reported.push(self.save(generation, held, seq).await),
-                Action::Unhold { generation } => self.unhold(generation, after_held).await,
+                Action::Unhold { generation } => reported.extend(self.unhold(generation, after_held).await),
                 Action::Stop { generation, saved } => reported.extend(self.stop(generation, saved, until_ms).await),
                 Action::Look { generation } => {
                     if !self.container_running().await {
@@ -3023,32 +3033,49 @@ impl ComputerCell {
     /// That one (`after_held`, a late hold's answer, or an awake save's
     /// let-go past its home, in an alarm) waits for the turn, so it lands
     /// after a let-go in flight, whether or not that one did.
-    async fn unhold(&self, generation: u64, after_held: bool) {
+    async fn unhold(&self, generation: u64, after_held: bool) -> Option<Event> {
         let _marking = match after_held {
             true => self.marking.lock().await,
             false => match self.marking.try_lock() {
                 Some(turn) => turn,
-                None => return,
+                None => return None,
             },
         };
-        let Ok(life) = self.lifecycle() else { return };
-        if !life.lets_go(generation) || !self.container_running().await {
-            return;
+        let Ok(life) = self.lifecycle() else { return None };
+        if !life.lets_go(generation) {
+            return None;
+        }
+        let final_unmark = life.saving().is_none();
+        if !self.container_running().await {
+            return final_unmark.then_some(Event::UnmarkFailed { generation });
         }
         // (the lever's `stall-unhold`: a let-go slow to land, after its look)
         self.lever_wait(MetaKey::StallUnhold, STALL_FAILING_START_MAX_MS).await;
+        // Re-read lifecycle after any stall (still under `_marking`) so a newer
+        // save that began meanwhile never has its `/run/computer/saving` removed.
+        let Ok(life) = self.lifecycle() else { return None };
+        if !life.lets_go(generation) {
+            return None;
+        }
         let g = JsValue::from_f64(generation as f64);
         // While an awake save is past its home and still copying `/data/work`,
         // release only the claim hold and keep `/run/computer/saving` so the
         // guest's load watcher ignores the backup's own CPU/network (FIN-1134).
-        // Once the save ends (or was cancelled), remove `/run/computer/saving` too.
-        let cmd = match life.saving() {
-            Some(Saving::Save { unheld: true, .. }) => HOLD_UNMARK,
-            _ => SAVE_UNMARK,
+        // Once the save ends (or was cancelled), remove `/run/computer/saving`
+        // too and report `Event::Unmarked` (or `Event::UnmarkFailed` to retry).
+        let (cmd, final_unmark) = match life.saving() {
+            Some(Saving::Save { unheld: true, .. }) => (HOLD_UNMARK, false),
+            _ => (SAVE_UNMARK, true),
         };
+        if final_unmark && self.lever_take(MetaKey::FailUnmark) {
+            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "unhold": "failed (lever)", "generation": generation }));
+            return Some(Event::UnmarkFailed { generation });
+        }
         if let Err(e) = self.mark(&g, cmd, UNMARK_EXEC_MS).await {
             console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "unhold": "failed", "generation": generation, "error": e.message }));
+            return final_unmark.then_some(Event::UnmarkFailed { generation });
         }
+        final_unmark.then_some(Event::Unmarked { generation })
     }
 
     /// A sleep's end (docs/computers.md): its snapshot (only after its save
