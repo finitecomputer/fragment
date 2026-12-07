@@ -5498,12 +5498,18 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
     let _ = b.screenshot(page, &shots.join("vault-replace-docked-390-dark.png"));
     b.color_scheme(page, "light")?;
     b.viewport(page, 1280, 800, false)?;
+    // docked again at the desktop's width before it is answered there
+    let mut back = Value::Null;
+    let wide = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); back = v; ok }).unwrap_or(false));
+    b.eval(page, settled)?;
     s.ok(
         "asked to replace a secret its person keeps (`fragment vault ask --replace`), the agent's card docks over its chat leading with the masked field and Replace, beside Decline, on a desktop and a phone (390 px)",
-        asked.status == 200 && docked && narrow,
-        json!({ "desktop": seen, "phone": phone }),
+        asked.status == 200 && docked && narrow && wide,
+        json!({ "desktop": seen, "phone": phone, "back": back }),
     );
-    // Enter in its field is Replace, its main answer
+    // Enter in its field is Replace, its main answer; what the dock showed
+    // from here on (the Save's watcher above) said if it fails
+    b.eval(page, "(window.__dock && (window.__dock.length = 0), true)")?;
     let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_replaced'; i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return true; })()")?;
     let said = b.until(page, &format!("document.querySelector('#ask-dock:not([hidden]) .ask-done')?.innerText.includes({})", js(&format!("{name} replaced in your Vault"))), wait);
     let _ = b.screenshot(page, &shots.join("vault-replace-docked-replaced.png"));
@@ -5514,7 +5520,7 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
     s.ok(
         "Replace from it (Enter in its field) says it was replaced, by name, a moment, then the card goes; the secret has a new value (a new revision and setAt) and keeps its hosts, place and agents",
         typed == true && said && gone && kept_rest && swapped,
-        json!({ "said": said, "gone": gone, "was": was, "now": now }),
+        json!({ "said": said, "gone": gone, "was": was, "now": now, "dock": b.eval(page, "window.__dock").unwrap_or(Value::Null) }),
     );
     // in the band too (settings open): the same card, and one the agent
     // didn't ask to replace offers Replace beside Allow
