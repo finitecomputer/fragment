@@ -161,6 +161,10 @@ only Perplexity offered, native search uses Perplexity. With
 are set first: deployments may offer a subset.
 For exact X API post data and profiles, load `x-api-finite`, whose helper
 uses the separate `X_API_BEARER_TOKEN` operator placeholder at `api.x.com`.
+For official primary-source records (Alexandria), whole-site research,
+structured page extraction, or untrusted links that need prompt-injection
+checks, load `deep-web-research-finite`, whose helper uses
+`FIRECRAWL_API_KEY` at `api.firecrawl.dev`.
 
 Use native `image_generate` for an image you need now in chat; an app's
 repeatable images are a job's `job.ai.image` step (no FAL key needed).
