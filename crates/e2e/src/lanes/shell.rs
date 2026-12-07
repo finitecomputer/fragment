@@ -1710,6 +1710,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     settings_race_ui(s, api, &mut b, &page, &session)?;
     settings_read_again_ui(s, &mut b, &page)?;
     notice_ui(s, &mut b, &page, &chat, &shots)?;
+    vault_dock_ui(s, api, &mut b, &page, &session, &chat, &shots)?;
     reasoning_ui(s, api, &mut b, &page, &session, &shots)?;
     home_ui(s, api, &mut b, &page, &me, &shots)?;
     one_route_ui(s, api, &mut b, &session)?;
@@ -5101,10 +5102,87 @@ fn several_accounts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, s
     let choice = b.eval(page, &format!("((p) => [p?.getAttribute('aria-label') ?? null, p?.value ?? null, [...(p?.options ?? [])].map((o) => o.value)])(document.querySelector('{pick}'))"))?;
     s.ok(
         "Add another goes through the provider's page and adds an account; with two, each agent allowed is asked which it uses, Default (the oldest connected) chosen and first, then each account",
-        came_back && connected && two && held.len() == 2 && choice[0].as_str().is_some_and(|l| l.ends_with("'s E2e Several account")) && choice[1] == "" && choice[2] == json!(["", ids[0], ids[1]]),
+        came_back && connected && two && held.len() == 2 && choice[0].as_str().is_some_and(|l| l.ends_with("'s default E2e Several account")) && choice[1] == "" && choice[2] == json!(["", ids[0], ids[1]]),
         json!({ "choice": choice, "held": ids }),
     );
     anyhow::ensure!(ids.len() == 2, "{several} holds two accounts for the checks after: {ids:?}");
+    // FIN-184 UI checks: nicknames, Make default, per-agent account toggle chips
+    // (and allowlist-bounded default dropdown), plus 1280/390 light/dark shots.
+    sheet_of(b, page, &row)?;
+    let set_nick = |b: &mut Browser, page: &Page, id: &str, value: &str| -> Result<bool> {
+        let item = format!("{row} [data-account-id={id:?}]");
+        b.click(page, &format!("{item} [data-action=nickname]"))?;
+        anyhow::ensure!(b.until(page, &format!("!document.querySelector('{item} .provider-nickname-form')?.hidden"), wait), "nickname form opened for {id}");
+        b.eval(
+            page,
+            &format!(
+                "(() => {{ const f = document.querySelector('{item} .provider-nickname-form'); const i = f.querySelector('input'); i.value = {value:?}; f.requestSubmit(); return true; }})()"
+            ),
+        )?;
+        Ok(b.until(page, &format!("document.querySelector('{item} .provider-account-nickname')?.textContent === {value:?}"), wait))
+    };
+    let nick_0 = set_nick(b, page, &ids[0], "Work")?;
+    let nick_1 = set_nick(b, page, &ids[1], "Personal")?;
+    b.click(page, &format!("{row} [data-account-id={:?}] [data-action=set-default]", ids[1]))?;
+    let made_default = b.until(
+        page,
+        &format!("!!document.querySelector('{row} [data-account-id={:?}] [data-default=true]') && !!document.querySelector('{row} [data-account-id={:?}] [data-action=set-default]')", ids[1], ids[0]),
+        wait,
+    );
+    s.ok(
+        "an owner can nickname accounts and pick a default in Settings, and both persist across reload",
+        nick_0 && nick_1 && made_default,
+        json!({ "nick0": nick_0, "nick1": nick_1, "madeDefault": made_default }),
+    );
+    // Capture real 1280px and 390px light/dark screenshots of the multi-account sheet
+    let shots = s.scratch.join("shell-ui");
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(page, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let _ = b.screenshot(page, &shots.join(format!("multi-accounts-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    // Per-agent account toggle chips: narrow to Work only, verify accountSets & hidden single-account dropdown, then restore
+    let agent_sets = || -> Value {
+        shell(api, session, "GET", &format!("/api/computers/{computer}"), None, &[])
+            .ok()
+            .and_then(|v| v.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == lead)).map(|a| a["accountSets"][several].clone()))
+            .unwrap_or(Value::Null)
+    };
+    let chip_1 = format!("{row} button.provider-account-chip[data-agent={lead:?}][data-account-id={:?}]", ids[1]);
+    b.click(page, &chip_1)?;
+    let narrowed_ui = b.until(
+        page,
+        &format!("document.querySelector('{chip_1}')?.getAttribute('aria-pressed') === 'false'"),
+        wait,
+    );
+    let pick_hidden = b.eval(page, &format!("!document.querySelector('{pick}')"))?;
+    let last_chip_disabled = b.eval(page, &format!("!!document.querySelector('{row} button.provider-account-chip[data-agent={lead:?}][data-account-id={:?}]')?.disabled", ids[0]))?;
+    let narrowed_stored = s.eventually(wait, || agent_sets() == json!([ids[0]]));
+    let _ = b.screenshot(page, &shots.join("multi-accounts-narrowed-1280-light.png"));
+    b.click(page, &chip_1)?;
+    let restored_ui = b.until(
+        page,
+        &format!("document.querySelector('{chip_1}')?.getAttribute('aria-pressed') === 'true' && !!document.querySelector('{pick}')"),
+        wait,
+    );
+    let restored_stored = s.eventually(wait, || agent_sets().is_null());
+    s.ok(
+        "per-agent account chips narrow an agent's allowed accounts (hiding the redundant default dropdown and locking the last active chip) and clear back to all accounts when re-enabled",
+        narrowed_ui && narrowed_stored && pick_hidden == json!(true) && last_chip_disabled == json!(true) && restored_ui && restored_stored,
+        json!({ "narrowedUi": narrowed_ui, "pickHidden": pick_hidden, "lastChipDisabled": last_chip_disabled, "restoredUi": restored_ui, "sets": agent_sets() }),
+    );
+    // Reset nicknames and owner default back to ids[0] for the legacy pick checks below
+    let r0 = shell(api, session, "PUT", &format!("/api/connections/{several}/accounts/{}", ids[0]), Some(&json!({ "nickname": null, "default": true })), &[])?;
+    let r1 = shell(api, session, "PUT", &format!("/api/connections/{several}/accounts/{}", ids[1]), Some(&json!({ "nickname": null })), &[])?;
+    anyhow::ensure!(r0.status == 200 && r1.status == 200, "reset multi-account prefs: {r0}; {r1}");
+    b.reload(page)?;
+    anyhow::ensure!(b.until(page, &format!("!!document.querySelector('{pick}')"), wait), "reloaded after resetting multi-account prefs");
     b.eval(page, &format!("((p) => (p.value = {:?}, p.dispatchEvent(new Event('change')), true))(document.querySelector('{pick}'))", ids[1]))?;
     let agent_uses = || -> Value {
         shell(api, session, "GET", &format!("/api/computers/{computer}"), None, &[])
@@ -5310,6 +5388,123 @@ fn notice_ui(s: &mut Suite, b: &mut Browser, page: &Page, chat: &str, shots: &st
     );
     b.viewport(page, 1280, 800, false)?;
     notice_late_ui(s, b, page, chat)
+}
+
+/// A Vault ask from the agent of the chat open (FIN-1056), as its owner
+/// sees it: its card docked over the chat, just above where they type,
+/// never in the band, the chat keeping room for it (`dock-at`, `dock`:
+/// frame-messages.js), in dark, light and a phone's width; Save to Vault
+/// from it says "<name> saved to your Vault" a moment, then the card goes and
+/// the chat's room closes. Then one asked while settings are open: in the
+/// band there, docked once its chat is opened, folded away on Decline.
+/// Starts and ends on settings, nothing asked.
+fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, chat: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let name = "e2e-dock-github";
+    open_row(b, page, chat, wait)?;
+    let posted = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-ask", "body": { "text": format!("vault-ask-nowait {name} api.github.com Read your repos") } })), &[])?;
+    let card = format!("document.querySelector('#ask-dock:not([hidden]) .ask-card')?.innerText.includes({})", js(name));
+    let rose = b.until(page, &card, std::time::Duration::from_secs(120));
+    // where it is: over the chat's frame, its bottom just above the composer,
+    // the room under it as tall as it and its gap
+    let placed = |b: &mut Browser| -> Result<Value> {
+        let shell_side = b.eval(
+            page,
+            "(() => { const d = document.getElementById('ask-dock').getBoundingClientRect(); const f = [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.getBoundingClientRect(); \
+             return { card: { left: d.left, right: d.right, top: d.top, bottom: d.bottom, height: d.height }, frame: f && { left: f.left, right: f.right, top: f.top }, \
+             inBand: !!document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask]') }; })()",
+        )?;
+        let chat_side = b.eval_in_frame(page, chat, "(() => ({ say: document.getElementById('say').getBoundingClientRect().top, room: document.getElementById('dock').getBoundingClientRect().height }))()")?;
+        Ok(json!({ "shell": shell_side, "chat": chat_side }))
+    };
+    let fits = |v: &Value| {
+        let n = |p: &str| v.pointer(p).and_then(Value::as_f64).unwrap_or(f64::NAN);
+        let composer = n("/shell/frame/top") + n("/chat/say");
+        let gap = composer - n("/shell/card/bottom");
+        v.pointer("/shell/inBand") == Some(&Value::Bool(false))
+            && (0.0..=24.0).contains(&gap)
+            && n("/shell/card/left") >= n("/shell/frame/left") - 1.0
+            && n("/shell/card/right") <= n("/shell/frame/right") + 1.0
+            && n("/shell/card/top") >= n("/shell/frame/top")
+            && (n("/chat/room") - n("/shell/card/height")).abs() <= 16.0
+    };
+    // the room's transition runs 240 ms: a moment for it to settle
+    let mut seen = Value::Null;
+    let docked = rose && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); seen = v; ok }).unwrap_or(false));
+    // each theme drawn once its colours' transitions are done
+    let settled = "new Promise((r) => setTimeout(() => r(true), 400))";
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-light.png"));
+    s.ok(
+        "an ask from the open chat's agent docks its card over that chat, just above where they type, never in the band, and the chat keeps room for it",
+        posted.status == 200 && docked,
+        &seen,
+    );
+    b.viewport(page, 390, 844, true)?;
+    let mut phone = Value::Null;
+    let narrow = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); phone = v; ok }).unwrap_or(false));
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-390.png"));
+    s.ok("on a phone (390 px) too, above the composer and inside the chat", narrow, &phone);
+    b.viewport(page, 1280, 800, false)?;
+    // Save from it: said a moment, then gone, the chat's room closed
+    // what the dock showed, each change, and anything the page threw: a
+    // failure says what happened between the press and the card going
+    b.eval(page, "(() => { const box = document.getElementById('ask-dock'); const seen = window.__dock = []; const t0 = performance.now(); \
+                  const note = (what) => seen.push([Math.round(performance.now() - t0), what, box.hidden, box.innerText.slice(0, 50)]); \
+                  new MutationObserver(() => note('dom')).observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class'] }); \
+                  addEventListener('error', (e) => note(`error ${e.message}`)); addEventListener('unhandledrejection', (e) => note(`rejected ${e.reason}`)); return true; })()")?;
+    let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_dock'; i.dispatchEvent(new Event('input', { bubbles: true })); return i.type === 'password'; })()")?;
+    b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Save to Vault')?.click(), true)")?;
+    let said = b.until(page, &format!("document.querySelector('#ask-dock:not([hidden]) .ask-done')?.innerText.includes({})", js(&format!("{name} saved to your Vault"))), wait);
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-saved.png"));
+    let gone = b.until(page, "document.getElementById('ask-dock').hidden", wait);
+    let closed = s.eventually(std::time::Duration::from_secs(5), || b.eval_in_frame(page, chat, "document.getElementById('dock').getBoundingClientRect().height").ok().and_then(|v| v.as_f64()) == Some(0.0));
+    let vault = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let kept = vault.text.contains(name);
+    s.ok(
+        "its field masked, Save to Vault from it says it was saved, by name, a moment, then the card goes and the chat's room closes; the secret is in their Vault",
+        typed == true && said && gone && closed && kept,
+        json!({ "typed": typed, "said": said, "gone": gone, "closed": closed, "vault": vault.body, "dock": b.eval(page, "window.__dock").unwrap_or(Value::Null) }),
+    );
+    shell(api, session, "DELETE", &format!("/api/vault/{name}"), None, &[])?;
+    // asked while settings are open: in the band there, with a way to its
+    // agent's chat, docked once that's taken, and a Decline folds it away
+    let later = "e2e-dock-later";
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-later", "body": { "text": format!("vault-ask-nowait {later} api.github.com Read your issues") } })), &[])?;
+    let banded = b.until(
+        page,
+        &format!("[...document.querySelectorAll('#computer-notices .computer-notice[data-kind=vault_ask]')].some((n) => n.innerText.includes({})) && document.getElementById('ask-dock').hidden", js(later)),
+        std::time::Duration::from_secs(120),
+    );
+    let way = "document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask] .notice-open-chat')";
+    let offered = b.eval(page, &format!("{way}?.innerText ?? null"))?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-band-settings.png"));
+    b.eval(page, &format!("({way}?.click(), true)"))?;
+    let landed = b.until(page, &format!("[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {} && !document.getElementById('frames').hidden", js(chat)), wait);
+    let landed_on = b.eval(page, "[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment ?? null")?;
+    let docked_card = format!("document.querySelector('#ask-dock:not([hidden]) .ask-card')?.innerText.includes({})", js(later));
+    let mut there = Value::Null;
+    let moved = b.until(page, &docked_card, wait) && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); there = v; ok }).unwrap_or(false));
+    let says = offered.as_str().is_some_and(|t| t.starts_with("Open ") && t.contains("chat"));
+    s.ok(
+        "one asked while settings were open waits in the band there, its Open chat takes the person to the agent's chat, and it docks above the composer there",
+        asked.status == 200 && banded && says && landed && moved,
+        json!({ "banded": banded, "offered": offered, "landed": landed, "landed_on": landed_on, "asked_in": chat, "docked": there }),
+    );
+    b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Decline')?.click(), true)")?;
+    let folded = b.until(page, "document.getElementById('ask-dock').hidden", wait)
+        && s.eventually(std::time::Duration::from_secs(5), || b.eval_in_frame(page, chat, "document.getElementById('dock').getBoundingClientRect().height").ok().and_then(|v| v.as_f64()) == Some(0.0));
+    let vault = shell(api, session, "GET", "/api/vault", None, &[])?;
+    s.ok("Decline from it folds the card away and closes the chat's room; nothing kept", folded && !vault.text.contains(later), json!({ "folded": folded, "vault": vault.body }));
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    Ok(())
 }
 
 /// Where a held call waits: before it is sent (the platform has not had

@@ -464,7 +464,7 @@ fragment; its name, repo, members and visibility are unchanged.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `GET /api/f/{name}/address` | viewer | → `{address: {label, url} \| null, suffix, maxLength}` |
-| `PUT /api/f/{name}/address` | the owner, or their agent for them | `{label}` → the same: first come, first served, the same claim again answered again. A chat, agent, skills or sessions fragment, or an invalid label, 400; taken, or the app has another, 409; past the overdraft 402 |
+| `PUT /api/f/{name}/address` | the owner, or their agent for them | `{label}` → the same: first come, first served, the same claim again answered again. A chat, agent, skills or sessions fragment, or an invalid label, 400; taken, the app has another, or the platform's (the platform's own host, or `www` under the suffix, which redirects to it), 409; past the overdraft 402 |
 
 A claim follows a label's rules, may hold no `--` (generated names and
 computer hosts do), and may not be the platform's host. The registry keeps
@@ -2434,10 +2434,12 @@ loads a script, stylesheet or font from another domain.
 ### Hosts
 
 The router takes a host in this order: the platform's own host (even under
-the suffix); a fragment's host; the suffix's own name, which answers `308`
-to the same path and query on the platform when the platform is elsewhere
-(`no-store`); any other name under the suffix, 404; anything else, the
-platform.
+the suffix); a fragment's host; the suffix's own name and its `www` (a
+branch's: `www--<branch>`), which answer `308` to the same path and query
+on the platform when the platform is elsewhere (`no-store`); any other
+name under the suffix, 404; anything else, the platform. A deployment of
+its own routes the suffix's own name beside its wildcard, which never
+matches it (xtask/src/deploy.rs).
 
 ### Health
 
@@ -2505,7 +2507,8 @@ authorization is browser-bound (docs/pipes-browser-binding.md).
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/connections` | a person | → `Providers {providers: [{provider, name, kind, state, hosts, env, price?, signIn?, models?, account?, granted?, missing?, access?, accesses?, install?, note?, scopeNames?, accounts?, accountsMax?, charged?}]}`, in catalog order. `scopeNames` is a connection's scopes for people, as its row names them (`{scope: name}`): settings shows a granted scope by its name there and no other, and a missing one it leaves out by its last path segment. `name` what people call it (xAI, Google Places: the one source of every client's words for it). `state`: a connection's `connected`, `needs_reauthorization` or `not_connected`; an operator key's `offered`; an own key's `set` or `not_set`. `price` an operator key's `{micros, per}` at list; `charged` what its calls are charged, `{micros, per}`, its price in the answering release's book with the book's margin (what settings shows); `signIn` an own key's `{manage}`; `models` an own key's provider's `[{id, name}]`; `account` a connection's display email (shown, never trusted); `granted` its scopes; `missing` what its access asks for beyond them ([partial grants](pipes-browser-binding.md#partial-grants)); `access` what its grant lets agents do, `read` or `write`, and `accesses` what a connection offers to pick, `[read, write]`, or `[write]` where its provider has no read-only scope (then no `access`: the account's own permissions are its limit) ([access](pipes-browser-binding.md#access)); `install` the provider's page where an admin installs its app in their account before anyone there connects, with the client's id ([install first](pipes-browser-binding.md#install-first)); `note` the row's note; for a row taking several accounts, `accounts: [{id, account?, state, granted?, missing?, access?, disconnecting?}]` oldest first and `accountsMax` ([several accounts](pipes-browser-binding.md#several-accounts)). Reading it tells their computer the states |
+| `GET /api/connections` | a person | → `Providers {providers: [{provider, name, kind, state, hosts, env, price?, signIn?, models?, account?, granted?, missing?, access?, accesses?, install?, note?, scopeNames?, accounts?, accountsMax?, charged?}]}`, in catalog order. `scopeNames` is a connection's scopes for people, as its row names them (`{scope: name}`): settings shows a granted scope by its name there and no other, and a missing one it leaves out by its last path segment. `name` what people call it (xAI, Google Places: the one source of every client's words for it). `state`: a connection's `connected`, `needs_reauthorization` or `not_connected`; an operator key's `offered`; an own key's `set` or `not_set`. `price` an operator key's `{micros, per}` at list; `charged` what its calls are charged, `{micros, per}`, its price in the answering release's book with the book's margin (what settings shows); `signIn` an own key's `{manage}`; `models` an own key's provider's `[{id, name}]`; `account` a connection's display email (shown, never trusted); `granted` its scopes; `missing` what its access asks for beyond them ([partial grants](pipes-browser-binding.md#partial-grants)); `access` what its grant lets agents do, `read` or `write`, and `accesses` what a connection offers to pick, `[read, write]`, or `[write]` where its provider has no read-only scope (then no `access`: the account's own permissions are its limit) ([access](pipes-browser-binding.md#access)); `install` the provider's page where an admin installs its app in their account before anyone there connects, with the client's id ([install first](pipes-browser-binding.md#install-first)); `note` the row's note; for a row taking several accounts, `accounts: [{id, account?, nickname?, default?, state, granted?, missing?, access?, disconnecting?}]` oldest first and `accountsMax` ([several accounts](pipes-browser-binding.md#several-accounts)). Reading it tells their computer the states |
+| `PUT /api/connections/{provider}/accounts/{account}` | a person | `{nickname?: "<text>" \| null, default?: true \| false}` → `{provider, account, ok: true}`: sets or clears an optional nickname (up to 40 printable non-control characters) and/or marks or clears this account as the provider's default (making one default clears any previous default for that provider). Provider not offered 404; single-account provider 400; account not theirs 404; empty body or invalid nickname 400. Updates their computer |
 | `POST /api/connections/{provider}/authorize` | the shell's session (a signed key 403) | a connection's `{access: "read" \| "write"}`, the access the person picked of those its row offers (none, or `read` where it offers `write` alone, 400: never assumed), and beside it, on a row of several accounts, `{add: true}` (400 at `accounts_max`) or `{account: "<id>"}` (not theirs 404); an own key's `{}` → `{provider, url}` and a host-only state cookie. A connection's state, its session binding and S256 verifier are kept ten minutes; an own key's sign-in uses their Vault, `fragment_own_key` and PKCE. No `connection_oauth`: `not_connected`, no vendor call. Not offered 404; a provider with no sign-in 400 |
 | `GET /api/connections/{provider}/callback?code=&state=` | the browser that began it, on the platform host, with its state cookie and the **same live session** | → HTML with no credentials: the code exchanged once and the grant imported into the person's Pipes account with exactly the scopes it holds (an own key's sealed in their Vault); of several accounts, a grant of one already connected (its ID token's `sub`) reauthorizes it. A failure is 303 to `?refused=<word>`: `elsewhere`, `signed-out`, `declined`, `not-under-way`, `code-refused`, `no-scopes`, `one-account`, `account-limit`, `finishing`, `no-key`. Another host 404 |
 | `DELETE /api/connections/{provider}[?account=<id>]` | a person | → `{provider, account?, state, revoked}`: a connection disconnected (of several, the one named; none named with several 400; `account` on a row of one 400; an id not theirs 404). The account is fenced first, so no connect begun before lands after (while one is importing: 429, asked again); its grant revoked at the row's `revoke` endpoint (RFC 7009) when it names one, then deleted at Pipes; the computer told. `revoked`: the provider answered 200. Another kind 400 |
@@ -2655,6 +2658,15 @@ oldest first). A client from before it shows it as any other. The move's
 offer is one; on a local fleet with test levers alone (dev's, the e2e's:
 never a branch deployment, nor production), an invite to a fragment whose
 label has `must-answer` in it is one too, the proof of the clients' cover.
+`agent`: the agent it is about, by its fragment's name (a Vault ask's:
+the agent asking); a client may draw it in that agent's open chat, just
+above where the person types, rather than in its band (the shell does,
+over a chat that said where its composer is: frame-messages.js's
+`dock-at` and `dock`), and a client from before it shows it in the band.
+An action's `done`: what a client may say a moment once its post is
+taken, in the server's words (a Vault ask's Save to Vault: "<name> saved to
+your Vault"; its Allow: "<name> allowed"); a client from before it says
+nothing, or a word of its own.
 `image`: a picture beside its words (an old agent's), a platform path
 read with the person's credential; an `open` of a platform page opens
 in place. Their pages are told when notices change (`watch`'s `changed`).
@@ -2718,7 +2730,7 @@ share of the disk").
 | `PUT /api/computers/{id}/image` | its owner | `{image}` → the view: its next start's image; one the deployment lacks 400 |
 | `PUT /api/computers/{id}/agents/{fragment}` | the owner of both | → the view: the agent fragment runs on it, its own key the agent's identity, an editor of its own fragment. Again, nothing changes |
 | `DELETE /api/computers/{id}/agents/{fragment}` | the same | → the view: it signs nothing for the guest from now on. One gone or not on it: the view, unchanged |
-| `PUT /api/computers/{id}/agents/{fragment}/accounts/{provider}` | its owner | `{account: "<id>" \| null}` → the view: which of the owner's accounts at a several-account connection the agent uses (`null`, the oldest connected). Not theirs 404; another provider, or no `account`, 400 |
+| `PUT /api/computers/{id}/agents/{fragment}/accounts/{provider}` | its owner | `{account: "<id>" \| null, accounts?: ["<id>"] \| null}` → the view: the agent's default account (`account`; `null` follows the owner's chosen default, else oldest connected) and optional allowed subset (`accounts`). Omitting `accounts` or passing `accounts: null` clears any explicit subset (`account: null` allows every connected account; a non-null `account` keeps legacy single-account narrowing to that account). `account` not in `accounts` 400; an account not theirs 404; another provider or missing `account` 400 |
 | `PUT /api/computers/{id}/agents/{fragment}/connections` | its owner | `{connections: [provider] \| null}` → the view: the providers the agent may have swapped in; `null` every one its owner has (decision 44). One not offered, or none named, 400 |
 | `POST /api/computers/{id}/agents/{fragment}/door` | its owner | `{door, act: "link" \| "unlink" \| "adopt"}` → a ticket (An agent's doors). `door` a connector's id (else 400; `simplex` today); a link of one the deployment does not allow 403. Anyone else 404; an agent not on this computer 403 |
 | `POST /api/computers/{id}/ports/{port}/ticket` | its owner | `{path?}` → `{url, expiresAt}`: a one-time link (two minutes) signing a browser in to the computer's origin, `<24 hex>--computer.<suffix>` (`/__ticket`, then `/p/<port><path>`). `path` (default `/`) starts with `/`, at most 512 visible characters, with no `//`, `#`, `\`, `.` or `..` segment, else 400 |

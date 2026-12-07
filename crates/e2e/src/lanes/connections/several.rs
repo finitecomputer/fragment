@@ -174,6 +174,32 @@ pub(super) fn several(s: &mut Suite, api: &Api) -> Result<()> {
         &past.0,
     );
 
+    // nicknames and owner-chosen default (FIN-184)
+    let nick_work = shell(api, &a, "PUT", &format!("/api/connections/{SEVERAL}/accounts/{work}"), Some(&json!({ "nickname": "Work" })))?;
+    let pref_home = shell(api, &a, "PUT", &format!("/api/connections/{SEVERAL}/accounts/{home}"), Some(&json!({ "nickname": "Home", "default": true })))?;
+    let (accounts, row) = listed(api, &a)?;
+    s.ok(
+        "an owner can set nicknames and choose their default account, and GET /api/connections reflects both",
+        nick_work.status == 200
+            && pref_home.status == 200
+            && row["account"] == "home-a@oauth.test"
+            && accounts.iter().any(|x| x["id"] == work && x["nickname"] == "Work" && x.get("default").is_none())
+            && accounts.iter().any(|x| x["id"] == home && x["nickname"] == "Home" && x["default"] == true),
+        json!({ "row": row, "accounts": accounts }),
+    );
+    let clear_nick = shell(api, &a, "PUT", &format!("/api/connections/{SEVERAL}/accounts/{work}"), Some(&json!({ "nickname": null })))?;
+    let bad_nick = shell(api, &a, "PUT", &format!("/api/connections/{SEVERAL}/accounts/{work}"), Some(&json!({ "nickname": "a".repeat(41) })))?;
+    let missing_acct = shell(api, &a, "PUT", &format!("/api/connections/{SEVERAL}/accounts/data_installation_nonesuch"), Some(&json!({ "nickname": "Nope" })))?;
+    let (accounts, _) = listed(api, &a)?;
+    s.ok(
+        "nicknames can be cleared, overlong nicknames are refused 400, and unknown accounts return 404",
+        clear_nick.status == 200
+            && bad_nick.status == 400
+            && missing_acct.status == 404
+            && accounts.iter().any(|x| x["id"] == work && x.get("nickname").is_none()),
+        json!({ "clear": clear_nick.status, "bad": bad_nick.status, "missing": missing_acct.status }),
+    );
+
     // disconnecting one: named, the others stay
     let path = format!("/api/connections/{SEVERAL}");
     let unnamed = shell(api, &a, "DELETE", &path, None)?;

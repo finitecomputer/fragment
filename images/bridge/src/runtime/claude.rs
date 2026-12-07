@@ -323,6 +323,8 @@ struct Proc {
     started: bool,
     /// What it was started with (`--model`, `--effort`: `flags`).
     flags: ClaudeSettings,
+    /// Credential environment variables it was started with.
+    env_vars: Vec<(String, String)>,
 }
 
 /// One question of an `AskUserQuestion` call, shown as a card.
@@ -1168,6 +1170,153 @@ pub fn agents_md(agent: &Agent) -> String {
 /// only from v2.1.277). An agent's own `CLAUDE.md` is never written over.
 pub const CLAUDE_MD: &str = "@AGENTS.md\n";
 
+/// The credential environment variables a Claude process is started with
+/// (first occurrence per variable name wins, matching Hermes' `credential_vars`).
+fn credential_env_vars(agent: &Agent) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for cred in &agent.credentials {
+        for e in cred.env.iter().filter(|e| !withheld(e)) {
+            if !vars.iter().any(|(n, _)| n == e) {
+                vars.push((e.clone(), cred.placeholder.clone()));
+            }
+        }
+    }
+    vars
+}
+
+/// Where a Claude Code agent's multi-account connections catalog is stored,
+/// under `config_dir` (outside the agent's working repository so `git add`
+/// never picks it up).
+pub fn connections_file(config_dir: &Path, fragment: &str) -> PathBuf {
+    config_dir.join(crate::runtime::CLAUDE_CONNECTIONS_DIR).join(format!("{fragment}.json"))
+}
+
+/// Writes the agent's multi-account connections catalog (`FRAGMENT_CONNECTIONS_FILE`)
+/// atomically under `config_dir` when its contents changed, without following
+/// any guest-controlled symlinks: opens `<config_dir>/fragment-connections`
+/// with `O_DIRECTORY | O_NOFOLLOW` (never calling path-based `chown` on the
+/// directory) and creates/fchowns/renames the file strictly through that
+/// directory descriptor (`openat` `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchown`
+/// + `renameat`).
+fn write_connections_file(config_dir: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io::Result<PathBuf> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    std::fs::create_dir_all(config_dir)?;
+    let dir = config_dir.join(crate::runtime::CLAUDE_CONNECTIONS_DIR);
+    let dir_c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+    // Create the subdirectory if absent; never chown it (root-owned 0755 is
+    // traversable by the agent user and cannot be abused via a planted symlink).
+    // SAFETY: `dir_c` is a valid NUL-terminated path.
+    if unsafe { libc::mkdir(dir_c.as_ptr(), 0o755) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+    }
+    // Open the directory without following symlinks so all subsequent operations
+    // stay pinned to this real directory inode.
+    // SAFETY: `dir_c` is a valid NUL-terminated path.
+    let raw_dirfd = unsafe { libc::open(dir_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if raw_dirfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_dirfd` is a valid open file descriptor we just created.
+    let dirfd = unsafe { OwnedFd::from_raw_fd(raw_dirfd) };
+
+    let file_name = format!("{}.json", agent.fragment);
+    let file_c = CString::new(file_name.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in filename"))?;
+    let path = connections_file(config_dir, &agent.fragment);
+    let text = crate::runtime::connections_json(agent);
+
+    let unchanged = {
+        // SAFETY: `dirfd` and `file_c` are valid; O_NOFOLLOW rejects symlinks and
+        // O_NONBLOCK prevents a planted FIFO from blocking before the regular-file check.
+        let existing = unsafe { libc::openat(dirfd.as_raw_fd(), file_c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if existing >= 0 {
+            // SAFETY: `existing` is a newly opened regular/non-symlink fd.
+            let mut f = unsafe { std::fs::File::from_raw_fd(existing) };
+            let is_regular = f.metadata().map(|m| m.is_file()).unwrap_or(false);
+            if is_regular {
+                let mut cur = String::new();
+                use std::io::Read;
+                f.read_to_string(&mut cur).is_ok() && cur == text
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !unchanged {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+            ^ TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let tmp_name = format!("{}.{}-{:016x}.tmp", agent.fragment, std::process::id(), nonce);
+        let tmp_c = CString::new(tmp_name.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in tmp filename"))?;
+        // SAFETY: `dirfd` and `tmp_c` are valid; O_CREAT|O_EXCL|O_NOFOLLOW never follows symlinks.
+        let raw_fd = unsafe { libc::openat(dirfd.as_raw_fd(), tmp_c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644) };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is a newly opened descriptor.
+        let mut f = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let write_result = (|| -> std::io::Result<()> {
+            f.write_all(text.as_bytes())?;
+            if let Some((uid, gid)) = run_as {
+                // SAFETY: `f` is an open file descriptor we created with O_CREAT|O_EXCL|O_NOFOLLOW.
+                if unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            drop(f);
+            // SAFETY: `dirfd`, `tmp_c`, and `file_c` are valid.
+            if unsafe { libc::renameat(dirfd.as_raw_fd(), tmp_c.as_ptr(), dirfd.as_raw_fd(), file_c.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if write_result.is_err() {
+            // SAFETY: best-effort cleanup of the temp file we created inside `dirfd`.
+            unsafe { libc::unlinkat(dirfd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+        }
+        write_result?;
+    }
+    Ok(path)
+}
+
+/// Removes an agent's connection catalog without following symlinks on its
+/// directory, so a failed catalog refresh never leaves a stale nickname map
+/// behind for explicit account selection.
+fn remove_connections_file(config_dir: &Path, fragment: &str) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let dir = config_dir.join(crate::runtime::CLAUDE_CONNECTIONS_DIR);
+    let dir_c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+    // SAFETY: `dir_c` is a valid NUL-terminated path; O_NOFOLLOW rejects symlinks.
+    let raw_dirfd = unsafe { libc::open(dir_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if raw_dirfd < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) };
+    }
+    // SAFETY: `raw_dirfd` is a valid open file descriptor we just created.
+    let dirfd = unsafe { OwnedFd::from_raw_fd(raw_dirfd) };
+    let file_name = format!("{fragment}.json");
+    let file_c = CString::new(file_name.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in filename"))?;
+    // SAFETY: `dirfd` and `file_c` are valid; unlinkat operates only inside `dirfd`.
+    if unsafe { libc::unlinkat(dirfd.as_raw_fd(), file_c.as_ptr(), 0) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// The agent's working directory, made ready for its `claude`: its own
 /// (`run_as`'s), with its `AGENTS.md` as it is now and a `CLAUDE.md` that
 /// reads it if it has none.
@@ -1195,11 +1344,22 @@ pub fn prepare(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io
 #[allow(clippy::too_many_arguments)]
 async fn begin(cfg: &ClaudeConfig, ts: &TurnStart, cwd: &Path, id: &str, proc: &mut Option<Proc>, turn: &mut Option<Turn>, events: &mpsc::Sender<Event>, lease: Lease) {
     let message = message(ts);
-    // its agent asks another model or effort now (`agent.json`'s `claude`):
+    if let Err(e) = write_connections_file(&cfg.config_dir, &ts.agent, cfg.run_as) {
+        crate::ev!("claude.connections_failed", { "agent": ts.agent.fragment, "turn": ts.turn, "error": e.to_string() });
+        let _ = remove_connections_file(&cfg.config_dir, &ts.agent.fragment);
+        if let Some(p) = proc.take() {
+            stop(p).await;
+        }
+        let _ = events.send(Event::End { turn: ts.turn.clone(), outcome: Outcome::Error(format!("could not refresh connections catalog: {e}")) }).await;
+        return;
+    }
+    // its agent asks another model or effort now (`agent.json`'s `claude`),
+    // or its credential env vars changed (e.g. default account switched):
     // the process it idles in stops between turns, and this turn resumes
     // the session on the new ones
     let flags = flags(cfg, &ts.agent);
-    if let Some(p) = proc.take_if(|p| p.flags != flags) {
+    let env_vars = credential_env_vars(&ts.agent);
+    if let Some(p) = proc.take_if(|p| p.flags != flags || p.env_vars != env_vars) {
         crate::ev!("claude.flags_changed", { "turn": ts.turn, "from": p.flags, "to": flags });
         stop(p).await;
     }
@@ -1234,6 +1394,10 @@ fn flags(cfg: &ClaudeConfig, agent: &Agent) -> ClaudeSettings {
 /// Starts the session's `claude`: resuming it, or naming it new.
 fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) -> Result<Proc, String> {
     prepare(cwd, agent, cfg.run_as).map_err(|e| format!("{}: {e}", cwd.display()))?;
+    let conn_path = write_connections_file(&cfg.config_dir, agent, cfg.run_as).map_err(|e| {
+        let _ = remove_connections_file(&cfg.config_dir, &agent.fragment);
+        format!("{}: {e}", cfg.config_dir.display())
+    })?;
     let mut c = as_person(cfg, &cfg.bin);
     c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
     c.args(["--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio"]);
@@ -1248,13 +1412,14 @@ fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) 
     c.current_dir(cwd);
     // its terminal's `fragment` acts as the agent, for its owner, as a
     // Hermes agent's does (its profile's environment)
-    c.env("FRAGMENT_AS_AGENT", &agent.fragment).env("FRAGMENT_FOR", &agent.owner);
+    c.env("FRAGMENT_AS_AGENT", &agent.fragment)
+        .env("FRAGMENT_FOR", &agent.owner)
+        .env("FRAGMENT_CONNECTIONS_FILE", &conn_path);
     // the agent's connections, as every runtime's tools get them: a
     // placeholder its computer's egress swaps (never a model's key)
-    for cred in &agent.credentials {
-        for e in cred.env.iter().filter(|e| !withheld(e)) {
-            c.env(e, &cred.placeholder);
-        }
+    let env_vars = credential_env_vars(agent);
+    for (e, placeholder) in &env_vars {
+        c.env(e, placeholder);
     }
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = c.spawn().map_err(|e| match e.kind() {
@@ -1293,7 +1458,7 @@ fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) 
         }
     });
     crate::ev!("claude.start", { "agent": agent.fragment, "session": id, "resume": resume });
-    Ok(Proc { child, stdin, lines, stderr, resumed: resume, started: false, flags })
+    Ok(Proc { child, stdin, lines, stderr, resumed: resume, started: false, flags, env_vars })
 }
 
 async fn write(stdin: &mut ChildStdin, v: &Value) -> std::io::Result<()> {
@@ -1631,6 +1796,27 @@ mod tests {
         assert!(std::fs::read_to_string(cwd.join("AGENTS.md")).expect("again").contains("You are Rowan the Builder"));
         assert_eq!(std::fs::read_to_string(cwd.join("CLAUDE.md")).expect("its own"), "My own notes.\n", "never written over");
         assert!(NOT_INSTALLED.contains("claude auth login") && NOT_INSTALLED.contains("Install it"), "says what to do");
+        assert!(!cwd.join(".fragment-connections.json").exists(), "cwd stays free of connection catalogs");
+        let cfg_dir = dir.join("claude");
+        let conn = write_connections_file(&cfg_dir, &a, None).expect("connections file");
+        assert_eq!(conn, connections_file(&cfg_dir, &a.fragment));
+        assert!(conn.is_file());
+        // A symlink planted at the connections directory must be refused without writing through it.
+        let decoy = dir.join("decoy");
+        std::fs::create_dir_all(&decoy).expect("decoy dir");
+        let bad_cfg = dir.join("claude-symlink");
+        std::fs::create_dir_all(&bad_cfg).expect("bad cfg");
+        std::os::unix::fs::symlink(&decoy, bad_cfg.join(crate::runtime::CLAUDE_CONNECTIONS_DIR)).expect("symlink");
+        assert!(write_connections_file(&bad_cfg, &a, None).is_err(), "symlinked catalog dir is refused");
+        assert!(!decoy.join(format!("{}.json", a.fragment)).exists(), "symlink target untouched");
+        // remove_connections_file removes a real catalog file, ignores NotFound,
+        // and never follows a symlinked catalog directory.
+        std::fs::write(decoy.join(format!("{}.json", a.fragment)), "keep").expect("decoy file");
+        assert!(remove_connections_file(&bad_cfg, &a.fragment).is_err(), "symlinked dir refused on remove");
+        assert!(decoy.join(format!("{}.json", a.fragment)).is_file(), "decoy file untouched");
+        remove_connections_file(&cfg_dir, &a.fragment).expect("removed real catalog");
+        assert!(!conn.exists(), "catalog file removed");
+        remove_connections_file(&cfg_dir, &a.fragment).expect("removing missing catalog is Ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
