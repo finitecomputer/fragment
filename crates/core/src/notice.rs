@@ -29,12 +29,13 @@ pub enum ChangelogTarget {
 
 impl ChangelogTarget {
     pub fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim().trim_end_matches('/');
+        let s = raw.trim();
         if s.is_empty() || s.len() > CHANGELOG_TARGET_MAX_BYTES {
             return None;
         }
-        if fragment_proto::valid_fragment_name(s) {
-            return Some(ChangelogTarget::Fragment(s.to_string()));
+        let name = s.trim_end_matches('/');
+        if fragment_proto::valid_fragment_name(name) {
+            return Some(ChangelogTarget::Fragment(name.to_string()));
         }
         if !s.starts_with("https://") || !s.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>'\\;,".contains(&b)) {
             return None;
@@ -51,12 +52,15 @@ impl ChangelogTarget {
         if !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
             return None;
         }
-        let path = parsed.path().trim_end_matches('/');
-        let canonical = if path.is_empty() { origin } else { format!("{origin}{path}") };
+        // a path of its own is kept as configured, its trailing slash too (a
+        // host may serve only `/releases/`); the root is the origin
+        let path = parsed.path();
+        let canonical = if path == "/" { origin } else { format!("{origin}{path}") };
         Some(ChangelogTarget::Url(canonical))
     }
 
-    /// Resolves to the full URL for the changelog page (no trailing slash).
+    /// Resolves to the full URL for the changelog page: a fragment's origin,
+    /// or the configured URL as written (its root as its origin).
     pub fn resolve(&self, origin_of_fragment: impl FnOnce(&str) -> String) -> String {
         match self {
             ChangelogTarget::Fragment(name) => origin_of_fragment(name).trim_end_matches('/').to_string(),
