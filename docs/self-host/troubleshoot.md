@@ -29,6 +29,25 @@ again ([operate.md](operate.md#start-stop-and-restart)). If pf's rules
 are missing, load them again:
 `sudo launchctl kickstart -k system/chat.finite.fragment-box-pf`.
 
+### The site stopped answering, and `limactl list` says `Running`
+
+**Cause:** the VM's own process on the Mac ended (macOS ended it under
+memory pressure, or it crashed), and Lima kept running. The
+LaunchDaemon's script ends Lima then, and launchd starts the VM again,
+in about a minute: `~/fragment-box/vm.log` says `the VM's process … died`.
+A LaunchDaemon written before that script runs `limactl` itself, and the
+box stays down.
+
+**Fix:** start the VM again: `sudo launchctl kickstart -k
+system/chat.finite.fragment-box-vm`. If the LaunchDaemon runs `limactl`
+itself, stop Fragment in the box (`sudo systemctl stop fragment-box`),
+then write the script and the LaunchDaemon as
+[Step 11](install.md#step-11-the-stack-as-a-service) says, and load it
+again (`sudo launchctl bootout system/chat.finite.fragment-box-vm`,
+then Step 11's `install` and `bootstrap` lines). If it happens again,
+the Mac may be short of memory
+([below](#macos-slows-down-and-computers-time-out-while-starting)).
+
 ### The site answers `502 Bad Gateway`
 
 **Cause:** nginx runs, but Fragment doesn't: it is still starting, or it

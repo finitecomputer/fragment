@@ -95,6 +95,11 @@ pub const SAVE_RETRY_MS: i64 = 60_000;
 /// by default (`Rules`, the deployment's `computer_unsaved_max_ms`): thirty
 /// minutes, Paul's (2026-10-08; docs/computers.md, Lifecycle).
 pub const UNSAVED_MAX_MS_DEFAULT: i64 = 30 * 60_000;
+
+/// How long its owner lets Finite diagnose it once they switch it on
+/// (`PUT /api/computers/{id}/diagnose`): a day, Paul's (FIN-1108,
+/// 2026-12-05). It ends by itself; they may end it sooner.
+pub const DIAGNOSE_MS: i64 = 24 * 60 * 60_000;
 /// Awake saves that fail in a row before its owner is told (`notices`): one
 /// that fails is tried again a minute later, and a blip need not alarm
 /// anyone. A sleep's that fails is told at once: the bound runs from it.
