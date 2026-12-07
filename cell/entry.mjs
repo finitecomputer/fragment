@@ -342,6 +342,10 @@ class ContainerHost {
   #env;
   #report;
   #generation = 0;
+  // Until when its owner lets Finite diagnose it (FIN-1108, ms; 0: not):
+  // each egress intercept's props carry it (`#egress`), set by a start and
+  // by every arm, the owner's switch's included
+  #diagnose = 0;
   #backups;
   // A message from a tab's page is its person's use (an open tab holds
   // the computer only by its use, IDLE_MS after the last: fragment_core's
@@ -474,8 +478,9 @@ class ContainerHost {
   // overtaken meanwhile (a start after it, or a destroy begun: a sleep's
   // or a wipe's) starts nothing, answering false, and one overtaken by the
   // time its idle stop is set answers false too (that destroy ends it).
-  async start(generation, image, snapshot, env, instance, computer, swapHosts, codestorage, idleMs, disk) {
+  async start(generation, image, snapshot, env, instance, computer, swapHosts, codestorage, idleMs, disk, diagnose) {
     this.#generation = generation;
+    this.#diagnose = diagnose || 0;
     const destroys = this.#destroys;
     // `FRAGMENT_COMPUTER_INTERNET=off` (the e2e's fleet): a run must not
     // depend on public DNS, which local workerd's sidecar asks first for
@@ -518,14 +523,16 @@ class ContainerHost {
   }
 
   #egress(computer) {
-    return (route, disk) => this.#ctx.exports.ComputerEgress({ props: disk ? { computer, route, disk } : { computer, route } });
+    const diagnose = this.#diagnose;
+    return (route, disk) => this.#ctx.exports.ComputerEgress({ props: disk ? { computer, route, disk, diagnose } : { computer, route, diagnose } });
   }
 
   // Its running start `generation`'s intercepts again (a new isolate's),
   // and the runtime's idle stop, the safety net under the Computer DO's
   // own sleep.
-  async arm(generation, computer, idleMs, swapHosts, codestorage, disk) {
+  async arm(generation, computer, idleMs, swapHosts, codestorage, disk, diagnose) {
     if (generation !== this.#generation) return false;
+    this.#diagnose = diagnose || 0;
     await this.#intercept(computer, swapHosts, codestorage, disk);
     await settled(() => this.#c.setInactivityTimeout(idleMs));
     return generation === this.#generation;
@@ -930,7 +937,7 @@ export class ComputerEgress extends WorkerEntrypoint {
     // (Rust strips the relay's headers from every other answer besides)
     const asked = route === "api" && request.method === "GET" && new URL(request.url).pathname === "/api/computer/relay" && (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
     // a disk start's API names its life (`disk.epoch`): its guest's reads say whose
-    const answer = await rs.ComputerEgress.handle(request, this.env, this.ctx, computer, route, this.ctx.props.disk?.epoch ?? null);
+    const answer = await rs.ComputerEgress.handle(request, this.env, this.ctx, computer, route, this.ctx.props.disk?.epoch ?? null, this.ctx.props.diagnose || null);
     const lease = asked ? answer.headers.get("x-fragment-relay") : null;
     if (!lease) return answer;
     const h = answer.headers;
