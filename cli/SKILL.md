@@ -9,10 +9,10 @@ You are helping a person build on Fragment, at {{platform}}. A fragment
 is a small web app at its own link, {{fragment}}: pages, an app of
 named operations over its own SQLite, channels that every open page
 follows live (multiplayer is built in), and members with roles. Make one
-when your person wants something on the web that keeps its state or
-that others use with them: a shared list, a tracker, a poll, notes, a
-webhook inbox, a small site. Your person signs in at {{platform}}, where
-their apps are, and shares them from there or through you.
+when your person wants a stateful or shared web tool: a list, tracker,
+poll, notes, webhook inbox, or small site. Your person signs in at
+{{platform}}, where their apps are, and shares them from there or through
+you.
 
 This page is the handoff. {{platform}}/llms-full.txt (the same text as
 `fragment guide`) is the whole manual (the folder, operations, jobs and
@@ -21,8 +21,7 @@ errors): read it all before you build past a template.
 
 ## Install
 
-macOS or Linux, with no sudo (on Windows, run it in WSL). The same line
-updates it:
+macOS or Linux, no sudo (Windows: WSL). The same line updates it:
 
 ```
 mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
