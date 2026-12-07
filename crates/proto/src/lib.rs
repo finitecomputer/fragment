@@ -2790,6 +2790,33 @@ pub fn canonical_json(v: &Value) -> String {
     out
 }
 
+/// The object key serde_json keeps for itself. Since 1.0.157 (the fix for
+/// RUSTSEC-2026-0649) it refuses raw JSON holding an object that names
+/// this key first, and the platform keeps inputs, records and app answers
+/// as raw JSON: so an operation's input or a record's body that names it
+/// anywhere is refused (`holds_reserved_key`), before it can reach text
+/// the platform would later fail to read.
+pub const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+/// Whether `v` names `RESERVED_KEY` as an object key, at any depth.
+pub fn holds_reserved_key(v: &Value) -> bool {
+    // a stack, not recursion: a value built in code has no parser's depth limit
+    let mut open = vec![v];
+    while let Some(v) = open.pop() {
+        match v {
+            Value::Object(map) => {
+                if map.contains_key(RESERVED_KEY) {
+                    return true;
+                }
+                open.extend(map.values());
+            }
+            Value::Array(items) => open.extend(items),
+            _ => {}
+        }
+    }
+    false
+}
+
 fn write_canonical(v: &Value, out: &mut String) {
     match v {
         Value::Object(map) => {
@@ -3132,6 +3159,43 @@ mod tests {
         let b: Value = serde_json::from_str(r#"{"a":{"c":3,"d":2},"b":1}"#).unwrap();
         assert_eq!(canonical_json(&a), canonical_json(&b));
         assert_eq!(canonical_json(&a), r#"{"a":{"c":3,"d":2},"b":1}"#);
+    }
+
+    /// `RESERVED_KEY` is the key serde_json refuses in raw JSON: a value
+    /// naming it (parsed with it second, sorted first) is no raw value,
+    /// and the same value without it is. If serde_json renames its key,
+    /// this fails, and the constant follows it.
+    #[test]
+    fn the_reserved_key_is_the_one_serde_json_refuses() {
+        let named: Value = serde_json::from_str(&format!(r#"{{"text":"hi","x":{{"b":1,"{RESERVED_KEY}":2}}}}"#)).unwrap();
+        assert!(serde_json::value::to_raw_value(&named).is_err(), "serde_json refuses {RESERVED_KEY:?} in raw JSON");
+        let plain: Value = serde_json::from_str(r#"{"text":"hi","x":{"b":1,"c":2}}"#).unwrap();
+        assert!(serde_json::value::to_raw_value(&plain).is_ok());
+    }
+
+    /// The key is found as a key at any depth, escaped or not, and only as
+    /// a key: as a string, or as part of a longer key, it is anyone's.
+    #[test]
+    fn holds_reserved_key_finds_it_at_any_depth() {
+        let held = [
+            format!(r#"{{"{RESERVED_KEY}":1}}"#),
+            format!(r#"{{"a":[1,{{"b":{{"{RESERVED_KEY}":null}}}}]}}"#),
+            r#"{"a":{"$serde_json::private::RawValue":"x"}}"#.to_string(),
+        ];
+        for text in held {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert!(holds_reserved_key(&v), "{text}");
+        }
+        let free = [
+            r#"{"text":"hi","n":[1,{"m":2}]}"#.to_string(),
+            format!(r#"{{"a":"{RESERVED_KEY}","b":["{RESERVED_KEY}"]}}"#),
+            format!(r#"{{"{RESERVED_KEY}2":1,"x{RESERVED_KEY}":2}}"#),
+            "null".to_string(),
+        ];
+        for text in free {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert!(!holds_reserved_key(&v), "{text}");
+        }
     }
 
     /// A delivery is its documented shape: `type` beside the record, whose

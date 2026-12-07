@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use fragment_nip98::Keys;
-use fragment_proto::{limits, ErrorCode};
+use fragment_proto::{limits, ErrorCode, RESERVED_KEY};
 use serde_json::{json, Value};
 
 use super::app::ship;
@@ -177,6 +177,17 @@ pub fn posts(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         "a byte over it is 413, and appends nothing",
         r.status == 413 && r.code() == Some(ErrorCode::TooLarge) && records(api, &owner, &name, "chat").len() == 1,
+        &r,
+    );
+    // serde_json's own key, anywhere in a body (fragment_proto::RESERVED_KEY):
+    // sent as text, after another key, as any client may; a `Value` sent
+    // here would sort it first, which the cell's parser refuses on its own
+    let text = format!(r#"{{"id":"reserved","body":{{"text":"hi","x":{{"b":1,"{RESERVED_KEY}":2}}}}}}"#);
+    let call = Call { method: "POST", url: format!("{}/api/f/{name}/channels/chat", api.base), body: Some(text.into_bytes()), content_type: Some("application/json"), keys: Some(&editor), ..Call::default() };
+    let r = api.call(call)?;
+    s.ok(
+        "a body naming serde_json's own key is 400, and appends nothing",
+        r.status == 400 && r.code() == Some(ErrorCode::InvalidRequest) && records(api, &owner, &name, "chat").len() == 1,
         &r,
     );
 
