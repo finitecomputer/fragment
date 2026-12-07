@@ -164,6 +164,7 @@ mod cloudflare;
 mod cli_release;
 mod deploy;
 mod dev_agent;
+mod dev_guide;
 mod dns;
 mod eval_sinks;
 mod guards;
@@ -391,6 +392,16 @@ fn dev(args: &[String]) -> Result<()> {
         (Some(u), None) => format!("{u} (the fake)"),
         (None, _) => format!("WorkOS {}", workos.client_id),
     };
+    // the guide providers (`dev_guide`), when asked for and the WorkOS fake is
+    // there to connect them through
+    let guide = match (dev_guide::enabled(std::env::var_os(dev_guide::DEV_GUIDE_PROVIDERS).as_deref()), &workos_fake) {
+        (true, Some(fake)) => Some(dev_guide::DevGuide::start(fake)?),
+        (true, None) => {
+            println!("  {}=1 is ignored: Google and Linear connect through the WorkOS fake, and this stack signs in elsewhere", dev_guide::DEV_GUIDE_PROVIDERS);
+            None
+        }
+        (false, _) => None,
+    };
     let fleet = devstack::Fleet {
         host_secret: devstack::dev_secret("host-secret", || devstack::random_hex(32))?,
         codestorage_org: store.org.clone(),
@@ -468,11 +479,22 @@ fn dev(args: &[String]) -> Result<()> {
         computer_disks: None,
         // with the WorkOS fake (dev's default), its stand-in provider; a real
         // WorkOS environment has no such provider, so then none
-        providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()))),
+        providers: Some(match &guide {
+            Some(g) => g.providers(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth())))?,
+            None => dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth())),
+        }),
         operator_key_values: DEV_OPERATOR_KEYS.iter().map(|(name, _, key)| (name.to_string(), key.to_string())).collect(),
-        connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
+        connection_secret_values: workos_fake
+            .as_ref()
+            .map(|_| {
+                let mut secrets = vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())];
+                secrets.extend(guide.iter().flat_map(|_| dev_guide::DEV_GUIDE_ROWS).map(|name| (name.to_string(), "mock-connection-secret".into())));
+                secrets
+            })
+            .unwrap_or_default(),
         connection_tokens: None,
-        swap_upstream: None,
+        // the guide's fakes answer every swapped host's request (the rest echo)
+        swap_upstream: guide.as_ref().map(|g| g.upstream.url.clone()),
         // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
         connectors: celld.as_ref().map(|_| devstack::celld::connectors(false)),
         // wrangler's local store under cell/.wrangler/state; on celld, its
@@ -532,6 +554,10 @@ fn dev(args: &[String]) -> Result<()> {
     println!("  sign-in:      http://127.0.0.1:{DEV_PORT}/ via {workos_label}");
     if workos_fake.is_some() {
         println!("  connections:  {DEV_CONNECTION} (the WorkOS fake's stand-in: connects at once, nothing real)");
+    }
+    if let Some(g) = &guide {
+        println!("  guide:        INTERIM stand-ins (FIN-1137): google, linear and openrouter (the repo's rows), connected through the WorkOS fake (OpenRouter's own sign-in at {}), their hosts answered at {} by a fictional Calendar, Gmail, Drive, contacts and Garden Club workspace; connect them in Settings, Connections", g.openrouter.url, g.upstream.url);
+        println!("  guide chat:   Telegram's fake at {} (@CloverGardenBot), Slack's at {} (Garden Club); setup patches and addresses in target/devstack/guide-*.js|json", g.telegram.url, g.slack.url);
     }
     println!("  keys:         {}, and your own {DEV_OWN_KEY} (stand-ins: their hosts are .test names)", DEV_OPERATOR_KEYS.map(|(name, _, _)| name).join(", "));
     println!("  try one:      cargo xtask try todo | inbox   (in another terminal)");

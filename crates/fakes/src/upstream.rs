@@ -87,12 +87,18 @@ impl Upstream {
 
     /// With `vendors`: each a host and the fake that answers for it.
     pub fn start_with(vendors: Vec<(String, Handler)>) -> std::io::Result<Upstream> {
+        Self::start_with_routes(vendors.into_iter().map(|(h, f)| (h, String::new(), f)).collect())
+    }
+
+    /// With `routes`: each `(host, path_prefix, handler)` answers requests to
+    /// `host` whose path begins with `path_prefix` (empty prefix matches all).
+    pub fn start_with_routes(routes: Vec<(String, String, Handler)>) -> std::io::Result<Upstream> {
         let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
         let log = Arc::clone(&seen);
         let handler: Handler = Arc::new(move |req: &Request| {
             let v = seen_of(req);
             log.lock().expect("upstream log").push(v.clone());
-            if let Some((_, vendor)) = vendors.iter().find(|(host, _)| req.header("x-fragment-upstream-host") == Some(host.as_str())) {
+            if let Some((_, _, vendor)) = routes.iter().find(|(host, prefix, _)| req.header("x-fragment-upstream-host") == Some(host.as_str()) && req.path.starts_with(prefix.as_str())) {
                 return vendor(req);
             }
             // what arrived echoed as an event stream, and among bytes that are
@@ -124,5 +130,25 @@ impl Upstream {
     /// Every request that arrived, oldest first.
     pub fn seen(&self) -> Vec<Value> {
         self.seen.lock().expect("upstream log").clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A route answers its host's paths under its prefix and no others: the
+    /// same host's other paths, and other hosts, fall through to the echo.
+    #[test]
+    fn a_route_answers_its_hosts_prefix_alone() {
+        let mine: Handler = Arc::new(|_: &Request| Response::json(200, &json!({ "mine": true })));
+        let upstream = Upstream::start_with_routes(vec![("api.example.test".into(), "/v1/".into(), mine)]).expect("upstream");
+        let get = |host: &str, path: &str| -> String {
+            let r = reqwest::blocking::Client::new().get(format!("{}{path}", upstream.url)).header("x-fragment-upstream-host", host).send().expect("answer");
+            r.text().expect("body")
+        };
+        assert!(get("api.example.test", "/v1/things").contains("\"mine\":true"));
+        assert!(!get("api.example.test", "/v2/things").contains("\"mine\":true"));
+        assert!(!get("other.example.test", "/v1/things").contains("\"mine\":true"));
     }
 }

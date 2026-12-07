@@ -1612,3 +1612,55 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   agents' image built natively for each, pushed to a public registry by
   digest with its provenance attested, and the install steps download it
   from there.
+
+## Guide-capture stand-ins are fictional fakes behind a dev flag
+
+- **Shortcut:** to capture tutorial guides (and run evals) with real
+  Finite screens and no real accounts, `cargo xtask dev` with
+  `FRAGMENT_DEV_GUIDE_PROVIDERS=1` also starts fictional fakes: Google
+  Calendar, Gmail, Drive and contacts with Google's discovery documents
+  (`crates/fakes/src/guide/`, `crates/fakes/data/google-discovery/`), a
+  Linear workspace, OpenRouter's row and sign-in, a Telegram bot and a
+  Slack workspace with levers of their own (`Telegram::start_guide`,
+  `Slack::start_guide`, `POST /__guide/*`). `xtask/src/dev_guide.rs`
+  starts them, answers every swapped host with them
+  (`FRAGMENT_SWAP_UPSTREAM`), and writes `guide-fakes.json`,
+  `guide-telegram-patch.js` and `guide-slack-patch.js` under
+  `target/devstack/`. Local only: no e2e section, deployment or CI job
+  mounts any of it, and without the flag (exactly `1`) none starts.
+  Everything is `example.com` and made up, and its dates move with the
+  clock. Each file's header says "Guide-capture stand-in (interim)".
+- **Why:** agents cannot run a feature's golden path on a real
+  deployment, so guides and evals run only on a laptop's dev stack
+  (FIN-1137, https://linear.app/finitecomputer/issue/FIN-1137). These
+  fakes are the smallest thing that lets a laptop show the real screens
+  until scenario deploys exist.
+- **Risk:** they drift from the real vendors' shapes (the Google calls
+  are those `gws` and the google-workspace-finite skill make, nothing
+  more), and a guide captured on them shows fictional data, which no
+  hosted check proves.
+- **Delete when:** FIN-1137's scenario deploys run vendor fakes on a
+  hosted branch and the guides are captured there: then
+  `crates/fakes/src/guide/`, `crates/fakes/data/`, the `start_guide`
+  functions and levers in `telegram.rs` and `slack.rs`,
+  `Upstream::start_with_routes` if nothing else uses it, and
+  `xtask/src/dev_guide.rs` go. By 2027-03-31 if that has not landed,
+  this entry is re-justified or they go.
+- **How to use them:** run `FRAGMENT_DEV_GUIDE_PROVIDERS=1 cargo xtask
+  dev` (it needs the default WorkOS fake; with a real WorkOS the flag is
+  ignored and says so). Google, Linear and OpenRouter then connect in
+  Settings, Connections, at once. `target/devstack/guide-fakes.json`
+  names the fakes' addresses (`telegram`, `slack`, `openrouter`,
+  `upstream`).
+  - *Telegram:* in the setup page, run `guide-telegram-patch.js` in the
+    page before Connect (it points the page's calls at the fake), paste
+    any `<digits>:<secret>` token (the bot is @CloverGardenBot), then,
+    once connected, `curl -X POST "<telegram>/__guide/start?nonce=<the
+    pairing link's nonce>"` delivers the person's `/start <nonce>`
+    (optional `user` and `name`).
+  - *Slack:* run `guide-slack-patch.js` in the setup page before Connect
+    and paste any `xoxb-…` token and a signing secret. Then `curl -X POST
+    "<slack>/__guide/verify?url=<the chat's inbox>&secret=<the signing
+    secret>"` makes the Request URL check, and `…/__guide/dm?url=…&secret=…
+    &code=<the pairing code>` delivers the DM `pair <code>`, both signed
+    as Slack signs.
