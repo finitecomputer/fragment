@@ -181,19 +181,23 @@ during a start.
   that, so its later computer sections on celld meet refusals; each runs
   alone within it. A box sizes the budget for the computers it keeps awake
   (a stub guest uses about 250 MB of its 6 GiB).
-- **Cleanup:** a node reaps its VMs when it stops and when it starts again
-  on its project; a run killed outright has devstack destroy its node's by
-  celld's naming, and celld's image builder when the celld that started it
-  is gone (`celld::Engine::remove`; docs/technical-debt-ledger.md).
+- **Cleanup:** a dev or e2e node reaps its VMs when it stops and when it
+  starts again on its project; a run killed outright has devstack destroy
+  its node's by celld's naming, and celld's image builder when the celld
+  that started it is gone (`celld::Engine::remove`;
+  docs/technical-debt-ledger.md). A box keeps them
+  (`CELLD_KEEP_CONTAINERS=1`, crates/box `KEEP_VAR`): each agent's
+  computer object takes its own back at the next start, and celld reaps
+  one no object claims within 45 minutes; `fragment-box run` removes only
+  an image build its node left (`Engine::remove_orphan_builder`).
 - **Skips on celld,** each a gap of celld's:
   - a turn's keepalive across a deploy: the e2e's reload of `celld dev`
     restarts its node, which reaps its VMs. A deploy to a running celld
     node swaps its generation and keeps them, so the fix is a `celld dev`
     reload that does the same;
-  - a takeover after a crash of the node: a celld node that starts again
-    reaps the VMs it left, so a box's restart restarts every computer from
-    its last save. The fix is a node that keeps them for the cells that
-    come back to it, and reaps the rest after a while;
+  - a takeover after a crash of the node: dev's celld node reaps the VMs
+    it left when it starts again. A box's keeps them (above), so its
+    takeover after a crash is proven on a real box instead;
   - an export across a crash of the node: celld resumes an R2 multipart
     upload only in the process that began it;
   - Telegram (below).

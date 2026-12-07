@@ -54,7 +54,11 @@ it to sleep, a few seconds each. Its log says what became of each
 (`fragment-box stop: … saved (save N)`). When Fragment starts again, it
 wakes those computers from those saves (`fragment-box: woke … awake`).
 A stop waits 14 minutes at most for the saves. A computer that wasn't
-saved still stops, and starts again from its last save.
+saved keeps running while Fragment is down, and its agent takes it back,
+as it was, when Fragment starts again. So does every running computer
+when Fragment crashes. The exception is a computer whose saves have
+failed for 30 minutes, the longest one runs unsaved: it stops then,
+whatever Fragment does, and starts again from its last save.
 
 macrofiche, which keeps every app's source, is a service of its own:
 restarting Fragment leaves it running. Stop it only with Fragment
@@ -602,7 +606,9 @@ sudo systemctl restart fragment-box
 ```
 
 `rollback` makes the release before current again, and its agents'
-system image the engine's. It refuses when the
+system image the engine's. The older release then stops and starts as it
+did: if it predates keeping computers across restarts, a computer still
+running at the restart starts again from its last save. It refuses when the
 two releases store data differently, because the newer one may already
 have changed your data. Then restore the backup taken before the upgrade
 instead ([Restore](#restore)).
