@@ -42,11 +42,8 @@ mod tests {
     fn what_it_did_only_while_its_owner_lets_finite_diagnose() {
         assert!(on(Some(10), 9) && !on(Some(10), 10) && !on(None, 0), "until is theirs, and passes by itself");
         let (health, did) = (json!({ "egress": "api", "computer": "computer:aa", "status": 502 }), json!({ "path": "/x", "message": "words" }));
-        assert_eq!(
-            text(false, health.clone(), did.clone()).as_deref(),
-            Some(r#"{"egress":"api","computer":"computer:aa","status":502}"#),
-            "its health, by its id, always"
-        );
+        let alone: Value = serde_json::from_str(&text(false, health.clone(), did.clone()).unwrap()).unwrap();
+        assert_eq!(alone, health, "its health, by its id, always");
         let both: Value = serde_json::from_str(&text(true, health, did).unwrap()).unwrap();
         assert_eq!(both, json!({ "egress": "api", "computer": "computer:aa", "status": 502, "path": "/x", "message": "words" }));
         // a line with no health in it is written only while on

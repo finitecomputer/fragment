@@ -636,7 +636,8 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
             let called = calls::Called { providers: limited };
             let (sent, counted) = futures_util::future::join(fetch, tell(env, computer, &called)).await;
             if let Err(e) = counted {
-                console_error!("{}", json!({ "event": "pipe.uncounted", "computer": computer, "providers": called.providers, "error": e.code }));
+                // which providers only while it is diagnosed: what its agents called
+                crate::diagnose::failed(diagnose, js::now_ms(), json!({ "event": "pipe.uncounted", "computer": computer, "error": e.code }), json!({ "providers": called.providers }));
             }
             sent
         }
@@ -729,7 +730,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
             // told as a notice (`uses::count`)
             let counted = Used { agent, at_ms: at, uses };
             if let Err(e) = crate::ledger::ask(&env, &owner, &counted).await {
-                console_error!("{}", json!({ "egress": "swap", "used": "failed", "error": e.code }));
+                console_error!("{}", json!({ "egress": "swap", "computer": computer, "used": "failed", "error": e.code }));
             }
         });
     }

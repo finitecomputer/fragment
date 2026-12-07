@@ -743,7 +743,7 @@ impl DurableObject for ComputerCell {
             // the alarm its events set is theirs or the count's next
             self.count_stored_later();
             if let Err(e) = self.drive_with(Some(Event::Alarm), false).await {
-                self.say_failed(json!({ "computer": "alarm", "error": e.code }), json!({ "message": e.message }));
+                self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "failed": "alarm", "error": e.code }), json!({ "message": e.message }));
             }
         }
         // a made computer always has an alarm after one (its lifecycle's, or
@@ -904,7 +904,8 @@ async fn hand_over_uses(sql: &SqlStorage, env: &Env, id: &str, owner: &str) -> C
         let take = format!(r#"{{"id":{take_id},"month":{},"rows":{value}}}"#, month.0);
         match crate::ledger::asked(env, owner, <uses::TakeUses as crate::ledger::Route>::PATH, take).await {
             Ok(_) => {}
-            Err(e) if e.refused.is_some() => console_error!("{}", json!({ "computer": id, "uses_refused": month.label(), "rows": value })),
+            // how many, never whose or what (its agents' calls: FIN-1108)
+            Err(e) if e.refused.is_some() => console_error!("{}", json!({ "computer": id, "uses_refused": month.label(), "rows": serde_json::from_str::<Vec<Value>>(value).map(|r| r.len()).ok(), "error": e.code })),
             Err(e) => return Err(e.into()),
         }
         sql.exec("DELETE FROM meta WHERE key = ?", vec![key.into()])?;
@@ -976,7 +977,7 @@ impl ComputerCell {
                 // kept: the debt goes once these lines stop
                 // (docs/technical-debt-ledger.md)
                 if old {
-                    console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "lifecycle_old_flags": life.phase }));
+                    self.say(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "lifecycle_old_flags": unpathed(json!(life.phase)) }), json!({ "lifecycle_old_flags": life.phase }));
                 }
                 Ok(life)
             }
@@ -1697,7 +1698,7 @@ impl ComputerCell {
             // the start under way is the restart's, asked of no ledger again
             self.may_start(json!("restart")).await?;
             self.update_saves(|s| s.restart_fresh())?;
-            console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "restart": life.generation(), "phase": life.phase }));
+            self.say(json!({ "computer": self.meta(MetaKey::Id)?, "restart": life.generation(), "phase": unpathed(json!(life.phase)) }), json!({ "phase": life.phase }));
         }
         // its answer, the view as its start was owed (`drive_events`); one
         // that never was (a sleep under way, now the restart's) as it ends
@@ -1739,7 +1740,7 @@ impl ComputerCell {
     /// failure is logged; they go with the next flush.
     async fn flush_awake(&self) {
         if let Err(e) = self.try_flush_awake().await {
-            self.say_failed(json!({ "computer": "awake-flush", "error": e.code }), json!({ "message": e.message }));
+            self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "failed": "awake-flush", "error": e.code }), json!({ "message": e.message }));
         }
     }
 
@@ -2183,11 +2184,11 @@ impl ComputerCell {
                     // one line per start that came up (lesson 14): what it restored
                     Ok(Some((restored, rollbacks))) => console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "restored": restored, "rollbacks": rollbacks })),
                     Ok(None) => {}
-                    Err(e) => self.say_failed(json!({ "computer": "restored", "generation": generation, "error": e.code }), json!({ "message": e.message })),
+                    Err(e) => self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "failed": "restored", "generation": generation, "error": e.code }), json!({ "message": e.message })),
                 }
                 // a wake refused before (the ledger's why) is no longer so
                 if let Err(e) = self.delete_meta(MetaKey::Note) {
-                    self.say_failed(json!({ "computer": "note", "generation": generation, "error": e.code }), json!({ "message": e.message }));
+                    self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "failed": "note", "generation": generation, "error": e.code }), json!({ "message": e.message }));
                 }
                 Event::Ready { generation }
             }
@@ -2768,7 +2769,8 @@ impl ComputerCell {
         let held = polled["ok"] == true;
         // one line per hold; one unanswered says what the guest said of it
         let unheld = if held { None } else { Some(self.unheld(&g).await) };
-        console_log!("{}", json!({ "computer": id, "hold": generation, "held": held, "sleep": sleeping, "ms": self.now() - t0, "tries": polled["tries"], "last": polled["last"], "unheld": unheld }));
+        // its last try's words (an exec's error) only while it is diagnosed
+        self.say(json!({ "computer": id, "hold": generation, "held": held, "sleep": sleeping, "ms": self.now() - t0, "tries": polled["tries"], "unheld": unheld }), json!({ "last": polled["last"] }));
         Event::Held { generation, held }
     }
 
@@ -3593,7 +3595,7 @@ impl ComputerCell {
         let (states, until) = match crate::connections::connection_states(&self.env, self.cfg, owner, self.workos_user(owner), Some(&mut listed)).await {
             Ok(s) => (s, now + STATES_TTL_MS),
             Err(e) => {
-                self.say_failed(json!({ "computer": "connection-states", "error": e.code }), json!({ "message": e.message }));
+                self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "failed": "connection-states", "error": e.code }), json!({ "message": e.message }));
                 (BTreeMap::new(), now + STATES_RETRY_MS)
             }
         };
@@ -4932,7 +4934,7 @@ impl ComputerCell {
             return;
         }
         if let Err(e) = self.drive_after(None).await {
-            self.say_failed(json!({ "computer": "keepalive-closed", "error": e.code }), json!({ "message": e.message }));
+            self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "failed": "keepalive-closed", "error": e.code }), json!({ "message": e.message }));
         }
     }
 
