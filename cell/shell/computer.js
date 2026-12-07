@@ -244,9 +244,11 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       fields.set(fieldKey(n), input);
     }
     input.disabled = pending.has(n.id);
-    // Enter is the action that takes it (Save)
+    // Enter is the action that takes it (Save, Replace) where that is the
+    // card's main one: beside Allow, a Replace is a press of its own
     input.onkeydown = (e) => {
-      const a = e.key === "Enter" ? (n.actions ?? []).find((x) => x.field) : null;
+      const main = (n.actions ?? [])[0];
+      const a = e.key === "Enter" && main?.field ? main : null;
       if (!a) return;
       e.preventDefault();
       act(n, a);

@@ -5503,8 +5503,8 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
         asked.status == 200 && docked && narrow,
         json!({ "desktop": seen, "phone": phone }),
     );
-    let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_replaced'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")?;
-    b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Replace')?.click(), true)")?;
+    // Enter in its field is Replace, its main answer
+    let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_replaced'; i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return true; })()")?;
     let said = b.until(page, &format!("document.querySelector('#ask-dock:not([hidden]) .ask-done')?.innerText.includes({})", js(&format!("{name} replaced in your Vault"))), wait);
     let _ = b.screenshot(page, &shots.join("vault-replace-docked-replaced.png"));
     let gone = b.until(page, "document.getElementById('ask-dock').hidden", wait);
@@ -5512,7 +5512,7 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
     let kept_rest = ["hosts", "place", "agents"].iter().all(|f| now[*f] == was[*f]);
     let swapped = now["revision"] != was["revision"] && now["setAt"].as_i64() > was["setAt"].as_i64();
     s.ok(
-        "Replace from it says it was replaced, by name, a moment, then the card goes; the secret has a new value (a new revision and setAt) and keeps its hosts, place and agents",
+        "Replace from it (Enter in its field) says it was replaced, by name, a moment, then the card goes; the secret has a new value (a new revision and setAt) and keeps its hosts, place and agents",
         typed == true && said && gone && kept_rest && swapped,
         json!({ "said": said, "gone": gone, "was": was, "now": now }),
     );
@@ -5548,12 +5548,17 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
     let offered = b.until(page, &answers("Allow,Replace,Decline"), std::time::Duration::from_secs(120));
     b.eval(page, &format!("({row}?.scrollIntoView({{ block: 'center' }}), true)"))?;
     let _ = b.screenshot(page, &shots.join("vault-allow-or-replace-band-1280-light.png"));
+    // beside Allow, Enter in the field replaces nothing: Replace is a press of its own
+    let was = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    b.eval(page, &format!("(() => {{ const i = {row}?.querySelector('input.notice-field'); if (!i) return false; i.value = 'github_pat_e2e_enter'; i.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true }})); return true; }})()"))?;
+    b.eval(page, settled)?;
+    let stayed = b.eval(page, &answers("Allow,Replace,Decline"))? == true && secret(&shell(api, session, "GET", "/api/vault", None, &[])?)["revision"] == was["revision"];
     b.eval(page, &format!("([...({row}?.querySelectorAll('.notice-actions button') ?? [])].find((x) => x.textContent === 'Decline')?.click(), true)"))?;
     let declined = b.until(page, &format!("!{row}"), wait);
     s.ok(
-        "asked by a name its person keeps with no --replace, the card offers the field and Replace beside Allow, so they can fix it even when the agent didn't ask; Decline takes it away",
-        asked.status == 200 && offered && declined,
-        json!({ "offered": offered, "declined": declined }),
+        "asked by a name its person keeps with no --replace, the card offers the field and Replace beside Allow, so they can fix it even when the agent didn't ask; Enter in the field there replaces nothing; Decline takes it away",
+        asked.status == 200 && offered && stayed && declined,
+        json!({ "offered": offered, "stayed": stayed, "declined": declined }),
     );
     open_row(b, page, chat, wait)?;
     shell(api, session, "DELETE", &format!("/api/vault/{name}"), None, &[])?;
