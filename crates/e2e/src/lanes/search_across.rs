@@ -309,5 +309,74 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
             && from(&agent_archive.body).contains(&shard1),
         json!({ "r1": r1, "r2": r2, "r3": r3, "across": across_shards.body, "kept": still_kept.body, "secret": no_secret.body, "agent": agent_archive.body }),
     );
+
+    // ---- authoritative archived-shard eligibility (`?archived=false`) for owner agents + `ifOwnedOfKind` CAS on shard creation
+    let arch_shard1 = api.signed(&cli, "PUT", &format!("/api/fragments/{shard1}/archived"), Some(&json!({ "archived": true })))?;
+    anyhow::ensure!(arch_shard1.status == 200, "archiving {shard1}: {arch_shard1}");
+    let agent_all = api.signed(&cli_agent, "GET", &format!("/api/fragments?for={cli_id}"), None)?;
+    let agent_active = api.signed(&cli_agent, "GET", &format!("/api/fragments?for={cli_id}&archived=false"), None)?;
+    let agent_bad_q = api.signed(&cli_agent, "GET", &format!("/api/fragments?for={cli_id}&archived=true"), None)?;
+    let list_names = |body: &Value| -> Vec<String> {
+        body["fragments"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(str::to_string)).collect()
+    };
+    let all_names = list_names(&agent_all.body);
+    let active_names = list_names(&agent_active.body);
+    let shard1_row_archived_hidden = agent_all.body["fragments"]
+        .as_array()
+        .and_then(|a| a.iter().find(|f| f["name"] == shard1))
+        .is_some_and(|f| !f["archived"].as_bool().unwrap_or(false));
+    s.ok(
+        "GET /api/fragments?for=<owner>&archived=false excludes owner-archived shards while normal ?for=<owner> keeps them reachable with archived:false (and invalid archived=true is 400)",
+        agent_all.status == 200
+            && agent_active.status == 200
+            && agent_bad_q.status == 400
+            && all_names.contains(&shard1)
+            && all_names.contains(&shard2)
+            && shard1_row_archived_hidden
+            && !active_names.contains(&shard1)
+            && active_names.contains(&shard2),
+        json!({ "all": all_names, "active": active_names, "bad": agent_bad_q.body }),
+    );
+
+    // `ifOwnedOfKind` CAS guard: stale set -> 409 Conflict; matching set -> 200; replay with prior set -> 409 Conflict; non-sessions template -> 400
+    let mut current_shards = vec![shard1.clone(), shard2.clone()];
+    current_shards.sort();
+    let cas_stale = api.signed(
+        &cli,
+        "POST",
+        "/api/fragments",
+        Some(&json!({ "label": "sessions-3", "template": "sessions", "title": "Session Archive 3", "ifOwnedOfKind": [] })),
+    )?;
+    let cas_bad_tpl = api.signed(
+        &cli,
+        "POST",
+        "/api/fragments",
+        Some(&json!({ "label": "chat-cas", "template": "chat", "ifOwnedOfKind": current_shards })),
+    )?;
+    let cas_ok = api.signed(
+        &cli_agent,
+        "POST",
+        &format!("/api/fragments?for={cli_id}"),
+        Some(&json!({ "label": "sessions-3", "template": "sessions", "title": "Session Archive 3", "ifOwnedOfKind": current_shards })),
+    )?;
+    if cas_ok.status == 200 {
+        s.owned(&cas_ok.body, &cli);
+    }
+    let cas_replay = api.signed(
+        &cli,
+        "POST",
+        "/api/fragments",
+        Some(&json!({ "label": "sessions-3", "template": "sessions", "title": "Session Archive 3", "ifOwnedOfKind": current_shards })),
+    )?;
+    s.ok(
+        "POST /api/fragments with ifOwnedOfKind serializes session shard creation through the owner Principal DO (409 on stale/replayed set, 200 on matching set, 400 on non-sessions template)",
+        cas_stale.status == 409
+            && cas_stale.body["error"] == "conflict"
+            && cas_bad_tpl.status == 400
+            && cas_ok.status == 200
+            && cas_replay.status == 409
+            && cas_replay.body["error"] == "conflict",
+        json!({ "stale": cas_stale.body, "badTpl": cas_bad_tpl.body, "ok": cas_ok.body, "replay": cas_replay.body }),
+    );
     Ok(())
 }

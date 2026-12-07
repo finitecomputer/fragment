@@ -257,7 +257,7 @@ impl Move<'_> {
     /// only once its door holds the link (`bind`).
     async fn make(&self, rec: &Value) -> CellResult<Value> {
         let name = text(rec, "connector");
-        let create = CreateFragment { name: name.into(), label: None, visibility: None, template: Some(TEMPLATE.into()), title: None, agent: None };
+        let create = CreateFragment { name: name.into(), label: None, visibility: None, template: Some(TEMPLATE.into()), title: None, agent: None, if_owned_of_kind: None };
         let mut made = crate::create_fragment(self.env, self.cfg, self.url, create, self.person.clone()).await?;
         // made already (its name taken: by a `go` that stopped, or lost its
         // answer): refused, `already_exists`, never a second (the CLI says

@@ -11,13 +11,13 @@
 //! owner (`FRAGMENT_FOR`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use fragment_core::chat_rollup::{self, ChatRecord, ShardChoice, ShardState, Speaker, CHUNKS_MAX};
 use fragment_core::session::{self, Entry, Kind, Session};
 use fragment_proto::{
-    Author, ChannelPage, CreateFragment, Created, FragmentKind, FragmentList, FragmentStatus, IdentityKind, InviteList, ListedFragment, MemberList, Role, Visibility,
+    Author, ChannelPage, CreateFragment, Created, ErrorBody, ErrorCode, FragmentKind, FragmentList, FragmentStatus, IdentityKind, InviteList, ListedFragment, MemberList, Role, Visibility,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +31,9 @@ use crate::codestorage::{CodeStorage, Wants};
 const CHANNEL_PAGES_MAX: usize = 500;
 /// Maximum actionable chats rolled up in a single automatic invocation.
 const CHATS_PER_RUN_MAX: usize = 256;
+/// Maximum placement convergence retries when a concurrent roll-up creates a
+/// new archive shard between inspection and shard creation (`409 Conflict`).
+const PLACEMENT_TRIES: usize = 6;
 
 /// Summary returned by `fragment session rollup`.
 #[derive(Debug, Serialize)]
@@ -262,7 +265,12 @@ fn read_speakers(c: &Client, chat: &str) -> Result<BTreeMap<String, Speaker>> {
     Ok(out)
 }
 
-fn create_shard(c: &Client, label: &str, title: &str) -> Result<String> {
+enum CreateShard {
+    Created(String),
+    Conflict(String),
+}
+
+fn create_shard(c: &Client, label: &str, title: &str, expected_owned: &[String]) -> Result<CreateShard> {
     let body = CreateFragment {
         name: String::new(),
         label: Some(label.to_string()),
@@ -270,9 +278,18 @@ fn create_shard(c: &Client, label: &str, title: &str) -> Result<String> {
         template: Some(session::TEMPLATE.to_string()),
         title: Some(title.to_string()),
         agent: None,
+        if_owned_of_kind: Some(expected_owned.to_vec()),
     };
-    let made: Created = c.call_as(c.post_json("/api/fragments", &body)?)?;
-    Ok(made.name)
+    let resp = c.post_json("/api/fragments", &body)?;
+    if resp.status == 409 {
+        if let Ok(err) = serde_json::from_slice::<ErrorBody>(&resp.body) {
+            if err.error == ErrorCode::Conflict {
+                return Ok(CreateShard::Conflict(err.message));
+            }
+        }
+    }
+    let made: Created = c.call_as(resp)?;
+    Ok(CreateShard::Created(made.name))
 }
 
 fn merge_search(acc: search::Searched, next: search::Searched, archive: &str, problems: &mut Vec<String>) -> search::Searched {
@@ -300,6 +317,17 @@ fn merge_search(acc: search::Searched, next: search::Searched, archive: &str, pr
 }
 
 pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_run: bool) -> Result<RolledUp> {
+    run_with_hook(c, idle_days, chats, split_at, dry_run, &mut || {})
+}
+
+fn run_with_hook<F: FnMut()>(
+    c: &Client,
+    idle_days: u64,
+    chats: Vec<String>,
+    split_at: u64,
+    dry_run: bool,
+    on_before_create: &mut F,
+) -> Result<RolledUp> {
     if split_at == 0 {
         return Err(usage("--split-at must be at least 1".to_string()));
     }
@@ -309,7 +337,30 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         }
     }
     let resolved_only: Vec<String> = chats.iter().map(|n| c.fragment(n)).collect::<Result<_>>()?;
+    let mut made_any = false;
+
+    'placement: for attempt in 1..=PLACEMENT_TRIES {
     let mut list: FragmentList = c.call_as(c.get("/api/fragments")?)?;
+    // `GET /api/fragments?for=<owner>` strips personal list flags (returning
+    // `archived: false` on every row) so private preferences stay off normal
+    // rows. Query the platform's authoritative `?archived=false` filter when
+    // acting as an agent so owner-archived shards are excluded from receiving
+    // new chats while remaining in `list` for in-place updates.
+    let active_archive_names: Option<BTreeSet<String>> = if c.agent().is_some() {
+        let active: FragmentList = c
+            .call_as(c.get("/api/fragments?archived=false")?)
+            .context("listing active non-archived fragments")?;
+        Some(
+            active
+                .fragments
+                .into_iter()
+                .filter(|f| f.kind == FragmentKind::Sessions && (f.role == Role::Owner || f.owned))
+                .map(|f| f.name)
+                .collect(),
+        )
+    } else {
+        None
+    };
     let mut problems = Vec::new();
 
     // When acting as an agent for an owner, `GET /api/fragments?for=...` strips
@@ -354,6 +405,7 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         .cloned()
         .collect();
     owned_archive_rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut expected_owned_shards: Vec<String> = owned_archive_rows.iter().map(|r| r.name.clone()).collect();
 
     let mut row_by_name: BTreeMap<String, ListedFragment> = BTreeMap::new();
     let mut private_shards: BTreeSet<String> = BTreeSet::new();
@@ -389,7 +441,11 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         };
         private_shards.insert(row.name.clone());
         all_private_shards.push(state.clone());
-        if !row.archived {
+        let is_active = match &active_archive_names {
+            Some(active) => active.contains(&row.name),
+            None => !row.archived,
+        };
+        if is_active {
             open_for_new_shards.push(state);
         }
         if inspected.needs_index_repair {
@@ -657,13 +713,35 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         });
     }
 
-    // Materialize any newly planned shards, then write + index each touched shard.
+    // Materialize any newly planned shards under the owner's Principal DO CAS
+    // precondition (`ifOwnedOfKind`). If a concurrent roll-up creates a shard
+    // first (`409 Conflict`), reload and re-plan so both runs converge onto the
+    // single winning shard instead of creating duplicate shards.
     let mut created_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut made = false;
-    for (placeholder, label, title) in new_shards_planned {
-        let real = create_shard(c, &label, &title)?;
-        created_map.insert(placeholder, real);
-        made = true;
+    let mut made = made_any;
+    if !new_shards_planned.is_empty() {
+        on_before_create();
+        for (placeholder, label, title) in new_shards_planned {
+            match create_shard(c, &label, &title, &expected_owned_shards)? {
+                CreateShard::Created(real) => {
+                    expected_owned_shards.push(real.clone());
+                    expected_owned_shards.sort();
+                    created_map.insert(placeholder, real);
+                    made = true;
+                    made_any = true;
+                }
+                CreateShard::Conflict(why) => {
+                    if attempt < PLACEMENT_TRIES {
+                        std::thread::sleep(Duration::from_millis(50 * attempt as u64));
+                        continue 'placement;
+                    }
+                    anyhow::bail!(crate::api::CodedError {
+                        code: crate::api::Code::Conflict,
+                        msg: format!("archive shard creation conflicted after {PLACEMENT_TRIES} attempts: {why}"),
+                    });
+                }
+            }
+        }
     }
 
     let mut updated_shards = all_private_shards;
@@ -796,7 +874,7 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         };
     }
 
-    Ok(RolledUp {
+    return Ok(RolledUp {
         dry_run: false,
         idle_days,
         split_at,
@@ -812,7 +890,9 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
         refused,
         problems,
         search: merged_search,
-    })
+    });
+    }
+    unreachable!("placement loop always returns or bails on the final attempt")
 }
 
 pub fn print(r: &RolledUp) {
@@ -855,13 +935,15 @@ pub fn print(r: &RolledUp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{AgentMode, Signer};
     use fragment_core::session::Index;
     use fragment_fakes::codestorage::{CodeStorage as FakeCs, Options as CsOptions};
     use fragment_fakes::http::{Request, Response, Server};
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Barrier, Mutex};
 
     const OWNER: &str = "npub1owner";
+    const AGENT: &str = "agent--a1b2";
 
     struct HostState {
         cs: Arc<FakeCs>,
@@ -869,6 +951,8 @@ mod tests {
         chats: BTreeMap<String, Vec<Value>>,
         search_chunks: BTreeMap<String, u64>,
         created_seq: usize,
+        in_flight_sessions_create: bool,
+        create_delay_ms: u64,
     }
 
     struct MockHost {
@@ -894,6 +978,8 @@ mod tests {
                 chats: BTreeMap::new(),
                 search_chunks: BTreeMap::new(),
                 created_seq: 0,
+                in_flight_sessions_create: false,
+                create_delay_ms: 0,
             }));
             let st = Arc::clone(&state);
             let http = reqwest::blocking::Client::new();
@@ -903,6 +989,10 @@ mod tests {
         }
 
         fn add_archive(&self, name: &str, title: &str, chunks: u64) {
+            self.add_archive_with_archived(name, title, chunks, false);
+        }
+
+        fn add_archive_with_archived(&self, name: &str, title: &str, chunks: u64, archived: bool) {
             self.cs.seed_repo(name, &[("fragment.json", br#"{"template":"sessions"}"#)]);
             self.cs.enable_search(name);
             let mut s = self.state.lock().unwrap();
@@ -912,7 +1002,8 @@ mod tests {
                 "owned": true,
                 "kind": "sessions",
                 "title": title,
-                "onlyYou": true
+                "onlyYou": true,
+                "archived": archived
             }));
             s.search_chunks.insert(name.to_string(), chunks);
         }
@@ -936,6 +1027,28 @@ mod tests {
         fn client(&self) -> Client {
             Client::new(&self.url, crate::auth::fixed(7))
         }
+
+        fn agent_client(&self) -> Client {
+            Client::new(
+                &self.url,
+                Signer::Agent(AgentMode {
+                    agent: AGENT.to_string(),
+                    acting_for: Some(OWNER.to_string()),
+                }),
+            )
+        }
+
+        fn owned_session_shards(&self) -> Vec<String> {
+            let s = self.state.lock().unwrap();
+            let mut names: Vec<String> = s
+                .fragments
+                .iter()
+                .filter(|f| f["kind"] == "sessions")
+                .filter_map(|f| f["name"].as_str().map(str::to_string))
+                .collect();
+            names.sort();
+            names
+        }
     }
 
     fn forward_to_cs(cs_url: &str, http: &reqwest::blocking::Client, req: &Request) -> Response {
@@ -955,13 +1068,78 @@ mod tests {
 
     fn handle(state: &Arc<Mutex<HostState>>, http: &reqwest::blocking::Client, req: &Request) -> Response {
         if req.method == "GET" && req.path == "/api/fragments" {
+            let active_only = match req.query.get("archived").map(String::as_str) {
+                None => false,
+                Some("false") => true,
+                Some(_) => {
+                    return Response::json(
+                        400,
+                        &json!({ "error": "invalid_request", "message": "archived must be false when named: ?archived=false" }),
+                    );
+                }
+            };
+            let acting_for_owner = req.query.get("for").map(String::as_str) == Some(OWNER);
             let s = state.lock().unwrap();
-            return Response::json(200, &json!({ "fragments": s.fragments }));
+            let fragments: Vec<Value> = s
+                .fragments
+                .iter()
+                .filter(|f| !active_only || !f["archived"].as_bool().unwrap_or(false))
+                .map(|f| {
+                    if acting_for_owner {
+                        // Mirror `cell/src/lib.rs::reachable`: personal list flags
+                        // are stripped (`archived: false`, `previewAt: null`, etc.).
+                        let mut row = f.clone();
+                        let obj = row.as_object_mut().unwrap();
+                        obj.insert("role".into(), json!("editor"));
+                        obj.insert("owned".into(), json!(true));
+                        obj.insert("archived".into(), json!(false));
+                        obj.insert("onlyYou".into(), json!(false));
+                        obj.remove("sharing");
+                        obj.remove("previewAt");
+                        row
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect();
+            return Response::json(200, &json!({ "fragments": fragments }));
         }
         if req.method == "POST" && req.path == "/api/fragments" {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
             let label = body["label"].as_str().unwrap_or("sessions");
             let title = body["title"].as_str().unwrap_or("Session Archive");
+            let expected_guard: Option<BTreeSet<String>> = body
+                .get("ifOwnedOfKind")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+            let delay_ms = {
+                let mut s = state.lock().unwrap();
+                if let Some(expected) = expected_guard {
+                    if s.in_flight_sessions_create {
+                        return Response::json(
+                            409,
+                            &json!({ "error": "conflict", "message": "another session archive shard creation is already in flight for this owner; reload and retry" }),
+                        );
+                    }
+                    let current: BTreeSet<String> = s
+                        .fragments
+                        .iter()
+                        .filter(|f| f["kind"] == "sessions")
+                        .filter_map(|f| f["name"].as_str().map(str::to_string))
+                        .collect();
+                    if current != expected {
+                        return Response::json(
+                            409,
+                            &json!({ "error": "conflict", "message": "owned session archive shards changed since inspection; reload and retry" }),
+                        );
+                    }
+                    s.in_flight_sessions_create = true;
+                }
+                s.create_delay_ms
+            };
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
             let mut s = state.lock().unwrap();
             s.created_seq += 1;
             let suffix = format!("s{:03}", s.created_seq);
@@ -974,9 +1152,11 @@ mod tests {
                 "owned": true,
                 "kind": "sessions",
                 "title": title,
-                "onlyYou": true
+                "onlyYou": true,
+                "archived": false
             }));
             s.search_chunks.insert(name.clone(), 0);
+            s.in_flight_sessions_create = false;
             return Response::json(
                 200,
                 &json!({
@@ -1241,5 +1421,256 @@ mod tests {
         assert_ne!(res.archive, shard1);
         let key = session::key(chat_rollup::ORIGIN, chat).unwrap();
         assert!(host.cs.file_at(&res.archive, "main", &session::session_path(&key)).is_some());
+    }
+
+    /// Two overlapping roll-ups (a person and their agent acting `for=<owner>`)
+    /// that BOTH finish inspection with 0 existing shards before EITHER calls
+    /// `create_shard` must serialize through `ifOwnedOfKind` and converge on
+    /// exactly one destination shard holding the conversation.
+    #[test]
+    fn concurrent_rollup_first_shard_converges_to_one_shard() {
+        let host = MockHost::start();
+        host.state.lock().unwrap().create_delay_ms = 40;
+        let chat = "race-first--1111";
+        host.set_chat(
+            chat,
+            "Concurrent first shard chat",
+            1_700_000_000_000,
+            vec![
+                chat_rec(1, 1_700_000_000_000, "person", "Did we ship the race fix?"),
+                chat_rec(2, 1_700_000_010_000, "agent", "Yes, single destination shard."),
+            ],
+        );
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let person = host.client();
+        let agent = host.agent_client();
+
+        let (r_person, r_agent) = std::thread::scope(|s| {
+            let t1 = s.spawn(move || {
+                let mut waited = false;
+                run_with_hook(&person, 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false, &mut || {
+                    if !waited {
+                        waited = true;
+                        b1.wait();
+                    }
+                })
+            });
+            let t2 = s.spawn(move || {
+                let mut waited = false;
+                run_with_hook(&agent, 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false, &mut || {
+                    if !waited {
+                        waited = true;
+                        b2.wait();
+                    }
+                })
+            });
+            (t1.join().expect("person thread"), t2.join().expect("agent thread"))
+        });
+
+        let r_person = r_person.expect("person rollup succeeds");
+        let r_agent = r_agent.expect("agent rollup succeeds");
+        assert!(r_person.problems.is_empty(), "person problems: {:?}", r_person.problems);
+        assert!(r_agent.problems.is_empty(), "agent problems: {:?}", r_agent.problems);
+        assert_ne!(r_person.made, r_agent.made, "exactly one run should create the shard (person={}, agent={})", r_person.made, r_agent.made);
+        assert_eq!(r_person.added + r_agent.added, 1, "conversation must be added exactly once across both runs");
+
+        let shards = host.owned_session_shards();
+        assert_eq!(shards.len(), 1, "must create exactly one shard, got {:?}", shards);
+        let key = session::key(chat_rollup::ORIGIN, chat).unwrap();
+        let path = session::session_path(&key);
+        let holders: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path).is_some()).collect();
+        assert_eq!(holders.len(), 1, "exactly one shard must hold the conversation, got {:?}", holders);
+    }
+
+    /// Two overlapping roll-ups that BOTH finish inspection when the existing
+    /// shard is full (at `split_at`) before EITHER creates the replacement
+    /// shard must converge on exactly one new shard holding the conversation.
+    #[test]
+    fn concurrent_rollup_full_shard_converges_to_one_new_shard() {
+        let host = MockHost::start();
+        host.state.lock().unwrap().create_delay_ms = 40;
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", chat_rollup::CHUNKS_SPLIT_DEFAULT);
+        seed_indexed_sessions(&host.cs, shard1, 2, 0);
+
+        let chat = "race-split--2222";
+        host.set_chat(
+            chat,
+            "Concurrent split shard chat",
+            1_700_000_000_000,
+            vec![
+                chat_rec(1, 1_700_000_000_000, "person", "Shard one is full."),
+                chat_rec(2, 1_700_000_010_000, "agent", "Spilling cleanly into one shard two."),
+            ],
+        );
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let person = host.client();
+        let agent = host.agent_client();
+
+        let (r_person, r_agent) = std::thread::scope(|s| {
+            let t1 = s.spawn(move || {
+                let mut waited = false;
+                run_with_hook(&person, 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false, &mut || {
+                    if !waited {
+                        waited = true;
+                        b1.wait();
+                    }
+                })
+            });
+            let t2 = s.spawn(move || {
+                let mut waited = false;
+                run_with_hook(&agent, 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false, &mut || {
+                    if !waited {
+                        waited = true;
+                        b2.wait();
+                    }
+                })
+            });
+            (t1.join().expect("person thread"), t2.join().expect("agent thread"))
+        });
+
+        let r_person = r_person.expect("person rollup succeeds");
+        let r_agent = r_agent.expect("agent rollup succeeds");
+        assert!(r_person.problems.is_empty(), "person problems: {:?}", r_person.problems);
+        assert!(r_agent.problems.is_empty(), "agent problems: {:?}", r_agent.problems);
+        assert_ne!(r_person.made, r_agent.made, "exactly one run should create shard2 (person={}, agent={})", r_person.made, r_agent.made);
+        assert_eq!(r_person.added + r_agent.added, 1, "conversation must be added exactly once across both runs");
+
+        let shards = host.owned_session_shards();
+        assert_eq!(shards.len(), 2, "must have shard1 plus exactly one new shard2, got {:?}", shards);
+        let key = session::key(chat_rollup::ORIGIN, chat).unwrap();
+        let path = session::session_path(&key);
+        let holders: Vec<&String> = shards.iter().filter(|sh| host.cs.file_at(sh, "main", &path).is_some()).collect();
+        assert_eq!(holders.len(), 1, "exactly one shard must hold the conversation, got {:?}", holders);
+        assert_ne!(holders[0], shard1, "conversation must live on the single new shard, not full shard1");
+    }
+
+    /// An agent acting `for=<owner>` sees `archived: false` on every row of
+    /// `GET /api/fragments?for=<owner>`. Placement must check eligibility
+    /// authoritatively via `?archived=false` so:
+    /// 1. A NEW chat never lands in an owner-archived shard even when it has room.
+    /// 2. An UPDATE to a chat already stored in that archived shard still updates
+    ///    it in place (preserving pruned prefix messages) with zero duplication.
+    #[test]
+    fn agent_rollup_skips_owner_archived_shard_for_new_chat_and_updates_existing_in_place() {
+        let host = MockHost::start();
+        let archived_shard = "sessions--a1b2";
+        // Owner archived their only shard, even though it only has 1 chunk of room used.
+        host.add_archive_with_archived(archived_shard, "Session Archive", 1, true);
+
+        let existing_chat = "stored--4444";
+        let prior_records = vec![
+            ChatRecord { seq: 1, at: 1_700_000_000_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": "Pruned opening turn" }) },
+            ChatRecord { seq: 2, at: 1_700_000_010_000, principal: AGENT.into(), author: Some("agent".into()), body: json!({ "text": "Initial archived answer" }) },
+        ];
+        let prior = chat_rollup::chat_to_session(existing_chat, Some("Stored chat"), &prior_records, &BTreeMap::new()).unwrap();
+        let (prior_entry, prior_bytes) = prior.filed().unwrap();
+        let existing_path = session::session_path(&prior_entry.key);
+        let commit_sha = host.cs.external_commit(archived_shard, "main", &[(existing_path.as_str(), Some(&prior_bytes))], "seed stored chat");
+        let mut idx_entries = BTreeMap::new();
+        idx_entries.insert(prior_entry.key.clone(), Entry { commit: Some(commit_sha), ..prior_entry.clone() });
+        let idx_bytes = Index::of(Kind::Chat, &idx_entries).file();
+        host.cs.external_commit(archived_shard, "main", &[(session::index_path(&Kind::Chat).as_str(), Some(&idx_bytes))], "seed index");
+
+        // 1) Agent rolls up a brand-new chat while the only existing shard is archived.
+        let new_chat = "brandnew--5555";
+        host.set_chat(
+            new_chat,
+            "Brand new chat",
+            1_700_000_020_000,
+            vec![chat_rec(1, 1_700_000_020_000, "person", "Do not place me in an archived shard")],
+        );
+        let r_new = run(&host.agent_client(), 0, vec![new_chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false).expect("agent rollup for new chat succeeds");
+        assert!(r_new.made, "agent must create a fresh active shard instead of writing into archived shard");
+        assert_eq!(r_new.added, 1);
+        assert!(r_new.problems.is_empty(), "{:?}", r_new.problems);
+        assert_ne!(r_new.archive, archived_shard);
+        let new_key = session::key(chat_rollup::ORIGIN, new_chat).unwrap();
+        let new_path = session::session_path(&new_key);
+        assert!(host.cs.file_at(archived_shard, "main", &new_path).is_none(), "archived shard must not receive new chat");
+        assert!(host.cs.file_at(&r_new.archive, "main", &new_path).is_some(), "new active shard must hold new chat");
+
+        // 2) Agent rolls up an update to the chat ALREADY stored in the archived shard
+        //    (with seq 1 pruned from live channel and seq 3 added).
+        host.set_chat(
+            existing_chat,
+            "Stored chat",
+            1_700_000_030_000,
+            vec![
+                chat_rec(2, 1_700_000_010_000, "agent", "Initial archived answer"),
+                chat_rec(3, 1_700_000_030_000, "person", "Follow-up after shard was archived"),
+            ],
+        );
+        let r_upd = run(&host.agent_client(), 0, vec![existing_chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false).expect("agent rollup for existing chat succeeds");
+        assert!(!r_upd.made, "updating existing chat in archived shard must not create a new shard");
+        assert_eq!((r_upd.added, r_upd.updated), (0, 1));
+        assert_eq!(r_upd.archive, archived_shard);
+        assert!(r_upd.problems.is_empty(), "{:?}", r_upd.problems);
+        assert!(host.cs.file_at(&r_new.archive, "main", &existing_path).is_none(), "existing chat must not be duplicated into shard2");
+
+        let merged_bytes = host.cs.file_at(archived_shard, "main", &existing_path).expect("updated session on archived shard");
+        let merged: Session = serde_json::from_slice(&merged_bytes).unwrap();
+        assert_eq!(
+            merged.messages.iter().filter_map(|m| m.text.as_deref()).collect::<Vec<_>>(),
+            vec!["Pruned opening turn", "Initial archived answer", "Follow-up after shard was archived"],
+            "in-place update on archived shard must preserve pruned prefix"
+        );
+    }
+
+    /// A single agent roll-up run containing BOTH an update to a chat stored
+    /// in an archived shard AND a brand-new chat routes the update in place
+    /// and creates a fresh active shard for the new chat.
+    #[test]
+    fn agent_rollup_combined_batch_routes_update_to_archived_shard_and_new_chat_to_new_shard() {
+        let host = MockHost::start();
+        let archived_shard = "sessions--a1b2";
+        host.add_archive_with_archived(archived_shard, "Session Archive", 1, true);
+
+        let existing_chat = "combo-old--6666";
+        let prior_records = vec![
+            ChatRecord { seq: 1, at: 1_700_000_000_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": "Old turn 1" }) },
+        ];
+        let prior = chat_rollup::chat_to_session(existing_chat, Some("Combo old"), &prior_records, &BTreeMap::new()).unwrap();
+        let (prior_entry, prior_bytes) = prior.filed().unwrap();
+        let existing_path = session::session_path(&prior_entry.key);
+        host.cs.external_commit(archived_shard, "main", &[(existing_path.as_str(), Some(&prior_bytes))], "seed combo old");
+
+        host.set_chat(
+            existing_chat,
+            "Combo old",
+            1_700_000_010_000,
+            vec![
+                chat_rec(1, 1_700_000_000_000, "person", "Old turn 1"),
+                chat_rec(2, 1_700_000_010_000, "agent", "Old turn 2"),
+            ],
+        );
+        let new_chat = "combo-new--7777";
+        host.set_chat(
+            new_chat,
+            "Combo new",
+            1_700_000_020_000,
+            vec![chat_rec(1, 1_700_000_020_000, "person", "Fresh chat in combined batch")],
+        );
+
+        let res = run(&host.agent_client(), 0, vec![existing_chat.into(), new_chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false).expect("combined agent rollup succeeds");
+        assert!(res.made);
+        assert_eq!((res.added, res.updated), (1, 1));
+        assert!(res.problems.is_empty(), "{:?}", res.problems);
+        let shards = host.owned_session_shards();
+        assert_eq!(shards.len(), 2);
+        let new_shard = shards.iter().find(|s| s.as_str() != archived_shard).expect("new active shard");
+        let new_key = session::key(chat_rollup::ORIGIN, new_chat).unwrap();
+        let new_path = session::session_path(&new_key);
+
+        assert!(host.cs.file_at(archived_shard, "main", &existing_path).is_some());
+        assert!(host.cs.file_at(new_shard, "main", &existing_path).is_none());
+        assert!(host.cs.file_at(archived_shard, "main", &new_path).is_none());
+        assert!(host.cs.file_at(new_shard, "main", &new_path).is_some());
     }
 }

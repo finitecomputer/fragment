@@ -1134,6 +1134,17 @@ pub struct CreateFragment {
     /// as it is with a connector's template, and nothing is made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Optional compare-and-swap precondition on the maker's currently owned
+    /// fragments of the created template's kind (supported with
+    /// `template: "sessions"`): full fragment names the caller observed before
+    /// planning this create.
+    ///
+    /// When present, the platform serializes guarded creates for this owner
+    /// through their `Principal` Durable Object and returns `409 Conflict` if
+    /// another guarded create is in flight or the owner's owned fragments of
+    /// that kind no longer match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_owned_of_kind: Option<Vec<String>>,
 }
 
 /// The answer to a create.

@@ -178,6 +178,37 @@ impl Call for Changed {
     type Answer = ();
 }
 
+/// Acquires an exclusive, bounded creation gate on this owner's list for
+/// fragments of `kind` conditioned on the currently owned set matching
+/// `expected`. Returns `409 Conflict` when another guarded create is in flight
+/// or when the owner's owned fragments of `kind` have changed since inspection.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ClaimCreate {
+    pub kind: FragmentKind,
+    pub expected: Vec<String>,
+    pub token: String,
+}
+
+impl Call for ClaimCreate {
+    const PATH: &'static str = "/create/claim";
+    type Answer = ();
+}
+
+/// Releases a previously acquired `ClaimCreate` gate and optionally records
+/// the newly created fragment name so concurrent callers still observe the
+/// change even if the fragment's `IndexChange` delivery is transiently delayed.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReleaseCreate {
+    pub kind: FragmentKind,
+    pub token: String,
+    pub created: Option<String>,
+}
+
+impl Call for ReleaseCreate {
+    const PATH: &'static str = "/create/release";
+    type Answer = ();
+}
+
 /// `POST /api/export`: their export started, or the one building (export.rs).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ExportStart {

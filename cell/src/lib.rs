@@ -607,43 +607,98 @@ pub(crate) async fn create_fragment(env: &Env, cfg: &Config, url: &Url, mut crea
     };
     // its host is one DNS label, its mark included: refused, never cut
     fragment_core::names::host_fits(&names[0], cfg.host_label_suffix()).map_err(CellError::invalid)?;
+    let guard = match create.if_owned_of_kind.take() {
+        Some(mut expected) => {
+            if create.template.as_deref() != Some("sessions") {
+                return Err(CellError::invalid("ifOwnedOfKind is supported only with template \"sessions\""));
+            }
+            if expected.len() > 1000 {
+                return Err(CellError::invalid("ifOwnedOfKind may name at most 1000 fragments"));
+            }
+            if !expected.iter().all(|n| valid_fragment_name(n)) {
+                return Err(CellError::invalid("ifOwnedOfKind names must be full fragment names (<label>--<suffix>)"));
+            }
+            expected.sort();
+            expected.dedup();
+            Some(expected)
+        }
+        None => None,
+    };
     // what it waited on, for its client (`Server-Timing`): the router's
     // here, the object's (fragment.rs `create`) after them
     let mut laps = js::Laps::start();
     may_create(env, &maker.id).await?;
     laps.lap("ledger");
-    let drawn = names.len() > 1;
-    let mut made = None;
-    // bounded: at most NAME_DRAWS names
-    for name in names {
-        create.name = name;
-        let body = serde_json::to_vec(&create).map_err(|e| CellError::host(e.to_string()))?;
-        // a fresh request: nothing of the caller's but what the router decided
-        let bare = Request::new(url.as_str(), Method::Post)?;
-        let routed = Routed { name: create.name.clone(), url: url.clone(), signed: Some(maker.clone()), credential: None };
-        let answer = forward(env, &bare, bytes_body(body), Forward { routed, inner: "/create".into(), extra: vec![] }).await?;
-        laps.lap("object");
-        // a drawn name someone holds already: draw again
-        if drawn && answer.status_code() == ErrorCode::AlreadyExists.status() {
-            continue;
+    let claim_token = match guard {
+        Some(expected) => {
+            let token = js::random_hex::<16>();
+            principal::ask(
+                env,
+                &maker.id,
+                &principal::calls::ClaimCreate {
+                    kind: fragment_proto::FragmentKind::Sessions,
+                    expected,
+                    token: token.clone(),
+                },
+            )
+            .await?;
+            laps.lap("guard");
+            Some(token)
         }
-        made = Some(answer);
-        break;
-    }
-    let made = made.ok_or_else(|| CellError::new(ErrorCode::AlreadyExists, format!("{NAME_DRAWS} names drawn for this label were all taken: try again")))?;
-    if let (Some(agent), 200) = (agent, made.status_code()) {
-        let put = Request::new(url.as_str(), Method::Put)?;
-        // a connector has no editor but its owner: its maker's agent views it (doors.rs)
-        let connector = create.template.as_deref().is_some_and(|t| fragment_templates::blessed::CONNECTORS.contains(&t));
-        let role = serde_json::to_vec(&json!({ "role": if connector { "viewer" } else { "editor" } })).map_err(|e| CellError::host(e.to_string()))?;
-        let routed = Routed { name: create.name.clone(), url: url.clone(), signed: Some(maker), credential: None };
-        let mut added = forward(env, &put, bytes_body(role), Forward { routed, inner: format!("/api/members/{agent}"), extra: vec![] }).await?;
-        if added.status_code() != 200 {
-            return Err(CellError::host(format!("{} was made, but its agent was not made a member: {}", create.name, added.text().await.unwrap_or_default())));
+        None => None,
+    };
+    let mut created_name: Option<String> = None;
+    let outcome: CellResult<Response> = async {
+        let drawn = names.len() > 1;
+        let mut made = None;
+        // bounded: at most NAME_DRAWS names
+        for name in names {
+            create.name = name;
+            let body = serde_json::to_vec(&create).map_err(|e| CellError::host(e.to_string()))?;
+            // a fresh request: nothing of the caller's but what the router decided
+            let bare = Request::new(url.as_str(), Method::Post)?;
+            let routed = Routed { name: create.name.clone(), url: url.clone(), signed: Some(maker.clone()), credential: None };
+            let answer = forward(env, &bare, bytes_body(body), Forward { routed, inner: "/create".into(), extra: vec![] }).await?;
+            laps.lap("object");
+            // a drawn name someone holds already: draw again
+            if drawn && answer.status_code() == ErrorCode::AlreadyExists.status() {
+                continue;
+            }
+            made = Some(answer);
+            break;
         }
-        laps.lap("agent");
+        let made = made.ok_or_else(|| CellError::new(ErrorCode::AlreadyExists, format!("{NAME_DRAWS} names drawn for this label were all taken: try again")))?;
+        if made.status_code() == 200 {
+            created_name = Some(create.name.clone());
+        }
+        if let (Some(agent), 200) = (agent, made.status_code()) {
+            let put = Request::new(url.as_str(), Method::Put)?;
+            // a connector has no editor but its owner: its maker's agent views it (doors.rs)
+            let connector = create.template.as_deref().is_some_and(|t| fragment_templates::blessed::CONNECTORS.contains(&t));
+            let role = serde_json::to_vec(&json!({ "role": if connector { "viewer" } else { "editor" } })).map_err(|e| CellError::host(e.to_string()))?;
+            let routed = Routed { name: create.name.clone(), url: url.clone(), signed: Some(maker.clone()), credential: None };
+            let mut added = forward(env, &put, bytes_body(role), Forward { routed, inner: format!("/api/members/{agent}"), extra: vec![] }).await?;
+            if added.status_code() != 200 {
+                return Err(CellError::host(format!("{} was made, but its agent was not made a member: {}", create.name, added.text().await.unwrap_or_default())));
+            }
+            laps.lap("agent");
+        }
+        Ok(made)
     }
-    Ok(laps.stamp(made)?)
+    .await;
+    if let Some(token) = claim_token {
+        let _ = principal::ask(
+            env,
+            &maker.id,
+            &principal::calls::ReleaseCreate {
+                kind: fragment_proto::FragmentKind::Sessions,
+                token,
+                created: created_name,
+            },
+        )
+        .await;
+    }
+    Ok(laps.stamp(outcome?)?)
 }
 
 /// `GET /api/fragments/watch`: a socket on which the caller's list says
@@ -739,23 +794,43 @@ fn proven_key(proof: &str, req: &Request, url: &Url, signer_key: &str) -> CellRe
 
 pub(crate) use json_response::{json_answer, json_passed};
 
+/// Optional `?archived=false` query flag: returns `true` when the caller asks
+/// to exclude archived fragments, `false` when omitted, and 400 on any other value.
+fn query_archived_false(url: &Url) -> CellResult<bool> {
+    let mut vals = url.query_pairs().filter(|(k, _)| k == "archived").map(|(_, v)| v.into_owned());
+    let Some(val) = vals.next() else {
+        return Ok(false);
+    };
+    if vals.next().is_some() || val != "false" {
+        return Err(CellError::invalid("archived must be false when named: ?archived=false"));
+    }
+    Ok(true)
+}
+
 /// `GET /api/fragments?for=<asker>`, signed by an agent: the fragments it
 /// reaches for whom it names (docs/cloudflare-v1.md, R17; today only its
 /// owner, see `acting_for`): the asker's, where the
 /// agent or its owner is in too, each with the role the agent acts with
 /// there (`permit::listed_role`). A call decides again, live.
-async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<FragmentList> {
+async fn reachable(env: &Env, agent: &Signed, asker: &str, active_only: bool) -> CellResult<FragmentList> {
     let owner = agent.owner.as_deref().ok_or_else(|| CellError::host("an agent without an owner"))?;
     let list = principal::calls::List::default();
     let lists = futures_util::future::join3(principal::ask(env, asker, &list), principal::ask(env, &agent.id, &list), principal::ask(env, owner, &list));
     let (askers, own, owners) = lists.await;
-    let roles = |l: FragmentList| -> HashMap<String, Role> { l.fragments.into_iter().map(|f| (f.name, f.role)).collect() };
-    let (own, owners) = (roles(own?), roles(owners?));
-    let fragments = askers?
+    let (askers, own_list, owners_list) = (askers?, own?, owners?);
+    let owner_archived: std::collections::HashSet<&str> = if active_only && asker == owner {
+        owners_list.fragments.iter().filter(|f| f.archived).map(|f| f.name.as_str()).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let own: HashMap<&str, Role> = own_list.fragments.iter().map(|f| (f.name.as_str(), f.role)).collect();
+    let owners: HashMap<&str, Role> = owners_list.fragments.iter().map(|f| (f.name.as_str(), f.role)).collect();
+    let fragments = askers
         .fragments
         .into_iter()
+        .filter(|f| !owner_archived.contains(f.name.as_str()))
         .filter_map(|f| {
-            let cap = permit::Cap { agent: own.get(&f.name).copied(), owner: owners.get(&f.name).copied() };
+            let cap = permit::Cap { agent: own.get(f.name.as_str()).copied(), owner: owners.get(f.name.as_str()).copied() };
             // the asker's own view (their search's preview and unread, their
             // archiving and their dock) stays theirs, as do the listed
             // records their role reads: the agent's capped role may read less
@@ -1510,11 +1585,17 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         }
         (Method::Get, ["api", "fragments"]) => {
             let principal = signer_for(env, &req, &url, &[]).await?;
+            let active_only = query_archived_false(&url)?;
             if let Some(asker) = &principal.acting_for {
-                return json_answer(&reachable(env, &principal, asker).await?);
+                return json_answer(&reachable(env, &principal, asker, active_only).await?);
             }
             // the list says what this signer's messages carry (`uploads_for`)
             let list = crate::principal::calls::List { agent: principal.identity.kind == IdentityKind::Agent };
+            if active_only {
+                let mut answer = crate::principal::ask(env, &principal.id, &list).await?;
+                answer.fragments.retain(|f| !f.archived);
+                return json_answer(&answer);
+            }
             crate::principal::pass(env, &principal.id, &list).await
         }
         // the signer's own view of a fragment of theirs (principal.rs): it

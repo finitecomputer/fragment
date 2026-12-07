@@ -82,7 +82,8 @@
 
 pub(crate) mod calls;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 
 use fragment_core::npub;
 use fragment_core::search::{self, Query};
@@ -95,7 +96,25 @@ use worker::*;
 
 use crate::error::{CellError, CellResult};
 use crate::routed::{decode, reply};
-use calls::{Call, Changed, ExportDownload, ExportLever, ExportNow, ExportStart, Face, IndexChange, List, ListLever, MarkSeen, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
+use calls::{Call, Changed, ClaimCreate, ExportDownload, ExportLever, ExportNow, ExportStart, Face, IndexChange, List, ListLever, MarkSeen, Own, ReleaseCreate, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
+
+/// Safety TTL for an in-flight guarded fragment creation claim in case the
+/// router worker terminates before calling `ReleaseCreate`.
+const CREATE_CLAIM_TTL_MS: i64 = 30_000;
+/// Window during which a newly created fragment name is remembered in memory
+/// if its `IndexChange` has not yet landed in `memberships`.
+const CREATE_RECENT_TTL_MS: i64 = 60_000;
+
+#[derive(Default)]
+pub(crate) struct CreateGate {
+    in_flight: Option<InFlightCreate>,
+    recent: Vec<(String, i64)>,
+}
+
+struct InFlightCreate {
+    token: String,
+    expires_at: i64,
+}
 
 /// The rows one `WipeView` page lists.
 const WIPE_VIEW_PAGE: i64 = 200;
@@ -142,6 +161,9 @@ pub struct PrincipalCell {
     pub(crate) test_hooks: bool,
     /// Its schema as it started (schema.rs): ready, or refused.
     pub(crate) schema: crate::schema::Schema,
+    /// Per-kind guarded creation gates (`ClaimCreate` / `ReleaseCreate`),
+    /// serializing concurrent shard creation for this owner.
+    pub(crate) create_gates: RefCell<HashMap<&'static str, CreateGate>>,
 }
 
 /// A `memberships` row as `List` reads it.
@@ -192,7 +214,7 @@ impl DurableObject for PrincipalCell {
         let schema = crate::schema::Schema::start(&raw, sql.clone(), &fragment_core::migrate::PRINCIPAL, &state.id().to_string());
         let wiped = schema.wiped(&sql);
         let test_hooks = crate::config::Config::from_env(&env).test_hooks;
-        PrincipalCell { state, raw, env, wiped: Cell::new(wiped), test_hooks, schema }
+        PrincipalCell { state, raw, env, wiped: Cell::new(wiped), test_hooks, schema, create_gates: RefCell::new(HashMap::new()) }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -318,6 +340,8 @@ impl PrincipalCell {
                 self.tell();
                 reply::<Changed>(Ok(()))
             }
+            ClaimCreate::PATH => reply::<ClaimCreate>(self.claim_create(decode(&body)?)),
+            ReleaseCreate::PATH => reply::<ReleaseCreate>(self.release_create(decode(&body)?)),
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}"))),
         }
     }
@@ -406,6 +430,7 @@ impl PrincipalCell {
             sql.exec("INSERT INTO wiped (at) VALUES (?)", vec![SqlStorageValue::Integer(crate::js::now_ms())])?;
         }
         self.wiped.set(true);
+        self.create_gates.borrow_mut().clear();
         assert_eq!(self.count("SELECT COUNT(*) AS n FROM memberships", vec![])?, 0, "a wiped list holds no row");
         assert_eq!(self.count("SELECT COUNT(*) AS n FROM wiped", vec![])?, 1, "a wiped list says so once");
         Ok(WipeEnded { rows: rows as u64 })
@@ -526,6 +551,11 @@ impl PrincipalCell {
         if gone {
             self.rows("DELETE FROM search_entries WHERE fragment = ?", vec![c.fragment.as_str().into()])?;
             self.rows("DELETE FROM seen WHERE fragment = ?", vec![c.fragment.as_str().into()])?;
+            if c.role.is_none() {
+                for gate in self.create_gates.borrow_mut().values_mut() {
+                    gate.recent.retain(|(name, _)| name != &c.fragment);
+                }
+            }
         } else if c.searched.is_some() {
             self.rows(
                 "DELETE FROM search_entries WHERE fragment = ? AND channel NOT IN (SELECT value FROM json_each(?))",
@@ -533,6 +563,68 @@ impl PrincipalCell {
             )?;
         }
         Ok(true)
+    }
+
+    /// Atomically verifies that this owner's owned fragments of `req.kind`
+    /// match `req.expected` and acquires an exclusive creation lease until
+    /// `release_create` (or `CREATE_CLAIM_TTL_MS`).
+    fn claim_create(&self, req: ClaimCreate) -> CellResult<()> {
+        if req.kind == FragmentKind::Other {
+            return Err(CellError::invalid("unsupported fragment kind for guarded creation"));
+        }
+        let kind_str = req.kind.as_str();
+        let now = crate::js::now_ms();
+        let rows = self.rows(
+            "SELECT fragment FROM memberships WHERE role = 'owner' AND json_extract(face, '$.kind') = ? ORDER BY fragment",
+            vec![kind_str.into()],
+        )?;
+        let mut current: BTreeSet<String> = rows
+            .into_iter()
+            .filter_map(|r| r["fragment"].as_str().map(str::to_string))
+            .collect();
+        let mut gates = self.create_gates.borrow_mut();
+        let gate = gates.entry(kind_str).or_default();
+        gate.recent.retain(|(name, exp)| *exp > now && !current.contains(name));
+        for (name, _) in &gate.recent {
+            current.insert(name.clone());
+        }
+        if let Some(held) = &gate.in_flight {
+            if held.expires_at > now {
+                return Err(CellError::new(
+                    ErrorCode::Conflict,
+                    "another session archive shard creation is already in flight for this owner; reload and retry",
+                ));
+            }
+            gate.in_flight = None;
+        }
+        let expected: BTreeSet<String> = req.expected.into_iter().collect();
+        if current != expected {
+            return Err(CellError::new(
+                ErrorCode::Conflict,
+                "owned session archive shards changed since inspection; reload and retry",
+            ));
+        }
+        gate.in_flight = Some(InFlightCreate {
+            token: req.token,
+            expires_at: now + CREATE_CLAIM_TTL_MS,
+        });
+        Ok(())
+    }
+
+    fn release_create(&self, req: ReleaseCreate) -> CellResult<()> {
+        let now = crate::js::now_ms();
+        let mut gates = self.create_gates.borrow_mut();
+        if let Some(gate) = gates.get_mut(req.kind.as_str()) {
+            if gate.in_flight.as_ref().is_some_and(|h| h.token == req.token) {
+                gate.in_flight = None;
+            }
+            if let Some(name) = req.created {
+                if !gate.recent.iter().any(|(n, _)| n == &name) {
+                    gate.recent.push((name, now + CREATE_RECENT_TTL_MS));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The person archives a fragment of theirs, or brings it back; takes
