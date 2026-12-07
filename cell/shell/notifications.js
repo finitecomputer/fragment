@@ -23,17 +23,15 @@ export function agoShort(at, now = Date.now()) {
 }
 
 /**
- * The deployment's changelog at `href`, as a frame reads it anonymously:
- * through its fragment's `__anonymous` (cell/src/auth.rs), which drops any
- * frame session kept for it before its page loads, then on to `href`'s path.
- * Its anchor rides along, as a redirect keeps the request's.
+ * Opens the deployment's changelog at `href` as a stranger reads it (FIN-1111):
+ * framed (`frame`) only where the browser has credentialless frames
+ * (Chromium's), which send none of the person's cookies and change none;
+ * anywhere else in a tab of its own (`tab`), never a frame that could carry
+ * a session of theirs there, or a way to change one.
  */
-export function strangerView(href) {
-  const url = new URL(href);
-  const view = new URL("/__anonymous", url.origin);
-  view.searchParams.set("return", `${url.pathname}${url.search}`);
-  view.hash = url.hash;
-  return view.href;
+export function openChangelog(href, { frame, tab, iframe = globalThis.HTMLIFrameElement }) {
+  if (iframe && "credentialless" in iframe.prototype) frame(href);
+  else tab(href);
 }
 
 /** Active notices shown in the inbox (excludes mustAnswer modals and expired countdowns). */

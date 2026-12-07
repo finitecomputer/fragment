@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agoShort, inboxNotices, unreadCount, createNotifications, strangerView } from "../shell/notifications.js";
+import { agoShort, inboxNotices, unreadCount, createNotifications, openChangelog } from "../shell/notifications.js";
 
 test("agoShort formats relative notice timestamps cleanly", () => {
   const now = 1_700_000_000_000;
@@ -417,11 +417,19 @@ test("createNotifications renders full Vault detail before Allow and keeps faile
   });
 });
 
-test("strangerView opens the changelog through its fragment's __anonymous, its path, query and anchor kept", () => {
-  assert.equal(strangerView("https://changelog--k3x9.finite.place#0123456789ab"), "https://changelog--k3x9.finite.place/__anonymous?return=%2F#0123456789ab");
-  assert.equal(strangerView("http://changelog--xu26.fragment.localhost:8790/"), "http://changelog--xu26.fragment.localhost:8790/__anonymous?return=%2F");
-  assert.equal(
-    strangerView("https://changelog--k3x9.finite.place/releases/?tag=Platform#2026-12-07"),
-    "https://changelog--k3x9.finite.place/__anonymous?return=%2Freleases%2F%3Ftag%3DPlatform#2026-12-07",
-  );
+test("openChangelog frames the changelog only where the browser has credentialless frames, else opens a tab of its own", () => {
+  const href = "https://changelog--k3x9.finite.place/#0123456789ab";
+  const opened = (iframe) => {
+    const seen = [];
+    openChangelog(href, { iframe, frame: (u) => seen.push(["frame", u]), tab: (u) => seen.push(["tab", u]) });
+    return seen;
+  };
+  // Chromium's: a frame that sends none of the person's cookies, at the changelog itself
+  const With = function () {};
+  With.prototype.credentialless = false;
+  assert.deepEqual(opened(With), [["frame", href]]);
+  // Safari's, Firefox's: no such frame, so no frame at all: a tab, and no cookie of theirs touched
+  assert.deepEqual(opened(function () {}), [["tab", href]]);
+  // no iframes at all (a page with no DOM): a tab
+  assert.deepEqual(opened(undefined), [["tab", href]]);
 });
