@@ -859,31 +859,33 @@ impl Follows {
                             let h = tokio::spawn(follow(api.clone(), agent.clone(), fragment.clone(), channel.clone(), inbox.clone(), shared.clone(), stop.clone()));
                             running.insert(key, h);
                         }
-                        // Once every fragment in this discovery pass (including
-                        // any retried misses) has resolved, if the agent has
-                        // more running followers than its cap (e.g. a newly
-                        // joined chat pushed an older chat out of the
-                        // prioritized set), drop the evicted followers so live
-                        // sockets stay bounded by `follows_max` (FIN-1133).
+                        // Enforce `follows_max` as each pass admits new
+                        // followers—even while other fragments are still
+                        // pending retry—so repeated joins during a persistent
+                        // 503 never grow live sockets past the cap (FIN-1133).
+                        // Always preserve `tasks`, every follower selected in
+                        // this pass, and any running follower whose fragment is
+                        // still in `listed.missed`.
+                        let active = running.keys().filter(|(a, _, _)| a == &agent.fragment).count();
+                        if active > follows_max {
+                            let keep: HashSet<(&str, &str)> = selected.iter().map(|(f, c)| (f.as_str(), c.as_str())).collect();
+                            let pending: HashSet<&str> = listed.missed.iter().map(String::as_str).collect();
+                            let mut drop_left = active - follows_max;
+                            running.retain(|(a, f, c), h| {
+                                if drop_left == 0 || a != &agent.fragment {
+                                    return true;
+                                }
+                                let is_own_tasks = f == &agent.fragment && c == records::TASKS;
+                                if is_own_tasks || keep.contains(&(f.as_str(), c.as_str())) || pending.contains(f.as_str()) {
+                                    return true;
+                                }
+                                drop_left -= 1;
+                                crate::ev!("follow.evicted", { "agent": a, "fragment": f, "channel": c, "max": follows_max });
+                                h.abort();
+                                false
+                            });
+                        }
                         if listed.missed.is_empty() {
-                            let active = running.keys().filter(|(a, _, _)| a == &agent.fragment).count();
-                            if active > follows_max {
-                                let keep: HashSet<(&str, &str)> = selected.iter().map(|(f, c)| (f.as_str(), c.as_str())).collect();
-                                let mut drop_left = active - follows_max;
-                                running.retain(|(a, f, c), h| {
-                                    if drop_left == 0 || a != &agent.fragment {
-                                        return true;
-                                    }
-                                    let is_own_tasks = f == &agent.fragment && c == records::TASKS;
-                                    if is_own_tasks || keep.contains(&(f.as_str(), c.as_str())) {
-                                        return true;
-                                    }
-                                    drop_left -= 1;
-                                    crate::ev!("follow.evicted", { "agent": a, "fragment": f, "channel": c, "max": follows_max });
-                                    h.abort();
-                                    false
-                                });
-                            }
                             return;
                         }
                         missed = Some(listed.missed);

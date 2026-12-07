@@ -3242,3 +3242,37 @@ async fn retryable_channel_error_at_cap_still_evicts_back_to_follows_max() {
     });
     bridge.stop().await;
 }
+
+/// Goal (FIN-1133): while one fragment's `/channels` lookup keeps returning
+/// 503 (e.g. the agent's own fragment), repeated joins of healthy chats at
+/// `follows_max` still enforce the live socket cap on every join before the
+/// 503 recovers, keeping `tasks` and each newly joined chat followed.
+#[tokio::test]
+async fn repeated_joins_during_persistent_503_stay_at_follows_max() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    for i in 1..=3 {
+        fake.chat(&format!("a-old-{i}"), &["juniper"]);
+    }
+    let dir = support::dir("persistent-503-cap");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.follows_max = 4;
+    let bridge = support::start(cfg, support::script());
+    // tasks + 3 older chats = 4 (at cap)
+    following(&fake, 4).await;
+    // Keep the agent's own `/channels` lookup failing throughout all three joins.
+    fake.with(|w| {
+        w.fail_channels_of.insert("juniper--k3x9".into(), 100);
+    });
+    for i in 1..=3 {
+        let next = fake.chat(&format!("zz-burst-{i}"), &[]);
+        fake.join(&next, "juniper");
+        fake.say(&next, &person("paul"), json!({ "text": format!("hello burst {i}") }));
+        fake.until(WAIT, "newly joined chat answered during persistent 503", |w| replies(w, &next).len() == 1).await;
+        fake.until(WAIT, "live sockets stay at follows_max after each join before recovery", |w| w.live_sockets() == 4).await;
+        fake.with(|w| {
+            assert_eq!(w.fragments["juniper--k3x9"].subscriptions.len(), 1, "tasks stays followed");
+            assert_eq!(w.fragments[&next].subscriptions.len(), 1, "joined chat stays followed");
+        });
+    }
+    bridge.stop().await;
+}
