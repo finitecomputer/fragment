@@ -275,6 +275,7 @@ class Job {
     this.agent = meta.agent ?? null;
     this.role = meta.role;
     this.run = meta.run;
+    this.runKey = meta.runKey ?? null;
     this.attempt = meta.attempt;
     // how the run started (call, job, cron, channel, files), and where
     this.via = meta.via;

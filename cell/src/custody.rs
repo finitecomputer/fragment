@@ -55,7 +55,6 @@ pub async fn state(env: &Env, cfg: &impl Connecting, api: &str, provider: &str, 
 /// account host's call) `{active, credential: {value, metadata}}`
 /// (`keys::pipes_token`, `keys::pipes_credential`). Held in their Vault,
 /// it is refreshed first when it is due.
-#[cfg(feature = "computer")]
 pub async fn token(env: &Env, cfg: &impl Connecting, api: &str, provider: &str, whose: Whose<'_>, account: Option<&str>, credential: bool) -> CellResult<(u16, Value)> {
     if in_vaults(cfg)? {
         let ask = crate::vault::held::TokenAsk { account: account.map(str::to_string), credential };

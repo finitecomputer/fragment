@@ -1057,7 +1057,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `GET /api/f/{name}/events?since=` or `?tail=` | viewer | → `{events: [{id, at, kind, summary, data}]}`, oldest first: after `since`, or the newest `tail` (1 to `EVENTS_PAGE`; else, or with `since`, 400). `AUDIT_KEPT` kept |
 | `POST /api/f/{name}/ops/{op}` | the operation's role | `{id, input}` → `{result, replayed}`; a job's `result` is `{run, status}` |
 | `GET /api/f/{name}/runs?status=&op=&limit=` | viewer | → `{runs: [{id, op, via, trigger, principal, status, attempt, depth, createdAt, finishedAt, error}], counts, paused}`, newest first (30, at most 200); `counts`: how many runs of each status, of every row, `op`'s alone when it names one |
-| `GET /api/f/{name}/runs/{id}` | viewer | → one run with `input` and `output`. A channel's run whose channel the asker may not read (or no longer declared) withholds `input` and `error` (`withheld: true`). `output` is the app's own answer, shown to viewers whatever it copied |
+| `GET /api/f/{name}/runs/{id}` | viewer | → one run with `input` and `output`. A channel's run whose channel the asker may not read (or no longer declared) withholds `input` and `error` (`withheld: true`). `output` is the app's own answer, shown to viewers whatever it copied — except on an `ephemeral: true` job, whose `output` is shown only to its initiating caller for 60 seconds and scrubbed to `NULL` on expiry |
 | `POST /api/f/{name}/replay` | editor | `{run}` → `{ok, run, attempt}`: a `held` or `blocked` run again |
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
@@ -1410,10 +1410,13 @@ does not ship is never answered from its repo (Serving).
   and tabs, no other control character) says what the operation does and
   answers. Anything else is refused at deploy, naming the operation. A
   described operation is a `fragment mcp` tool.
-- `ephemeral: true` (a mutation only; refused at deploy elsewhere): its
-  calls leave no ledger row, pending row or `ops` record, so an id runs
-  again with any input, and it may not publish, push or write files (422).
-  For a latest-value write sent often.
+- `ephemeral: true` (mutations and jobs; refused on queries at deploy):
+  on a mutation, its calls leave no ledger row, pending row or `ops`
+  record, so an id runs again with any input, and it may not publish, push
+  or write files (422) — for a latest-value write sent often. On a job,
+  its `runs.output` is readable only by its initiating caller for 60
+  seconds after completion and is scrubbed to `NULL` at rest on expiry
+  (persisted per run so later manifest changes cannot widen access).
 - `channels` declares the app's channels and their `read` role (default
   `viewer`); `events`, `ops` and `inbox` are built in (viewers read them).
   At most `CHANNELS_MAX`. A channel may also say:
@@ -2195,7 +2198,7 @@ steps:
   one git commit on `main`, checking every entry's optional `expect` before
   committing, and resolves to `{ commit }`.
 
-`job.principal`, `job.agent`, `job.role`, `job.run`, `job.attempt`, `job.via` (`call`,
+`job.principal`, `job.agent`, `job.role`, `job.run`, `job.runKey` (globally unique across the fleet and across a deleted fragment's reincarnations), `job.attempt`, `job.via` (`call`,
 `job`, `cron`, `channel`, `files`, `installed`, `woke`) and `job.fragment` say who and which
 (`job.principal` and `job.agent` as `call.principal` and `call.agent`: an
 agent's run on someone else's ask is theirs, beside that agent);
@@ -2527,7 +2530,10 @@ authorization is browser-bound (docs/pipes-browser-binding.md).
 | `GET /api/connections` | a person | → `Providers {providers: [{provider, name, kind, state, hosts, env, price?, signIn?, models?, account?, granted?, missing?, access?, accesses?, install?, note?, scopeNames?, accounts?, accountsMax?, charged?}]}`, in catalog order. `scopeNames` is a connection's scopes for people, as its row names them (`{scope: name}`): settings shows a granted scope by its name there and no other, and a missing one it leaves out by its last path segment. `name` what people call it (xAI, Google Places: the one source of every client's words for it). `state`: a connection's `connected`, `needs_reauthorization` or `not_connected`; an operator key's `offered`; an own key's `set` or `not_set`. `price` an operator key's `{micros, per}` at list; `charged` what its calls are charged, `{micros, per}`, its price in the answering release's book with the book's margin (what settings shows); `signIn` an own key's `{manage}`; `models` an own key's provider's `[{id, name}]`; `account` a connection's display email (shown, never trusted); `granted` its scopes; `missing` what its access asks for beyond them ([partial grants](pipes-browser-binding.md#partial-grants)); `access` what its grant lets agents do, `read` or `write`, and `accesses` what a connection offers to pick, `[read, write]`, or `[write]` where its provider has no read-only scope (then no `access`: the account's own permissions are its limit) ([access](pipes-browser-binding.md#access)); `install` the provider's page where an admin installs its app in their account before anyone there connects, with the client's id ([install first](pipes-browser-binding.md#install-first)); `note` the row's note; for a row taking several accounts, `accounts: [{id, account?, state, granted?, missing?, access?, disconnecting?}]` oldest first and `accountsMax` ([several accounts](pipes-browser-binding.md#several-accounts)). Reading it tells their computer the states |
 | `POST /api/connections/{provider}/authorize` | the shell's session (a signed key 403) | a connection's `{access: "read" \| "write"}`, the access the person picked of those its row offers (none, or `read` where it offers `write` alone, 400: never assumed), and beside it, on a row of several accounts, `{add: true}` (400 at `accounts_max`) or `{account: "<id>"}` (not theirs 404); an own key's `{}` → `{provider, url}` and a host-only state cookie. A connection's state, its session binding and S256 verifier are kept ten minutes; an own key's sign-in uses their Vault, `fragment_own_key` and PKCE. No `connection_oauth`: `not_connected`, no vendor call. Not offered 404; a provider with no sign-in 400 |
 | `GET /api/connections/{provider}/callback?code=&state=` | the browser that began it, on the platform host, with its state cookie and the **same live session** | → HTML with no credentials: the code exchanged once and the grant imported into the person's Pipes account with exactly the scopes it holds (an own key's sealed in their Vault); of several accounts, a grant of one already connected (its ID token's `sub`) reauthorizes it. A failure is 303 to `?refused=<word>`: `elsewhere`, `signed-out`, `declined`, `not-under-way`, `code-refused`, `no-scopes`, `one-account`, `account-limit`, `finishing`, `no-key`. Another host 404 |
-| `DELETE /api/connections/{provider}[?account=<id>]` | a person | → `{provider, account?, state, revoked}`: a connection disconnected (of several, the one named; none named with several 400; `account` on a row of one 400; an id not theirs 404). The account is fenced first, so no connect begun before lands after (while one is importing: 429, asked again); its grant revoked at the row's `revoke` endpoint (RFC 7009) when it names one, then deleted at Pipes; the computer told. `revoked`: the provider answered 200. Another kind 400 |
+| `DELETE /api/connections/{provider}[?account=<id>]` | a person | → `{provider, account?, state, revoked}`: a connection disconnected (of several, the one named; none named with several 400; `account` on a row of one 400; an id not theirs 404). The account is fenced first, so no connect begun before lands after (while one is importing: 429, asked again); its grant revoked at the row's `revoke` endpoint (RFC 7009) when it names one, then deleted at Pipes; any app lends targeting that account revoked in the person's Vault; the computer told. `revoked`: the provider answered 200. Another kind 400 |
+| `GET /api/connections/lends[?app=<name>&provider=<p>]` | a person | → `ConnectionLendList {lends: [{app, key, provider, account?, accountLabel?, grantedAt}]}` (FIN-1101): every connected-account lend granted to their own apps (never a token) |
+| `PUT /api/connections/{provider}/apps/{app}` | a person | `LendConnection {key, account?}` → `ConnectionLend`: lends one of the person's connected accounts at `provider` (`account` required when the provider supports several accounts) to their own private (`only_you`, no `OthersWrote`, no `Unmade`) app `app`, bound to its current life (`npub`), under placeholder `{{KEY}}`. Refuses conflict with an existing Vault secret lend (409), non-owned or shared apps (403), or disconnected/fenced accounts (404/409) |
+| `DELETE /api/connections/{provider}/apps/{app}/{key}` | a person | → `ConnectionLendRemoved {provider, app, key, removed}`: revokes the lend immediately so new job fetches through it fail |
 | `PUT /api/connections/{provider}/key` | a person | `{key}` (1 to 4096 printable characters, no space) → `{provider, state: "set"}`: an own key, sealed in their Vault; another kind 400 |
 | `DELETE /api/connections/{provider}/key` | a person | → `{provider, state: "not_set"}` |
 

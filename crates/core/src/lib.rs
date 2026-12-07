@@ -98,3 +98,4 @@ pub mod swap;
 pub mod transcribe;
 pub mod tree;
 pub mod vault;
+pub mod connection_lends;
