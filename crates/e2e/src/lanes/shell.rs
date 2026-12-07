@@ -5507,6 +5507,24 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
         asked.status == 200 && docked && narrow && wide,
         json!({ "desktop": seen, "phone": phone, "back": back }),
     );
+    // a paste with an invisible character (FIN-1144's value rule): refused
+    // under its field, in the Vault's words, what and after which, never
+    // the value; nothing replaced, the card still there
+    b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e\\u200b'; [...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Replace')?.click(); return true; })()")?;
+    let refused_line = "document.querySelector('#ask-dock:not([hidden]) .ask-failed')?.innerText ?? ''";
+    let refused = b.until(page, &format!("({refused_line}).includes('an invisible character after the 14th character')"), wait);
+    let refused_said = b.eval(page, refused_line)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-refused-light.png"));
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-refused-dark.png"));
+    b.color_scheme(page, "light")?;
+    let untouched = secret(&shell(api, session, "GET", "/api/vault", None, &[])?)["revision"] == was["revision"];
+    s.ok(
+        "a paste with an invisible character is refused under the card's field in the Vault's words, what and after which character, never the value; nothing is replaced and the card stays",
+        refused && untouched && !refused_said.as_str().unwrap_or_default().contains("github_pat") && b.eval(page, &led)? == true,
+        json!({ "said": refused_said, "untouched": untouched }),
+    );
     // Enter in its field is Replace, its main answer; what the dock showed
     // from here on (the Save's watcher above) said if it fails
     b.eval(page, "(window.__dock && (window.__dock.length = 0), true)")?;
