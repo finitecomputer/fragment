@@ -73,6 +73,7 @@ mod simplex_settings;
 pub(crate) mod simplex_setup;
 mod simplex_move;
 mod site;
+mod slack_chute;
 mod slides;
 mod sync;
 mod slack;
@@ -166,6 +167,7 @@ const LANES: &[Lane] = &[
     notes::notes,
     brain::brain,
     brain::brain_release,
+    slack_chute::slack_chute,
     doc::doc,
     doc_for::doc_for,
     slides::slides,
@@ -253,7 +255,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "brain-release", "slack-chute", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
         "public-inbox",
     ],
 ];

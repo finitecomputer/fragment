@@ -234,11 +234,14 @@ lists their templates:
 - `slides`: a deck made with open-slide (each page a React component),
   presented live: everyone watching follows. Its README.md says how to
   build it (Node 20.19 or later, and npm) before you deploy.
+- `slack-chute`: a private (`Only you`) Brain Ingest chute that polls
+  picked read-only Slack channels via a lent `slack-user` connection and
+  delivers normalized captures to a Brain's `<wiki>/raw/slack/`.
 - `blank`: one page, to build on.
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
-`inbox`, `calories`, `doc` is copied in as its first commit (`board`,
+`inbox`, `calories`, `doc`, `slack-chute` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the

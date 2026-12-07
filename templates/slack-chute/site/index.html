@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Slack Channels Chute</title>
+  <link rel="stylesheet" href="./__fragment.css">
+  <style>
+    main { max-width: 52rem; }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: 1rem; }
+    .head-text h1 { margin: 0; font-size: 1.3rem; }
+    .head-text p { margin: .2rem 0 0; color: var(--muted); font-size: var(--text-sm); }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+    .card { padding: .95rem 1rem; border: 1px solid var(--line); border-radius: .65rem; margin-bottom: 1rem; background: var(--bg); }
+    .card h2 { margin: 0 0 .5rem; font-size: 1rem; }
+    .card p { margin: .35rem 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.45; }
+    .summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr)); gap: .65rem; margin-top: .5rem; }
+    .stat { padding: .6rem .75rem; border-radius: .5rem; background: var(--soft); }
+    .stat-label { font-size: .75rem; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+    .stat-value { margin-top: .15rem; font-size: .95rem; font-weight: 600; overflow-wrap: anywhere; }
+    .banner { padding: .65rem .8rem; border-radius: .5rem; margin-bottom: 1rem; font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
+    .banner.error { border: 1px solid var(--danger); color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); }
+    .banner.info { border: 1px solid var(--line); color: var(--muted); background: var(--soft); }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .65rem; align-items: end; }
+    .field { display: flex; flex-direction: column; gap: .25rem; min-width: 0; }
+    .field label { font-size: var(--text-sm); color: var(--muted); }
+    .field input { width: 100%; box-sizing: border-box; }
+    .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+    .row input { flex: 1; min-width: 9rem; }
+    .list { list-style: none; padding: 0; margin: .5rem 0 0; }
+    .ch-item { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: .65rem; padding: .7rem 0; border-bottom: 1px solid var(--line); }
+    .ch-item:last-child { border-bottom: none; }
+    .ch-main { flex: 1; min-width: 12rem; }
+    .ch-title { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-weight: 600; }
+    .ch-meta { margin-top: .25rem; color: var(--muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+    .ch-err { margin-top: .25rem; color: var(--danger); font-size: var(--text-sm); overflow-wrap: anywhere; }
+    .pill { display: inline-block; padding: .1rem .45rem; border-radius: 999px; font-size: .75rem; font-weight: 500; background: var(--soft); color: var(--muted); }
+    .pill.ok { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+    .pill.warn { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+    .btn-row { display: flex; flex-wrap: wrap; gap: .35rem; }
+    button.small { min-height: 2rem; padding: .25rem .6rem; font-size: var(--text-sm); }
+    button.quiet { background: var(--soft); color: var(--fg); }
+    button.danger { background: none; color: var(--danger); border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); }
+    code { font-size: .85em; padding: .1rem .3rem; border-radius: .25rem; background: var(--soft); overflow-wrap: anywhere; }
+    details summary { cursor: pointer; font-weight: 600; font-size: .95rem; }
+    details ol { margin: .6rem 0 .25rem; padding-left: 1.25rem; color: var(--muted); font-size: var(--text-sm); line-height: 1.55; }
+    .picker-list { max-height: 18rem; overflow-y: auto; border: 1px solid var(--line); border-radius: .5rem; margin-top: .6rem; }
+    .picker-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; padding: .5rem .7rem; border-bottom: 1px solid var(--line); }
+    .picker-row:last-child { border-bottom: none; }
+    .picker-info { flex: 1; min-width: 10rem; }
+    .picker-name { font-weight: 600; font-size: .92rem; }
+    .picker-sub { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+    .muted { color: var(--muted); font-size: var(--text-sm); }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="head-text">
+        <h1>Slack Channels Chute</h1>
+        <p>Read-only Slack channels &rarr; Brain <code>raw/slack/</code></p>
+      </div>
+      <div class="actions">
+        <button id="sync-btn" type="button">Sync now</button>
+        <button id="pause-btn" type="button" class="quiet">Pause cron</button>
+      </div>
+    </header>
+
+    <div id="error-banner" class="banner error" hidden></div>
+    <div id="info-banner" class="banner info" hidden></div>
+
+    <section class="card" aria-label="Sync status">
+      <h2>Status</h2>
+      <div class="summary-grid">
+        <div class="stat">
+          <div class="stat-label">Workspace</div>
+          <div class="stat-value" id="stat-workspace">Not synced yet</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Destination</div>
+          <div class="stat-value" id="stat-dest">Not configured</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Last Sync</div>
+          <div class="stat-value" id="stat-last">Never</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Captured</div>
+          <div class="stat-value" id="stat-total">0</div>
+        </div>
+      </div>
+      <p id="sync-summary" class="muted" style="margin-top:.6rem"></p>
+    </section>
+
+    <section class="card">
+      <details id="setup-details">
+        <summary>Setup checklist (private Only you chute)</summary>
+        <ol>
+          <li>Keep this app private (<strong>Only you</strong>) so it can hold your connected Slack account and write grants.</li>
+          <li>Connect <strong>Slack</strong> (read-only) in <strong>Settings &rarr; Connections</strong>, then lend it to this app as <code>SLACK_USER_TOKEN</code>.</li>
+          <li>Grant this chute permission to ingest into your target Brain: <code id="grant-cmd">fragment grant add &lt;this-chute&gt; &lt;brain&gt; ingest</code>.</li>
+          <li>Set your target Brain &amp; Wiki below and pick the specific channels to watch (never dumps your whole workspace).</li>
+        </ol>
+      </details>
+    </section>
+
+    <section class="card" aria-label="Target Brain and Wiki">
+      <h2>Target Brain &amp; Wiki</h2>
+      <form id="config-form" class="form-grid">
+        <div class="field">
+          <label for="cfg-brain">Brain fragment name</label>
+          <input id="cfg-brain" type="text" placeholder="support-brain--a1b2" maxlength="64" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="cfg-wiki">Wiki folder</label>
+          <input id="cfg-wiki" type="text" placeholder="customers" maxlength="64" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="cfg-lookback">Initial lookback (days)</label>
+          <input id="cfg-lookback" type="number" min="0" max="365" value="30">
+        </div>
+        <div class="field">
+          <button type="submit" id="save-cfg-btn">Save target</button>
+        </div>
+      </form>
+      <p>Captures land under <code>&lt;wiki&gt;/raw/slack/</code> in immutable snapshots. Setting lookback to <code>0</code> backfills all available channel history across cron ticks.</p>
+    </section>
+
+    <section class="card" aria-label="Watched Channels">
+      <h2>Watched Channels (<span id="watched-count">0</span>)</h2>
+      <p id="watched-empty">No channels watched yet. Load your Slack channels below or add a channel ID directly.</p>
+      <ul id="watched-list" class="list"></ul>
+    </section>
+
+    <section class="card" aria-label="Pick Slack Channels">
+      <h2>Pick Slack Channels</h2>
+      <div class="row">
+        <button id="load-channels-btn" type="button" class="quiet">Load Slack channels</button>
+        <input id="filter-channels" type="search" placeholder="Filter channels (e.g. -finite)..." autocomplete="off">
+      </div>
+      <p id="directory-meta" class="muted" style="margin-top:.45rem"></p>
+      <div id="picker-box" class="picker-list" hidden></div>
+
+      <form id="manual-channel-form" class="row" style="margin-top:.85rem">
+        <input id="manual-id" type="text" placeholder="Channel ID (e.g. C0123ABCD)" maxlength="24" autocomplete="off">
+        <input id="manual-name" type="text" placeholder="Channel name (optional)" maxlength="120" autocomplete="off">
+        <button type="submit" class="quiet">Add channel</button>
+      </form>
+    </section>
+  </main>
+
+  <script type="module">
+    import * as fragment from "./__fragment.js";
+
+    const $ = (id) => document.getElementById(id);
+
+    let latestState = null;
+    let pendingSyncAttempt = null;
+    let pendingSyncTimer = null;
+    let pendingDirAttempt = null;
+    let pendingDirTimer = null;
+    let formDirty = false;
+    let formInitialized = false;
+
+    const SYNC_UI_TIMEOUT_MS = 90_000;
+    const DIR_UI_TIMEOUT_MS = 45_000;
+
+    function clearPendingSync() {
+      pendingSyncAttempt = null;
+      if (pendingSyncTimer) {
+        clearTimeout(pendingSyncTimer);
+        pendingSyncTimer = null;
+      }
+      $("sync-btn").disabled = false;
+      $("sync-btn").textContent = "Sync now";
+    }
+
+    function clearPendingDir() {
+      pendingDirAttempt = null;
+      if (pendingDirTimer) {
+        clearTimeout(pendingDirTimer);
+        pendingDirTimer = null;
+      }
+      $("load-channels-btn").disabled = false;
+      $("load-channels-btn").textContent = "Load Slack channels";
+    }
+
+    const fragmentLabel = location.hostname.split(".")[0] || "<this-chute>";
+
+    function fmtTime(ms) {
+      if (!ms) return "Never";
+      try {
+        return new Date(ms).toLocaleString();
+      } catch {
+        return String(ms);
+      }
+    }
+
+    function showError(msg) {
+      const el = $("error-banner");
+      if (msg) {
+        el.textContent = msg;
+        el.hidden = false;
+      } else {
+        el.textContent = "";
+        el.hidden = true;
+      }
+    }
+
+    function showInfo(msg) {
+      const el = $("info-banner");
+      if (msg) {
+        el.textContent = msg;
+        el.hidden = false;
+      } else {
+        el.textContent = "";
+        el.hidden = true;
+      }
+    }
+
+    function renderPicker() {
+      const box = $("picker-box");
+      const meta = $("directory-meta");
+      if (!latestState) return;
+      const dir = latestState.directory || { channels: [] };
+      const watchedIds = new Set((latestState.channels || []).map((c) => c.channelId));
+      const q = $("filter-channels").value.trim().toLowerCase();
+
+      if (dir.error) {
+        meta.textContent = `Could not load channels: ${dir.error}`;
+      } else if (dir.updatedAt) {
+        meta.textContent = `Loaded ${dir.channels.length} channel${dir.channels.length === 1 ? "" : "s"}${dir.truncated ? " (truncated)" : ""} · ${fmtTime(dir.updatedAt)}`;
+      } else {
+        meta.textContent = "Click “Load Slack channels” to browse channels accessible to your lent Slack account.";
+      }
+
+      if (!dir.channels || dir.channels.length === 0) {
+        box.hidden = true;
+        box.replaceChildren();
+        return;
+      }
+
+      const matching = q
+        ? dir.channels.filter((c) => c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q) || (c.purpose || "").toLowerCase().includes(q))
+        : dir.channels;
+
+      box.hidden = false;
+      if (matching.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "picker-row muted";
+        empty.textContent = "No channels match your filter.";
+        box.replaceChildren(empty);
+        return;
+      }
+
+      box.replaceChildren(...matching.slice(0, 120).map((ch) => {
+        const row = document.createElement("div");
+        row.className = "picker-row";
+        const info = document.createElement("div");
+        info.className = "picker-info";
+        const name = document.createElement("div");
+        name.className = "picker-name";
+        name.textContent = `${ch.isPrivate ? "🔒 " : "#"}${ch.name}`;
+        const sub = document.createElement("div");
+        sub.className = "picker-sub";
+        sub.textContent = [ch.id, ch.numMembers ? `${ch.numMembers} members` : null, ch.purpose || null].filter(Boolean).join(" · ");
+        info.append(name, sub);
+
+        const isWatched = watchedIds.has(ch.id);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = isWatched ? "small quiet" : "small";
+        btn.textContent = isWatched ? "Watching ✓" : "Watch";
+        btn.onclick = async () => {
+          btn.disabled = true;
+          showError("");
+          try {
+            if (isWatched) {
+              await fragment.call("unwatch_channel", { channelId: ch.id });
+            } else {
+              await fragment.call("watch_channel", { channelId: ch.id, name: ch.name, isPrivate: ch.isPrivate });
+            }
+          } catch (err) {
+            showError(err.message);
+          } finally {
+            btn.disabled = false;
+          }
+        };
+        row.append(info, btn);
+        return row;
+      }));
+    }
+
+    function renderState(state) {
+      latestState = state;
+      const { config, workspace, sync, channels, directory } = state;
+
+      // Clear pending spinners once our attempt token lands in live state.
+      if (pendingSyncAttempt && sync.lastSyncAttempt === pendingSyncAttempt) {
+        clearPendingSync();
+        showInfo(sync.lastSyncOk ? (sync.lastSyncSummary || "Sync finished.") : "");
+      }
+      if (pendingDirAttempt && directory?.attempt === pendingDirAttempt) {
+        clearPendingDir();
+      }
+
+      $("stat-workspace").textContent = workspace
+        ? `${workspace.teamName}${workspace.userName ? ` (@${workspace.userName})` : ""}`
+        : "Not synced yet";
+      $("stat-dest").textContent = config.brain && config.wiki
+        ? `${config.brain} / ${config.wiki}/raw/slack/`
+        : "Not configured";
+      $("stat-last").textContent = fmtTime(sync.lastSyncAt);
+      $("stat-total").textContent = String(sync.totalCaptured || 0);
+      const summaryEl = $("sync-summary");
+      const summaryText = sync.lastSyncSummary && sync.lastSyncSummary !== sync.lastSyncError
+        ? sync.lastSyncSummary
+        : (sync.lastSyncError ? "" : (config.paused ? "Background cron is paused." : "Background cron runs every 15 minutes."));
+      summaryEl.textContent = summaryText;
+      summaryEl.hidden = !summaryText;
+
+      $("pause-btn").textContent = config.paused ? "Resume cron" : "Pause cron";
+      $("grant-cmd").textContent = `fragment grant add ${fragmentLabel} ${config.brain || "<brain>"} ingest`;
+
+      if (sync.lastSyncError) {
+        showError(sync.lastSyncError);
+      } else if (!pendingSyncAttempt) {
+        showError("");
+      }
+
+      const setup = $("setup-details");
+      if (!formInitialized) {
+        setup.open = !(config.brain && config.wiki && channels.length > 0 && sync.lastSyncOk === true);
+      }
+
+      if (!formDirty) {
+        $("cfg-brain").value = config.brain || "";
+        $("cfg-wiki").value = config.wiki || "";
+        $("cfg-lookback").value = String(config.lookbackDays ?? 30);
+        formInitialized = true;
+      }
+
+      $("watched-count").textContent = String(channels.length);
+      $("watched-empty").hidden = channels.length > 0;
+
+      const list = $("watched-list");
+      list.replaceChildren(...channels.map((ch) => {
+        const li = document.createElement("li");
+        li.className = "ch-item";
+
+        const main = document.createElement("div");
+        main.className = "ch-main";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "ch-title";
+        const label = document.createElement("span");
+        label.textContent = `${ch.isPrivate ? "🔒 " : "#"}${ch.name}`;
+        const code = document.createElement("code");
+        code.textContent = ch.channelId;
+
+        const pill = document.createElement("span");
+        const rateLimited = ch.retryAfterAt && ch.retryAfterAt > Date.now();
+        if (!ch.enabled) {
+          pill.className = "pill";
+          pill.textContent = "paused";
+        } else if (rateLimited) {
+          pill.className = "pill warn";
+          pill.textContent = "rate-limited";
+        } else if (ch.lastError) {
+          pill.className = "pill warn";
+          pill.textContent = "error";
+        } else if (ch.backfilling) {
+          pill.className = "pill";
+          pill.textContent = "backfilling";
+        } else if (ch.lastSyncedAt) {
+          pill.className = "pill ok";
+          pill.textContent = "synced";
+        } else {
+          pill.className = "pill";
+          pill.textContent = "pending";
+        }
+        titleRow.append(label, code, pill);
+
+        const meta = document.createElement("div");
+        meta.className = "ch-meta";
+        const bits = [
+          `Captured: ${ch.capturedCount || 0}`,
+          `Cursor: ${ch.cursorTs || "start"}`,
+          ch.lastSyncedAt ? `Last sync: ${fmtTime(ch.lastSyncedAt)}` : "Never synced",
+        ];
+        if (ch.lastCommit) bits.push(`Commit: ${ch.lastCommit.slice(0, 8)}`);
+        meta.textContent = bits.join(" · ");
+
+        main.append(titleRow, meta);
+        if (ch.lastError) {
+          const err = document.createElement("div");
+          err.className = "ch-err";
+          err.textContent = ch.lastError;
+          main.append(err);
+        }
+
+        const btns = document.createElement("div");
+        btns.className = "btn-row";
+
+        const syncOne = document.createElement("button");
+        syncOne.type = "button";
+        syncOne.className = "small quiet";
+        syncOne.textContent = "Sync";
+        syncOne.onclick = async () => {
+          showError("");
+          showInfo(`Started sync for #${ch.name}…`);
+          try {
+            const attempt = crypto.randomUUID();
+            pendingSyncAttempt = attempt;
+            await fragment.call("sync", { channelId: ch.channelId, attempt });
+          } catch (err) {
+            pendingSyncAttempt = null;
+            showError(err.message);
+          }
+        };
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "small quiet";
+        toggleBtn.textContent = ch.enabled ? "Pause" : "Resume";
+        toggleBtn.onclick = async () => {
+          showError("");
+          try {
+            await fragment.call("set_channel_enabled", { channelId: ch.channelId, enabled: !ch.enabled });
+          } catch (err) {
+            showError(err.message);
+          }
+        };
+
+        const resetBtn = document.createElement("button");
+        resetBtn.type = "button";
+        resetBtn.className = "small quiet";
+        resetBtn.textContent = "Reset cursor";
+        resetBtn.onclick = async () => {
+          showError("");
+          try {
+            await fragment.call("reset_cursor", { channelId: ch.channelId });
+            showInfo(`Cleared cursor for #${ch.name}.`);
+          } catch (err) {
+            showError(err.message);
+          }
+        };
+
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "small danger";
+        removeBtn.textContent = "Remove";
+        removeBtn.onclick = async () => {
+          showError("");
+          try {
+            await fragment.call("unwatch_channel", { channelId: ch.channelId });
+          } catch (err) {
+            showError(err.message);
+          }
+        };
+
+        btns.append(syncOne, toggleBtn, resetBtn, removeBtn);
+        li.append(main, btns);
+        return li;
+      }));
+
+      renderPicker();
+    }
+
+    for (const id of ["cfg-brain", "cfg-wiki", "cfg-lookback"]) {
+      $(id).addEventListener("input", () => { formDirty = true; });
+    }
+
+    $("config-form").onsubmit = async (e) => {
+      e.preventDefault();
+      showError("");
+      const brain = $("cfg-brain").value.trim() || null;
+      const wiki = $("cfg-wiki").value.trim() || null;
+      const lookbackDays = Number($("cfg-lookback").value);
+      $("save-cfg-btn").disabled = true;
+      try {
+        await fragment.call("configure", { brain, wiki, lookbackDays });
+        formDirty = false;
+        showInfo("Target configuration saved.");
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        $("save-cfg-btn").disabled = false;
+      }
+    };
+
+    $("sync-btn").onclick = async () => {
+      showError("");
+      const attempt = crypto.randomUUID();
+      clearPendingSync();
+      pendingSyncAttempt = attempt;
+      $("sync-btn").disabled = true;
+      $("sync-btn").textContent = "Syncing…";
+      showInfo("Sync started…");
+      pendingSyncTimer = setTimeout(() => {
+        if (pendingSyncAttempt === attempt) {
+          clearPendingSync();
+          showInfo("Sync did not report completion within 90s; check status or click Sync now to retry.");
+        }
+      }, SYNC_UI_TIMEOUT_MS);
+      try {
+        await fragment.call("sync", { attempt });
+      } catch (err) {
+        clearPendingSync();
+        showError(err.message);
+      }
+    };
+
+    $("pause-btn").onclick = async () => {
+      if (!latestState) return;
+      showError("");
+      try {
+        await fragment.call("configure", { paused: !latestState.config.paused });
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+
+    $("load-channels-btn").onclick = async () => {
+      showError("");
+      const attempt = crypto.randomUUID();
+      clearPendingDir();
+      pendingDirAttempt = attempt;
+      $("load-channels-btn").disabled = true;
+      $("load-channels-btn").textContent = "Loading…";
+      pendingDirTimer = setTimeout(() => {
+        if (pendingDirAttempt === attempt) {
+          clearPendingDir();
+          showError("Loading Slack channels timed out before reporting back. Check your SLACK_USER_TOKEN lend and try again.");
+        }
+      }, DIR_UI_TIMEOUT_MS);
+      try {
+        await fragment.call("list_channels", { attempt });
+      } catch (err) {
+        clearPendingDir();
+        showError(err.message);
+      }
+    };
+
+    $("filter-channels").addEventListener("input", renderPicker);
+
+    $("manual-channel-form").onsubmit = async (e) => {
+      e.preventDefault();
+      showError("");
+      const channelId = $("manual-id").value.trim();
+      const name = $("manual-name").value.trim();
+      if (!channelId) return;
+      try {
+        await fragment.call("watch_channel", { channelId, name });
+        $("manual-id").value = "";
+        $("manual-name").value = "";
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+
+    fragment.live("status", {}, renderState, (err) => showError(err.message));
+  </script>
+</body>
+</html>

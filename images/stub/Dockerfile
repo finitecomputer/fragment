@@ -69,6 +69,7 @@ COPY templates/calories templates/calories
 COPY templates/doc templates/doc
 COPY templates/inbox templates/inbox
 COPY templates/notes templates/notes
+COPY templates/slack-chute templates/slack-chute
 COPY templates/slides templates/slides
 COPY templates/todo templates/todo
 RUN --mount=type=cache,id=stub-cli-registry,target=/usr/local/cargo/registry \
