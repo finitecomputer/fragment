@@ -25,25 +25,26 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 
 ## A move's chat is a meta row
 
-- **Shortcut:** the chat a move's Yes named for its import (FIN-702) is
-  kept in the Migrations object's `meta`, `chat:<old>`, not in a `chat`
-  column of `moves` (cell/src/migrations.rs `chat_key`). A Yes that binds
-  its agent writes it (or lets one go) in its transaction; a move that
-  lets its agent go, or is forgotten, lets it go; the routine reads it,
-  letting go one that holds the import no more, and the offer reads it.
+- **Shortcut:** two per-move hints are kept in the Migrations object's
+  `meta` rather than columns of `moves`: the chat a move's Yes named for
+  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`)
+  and whether staff's retry began from a finished upgrade waiting for
+  `retire` (FIN-1136, `repair:<old>`, `repair_key`). A Yes writes
+  `chat:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
+  `retiring` move sets `repair:<old>`; leaving the import/held cycle or
+  forgetting the move clears it; `routine` reads both.
 - **Why:** a Migrations step would have the object refuse the release
   before, and production keeps its rollback (docs/MODEL.md, "Schemas").
-  The release before reads no such row: its routines name no chat and
-  run in the agent's home, and its `/move` opens the agent's own chat,
-  as before this release.
+  The release before reads neither row: its routines name no chat and
+  send the plain import sentence, and its `/move` opens the agent's own
+  chat, as before these releases.
 - **Risk:** a move forgotten under the release before (a rollback) leaves
-  its row behind: a move listed again under that old id names that chat
-  in its offer until its Yes writes or lets it go, and nothing opens it
-  meanwhile (an askable row has no Open chat).
+  its row behind: `chat:<old>` clears on the next Yes, and `repair:<old>`
+  clears on Yes or any exit out of `asked`/`staging`/`importing`/`held`.
 - **Delete when:** the next Migrations step that makes its release
   forward only lands, and by 2027-03-31 with a step of its own if none
-  has. That step adds `moves.chat`, copies each `chat:<old>` row into it
-  and deletes them, and `chat_key` goes.
+  has. That step adds `moves.chat` and `moves.repair`, copies each meta
+  row into them and deletes them, and `chat_key` / `repair_key` go.
 
 ## Two install lines name a CLI release by hand
 

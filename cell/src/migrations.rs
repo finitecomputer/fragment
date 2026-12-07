@@ -1202,7 +1202,8 @@ impl MigrationsCell {
                 let chat = chat.map(str::to_string);
                 js::transaction_sync(&self.raw, move || {
                     parts.apply(&s, now)?;
-                    parts.name_chat(&s.to.old, chat.as_deref())
+                    parts.name_chat(&s.to.old, chat.as_deref())?;
+                    parts.set_repair(&s.to.old, false)
                 })?;
                 Ok(at)
             }
@@ -1282,8 +1283,13 @@ impl MigrationsCell {
             "include" => machine::include(&m, parts.person_of(&m.workos_id)?.is_some(), now),
             other => return Err(CellError::invalid(format!("no act {other}"))),
         };
+        let repair = act == "retry" && m.awaits_retire();
         match (outcome.map_err(refused)?, found) {
             (Some(s), None) => parts.insert(&s.to, "{}"),
+            (Some(s), Some(_)) if repair => js::transaction_sync(&self.raw, move || {
+                parts.apply(&s, now)?;
+                parts.set_repair(&s.to.old, true)
+            }),
             (Some(s), Some(_)) => self.commit(vec![s], now),
             (None, _) => Ok(()),
         }
@@ -1430,7 +1436,11 @@ impl MigrationsCell {
         };
         let fragment = agent_fragment(&self.env, agent).await?;
         let key = m.routine_key().ok_or_else(|| CellError::host(format!("{stage} is no import's")))?;
-        crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage), chat }).await
+        let text = match self.parts().meta(&repair_key(&m.old))?.is_some() {
+            true => machine::repair_routine_text(stage),
+            false => machine::routine_text(stage),
+        };
+        crate::fragment::call(&self.env, &fragment, &Routine { key, text, chat }).await
     }
 
     /// Whether `chat` can hold a move's import: a life of it stands, its
@@ -1503,6 +1513,13 @@ fn chat_key(old: &str) -> String {
     format!("chat:{old}")
 }
 
+/// Whether `old`'s current retry started from a finished upgrade waiting on
+/// staff's retire (`Move::awaits_retire`, FIN-1136): a `meta` row, like
+/// `chat_key`, so production keeps its rollback (docs/technical-debt-ledger.md).
+fn repair_key(old: &str) -> String {
+    format!("repair:{old}")
+}
+
 fn text_value(s: &str) -> SqlStorageValue {
     SqlStorageValue::String(s.to_string())
 }
@@ -1550,6 +1567,17 @@ impl Parts {
     /// another while a routine's look was out keeps its own.
     fn let_chat_go(&self, old: &str, chat: &str) -> CellResult<()> {
         self.exec("DELETE FROM meta WHERE key = ? AND value = ?", vec![text_value(&chat_key(old)), text_value(chat)])
+    }
+
+    /// Whether `old`'s current retry started from a finished upgrade waiting
+    /// for staff's retire (`repair_key`): kept across retries of a held
+    /// repair, cleared once the move finishes, retires, or restarts the old
+    /// agent.
+    fn set_repair(&self, old: &str, repair: bool) -> CellResult<()> {
+        match repair {
+            true => self.set_meta(&repair_key(old), "1"),
+            false => self.exec("DELETE FROM meta WHERE key = ?", vec![text_value(&repair_key(old))]),
+        }
     }
 
     fn person_of(&self, workos_id: &str) -> CellResult<Option<String>> {
@@ -1603,6 +1631,10 @@ impl Parts {
         if s.to.agent.is_none() {
             self.name_chat(&s.to.old, None)?;
         }
+        // repair applies only while that retry runs or is held for another try
+        if s.to.agent.is_none() || !matches!(s.to.state, MoveState::Asked | MoveState::Staging | MoveState::Importing | MoveState::Held) {
+            self.set_repair(&s.to.old, false)?;
+        }
         self.changed.borrow_mut().push(s.to.workos_id.clone());
         for e in &s.effects {
             match e {
@@ -1614,6 +1646,7 @@ impl Parts {
                 Effect::Forget => {
                     self.exec("DELETE FROM moves WHERE old = ?", vec![text_value(&s.to.old)])?;
                     self.name_chat(&s.to.old, None)?;
+                    self.set_repair(&s.to.old, false)?;
                 }
             }
         }

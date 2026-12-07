@@ -83,6 +83,19 @@ pub fn routine_text(stage: &str) -> String {
     format!("Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage {stage}.")
 }
 
+/// The routine that starts a stage's import on staff's retry of a finished
+/// upgrade (`Move::awaits_retire`): begins with `routine_text`'s sentence
+/// (so the bridge's `of_routine` reads its stage), then tells the agent
+/// explicitly to re-read `import-agent-home` and follow its finished-upgrade
+/// repair path (`fragment session import`) instead of improvising from
+/// earlier chat context with `fragment home files` (FIN-1136).
+pub fn repair_routine_text(stage: &str) -> String {
+    format!(
+        "{} This is a retry of a finished upgrade: load and read the current import-agent-home skill before running any commands (do not rely on earlier messages in this chat), follow step 0 (\"You may be someone already\") and \"Asked again after your upgrade finished\", and run fragment session import on this stage first — do not run fragment home files instead.",
+        routine_text(stage),
+    )
+}
+
 /// What the mailbox holds for a move. A stage's phase and id are the
 /// move's own (`Move::stage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1215,6 +1228,9 @@ mod tests {
     #[test]
     fn the_routine_names_its_stage_as_the_bridge_reads_it() {
         assert_eq!(routine_text("u_0a-9Z.p1.2"), "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage u_0a-9Z.p1.2.");
+        let repair = repair_routine_text("u_0a-9Z.p1.2");
+        assert!(repair.starts_with(&format!("{} ", routine_text("u_0a-9Z.p1.2"))));
+        assert!(repair.contains("import-agent-home") && repair.contains("fragment session import") && repair.contains("Asked again after your upgrade finished"));
     }
 
     #[test]
