@@ -22,6 +22,20 @@ export function agoShort(at, now = Date.now()) {
   return `${Math.floor(hours / 24)}d`;
 }
 
+/**
+ * The deployment's changelog at `href`, as a frame reads it anonymously:
+ * through its fragment's `__anonymous` (cell/src/auth.rs), which drops any
+ * frame session kept for it before its page loads, then on to `href`'s path.
+ * Its anchor rides along, as a redirect keeps the request's.
+ */
+export function strangerView(href) {
+  const url = new URL(href);
+  const view = new URL("/__anonymous", url.origin);
+  view.searchParams.set("return", `${url.pathname}${url.search}`);
+  view.hash = url.hash;
+  return view.href;
+}
+
 /** Active notices shown in the inbox (excludes mustAnswer modals and expired countdowns). */
 export function inboxNotices(all, now = Date.now()) {
   return (all ?? []).filter((n) => !n.mustAnswer && !(n.until && n.until.at <= now));

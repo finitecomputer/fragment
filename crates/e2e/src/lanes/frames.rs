@@ -846,6 +846,24 @@ fn in_chrome(s: &mut Suite, api: &Api, n: &Names<'_>, (owner_id, owner_session, 
     let elsewhere = s.eventually(Duration::from_secs(5), || chrome.eval_in_frame(&shell, "?by-another", "(document.body?.innerText ?? '').includes('me:')").ok() == Some(json!(true)));
     s.ok("another of the owner's fragments, framed signed in beside it, frames it and shows nothing of it", !elsewhere, "");
 
+    // ---- a public fragment read as a stranger (`__anonymous`, as the shell
+    // opens the deployment's changelog: `openPublicFragment`) while the
+    // person's frame session on it is live beside: that session's cookie is
+    // dropped first, so its page's me() is a stranger's and the operation it
+    // calls is not the person's (FIN-1111)
+    frame(&mut chrome, &shell, &mint(n.flipped))?;
+    let live = frame_says(s, &mut chrome, &shell, &host(n.flipped), &format!("me:{owner_id}"), wait) && partitioned(&mut chrome, n.flipped).is_some();
+    frame(&mut chrome, &shell, &api.site_url(n.flipped, "__anonymous?return=%2F%3Fstranger"))?;
+    let stranger = frame_says(s, &mut chrome, &shell, "?stranger", "me:anon:", wait) && frame_says(s, &mut chrome, &shell, "?stranger", "email:none", wait);
+    let answered = |chrome: &mut Browser| chrome.eval_in_frame(&shell, "?stranger", "document.getElementById('op')?.textContent ?? ''").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let op = if s.eventually(wait, || answered(&mut chrome) != "op?") { answered(&mut chrome) } else { String::new() };
+    let kept = partitioned(&mut chrome, n.flipped);
+    s.ok(
+        "a public fragment read as a stranger (`__anonymous`, as the shell opens its changelog) with the person's frame session on it live: its page's me() is a stranger's, its operation call is not the person's, and the frame's session cookie is gone",
+        live && stranger && !op.is_empty() && !op.contains(owner_id) && kept.is_none(),
+        json!({ "live": live, "op": op, "frame": kept, "text": chrome.eval_in_frame(&shell, "?stranger", "document.body.innerText").unwrap_or_default() }),
+    );
+
     // ---- a fragment shared with the guest, in the guest's page
     chrome.set_cookie(&format!("{platform}/"), "fragment_session", guest_session)?;
     let theirs_page = platform_page(&mut chrome, api, SIGNED_IN)?;

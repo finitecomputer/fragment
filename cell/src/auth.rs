@@ -69,7 +69,8 @@
 //! frame's partitioned one, in a frame, from a frame redemption:
 //! `/auth/frame`'s); `__signin` without a
 //! token starts at the platform, from a navigation of a page of its own
-//! only; `__signout` (a POST from the fragment's own page) ends its
+//! only; `__anonymous?return=` drops a frame's session cookie on the way to
+//! `return`, a view as a stranger; `__signout` (a POST from the fragment's own page) ends its
 //! sessions in the registry and drops the cookies. Which cookies count on
 //! a request is the router's to say (`crate::Fetched`); each is looked up
 //! live on every request whose answer depends on who is asking (the
@@ -1033,7 +1034,7 @@ async fn timed<F: std::future::Future>(f: F) -> (F::Output, i64) {
 
 /// Whether a path on a fragment's origin is sign-in's.
 pub fn is_fragment_route(rest: &str) -> bool {
-    matches!(rest, "__signin" | "__signout")
+    matches!(rest, "__signin" | "__signout" | "__anonymous")
 }
 
 /// `__signin` and `__signout` on a fragment's own origin, as the
@@ -1049,7 +1050,14 @@ pub fn is_fragment_route(rest: &str) -> bool {
 ///   a page only: in a frame it answers `blocked`, and from an image, a
 ///   script, or a fetch it is refused;
 /// - `__signout` is a button (`GET`), and a POST from this origin's own
-///   page only.
+///   page only;
+/// - `__anonymous?return=` is a navigation's view as a stranger: the frame
+///   cookie, if the page around the frame keeps one here, is dropped, and
+///   on to `return`, so neither the page nor what it fetches after carries
+///   anyone. The shell opens the deployment's changelog this way (its
+///   `openPublicFragment`): a person who once signed in to it, in a frame
+///   of its own, reads it anonymously all the same (FIN-1111). Nothing is
+///   ended in the registry: that session goes unused.
 pub async fn fragment(req: &Request, env: &Env, cfg: &Config, url: &Url, name: &str, rest: &str, fetched: Fetched) -> CellResult<Response> {
     let base = cfg.canonical(url, name);
     let back = site::return_path(query(url, "return").as_deref());
@@ -1119,6 +1127,12 @@ pub async fn fragment(req: &Request, env: &Env, cfg: &Config, url: &Url, name: &
                 }
             }
             Ok(redirect(&base, &[set_cookie(SITE_COOKIE, "", "/", 0, secure(url)), frame_cookie(FRAME_COOKIE, "", "/", 0, secure(url))])?.with_status(303))
+        }
+        ("__anonymous", Method::Get) => {
+            if !fetched.navigation {
+                return Err(CellError::new(ErrorCode::Forbidden, "a view as a stranger is a page's navigation: not an image, script, or fetch"));
+            }
+            redirect(&back_to(&base, Some(&back))?, &[frame_cookie(FRAME_COOKIE, "", "/", 0, secure(url))])
         }
         (_, m) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} {rest}", m.as_ref()))),
     }

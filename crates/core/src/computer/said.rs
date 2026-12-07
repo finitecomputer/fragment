@@ -352,4 +352,25 @@ mod tests {
         assert_eq!(wont_start("Restore of archive 4 failed"), "Its save couldn't be restored.");
         assert_eq!(wont_start("the image would not pull"), "It couldn't start.");
     }
+
+    /// Goal: a changelog configured at a path of its own
+    /// (`https://docs.example.com/releases/`) is opened at that path, as
+    /// written: the inbox's View full changelog at it (`NoticeList.changelog`,
+    /// the target resolved), an update's What's new at it with the version as
+    /// its anchor. A host that serves only `/releases/` answers both. One at
+    /// a path with no slash is kept as written too, and one at its root is
+    /// its origin.
+    #[test]
+    fn a_changelog_at_a_path_is_opened_at_that_exact_path() {
+        use crate::notice::ChangelogTarget;
+        let opened = |configured: &str| {
+            let base = ChangelogTarget::parse(configured).expect("an https URL").resolve(|_| unreachable!("not a fragment"));
+            let update = said(&[ComputerNotice::Update { version: "0123456789ab".into(), room_first: false }], &Facts { changelog: Some(&base), ..facts() });
+            let whats_new = update[0].actions.iter().find(|a| a.label == "What's new").and_then(|a| a.open.clone()).expect("What's new");
+            (base, whats_new)
+        };
+        assert_eq!(opened("https://docs.example.com/releases/"), ("https://docs.example.com/releases/".into(), "https://docs.example.com/releases/#0123456789ab".into()));
+        assert_eq!(opened("https://docs.example.com/releases"), ("https://docs.example.com/releases".into(), "https://docs.example.com/releases#0123456789ab".into()));
+        assert_eq!(opened("https://changelog.example.com/"), ("https://changelog.example.com".into(), "https://changelog.example.com#0123456789ab".into()));
+    }
 }

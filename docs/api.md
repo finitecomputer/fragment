@@ -712,6 +712,11 @@ ended, is nobody. A platform session keeps its newest
 fragment. `POST __signout`, from the fragment's own page only (403
 otherwise), ends the sessions its cookies carry, forgets the person's yes
 to the fragment, and clears both cookies whatever the registry answers.
+`GET __anonymous?return=`, as a page's navigation only (403 otherwise),
+clears the frame cookie and goes on to `return` (302), so the frame reads
+the fragment as a stranger: the shell opens the deployment's changelog
+this way, anonymously whoever once signed in to it in a frame. It ends no
+session.
 
 ### Which cookies count
 
