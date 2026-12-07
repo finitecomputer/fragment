@@ -566,7 +566,7 @@ pub fn ask_notice(
                 format!("{agent} asks for {}", ask.name),
                 goes,
                 Some(NoticeField { placeholder: "Paste it here".into() }),
-                vec![NoticeAction::post_field("Save", route, serde_json::json!({ "held": revision })), decline],
+                vec![NoticeAction::post_field("Save to Vault", route, serde_json::json!({ "held": revision })).done(format!("{} saved to your Vault", ask.name)), decline],
             )
         }
         (Some(secret), revision) => {
@@ -602,7 +602,7 @@ pub fn ask_notice(
                     _ => "",
                 };
                 let detail = format!("{kept} {does}{others} {agent} gets a stand-in, never the secret itself.");
-                let allow = NoticeAction::post("Allow", route, serde_json::json!({ "allow": true, "held": revision }));
+                let allow = NoticeAction::post("Allow", route, serde_json::json!({ "allow": true, "held": revision })).done(format!("{} allowed", ask.name));
                 (title, detail, None, vec![allow, decline])
             }
         }
@@ -619,6 +619,12 @@ pub fn ask_notice(
         must_answer: false,
         image: picture,
         field,
+        // the card shows beside that agent's chat (FIN-1056)
+        agent: Some(agent_fragment.to_string()),
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 
@@ -1198,11 +1204,17 @@ mod tests {
         assert_eq!(n.detail.as_deref(), Some("Only api.github.com would receive it. Juniper gets a stand-in to send there, never the secret itself."));
         assert_eq!(n.until, Some(Until { at: 9, said: "Expires".into() }));
         assert_eq!(n.actions[0].body, Some(serde_json::json!({ "held": "none" })));
+        // its main answer, and what the page says once it is taken: the name
+        assert_eq!((n.actions[0].label.as_str(), n.actions[0].done.as_deref()), ("Save to Vault", Some("github saved to your Vault")));
+        assert!(n.actions[1].done.is_none(), "a Decline says nothing");
         assert!(n.field.is_some() && n.actions[0].field && n.actions[0].post.as_deref() == Some("/api/vault/asks/0123456789abcdef0123456789abcdef"));
         assert!(!n.actions[1].field && n.actions[1].post.as_deref() == Some("/api/vault/asks/0123456789abcdef0123456789abcdef/decline"));
+        // the asking agent, so a client shows the card in its chat (FIN-1056)
+        assert_eq!(n.agent.as_deref(), Some(AGENT));
+        assert_eq!(serde_json::to_value(&n).unwrap()["agent"], serde_json::json!(AGENT), "on the wire as `agent`");
 
         let open = linked(n.clone(), "https://finite.chat/vault/ask/a1");
-        assert!(open.field.is_none() && open.title == n.title && open.detail == n.detail, "{open:?}");
+        assert!(open.field.is_none() && open.title == n.title && open.detail == n.detail && open.agent == n.agent, "{open:?}");
         assert_eq!(open.actions.iter().map(|a| (a.label.as_str(), a.open.as_deref(), a.post.is_some())).collect::<Vec<_>>(), [("Open", Some("https://finite.chat/vault/ask/a1"), false), ("Decline", None, true)]);
         let parked = ask_notice(id, &ask("github", "Kept for later", &[]), AGENT, "Juniper", None, 9, (None, "none"));
         assert_eq!(parked.detail.as_deref(), Some("It goes nowhere until you say where, and Juniper never sees it."));
@@ -1214,6 +1226,7 @@ mod tests {
         assert!(share.field.is_none());
         assert_eq!(share.actions.len(), 2);
         assert_eq!(share.actions[0].label, "Allow");
+        assert_eq!(share.actions[0].done.as_deref(), Some("github allowed"));
         assert!(!share.actions[0].field);
         assert_eq!(share.actions[0].body, Some(serde_json::json!({ "allow": true, "held": "rev1" })));
         assert_eq!(share.actions[1].label, "Decline");

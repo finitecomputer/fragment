@@ -409,9 +409,16 @@ pub const DISK: &str = "Your computer's disk holds 20 GB, and your files count a
 /// the bundled `github` skill rather than `fragment`, asked him to paste a
 /// token in chat, and after pushback called Hermes' desktop `browser_vault`
 /// tool and told him to open a Settings page Fragment does not have;
-/// FIN-988). The `fragment` skill's first page (`computer.md`,
-/// "Connections") says the same beside the rest of the environment.
-pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. When work needs a secret they have, run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m): they get a masked card (or Allow if saved) and you get a placeholder, never the value. Over Telegram or SimpleX, add --no-wait, send the /vault/ask/<id> link, then run fragment vault wait <id>.";
+/// FIN-988). Then (Austin, 2026-12-03, FIN-1057: asked again on preview,
+/// his agent sent the card's link in Finite's own chat, where it only
+/// reloaded the page the card was on; scoped GitHub's token to github.com,
+/// not the api.github.com its calls go to; and, after its same-name ask
+/// for that host went unanswered, asked under a new name for the token to
+/// be pasted again): one --to per host the API uses, the same name for
+/// another host (an Allow), and the link only where no card shows. The
+/// `fragment` skill's first page (`computer.md`, "Connections") says the
+/// same beside the rest of the environment.
+pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m), one --to per host its API uses (GitHub: also api.github.com): they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows.";
 
 /// The relay's hint, appended to every agent's system prompt on every turn
 /// in our chats (Hermes' `platform_hints.relay.append`): how it asks
@@ -1090,14 +1097,19 @@ pub fn browser_dir(agent_fragment: &str) -> PathBuf {
 }
 
 /// What a profile's terminal knows of the agent it runs (cli/GUIDE.md, "As
-/// an agent"): the agent fragment its computer signs as, and the person it
-/// acts for, its owner. Hermes passes these from the profile's `.env` to its
-/// terminal's commands (`terminal.env_passthrough`, scoped per profile under
-/// one gateway), so each agent's commands act as that agent alone.
-pub const PROFILE_ENV: [&str; 2] = ["FRAGMENT_AS_AGENT", "FRAGMENT_FOR"];
+/// an agent"): the agent fragment its computer signs as, the person it acts
+/// for (its owner), and the path to its multi-account connections catalog.
+/// Hermes passes these from the profile's `.env` to its terminal's commands
+/// (`terminal.env_passthrough`, scoped per profile under one gateway), so
+/// each agent's commands act as that agent alone.
+pub const PROFILE_ENV: [&str; 4] = ["FRAGMENT_AS_AGENT", "FRAGMENT_FOR", "FRAGMENT_CONNECTIONS_FILE", "FRAGMENT_READY_FILE"];
 
 /// The profile's credentials file, which its terminal's shell sources.
 pub const CREDENTIALS_FILE: &str = "credentials.sh";
+
+/// The profile's multi-account connections catalog (placeholders only),
+/// pointed to by `FRAGMENT_CONNECTIONS_FILE`.
+pub const CONNECTIONS_FILE: &str = "connections.json";
 
 /// An environment variable's name a credential may be given in: upper
 /// case, and not one of the profile's own.
@@ -1136,13 +1148,28 @@ pub fn credential_vars(agent: &Agent) -> Vec<(String, String)> {
 /// A profile's `.env`: who the agent is, and its credentials, each a
 /// placeholder (the computer holds no credential: the swap fills them on
 /// the way to their providers).
+#[cfg(test)]
 pub fn profile_env(agent: &Agent) -> String {
+    profile_env_at(agent, None, None)
+}
+
+/// A profile's `.env`, exporting `FRAGMENT_CONNECTIONS_FILE` when
+/// `connections` is given and `FRAGMENT_READY_FILE` when `ready` is given.
+pub fn profile_env_at(agent: &Agent, connections: Option<&Path>, ready: Option<&Path>) -> String {
     let line_safe = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\'' && b != b'\\' && b != b'#');
     assert!(line_safe(&agent.fragment) && line_safe(&agent.owner), "an agent's fragment and owner are names: {agent:?}");
     let mut e = format!(
         "# The profile of {}; the computer holds no credential, only placeholders.\n{}={}\n{}={}\n",
         agent.fragment, PROFILE_ENV[0], agent.fragment, PROFILE_ENV[1], agent.owner
     );
+    if let Some(path) = connections.and_then(|p| p.to_str()) {
+        assert!(line_safe(path), "connections path must be line-safe: {path:?}");
+        e.push_str(&format!("{}={path}\n", PROFILE_ENV[2]));
+    }
+    if let Some(path) = ready.and_then(|p| p.to_str()) {
+        assert!(line_safe(path), "ready path must be line-safe: {path:?}");
+        e.push_str(&format!("{}={path}\n", PROFILE_ENV[3]));
+    }
     for (name, placeholder) in credential_vars(agent) {
         e.push_str(&format!("{name}={placeholder}\n"));
     }
@@ -1151,8 +1178,26 @@ pub fn profile_env(agent: &Agent) -> String {
 
 /// The profile's credentials for its terminal's shell (`CREDENTIALS_FILE`,
 /// sourced as a session's shell starts): each exported under its name.
+#[cfg(test)]
 pub fn credentials_sh(agent: &Agent) -> String {
+    credentials_sh_at(agent, None, None)
+}
+
+/// The profile's credentials for its terminal's shell, exporting
+/// `FRAGMENT_CONNECTIONS_FILE` when `connections` is given and
+/// `FRAGMENT_READY_FILE` when `ready` is given.
+pub fn credentials_sh_at(agent: &Agent, connections: Option<&Path>, ready: Option<&Path>) -> String {
     let mut s = format!("# Written by hermes-boot: {}'s credentials, placeholders the computer's swap fills.\n", agent.fragment);
+    if let Some(path) = connections.and_then(|p| p.to_str()) {
+        assert!(!path.is_empty() && !path.contains('\'') && !path.contains('\n'), "connections path must be shell-safe: {path:?}");
+        s.push_str(&format!("export {}='{path}'\n", PROFILE_ENV[2]));
+    } else {
+        s.push_str(&format!("unset {}\n", PROFILE_ENV[2]));
+    }
+    if let Some(path) = ready.and_then(|p| p.to_str()) {
+        assert!(!path.is_empty() && !path.contains('\'') && !path.contains('\n'), "ready path must be shell-safe: {path:?}");
+        s.push_str(&format!("export {}='{path}'\n", PROFILE_ENV[3]));
+    }
     for (name, placeholder) in credential_vars(agent) {
         s.push_str(&format!("export {name}='{placeholder}'\n"));
     }
@@ -1796,7 +1841,7 @@ mod tests {
         assert!(p.contains("browser:\n  headed: true\n  executable_path: \"/opt/fragment/bin/chromium\"\n"), "Hermes' browser, headed, on the image's Chromium, in the profile's own config: {p}");
         let overlay_browser: Vec<&str> = m.lines().skip_while(|l| *l != "browser:").skip(1).take_while(|l| l.starts_with("  ")).collect();
         assert_eq!(overlay_browser, ["  inactivity_timeout: 86400"], "the overlay's browser setting is its idle bound alone; the rest is each profile's: {m}");
-        assert!(p.contains("terminal:\n  home_mode: \"profile\"\n  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\"]\n"), "its terminal acts as the agent, in its own home: {p}");
+        assert!(p.contains("terminal:\n  home_mode: \"profile\"\n  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\"]\n"), "its terminal acts as the agent, in its own home: {p}");
         assert!(p.contains("\n  cwd: \"/data/work/juniper--k3x9\"\n"), "its terminal works in its work directory: {p}");
         assert_eq!(work_dir("juniper--k3x9"), PathBuf::from("/data/work/juniper--k3x9"));
         assert!(
@@ -1925,14 +1970,21 @@ mod tests {
             "--no-wait",
             "/vault/ask/<id>",
             "fragment vault wait <id>",
+            // FIN-1057: every host its API uses, the same name for another
+            // host, and the link never where the card already shows
+            "one --to per host its API uses",
+            "api.github.com",
+            "ask again by the same name: they tap Allow, no second paste",
+            "only over Telegram or SimpleX",
+            "never in Finite's own chat, where the card already shows",
         ] {
             assert!(SECRETS.contains(said), "{said}: {SECRETS}");
         }
-        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 450, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
+        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 600, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
         let page = include_str!("computer.md");
         let section = page.split("\n## ").find(|s| s.starts_with("Connections\n")).expect("computer.md has Connections");
         let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
-        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>"] {
+        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>", "per host its API uses", "Only over Telegram/SimpleX (not Finite's chat)"] {
             assert!(section.contains(said), "computer.md, \"Connections\", says {said}: {section}");
         }
     }
@@ -2137,6 +2189,12 @@ mod tests {
             placeholder: placeholder.into(),
             hosts: vec!["api.perplexity.ai".into()],
             model_base: None,
+            account_id: None,
+            account: None,
+            nickname: None,
+            default: false,
+            access: None,
+            granted: vec![],
         }
     }
 
@@ -2275,13 +2333,32 @@ mod tests {
             credential("perplexity", &["PERPLEXITY_API_KEY"], &format!("fck_perplexity_{tag}")),
             credential("google", &["GOOGLE_OAUTH_ACCESS_TOKEN"], &format!("fcx_google_{tag}")),
         ];
-        let e = profile_env(&a);
-        assert!(e.contains(&format!("\nPERPLEXITY_API_KEY=fck_perplexity_{tag}\n")) && e.contains(&format!("\nGOOGLE_OAUTH_ACCESS_TOKEN=fcx_google_{tag}\n")), "{e}");
-        let s = credentials_sh(&a);
-        assert!(s.contains(&format!("\nexport PERPLEXITY_API_KEY='fck_perplexity_{tag}'\n")), "{s}");
+        let e = profile_env_at(
+            &a,
+            Some(Path::new("/data/hermes/profiles/juniper--k3x9/connections.json")),
+            Some(Path::new("/var/lib/fragment-run/ready.json")),
+        );
+        assert!(
+            e.contains("\nFRAGMENT_CONNECTIONS_FILE=/data/hermes/profiles/juniper--k3x9/connections.json\n")
+                && e.contains("\nFRAGMENT_READY_FILE=/var/lib/fragment-run/ready.json\n")
+                && e.contains(&format!("\nPERPLEXITY_API_KEY=fck_perplexity_{tag}\n"))
+                && e.contains(&format!("\nGOOGLE_OAUTH_ACCESS_TOKEN=fcx_google_{tag}\n")),
+            "{e}"
+        );
+        let s = credentials_sh_at(
+            &a,
+            Some(Path::new("/data/hermes/profiles/juniper--k3x9/connections.json")),
+            Some(Path::new("/var/lib/fragment-run/ready.json")),
+        );
+        assert!(
+            s.contains("\nexport FRAGMENT_CONNECTIONS_FILE='/data/hermes/profiles/juniper--k3x9/connections.json'\n")
+                && s.contains("\nexport FRAGMENT_READY_FILE='/var/lib/fragment-run/ready.json'\n")
+                && s.contains(&format!("\nexport PERPLEXITY_API_KEY='fck_perplexity_{tag}'\n")),
+            "{s}"
+        );
         let env = ["GOOGLE_OAUTH_ACCESS_TOKEN".to_string(), "PERPLEXITY_API_KEY".to_string(), "XAI_API_KEY".to_string()];
         let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &env, Path::new("/c.sh"));
-        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"GOOGLE_OAUTH_ACCESS_TOKEN\"]"), "{p}");
+        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\", \"GOOGLE_OAUTH_ACCESS_TOKEN\"]"), "{p}");
     }
 
     /// Every pinned provider name, plus dynamic internal secrets, is
@@ -2293,7 +2370,7 @@ mod tests {
         env.extend(["AUXILIARY_TEST_API_KEY", "AUXILIARY_TEST_BASE_URL", "GATEWAY_RELAY_TEST_TOKEN", "GATEWAY_RELAY_TEST_SECRET", "GATEWAY_RELAY_TEST_KEY", "GOOGLE_OAUTH_ACCESS_TOKEN", "X_API_BEARER_TOKEN"].map(str::to_string));
         let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &env, Path::new("/c.sh"));
         let passed = p.lines().find(|l| l.starts_with("  env_passthrough:")).unwrap();
-        assert_eq!(passed, "  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"GOOGLE_OAUTH_ACCESS_TOKEN\", \"X_API_BEARER_TOKEN\"]");
+        assert_eq!(passed, "  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\", \"GOOGLE_OAUTH_ACCESS_TOKEN\", \"X_API_BEARER_TOKEN\"]");
     }
 
     /// Invalid: a credential the platform sent out of shape (a name an image
@@ -2311,7 +2388,7 @@ mod tests {
         ];
         assert_eq!(credential_vars(&a), vec![("A_KEY".to_string(), format!("fck_a_{tag}"))]);
         let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://m"), &["FRAGMENT_FOR".into(), "HERMES_HOME".into(), "A_KEY".into()], Path::new("/c.sh"));
-        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"A_KEY\"]"), "{p}");
+        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\", \"A_KEY\"]"), "{p}");
         assert!(!credentials_sh(&a).contains("rm -rf"));
     }
 

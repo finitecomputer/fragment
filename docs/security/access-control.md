@@ -188,7 +188,7 @@ itself, which no one holds yet.
 | `GET /api/identities/{id}/picture` | public by design: a face | `lib.rs` `picture` | `faces` |
 | `/api/invites`, `/api/invites/{name}/accept\|decline` | an invite to one of the signer's verified emails | registry `invites.rs` `answer_invite` (`invite_to` by the signer's id) | `idor` (another's invite is 404), `members` |
 | `GET /api/access`, `GET`/`POST /share/{name}` | the fragments the signer owns; the sheet acts through the fragment's own handlers | `share.rs` `access`, sheet with Origin and form-token checks | `share` |
-| `GET /api/notices` | the signer's ledger, computer, registry rows | `notices.rs` | `computers`, `orgs` |
+| `GET /api/notices`, `POST /api/notices/read\|dismiss` | the signer's ledger, vault, computer, registry rows, and own `PrincipalCell` `notice_acks` (people only; agents 403) | `notices.rs` | `computers`, `orgs`, `admin`, `admin-page` |
 | `/api/models/v1/…` | paid by the signer's payer | `models.rs` `caller` | `ledger`, `deliver` |
 | `/api/migrations/stages/{stage}/…` | the stage, read as the signing agent | the `Migrations` object (`readable/{stage}/{agent}`); `copy` writes through the target fragment's editor check | `moves` |
 | `/api/migrations/offers`, `/api/migrations/offers/{old}/{op}` | the signer, a person (an agent is 403); the `Migrations` object answers only an offer that is theirs | `migrations.rs` `offer_route` | `move` |

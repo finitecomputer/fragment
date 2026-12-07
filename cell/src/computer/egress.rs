@@ -118,12 +118,17 @@ impl ComputerEgress {
         fragment_core::computer::fpac::HEAD_LINE_MAX_BYTES as f64
     }
 
-    pub async fn handle(request: worker_sys::web_sys::Request, env: Env, ctx: worker_sys::Context, computer: String, route: String, epoch: Option<f64>) -> worker_sys::web_sys::Response {
+    pub async fn handle(request: worker_sys::web_sys::Request, env: Env, ctx: worker_sys::Context, computer: String, route: String, epoch: Option<f64>, diagnose: Option<f64>) -> worker_sys::web_sys::Response {
         let req = Request::from(request);
         let ctx = Context::new(ctx);
         let (method, path) = (req.method().to_string(), req.path());
         // the life a disk start's route names (its props': entry.mjs)
         let epoch = epoch.filter(|e| e.is_finite() && *e >= 1.0).map(|e| e as u64);
+        // until when its owner lets Finite diagnose it (its props': FIN-1108)
+        let diagnose = diagnose.filter(|d| d.is_finite() && *d >= 1.0).map(|d| d as i64);
+        // a model call's agent, for its line
+        let agent = (route == "model").then(|| fragment_core::models::agent_named(req.headers().get(AGENT_HEADER).ok().flatten().as_deref(), req.headers().get("authorization").ok().flatten().as_deref()).ok()).flatten();
+        let t0 = js::now_ms();
         let answered = match route.as_str() {
             "api" => egress_api(req, &env, &ctx, &computer, epoch, false).await,
             "model" => egress_model(req, &env, &ctx, &computer).await,
@@ -132,8 +137,19 @@ impl ComputerEgress {
             r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
         };
         // one line per refusal (lesson 14): the guest's requests never reach
-        // wrangler's request log, being answered in-process
-        if let Err(e) = &answered {
+        // wrangler's request log, being answered in-process. A model call's
+        // is `crate::diagnose`'s, one per call (FIN-1108): its failure
+        // counted, naming no one; its computer and agent, its status and its
+        // time only while its owner lets Finite diagnose it, never what it said
+        if route == "model" {
+            let (counted, status) = match &answered {
+                Ok(r) => ((r.status_code() >= 400).then(|| json!({ "egress": "model", "status": r.status_code() })), json!(r.status_code())),
+                Err(e) => (Some(json!({ "egress": "model", "error": e.code })), json!(e.code)),
+            };
+            let now = js::now_ms();
+            let message = answered.as_ref().err().map(|e| e.message.clone());
+            crate::diagnose::line(diagnose, now, counted.unwrap_or(Value::Null), json!({ "egress": "model", "computer": computer, "agent": agent, "method": method, "path": path, "status": status, "message": message, "ms": now - t0 }));
+        } else if let Err(e) = &answered {
             console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "error": e.code, "message": e.message }));
         } else if let Ok(r) = &answered {
             if r.status_code() >= 400 {
@@ -172,8 +188,21 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             // start line"): each a number, or left out
             let number = |key: &str| url.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<u64>().ok());
             let disk = calls::GuestDisk { mount_ms: number("diskMountMs"), misses: number("diskMisses"), refetches: number("diskRefetches") };
+            // what its guest says of reaching what its agents need (FIN-1065,
+            // FIN-1108): its names' pin and its DNS check, as changed, and its
+            // calls that got no answer since its last read. Its owner is told
+            // (its Computer's notice); the line names no computer or agent, a
+            // count for the fleet's (Paul, 2026-12-05: no who-when records)
+            let word = |key: &str, words: &[&'static str]| url.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| words.iter().copied().find(|w| *w == v));
+            let time = |key: &str| url.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<i64>().ok());
+            let (pin, dns) = (word("pin", &["pinned", "theirs", "unpinned"]), word("dns", &["ok", "repinned", "failing"]));
+            let (failed, lookups) = (number("failed"), number("lookups"));
+            if pin.is_some() || dns.is_some() || failed.is_some() {
+                console_log!("{}", json!({ "guest": "reach", "pin": pin, "dns": dns, "failed": failed, "lookups": lookups }));
+            }
+            let reach = fragment_core::computer::reach::Heard { dns: dns.map(str::to_string), dns_since: time("dnsSince"), failed_since: failed.filter(|n| *n > 0).and(time("failedSince")) };
             // its view, passed on to its guest as the computer wrote it
-            return crate::json_response::json_bytes(bytes(env, computer, &calls::Guest { simplex, disk, epoch }).await?);
+            return crate::json_response::json_bytes(bytes(env, computer, &calls::Guest { simplex, disk, epoch, reach }).await?);
         }
         // a bridge from before FIN-615 PR 8 tells its turns here, and takes
         // a 404 as nothing to tell (its `unknown_ok`): answered so, never

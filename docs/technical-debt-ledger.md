@@ -7,6 +7,22 @@ unfinished design, not debt. From 2026-12-02, a PR that adds or changes
 an entry for code kept for older releases, moves or rollbacks also names
 the date by which it goes (AGENTS.md, "Rules and approvals").
 
+## Log lines that name someone
+
+- **Shortcut:** `xtask`'s guard `only_diagnose_names_who` (guards.rs)
+  holds a count per file of the cell's log lines that name a computer,
+  an agent, a person or what they reached (`NAMING_TODAY`), outside
+  `crate::diagnose`. A count may only go down; a file not listed names
+  no one.
+- **Why:** FIN-1108 puts every such line behind its owner's "Let Finite
+  diagnose" (cell/src/diagnose.rs). Its first cut moved the model call's
+  line; the rest (about 180 lines in 26 files) are audited and moved, or
+  cut to counts, file by file.
+- **Risk:** until then, those lines still name computers and agents with
+  a time, in Cloudflare's logs, as before FIN-1108.
+- **Delete when:** FIN-1108's audit brings every count to zero, by
+  2027-01-31: `NAMING_TODAY` goes, and the guard holds every file to none.
+
 ## A move's chat is a meta row
 
 - **Shortcut:** the chat a move's Yes named for its import (FIN-702) is
@@ -28,6 +44,26 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   forward only lands, and by 2027-03-31 with a step of its own if none
   has. That step adds `moves.chat`, copies each `chat:<old>` row into it
   and deletes them, and `chat_key` goes.
+
+## Two install lines name a CLI release by hand
+
+- **Shortcut:** `README.md` and `docs/self-host/install.md` fetch the CLI
+  from its exact release on GitHub, v0.15.26 (`PINNED_CLI` in
+  xtask/src/main.rs), not from a platform's `/cli/` as every other
+  install line does (`cli_download`, cell/src/lib.rs).
+- **Why:** both are read on GitHub as soon as they merge, before
+  finite.chat runs a release that serves `/cli/` (and while a rollback
+  could still go back to one that doesn't), and a box on a release packed
+  before `/cli/` has no such route.
+- **Risk:** their readers install v0.15.26 while a newer CLI is out. It
+  works: an older client reads every newer answer (`cargo xtask wire`),
+  and a released CLI tells its person when finite.chat names a newer one.
+  A box's people get no such notice.
+- **Delete when:** production has served `/cli/` for a week with no
+  rollback target before it, and a box release names its CLI
+  (`Manifest::cli`), by 2026-12-31: the README fetches from
+  `https://finite.chat/cli/`, the self-host guide from
+  `https://chat.example.net/cli/`, and `PINNED_CLI` goes.
 
 ## The root lock's ws is newer than miniflare asks for
 

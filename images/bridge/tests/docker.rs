@@ -276,6 +276,40 @@ async fn the_stub_image() {
     eprintln!("stub: marker to following: {} ms", opened.elapsed().as_millis());
 }
 
+/// Goal (FIN-1065; docs/computers.md, "The platform's names"; named
+/// `the_stub_image…`, as the stub image's Docker job runs them): where the
+/// runtime mounts the hosts file read-only and gives PID 1 CAP_SYS_ADMIN,
+/// as Cloudflare's does (measured on preview, 2026-12-04), the stub still
+/// pins the platform's names, its copy bound over the file, and reaches
+/// the platform by them alone: no `--add-host` reaches a hosts file the
+/// container mounts itself, and no DNS knows the names. Run without
+/// AppArmor: Docker's default profile, on a host that has it (GitHub's
+/// Ubuntu runners), denies every mount whatever the capabilities, so the
+/// bind would fail there and nowhere else.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn the_stub_image_pins_the_platforms_names_on_a_read_only_hosts_file() {
+    build(&repo_dir(), "images/stub/Dockerfile", "fragment-stub:test");
+    let fake = Fake::start("0.0.0.0:0", &["juniper"]).await;
+    let model = Model::start("0.0.0.0:0").await;
+    let _chat = fake.chat("talk", &["juniper"]);
+    let gateway = Command::new(docker()).args(["network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"]).output().expect("docker runs");
+    let gateway = String::from_utf8_lossy(&gateway.stdout).trim().to_string();
+    assert!(gateway.parse::<std::net::Ipv4Addr>().is_ok(), "the bridge network's gateway: {gateway:?}");
+    let dir = std::env::temp_dir().join(format!("stub-hosts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hosts = dir.join("hosts");
+    std::fs::write(&hosts, "127.0.0.1\tlocalhost\n").unwrap();
+    let mount = format!("{}:/etc/hosts:ro", hosts.display());
+    let c = Container::run_with(Runtime::Docker, "fragment-stub:test", fake.addr.port(), model.addr.port(), &[("FRAGMENT_INTERNAL_PIN", gateway.as_str())], &["--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "-v", &mount]);
+    fake.until(30_000, "the stub's bridge to reach the platform by its pinned names", |w| w.live_sockets() >= 2).await;
+    let seen = c.exec_out(&["cat", "/etc/hosts"]);
+    assert!(seen.starts_with("127.0.0.1\tlocalhost\n") && seen.contains(&format!("{gateway} api.fragment.internal model.fragment.internal")), "{seen}\n{}", c.logs());
+    assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "127.0.0.1\tlocalhost\n", "the runtime's own file is left as it was");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Goal (Paul, 2026-11-20: "our image update either never goes up in size,
 /// or that it's safe for all existing users somehow"): the Hermes image's
 /// share of a computer's disk, as a fresh computer reads it, is within the
@@ -2220,6 +2254,30 @@ print(json.dumps({'pid': found[2], 'port': found[0], 'argv': psutil.Process(foun
     serde_json::from_str(out.trim().lines().last().unwrap_or("null")).expect("the browser identity is JSON")
 }
 
+/// Whether `pid` in `c` is still running (neither gone nor a zombie waiting
+/// for its parent to reap it).
+fn pid_running(c: &Container, pid: u64) -> bool {
+    let (code, stat) = c.exec_code(&["cat", &format!("/proc/{pid}/stat")]);
+    code == 0 && stat.rsplit_once(") ").is_some_and(|(_, rest)| !matches!(rest.as_bytes().first(), Some(b'Z' | b'X' | b'x')))
+}
+
+/// Waits up to 20 s for `profile`'s desktop browser (`pid`) to finish
+/// exiting after a direct `hermes computer-use screen stop`. Production's
+/// idle stop closes Chromium first and waits for its process to exit
+/// (`desktop::close_browser`); a direct `screen stop` pulls Xvnc out from
+/// under Chromium, which closes its DevTools port a moment before its
+/// process exits, and Hermes' `browser_launcher._alive` checks the process
+/// itself (`proc.poll() is None`), so a browse in that gap reuses the dead
+/// endpoint (FIN-1033).
+async fn wait_for_browser_exit(c: &Container, profile: &str, pid: u64) {
+    let t = Instant::now();
+    // bounded: Chromium leaves with its display
+    while (pid_running(c, pid) || !desktop_browser(c, profile).is_null()) && t.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!pid_running(c, pid) && desktop_browser(c, profile).is_null(), "desktop stop closes its Chromium (pid {pid})");
+}
+
 /// Run the Browser icon through the desktop's own launcher and environment.
 fn open_browser_icon(c: &Container, profile: &str) {
     const SCRIPT: &str = r#"import ctypes, os, sys, time
@@ -2428,6 +2486,7 @@ async fn the_hermes_desktop() {
     eprintln!("desktop: the browser's reply: {:?}", fake.with(|w| reply(w, &turn)));
     let rect = browser_shown(&c, &mut watcher, "the first browse").await;
     let started = chromium(&c);
+    let before_pid = desktop_browser(&c, "juniper--k3x9")["pid"].as_u64().expect("the first browse's browser pid");
     eprintln!("desktop: the browser's window at {rect:?} in the watcher's frame; chromium {started}; the container holds {} MiB", anon_mib(&c));
     assert!(started.contains(" --no-sandbox --disable-dev-shm-usage "), "the image's Chromium, with the flags a container needs: {started}");
     // and the desktop's Browser icon, a person's after Take over, starts the
@@ -2445,6 +2504,7 @@ async fn the_hermes_desktop() {
     eprintln!("desktop: stopped: {stopped:?}");
     let ended = tokio::time::timeout(Duration::from_secs(15), watcher.frame()).await.map(|r| r.map(|f| f.len()));
     assert!(matches!(ended, Ok(Err(_))), "the watcher's stream ends with its display: {ended:?}");
+    wait_for_browser_exit(&c, "juniper--k3x9", before_pid).await;
     let t = Instant::now();
     let mut again = Viewer::open(&base, "watcher", "juniper--k3x9", Duration::from_secs(30)).await.unwrap_or_else(|e| panic!("the watcher, back: {e}\n{}", c.logs()));
     eprintln!("desktop: the watcher back on a desktop started for it in {} ms", t.elapsed().as_millis());
@@ -2533,12 +2593,8 @@ async fn a_regular_browser_is_shared_by_the_desktop_and_tools() {
     cookie_on_disk(&c, profile, "fragment_browser_probe").await;
     let stopped = c.exec_code(&["env", "HERMES_HOME=/data/hermes", "/command/s6-setuidgid", "hermes", "hermes", "-p", profile, "computer-use", "screen", "stop"]);
     assert_eq!(stopped.0, 0, "desktop stop: {stopped:?}");
-    let t = Instant::now();
-    // bounded: Chromium leaves with its display
-    while !desktop_browser(&c, profile).is_null() && t.elapsed() < Duration::from_secs(20) {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert!(desktop_browser(&c, profile).is_null(), "desktop stop closes its Chromium");
+    let first_pid = first["pid"].as_u64().expect("the first browser's pid");
+    wait_for_browser_exit(&c, profile, first_pid).await;
     let _back = Viewer::open(&base, "watcher", profile, Duration::from_secs(30)).await.unwrap();
     open_browser_icon(&c, profile); // A person starts this browser before any tool.
     let human_first = desktop_browser(&c, profile);

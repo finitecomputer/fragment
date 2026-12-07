@@ -1716,7 +1716,7 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
 /// marked P1 pass once the bridge claims each turn on `work` before it runs
 /// it (docs/computers.md, Durability, P1): until then a crash's restore
 /// runs every turn since the save again.
-const CRASH_CHECKS: [&str; 10] = [
+const CRASH_CHECKS: [&str; 12] = [
     "asleep, it is no computer to kill, and the lever refuses what it does not have",
     "after its owner's sleep and wake, its wake says what it restored: that sleep's save, no rollback",
     "the lever answers its saves: the newest, the one its last start restored",
@@ -1727,7 +1727,18 @@ const CRASH_CHECKS: [&str; 10] = [
     "its wake says what it restored: the save after its last turn, after a sleep, no rollback",
     "a turn cut by a crash (the kill as it runs) comes back at once and counts a rollback; the turn ends once, as an error, and its model was called once (P1)",
     "the cut turn is continued once, by the computer, told what the crash cut, from the journal; the messages after it are answered, told nothing (P5, phase 4)",
+    "while its owner lets Finite diagnose it, its model call's log line names its computer and agent fragment, the call's status and time; before, no line named it; turned off, its view says so, and its next model call on the same start is in no line (FIN-1108)",
+    "turned off, its model calls name it in no line, across its starts since (FIN-1108)",
 ];
+
+/// The log lines of model calls (`"egress": "model"`) that name computer
+/// `id`: `crate::diagnose`'s, written only while its owner lets Finite
+/// diagnose it (FIN-1108).
+fn model_lines(s: &Suite, id: &str) -> Vec<Value> {
+    let lines = super::vault::logs(s);
+    let parsed = lines.lines().filter_map(|l| l.find('{').map(|at| &l[at..])).filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok));
+    parsed.filter(|v| v["egress"] == "model" && v["computer"] == id).collect()
+}
 
 /// Who the crash checks act as, and on what.
 struct Crashing<'a> {
@@ -1775,6 +1786,41 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
         CRASH_CHECKS[2],
         saves.status == 200 && !slept.is_empty() && restored["save"] == slept.as_str() && saves.body["restored"] == restored && saves.body["generation"] == restored["generation"],
         &saves,
+    );
+    // its owner lets Finite diagnose it (FIN-1108): a model call is in a
+    // line naming it, and turned off, the next on the same start in none
+    let unnamed = model_lines(s, c.id);
+    let diagnose = |on: bool| api.signed(c.owner, "PUT", &format!("/api/computers/{}/diagnose", c.id), Some(&json!({ "on": on })));
+    let generation_of = || view()["generation"].as_u64();
+    let (start, ran_before, on) = (generation_of(), runs(s, api, c.owner, c.owner_id, c.id), diagnose(true)?);
+    let diagnosed = say(56, "think while diagnosed")?;
+    let thought = |r: &crate::api::Reply| replied(seq_of(r)).is_some_and(|x| x["body"]["text"].as_str().is_some_and(|t| t.starts_with("thought: ")));
+    let named = s.eventually(c.wake, || thought(&diagnosed)) && s.eventually(Duration::from_secs(10), || !model_lines(s, c.id).is_empty());
+    let off = diagnose(false)?;
+    let called = s.ai.chats().len();
+    let undiagnosed = say(57, "think again, no longer diagnosed")?;
+    let answered = s.eventually(c.wake, || thought(&undiagnosed)) && s.ai.chats().len() > called;
+    // its line, had it one, is written as its answer begins, before its reply
+    let lines = model_lines(s, c.id);
+    // both calls' meter rows landed before the runs below are counted
+    let metered = s.eventually(Duration::from_secs(20), || {
+        let r = runs(s, api, c.owner, c.owner_id, c.id);
+        r.model_calls == ran_before.model_calls + 2 && r.model_rows == ran_before.model_rows + 2
+    });
+    s.ok(
+        CRASH_CHECKS[10],
+        unnamed.is_empty()
+            && on.status == 200
+            && on.body["diagnoseUntil"].as_i64().is_some_and(|u| u > crate::api::now_ms())
+            && named
+            && matches!(lines.as_slice(), [l] if l["agent"] == c.agent && l["status"] == 200 && l["ms"].is_i64() && l["path"] == "/v1/chat/completions")
+            && off.status == 200
+            && off.body["diagnoseUntil"].is_null()
+            && answered
+            && metered
+            && start.is_some()
+            && generation_of() == start,
+        json!({ "before": unnamed, "on": on.body["diagnoseUntil"], "lines": lines, "off": off.body["diagnoseUntil"], "start": start }),
     );
     // a model turn and a key turn, each run once
     let before = runs(s, api, c.owner, c.owner_id, c.id);
@@ -1862,10 +1908,14 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
         && !told.contains("(told:")
         && !then.contains("(told:");
     s.ok(CRASH_CHECKS[9], answered && told_once, json!([continued, told, then]));
+    // its model calls since it was turned off (the cut turn's, the ones after
+    // it, on starts since) are in no line naming it: the one while on alone
+    let since = model_lines(s, c.id);
+    s.ok(CRASH_CHECKS[11], since.len() == 1 && s.ai.chats().len() > called, json!(since));
     // its replies: the think, the fetch, after the crash, after the cut, the
     // one after (and the cut turn's, where a crash's restore ran it again),
     // and the cut turn's continuation's
-    let added = [&think, &fetch, &after, &cut, &next, &once_more].iter().filter(|r| replied(seq_of(r)).is_some()).count() + continued.len();
+    let added = [&diagnosed, &undiagnosed, &think, &fetch, &after, &cut, &next, &once_more].iter().filter(|r| replied(seq_of(r)).is_some()).count() + continued.len();
     Ok(added)
 }
 
@@ -4448,6 +4498,72 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     );
     api.signed(&owner, "DELETE", &format!("{routines_of}/{}", kept["id"]), None)?;
     std::thread::sleep(QUEUE_DRAIN);
+
+    // An asleep computer never takes over a container running in its name,
+    // however it came to run there: a box keeps its node's containers
+    // across the node's restarts (celld's CELLD_KEEP_CONTAINERS, crates/box
+    // `KEEP_VAR`), so one an older start left can still run as its computer
+    // sleeps on a newer save. After a crash of the platform (a new isolate,
+    // whose first look is its takeover's: lesson 6), its wake destroys that
+    // container and starts afresh, from its newest save (FIN-1077). On
+    // celld's krun engine the lane starts that container itself, by the
+    // computer's name, while the node is down, as a crash leaves one, and
+    // starts the node again as a box's (`start_keeping`). It proves the
+    // computer's choice; that a box keeps a running computer is
+    // crates/box's tests' and a real box's kill test's to prove.
+    let stale_label = "an asleep computer never takes over a stale container running in its name: after a crash of the platform, its wake destroys that container and starts afresh, from its newest save";
+    let api = if !s.on_celld() {
+        s.skip(stale_label, "only celld's krun engine lets the lane start a container in a computer's name: on workerd its containers are wrangler's");
+        api
+    } else {
+        // the stub's answer to `text`, sent as message `stale<n>`
+        let said = |s: &Suite, api: &Api, n: u32, text: &str| -> Result<String> {
+            let r = api.signed(&owner, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": format!("stale{n}"), "body": { "text": text } })))?;
+            let turn = turn_of(&agent_name, &chat_name, "chat", r.body["record"]["seq"].as_i64().unwrap_or(0));
+            let reply = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).into_iter().find(|x| x["body"]["turn"] == turn.as_str());
+            s.eventually(wake, || reply(api).is_some());
+            Ok(reply(api).and_then(|x| x["body"]["text"].as_str().map(str::to_string)).unwrap_or_default())
+        };
+        let wrote = said(s, &api, 1, "write notes/newest.txt the newest")?;
+        // its container: the one its sleep took from the engine
+        let before = s.engine_containers()?;
+        let (slept, _) = put_to_sleep(s, &api, &owner, &id);
+        let saved = newest_save(&api, &id)["id"].clone();
+        let after = s.engine_containers()?;
+        let gone: Vec<Value> = before.into_iter().filter(|c| !after.iter().any(|a| a["name"] == c["name"])).collect();
+        let (name, image) = match gone.as_slice() {
+            [c] => (c["name"].as_str().unwrap_or("").to_string(), c["image"].clone()),
+            _ => (String::new(), Value::Null),
+        };
+        s.crash()?;
+        // what a crash left in its name, there as the node starts again: a
+        // container of an older start, which the node keeps (a box's does)
+        let launch = json!({ "image": image, "env": {}, "labels": { "fragment-e2e": "stale" }, "entrypoint": ["sh", "-c", "sleep 3600"], "enableInternet": false });
+        let started = if name.is_empty() { Err(anyhow::anyhow!("no container of its own went with its sleep: {gone:?}")) } else { s.engine_start_named(&name, &launch) };
+        let api = s.start_keeping()?;
+        let named = |s: &Suite| s.engine_containers().ok().and_then(|l| l.into_iter().find(|c| c["name"] == name.as_str())).unwrap_or(Value::Null);
+        // kept through the start: a node that reaped it would leave nothing
+        let stale = named(s);
+        let woke = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})))?;
+        let read = said(s, &api, 2, "read notes/newest.txt")?;
+        let now = named(s);
+        s.ok(
+            stale_label,
+            wrote.starts_with("wrote ")
+                && slept
+                && started.is_ok()
+                && stale["labels"]["fragment-e2e"] == "stale"
+                && woke.body["phase"] == "awake"
+                && woke.body["restored"]["after"] == "sleep"
+                && woke.body["restored"]["save"] == saved
+                && now["startedAtMs"].is_number()
+                && now["startedAtMs"] != stale["startedAtMs"]
+                && now["labels"]["fragment-e2e"].is_null()
+                && read == "read notes/newest.txt: the newest",
+            json!({ "wrote": wrote, "saved": saved, "started": started.as_ref().map_err(|e| format!("{e:#}")).err(), "stale": stale, "woke": woke.body, "now": now, "read": read }),
+        );
+        api
+    };
 
     // a $200 seat's computer stays awake unless its owner lets it sleep
     // (decision 57): an operator comps its owner one (docs/billing.md)

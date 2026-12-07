@@ -1,4 +1,4 @@
--- Principal, step 6: agreed per-chat destination shards for personal
+-- Principal, step 7: agreed per-chat destination shards for personal
 -- Session Archive roll-up (`session_placements`; principal.rs), persisted
 -- beside `person_own` (`sessions-placement-version`) so overlapping roll-up
 -- runs across existing and new shards agree on one destination shard per
