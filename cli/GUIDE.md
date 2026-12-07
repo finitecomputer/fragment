@@ -227,6 +227,11 @@ lists their templates:
 - `calories`: a food log you tell what you ate; a text step logs it.
 - `doc`: a page of writing its readers leave notes on, paragraph by
   paragraph, in the margin (Notes on a page, below).
+- `google-chute`: a private (`only_you`) read-only Gmail label and/or Google
+  Drive folder chute that captures curated messages and Drive docs into a
+  Brain's `<wiki>/raw/gmail/` and `<wiki>/raw/gdrive/` archives using a lent
+  `google` connection (`GOOGLE_TOKEN`) and a Brain `ingest` grant
+  (`docs/brain-ingest.md`).
 - `board`: an agent's designs side by side on one live canvas: pages at
   desktop, tablet and phone widths, and screenshots; a frame you change
   redraws on every open board. Its README.md, "Making frames (for
@@ -238,7 +243,7 @@ lists their templates:
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
-`inbox`, `calories`, `doc` is copied in as its first commit (`board`,
+`inbox`, `calories`, `doc`, `google-chute` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the

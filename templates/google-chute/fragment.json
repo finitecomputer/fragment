@@ -1,0 +1,212 @@
+{
+  "name": "google-chute",
+  "operations": {
+    "status": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Read the Google Chute's funnel configuration, config revision, Gmail/Drive sync cursors, cached label/folder picker metadata, sync telemetry, and read-only CASA posture.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    "configure": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Configure the chute's narrow funnel: one optional Gmail label and/or one optional Google Drive folder (at least one required; never unfiltered mailbox or Drive root), target Brain fragment and wiki folder, and cron auto-sync flag.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["brain", "wiki"],
+        "properties": {
+          "gmailLabelId": { "type": ["string", "null"], "maxLength": 128 },
+          "gmailLabelName": { "type": ["string", "null"], "maxLength": 160 },
+          "driveFolderId": { "type": ["string", "null"], "maxLength": 128 },
+          "driveFolderName": { "type": ["string", "null"], "maxLength": 160 },
+          "brain": { "type": "string", "minLength": 5, "maxLength": 80 },
+          "wiki": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "enabled": { "type": "boolean" },
+          "resetCursors": { "type": "boolean" }
+        }
+      }
+    },
+    "clear_config": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Clear the chute's configured Gmail label, Drive folder, Brain destination, and sync cursors.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    "reset_cursors": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Reset saved Gmail historyId and Google Drive change/page cursors so the next sync performs a fresh bounded backfill.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    "discover": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Run strictly read-only GET requests through lent GOOGLE_TOKEN to list accessible Gmail labels and Google Drive folders for picker selection (ephemeral output; stores only picker IDs/names).",
+      "input": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    "sync": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Incrementally poll the selected Gmail label and/or Google Drive folder via strictly read-only GET requests, tag content as untrusted external data, and deliver bounded batches to the target Brain's ingest operation (ephemeral output).",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "force": { "type": "boolean" }
+        }
+      }
+    },
+    "save_catalog": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by discover to cache Gmail label and Drive folder picker metadata (no message or file content).",
+      "input": { "type": "object" }
+    },
+    "record_discover_error": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by discover to surface a Google connection, lend, or scope error in status.",
+      "input": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string", "maxLength": 512 }
+        }
+      }
+    },
+    "begin_sync": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to acquire an exclusive sync lease and snapshot the current config revision, cursors, and backoff state.",
+      "input": {
+        "type": "object",
+        "required": ["runId"],
+        "properties": {
+          "runId": { "type": "integer", "minimum": 0 },
+          "force": { "type": "boolean" }
+        }
+      }
+    },
+    "check_lease": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Internal step used by sync right before delivering a batch to confirm the config revision and sync lease are still current.",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "sync_account": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to record the active Google account email and canonical Drive root ID, resetting cursors if a different Google account was lent under GOOGLE_TOKEN.",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 },
+          "accountEmail": { "type": ["string", "null"], "maxLength": 256 },
+          "rootFolderId": { "type": ["string", "null"], "maxLength": 128 }
+        }
+      }
+    },
+    "checkpoint_stream": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to persist Gmail or Drive cursor state after Brain ingest confirms delivery (refuses stale revisions or leases).",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId", "stream", "state"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 },
+          "stream": { "type": "string", "enum": ["gmail", "gdrive"] },
+          "state": { "type": "object" },
+          "created": { "type": "integer", "minimum": 0 },
+          "duplicates": { "type": "integer", "minimum": 0 },
+          "skipped": { "type": "integer", "minimum": 0 },
+          "skippedNote": { "type": ["string", "null"], "maxLength": 280 },
+          "commit": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "reset_stream_cursor": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to recover from an expired Gmail historyId or Drive changes pageToken by resetting that stream to bounded backfill under the active lease.",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId", "stream"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 },
+          "stream": { "type": "string", "enum": ["gmail", "gdrive"] }
+        }
+      }
+    },
+    "finish_sync": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to release the sync lease and record completion telemetry.",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 },
+          "hasMore": { "type": "boolean" },
+          "commit": { "type": ["string", "null"] },
+          "nextStream": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "record_error": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to release the sync lease and record an error or rate-limit backoff without advancing cursors.",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId", "error"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 },
+          "error": { "type": "string", "maxLength": 512 },
+          "backoffMs": { "type": ["integer", "null"], "minimum": 0 }
+        }
+      }
+    }
+  },
+  "channels": {
+    "state": {
+      "read": "viewer",
+      "post": "editor"
+    }
+  },
+  "triggers": [
+    { "cron": "*/15 * * * *", "run": "sync" }
+  ],
+  "meta": {
+    "title": "Google Chute",
+    "description": "Private read-only Gmail label and Google Drive folder chute: captures curated messages and Drive docs into a Brain's raw/gmail/ and raw/gdrive/ archives."
+  }
+}
