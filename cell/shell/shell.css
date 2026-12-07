@@ -1440,7 +1440,7 @@ label.settings-line { cursor: pointer; }
 
 /* List: a table of every schedule, soonest first and the paused last, each
    in its calendar colour, with inline Pause / Resume / Delete */
-.schedules-list-pane { flex: 1; min-width: 0; overflow-y: auto; padding-bottom: 16px; }
+.schedules-list-pane { flex: 1; min-width: 0; overflow-y: auto; padding-bottom: 16px; container: schedules-list / inline-size; }
 .schedules-list { display: flex; flex-direction: column; }
 .schedules-empty, .schedules-failed p { margin: 16px; font-size: 14px; }
 .schedules-failed p { margin: 8px 16px; font-size: 13px; }
@@ -1467,6 +1467,21 @@ label.settings-line { cursor: pointer; }
 .schedules-chip { flex: none; padding: 0 7px; border-radius: 999px; background: var(--bg-active); color: var(--text-secondary); font-size: 11px; line-height: 18px; }
 .schedules-next { color: var(--text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .schedules-said, .schedules-fragment { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* a List narrower than its table (a phone, or a mid-width window beside
+   Sources): no column heads; its name and next run, then its schedule in
+   words and its fragment, each whole, then Pause and Delete under them, so
+   its name has the width (beside them it read "Morn…", or nothing) */
+@container schedules-list (max-width: 720px) {
+  .schedules-list-head { display: none; }
+  .schedules-row-wrap { grid-template-columns: minmax(0, 1fr); padding: 0 14px; }
+  .schedules-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name next" "said said" "frag frag"; row-gap: 2px; padding: 9px 0 4px; }
+  .schedules-line { grid-area: name; }
+  .schedules-next { grid-area: next; font: var(--type-caption); }
+  .schedules-said { grid-area: said; padding-left: 19px; font: var(--type-caption); }
+  .schedules-fragment { grid-area: frag; padding-left: 19px; color: var(--text-tertiary); font: var(--type-caption); }
+  .schedules-said, .schedules-fragment, .schedules-line .label { white-space: normal; overflow-wrap: anywhere; }
+  .schedules-row-actions { justify-content: flex-start; padding: 0 0 8px 19px; }
+}
 /* the Skills page (skills-page.js): Schedules' layout; its tabs, search and
    category over a list of rows, each a skill's words beside its switch */
 .skills-layout { display: flex; flex-direction: column; max-width: 820px; margin: 0 auto; padding: 34px clamp(20px, 4vw, 56px) 88px; }
@@ -1528,18 +1543,6 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
   .schedules-popover { right: 10px; left: 10px; width: auto; }
   .skills-layout { padding: 18px 16px 60px; }
   .skills-desc { display: -webkit-box; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
-  /* a phone's List: no column heads; its name and next run, then its
-     schedule in words and its fragment, each whole, then Pause and Delete
-     under them, so its name has the width (beside them it read "Morn…") */
-  .schedules-list-head { display: none; }
-  .schedules-row-wrap { grid-template-columns: minmax(0, 1fr); padding: 0 14px; }
-  .schedules-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name next" "said said" "frag frag"; row-gap: 2px; padding: 9px 0 4px; }
-  .schedules-line { grid-area: name; }
-  .schedules-next { grid-area: next; font: var(--type-caption); }
-  .schedules-said { grid-area: said; padding-left: 19px; font: var(--type-caption); }
-  .schedules-fragment { grid-area: frag; padding-left: 19px; color: var(--text-tertiary); font: var(--type-caption); }
-  .schedules-said, .schedules-fragment, .schedules-line .label { white-space: normal; overflow-wrap: anywhere; }
-  .schedules-row-actions { justify-content: flex-start; padding: 0 0 8px 19px; }
   /* a row's Continue under its words, so its title and what a search found
      have the width (two agents' "Continue with [agent]" left them "M…") */
   .history-row { flex-wrap: wrap; }

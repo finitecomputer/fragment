@@ -312,12 +312,10 @@ export function localCadence(expr, fallbackSaid = "", refMs = Date.now()) {
 
   // Inspect local days and local times of day in this week.
   const byDow = new Map();
-  const allMinutes = new Set();
   for (const t of times) {
     const d = new Date(t);
     const dow = d.getDay();
     const min = d.getHours() * 60 + d.getMinutes();
-    allMinutes.add(min);
     if (!byDow.has(dow)) byDow.set(dow, new Set());
     byDow.get(dow).add(min);
   }
@@ -329,31 +327,37 @@ export function localCadence(expr, fallbackSaid = "", refMs = Date.now()) {
   // Only describe weekly/daily patterns when dom & month aren't narrowing to a single date.
   const simpleCalendar = cron.domAny && cron.months.reduce((a, b) => a + b, 0) === 12;
 
-  if (simpleCalendar && !truncated) {
+  // Every wording below holds only when each active local day runs at the
+  // same local times: a UTC day restriction (or an offset zone) shifted
+  // across local midnight leaves days that differ, and those keep the
+  // server's own words rather than a local wording that isn't true.
+  const firstSet = [...(byDow.get(dows[0]) ?? [])].sort((a, b) => a - b);
+  const uniform = dows.every((d) => {
+    const s = [...byDow.get(d)].sort((a, b) => a - b);
+    return s.length === firstSet.length && s.every((v, i) => v === firstSet[i]);
+  });
+
+  if (simpleCalendar && !truncated && uniform) {
     // Sub-hourly regular cadence: every N min (24/7 or bounded daily window)
     if (minGap !== null && minGap < 60 && cron.minuteList.length >= 2) {
       const regular = cron.minuteList.every((m, i) => i === 0 || m - cron.minuteList[i - 1] === minGap) && (60 % minGap === 0);
       if (regular) {
         const every = minGap === 1 ? "Every minute" : `Every ${minGap} min`;
-        if (allWeek && cron.hourList.length === 24) return `${every} · all day`;
-        const hrs = [...new Set([...allMinutes].map((m) => Math.floor(m / 60)))].sort((a, b) => a - b);
+        if (allWeek && firstSet.length === 1440 / minGap) return `${every} · all day`;
+        const hrs = [...new Set(firstSet.map((m) => Math.floor(m / 60)))].sort((a, b) => a - b);
         const span = formatHourSpan(hrs);
         const daysLabel = allWeek ? "" : weekdays ? " · Mon–Fri" : weekends ? " · Weekends" : ` · ${dows.map((d) => DOW_SHORT[d]).join(", ")}`;
         return `${every}${span ? ` · ${span}` : ""}${daysLabel}`;
       }
     }
-    // Hourly cadence
-    if (cron.minuteList.length === 1 && cron.hourList.length === 24 && allWeek) {
-      const m = cron.minuteList[0];
+    // Hourly cadence, at the minute it runs locally (an offset zone moves it)
+    const localMinutes = new Set(firstSet.map((m) => m % 60));
+    if (allWeek && firstSet.length === 24 && localMinutes.size === 1) {
+      const m = firstSet[0] % 60;
       return m === 0 ? "Every hour" : `Every hour at :${String(m).padStart(2, "0")}`;
     }
     // 1 or 2 fixed times per active day, uniform across active days
-    const firstSet = [...(byDow.get(dows[0]) ?? [])].sort((a, b) => a - b);
-    const uniform = dows.every((d) => {
-      const s = [...byDow.get(d)].sort((a, b) => a - b);
-      return s.length === firstSet.length && s.every((v, i) => v === firstSet[i]);
-    });
-    if (uniform && firstSet.length >= 1 && firstSet.length <= 3) {
+    if (firstSet.length >= 1 && firstSet.length <= 3) {
       const timesText = firstSet.map(formatMinuteOfDay).join(", ");
       if (allWeek) return `Every day at ${timesText}`;
       if (weekdays) return `Weekdays at ${timesText}`;
