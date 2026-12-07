@@ -2,13 +2,14 @@
 # 2026-11-24): "In plain words" (the problem, the fix, side effects), then
 # "Why this design". One that doesn't is closed, with a comment naming what
 # it lacks; its author fixes the body and reopens it. A draft is left alone
-# until it is ready for review, as is a bot's. Nothing here checks out or
-# runs the pull request's code: the body is read from the event as data, so
-# pull_request_target (whose token may close it) is safe.
+# until it is ready for review, as is a bot's. Uses pull_request (GitHub
+# blocks pull_request_target by default on public repos since 2026-12-02):
+# same-repo PRs comment and close with GITHUB_TOKEN; fork PRs fail the check
+# with the missing sections since their token is read-only.
 name: pr-body
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, ready_for_review]
 
 permissions:
@@ -30,6 +31,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           missing=()
           for part in "In plain words" "The problem" "The fix" "Side effects" "Why this design"; do
@@ -42,5 +44,11 @@ jobs:
           printf 'Closed: this pull request'"'"'s body does not follow the template (`.github/pull_request_template.md`; AGENTS.md, "Proving your work"). It lacks:\n\n' > "$RUNNER_TEMP/comment.md"
           printf -- '- %s\n' "${missing[@]}" >> "$RUNNER_TEMP/comment.md"
           printf '\nEdit the body to follow it, then reopen this pull request.\n' >> "$RUNNER_TEMP/comment.md"
-          gh pr comment "$PR" -R "$REPO" --body-file "$RUNNER_TEMP/comment.md"
-          gh pr close "$PR" -R "$REPO"
+          if [ "$SAME_REPO" = "true" ]; then
+            gh pr comment "$PR" -R "$REPO" --body-file "$RUNNER_TEMP/comment.md"
+            gh pr close "$PR" -R "$REPO"
+          else
+            printf -v missing_list '%s, ' "${missing[@]}"
+            printf '::error::Pull request body does not follow .github/pull_request_template.md; missing: %s\n' "${missing_list%, }"
+            exit 1
+          fi
