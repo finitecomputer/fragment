@@ -4449,6 +4449,72 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     api.signed(&owner, "DELETE", &format!("{routines_of}/{}", kept["id"]), None)?;
     std::thread::sleep(QUEUE_DRAIN);
 
+    // An asleep computer never takes over a container running in its name,
+    // however it came to run there: a box keeps its node's containers
+    // across the node's restarts (celld's CELLD_KEEP_CONTAINERS, crates/box
+    // `KEEP_VAR`), so one an older start left can still run as its computer
+    // sleeps on a newer save. After a crash of the platform (a new isolate,
+    // whose first look is its takeover's: lesson 6), its wake destroys that
+    // container and starts afresh, from its newest save (FIN-1077). On
+    // celld's krun engine the lane starts that container itself, by the
+    // computer's name, while the node is down, as a crash leaves one, and
+    // starts the node again as a box's (`start_keeping`). It proves the
+    // computer's choice; that a box keeps a running computer is
+    // crates/box's tests' and a real box's kill test's to prove.
+    let stale_label = "an asleep computer never takes over a stale container running in its name: after a crash of the platform, its wake destroys that container and starts afresh, from its newest save";
+    let api = if !s.on_celld() {
+        s.skip(stale_label, "only celld's krun engine lets the lane start a container in a computer's name: on workerd its containers are wrangler's");
+        api
+    } else {
+        // the stub's answer to `text`, sent as message `stale<n>`
+        let said = |s: &Suite, api: &Api, n: u32, text: &str| -> Result<String> {
+            let r = api.signed(&owner, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": format!("stale{n}"), "body": { "text": text } })))?;
+            let turn = turn_of(&agent_name, &chat_name, "chat", r.body["record"]["seq"].as_i64().unwrap_or(0));
+            let reply = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).into_iter().find(|x| x["body"]["turn"] == turn.as_str());
+            s.eventually(wake, || reply(api).is_some());
+            Ok(reply(api).and_then(|x| x["body"]["text"].as_str().map(str::to_string)).unwrap_or_default())
+        };
+        let wrote = said(s, &api, 1, "write notes/newest.txt the newest")?;
+        // its container: the one its sleep took from the engine
+        let before = s.engine_containers()?;
+        let (slept, _) = put_to_sleep(s, &api, &owner, &id);
+        let saved = newest_save(&api, &id)["id"].clone();
+        let after = s.engine_containers()?;
+        let gone: Vec<Value> = before.into_iter().filter(|c| !after.iter().any(|a| a["name"] == c["name"])).collect();
+        let (name, image) = match gone.as_slice() {
+            [c] => (c["name"].as_str().unwrap_or("").to_string(), c["image"].clone()),
+            _ => (String::new(), Value::Null),
+        };
+        s.crash()?;
+        // what a crash left in its name, there as the node starts again: a
+        // container of an older start, which the node keeps (a box's does)
+        let launch = json!({ "image": image, "env": {}, "labels": { "fragment-e2e": "stale" }, "entrypoint": ["sh", "-c", "sleep 3600"], "enableInternet": false });
+        let started = if name.is_empty() { Err(anyhow::anyhow!("no container of its own went with its sleep: {gone:?}")) } else { s.engine_start_named(&name, &launch) };
+        let api = s.start_keeping()?;
+        let named = |s: &Suite| s.engine_containers().ok().and_then(|l| l.into_iter().find(|c| c["name"] == name.as_str())).unwrap_or(Value::Null);
+        // kept through the start: a node that reaped it would leave nothing
+        let stale = named(s);
+        let woke = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})))?;
+        let read = said(s, &api, 2, "read notes/newest.txt")?;
+        let now = named(s);
+        s.ok(
+            stale_label,
+            wrote.starts_with("wrote ")
+                && slept
+                && started.is_ok()
+                && stale["labels"]["fragment-e2e"] == "stale"
+                && woke.body["phase"] == "awake"
+                && woke.body["restored"]["after"] == "sleep"
+                && woke.body["restored"]["save"] == saved
+                && now["startedAtMs"].is_number()
+                && now["startedAtMs"] != stale["startedAtMs"]
+                && now["labels"]["fragment-e2e"].is_null()
+                && read == "read notes/newest.txt: the newest",
+            json!({ "wrote": wrote, "saved": saved, "started": started.as_ref().map_err(|e| format!("{e:#}")).err(), "stale": stale, "woke": woke.body, "now": now, "read": read }),
+        );
+        api
+    };
+
     // a $200 seat's computer stays awake unless its owner lets it sleep
     // (decision 57): an operator comps its owner one (docs/billing.md)
     let op_session = api.sign_in("operator@e2e.test")?;

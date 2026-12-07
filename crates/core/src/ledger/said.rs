@@ -50,6 +50,7 @@ pub fn spending(micros: i64, until_ms: Option<i64>) -> Option<Notice> {
         must_answer: false,
         image: None,
         field: None,
+        agent: None,
     })
 }
 
@@ -74,6 +75,7 @@ pub fn standing(standing: Standing, may_buy: bool) -> Option<Notice> {
         must_answer: false,
         image: None,
         field: None,
+        agent: None,
     })
 }
 

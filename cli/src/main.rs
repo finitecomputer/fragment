@@ -1157,24 +1157,26 @@ enum VaultCmd {
         name: String,
     },
     /// As an agent on a computer: ask your person for a secret. They get a
-    /// card on their page (and a direct link you can share in chat) with a
+    /// card on their screen (a link only for Telegram, SimpleX) with a
     /// masked field for a new secret or Allow/Decline for one they already
-    /// keep; you never see the value. Waits for their answer (at most 10
-    /// minutes) unless `--no-wait` is given, then prints the stand-in to
-    /// send in its place, toward the hosts it works with
+    /// keep (ask by its name to add a host); you never see the value.
+    /// Waits for their answer (at most 10 minutes) unless `--no-wait` is
+    /// given, then prints the stand-in to send in its place, toward the
+    /// hosts it works with
     Ask {
         #[arg(value_parser = vault_name)]
         name: String,
         /// Why you need it, in one line: the card shows it
         #[arg(long, required = true)]
         why: String,
-        /// A host it would go to (repeat for more): `api.example.com`, no
-        /// scheme, port, or path. None: kept, and sent nowhere
+        /// A host it would go to (repeat per host its API uses):
+        /// `api.example.com`, no scheme, port, or path. None: kept, and
+        /// sent nowhere
         #[arg(long = "to", value_name = "HOST")]
         hosts: Vec<String>,
         /// Return immediately after creating the ask, printing its id and
-        /// platform link so you can send the link in chat and wait later
-        /// with `fragment vault wait <id>`
+        /// link (for Telegram, SimpleX: never Finite's own chat, which
+        /// shows the card); wait later with `fragment vault wait <id>`
         #[arg(long)]
         no_wait: bool,
     },
@@ -1200,13 +1202,13 @@ fn vault_ask(c: &api::Client, j: bool, ask: fragment_proto::vault::AskSecret, no
     let at: SecretAsk = c.call_as(c.post_json("/api/vault/asks", &ask)?)?;
     if no_wait {
         json_exit(j, &json!({ "ask": at }));
-        println!("asked your person for {} (id: {})", at.name, at.id);
-        println!("open: {}", at.url);
+        println!("asked your person for {} (id: {}): its card is on their screen in Finite", at.name, at.id);
+        println!("only over Telegram or SimpleX, send them its link: {}", at.url);
         println!("wait for their answer with: fragment vault wait {}", at.id);
         return Ok(());
     }
     if !j {
-        eprintln!("asked your person for {}: waiting for their answer (at most 10 minutes)\nopen: {}", at.name, at.url);
+        eprintln!("asked your person for {}: its card is on their screen in Finite; waiting for their answer (at most 10 minutes)\nonly over Telegram or SimpleX, send them its link: {}", at.name, at.url);
     }
     finish_vault_ask(c, &me, j, at)
 }
@@ -1270,7 +1272,7 @@ fn finish_vault_ask(c: &api::Client, me: &str, j: bool, mut at: fragment_proto::
         (AskState::Saved, Some(g)) => println!("{name} saved: send {} in its place, toward {}. You never see the secret itself", g.placeholder, g.hosts.join(", ")),
         (AskState::Saved, None) => println!("{name} saved, and sent nowhere yet: ask your person to say where it goes"),
         (AskState::Declined, _) => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Forbidden, msg: format!("your person declined {name}") })),
-        _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: the ask expired, or you asked again since") })),
+        _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: nobody answered its card in 10 minutes, or a newer ask by the same name replaced it. Ask your person in chat before asking again, and ask by the same name") })),
     }
     Ok(())
 }
@@ -1284,7 +1286,14 @@ fn vault_ask_id(id: &str) -> Result<String, String> {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum ConnectionCmd {
+    /// List the connected accounts this agent may use for a multi-account
+    /// provider (email, nickname, default, access, scopes — never tokens).
+    Accounts {
+        /// The connection's name, as Settings' Connections lists it (e.g. google)
+        provider: String,
+    },
     /// Call the connected service's API: the service's placeholder is
     /// found in the environment and sent as a bearer token, which the
     /// computer swaps for a short-lived one on the way to that service's
@@ -1328,6 +1337,10 @@ enum ConnectionCmd {
         /// computer: any token of the service's)
         #[arg(long)]
         env: Option<String>,
+        /// Target a specific connected account by email, nickname, or id
+        /// when this agent has access to several accounts for `provider`
+        #[arg(long)]
+        account: Option<String>,
         /// Seconds the call may take (default 120; a large file takes more)
         #[arg(long)]
         timeout: Option<u64>,
@@ -1813,8 +1826,12 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         // a connected service's API, never the platform's: no host, no key
-        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, timeout } } => {
-            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, timeout }).map_err(|e| usage(format!("{e:#}")))?;
+        Cmd::Connection { sub: ConnectionCmd::Accounts { provider } } => {
+            let status = connected::run_accounts(&provider).map_err(|e| usage(format!("{e:#}")))?;
+            std::process::exit(status);
+        }
+        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, account, timeout } } => {
+            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, account, timeout }).map_err(|e| usage(format!("{e:#}")))?;
             std::process::exit(status);
         }
         Cmd::Operator { sub: OperatorCmd::Key { path } } => {
