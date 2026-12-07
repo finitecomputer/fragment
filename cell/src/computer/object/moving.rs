@@ -143,7 +143,7 @@ impl ComputerCell {
                     return None;
                 }
                 Err(e) => {
-                    self.move_said(id, generation, "not now", "an earlier try's objects", &e.message, 0);
+                    self.move_said(id, generation, "not now", &format!("an earlier try's objects: {:?}", e.code), &e.message, 0);
                     return None;
                 }
             }
@@ -156,7 +156,7 @@ impl ComputerCell {
             .and_then(|()| self.delete_meta(MetaKey::MoveHead))
             .and_then(|()| self.set_meta(MetaKey::MoveStep, &moving::write_step(Step::Copy, began)));
         if let Err(e) = kept {
-            self.move_said(id, generation, "not now", "its state was not kept", &e.message, 0);
+            self.move_said(id, generation, "not now", &format!("its state was not kept: {:?}", e.code), &e.message, 0);
             return None;
         }
         if let Err((why, said)) = self.move_start(generation, id, Step::Copy, began).await {
@@ -176,7 +176,7 @@ impl ComputerCell {
         match self.arm(generation, id, hosts).await {
             Ok(true) => {}
             Ok(false) => return Err(("its start is no longer the one running".into(), String::new())),
-            Err(e) => return Err(("its disk's route".into(), e.message)),
+            Err(e) => return Err((format!("its disk's route: {:?}", e.code), e.message)),
         }
         let ms = (began + moving::MOVE_MAX_MS - moving::JOB_SLACK_MS - self.now()).max(1);
         let g = JsValue::from_f64(generation as f64);
@@ -259,7 +259,7 @@ impl ComputerCell {
                         return Moved::No;
                     }
                     if let Err(e) = self.set_meta(MetaKey::MoveStep, &moving::write_step(Step::Check, began)) {
-                        self.move_failed(generation, id, "its step was not kept", &e.message);
+                        self.move_failed(generation, id, &format!("its step was not kept: {:?}", e.code), &e.message);
                         return Moved::No;
                     }
                     if let Err((why, said)) = self.move_start(generation, id, Step::Check, began).await {

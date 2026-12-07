@@ -2764,13 +2764,17 @@ impl ComputerCell {
         // `{ok, tries, last}`: whether it answered, the looks it took, and the last one's answer
         let polled: Value = match self.call("execUntil", &[g.clone(), argv, JsValue::from_f64(HOLD_WAIT_MS as f64)]).await {
             Ok(r) => js::from_js(&r).unwrap_or(Value::Null),
-            Err(e) => json!({ "ok": false, "last": { "error": e.message } }),
+            Err(e) => json!({ "ok": false, "error": e.code, "last": { "error": e.message } }),
         };
         let held = polled["ok"] == true;
         // one line per hold; one unanswered says what the guest said of it
         let unheld = if held { None } else { Some(self.unheld(&g).await) };
-        // its last try's words (an exec's error) only while it is diagnosed
-        self.say(json!({ "computer": id, "hold": generation, "held": held, "sleep": sleeping, "ms": self.now() - t0, "tries": polled["tries"], "unheld": unheld }), json!({ "last": polled["last"] }));
+        // its exec's error code; its last try's words and what its guest
+        // said of the hold only while it is diagnosed
+        self.say(
+            json!({ "computer": id, "hold": generation, "held": held, "sleep": sleeping, "ms": self.now() - t0, "tries": polled["tries"], "error": polled["error"], "unheld": unheld.is_some() }),
+            json!({ "last": polled["last"], "unheld": unheld }),
+        );
         Event::Held { generation, held }
     }
 
