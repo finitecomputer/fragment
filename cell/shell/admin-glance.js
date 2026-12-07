@@ -39,3 +39,25 @@ export function ago(at, now) {
   const hours = Math.floor(minutes / 60);
   return hours === 1 ? "an hour ago" : `${hours} hours ago`;
 }
+
+/** Whether a finite.computer move waits on staff (FIN-1136): a finished
+ * import waiting for staff's retire (`retiring` with no command), or a
+ * `held` move. */
+export function isWaitingMove(m) {
+  if (!m) return false;
+  return m.state === "held" || (m.state === "retiring" && !m.command);
+}
+
+/** Moves waiting on staff, oldest first by `since_ms` (tie-broken by `old`). */
+export function waitingMoves(moves) {
+  return (moves || [])
+    .filter(isWaitingMove)
+    .sort((a, b) => (a.since_ms ?? Number.MAX_SAFE_INTEGER) - (b.since_ms ?? Number.MAX_SAFE_INTEGER) || String(a.old || "").localeCompare(String(b.old || "")));
+}
+
+/** Plain words for what a waiting move waits on. */
+export function waitingMoveStatus(m) {
+  if (m.state === "retiring") return "waiting for retire";
+  if (m.state === "held") return m.reason ? `held (${m.reason})` : "held";
+  return m.state || "";
+}

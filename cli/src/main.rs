@@ -730,10 +730,14 @@ enum OperatorCmd {
     },
     /// The finite.computer move's old agents (FIN-463), each by its old id:
     /// its state, whose it is, and staff's why. --withdrawn lists the
-    /// will-not-move list alone: the moves staff withdrew
+    /// will-not-move list alone: the moves staff withdrew. --waiting lists
+    /// every move waiting on staff (retiring with no command, or held),
+    /// oldest first (FIN-1136)
     Moves {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "waiting")]
         withdrawn: bool,
+        #[arg(long, conflicts_with = "withdrawn")]
+        waiting: bool,
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
@@ -779,6 +783,35 @@ enum OperatorCmd {
 
 /// Pages of moves `fragment operator moves` reads at most (100 a page).
 const MOVES_PAGES_MAX: usize = 100;
+
+/// Whether a move waits on staff (FIN-1136): a finished import waiting on
+/// staff's retire (`retiring` with no command), or a `held` move.
+fn move_waits_on_staff(m: &Value) -> bool {
+    match m["state"].as_str() {
+        Some("held") => true,
+        Some("retiring") => m["command"].is_null(),
+        _ => false,
+    }
+}
+
+fn move_when(ms: Option<i64>) -> Option<String> {
+    jiff::Timestamp::from_millisecond(ms?).ok().map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
+}
+
+/// One waiting move as `fragment operator moves --waiting` prints it:
+/// old id, what it waits on, since when, stage keep/deadline, and whose.
+fn waiting_move_line(m: &Value) -> String {
+    let or_dash = |k: &str| m[k].as_str().filter(|v| !v.is_empty()).unwrap_or("-").to_string();
+    let state = match (m["state"].as_str(), m["reason"].as_str()) {
+        (Some("retiring"), _) => "waiting for retire".to_string(),
+        (Some("held"), Some(reason)) => format!("held ({reason})"),
+        (Some("held"), None) => "held".to_string(),
+        _ => or_dash("state"),
+    };
+    let since = move_when(m["since_ms"].as_i64()).map(|s| format!("  since {s}")).unwrap_or_default();
+    let deadline = move_when(m["deadline_ms"].as_i64()).map(|d| format!("  keep {d}")).unwrap_or_default();
+    format!("{}  {state}{since}{deadline}  {}", or_dash("old"), or_dash("person"))
+}
 
 /// One move as `fragment operator moves` prints it.
 fn move_line(m: &Value) -> String {
@@ -2174,13 +2207,20 @@ fn run(cli: Cli) -> Result<()> {
             println!("{org}'s credit is invoiced to {} ({})", v["email"].as_str().unwrap_or("?"), v["person"].as_str().unwrap_or("?"));
             return Ok(());
         }
-        Cmd::Operator { sub: OperatorCmd::Moves { withdrawn, key_file } } => {
+        Cmd::Operator { sub: OperatorCmd::Moves { withdrawn, waiting, key_file } } => {
             let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
             let mut moves = vec![];
             let mut after = String::new();
             for _ in 0..MOVES_PAGES_MAX {
                 let v = admin_answer(&c, c.get(&format!("/api/admin/migrations?after={}", api::encode_q(&after)))?)?;
-                moves.extend(v["moves"].as_array().into_iter().flatten().filter(|m| !withdrawn || m["why"].is_string()).cloned());
+                moves.extend(
+                    v["moves"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| if withdrawn { m["why"].is_string() } else if waiting { move_waits_on_staff(m) } else { true })
+                        .cloned(),
+                );
                 match v["next"].as_str() {
                     Some(next) => after = next.to_string(),
                     None => {
@@ -2192,11 +2232,21 @@ fn run(cli: Cli) -> Result<()> {
             if !after.is_empty() {
                 return Err(anyhow!("more than {MOVES_PAGES_MAX} pages of moves: read them with --json from the route, a page at a time"));
             }
+            if waiting {
+                moves.sort_by(|a, b| {
+                    a["since_ms"]
+                        .as_i64()
+                        .unwrap_or(i64::MAX)
+                        .cmp(&b["since_ms"].as_i64().unwrap_or(i64::MAX))
+                        .then_with(|| a["old"].as_str().unwrap_or("").cmp(b["old"].as_str().unwrap_or("")))
+                });
+            }
             json_exit(j, &json!({ "moves": moves }));
             for m in &moves {
-                println!("{}", move_line(m));
+                println!("{}", if waiting { waiting_move_line(m) } else { move_line(m) });
             }
-            println!("{} {}", moves.len(), if withdrawn { "withdrawn by staff" } else { "moves" });
+            let label = if withdrawn { "withdrawn by staff" } else if waiting { "waiting on staff" } else { "moves" };
+            println!("{} {label}", moves.len());
             return Ok(());
         }
         Cmd::Operator { sub: OperatorCmd::Withdraw { old, why, key_file } } => {
@@ -3981,5 +4031,30 @@ mod tests {
         assert_eq!(after_refused, kept, "and is not kept");
         assert!(by_env.status.success() && String::from_utf8_lossy(&by_env.stdout).contains(&other), "{}", String::from_utf8_lossy(&by_env.stdout));
         assert_eq!(after_env, kept, "a FRAGMENT_HOST is not kept");
+    }
+
+    /// Goal: `--waiting` selects only moves waiting on staff (`retiring` with
+    /// no command, and `held`), excludes active retirements and other states,
+    /// and formats each waiting line with its status and UTC timestamps.
+    #[test]
+    fn waiting_moves_filter_and_format() {
+        let waiting_retire = json!({ "old": "p_wait", "state": "retiring", "command": null, "since_ms": 1795225642000_i64, "deadline_ms": 1796435242000_i64, "person": "npub1a" });
+        let active_retire = json!({ "old": "p_busy", "state": "retiring", "command": "p_busy:1:retire_migrated", "since_ms": 1795225642000_i64 });
+        let held = json!({ "old": "p_held", "state": "held", "reason": "import_timed_out", "since_ms": 1795200000000_i64, "deadline_ms": null, "person": "npub1b" });
+        let listed = json!({ "old": "p_list", "state": "listed", "command": null });
+        let moved = json!({ "old": "p_done", "state": "moved", "command": null });
+        let withdrawn = json!({ "old": "p_out", "state": "withdrawn", "why": "skip" });
+
+        assert!(move_waits_on_staff(&waiting_retire));
+        assert!(move_waits_on_staff(&held));
+        assert!(!move_waits_on_staff(&active_retire));
+        assert!(!move_waits_on_staff(&listed));
+        assert!(!move_waits_on_staff(&moved));
+        assert!(!move_waits_on_staff(&withdrawn));
+
+        let line_retire = waiting_move_line(&waiting_retire);
+        assert!(line_retire.contains("p_wait") && line_retire.contains("waiting for retire") && line_retire.contains("since ") && line_retire.contains("keep ") && line_retire.contains("npub1a"), "{line_retire}");
+        let line_held = waiting_move_line(&held);
+        assert!(line_held.contains("p_held") && line_held.contains("held (import_timed_out)") && line_held.contains("since ") && !line_held.contains("keep ") && line_held.contains("npub1b"), "{line_held}");
     }
 }

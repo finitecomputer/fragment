@@ -316,6 +316,9 @@ pub fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     mover.run_once()?;
     let m = moved(&a1)?;
     s.ok("Yes again is attempt 4; a failed stage past the attempts is held (stage_failed)", attempt == 4 && m["state"] == "held" && m["reason"] == "stage_failed", &m);
+    let held_waiting = op_cli(s, api, &home, &key, &["moves", "--waiting"]);
+    let held_listed = held_waiting.as_ref().ok().and_then(|v| v["moves"].as_array()).is_some_and(|ms| ms.iter().any(|x| x["old"] == a1 && x["state"] == "held"));
+    s.ok("`fragment operator moves --waiting` includes held moves", held_listed, format!("{held_waiting:?}"));
     let r = op_cli(s, api, &home, &key, &["retire", &a1]);
     mover.script(Script::Done);
     mover.run_once()?;
@@ -399,9 +402,20 @@ pub fn moves(s: &mut Suite, api: &Api) -> Result<()> {
         !asked && row["state"] == "retiring" && row["command"].is_null() && row["deadline_ms"] == row["staged_ms"].as_i64().map(|at| at + 14 * DAY_MS).unwrap_or_default() && kept.len() == 2,
         format!("{row} {kept:?}"),
     );
+    let waiting_before = op_cli(s, api, &home, &key, &["moves", "--waiting"]);
+    let waiting_ids = |v: &Result<Value>| v.as_ref().ok().and_then(|v| v["moves"].as_array().cloned()).unwrap_or_default().iter().filter_map(|m| m["old"].as_str().map(str::to_string)).collect::<Vec<_>>();
     let r = act(&e1, "retire")?;
+    let waiting_while_retiring = op_cli(s, api, &home, &key, &["moves", "--waiting"]);
     let retire = mover.commands()?.into_iter().find(|c| c.old == e1).map(|c| serde_json::to_value(&c).unwrap_or_default());
     mover.run_once()?;
+    s.ok(
+        "`fragment operator moves --waiting` lists retiring moves with no command (and excludes listed, moved, and active retirements)",
+        waiting_ids(&waiting_before).contains(&e1)
+            && !waiting_ids(&waiting_before).contains(&a1)
+            && !waiting_ids(&waiting_before).contains(&b1)
+            && !waiting_ids(&waiting_while_retiring).contains(&e1),
+        format!("{waiting_before:?} | {waiting_while_retiring:?}"),
+    );
     s.ok(
         "on staff's retire the old agent is retired as migrated (moved), its stage still kept to its keep",
         r.status == 200 && r.body["state"] == "retiring" && retire.as_ref().is_some_and(|c| c["kind"] == "retire" && c["as"] == "migrated") && state(&e1) == "moved" && objects(&format!("p1/{e1}/1/")).len() == 2,

@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ago, troubleWhat } from "../shell/admin-glance.js";
+import { ago, isWaitingMove, troubleWhat, waitingMoves, waitingMoveStatus } from "../shell/admin-glance.js";
 
 const AT = Date.UTC(2026, 10, 18, 14, 2);
 const when = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ");
@@ -55,4 +55,28 @@ test("how old the logs' numbers are: just now under a minute, then minutes, then
     [now + 5_000, "just now"],
   ];
   for (const [at, said] of cases) assert.equal(ago(at, now), said, `${now - at} ms`);
+});
+
+test("waiting moves: retiring without a command and held, oldest first", () => {
+  const input = [
+    { old: "p_newer", state: "retiring", command: null, since_ms: AT + 60_000 },
+    { old: "p_busy", state: "retiring", command: "p_busy:1:retire_migrated", since_ms: AT - 60_000 },
+    { old: "p_held", state: "held", reason: "import_timed_out", since_ms: AT - 120_000 },
+    { old: "p_tie_b", state: "retiring", command: null, since_ms: AT },
+    { old: "p_tie_a", state: "held", reason: null, since_ms: AT },
+    { old: "p_listed", state: "listed", command: null, since_ms: AT - 200_000 },
+    { old: "p_moved", state: "moved", command: null, since_ms: AT - 300_000 },
+    { old: "p_withdrawn", state: "withdrawn", why: "skip", since_ms: AT - 400_000 },
+  ];
+  assert.equal(isWaitingMove(null), false);
+  const out = waitingMoves(input);
+  assert.deepEqual(
+    out.map((m) => [m.old, waitingMoveStatus(m)]),
+    [
+      ["p_held", "held (import_timed_out)"],
+      ["p_tie_a", "held"],
+      ["p_tie_b", "waiting for retire"],
+      ["p_newer", "waiting for retire"],
+    ],
+  );
 });

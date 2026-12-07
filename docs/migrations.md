@@ -495,8 +495,9 @@ and mark it moved, its day from then), `retry` (a new attempt into the
 same new agent, as after a held import), or `restart-old` (the old agent
 runs again, the offer is open again). Until staff retire it, its old
 agent has no moved mark, so finite.computer does not redirect its person
-yet. Staff find them in `fragment operator moves --json`: `retiring`
-with no `command`.
+yet. Staff find every move waiting on them (`retiring` with no `command`,
+or `held`), oldest first, in `fragment operator moves --waiting` (with or
+without `--json`) and on `/admin` under "Moves waiting on staff".
 
 The release before this one reads such a row as a `retiring` move whose
 command is lost: its staff ops refuse it, and past its stage's keep its
