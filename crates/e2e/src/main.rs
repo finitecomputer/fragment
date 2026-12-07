@@ -114,6 +114,10 @@ enum Shape {
 /// one webhook senders reach a box's apps' inboxes at.
 pub const PUBLIC_INBOX_ORIGIN: &str = "https://inbox.tailnet.e2e.test";
 
+/// The CLI release a local node names (`FRAGMENT_CLI_VERSION`), as
+/// production names its own: its `/cli/` install sends each machine there.
+pub const CLI_VERSION: &str = "0.15.26";
+
 /// The identity door's client, as a node shaped `Shape::Door` is bound to it.
 pub const DOOR_CLIENT: &str = "client_fragment_e2e_door";
 pub const DOOR_KEY: &str = "sk_door_e2e";
@@ -1139,6 +1143,9 @@ impl Suite {
             // the cell's `dev`: the levers' stand-in releases are ordered
             // against it (fragment_core::release)
             deploy_id: None,
+            // a CLI release, as production names its own: the install's
+            // `/cli/` sends each machine to it (author.rs, `cli`)
+            cli_version: Some(CLI_VERSION.into()),
             operators: Some(
                 std::iter::once(&self.operator).chain(self.wiper.as_ref()).map(|k| fragment_core::npub::encode(k.pubkey_hex())).collect::<Vec<_>>().join(","),
             ),

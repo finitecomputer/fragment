@@ -1220,10 +1220,15 @@ fn tee(mut from: impl Read, mut to: impl Write) -> std::io::Result<Vec<u8>> {
     }
 }
 
+/// The waits before asking finite.chat again for the CLI release it
+/// names, after a failed ask (`cli_release::shipped`, 15 s each at most).
+const CLI_LOOKUP_AGAIN_AFTER_S: [u64; 2] = [5, 20];
+
 /// The release a deploy makes: its id and when it was made.
 struct Release {
-    /// A verified published CLI for these inputs, supplied by CI. Missing
-    /// after a failed release, so production promises no download yet.
+    /// The published CLI release it names (`FRAGMENT_CLI_VERSION`): the one
+    /// CI verified for these inputs, else the one finite.chat names as it
+    /// deploys (`cli_release::shipped`), else none.
     cli_version: Option<String>,
     /// `FRAGMENT_DEPLOY_ID`: its commit, which is also its release, the one
     /// id every call between its Worker and its objects carries
@@ -1390,7 +1395,29 @@ pub fn deploy(rest: &[String]) -> Result<()> {
         crate::build()?;
     }
     // before the config is rendered and anything remote changes
-    let release = shipped.release(&root, &build)?;
+    let mut release = shipped.release(&root, &build)?;
+    // CI released no CLI for these inputs: the one finite.chat ships now,
+    // so this deployment's `/cli/` install still fetches an exact published
+    // release (a production deploy whose release failed keeps the one
+    // before). Asked again after a failure, as none named holds until the
+    // next deploy: then that install answers 404, which the run says.
+    if release.cli_version.is_none() {
+        let mut named = crate::cli_release::shipped();
+        for wait_s in CLI_LOOKUP_AGAIN_AFTER_S {
+            if named.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(wait_s));
+            named = crate::cli_release::shipped();
+        }
+        match named {
+            Ok(v) => {
+                println!("deploy: CLI {v}, the release finite.chat names (CI released none for these inputs)");
+                release.cli_version = Some(v);
+            }
+            Err(e) => println!("::warning title=No CLI release named::this deployment names no CLI release, so its /cli/ install answers 404 until the next deploy: {e:#}"),
+        }
+    }
     let deploy_id = &release.id;
     let dir = devstack::repo_root().join("target/deploy").join(&n.cell);
     fs::create_dir_all(&dir)?;
