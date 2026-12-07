@@ -70,15 +70,37 @@ impl TagKey {
         mac
     }
 
+    fn mac_account(&self, computer: &str, agent: &str, provider: &str, account: &str) -> Hmac<Sha256> {
+        // 4 NUL-separated non-empty parts: domain-separated from the 3-part MAC above.
+        assert!(![computer, agent, provider, account].iter().any(|s| s.is_empty() || s.contains('\0')), "an account tag names a computer, an agent, a provider and an account");
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC takes a key of any length");
+        for part in [computer, agent, provider, account] {
+            mac.update(part.as_bytes());
+            mac.update(b"\0");
+        }
+        mac
+    }
+
     /// The tag of `agent` on `computer` for `provider`.
     pub fn tag(&self, computer: &str, agent: &str, provider: &str) -> String {
         hex::encode(&self.mac(computer, agent, provider).finalize().into_bytes()[..TAG_BYTES])
+    }
+
+    /// The tag of `agent` on `computer` for a specific connected `account` at `provider`.
+    pub fn account_tag(&self, computer: &str, agent: &str, provider: &str, account: &str) -> String {
+        hex::encode(&self.mac_account(computer, agent, provider, account).finalize().into_bytes()[..TAG_BYTES])
     }
 
     /// Whether `tag` is that one (in constant time).
     pub fn verifies(&self, computer: &str, agent: &str, provider: &str, tag: &str) -> bool {
         let Ok(bytes) = hex::decode(tag) else { return false };
         bytes.len() == TAG_BYTES && self.mac(computer, agent, provider).verify_truncated_left(&bytes).is_ok()
+    }
+
+    /// Whether `tag` is `agent`'s tag for `account` at `provider` (in constant time).
+    pub fn verifies_account(&self, computer: &str, agent: &str, provider: &str, account: &str, tag: &str) -> bool {
+        let Ok(bytes) = hex::decode(tag) else { return false };
+        bytes.len() == TAG_BYTES && self.mac_account(computer, agent, provider, account).verify_truncated_left(&bytes).is_ok()
     }
 }
 
@@ -88,6 +110,25 @@ impl TagKey {
 pub fn agent_of<'a>(keys: &[TagKey], computer: &str, agents: &'a [String], provider: &str, tag: &str) -> Option<&'a str> {
     assert!(!keys.is_empty(), "a tag is verified under at least one key");
     agents.iter().find(|a| keys.iter().any(|k| k.verifies(computer, a, provider, tag))).map(String::as_str)
+}
+
+/// The agent (and optional specific account id) whose tag for `provider`
+/// this is: first checks the 3-part `(computer, agent, provider)` tag
+/// (`None` account, for single-account providers and older guests), then
+/// checks 4-part `(computer, agent, provider, account)` tags across
+/// `accounts` (for multi-account connections).
+pub fn target_of<'a, 'b>(keys: &[TagKey], computer: &str, agents: &'a [String], provider: &str, accounts: &'b [String], tag: &str) -> Option<(&'a str, Option<&'b str>)> {
+    if let Some(agent) = agent_of(keys, computer, agents, provider, tag) {
+        return Some((agent, None));
+    }
+    for agent in agents {
+        for account in accounts {
+            if keys.iter().any(|k| k.verifies_account(computer, agent, provider, account, tag)) {
+                return Some((agent.as_str(), Some(account.as_str())));
+            }
+        }
+    }
+    None
 }
 
 /// A placeholder, as a guest sends it.
@@ -576,6 +617,16 @@ mod tests {
         let m = key().tag(COMPUTER, "maple--k3x9", "google");
         assert_ne!(m, t);
         assert_eq!(agent_of(&[key()], COMPUTER, &agents, "google", &m), Some("maple--k3x9"), "each agent's own");
+        // account-bound tags are domain-separated from provider-only tags and resolve to (agent, Some(account))
+        let accounts = vec!["data_installation_1".to_string(), "data_installation_2".to_string()];
+        let a1 = key().account_tag(COMPUTER, "juniper--k3x9", "google", "data_installation_1");
+        let a2 = key().account_tag(COMPUTER, "juniper--k3x9", "google", "data_installation_2");
+        assert_ne!(a1, t, "domain-separated from 3-part tag");
+        assert_ne!(a1, a2, "distinct per account");
+        assert_eq!(target_of(&[key()], COMPUTER, &agents, "google", &accounts, &t), Some(("juniper--k3x9", None)));
+        assert_eq!(target_of(&[key()], COMPUTER, &agents, "google", &accounts, &a1), Some(("juniper--k3x9", Some("data_installation_1"))));
+        assert_eq!(target_of(&[key()], COMPUTER, &agents, "google", &accounts, &a2), Some(("juniper--k3x9", Some("data_installation_2"))));
+        assert_eq!(target_of(&[key()], COMPUTER, &agents, "google", &["data_installation_2".to_string()], &a1), None, "disconnected account's tag no longer verifies");
         let p = ph(Kind::Operator, "perplexity", "juniper--k3x9");
         assert!(p.text().starts_with("fck_perplexity_") && p.text().len() == "fck_perplexity_".len() + TAG_HEX);
         assert!(ph(Kind::Connection, "google", "juniper--k3x9").text().starts_with("fcx_google_"));

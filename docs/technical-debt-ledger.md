@@ -29,6 +29,26 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   has. That step adds `moves.chat`, copies each `chat:<old>` row into it
   and deletes them, and `chat_key` goes.
 
+## Two install lines name a CLI release by hand
+
+- **Shortcut:** `README.md` and `docs/self-host/install.md` fetch the CLI
+  from its exact release on GitHub, v0.15.26 (`PINNED_CLI` in
+  xtask/src/main.rs), not from a platform's `/cli/` as every other
+  install line does (`cli_download`, cell/src/lib.rs).
+- **Why:** both are read on GitHub as soon as they merge, before
+  finite.chat runs a release that serves `/cli/` (and while a rollback
+  could still go back to one that doesn't), and a box on a release packed
+  before `/cli/` has no such route.
+- **Risk:** their readers install v0.15.26 while a newer CLI is out. It
+  works: an older client reads every newer answer (`cargo xtask wire`),
+  and a released CLI tells its person when finite.chat names a newer one.
+  A box's people get no such notice.
+- **Delete when:** production has served `/cli/` for a week with no
+  rollback target before it, and a box release names its CLI
+  (`Manifest::cli`), by 2026-12-31: the README fetches from
+  `https://finite.chat/cli/`, the self-host guide from
+  `https://chat.example.net/cli/`, and `PINNED_CLI` goes.
+
 ## The root lock's ws is newer than miniflare asks for
 
 - **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under

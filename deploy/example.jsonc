@@ -42,8 +42,10 @@
   // beside them is refused), each a zone's own name on the account: the
   // platform's route `<platform_host>/*` is in its zone, with a proxied
   // record at its apex, and the fragments' `*.<fragment_suffix>/*` in the
-  // suffix's, with the wildcard record above (the bare suffix has neither).
-  // One zone for both names it twice. It takes no --branch.
+  // suffix's, with the wildcard record above. The bare suffix (which a
+  // wildcard never matches) has its own route and apex record there: the
+  // cell redirects it, and its `www`, to the platform. One zone for both
+  // names it twice. It takes no --branch.
   // "platform_host": "finite.chat",
   // "fragment_suffix": "finite.place",
   // 32 random bytes or more, as text (`cargo xtask secret gen`): seals
