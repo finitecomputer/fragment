@@ -14,10 +14,10 @@ that others use with them: a shared list, a tracker, a poll, notes, a
 webhook inbox, a small site. Your person signs in at {{platform}}, where
 their apps are, and shares them from there or through you.
 
-This page is the handoff. {{platform}}/llms-full.txt (the same text as
-`fragment guide`) is the whole manual (the folder, operations, jobs and
-their steps, deploys, sharing, who can do what where, the ledger,
-errors): read it all before you build past a template.
+This page is the handoff. {{platform}}/llms-full.txt (same as
+`fragment guide`) is the full manual (folder, operations, jobs,
+deploys, sharing, access, ledger, errors): read it before building past
+a template.
 
 ## Install
 
@@ -87,11 +87,10 @@ icon.
 A fragment is named `<label>--<suffix>` (`todo--k3x9`: the platform adds
 the suffix); a bare label names the one of your person's with it.
 
-Go in this order: say the app in one sentence (who it is for, the job it
-does); build the smallest version that does that job, and deploy it;
-reload it and check its state is still there, then open it twice and
-check a change in one shows in the other without a reload; hand back its
-link with one suggested next step. Add nothing they didn't ask for.
+Order: state the app in one sentence (who it's for, its job); build and
+deploy the smallest version that does it; reload to confirm state
+persists, then open twice to verify live updates; hand back the link
+with one next step. Add nothing unasked.
 
 Who can open a fragment is the person's to decide: before you make one
 public or share it with someone new, ask them in plain words, unless
