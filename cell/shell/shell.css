@@ -1259,18 +1259,20 @@ label.settings-line { cursor: pointer; }
 /* the Schedules page (schedules-page.js, FIN-1099): Calendar (Day / Week /
    Month) and List views of every scheduled job across the person's own
    fragments, with a pinned Repeating Band, past run history, and controls */
-.schedules-layout { display: flex; flex-direction: column; max-width: 820px; margin: 0 auto; padding: 34px clamp(20px, 4vw, 56px) 88px; }
-.schedules-layout.is-calendar { max-width: none; height: 100%; margin: 0; padding: 0; overflow: hidden; }
-.schedules-intro { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 18px; }
-.schedules-layout.is-calendar .schedules-intro { margin: 0; min-height: 76px; padding: 10px 14px; border-bottom: 1px solid var(--border); flex: none; }
+/* Calendar and List share one frame (FIN-1124): the header, Sources and the
+   composer stay put as the tabs change; only the calendar's own controls
+   step aside in List */
+.schedules-layout { display: flex; flex-direction: column; height: 100%; overflow: hidden; }
+.schedules-intro { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; min-height: 76px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
 .schedules-head-left { display: flex; align-items: center; gap: 14px; }
-.schedules-tabs { margin: 0; }
-.schedules-layout.is-calendar .schedules-tabs { padding: 2px; border-radius: 8px; }
-.schedules-layout.is-calendar .schedules-tabs .apps-tab { height: 22px; padding: 0 10px; border-radius: 6px; font-size: 12.5px; line-height: 1; }
-.schedules-intro h1 { margin: 0; font-size: clamp(22px, 2.2vw, 28px); font-weight: 600; line-height: 1.2; letter-spacing: -.035em; }
-.schedules-layout.is-calendar .schedules-intro h1 { font: var(--type-body-strong); letter-spacing: -.01em; }
+.schedules-tabs { margin: 0; padding: 2px; border-radius: 8px; }
+.schedules-tabs .apps-tab { height: 22px; padding: 0 10px; border-radius: 6px; font-size: 12.5px; line-height: 1; }
+.schedules-intro h1 { margin: 0; font: var(--type-body-strong); letter-spacing: -.01em; }
+.schedules-cal-only { display: contents; }
+.schedules-layout.is-list .schedules-cal-only, .schedules-layout:not(.is-list) .schedules-list-sum { display: none; }
+.schedules-list-sum { margin: 0 2px; color: var(--text-primary); font: var(--type-body-strong); white-space: nowrap; }
 .schedules-cal-controls { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
-.schedules-cal-controls[hidden], .schedules-cal-pane[hidden], .schedules-list-pane[hidden], .schedules-rail[hidden], .schedules-popover[hidden] { display: none; }
+.schedules-cal-main[hidden], .schedules-list-pane[hidden], .schedules-list-head[hidden], .schedules-rail[hidden], .schedules-popover[hidden] { display: none; }
 .schedules-today { height: 28px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-card); color: var(--text-primary); font: var(--type-label); letter-spacing: .05em; text-transform: uppercase; cursor: pointer; }
 .schedules-today:hover { background: var(--bg-hover); }
 .schedules-icon-btn { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--text-secondary); font-size: 16px; line-height: 1; cursor: pointer; }
@@ -1436,33 +1438,35 @@ label.settings-line { cursor: pointer; }
 .schedules-ask-input:focus-visible { outline: none; border-color: var(--accent-blue); }
 .schedules-ask-send { flex: none; height: 34px; padding: 0 14px; border: 0; border-radius: 999px; background: var(--primary); color: var(--primary-foreground); font: var(--type-body-sm); font-weight: 600; cursor: pointer; }
 
-/* List view rows + inline Pause / Resume / Delete */
+/* List: a table of every schedule, soonest first and the paused last, each
+   in its calendar colour, with inline Pause / Resume / Delete */
+.schedules-list-pane { flex: 1; min-width: 0; overflow-y: auto; padding-bottom: 16px; }
 .schedules-list { display: flex; flex-direction: column; }
-.schedules-empty, .schedules-failed p { margin: 16px 2px; font-size: 14px; }
-.schedules-failed p { margin: 8px 2px; font-size: 13px; }
-.schedules-row-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-radius: 12px; }
+.schedules-empty, .schedules-failed p { margin: 16px; font-size: 14px; }
+.schedules-failed p { margin: 8px 16px; font-size: 13px; }
+.schedules-list-head, .schedules-row-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 176px; align-items: center; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
+.schedules-list-cols, .schedules-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1.6fr) 170px minmax(0, 1fr); align-items: center; gap: 12px; }
+.schedules-list-cols > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.schedules-list-head { position: sticky; top: 0; z-index: 1; min-height: 34px; background: var(--bg-window); color: var(--text-tertiary); font: var(--type-label); letter-spacing: .05em; text-transform: uppercase; }
+.schedules-list-divider { padding: 14px 16px 6px; border-bottom: 1px solid var(--border); color: var(--text-tertiary); font: var(--type-label); letter-spacing: .05em; text-transform: uppercase; }
 .schedules-row-wrap:hover { background: var(--bg-hover); }
-.schedules-row { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; padding: 9px 10px; border: 0; border-radius: 12px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.schedules-row-actions { display: flex; flex: none; align-items: center; gap: 4px; padding-right: 8px; }
+.schedules-row-wrap > .schedules-pop-warn, .schedules-row-wrap > .schedules-inline-error { grid-column: 1 / -1; margin: 0 0 8px; }
+.schedules-row { min-width: 0; min-height: 44px; padding: 6px 0; border: 0; background: none; color: var(--text-secondary); font: var(--type-body-sm); text-align: left; cursor: pointer; }
+.schedules-row-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px; }
 .schedules-act { height: 28px; padding: 0 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-subtle); color: var(--text-primary); font: var(--type-caption); cursor: pointer; }
 .schedules-act:hover { background: var(--bg-active); }
 .schedules-act.danger { border-color: transparent; background: none; color: var(--danger-text); }
 .schedules-act.danger:hover { background: rgba(229, 72, 77, .14); }
 .schedules-link-btn { padding: 4px 6px; border: 0; background: none; color: var(--accent-blue); font: var(--type-caption); font-weight: 500; cursor: pointer; }
 .schedules-link-btn:hover { text-decoration: underline; }
-.schedules-art { display: grid; flex: none; place-items: center; width: 30px; height: 30px; }
-.schedules-art .app-icon, .schedules-art .app-picture, .schedules-art .app-picture .app-icon { width: 30px; height: 30px; border-radius: 8px; }
-.schedules-art .app-icon { background: linear-gradient(155deg, color-mix(in srgb, var(--app-color), white 26%), var(--app-color)); }
-.schedules-art .app-icon svg { width: 18px; height: 18px; stroke-width: 1.7; }
-.schedules-main { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
-.schedules-line, .schedules-sub { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.schedules-line .label { min-width: 0; overflow: hidden; color: var(--text-primary); font-size: 14.5px; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+.schedules-line { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.schedules-dot { flex: none; width: 10px; height: 10px; border-radius: 3px; background: var(--c); }
+.schedules-row-wrap.is-paused .schedules-dot { border: 1.5px dashed var(--c); background: transparent; }
+.schedules-row-wrap.is-paused .schedules-row { opacity: .75; }
+.schedules-line .label { min-width: 0; overflow: hidden; color: var(--text-primary); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .schedules-chip { flex: none; padding: 0 7px; border-radius: 999px; background: var(--bg-active); color: var(--text-secondary); font-size: 11px; line-height: 18px; }
-.schedules-line time { flex: none; margin-left: auto; color: var(--text-secondary); font-size: 12px; line-height: 20px; }
-.schedules-sub { color: var(--text-tertiary); font-size: 13px; line-height: 18px; }
-.schedules-said { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.schedules-fragment { flex: none; max-width: 45%; overflow: hidden; color: var(--text-secondary); text-overflow: ellipsis; white-space: nowrap; }
-.schedules-said + .schedules-fragment::before { content: "·"; margin-right: 8px; color: var(--text-tertiary); }
+.schedules-next { color: var(--text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.schedules-said, .schedules-fragment { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* the Skills page (skills-page.js): Schedules' layout; its tabs, search and
    category over a list of rows, each a skill's words beside its switch */
 .skills-layout { display: flex; flex-direction: column; max-width: 820px; margin: 0 auto; padding: 34px clamp(20px, 4vw, 56px) 88px; }
@@ -1513,9 +1517,7 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 @container settings (max-width: 620px) {
   .apps-layout { padding: 18px 16px 60px; }
   .history-layout { padding: 18px 16px 60px; }
-  .schedules-layout { padding: 18px 16px 60px; }
-  .schedules-layout.is-calendar { padding: 0; }
-  .schedules-layout.is-calendar .schedules-intro { gap: 8px; min-height: 0; padding: 10px 12px; }
+  .schedules-intro { gap: 8px; min-height: 0; padding: 10px 12px; }
   .schedules-head-left { flex-basis: 100%; justify-content: space-between; }
   .schedules-cal-controls { flex-basis: 100%; gap: 4px; }
   .schedules-spacer { display: none; }
@@ -1526,15 +1528,18 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
   .schedules-popover { right: 10px; left: 10px; width: auto; }
   .skills-layout { padding: 18px 16px 60px; }
   .skills-desc { display: -webkit-box; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
-  /* its schedule in words over its fragment, each whole */
-  .schedules-sub { flex-direction: column; align-items: flex-start; gap: 0; }
-  .schedules-said, .schedules-fragment { max-width: 100%; white-space: normal; }
-  .schedules-said + .schedules-fragment::before { content: none; }
-  /* a routine's Pause and Delete under its words, so its name has the width
-     (beside them it read "Morn…"); the name wraps rather than cuts */
-  .schedules-row { flex-basis: 100%; }
-  .schedules-row-actions { flex-basis: 100%; margin-top: -8px; padding: 0 10px 8px 52px; }
-  .schedules-line .label { white-space: normal; overflow-wrap: anywhere; }
+  /* a phone's List: no column heads; its name and next run, then its
+     schedule in words and its fragment, each whole, then Pause and Delete
+     under them, so its name has the width (beside them it read "Morn…") */
+  .schedules-list-head { display: none; }
+  .schedules-row-wrap { grid-template-columns: minmax(0, 1fr); padding: 0 14px; }
+  .schedules-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name next" "said said" "frag frag"; row-gap: 2px; padding: 9px 0 4px; }
+  .schedules-line { grid-area: name; }
+  .schedules-next { grid-area: next; font: var(--type-caption); }
+  .schedules-said { grid-area: said; padding-left: 19px; font: var(--type-caption); }
+  .schedules-fragment { grid-area: frag; padding-left: 19px; color: var(--text-tertiary); font: var(--type-caption); }
+  .schedules-said, .schedules-fragment, .schedules-line .label { white-space: normal; overflow-wrap: anywhere; }
+  .schedules-row-actions { justify-content: flex-start; padding: 0 0 8px 19px; }
   /* a row's Continue under its words, so its title and what a search found
      have the width (two agents' "Continue with [agent]" left them "M…") */
   .history-row { flex-wrap: wrap; }

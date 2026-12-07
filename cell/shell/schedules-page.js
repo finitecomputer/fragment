@@ -555,6 +555,21 @@ export function createSchedulesPage(page, h) {
 
   // ---- DOM Construction ----
 
+  function showTab(t) {
+    tab = t;
+    writeStore(TAB_KEY, t);
+    openItemKey = null;
+    openOverflow = null;
+    confirmDeleteKey = null;
+    confirmPauseKey = null;
+    render();
+    // S2: Switching from List -> Calendar triggers history load if not fetched yet.
+    if (tab === "calendar") {
+      const { rows } = scheduleRows(answers);
+      if (rows.length) loadHistoryBatch(rows, visit, false);
+    }
+  }
+
   function build() {
     const wrap = el("div", "schedules-layout");
     const head = el("header", "schedules-intro");
@@ -568,20 +583,7 @@ export function createSchedulesPage(page, h) {
       b.type = "button";
       setAttr(b, "role", "tab");
       b.dataset.tab = t;
-      b.onclick = () => {
-        tab = t;
-        writeStore(TAB_KEY, t);
-        openItemKey = null;
-        openOverflow = null;
-        confirmDeleteKey = null;
-        confirmPauseKey = null;
-        render();
-        // S2: Switching from List -> Calendar triggers history load if not fetched yet.
-        if (tab === "calendar") {
-          const { rows } = scheduleRows(answers);
-          if (rows.length) loadHistoryBatch(rows, visit, false);
-        }
-      };
+      b.onclick = () => showTab(t);
       return b;
     });
     tabs.append(...tabButtons);
@@ -630,7 +632,13 @@ export function createSchedulesPage(page, h) {
     railBtn.type = "button";
     railBtn.onclick = () => setRail(!railShown());
 
-    controls.append(todayBtn, prevBtn, nextBtn, rangeEl, tzEl, spacer, views, railBtn);
+    // the calendar's own controls, set aside in List, which says what it holds
+    const calNav = el("span", "schedules-cal-only");
+    calNav.append(todayBtn, prevBtn, nextBtn, rangeEl, tzEl);
+    const calViews = el("span", "schedules-cal-only");
+    calViews.append(views);
+    const listSum = el("span", "schedules-list-sum");
+    controls.append(calNav, listSum, spacer, calViews, railBtn);
     head.append(headLeft, controls);
 
     // Calendar pane
@@ -643,7 +651,16 @@ export function createSchedulesPage(page, h) {
     const railBackdrop = el("div", "schedules-rail-backdrop");
     railBackdrop.hidden = true;
     railBackdrop.onclick = () => setRail(false);
-    calBody.append(calMain, railBackdrop, rail, popover);
+    // List, in the same frame: the same header, Sources and composer (FIN-1124)
+    const listPane = el("div", "schedules-list-pane");
+    const listHead = el("div", "schedules-list-head");
+    const headCols = el("span", "schedules-list-cols");
+    for (const t of ["Schedule", "Repeats", "Next run", "Belongs to"]) headCols.append(el("span", null, t));
+    listHead.append(headCols);
+    const list = el("div", "schedules-list");
+    const failed = el("div", "schedules-failed");
+    listPane.append(listHead, list, failed);
+    calBody.append(calMain, listPane, railBackdrop, rail, popover);
 
     // Bottom "Ask about your week" composer (reuses shell's composeApp, never auto-sends)
     const askForm = el("form", "schedules-ask");
@@ -669,13 +686,7 @@ export function createSchedulesPage(page, h) {
     };
     calPane.append(calBody, askForm);
 
-    // List pane (existing flat list, upgraded with inline Pause / Resume / Delete)
-    const listPane = el("div", "schedules-list-pane");
-    const list = el("div", "schedules-list");
-    const failed = el("div", "schedules-failed");
-    listPane.append(list, failed);
-
-    wrap.append(head, calPane, listPane);
+    wrap.append(head, calPane);
     page.replaceChildren(wrap);
     parts = {
       wrap,
@@ -692,7 +703,9 @@ export function createSchedulesPage(page, h) {
       railBackdrop,
       popover,
       askInput,
+      listSum,
       listPane,
+      listHead,
       list,
       failed,
     };
@@ -702,26 +715,26 @@ export function createSchedulesPage(page, h) {
 
   function listRow(r) {
     const wrap = el("div", "schedules-row-wrap");
+    toggleClass(wrap, "is-paused", r.paused);
+    setStyle(wrap, "--c", colorFor(r.fragment));
     const open = el("button", "schedules-row");
     open.type = "button";
     open.dataset.key = r.key;
-    const face = el("span", "schedules-art");
-    face.append(h.art(r.fragment));
-    const main = el("span", "schedules-main");
     const line = el("span", "schedules-line");
-    line.append(el("span", "label", r.name));
+    line.append(el("span", "schedules-dot"), el("span", "label", r.name));
     if (r.paused) line.append(el("span", "schedules-chip", "Paused"));
+    let next;
     if (r.nextAt) {
-      const time = el("time", null, nextSaid(r.nextAt, nowFn()));
-      time.dateTime = new Date(r.nextAt).toISOString();
-      time.title = new Date(r.nextAt).toLocaleString();
-      line.append(time);
+      next = el("time", "schedules-next", nextSaid(r.nextAt, nowFn()));
+      next.dateTime = new Date(r.nextAt).toISOString();
+      next.title = new Date(r.nextAt).toLocaleString();
+    } else {
+      next = el("span", "schedules-next", "—");
     }
-    const sub = el("span", "schedules-sub");
-    const saidText = r.said ? r.said.charAt(0).toUpperCase() + r.said.slice(1) : "";
-    sub.append(el("span", "schedules-said", saidText), h.named(el("span", "schedules-fragment"), r.fragment));
-    main.append(line, sub);
-    open.append(face, main);
+    // the calendar's words for it, in the person's own time
+    const said = el("span", "schedules-said", localCadence(r.cron, r.said, nowFn()));
+    said.title = said.textContent;
+    open.append(line, said, next, h.named(el("span", "schedules-fragment"), r.fragment));
     open.onclick = () => {
       h.openApp(r.fragment);
       h.leaveSidebar();
@@ -834,7 +847,8 @@ export function createSchedulesPage(page, h) {
         anchor = startOfDay(dayMs);
         miniMonth = startOfMonth(anchor);
         openItemKey = null;
-        render();
+        if (tab === "calendar") render();
+        else showTab("calendar");
       };
       grid.append(btn);
     }
@@ -1488,10 +1502,6 @@ export function createSchedulesPage(page, h) {
     parts.rangeEl.textContent = rangeHeading();
     parts.tzEl.textContent = localTimeZoneLabel(nowFn());
     for (const b of parts.viewButtons) setAttr(b, "aria-pressed", String(b.dataset.view === view));
-    setAttr(parts.railBtn, "aria-pressed", String(railShown()));
-    // the whole sentence where it fits; a phone's field says it short, not cut mid-word
-    parts.askInput.placeholder = isNarrow() ? "Ask about your week…" : "Ask about your week or make a change…";
-
     renderRail(rows);
 
     if (!rows.length && !reading) {
@@ -1543,19 +1553,41 @@ export function createSchedulesPage(page, h) {
     if (!shown) return;
     if (!parts) build();
 
-    toggleClass(parts.wrap, "is-calendar", tab === "calendar");
+    toggleClass(parts.wrap, "is-list", tab === "list");
     for (const b of parts.tabButtons) setAttr(b, "aria-selected", String(b.dataset.tab === tab));
-    parts.controls.hidden = tab !== "calendar";
-    parts.calPane.hidden = tab !== "calendar";
+    parts.calMain.hidden = tab !== "calendar";
     parts.listPane.hidden = tab !== "list";
 
     const { rows, failed } = scheduleRows(answers);
     // Keep List always rendered cleanly (both for fast tab switching and DOM tests).
-    if (rows.length) parts.list.replaceChildren(...rows.map(listRow));
-    else parts.list.replaceChildren(...(reading ? [] : [el("p", "muted schedules-empty", "No schedules")]));
+    // Sources' choices hold here as on the calendar: a hidden fragment, or
+    // paused ones with Show paused off, are not listed.
+    const listed = rows.filter((r) => !hiddenSources.has(r.fragment) && (showPaused || !r.paused));
+    const paused = rows.filter((r) => r.paused).length;
+    parts.listSum.textContent = `${rows.length} ${rows.length === 1 ? "schedule" : "schedules"}${paused ? ` · ${paused} paused` : ""}`;
+    parts.listHead.hidden = !listed.length;
+    if (listed.length) {
+      const nodes = [];
+      for (const r of listed) {
+        if (r.paused && !nodes.some((n) => n.className === "schedules-list-divider")) nodes.push(el("div", "schedules-list-divider", "Paused"));
+        nodes.push(listRow(r));
+      }
+      parts.list.replaceChildren(...nodes);
+    } else if (rows.length) {
+      parts.list.replaceChildren(el("p", "muted schedules-empty", "None shown. Turn them on in Sources."));
+    } else {
+      parts.list.replaceChildren(...(reading ? [] : [el("p", "muted schedules-empty", "No schedules")]));
+    }
     parts.failed.replaceChildren(...failed.map((name) => h.named(el("p", "muted"), name, (t) => `${t} was not read`)));
 
+    setAttr(parts.railBtn, "aria-pressed", String(railShown()));
+    // the whole sentence where it fits; a phone's field says it short, not cut mid-word
+    parts.askInput.placeholder = isNarrow() ? "Ask about your week…" : "Ask about your week or make a change…";
     if (tab === "calendar") renderCalendar(rows);
+    else {
+      renderRail(rows);
+      parts.popover.hidden = true;
+    }
   }
 
   // One fragment's schedules and cron triggers, kept for this visit.
@@ -1606,13 +1638,13 @@ export function createSchedulesPage(page, h) {
       confirmDeleteKey = null;
       confirmPauseKey = null;
       render();
-    } else if (shown && tab === "calendar" && isNarrow() && railShown()) {
+    } else if (shown && isNarrow() && railShown()) {
       setRail(false);
     }
   }
 
   function onResize() {
-    if (shown && tab === "calendar") render();
+    if (shown) render();
   }
 
   return {
