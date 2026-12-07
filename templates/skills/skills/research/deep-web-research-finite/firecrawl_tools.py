@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
 import os
+import pathlib
 import sys
 import time
 import urllib.error
@@ -204,6 +206,82 @@ def cmd_scrape(args: argparse.Namespace) -> None:
     emit(body, status)
 
 
+def build_multipart_parse_body(
+    filename: str,
+    file_bytes: bytes,
+    content_type: str,
+    options: dict[str, Any],
+    boundary: str,
+) -> bytes:
+    """Build a multipart/form-data body for Firecrawl POST /v2/parse."""
+    safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+    options_bytes = json.dumps(options).encode("utf-8")
+    parts = [
+        f"--{boundary}\r\n".encode("utf-8"),
+        f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'.encode("utf-8"),
+        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8"),
+        file_bytes,
+        b"\r\n",
+        f"--{boundary}\r\n".encode("utf-8"),
+        b'Content-Disposition: form-data; name="options"\r\n',
+        b"Content-Type: application/json\r\n\r\n",
+        options_bytes,
+        b"\r\n",
+        f"--{boundary}--\r\n".encode("utf-8"),
+    ]
+    return b"".join(parts)
+
+
+def api_request_raw(
+    method: str,
+    path: str,
+    data: bytes,
+    content_type: str,
+    timeout: int = 180,
+) -> tuple[int, dict[str, Any]]:
+    headers = {
+        "Authorization": f"Bearer {api_key()}",
+        "Accept": "application/json",
+        "Content-Type": content_type,
+        "User-Agent": USER_AGENT,
+    }
+    req = urllib.request.Request(f"{API_BASE}{path}", data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw) if raw.strip() else {"error": raw}
+        except json.JSONDecodeError:
+            body = {"error": raw}
+        return exc.code, body
+    except urllib.error.URLError as exc:
+        print(f"Firecrawl network error: {exc.reason}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def cmd_parse_pdf(args: argparse.Namespace) -> None:
+    path = pathlib.Path(args.file)
+    if not path.is_file():
+        print(f"File not found: {path}", file=sys.stderr)
+        raise SystemExit(2)
+    file_bytes = path.read_bytes()
+    content_type = mimetypes.guess_type(path.name)[0] or "application/pdf"
+    options: dict[str, Any] = {"formats": args.formats or ["markdown"]}
+    boundary = f"----FiniteFirecrawlParse{uuid.uuid4().hex}"
+    body_bytes = build_multipart_parse_body(path.name, file_bytes, content_type, options, boundary)
+    status, body = api_request_raw(
+        "POST",
+        "/v2/parse",
+        body_bytes,
+        content_type=f"multipart/form-data; boundary={boundary}",
+        timeout=args.timeout,
+    )
+    emit(body, status)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Firecrawl v2 helper for deep web research")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -244,6 +322,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("url", help="Target page URL")
     p.add_argument("--check-prompt-injection", action="store_true", help="Enable prompt-injection guard (+4 credits)")
     p.set_defaults(func=cmd_scrape)
+
+    p = sub.add_parser("parse-pdf", help="OCR a scanned/image-only PDF or document via POST /v2/parse (1 credit/page)")
+    p.add_argument("file", help="Path to local scanned PDF or image-only document")
+    p.add_argument("--formats", nargs="+", default=["markdown"], help="Output formats (default: markdown)")
+    p.add_argument("--timeout", type=int, default=180, help="Request timeout in seconds (default: 180)")
+    p.set_defaults(func=cmd_parse_pdf)
 
     return parser
 

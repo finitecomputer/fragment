@@ -185,7 +185,11 @@ write a JSON spec for the `pdf` skill's `scripts/pdf_create.py`; for a
 designed report, write HTML/CSS and print it with
 `/opt/fragment/bin/chromium --headless --no-pdf-header-footer --print-to-pdf=<absolute-path> file://<absolute-html-path>`.
 Check every page with the `pdf` skill's `scripts/pdf_page_image.py`
-before sending a PDF. Deliver a local file with
+before sending a PDF. If a PDF's local text extraction comes back empty
+or garbled (a scanned or image-only document) and `FIRECRAWL_API_KEY` is
+set, load `deep-web-research-finite` and run its `parse-pdf` helper
+(`/v2/parse`) as an OCR fallback; keep normal digital PDFs on local
+extraction. Deliver a local file with
 `MEDIA:<absolute-path>` in your reply.
 
 ## Files your owner sends you
