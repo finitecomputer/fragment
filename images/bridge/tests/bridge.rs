@@ -3186,3 +3186,59 @@ async fn non_chat_apps_never_crowd_out_chats_at_the_discovery_cap() {
     fake.until(WAIT, "both chats answered despite 5 earlier apps", |w| replies(w, &z1).len() == 1 && replies(w, &z2).len() == 1).await;
     bridge.stop().await;
 }
+
+/// Goal (FIN-1133): after a bridge restart (empty `recent_joins`), archived
+/// chats sorting ahead of an active chat never crowd the active chat out of
+/// `follows_max`.
+#[tokio::test]
+async fn archived_chats_never_crowd_out_active_chats_after_restart() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    for i in 1..=4 {
+        let archived = fake.chat(&format!("a-archived-{i}"), &["juniper"]);
+        fake.set_archived(&archived, true);
+    }
+    let active = fake.chat("z-active", &["juniper"]);
+    let dir = support::dir("archived-dont-crowd-active");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.follows_max = 4;
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 4).await;
+    fake.say(&active, &person("paul"), json!({ "text": "still active after restart" }));
+    fake.until(WAIT, "active chat answered despite 4 archived chats at follows_max", |w| replies(w, &active).len() == 1).await;
+    fake.with(|w| {
+        assert_eq!(w.live_sockets(), 4, "tasks + active chat + 2 archived chats = follows_max");
+        assert_eq!(w.fragments["juniper--k3x9"].subscriptions.len(), 1, "tasks stays followed");
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133): when at `follows_max` and a newly joined chat's channel
+/// lookup returns a retryable 503 once, the retry still reconciles and evicts
+/// back down to `follows_max` once the miss resolves (without waiting for
+/// periodic rediscovery), keeping `tasks` and the new chat followed.
+#[tokio::test]
+async fn retryable_channel_error_at_cap_still_evicts_back_to_follows_max() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    for i in 1..=3 {
+        fake.chat(&format!("a-old-{i}"), &["juniper"]);
+    }
+    let dir = support::dir("retry-evict-cap");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.follows_max = 4;
+    let bridge = support::start(cfg, support::script());
+    // tasks + 3 older chats = 4 (at cap)
+    following(&fake, 4).await;
+    let fresh = fake.chat("zz-retry-new", &[]);
+    fake.with(|w| {
+        w.fail_channels_of.insert(fresh.clone(), 1);
+    });
+    fake.join(&fresh, "juniper");
+    fake.say(&fresh, &person("paul"), json!({ "text": "hello after 503" }));
+    fake.until(WAIT, "newly joined chat answered after retryable 503", |w| replies(w, &fresh).len() == 1).await;
+    fake.until(WAIT, "live sockets reconciled back to follows_max after retry", |w| w.live_sockets() == 4).await;
+    fake.with(|w| {
+        assert_eq!(w.fragments["juniper--k3x9"].subscriptions.len(), 1, "tasks stays followed");
+        assert_eq!(w.fragments[&fresh].subscriptions.len(), 1, "newly joined chat stays followed");
+    });
+    bridge.stop().await;
+}

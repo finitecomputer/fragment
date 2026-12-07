@@ -290,10 +290,11 @@ impl PrincipalCell {
             List::PATH => {
                 let list: List = decode(&body)?;
                 // an agent's discovery follows its chats up to a bound (docs/bridge.md,
-                // FIN-1133): chats first, newest incarnation (fragment creation time)
-                // first, so apps and old chats never crowd out new chats alphabetically
+                // FIN-1133): chats first, unarchived before archived, newest incarnation
+                // (fragment creation time) first, so apps, archived chats, and old chats
+                // never crowd out active or new chats alphabetically
                 let order = match list.agent {
-                    true => "ORDER BY CASE WHEN json_extract(face, '$.kind') = 'chat' THEN 0 ELSE 1 END, incarnation DESC, fragment",
+                    true => "ORDER BY CASE WHEN json_extract(face, '$.kind') = 'chat' THEN 0 ELSE 1 END, archived ASC, incarnation DESC, fragment",
                     false => "ORDER BY fragment",
                 };
                 let rows: Vec<Listed> = self.typed(&format!("{LISTED} {order}"), listed_binds())?;

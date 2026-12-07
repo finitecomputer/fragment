@@ -201,11 +201,19 @@ fn agent_list_order(s: &mut Suite, api: &Api) -> Result<()> {
     let bot_names = names(&bot)?;
     let alice_names = names(&alice)?;
     let want_bot = vec![new_chat.clone(), old_chat.clone(), app.clone()];
-    let want_alice = vec![app, old_chat, new_chat];
+    let want_alice = vec![app.clone(), old_chat.clone(), new_chat.clone()];
     s.ok(
         "an agent's GET /api/fragments orders chats before apps and newest chats first, while a person's stays alphabetical",
         bot_names == want_bot && alice_names == want_alice,
         json!({ "bot": bot_names, "wantBot": want_bot, "alice": alice_names, "wantAlice": want_alice }),
+    );
+    let archived = api.signed(&bot, "PUT", &format!("/api/fragments/{new_chat}/archived"), Some(&json!({ "archived": true })))?;
+    let bot_after_archive = names(&bot)?;
+    let want_archived = vec![old_chat, new_chat, app];
+    s.ok(
+        "archiving a newer chat on the agent ranks unarchived chats ahead of archived chats (still ahead of apps)",
+        archived.status == 200 && bot_after_archive == want_archived,
+        json!({ "archived": archived.status, "bot": bot_after_archive, "want": want_archived }),
     );
     Ok(())
 }

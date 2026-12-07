@@ -831,9 +831,13 @@ impl Follows {
         let task = tokio::spawn(async move {
             let mut backoff = Backoff::default();
             let mut missed: Option<Vec<String>> = None;
+            // The prioritized set of followers selected for this discovery
+            // pass, accumulated across any retries of missed channel reads so
+            // eviction still reconciles back to `follows_max` once the last
+            // miss resolves (FIN-1133).
+            let mut selected: Vec<(String, String)> = Vec::new();
             // bounded by the platform's answers, or `stop`: one listing a pass
             loop {
-                let full = missed.is_none();
                 let joins: Vec<String> = recent_joins.lock().expect("recent joins").get(&agent.fragment).map(|q| q.iter().cloned().collect()).unwrap_or_default();
                 match list_follows(&api, &agent, missed.take(), &joins, discover_max, follows_max).await {
                     Ok(listed) => {
@@ -844,6 +848,7 @@ impl Follows {
                                 q.retain(|f| !listed.gone.contains(f));
                             }
                         }
+                        selected.extend(listed.follows.iter().cloned());
                         let mut running = running.lock().expect("followers");
                         running.retain(|_, h| !h.is_finished());
                         for (fragment, channel) in &listed.follows {
@@ -854,15 +859,16 @@ impl Follows {
                             let h = tokio::spawn(follow(api.clone(), agent.clone(), fragment.clone(), channel.clone(), inbox.clone(), shared.clone(), stop.clone()));
                             running.insert(key, h);
                         }
-                        // When a full listing finishes with no missed fragments
-                        // and the agent has more running followers than its cap
-                        // (e.g. a newly joined chat pushed an older chat out of
-                        // the prioritized set), drop the evicted followers so
-                        // live sockets stay bounded by `follows_max` (FIN-1133).
-                        if full && listed.missed.is_empty() {
+                        // Once every fragment in this discovery pass (including
+                        // any retried misses) has resolved, if the agent has
+                        // more running followers than its cap (e.g. a newly
+                        // joined chat pushed an older chat out of the
+                        // prioritized set), drop the evicted followers so live
+                        // sockets stay bounded by `follows_max` (FIN-1133).
+                        if listed.missed.is_empty() {
                             let active = running.keys().filter(|(a, _, _)| a == &agent.fragment).count();
                             if active > follows_max {
-                                let keep: HashSet<(&str, &str)> = listed.follows.iter().map(|(f, c)| (f.as_str(), c.as_str())).collect();
+                                let keep: HashSet<(&str, &str)> = selected.iter().map(|(f, c)| (f.as_str(), c.as_str())).collect();
                                 let mut drop_left = active - follows_max;
                                 running.retain(|(a, f, c), h| {
                                     if drop_left == 0 || a != &agent.fragment {
@@ -878,8 +884,6 @@ impl Follows {
                                     false
                                 });
                             }
-                        }
-                        if listed.missed.is_empty() {
                             return;
                         }
                         missed = Some(listed.missed);
@@ -913,10 +917,11 @@ struct Listed {
 /// Orders the fragments an agent's discovery checks (FIN-1133):
 /// 1. the agent's own fragment (`tasks`) first, never crowded out;
 /// 2. fragments recently announced by `joined`, newest first;
-/// 3. chat fragments (and entries with no `kind`, for older platforms/fakes),
-///    preserving the platform's newest-first order;
-/// 4. other fragments (apps, brains, etc.), in case one declares a `chat`
-///    channel.
+/// 3. unarchived chat fragments (and entries with no `kind`, for older
+///    platforms/fakes), preserving the platform's newest-first order;
+/// 4. archived chat fragments, preserving the platform's newest-first order;
+/// 5. other fragments (apps, brains, etc., unarchived before archived), in
+///    case one declares a `chat` channel.
 ///
 /// Deduplicated and bounded to `discover_max + 1`.
 fn prioritize_fragments(agent_fragment: &str, entries: Vec<api::FragmentEntry>, joined: &[String], discover_max: usize) -> Vec<String> {
@@ -933,7 +938,9 @@ fn prioritize_fragments(agent_fragment: &str, entries: Vec<api::FragmentEntry>, 
         push(f.clone());
     }
     let (chats, others): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.kind == "chat" || e.kind.is_empty());
-    for e in chats.into_iter().chain(others) {
+    let (active_chats, archived_chats): (Vec<_>, Vec<_>) = chats.into_iter().partition(|e| !e.archived);
+    let (active_others, archived_others): (Vec<_>, Vec<_>) = others.into_iter().partition(|e| !e.archived);
+    for e in active_chats.into_iter().chain(archived_chats).chain(active_others).chain(archived_others) {
         push(e.name);
     }
     out.truncate(discover_max + 1);
@@ -2798,27 +2805,28 @@ mod tests {
         assert!(one.begin().is_some(), "a panicked read lets the next begin");
     }
 
-    /// Goal (FIN-1133): discovery never lets apps or alphabetically-earlier
-    /// chats crowd out the agent's own `tasks`, newly joined chats, or chats
-    /// in general.
+    /// Goal (FIN-1133): discovery never lets apps, archived chats, or
+    /// alphabetically-earlier chats crowd out the agent's own `tasks`, newly
+    /// joined chats, or active chats.
     #[test]
     fn discovery_prioritizes_tasks_joined_and_chats_over_apps() {
-        let entry = |name: &str, kind: &str| api::FragmentEntry { name: name.into(), role: "editor".into(), kind: kind.into(), owned: false, title: String::new() };
+        let entry = |name: &str, kind: &str, archived: bool| api::FragmentEntry { name: name.into(), role: "editor".into(), kind: kind.into(), owned: false, title: String::new(), archived };
         let entries = vec![
-            entry("a-app--1111", "app"),
-            entry("b-app--2222", "app"),
-            entry("c-brain--3333", "brain"),
-            entry("m-chat--4444", "chat"),
-            entry("z-chat--5555", "chat"),
-            entry("legacy--6666", ""),
-            entry("orbitron-3d--6qeh", "agent"),
+            entry("a-app--1111", "app", false),
+            entry("b-app--2222", "app", false),
+            entry("c-brain--3333", "brain", false),
+            entry("a-archived-chat--3999", "chat", true),
+            entry("m-chat--4444", "chat", false),
+            entry("z-chat--5555", "chat", false),
+            entry("legacy--6666", "", false),
+            entry("orbitron-3d--6qeh", "agent", false),
         ];
         let joined = vec!["zz-new--9999".to_string(), "m-chat--4444".to_string()];
-        let ordered = super::prioritize_fragments("orbitron-3d--6qeh", entries, &joined, 5);
+        let ordered = super::prioritize_fragments("orbitron-3d--6qeh", entries, &joined, 6);
         assert_eq!(
             ordered,
-            vec!["orbitron-3d--6qeh", "zz-new--9999", "m-chat--4444", "z-chat--5555", "legacy--6666", "a-app--1111"],
-            "own fragment first, joined next, chats (and untyped legacy) before apps, deduped, bounded to discover_max + 1"
+            vec!["orbitron-3d--6qeh", "zz-new--9999", "m-chat--4444", "z-chat--5555", "legacy--6666", "a-archived-chat--3999", "a-app--1111"],
+            "own fragment first, joined next, active chats (and untyped legacy) before archived chats and apps, deduped, bounded to discover_max + 1"
         );
     }
 }

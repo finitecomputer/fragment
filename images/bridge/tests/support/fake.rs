@@ -57,6 +57,8 @@ pub struct Frag {
     /// Its title, as its list says (an agent fragment's: its label,
     /// capitalized, as the shell titles one by the agent's name).
     pub title: String,
+    /// Whether this fragment is archived in the agent's listing.
+    pub archived: bool,
     pub members: Vec<Member>,
     pub channels: BTreeMap<String, Chan>,
     pub subscriptions: Vec<Value>,
@@ -114,6 +116,9 @@ pub struct World {
     /// The next this many reads of each fragment's members named here
     /// answer 503.
     pub fail_members_of: BTreeMap<String, u32>,
+    /// The next this many reads of each fragment's channels named here
+    /// answer 503.
+    pub fail_channels_of: BTreeMap<String, u32>,
     /// The next this many reads of any agent's `agent.json` answer 503.
     pub fail_agent_json: u32,
     /// The next this many listings of a fragment's files (`GET files`),
@@ -446,6 +451,15 @@ impl Fake {
             w.fragments.insert(name.clone(), f);
         });
         name
+    }
+
+    /// Marks `fragment` archived or unarchived in `GET /api/fragments`.
+    pub fn set_archived(&self, fragment: &str, archived: bool) {
+        self.with(|w| {
+            if let Some(f) = w.fragments.get_mut(fragment) {
+                f.archived = archived;
+            }
+        });
     }
 
     /// Assigns the agent `label` to the computer while it runs (its
@@ -826,7 +840,7 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
         let list: Vec<Value> = w
             .fragments
             .iter()
-            .filter_map(|(n, f)| World::role_in(f, &me, acting_for.as_deref()).map(|role| json!({ "name": n, "role": role, "kind": f.kind, "owned": owns(f), "title": f.title })))
+            .filter_map(|(n, f)| World::role_in(f, &me, acting_for.as_deref()).map(|role| json!({ "name": n, "role": role, "kind": f.kind, "owned": owns(f), "title": f.title, "archived": f.archived })))
             .collect();
         return answer(StatusCode::OK, json!({ "fragments": list }));
     }
@@ -851,6 +865,10 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
         // agent's name: hermes-boot's Bot Mode identity)
         (Method::GET, ["status"]) => answer(StatusCode::OK, json!({ "name": fragment, "kind": f.kind, "title": f.title })),
         (Method::GET, ["channels"]) if w.broken.contains(&fragment) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "a broken fragment, as asked"),
+        (Method::GET, ["channels"]) if w.fail_channels_of.get(&fragment).copied().unwrap_or(0) > 0 => {
+            *w.fail_channels_of.get_mut(&fragment).unwrap() -= 1;
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "a transient channels failure, as asked")
+        }
         (Method::GET, ["channels"]) => {
             let list: Vec<Value> = f.channels.iter().map(|(n, c)| json!({ "name": n, "read": "viewer", "post": c.post, "seq": c.records.len() })).collect();
             answer(StatusCode::OK, json!({ "channels": list }))
