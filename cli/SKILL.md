@@ -14,10 +14,9 @@ that others use with them: a shared list, a tracker, a poll, notes, a
 webhook inbox, a small site. Your person signs in at {{platform}}, where
 their apps are, and shares them from there or through you.
 
-This page is the handoff. {{platform}}/llms-full.txt (the same text as
-`fragment guide`) is the whole manual (the folder, operations, jobs and
-their steps, deploys, sharing, who can do what where, the ledger,
-errors): read it all before you build past a template.
+This page is the handoff. {{platform}}/llms-full.txt (same as `fragment guide`)
+is the full manual (folder, ops, jobs, deploys, sharing, permissions, ledger,
+errors): read it before building past a template.
 
 ## Install
 
