@@ -846,47 +846,60 @@ fn in_chrome(s: &mut Suite, api: &Api, n: &Names<'_>, (owner_id, owner_session, 
     let elsewhere = s.eventually(Duration::from_secs(5), || chrome.eval_in_frame(&shell, "?by-another", "(document.body?.innerText ?? '').includes('me:')").ok() == Some(json!(true)));
     s.ok("another of the owner's fragments, framed signed in beside it, frames it and shows nothing of it", !elsewhere, "");
 
-    // ---- a public fragment read as a stranger, as the shell opens the
-    // deployment's changelog (`openPublicFragment`: a credentialless frame,
-    // through `__anonymous`), while the person's frame session on it is live
-    // beside (FIN-1111). In this Chrome the frame sends none of their
-    // cookies, so nothing of theirs is dropped; a browser with no
-    // credentialless frames goes through `__anonymous` alone, which drops
-    // the frame cookie first. Either way its page's me() is a stranger's and
-    // the operation it calls is not the person's.
-    frame(&mut chrome, &shell, &mint(n.flipped))?;
-    let live = frame_says(s, &mut chrome, &shell, &host(n.flipped), &format!("me:{owner_id}"), wait) && partitioned(&mut chrome, n.flipped).is_some();
-    let read_as = |s: &Suite, chrome: &mut Browser, mark: &str| -> (bool, String) {
+    // ---- the deployment's changelog read as the shell reads it in a browser
+    // with credentialless frames (Chromium's: `openPublicFragment`; any other
+    // opens a tab of its own): a frame that sends none of the person's
+    // cookies, so it reads as a stranger, and changes none, so a signed-in
+    // frame of the same fragment stays signed in, whichever opened first
+    // (FIN-1111). Frames are told apart by a mark in their URL.
+    let pane = |mark: &str| format!("{platform}/auth/frame?name={}&return=%2F%3F{mark}", n.flipped);
+    let plain = |mark: &str| api.site_url(n.flipped, &format!("?{mark}"));
+    let changelog = |chrome: &mut Browser, mark: &str| -> Result<Value> {
+        let src = api.site_url(n.flipped, &format!("?{mark}"));
+        chrome.eval(&shell, &format!("(() => {{ const f = document.createElement('iframe'); f.credentialless = true; f.src = {src:?}; document.body.append(f); return true; }})()"))
+    };
+    let stranger = |s: &Suite, chrome: &mut Browser, mark: &str| -> (bool, String) {
         let shown = frame_says(s, chrome, &shell, mark, "me:anon:", wait) && frame_says(s, chrome, &shell, mark, "email:none", wait);
         let answered = |chrome: &mut Browser| chrome.eval_in_frame(&shell, mark, "document.getElementById('op')?.textContent ?? ''").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let op = if s.eventually(wait, || answered(chrome) != "op?") { answered(chrome) } else { String::new() };
-        (shown, op)
+        (shown && !op.is_empty() && !op.contains(owner_id), op)
     };
-    let shell_way = api.site_url(n.flipped, "__anonymous?return=%2F%3Fshell");
-    chrome.eval(&shell, &format!("(() => {{ const f = document.createElement('iframe'); f.credentialless = true; f.src = {shell_way:?}; document.body.append(f); return true; }})()"))?;
-    let (shown, op) = read_as(s, &mut chrome, "?shell");
-    let kept = partitioned(&mut chrome, n.flipped).is_some();
+    // a signed-in frame first, then the changelog: it stays signed in
+    frame(&mut chrome, &shell, &pane("pa1"))?;
+    let live = frame_says(s, &mut chrome, &shell, "?pa1", &format!("me:{owner_id}"), wait);
+    changelog(&mut chrome, "ca1")?;
+    let (anonymous, op) = stranger(s, &mut chrome, "?ca1");
+    frame(&mut chrome, &shell, &plain("pa2"))?;
+    let kept = frame_says(s, &mut chrome, &shell, "?pa2", &format!("me:{owner_id}"), wait) && partitioned(&mut chrome, n.flipped).is_some();
     s.ok(
-        "a public fragment read as the shell reads its changelog (a credentialless frame through `__anonymous`) with the person's frame session on it live: its page's me() is a stranger's, its operation call is not the person's, and their frame session stays theirs",
-        live && shown && !op.is_empty() && !op.contains(owner_id) && kept,
-        json!({ "live": live, "op": op, "theirs_kept": kept }),
+        "the changelog read as the shell reads it (a credentialless frame) after a signed-in frame of the same fragment: it reads as a stranger (me(), and its operation call not the person's), and their frame session is untouched: a frame opened after still signs in on it",
+        live && anonymous && kept,
+        json!({ "live": live, "op": op, "kept": kept }),
     );
-    frame(&mut chrome, &shell, &api.site_url(n.flipped, "__anonymous?return=%2F%3Fstranger"))?;
-    let (shown, op) = read_as(s, &mut chrome, "?stranger");
-    let dropped = partitioned(&mut chrome, n.flipped).is_none();
+    // the changelog first, then a signed-in frame: the changelog opened
+    // after it is still a stranger's, handed nothing of theirs
+    if let Some(cookie) = partitioned(&mut chrome, n.flipped) {
+        chrome.delete_cookie(&shell, &cookie)?;
+    }
+    changelog(&mut chrome, "cb1")?;
+    let (before, _) = stranger(s, &mut chrome, "?cb1");
+    frame(&mut chrome, &shell, &pane("pb1"))?;
+    let signed = frame_says(s, &mut chrome, &shell, "?pb1", &format!("me:{owner_id}"), wait);
+    changelog(&mut chrome, "cb2")?;
+    let (after, op) = stranger(s, &mut chrome, "?cb2");
     s.ok(
-        "in a plain frame (a browser with no credentialless frames) `__anonymous` alone reads it as a stranger too: the frame's session cookie is dropped first",
-        shown && !op.is_empty() && !op.contains(owner_id) && dropped,
-        json!({ "op": op, "dropped": dropped }),
+        "the changelog first, then a signed-in frame of the same fragment: that frame signs in, and the changelog opened after it still reads as a stranger, handed nothing of theirs",
+        before && signed && after && partitioned(&mut chrome, n.flipped).is_some(),
+        json!({ "before": before, "signed": signed, "op": op }),
     );
-    let anonymous = api.site_url(n.flipped, "__anonymous?return=%2F");
-    let top = as_browser(api, "GET", anonymous.clone(), "document", "cross-site", "")?;
-    let framed = as_browser(api, "GET", anonymous, "iframe", "cross-site", "")?;
-    let cleared = cookie_line(&framed, "fragment_frame");
+    // and nothing at the fragment's origin expires a frame session for a
+    // view as a stranger: the changelog changes no cookie of anyone's
+    let asked = as_browser(api, "GET", api.site_url(n.flipped, "__anonymous?return=%2F"), "iframe", "cross-site", "")?;
+    let expires = cookie_line(&asked, "fragment_frame");
     s.ok(
-        "`__anonymous` is a frame's only: a tab sent there by another page is refused (403), and a frame's navigation clears the frame cookie on its way on (302)",
-        top.status == 403 && framed.status == 302 && cleared.contains("Max-Age=0"),
-        json!({ "top": top.status, "framed": framed.status, "clears": cleared.contains("Max-Age=0") }),
+        "no answer of a fragment's origin expires a frame session to show it as a stranger (no `__anonymous`): the changelog changes no cookie of the person's",
+        expires.is_empty(),
+        json!({ "status": asked.status, "expires": !expires.is_empty() }),
     );
 
     // ---- a fragment shared with the guest, in the guest's page

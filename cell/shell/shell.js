@@ -33,7 +33,7 @@ import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
 import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
-import { createNotifications, strangerView } from "./notifications.js";
+import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
@@ -1708,29 +1708,27 @@ addEventListener("message", async (e) => {
 // nothing does: its caller asks after the read that follows the action,
 // and `load` lets the newest read to land win, so the list it reads then
 // was read after the answer. Any other address, this page goes to.
-// A public, read-only fragment (the deployment's changelog) framed in the
-// viewer as a stranger (`strangerView`), never through `/auth/frame`: no
-// session is minted, no stranger-consent prompt blocks it, and one the
-// person holds on it from a frame of its own is dropped first, so it reads
-// them anonymously.
+// A public, read-only fragment (the deployment's changelog), read as a
+// stranger (`openChangelog`): in the viewer only in a credentialless frame,
+// which sends none of the person's cookies (a session of theirs on it,
+// a frame's or a tab's) and changes none, never through `/auth/frame`; where
+// the browser has no such frame, in a tab of its own instead.
 function openPublicFragment(href, title = "What’s new") {
+  openChangelog(href, { frame: (url) => framePublic(url, title), tab: (url) => window.open(url, "_blank", "noopener,noreferrer") });
+}
+function framePublic(href, title) {
   const key = "public:changelog";
-  const src = strangerView(href);
   const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
   if (shown) {
-    shown.dataset.src = src;
-    shown.dataset.href = href;
-    shown.src = src;
+    shown.dataset.src = href;
+    shown.src = href;
     show({ key, title });
     navigated();
     return;
   }
-  const frame = frameOf(src, title);
-  // where the browser has it (Chromium), a frame that sends no cookies at all
-  // (a site session's neither), before it is shown: its `__anonymous` then
-  // drops nothing of the person's
+  const frame = frameOf(href, title);
+  // set before it is shown, so its first load is credentialless too
   frame.credentialless = true;
-  frame.dataset.href = href;
   show({
     key,
     title,
@@ -1750,7 +1748,7 @@ function openPublicFragment(href, title = "What’s new") {
           requestAnimationFrame(() => { f.src = target; });
         },
       },
-      { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.href || href, "_blank", "noopener"); } },
+      { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.src || href, "_blank", "noopener,noreferrer"); } },
     ],
   });
   navigated();

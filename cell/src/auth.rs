@@ -69,8 +69,7 @@
 //! frame's partitioned one, in a frame, from a frame redemption:
 //! `/auth/frame`'s); `__signin` without a
 //! token starts at the platform, from a navigation of a page of its own
-//! only; `__anonymous?return=` drops a frame's session cookie on the way to
-//! `return`, a view as a stranger; `__signout` (a POST from the fragment's own page) ends its
+//! only; `__signout` (a POST from the fragment's own page) ends its
 //! sessions in the registry and drops the cookies. Which cookies count on
 //! a request is the router's to say (`crate::Fetched`); each is looked up
 //! live on every request whose answer depends on who is asking (the
@@ -1034,7 +1033,7 @@ async fn timed<F: std::future::Future>(f: F) -> (F::Output, i64) {
 
 /// Whether a path on a fragment's origin is sign-in's.
 pub fn is_fragment_route(rest: &str) -> bool {
-    matches!(rest, "__signin" | "__signout" | "__anonymous")
+    matches!(rest, "__signin" | "__signout")
 }
 
 /// `__signin` and `__signout` on a fragment's own origin, as the
@@ -1050,18 +1049,7 @@ pub fn is_fragment_route(rest: &str) -> bool {
 ///   a page only: in a frame it answers `blocked`, and from an image, a
 ///   script, or a fetch it is refused;
 /// - `__signout` is a button (`GET`), and a POST from this origin's own
-///   page only;
-/// - `__anonymous?return=` is a frame's view as a stranger: the frame
-///   cookie, if the page around the frame keeps one here, is dropped, and
-///   on to `return`, so neither the page nor what it fetches after carries
-///   it. The shell opens the deployment's changelog this way (its
-///   `openPublicFragment`), in a credentialless frame where the browser has
-///   them (Chromium: nothing of the person's sent, nor dropped): a person
-///   who once signed in to it, in a frame of its own, reads it anonymously
-///   all the same (FIN-1111). Nothing is ended in the registry; a top-level
-///   navigation is refused. A site session (a sign-in in a tab of its own)
-///   still rides into a frame where the platform and the fragments are one
-///   site and the browser sends no credentialless frame.
+///   page only.
 pub async fn fragment(req: &Request, env: &Env, cfg: &Config, url: &Url, name: &str, rest: &str, fetched: Fetched) -> CellResult<Response> {
     let base = cfg.canonical(url, name);
     let back = site::return_path(query(url, "return").as_deref());
@@ -1131,16 +1119,6 @@ pub async fn fragment(req: &Request, env: &Env, cfg: &Config, url: &Url, name: &
                 }
             }
             Ok(redirect(&base, &[set_cookie(SITE_COOKIE, "", "/", 0, secure(url)), frame_cookie(FRAME_COOKIE, "", "/", 0, secure(url))])?.with_status(303))
-        }
-        ("__anonymous", Method::Get) => {
-            // a frame's navigation only (or a browser's that says nothing of
-            // what it fetches): no page elsewhere can send a tab here to drop
-            // a frame session it shares with the platform's page
-            let says = req.headers().get("sec-fetch-dest")?.is_some();
-            if !(fetched.framed || (fetched.navigation && !says)) {
-                return Err(CellError::new(ErrorCode::Forbidden, "a view as a stranger is a frame's: open the fragment itself instead"));
-            }
-            redirect(&back_to(&base, Some(&back))?, &[frame_cookie(FRAME_COOKIE, "", "/", 0, secure(url))])
         }
         (_, m) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} {rest}", m.as_ref()))),
     }
