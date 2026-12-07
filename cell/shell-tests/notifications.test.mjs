@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agoShort, inboxNotices, unreadCount, createNotifications } from "../shell/notifications.js";
+import { agoShort, inboxNotices, unreadCount, createNotifications, strangerView } from "../shell/notifications.js";
 
 test("agoShort formats relative notice timestamps cleanly", () => {
   const now = 1_700_000_000_000;
@@ -415,4 +415,13 @@ test("createNotifications renders full Vault detail before Allow and keeps faile
     assert.equal(inbox.isOpen(), false, "popover closes once quiet POST action succeeds");
     inbox.dispose();
   });
+});
+
+test("strangerView opens the changelog through its fragment's __anonymous, its path, query and anchor kept", () => {
+  assert.equal(strangerView("https://changelog--k3x9.finite.place#0123456789ab"), "https://changelog--k3x9.finite.place/__anonymous?return=%2F#0123456789ab");
+  assert.equal(strangerView("http://changelog--xu26.fragment.localhost:8790/"), "http://changelog--xu26.fragment.localhost:8790/__anonymous?return=%2F");
+  assert.equal(
+    strangerView("https://changelog--k3x9.finite.place/releases/?tag=Platform#2026-12-07"),
+    "https://changelog--k3x9.finite.place/__anonymous?return=%2Freleases%2F%3Ftag%3DPlatform#2026-12-07",
+  );
 });

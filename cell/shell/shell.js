@@ -33,7 +33,7 @@ import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
 import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
-import { createNotifications } from "./notifications.js";
+import { createNotifications, strangerView } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
@@ -1708,20 +1708,25 @@ addEventListener("message", async (e) => {
 // nothing does: its caller asks after the read that follows the action,
 // and `load` lets the newest read to land win, so the list it reads then
 // was read after the answer. Any other address, this page goes to.
-// A public, read-only fragment (the deployment's changelog) framed directly
-// in the viewer without `/auth/frame`, so no user session is minted and no
-// stranger-consent prompt blocks it.
+// A public, read-only fragment (the deployment's changelog) framed in the
+// viewer as a stranger (`strangerView`), never through `/auth/frame`: no
+// session is minted, no stranger-consent prompt blocks it, and one the
+// person holds on it from a frame of its own is dropped first, so it reads
+// them anonymously.
 function openPublicFragment(href, title = "What’s new") {
   const key = "public:changelog";
+  const src = strangerView(href);
   const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
   if (shown) {
-    shown.dataset.src = href;
-    shown.src = href;
+    shown.dataset.src = src;
+    shown.dataset.href = href;
+    shown.src = src;
     show({ key, title });
     navigated();
     return;
   }
-  const frame = frameOf(href, title);
+  const frame = frameOf(src, title);
+  frame.dataset.href = href;
   show({
     key,
     title,
@@ -1741,7 +1746,7 @@ function openPublicFragment(href, title = "What’s new") {
           requestAnimationFrame(() => { f.src = target; });
         },
       },
-      { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.src || href, "_blank", "noopener"); } },
+      { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.href || href, "_blank", "noopener"); } },
     ],
   });
   navigated();
