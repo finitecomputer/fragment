@@ -259,8 +259,17 @@ export class Job extends WorkflowEntrypoint {
           // its try outlasts a making (Workflows advise 30 minutes at most), so
           // it is not tried again meanwhile
           const tries = kind === "ai.video" ? { ...retrying, timeout: "15 minutes" } : retrying;
-          const done = await step.do(`${kind} ${i}`, tries, (ctx) => post("effect", { index: i, kind, args, try: ctx?.attempt }));
-          if (done.stop) return done;
+          let waitRun = null;
+          for (let waited = 0; ; waited++) {
+            const label = waited === 0 ? `${kind} ${i}` : `${kind} ${i} wait ${waited}`;
+            const payload = { index: i, kind, args, try: undefined, waited };
+            if (waitRun != null) payload.wait_run = waitRun;
+            const done = await step.do(label, tries, (ctx) => post("effect", { ...payload, try: ctx?.attempt }));
+            if (done.stop) return done;
+            if (!done.wait_ms) break;
+            if (done.wait_run != null) waitRun = done.wait_run;
+            await step.sleep(`${kind} ${i} sleep ${waited}`, done.wait_ms);
+          }
         } catch (e) {
           failed = { index: i, kind, error: String((e && e.message) || e) };
         }

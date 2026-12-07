@@ -216,6 +216,13 @@ impl Routed {
     /// as the fragment made it. The router's own forward (lib.rs) is not
     /// one: it passes a client's headers, and its body may stream through.
     pub(crate) async fn ask(&self, env: &Env, method: Method, inner: &str, body: Option<&str>, range: Option<&str>) -> CellResult<Response> {
+        self.ask_with(env, method, inner, body, range, &[]).await
+    }
+
+    /// [`Self::ask`] with internal platform headers (never forwarded from
+    /// external requests by the router), such as `x-fragment-hops` and
+    /// `x-fragment-expected-life` for `job.invoke`.
+    pub(crate) async fn ask_with(&self, env: &Env, method: Method, inner: &str, body: Option<&str>, range: Option<&str>, extra: &[(&str, &str)]) -> CellResult<Response> {
         let make = || {
             let headers = Headers::new();
             self.to_headers(&headers)?;
@@ -224,6 +231,9 @@ impl Routed {
             }
             if let Some(r) = range {
                 headers.set("range", r)?;
+            }
+            for (k, v) in extra {
+                headers.set(k, v)?;
             }
             let mut init = RequestInit::new();
             init.with_method(method.clone()).with_headers(headers);

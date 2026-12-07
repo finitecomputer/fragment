@@ -9,6 +9,7 @@
 bound AnswerAsk.allow default false
 bound AnswerAsk.value default null
 bound AskSecret.hosts default []
+bound CallGrant.grantedAt range i64
 bound ChannelPage.more default false
 bound ChannelPage.next range i64
 bound ChannelRecord.asker default null
@@ -199,6 +200,14 @@ field Archived.name required string
 field AskSecret.hosts optional array<string>
 field AskSecret.name required string
 field AskSecret.why required string
+field CallGrant.grantedAt required integer
+field CallGrant.grantedBy required string
+field CallGrant.op required string
+field CallGrant.target required string
+field CallGrantList.grants required array<CallGrant>
+field CallGrantRemoved.ok required boolean
+field CallGrantRemoved.op required string
+field CallGrantRemoved.target required string
 field ChannelNewest.channel required string
 field ChannelNewest.records required array<ChannelRecord>
 field ChannelPage.channel required string
@@ -480,6 +489,8 @@ field PostsHeldAsk.ids required array<string>
 field Present.data required any
 field Present.id required string
 field Present.principal required string
+field PutCallGrant.op required string
+field PutCallGrant.target required string
 field PutDraft.text optional string|null
 field PutDraft.turn required string
 field PutSecret.agents required array<string>
@@ -597,11 +608,16 @@ field channels.read.query.before optional integer
 field channels.read.query.limit optional integer
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
+field fragments.grant.path.name required string
+field fragments.grants.path.name required string
 field fragments.list.query.for optional string
 field fragments.microphone.path.name required string
 field fragments.pin.path.name required string
 field fragments.seen.path.name required string
 field fragments.status.path.name required string
+field fragments.ungrant.path.name required string
+field fragments.ungrant.path.op required string
+field fragments.ungrant.path.target required string
 field live.open.path.name required string
 field members.lend.path.agent required string
 field members.lend.path.name required string
@@ -683,6 +699,19 @@ route fragments.dock path fragments.dock.path
 route fragments.dock query fragments.dock.query
 route fragments.dock request SetDock
 route fragments.dock response Docked
+route fragments.grant PUT /api/f/{name}/grants
+route fragments.grant accepts nip98
+route fragments.grant accepts session
+route fragments.grant path fragments.grant.path
+route fragments.grant query fragments.grant.query
+route fragments.grant request PutCallGrant
+route fragments.grant response CallGrant
+route fragments.grants GET /api/f/{name}/grants
+route fragments.grants accepts nip98
+route fragments.grants accepts session
+route fragments.grants path fragments.grants.path
+route fragments.grants query fragments.grants.query
+route fragments.grants response CallGrantList
 route fragments.list GET /api/fragments
 route fragments.list accepts nip98
 route fragments.list accepts session
@@ -715,6 +744,12 @@ route fragments.status accepts session
 route fragments.status path fragments.status.path
 route fragments.status query fragments.status.query
 route fragments.status response FragmentStatus
+route fragments.ungrant DELETE /api/f/{name}/grants/{target}/{op}
+route fragments.ungrant accepts nip98
+route fragments.ungrant accepts session
+route fragments.ungrant path fragments.ungrant.path
+route fragments.ungrant query fragments.ungrant.query
+route fragments.ungrant response CallGrantRemoved
 route fragments.watch GET /api/fragments/watch
 route fragments.watch accepts nip98
 route fragments.watch accepts session
@@ -912,6 +947,9 @@ type Archived out object
 type AskSecret in object closed
 type AskState out enum
 type Author out enum open
+type CallGrant out object
+type CallGrantList out object
+type CallGrantRemoved out object
 type ChannelNewest out object
 type ChannelPage out object
 type ChannelRecord out object
@@ -1021,6 +1059,7 @@ type Posted out object
 type PostsHeld out object
 type PostsHeldAsk in object closed
 type Present out object
+type PutCallGrant in object closed
 type PutDraft in object
 type PutSecret in object closed
 type Reason out enum open
@@ -1071,6 +1110,10 @@ type fragments.archive.path in object
 type fragments.archive.query in object
 type fragments.dock.path in object
 type fragments.dock.query in object
+type fragments.grant.path in object
+type fragments.grant.query in object
+type fragments.grants.path in object
+type fragments.grants.query in object
 type fragments.list.path in object
 type fragments.list.query in object
 type fragments.microphone.path in object
@@ -1081,6 +1124,8 @@ type fragments.seen.path in object
 type fragments.seen.query in object
 type fragments.status.path in object
 type fragments.status.query in object
+type fragments.ungrant.path in object
+type fragments.ungrant.query in object
 type fragments.watch.path in object
 type fragments.watch.query in object
 type live.open.path in object

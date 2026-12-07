@@ -75,6 +75,8 @@ pub mod limits {
     pub const APP_DB_MAX_BYTES: u64 = 16 * 1024 * 1024;
     /// Secrets per fragment.
     pub const SECRETS_MAX: usize = 100;
+    /// Per-target cross-fragment call grants (`job.invoke`) per fragment.
+    pub const CALL_GRANTS_MAX: usize = 32;
     /// Hosts one secret may go to (`fragment_core::secrets::may_fill`).
     pub const SECRET_HOSTS_MAX: usize = 8;
     /// A host a secret names: a DNS name's most.
@@ -2074,6 +2076,45 @@ pub struct SecretInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SecretList {
     pub secrets: Vec<SecretInfo>,
+}
+
+/// `PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs
+/// permission to invoke `op` on `target` as this fragment's owner, while this
+/// fragment remains theirs alone (`only_you`, never written by others, not
+/// unmade). Checked live at use time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PutCallGrant {
+    pub target: String,
+    pub op: String,
+}
+
+/// One granted cross-fragment operation call (`GET /api/f/<name>/grants`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CallGrant {
+    pub target: String,
+    pub op: String,
+    pub granted_by: String,
+    pub granted_at: i64,
+}
+
+/// `GET /api/f/<name>/grants` (viewer), ordered by `(target, op)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CallGrantList {
+    pub grants: Vec<CallGrant>,
+}
+
+/// `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CallGrantRemoved {
+    pub ok: bool,
+    pub target: String,
+    pub op: String,
 }
 
 /// `PUT /api/f/<name>/visibility` (owner)
