@@ -1726,6 +1726,10 @@ function openPublicFragment(href, title = "What’s new") {
     return;
   }
   const frame = frameOf(src, title);
+  // where the browser has it (Chromium), a frame that sends no cookies at all
+  // (a site session's neither), before it is shown: its `__anonymous` then
+  // drops nothing of the person's
+  frame.credentialless = true;
   frame.dataset.href = href;
   show({
     key,
