@@ -1819,6 +1819,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // and a third agent, which none of the checks above counts
     add_agent_ui(s, api, &mut b, &page, &session, &shots)?;
     screens_row_ui(s, &mut b, &page, &shots)?;
+    diagnose_ui(s, api, &mut b, &page, &session, &shots)?;
     remove_agent_ui(s, api, &mut b, &page, &session, &shots)?;
     b.close(page)?;
     first_chat_release_ui(s, api, &mut b)?;
@@ -10642,6 +10643,53 @@ fn screens_row_ui(s: &mut Suite, b: &mut Browser, page: &Page, shots: &std::path
         "Settings' Screens row with three agents' buttons keeps its words readable, at least 150 px wide in at most three lines, at a desktop's width and a phone's, every button inside the row and under its words",
         readable,
         json!(seen),
+    );
+    Ok(())
+}
+
+/// "Let Finite diagnose", in Settings' Agents (FIN-1108): each agent on the
+/// person's computer offers it. Valid: pressed, every agent's row says until
+/// when Finite can see how its calls go, and their computer's view says so,
+/// a day from now. Replay: Turn off ends it at once, every row and the view
+/// saying so. Shown off and on, wide and narrow, light and dark, for review.
+fn diagnose_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let rows = "[...document.querySelectorAll('#settings-page [data-diagnose]')]";
+    let says = |on: bool| {
+        let (words, button) = if on { ("startsWith('Finite can see how ')", "=== 'Turn off'") } else { ("includes('Let Finite see how its calls go for a day')", ".startsWith('Let Finite diagnose ')") };
+        format!("{rows}.length >= 2 && {rows}.every((r) => r.querySelector('span')?.textContent.{words} && !r.querySelector('button')?.hidden && r.querySelector('button').textContent{button})")
+    };
+    let until = || shell(api, session, "GET", "/api/computers", None, &[]).ok().map(|r| r.body["computers"][0]["diagnoseUntil"].clone()).unwrap_or(Value::Null);
+    let press = format!("({rows}[0]?.querySelector('button')?.click(), true)");
+    b.viewport(page, 1280, 900, false)?;
+    let off = b.until(page, &says(false), wait) && until().is_null();
+    // each row, off and on, wide and narrow, light and dark, for review
+    let shoot = |b: &mut Browser, state: &str| -> Result<()> {
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+                b.viewport(page, width, height, mobile)?;
+                b.eval(page, &format!("({rows}[0]?.scrollIntoView({{ block: 'center' }}), true)"))?;
+                let _ = b.screenshot(page, &shots.join(format!("settings-diagnose-{state}-{width}-{scheme}.png")));
+            }
+        }
+        b.color_scheme(page, "light")?;
+        b.viewport(page, 1280, 900, false)
+    };
+    shoot(b, "off")?;
+    let asked = crate::api::now_ms();
+    b.eval(page, &press)?;
+    let on = b.until(page, &says(true), wait);
+    let set = until();
+    let day = set.as_i64().is_some_and(|u| u >= asked + 24 * 3_600_000 - 5_000 && u <= crate::api::now_ms() + 24 * 3_600_000);
+    shoot(b, "on")?;
+    let shown = b.eval(page, &format!("{rows}.map((r) => r.innerText)"))?;
+    b.eval(page, &press)?;
+    let ended = b.until(page, &says(false), wait) && until().is_null();
+    s.ok(
+        "Let Finite diagnose: offered for each agent on the computer; pressed, every agent's row says until when and the computer's view says a day from now; Turn off ends it at once",
+        off && on && day && ended,
+        json!({ "off": off, "on": on, "until": set, "asked": asked, "shown": shown, "ended": ended }),
     );
     Ok(())
 }
