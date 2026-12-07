@@ -628,6 +628,18 @@ fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
             if let Some(zone) = &d.zone {
                 bail!("zone ({zone}) is a branch deployment's: a deployment of its own is on its hosts' zones, platform_host's and fragment_suffix's. Remove it");
             }
+            // each host a zone's own name: its route is in that zone. A
+            // wildcard never matches its apex, so the suffix's own name
+            // (which the cell redirects to the platform) is routed apart,
+            // unless it is the platform's too.
+            let mut routes = vec![Route { pattern: format!("{platform}/*"), zone: platform.clone() }];
+            let mut dns = vec![crate::dns::Wanted { zone: platform.clone(), name: platform.clone() }];
+            if suffix != platform {
+                routes.push(Route { pattern: format!("{suffix}/*"), zone: suffix.clone() });
+                dns.push(crate::dns::Wanted { zone: suffix.clone(), name: suffix.clone() });
+            }
+            routes.push(Route { pattern: format!("*.{suffix}/*"), zone: suffix.clone() });
+            dns.push(crate::dns::Wanted { zone: suffix.clone(), name: format!("*.{suffix}") });
             Ok(Names {
                 cell: "fragment".into(),
                 admin: admin_of("fragment"),
@@ -640,12 +652,8 @@ fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
                 platform_host: platform.clone(),
                 suffix: suffix.clone(),
                 label_suffix: None,
-                // each host a zone's own name: its route is in that zone
-                routes: vec![Route { pattern: format!("{platform}/*"), zone: platform.clone() }, Route { pattern: format!("*.{suffix}/*"), zone: suffix.clone() }],
-                dns: vec![
-                    crate::dns::Wanted { zone: platform.clone(), name: platform.clone() },
-                    crate::dns::Wanted { zone: suffix.clone(), name: format!("*.{suffix}") },
-                ],
+                routes,
+                dns,
                 repo_prefix: None,
             })
         }
@@ -2383,28 +2391,39 @@ mod tests {
     }
 
     /// A deployment of its own is on two zones: the platform's route and
-    /// record in the platform's, the fragments' in the suffix's. It names
-    /// no zone of its own, takes no branch, and names both hosts.
+    /// record in the platform's, the fragments' in the suffix's, with the
+    /// suffix's own name (a wildcard never matches its apex) routed and
+    /// proxied too, so its redirect to the platform answers. It names no
+    /// zone of its own, takes no branch, and names both hosts.
     #[test]
     fn a_deployment_of_its_own_routes_each_host_in_its_zone() {
         let d = deployment(Some("finite.chat"), Some("finite.place"));
         let n = names(&d, None).unwrap();
         assert_eq!((n.platform_host.as_str(), n.suffix.as_str()), ("finite.chat", "finite.place"));
         let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
-        assert_eq!(cell["routes"], json!([{ "pattern": "finite.chat/*", "zone_name": "finite.chat" }, { "pattern": "*.finite.place/*", "zone_name": "finite.place" }]));
+        assert_eq!(
+            cell["routes"],
+            json!([
+                { "pattern": "finite.chat/*", "zone_name": "finite.chat" },
+                { "pattern": "finite.place/*", "zone_name": "finite.place" },
+                { "pattern": "*.finite.place/*", "zone_name": "finite.place" },
+            ])
+        );
         assert_eq!((cell["vars"]["FRAGMENT_PLATFORM_URL"].as_str(), cell["vars"]["FRAGMENT_HOST_SUFFIX"].as_str()), (Some("https://finite.chat"), Some("finite.place")));
         assert!(cell["vars"].get("FRAGMENT_HOST_LABEL_SUFFIX").is_none() && cell["vars"].get("CODESTORAGE_REPO_PREFIX").is_none());
         assert_eq!(
             n.dns,
             [
                 crate::dns::Wanted { zone: "finite.chat".into(), name: "finite.chat".into() },
+                crate::dns::Wanted { zone: "finite.place".into(), name: "finite.place".into() },
                 crate::dns::Wanted { zone: "finite.place".into(), name: "*.finite.place".into() },
             ]
         );
         assert_eq!((n.label_suffix, n.repo_prefix), (None, None));
-        // one zone for both: each route in it
+        // one zone for both: its apex is the platform's, routed once
         let one = deployment(Some("example.dev"), Some("example.dev"));
         let n = names(&one, None).unwrap();
+        assert_eq!(n.dns, [crate::dns::Wanted { zone: "example.dev".into(), name: "example.dev".into() }, crate::dns::Wanted { zone: "example.dev".into(), name: "*.example.dev".into() }]);
         assert_eq!(n.routes, [Route { pattern: "example.dev/*".into(), zone: "example.dev".into() }, Route { pattern: "*.example.dev/*".into(), zone: "example.dev".into() }]);
         // a zone beside its hosts is a branch config's: refused, never ignored
         let mut zoned = deployment(Some("finite.chat"), Some("finite.place"));
