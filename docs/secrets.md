@@ -86,6 +86,15 @@ their Vault and never move, and an app's own stay with the app).
 
 - **A value goes in and never comes out.** No answer, list, log, event or
   wipe report names one; the person who set it cannot read it back.
+- **A value is what was pasted, its ends trimmed** (FIN-1144): the spaces
+  and line ends at either end are dropped; the rest is plain ASCII's
+  printing characters, with a space inside only where its place carries
+  one as it is (a header, or a half of basic auth; never a query
+  parameter). Anything else a paste brings (an invisible character a
+  message app added, a space that isn't plain, a control character, a
+  curly quote) is refused, never dropped, in words that name its kind and
+  after which character it is, never the value: Settings → Secrets, the
+  ask's card and `fragment vault set` show those words.
 - **Only its person says where a value goes** (`fragment_core::vault::check`):
   its hosts, place and agents, with its value or, set again with none,
   keeping the one held. A kept value keeps its kind: a Nostr key stays a

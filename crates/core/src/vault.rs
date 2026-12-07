@@ -188,20 +188,79 @@ pub fn host_ok(host: &str, local: bool) -> bool {
     catalog::valid_host(&h) && !tld_numeric && h != "localhost"
 }
 
+/// A value as it is kept: its ends' ASCII whitespace trimmed (a paste's
+/// stray space or line end). `check` holds this to the rules, and the
+/// Vault seals this.
+pub fn trimmed(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_ascii_whitespace())
+}
+
+/// Whether `value`, trimmed, may fill a request at `placement`: 1 to
+/// `VALUE_MAX_BYTES` of plain ASCII's printing characters, a space among
+/// them only where its place carries one as it is (a header, or a half of
+/// basic auth, never a query parameter). A refusal says what kind of
+/// character broke the rule and after which, never the value: a paste from
+/// a message app may carry one its person can't see.
+fn fill_value(value: &str, placement: &Placement) -> Result<(), VaultError> {
+    if value.is_empty() {
+        return Err(VaultError::Value("it is empty: paste the whole secret".into()));
+    }
+    if value.len() > VALUE_MAX_BYTES {
+        return Err(VaultError::Value(format!("it is longer than {VALUE_MAX_BYTES} characters: paste the secret alone")));
+    }
+    let spaced = !matches!(placement, Placement::Query { .. });
+    let Some((at, c)) = value.chars().enumerate().find(|&(_, c)| !(c.is_ascii_graphic() || (c == ' ' && spaced))) else {
+        return Ok(());
+    };
+    // trimmed, a value never starts with a space; it may with another kind
+    let place = match at {
+        0 => "at its start".to_string(),
+        n => format!("after the {} character", ordinal(n)),
+    };
+    Err(VaultError::Value(match unprintable(c) {
+        None => format!("it has a space {place}, and a value sent in a query parameter can't hold one: paste it again without it"),
+        Some((kind, why)) => format!("it has {kind} {place}{why}: paste it again without it"),
+    }))
+}
+
+/// What kind of character `c` is, outside plain ASCII's printing ones, in
+/// words, with why a paste may hold it; none for a plain space.
+fn unprintable(c: char) -> Option<(&'static str, &'static str)> {
+    Some(match c {
+        ' ' => return None,
+        '\0'..='\x1f' | '\x7f'..='\u{9f}' => ("a control character", " (a tab or a line break, say)"),
+        // format characters (Unicode's Cf) and fillers that draw as nothing
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}' => {
+            ("an invisible character", " (often added when copying from a message app)")
+        }
+        c if c.is_whitespace() => ("a space that isn't a plain one", " (often added when copying from a message app)"),
+        _ => ("a character outside plain ASCII", " (a curly quote, a long dash or an accented letter, say)"),
+    })
+}
+
+/// `n` as an ordinal number: 1st, 2nd, 3rd, 4th, 11th, 21st, 112th.
+fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
 /// `put`, under `name`, checked against the rules above; `held`, the
 /// place of the secret already kept under `name`, if one is; `local`,
 /// whether its hosts may be its fleet's own (`host_ok`). A put with no
-/// value keeps the one held (`kept`).
+/// value keeps the one held (`kept`); one with a value is checked as it is
+/// kept, `trimmed`.
 pub fn check(name: &str, put: &PutSecret, held: Option<&Place>, catalog: &Catalog, local: bool) -> Result<Checked, VaultError> {
     name_ok(name, catalog)?;
     let (placing, place) = placing(&put.place)?;
-    match (&placing, put.value.as_deref()) {
+    match (&placing, put.value.as_deref().map(trimmed)) {
         (_, None) => kept(name, held, &placing)?,
-        (Placing::Fill(_), Some(value)) => {
-            if !(1..=VALUE_MAX_BYTES).contains(&value.len()) || !value.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-                return Err(VaultError::Value(format!("1 to {VALUE_MAX_BYTES} printable characters, with no space")));
-            }
-        }
+        (Placing::Fill(placement), Some(value)) => fill_value(value, placement)?,
         (Placing::Nip98, Some(value)) => {
             // a key on the curve too: the cell's to check, where its signer is
             if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
@@ -727,14 +786,104 @@ mod tests {
 
     #[test]
     fn values_are_printable_tokens_or_a_nostr_key_as_hex() {
-        for v in ["", "has space", "tab\tin", "é", &"x".repeat(VALUE_MAX_BYTES + 1)] {
+        for v in ["", "   ", "tab\tin", "é", &"x".repeat(VALUE_MAX_BYTES + 1)] {
             assert!(matches!(check("k", &put(v, &["a.example.com"], Place::default(), &[AGENT]), None, &catalog(), false), Err(VaultError::Value(_))), "{v:?}");
         }
+        assert!(check("k", &put(&"x".repeat(VALUE_MAX_BYTES), &["a.example.com"], Place::default(), &[AGENT]), None, &catalog(), false).is_ok(), "at the bound");
         let sign = Place { sign: Some("nip98".into()), ..Place::default() };
         // not hex, upper case, short
         for v in ["nsec1abc", &NSEC.to_uppercase(), &NSEC[..62]] {
             assert!(matches!(check("k", &put(v, &["a.example.com"], sign.clone(), &[AGENT]), None, &catalog(), false), Err(VaultError::Value(_))), "{v:?}");
         }
+    }
+
+    fn query() -> Place {
+        Place { query: Some("key".into()), ..Place::default() }
+    }
+
+    fn header(name: &str, format: &str) -> Place {
+        Place { header: Some(name.into()), format: Some(format.into()), ..Place::default() }
+    }
+
+    fn basic(half: &str) -> Place {
+        Place { basic: Some(half.into()), ..Place::default() }
+    }
+
+    /// Valid (FIN-1144): a paste's spaces and line ends at either end are
+    /// no part of the value (`trimmed`, as it is checked and kept), a
+    /// Nostr key's too; the bound is the trimmed value's.
+    #[test]
+    fn a_value_is_checked_and_kept_trimmed() {
+        assert_eq!(trimmed("  lin_api_x\r\n"), "lin_api_x");
+        assert_eq!(trimmed("\tab cd \n"), "ab cd", "inside, a space stays");
+        assert_eq!(trimmed("\u{a0}x\u{200b}"), "\u{a0}x\u{200b}", "ASCII's whitespace alone: what else a paste holds is refused, not dropped");
+        for place in [Place::default(), query(), basic("user")] {
+            assert!(check("k", &put(" lin_api_x\n", &["a.example.com"], place.clone(), &[AGENT]), None, &catalog(), false).is_ok(), "{place:?}");
+        }
+        let wide = format!(" {} \n", "x".repeat(VALUE_MAX_BYTES));
+        assert!(check("k", &put(&wide, &["a.example.com"], Place::default(), &[AGENT]), None, &catalog(), false).is_ok(), "the bound is the value's, its ends trimmed");
+        let sign = Place { sign: Some("nip98".into()), ..Place::default() };
+        assert!(check("k", &put(&format!(" {NSEC}\n"), &["finite.site"], sign, &[AGENT]), None, &catalog(), false).is_ok());
+        // replay: the same put checks the same
+        let p = put(" a b ", &["a.example.com"], Place::default(), &[AGENT]);
+        assert_eq!(check("k", &p, None, &catalog(), false), check("k", &p, None, &catalog(), false));
+    }
+
+    /// Valid: a space inside a value is kept where its place carries one as
+    /// it is: a header (the default, or one named with its format) and
+    /// either half of basic auth. Invalid: in a query parameter, refused in
+    /// words that say why and where, never the value.
+    #[test]
+    fn a_space_inside_goes_in_a_header_or_basic_auth_never_a_query() {
+        let spaced = "Ab12 cd34";
+        for place in [Place::default(), header("x-api-key", "{}"), header("authorization", "Token {}"), basic("user"), basic("password")] {
+            assert!(check("k", &put(spaced, &["a.example.com"], place.clone(), &[AGENT]), None, &catalog(), false).is_ok(), "{place:?}");
+        }
+        let Err(VaultError::Value(why)) = check("k", &put(spaced, &["a.example.com"], query(), &[AGENT]), None, &catalog(), false) else { panic!("a space in a query") };
+        assert_eq!(why, "it has a space after the 4th character, and a value sent in a query parameter can't hold one: paste it again without it");
+    }
+
+    /// Invalid: every other character outside plain ASCII's printing ones,
+    /// refused by its kind and where it is (after how many characters),
+    /// never echoing the value: an invisible or format one, a space that
+    /// isn't plain, a control character, and any other outside ASCII.
+    #[test]
+    fn a_refused_value_says_what_kind_of_character_and_where_never_the_value() {
+        let said = |v: &str, place: Place| match check("k", &put(v, &["a.example.com"], place, &[AGENT]), None, &catalog(), false) {
+            Err(VaultError::Value(why)) => why,
+            other => panic!("{v:?}: {other:?}"),
+        };
+        let cases = [
+            ("ghp_AbCdEfGh\u{200b}IjKl", "it has an invisible character after the 12th character (often added when copying from a message app): paste it again without it"),
+            ("\u{feff}ghp_AbCd", "it has an invisible character at its start (often added when copying from a message app): paste it again without it"),
+            ("ghp_Ab\u{ad}Cd", "it has an invisible character after the 6th character (often added when copying from a message app): paste it again without it"),
+            ("g\u{2060}h", "it has an invisible character after the 1st character (often added when copying from a message app): paste it again without it"),
+            ("gh\u{a0}p", "it has a space that isn't a plain one after the 2nd character (often added when copying from a message app): paste it again without it"),
+            ("ghp\tAb", "it has a control character after the 3rd character (a tab or a line break, say): paste it again without it"),
+            ("ghp\nAb", "it has a control character after the 3rd character (a tab or a line break, say): paste it again without it"),
+            ("ghp_AbCdEfGhIjK\u{2014}x", "it has a character outside plain ASCII after the 15th character (a curly quote, a long dash or an accented letter, say): paste it again without it"),
+            ("ghp_AbCdEfGhIjKlMnOpQ\u{e9}", "it has a character outside plain ASCII after the 21st character (a curly quote, a long dash or an accented letter, say): paste it again without it"),
+        ];
+        for (v, want) in cases {
+            for place in [Place::default(), query(), basic("password")] {
+                let why = said(v, place);
+                assert_eq!(why, want, "{v:?}");
+                assert!(!why.contains("ghp") && !why.contains("Ab"), "never the value: {why}");
+            }
+        }
+        // the first refused character is the one named
+        assert!(said("ab\u{200b}c d", query()).starts_with("it has an invisible character after the 2nd"));
+        assert!(said("ab cd\u{200b}", query()).starts_with("it has a space after the 2nd"));
+        assert_eq!(said("", Place::default()), "it is empty: paste the whole secret");
+        assert_eq!(said(&"x".repeat(VALUE_MAX_BYTES + 1), Place::default()), format!("it is longer than {VALUE_MAX_BYTES} characters: paste the secret alone"));
+        let shown = VaultError::Value(said("a\u{200b}", Place::default())).to_string();
+        assert!(shown.starts_with("a secret's value: it has an invisible character after the 1st character"), "{shown}");
+    }
+
+    #[test]
+    fn ordinals_read_as_said() {
+        let got: Vec<String> = [1, 2, 3, 4, 10, 11, 12, 13, 21, 22, 23, 101, 111, 112, 4095].into_iter().map(ordinal).collect();
+        assert_eq!(got, ["1st", "2nd", "3rd", "4th", "10th", "11th", "12th", "13th", "21st", "22nd", "23rd", "101st", "111th", "112th", "4095th"]);
     }
 
     #[test]

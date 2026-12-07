@@ -124,7 +124,8 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
         ("a host with a scheme", "k1", json!({ "value": "v", "hosts": ["https://api.linear.app"], "agents": agents })),
         ("no agent", "k1", json!({ "value": "v", "hosts": ["api.linear.app"], "agents": [] })),
         ("an agent that is no fragment name", "k1", json!({ "value": "v", "hosts": ["api.linear.app"], "agents": ["ada"] })),
-        ("a value with a space", "k1", json!({ "value": "has space", "hosts": ["api.linear.app"], "agents": agents })),
+        ("a value with a space for a query parameter", "k1", json!({ "value": "has space", "hosts": ["api.linear.app"], "place": { "query": "key" }, "agents": agents })),
+        ("a value with an invisible character", "k1", json!({ "value": "has\u{200b}zwsp", "hosts": ["api.linear.app"], "agents": agents })),
         ("a name of another form", "Linear_1", json!({ "value": "v", "hosts": ["api.linear.app"], "agents": agents })),
         ("a provider's name", crate::SWAP_ROUTER, json!({ "value": "v", "hosts": ["api.linear.app"], "agents": agents })),
         ("two places", "k1", json!({ "value": "v", "hosts": ["api.linear.app"], "place": { "header": "authorization", "query": "key" }, "agents": agents })),
@@ -140,6 +141,32 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
         let after = names(api, &ada)?.1;
         s.ok(&format!("{why} is refused (400), and nothing is written"), r.status == 400 && after == before, &r);
     }
+    // FIN-1144: a paste's ends trimmed, a space inside kept for a header or
+    // basic auth; a refusal says what and where, never the value
+    let dee = api.person()?;
+    let spaced = format!(" {} inside \n", sentinel());
+    let header = put(api, &dee, "spaced-header", &json!({ "value": spaced, "hosts": ["api.example.com"], "place": { "header": "authorization", "format": "Token {}" }, "agents": agents }))?;
+    let basic = put(api, &dee, "spaced-basic", &json!({ "value": spaced, "hosts": ["api.example.com"], "place": { "basic": "password" }, "agents": agents }))?;
+    let again = put(api, &dee, "spaced-header", &json!({ "value": spaced, "hosts": ["api.example.com"], "place": { "header": "authorization", "format": "Token {}" }, "agents": agents }))?;
+    s.ok(
+        "a value with a space inside and spaces at its ends is kept for a header or basic auth, never named in an answer; put again, the same",
+        header.status == 200 && basic.status == 200 && again.status == 200 && again.body["place"] == header.body["place"] && ![&header, &basic, &again].iter().any(|r| r.text.contains(spaced.trim())),
+        format!("{header} {basic} {again}"),
+    );
+    let hidden = sentinel();
+    let pasted = format!("{hidden}\u{200b}");
+    let refused = put(api, &dee, "zwsp", &json!({ "value": pasted, "hosts": ["api.example.com"], "agents": agents }))?;
+    let queried = put(api, &dee, "spaced-query", &json!({ "value": "ab cd", "hosts": ["api.example.com"], "place": { "query": "key" }, "agents": agents }))?;
+    let at = hidden.chars().count();
+    s.ok(
+        "a refused paste says what kind of character and after which, never the value: an invisible one, and a space in a query parameter",
+        refused.status == 400
+            && refused.body["message"].as_str().is_some_and(|m| m.contains(&format!("an invisible character after the {at}th character")) && m.contains("copying from a message app"))
+            && !refused.text.contains(&hidden)
+            && queried.status == 400
+            && queried.body["message"].as_str().is_some_and(|m| m.contains("a space after the 2nd character") && m.contains("query parameter")),
+        format!("{refused} {queried}"),
+    );
     s.ok("refused puts with no value leave the secret each named as it was", held(api, "nostr-kept")? == kept_before && held(api, "linear")?["place"] == json!({ "header": "x-api-key", "format": "{}" }), held(api, "nostr-kept")?);
 
     // with `held`, a put lands only on the secret as its writer read it
@@ -367,6 +394,14 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
             && !lent_text.contains(&app_value)
             && !lent_list.contains(&app_value),
         format!("{lent_text} / {lent_list} / {}", String::from_utf8_lossy(&lent.stderr)),
+    );
+    let invisible = format!("{}\u{ad}", sentinel());
+    let soft = piped_cli(s, &api, &home, &["vault", "set", "cli-soft", "--agent", "ada--k3x9", "--to", "api.example.com"], &invisible)?;
+    let soft_text = format!("{}{}", String::from_utf8_lossy(&soft.stdout), String::from_utf8_lossy(&soft.stderr));
+    s.ok(
+        "the CLI shows the Vault's words for a refused paste, what kind of character and after which, never the value",
+        !soft.status.success() && soft_text.contains("an invisible character after the 39th character") && !soft_text.contains(invisible.trim_end_matches('\u{ad}')),
+        &soft_text,
     );
     let empty = piped_cli(s, &api, &home, &["vault", "set", "cli-empty", "--agent", "ada--k3x9"], "")?;
     let argv = s.cli(&api, &home, &["vault", "set", "cli-argv", &piped, "--agent", "ada--k3x9"]);
