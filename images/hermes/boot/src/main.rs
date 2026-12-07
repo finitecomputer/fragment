@@ -948,7 +948,19 @@ async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>,
     let (main, deep_unused) = main.with_deep(a, answer.as_ref().ok().and_then(|b| hermes::OwnModel::deep_of(b)));
     let reasoning = main.reasoning(hermes::Reasoning::of(answer.as_ref().ok().map(|b| b.as_ref())), route);
     let home = fragment_bridge::api::Home::of(answer.as_ref().ok().map(|b| b.as_ref()));
-    let unsynced = dirty::scan_agent_work(&hermes::work_dir(&a.fragment));
+    let work_dir = hermes::work_dir(&a.fragment);
+    let agent_home = hermes::home_dir(&a.fragment);
+    let unsynced = match tokio::task::spawn_blocking(move || dirty::scan_agent_work_bounded(&work_dir, &agent_home, dirty::SCAN_TIMEOUT)).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            ev!("profile.dirty_scan_abandoned", { "agent": a.fragment, "timeoutMs": dirty::SCAN_TIMEOUT.as_millis() as u64 });
+            Vec::new()
+        }
+        Err(e) => {
+            ev!("profile.dirty_scan_failed", { "agent": a.fragment, "error": e.to_string() });
+            Vec::new()
+        }
+    };
     let text = hermes::profile_config_with_unsynced(a, name, role, home, team, &unsynced, &main, reasoning, route, credential_env, &dir.join(hermes::CREDENTIALS_FILE));
     if std::fs::read_to_string(&config).ok().as_deref() != Some(text.as_str()) {
         write_whole(&config, &text, ids);

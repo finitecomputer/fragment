@@ -8,16 +8,26 @@
 //! on local disk and never reach `main` or the Brain's search index.
 //!
 //! This module scans an agent's work directory cheaply (no network, bounded
-//! depth/files/hash bytes, never following symlinks, skipping folders actively
-//! held by `fragment sync --watch`) and reports any folders with unsynced local
-//! changes so `hermes-boot` can surface them in the agent's live system prompt.
+//! depth/files/hash bytes/wall-clock deadline, never following symlinks,
+//! non-blocking reads on ignore/config/state files so FIFOs never stall boot,
+//! resolving global Git excludes strictly against the agent's home, skipping
+//! folders actively held by `fragment sync --watch`) and reports any folders
+//! with unsynced local changes so `hermes-boot` can surface them in the
+//! agent's live system prompt.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::Match;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -30,8 +40,14 @@ const MAX_DISCOVERY_DEPTH: usize = 3;
 const MAX_DISCOVERY_DIRS: usize = 256;
 /// Maximum `.fragment/state.json` size we will parse.
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum size of any ignore or gitconfig file we will read.
+const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
 /// Maximum files scanned inside one synced folder.
 const MAX_FOLDER_FILES: usize = 4_000;
+/// Maximum directories scanned inside one synced folder.
+const MAX_FOLDER_DIRS: usize = 4_000;
+/// Maximum directory nesting walked inside one synced folder.
+const MAX_WALK_DEPTH: usize = 64;
 /// Maximum total bytes read for SHA-256 verification across one agent scan
 /// (only used when a tracked file's `size` matches its journal entry while its
 /// `mtime_ns` changed).
@@ -42,6 +58,12 @@ const MAX_SAMPLES: usize = 2;
 const MAX_SAMPLE_CHARS: usize = 80;
 /// Maximum dirty checkouts named individually in the system prompt.
 pub const MAX_REPORTED: usize = 6;
+/// Wall-clock deadline for one agent's optional unsynced-folder scan before
+/// boot or config refresh abandons it and moves on without blocking the gateway.
+pub const SCAN_TIMEOUT: Duration = Duration::from_millis(2_000);
+/// Hard cap on concurrent scan worker threads so a wedged kernel filesystem
+/// call cannot leak threads across repeated refresh ticks.
+const MAX_IN_FLIGHT_SCANS: usize = 16;
 
 /// One local synced folder whose files differ from its `.fragment/state.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,16 +96,153 @@ struct JournalFile {
     mtime_ns: i128,
 }
 
-/// Scans `work_dir` (which contains the agent's `home/` subdirectory) for
-/// `fragment sync` checkouts with unsynced local changes. Sorted by
-/// `display_path` so repeated scans produce stable system prompts.
-pub fn scan_agent_work(work_dir: &Path) -> Vec<DirtyCheckout> {
+struct ScanSlots {
+    active: usize,
+    abandoned: usize,
+}
+
+struct ScanPool {
+    state: Mutex<ScanSlots>,
+    ready: Condvar,
+}
+
+fn scan_pool() -> &'static ScanPool {
+    static POOL: OnceLock<ScanPool> = OnceLock::new();
+    POOL.get_or_init(|| ScanPool {
+        state: Mutex::new(ScanSlots { active: 0, abandoned: 0 }),
+        ready: Condvar::new(),
+    })
+}
+
+struct SlotFlags {
+    abandoned: bool,
+    finished: bool,
+}
+
+struct InFlightGuard {
+    flags: Arc<Mutex<SlotFlags>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let pool = scan_pool();
+        let mut slots = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
+        flags.finished = true;
+        slots.active = slots.active.saturating_sub(1);
+        if flags.abandoned {
+            slots.abandoned = slots.abandoned.saturating_sub(1);
+        }
+        pool.ready.notify_all();
+    }
+}
+
+fn acquire_scan_slot(deadline: Instant) -> Option<InFlightGuard> {
+    let pool = scan_pool();
+    let mut slots = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if slots.active < MAX_IN_FLIGHT_SCANS {
+            slots.active += 1;
+            return Some(InFlightGuard {
+                flags: Arc::new(Mutex::new(SlotFlags {
+                    abandoned: false,
+                    finished: false,
+                })),
+            });
+        }
+        // If every slot is already held by an abandoned worker, fail fast instead of waiting.
+        if slots.abandoned >= MAX_IN_FLIGHT_SCANS {
+            return None;
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let (next, _) = pool
+            .ready
+            .wait_timeout(slots, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        slots = next;
+    }
+}
+
+fn mark_slot_abandoned(flags: &Arc<Mutex<SlotFlags>>) {
+    let pool = scan_pool();
+    let mut slots = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = flags.lock().unwrap_or_else(|e| e.into_inner());
+    if !f.finished && !f.abandoned {
+        f.abandoned = true;
+        slots.abandoned += 1;
+        pool.ready.notify_all();
+    }
+}
+
+fn run_with_deadline<T, F>(timeout: Duration, f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>, Instant) -> T + Send + 'static,
+{
+    let deadline = Instant::now() + timeout;
+    let slot = acquire_scan_slot(deadline)?;
+    let slot_flags = Arc::clone(&slot.flags);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = Arc::clone(&cancelled);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = thread::Builder::new().name("dirty-scan".into()).spawn(move || {
+        let _slot = slot;
+        let value = f(worker_cancelled, deadline);
+        let _ = tx.send(value);
+    });
+    if spawned.is_err() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(value) => Some(value),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancelled.store(true, Ordering::Release);
+            mark_slot_abandoned(&slot_flags);
+            None
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+    }
+}
+
+fn deadline_exceeded(cancelled: &AtomicBool, deadline: Instant) -> bool {
+    cancelled.load(Ordering::Acquire) || Instant::now() >= deadline
+}
+
+/// Scans `work_dir` for `fragment sync` checkouts with unsynced local changes,
+/// resolving global Git excludes strictly against `agent_home` (never the boot
+/// process's `$HOME`) and abandoning the scan if it exceeds `timeout`.
+///
+/// Returns `None` if the scan could not complete within `timeout` (or if the
+/// in-flight worker cap is saturated). Sorted by `display_path` so repeated
+/// scans produce stable system prompts.
+pub fn scan_agent_work_bounded(work_dir: &Path, agent_home: &Path, timeout: Duration) -> Option<Vec<DirtyCheckout>> {
+    let work = work_dir.to_path_buf();
+    let home = agent_home.to_path_buf();
+    run_with_deadline(timeout, move |cancelled, deadline| {
+        scan_agent_work_inner(&work, &home, &cancelled, deadline)
+    })
+    .flatten()
+}
+
+fn scan_agent_work_inner(
+    work_dir: &Path,
+    agent_home: &Path,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Option<Vec<DirtyCheckout>> {
     let Ok(meta) = fs::symlink_metadata(work_dir) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Vec::new();
+        return Some(Vec::new());
     }
+
+    let global_excludes_path = resolve_global_excludes_path(agent_home, work_dir);
+    let global_excludes_bytes = read_regular_file_nonblocking(&global_excludes_path, MAX_IGNORE_BYTES, false);
 
     let mut out = Vec::new();
     let mut visited_dirs = 0usize;
@@ -91,14 +250,28 @@ pub fn scan_agent_work(work_dir: &Path) -> Vec<DirtyCheckout> {
     let mut stack: Vec<(PathBuf, usize)> = vec![(work_dir.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
+        if deadline_exceeded(cancelled, deadline) {
+            return None;
+        }
         if visited_dirs >= MAX_DISCOVERY_DIRS {
             break;
         }
         visited_dirs += 1;
 
         if depth > 0 && has_journal(&dir) {
-            if let Some(dirty) = inspect_checkout(&dir, work_dir, &mut hash_budget) {
-                out.push(dirty);
+            match inspect_checkout(
+                &dir,
+                work_dir,
+                agent_home,
+                &global_excludes_path,
+                global_excludes_bytes.as_deref(),
+                &mut hash_budget,
+                cancelled,
+                deadline,
+            ) {
+                CheckoutOutcome::Dirty(dirty) => out.push(dirty),
+                CheckoutOutcome::Clean => {}
+                CheckoutOutcome::Aborted => return None,
             }
             continue;
         }
@@ -133,7 +306,7 @@ pub fn scan_agent_work(work_dir: &Path) -> Vec<DirtyCheckout> {
     }
 
     out.sort_by(|a, b| a.display_path.cmp(&b.display_path).then_with(|| a.path.cmp(&b.path)));
-    out
+    Some(out)
 }
 
 fn skip_discovery_dir(name: &str) -> bool {
@@ -143,25 +316,54 @@ fn skip_discovery_dir(name: &str) -> bool {
 }
 
 fn has_journal(dir: &Path) -> bool {
-    let state_path = dir.join(".fragment").join("state.json");
+    let frag_dir = dir.join(".fragment");
+    let Ok(frag_md) = fs::symlink_metadata(&frag_dir) else {
+        return false;
+    };
+    if frag_md.file_type().is_symlink() || !frag_md.is_dir() {
+        return false;
+    }
+    let state_path = frag_dir.join("state.json");
     fs::symlink_metadata(state_path)
         .map(|md| !md.file_type().is_symlink() && md.is_file())
         .unwrap_or(false)
+}
+
+/// Opens `path` with `O_NONBLOCK` (and optionally `O_NOFOLLOW`) so a FIFO or
+/// device node can never stall the open, verifies `fstat` reports a regular
+/// file within `max_bytes`, and reads its contents.
+fn read_regular_file_nonblocking(path: &Path, max_bytes: u64, no_follow: bool) -> Option<Vec<u8>> {
+    let mut flags = libc::O_NONBLOCK;
+    if no_follow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let file = OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    let md = file.metadata().ok()?;
+    if !md.file_type().is_file() || md.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(md.len().min(64 * 1024) as usize);
+    let n = file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if (n as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
 }
 
 /// Returns `true` when `.fragment/sync.lock` exists and is currently exclusively
 /// locked by an active `fragment sync` or `fragment sync --watch` process.
 fn is_sync_locked(dir: &Path) -> bool {
     let lock_path = dir.join(".fragment").join("sync.lock");
-    let Ok(md) = fs::symlink_metadata(&lock_path) else {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&lock_path)
+    else {
         return false;
     };
-    if md.file_type().is_symlink() || !md.is_file() {
+    if !file.metadata().is_ok_and(|md| md.file_type().is_file()) {
         return false;
     }
-    let Ok(file) = File::open(&lock_path) else {
-        return false;
-    };
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         unsafe {
@@ -207,70 +409,338 @@ fn relative(root: &Path, path: &Path) -> String {
     segments.join("/")
 }
 
-/// Same file-selection walk as `cli/src/sync/scan.rs::walk`: takes `syncable`
-/// paths, never follows symlinks, and honors `.gitignore`, `.git/info/exclude`,
-/// global ignore, and parent repository `.gitignore` rules exactly when Git would.
-fn walk(dir: &Path) -> ignore::WalkBuilder {
-    let root = dir.to_path_buf();
-    let mut w = ignore::WalkBuilder::new(dir);
-    w.hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .parents(true)
-        .follow_links(false)
-        .sort_by_file_path(|a, b| a.cmp(b));
-    w.filter_entry(move |e| e.depth() == 0 || syncable(&relative(&root, e.path())));
-    w
+/// Resolves the agent's global Git excludes file strictly from `agent_home`
+/// (and `/etc/gitconfig` as system fallback), never reading the boot process's
+/// `$HOME`, `$XDG_CONFIG_HOME`, or `$GIT_CONFIG_GLOBAL`.
+///
+/// Order matches Git and `ignore` 0.4.34 (`gitconfig_excludes_path`):
+/// 1. `<agent_home>/.gitconfig` (`core.excludesFile`)
+/// 2. `<agent_home>/.config/git/config` (`core.excludesFile`)
+/// 3. `/etc/gitconfig` (`core.excludesFile`)
+/// 4. Fallback: `<agent_home>/.config/git/ignore`
+fn resolve_global_excludes_path(agent_home: &Path, work_dir: &Path) -> PathBuf {
+    resolve_global_excludes_path_with_system(agent_home, work_dir, Some(Path::new("/etc/gitconfig")))
 }
 
-fn inspect_checkout(dir: &Path, work_dir: &Path, hash_budget: &mut u64) -> Option<DirtyCheckout> {
-    if is_sync_locked(dir) {
-        return None;
+fn resolve_global_excludes_path_with_system(
+    agent_home: &Path,
+    work_dir: &Path,
+    system_gitconfig: Option<&Path>,
+) -> PathBuf {
+    let user_candidates = [
+        agent_home.join(".gitconfig"),
+        agent_home.join(".config").join("git").join("config"),
+    ];
+    for cfg in user_candidates.iter().map(PathBuf::as_path).chain(system_gitconfig) {
+        if let Some(bytes) = read_regular_file_nonblocking(cfg, MAX_IGNORE_BYTES, false) {
+            if let Some(path) = parse_excludes_file(&bytes, agent_home) {
+                return if path.is_absolute() { path } else { work_dir.join(path) };
+            }
+        }
     }
-    let state_path = dir.join(".fragment").join("state.json");
-    let state_md = fs::symlink_metadata(&state_path).ok()?;
-    if state_md.file_type().is_symlink() || !state_md.is_file() || state_md.len() > MAX_STATE_BYTES {
-        return None;
-    }
-    let bytes = fs::read(&state_path).ok()?;
-    let state: JournalState = serde_json::from_slice(&bytes).ok()?;
-    if state.schema_version != 3 || !valid_fragment_name(&state.name) {
-        return None;
-    }
+    agent_home.join(".config").join("git").join("ignore")
+}
 
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut changed_paths: Vec<String> = Vec::new();
-    let mut scanned_files = 0usize;
+/// Extracts Git's `[core] excludesFile` value, expanding `~` / `~/` against
+/// `agent_home`. Last valid entry in `[core]` wins, matching Git.
+fn parse_excludes_file(data: &[u8], agent_home: &Path) -> Option<PathBuf> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut in_core = false;
+    let mut found: Option<PathBuf> = None;
 
-    for entry in walk(dir).build() {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if entry.depth() == 0 {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        let path = entry.path();
-        let Ok(md) = fs::symlink_metadata(path) else {
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                let header = rest[..end].trim();
+                in_core = header.eq_ignore_ascii_case("core");
+            }
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
             continue;
         };
-        if md.file_type().is_symlink() || !md.is_file() {
+        if !key.trim().eq_ignore_ascii_case("excludesfile") {
+            continue;
+        }
+        if let Some(parsed) = parse_gitconfig_value(val) {
+            if !parsed.is_empty() {
+                found = Some(expand_tilde(&parsed, agent_home));
+            }
+        }
+    }
+    found
+}
+
+fn parse_gitconfig_value(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut trailing_ws = String::new();
+
+    for ch in raw.trim_start().chars() {
+        if escaped {
+            match ch {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            if !trailing_ws.is_empty() {
+                out.push_str(&trailing_ws);
+                trailing_ws.clear();
+            }
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            if !trailing_ws.is_empty() {
+                out.push_str(&trailing_ws);
+                trailing_ws.clear();
+            }
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && (ch == '#' || ch == ';') {
+            break;
+        }
+        if !in_quotes && ch.is_whitespace() {
+            trailing_ws.push(ch);
+        } else {
+            if !trailing_ws.is_empty() {
+                out.push_str(&trailing_ws);
+                trailing_ws.clear();
+            }
+            out.push(ch);
+        }
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    Some(out)
+}
+
+fn expand_tilde(raw: &str, agent_home: &Path) -> PathBuf {
+    if raw == "~" {
+        agent_home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        agent_home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+struct IgnoreLevel {
+    has_git: bool,
+    ignore: Gitignore,
+    git_ignore: Gitignore,
+    git_exclude: Gitignore,
+}
+
+fn build_gitignore_from_bytes(root: &Path, source_path: &Path, bytes: &[u8]) -> Gitignore {
+    let text = String::from_utf8_lossy(bytes);
+    let mut builder = GitignoreBuilder::new(root);
+    for (i, line) in text.lines().enumerate() {
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        let _ = builder.add_line(Some(source_path.to_path_buf()), line);
+    }
+    builder.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+fn load_gitignore_file(root: &Path, path: &Path) -> Gitignore {
+    match read_regular_file_nonblocking(path, MAX_IGNORE_BYTES, false) {
+        Some(bytes) => build_gitignore_from_bytes(root, path, &bytes),
+        None => Gitignore::empty(),
+    }
+}
+
+fn resolve_git_commondir(dir: &Path, git_meta: Option<&fs::Metadata>) -> Option<PathBuf> {
+    let meta = git_meta?;
+    let git_path = dir.join(".git");
+    if meta.is_dir() {
+        return Some(git_path);
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let bytes = read_regular_file_nonblocking(&git_path, MAX_IGNORE_BYTES, false)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let first_line = text.lines().next()?;
+    let raw = first_line.strip_prefix("gitdir: ")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let real_git_dir = {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() { p } else { dir.join(p) }
+    };
+    let commondir_path = real_git_dir.join("commondir");
+    if let Some(cd_bytes) = read_regular_file_nonblocking(&commondir_path, MAX_IGNORE_BYTES, false) {
+        let cd_text = String::from_utf8_lossy(&cd_bytes);
+        if let Some(line) = cd_text.lines().next().map(str::trim).filter(|l| !l.is_empty()) {
+            let p = PathBuf::from(line);
+            return Some(if p.is_absolute() { p } else { real_git_dir.join(p) });
+        }
+    }
+    Some(real_git_dir)
+}
+
+fn load_ignore_level(dir: &Path) -> IgnoreLevel {
+    let git_meta = fs::metadata(dir.join(".git")).ok();
+    let has_git_dir_or_file = git_meta.as_ref().is_some_and(|m| m.is_dir() || m.is_file());
+    let has_jj = fs::symlink_metadata(dir.join(".jj")).is_ok();
+    let has_git = has_git_dir_or_file || has_jj;
+
+    let ignore = load_gitignore_file(dir, &dir.join(".ignore"));
+    let git_ignore = load_gitignore_file(dir, &dir.join(".gitignore"));
+    let git_exclude = if has_git_dir_or_file {
+        resolve_git_commondir(dir, git_meta.as_ref())
+            .map(|gd| load_gitignore_file(dir, &gd.join("info/exclude")))
+            .unwrap_or_else(Gitignore::empty)
+    } else {
+        Gitignore::empty()
+    };
+
+    IgnoreLevel {
+        has_git,
+        ignore,
+        git_ignore,
+        git_exclude,
+    }
+}
+
+/// Same ignore precedence as `cli/src/sync/scan.rs::walk` (`ignore` 0.4.34 with
+/// `require_git(true)`): `.ignore` > `.gitignore` (up to VCS root) >
+/// `.git/info/exclude` (at VCS root) > agent's global Git excludes (only when
+/// inside a Git/JJ repository).
+fn is_ignored(levels: &[IgnoreLevel], global_git: &Gitignore, path: &Path, is_dir: bool) -> bool {
+    let any_git = levels.iter().any(|l| l.has_git);
+    let mut m_ignore = Match::None;
+    let mut m_gi = Match::None;
+    let mut m_gi_exclude = Match::None;
+    let mut saw_git = false;
+
+    for level in levels.iter().rev() {
+        if m_ignore.is_none() {
+            m_ignore = level.ignore.matched(path, is_dir);
+        }
+        if any_git && !saw_git && m_gi.is_none() {
+            m_gi = level.git_ignore.matched(path, is_dir);
+        }
+        if any_git && !saw_git && m_gi_exclude.is_none() {
+            m_gi_exclude = level.git_exclude.matched(path, is_dir);
+        }
+        saw_git = saw_git || level.has_git;
+    }
+
+    let m_global = if any_git {
+        global_git.matched(path, is_dir)
+    } else {
+        Match::None
+    };
+
+    m_ignore.or(m_gi).or(m_gi_exclude).or(m_global).is_ignore()
+}
+
+enum CheckoutOutcome {
+    Dirty(DirtyCheckout),
+    Clean,
+    Aborted,
+}
+
+struct WalkState<'a> {
+    root: &'a Path,
+    state: &'a JournalState,
+    global_git: &'a Gitignore,
+    levels: Vec<IgnoreLevel>,
+    seen: HashSet<String>,
+    changed_paths: Vec<String>,
+    scanned_files: usize,
+    scanned_dirs: usize,
+    hash_budget: &'a mut u64,
+    cancelled: &'a AtomicBool,
+    deadline: Instant,
+    aborted: bool,
+}
+
+fn walk_dir(ws: &mut WalkState<'_>, current: &Path, depth: usize) {
+    if ws.aborted
+        || ws.scanned_files >= MAX_FOLDER_FILES
+        || ws.scanned_dirs >= MAX_FOLDER_DIRS
+        || depth >= MAX_WALK_DEPTH
+    {
+        return;
+    }
+    if deadline_exceeded(ws.cancelled, ws.deadline) {
+        ws.aborted = true;
+        return;
+    }
+    ws.scanned_dirs += 1;
+
+    let Ok(read) = fs::read_dir(current) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+    entries.sort();
+
+    for path in entries {
+        if ws.aborted || ws.scanned_files >= MAX_FOLDER_FILES {
+            return;
+        }
+        if deadline_exceeded(ws.cancelled, ws.deadline) {
+            ws.aborted = true;
+            return;
+        }
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if md.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = md.is_dir();
+        let is_file = md.is_file();
+        if !is_dir && !is_file {
+            continue;
+        }
+        let rel = relative(ws.root, &path);
+        if rel.is_empty() || !syncable(&rel) {
+            continue;
+        }
+        if is_ignored(&ws.levels, ws.global_git, &path, is_dir) {
+            continue;
+        }
+        if is_dir {
+            let level = load_ignore_level(&path);
+            ws.levels.push(level);
+            walk_dir(ws, &path, depth + 1);
+            ws.levels.pop();
             continue;
         }
         if path.to_str().is_none() {
             continue;
         }
-        let rel = relative(dir, path);
-        if rel.is_empty() || !syncable(&rel) {
-            continue;
-        }
-        scanned_files += 1;
-        if scanned_files > MAX_FOLDER_FILES {
-            break;
-        }
+        ws.scanned_files += 1;
 
-        if let Some(tracked) = state.files.get(&rel) {
-            seen.insert(rel.clone());
+        if let Some(tracked) = ws.state.files.get(&rel) {
+            ws.seen.insert(rel.clone());
             let size = md.len();
             let mtime_ns = md
                 .modified()
@@ -279,59 +749,139 @@ fn inspect_checkout(dir: &Path, work_dir: &Path, hash_budget: &mut u64) -> Optio
                 .map(|d| d.as_nanos() as i128)
                 .unwrap_or(0);
             if size != tracked.size {
-                changed_paths.push(rel);
-            } else if mtime_ns != tracked.mtime_ns && size <= *hash_budget {
-                *hash_budget -= size;
-                if let Ok(actual_sha) = stream_sha256(path) {
+                ws.changed_paths.push(rel);
+            } else if mtime_ns != tracked.mtime_ns && size <= *ws.hash_budget {
+                *ws.hash_budget -= size;
+                if let Ok(actual_sha) = stream_sha256(&path, size) {
                     if actual_sha != tracked.sha256 {
-                        changed_paths.push(rel);
+                        ws.changed_paths.push(rel);
                     }
                 }
             }
         } else {
-            changed_paths.push(rel);
+            ws.changed_paths.push(rel);
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_checkout(
+    dir: &Path,
+    work_dir: &Path,
+    agent_home: &Path,
+    global_excludes_path: &Path,
+    global_excludes_bytes: Option<&[u8]>,
+    hash_budget: &mut u64,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> CheckoutOutcome {
+    if deadline_exceeded(cancelled, deadline) {
+        return CheckoutOutcome::Aborted;
+    }
+    if is_sync_locked(dir) {
+        return CheckoutOutcome::Clean;
+    }
+    let state_path = dir.join(".fragment").join("state.json");
+    let Some(bytes) = read_regular_file_nonblocking(&state_path, MAX_STATE_BYTES, true) else {
+        return CheckoutOutcome::Clean;
+    };
+    let Ok(state) = serde_json::from_slice::<JournalState>(&bytes) else {
+        return CheckoutOutcome::Clean;
+    };
+    if state.schema_version != 3 || !valid_fragment_name(&state.name) {
+        return CheckoutOutcome::Clean;
+    }
+
+    // Load ignore files for every ancestor from filesystem root down to `dir`.
+    let mut ancestors: Vec<&Path> = dir.ancestors().collect();
+    ancestors.reverse();
+    let mut levels = Vec::with_capacity(ancestors.len());
+    let mut git_root: Option<&Path> = None;
+    for anc in ancestors {
+        if deadline_exceeded(cancelled, deadline) {
+            return CheckoutOutcome::Aborted;
+        }
+        let level = load_ignore_level(anc);
+        if level.has_git {
+            git_root = Some(anc);
+        }
+        levels.push(level);
+    }
+
+    let global_git = match global_excludes_bytes {
+        Some(bytes) => build_gitignore_from_bytes(git_root.unwrap_or(dir), global_excludes_path, bytes),
+        None => Gitignore::empty(),
+    };
+
+    let mut ws = WalkState {
+        root: dir,
+        state: &state,
+        global_git: &global_git,
+        levels,
+        seen: HashSet::new(),
+        changed_paths: Vec::new(),
+        scanned_files: 0,
+        scanned_dirs: 0,
+        hash_budget,
+        cancelled,
+        deadline,
+        aborted: false,
+    };
+    walk_dir(&mut ws, dir, 0);
+    if ws.aborted {
+        return CheckoutOutcome::Aborted;
     }
 
     // Check tracked files that were deleted locally (verify NotFound so a file
     // cap never produces false deletion warnings).
     for tracked_path in state.files.keys() {
-        if !syncable(tracked_path) || seen.contains(tracked_path) {
+        if deadline_exceeded(cancelled, deadline) {
+            return CheckoutOutcome::Aborted;
+        }
+        if !syncable(tracked_path) || ws.seen.contains(tracked_path) {
             continue;
         }
         let full = dir.join(tracked_path);
         if matches!(fs::symlink_metadata(full), Err(e) if e.kind() == ErrorKind::NotFound) {
-            changed_paths.push(tracked_path.clone());
+            ws.changed_paths.push(tracked_path.clone());
         }
     }
 
-    if changed_paths.is_empty() {
-        return None;
+    if ws.changed_paths.is_empty() {
+        return CheckoutOutcome::Clean;
     }
 
-    changed_paths.sort();
-    let changed = changed_paths.len();
-    let sample: Vec<String> = changed_paths
+    ws.changed_paths.sort();
+    let changed = ws.changed_paths.len();
+    let sample: Vec<String> = ws
+        .changed_paths
         .into_iter()
         .take(MAX_SAMPLES)
         .map(|p| sanitize_snippet(&p, MAX_SAMPLE_CHARS))
         .collect();
 
-    Some(DirtyCheckout {
+    CheckoutOutcome::Dirty(DirtyCheckout {
         path: dir.to_path_buf(),
-        display_path: format_display_path(dir, work_dir),
+        display_path: format_display_path(dir, work_dir, agent_home),
         fragment: state.name,
         changed,
         sample,
     })
 }
 
-fn stream_sha256(path: &Path) -> std::io::Result<String> {
-    let mut f = File::open(path)?;
+fn stream_sha256(path: &Path, expected_size: u64) -> std::io::Result<String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut reader = f.take(expected_size.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = f.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -340,9 +890,8 @@ fn stream_sha256(path: &Path) -> std::io::Result<String> {
     Ok(hex(&hasher.finalize()))
 }
 
-fn format_display_path(dir: &Path, work_dir: &Path) -> String {
-    let home = work_dir.join("home");
-    let raw = if let Ok(rel) = dir.strip_prefix(&home) {
+fn format_display_path(dir: &Path, work_dir: &Path, agent_home: &Path) -> String {
+    let raw = if let Ok(rel) = dir.strip_prefix(agent_home) {
         format!("~/{}", rel.to_string_lossy().replace('\\', "/"))
     } else if let Ok(rel) = dir.strip_prefix(work_dir) {
         format!("./{}", rel.to_string_lossy().replace('\\', "/"))
@@ -453,13 +1002,57 @@ pub fn told_unsynced(dirty: &[DirtyCheckout]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{CString, OsString};
+    use std::fs::File;
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn tmp_work(label: &str) -> PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("fragment-dirty-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(dir.join("home/brains")).unwrap();
         dir
+    }
+
+    fn scan(work: &Path) -> Vec<DirtyCheckout> {
+        scan_agent_work_bounded(work, &work.join("home"), SCAN_TIMEOUT).expect("test scan must finish before deadline")
+    }
+
+    fn mkfifo(path: &Path) {
+        let c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo({}) failed: {}", path.display(), std::io::Error::last_os_error());
+    }
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&Path>)]) -> Self {
+            let mut saved = Vec::with_capacity(vars.len());
+            for (k, v) in vars {
+                saved.push((*k, std::env::var_os(k)));
+                match v {
+                    Some(p) => std::env::set_var(k, p),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..).rev() {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
     }
 
     fn write_tracked(checkout: &Path, name: &str, files: &[(&str, &[u8])]) {
@@ -500,7 +1093,7 @@ mod tests {
         let work = tmp_work("clean");
         let brain = work.join("home/brains/exec-meta-brain");
         write_tracked(&brain, "exec-meta-brain--99br", &[("executive/wiki/commercial-summary.md", b"15% discount")]);
-        assert!(scan_agent_work(&work).is_empty());
+        assert!(scan(&work).is_empty());
         assert!(told_unsynced(&[]).is_empty());
         fs::remove_dir_all(&work).ok();
     }
@@ -520,7 +1113,7 @@ mod tests {
 
         // Modified file (different size)
         fs::write(brain.join("executive/wiki/commercial-summary.md"), b"22% discount signed off by Maya Lin").unwrap();
-        let found = scan_agent_work(&work);
+        let found = scan(&work);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].display_path, "~/brains/exec-meta-brain");
         assert_eq!(found[0].fragment, "exec-meta-brain--99br");
@@ -543,7 +1136,7 @@ mod tests {
         fs::write(brain.join(".DS_Store"), b"ignored").unwrap();
         fs::write(brain.join("executive/wiki/a.conflict-123.md"), b"ignored").unwrap();
 
-        let found = scan_agent_work(&work);
+        let found = scan(&work);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].changed, 3);
         fs::remove_dir_all(&work).ok();
@@ -560,11 +1153,11 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         v["files"]["a.md"]["mtime_ns"] = serde_json::json!(1);
         fs::write(&state_path, serde_json::to_vec(&v).unwrap()).unwrap();
-        assert!(scan_agent_work(&work).is_empty(), "same bytes with different mtime is clean");
+        assert!(scan(&work).is_empty(), "same bytes with different mtime is clean");
 
         // Rewrite different bytes of the exact same length -> dirty!
         fs::write(brain.join("a.md"), b"22% off").unwrap();
-        let found = scan_agent_work(&work);
+        let found = scan(&work);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].display_path, "./exec-meta-brain");
         assert_eq!(found[0].changed, 1);
@@ -582,10 +1175,10 @@ mod tests {
         let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(rc, 0);
 
-        assert!(scan_agent_work(&work).is_empty(), "actively watched folder is skipped");
+        assert!(scan(&work).is_empty(), "actively watched folder is skipped");
 
         drop(lock_file);
-        assert_eq!(scan_agent_work(&work).len(), 1, "once unlocked, dirty edit is surfaced");
+        assert_eq!(scan(&work).len(), 1, "once unlocked, dirty edit is surfaced");
         fs::remove_dir_all(&work).ok();
     }
 
@@ -601,11 +1194,11 @@ mod tests {
         fs::create_dir_all(app.join("dist")).unwrap();
         fs::write(app.join("dist/bundle.js"), b"build output").unwrap();
         fs::write(app.join("debug.log"), b"trace").unwrap();
-        assert!(scan_agent_work(&work).is_empty(), "gitignored artifacts at git root stay clean");
+        assert!(scan(&work).is_empty(), "gitignored artifacts at git root stay clean");
 
         // A publishable new page alongside those ignored artifacts IS caught!
         fs::write(app.join("wiki/new-page.md"), b"# New Page\n").unwrap();
-        let found = scan_agent_work(&work);
+        let found = scan(&work);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].changed, 1);
         assert_eq!(found[0].sample, vec!["wiki/new-page.md"]);
@@ -627,16 +1220,174 @@ mod tests {
         fs::write(brain.join("build/out.js"), b"generated").unwrap();
         fs::write(brain.join("scratch.tmp"), b"temp").unwrap();
         assert!(
-            scan_agent_work(&work).is_empty(),
+            scan(&work).is_empty(),
             "parent .gitignore exclusions must apply to nested checkouts"
         );
 
         // A publishable new page inside the nested checkout IS caught!
         fs::write(brain.join("wiki/runbook.md"), b"# Runbook\n").unwrap();
-        let found = scan_agent_work(&work);
+        let found = scan(&work);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].changed, 1);
         assert_eq!(found[0].sample, vec!["wiki/runbook.md"]);
+
+        fs::remove_dir_all(&work).ok();
+    }
+
+    #[test]
+    fn global_gitignore_resolves_against_agent_home_not_boot_home() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let boot_home = tmp_work("boot-home");
+        let work = tmp_work("agent-global");
+        let agent_home = work.join("home");
+
+        // Boot's home ignores `*.bootonly`, NOT `*.log`.
+        fs::create_dir_all(boot_home.join(".config/git")).unwrap();
+        fs::write(boot_home.join(".config/git/ignore"), b"*.bootonly\n").unwrap();
+        let _env = EnvGuard::set(&[
+            ("HOME", Some(&boot_home)),
+            ("XDG_CONFIG_HOME", Some(&boot_home.join(".config"))),
+            ("GIT_CONFIG_GLOBAL", Some(&boot_home.join(".gitconfig"))),
+        ]);
+
+        // Agent's home ignores `*.log` via default `~/.config/git/ignore`.
+        fs::create_dir_all(agent_home.join(".config/git")).unwrap();
+        fs::write(agent_home.join(".config/git/ignore"), b"*.log\n").unwrap();
+
+        // Git-backed brain checkout under the agent's home.
+        let brain = agent_home.join("brains/ops");
+        fs::create_dir_all(brain.join(".git")).unwrap();
+        write_tracked(&brain, "ops--12ab", &[("wiki/index.md", b"# Ops\n")]);
+
+        // `*.log` is excluded by the agent's global ignore -> stays clean even though boot's HOME lacks it.
+        fs::write(brain.join("debug.log"), b"trace line\n").unwrap();
+        assert!(
+            scan(&work).is_empty(),
+            "agent's ~/.config/git/ignore must exclude *.log in Git-backed checkouts"
+        );
+
+        // `*.bootonly` is only in boot's HOME, NOT the agent's -> must still be reported as unsynced!
+        fs::write(brain.join("note.bootonly"), b"unsynced\n").unwrap();
+        let found = scan(&work);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sample, vec!["note.bootonly"]);
+
+        // Clean up `note.bootonly` and verify a non-Git checkout does NOT apply global Git excludes
+        // (matching `fragment sync`'s `require_git(true)` behavior).
+        fs::remove_file(brain.join("note.bootonly")).unwrap();
+        let plain = agent_home.join("brains/plain-no-git");
+        write_tracked(&plain, "plain--34cd", &[("wiki/index.md", b"# Plain\n")]);
+        fs::write(plain.join("plain.log"), b"syncable outside git\n").unwrap();
+        let found = scan(&work);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].fragment, "plain--34cd");
+        assert_eq!(found[0].sample, vec!["plain.log"]);
+
+        fs::remove_dir_all(&work).ok();
+        fs::remove_dir_all(&boot_home).ok();
+    }
+
+    #[test]
+    fn agent_gitconfig_core_excludesfile_and_tilde_expansion() {
+        let work = tmp_work("agent-gitconfig");
+        let agent_home = work.join("home");
+
+        // 1. `<agent_home>/.config/git/config` sets core.excludesFile with `~/...`
+        fs::create_dir_all(agent_home.join(".config/git")).unwrap();
+        fs::write(
+            agent_home.join(".config/git/config"),
+            b"[core]\n\texcludesFile = \"~/custom ignores/xdg.ignore\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(agent_home.join("custom ignores")).unwrap();
+        fs::write(agent_home.join("custom ignores/xdg.ignore"), b"*.xdg\n").unwrap();
+
+        let brain = agent_home.join("brains/wiki");
+        fs::create_dir_all(brain.join(".git")).unwrap();
+        write_tracked(&brain, "wiki--56ef", &[("index.md", b"# Wiki\n")]);
+        fs::write(brain.join("scratch.xdg"), b"ignored by xdg config\n").unwrap();
+        assert!(scan(&work).is_empty(), "~/.config/git/config core.excludesFile must apply");
+
+        // 2. `<agent_home>/.gitconfig` takes precedence over `<agent_home>/.config/git/config`
+        fs::write(
+            agent_home.join(".gitconfig"),
+            b"[other]\n\texcludesFile = ~/wrong\n[Core]\n\texcludesfile = ~/.global-ignore # comment\n",
+        )
+        .unwrap();
+        fs::write(agent_home.join(".global-ignore"), b"*.glob\n").unwrap();
+        fs::write(brain.join("scratch.glob"), b"ignored by .gitconfig\n").unwrap();
+
+        // `.gitconfig` overrides `.config/git/config`, so `*.glob` is ignored while `scratch.xdg` is now dirty!
+        let found = scan(&work);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sample, vec!["scratch.xdg"]);
+
+        // 3. Repo `.gitignore` whitelist overrides global exclude.
+        fs::remove_file(brain.join("scratch.xdg")).unwrap();
+        fs::write(brain.join(".gitignore"), b"!keep.glob\n").unwrap();
+        fs::write(brain.join("keep.glob"), b"explicitly unignored\n").unwrap();
+        let found = scan(&work);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sample, vec!["keep.glob"]);
+
+        fs::remove_dir_all(&work).ok();
+    }
+
+    #[test]
+    fn fifo_ignore_and_gitconfig_files_never_stall_scan() {
+        let work = tmp_work("fifo-ignore");
+        let agent_home = work.join("home");
+        let brain = agent_home.join("brains/fifo-brain");
+        fs::create_dir_all(brain.join(".git/info")).unwrap();
+        fs::create_dir_all(agent_home.join(".config/git")).unwrap();
+        write_tracked(&brain, "fifo-brain--78ab", &[("wiki/index.md", b"# FIFO\n")]);
+
+        // Named pipes with NO writer at every ignore/config location:
+        mkfifo(&brain.join(".gitignore"));
+        mkfifo(&brain.join(".ignore"));
+        mkfifo(&brain.join(".git/info/exclude"));
+        mkfifo(&agent_home.join(".gitconfig"));
+        mkfifo(&agent_home.join(".config/git/ignore"));
+
+        fs::write(brain.join("wiki/edited.md"), b"new page\n").unwrap();
+
+        let started = Instant::now();
+        let found = scan_agent_work_bounded(&work, &agent_home, Duration::from_millis(500))
+            .expect("non-regular ignore FIFOs must be skipped promptly without timing out");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "scan with FIFO ignore files took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sample, vec!["wiki/edited.md"]);
+
+        fs::remove_dir_all(&work).ok();
+    }
+
+    #[test]
+    fn deadline_abandons_blocking_fifo_promptly() {
+        let work = tmp_work("fifo-deadline");
+        let stall_fifo = work.join("stall.fifo");
+        mkfifo(&stall_fifo);
+
+        let worker_fifo = stall_fifo.clone();
+        let started = Instant::now();
+        let res = run_with_deadline(Duration::from_millis(120), move |_cancelled, _deadline| {
+            // Blocking open on a FIFO with no writer simulates an uninterruptible metadata/open stall.
+            let _ = File::open(&worker_fifo);
+            42usize
+        });
+        let elapsed = started.elapsed();
+
+        // Unblock the worker thread cleanly by opening the write end now that the deadline fired.
+        let _unblock = OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&stall_fifo);
+
+        assert_eq!(res, None, "stalled scan must be abandoned at the deadline");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "deadline abandonment took too long: {elapsed:?}"
+        );
 
         fs::remove_dir_all(&work).ok();
     }
@@ -672,7 +1423,7 @@ mod tests {
         write_tracked(&long_dir, "long-brain--12ab", &[("a.md", b"v1")]);
         fs::write(long_dir.join("a.md"), b"v2 edited").unwrap();
 
-        let found = scan_agent_work(&work);
+        let found = scan(&work);
         assert_eq!(found.len(), 2);
 
         for item in &found {
