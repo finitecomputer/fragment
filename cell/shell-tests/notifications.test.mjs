@@ -432,4 +432,9 @@ test("openChangelog frames the changelog only where the browser has credentialle
   assert.deepEqual(opened(function () {}), [["tab", href]]);
   // no iframes at all (a page with no DOM): a tab
   assert.deepEqual(opened(undefined), [["tab", href]]);
+  // a frame of the same fragment open beside it (its app, signed in): one
+  // origin, so the changelog's page could reach into it: a tab, even here
+  const beside = [];
+  openChangelog(href, { iframe: With, beside: true, frame: (u) => beside.push(["frame", u]), tab: (u) => beside.push(["tab", u]) });
+  assert.deepEqual(beside, [["tab", href]]);
 });
