@@ -33,6 +33,7 @@ import {
   layoutPins,
   localCadence,
   localDayKey,
+  localTimeZoneId,
   localTimeZoneLabel,
   normalizeAppRuns,
   normalizeRoutineFires,
@@ -658,7 +659,8 @@ export function createSchedulesPage(page, h) {
       ev?.preventDefault?.();
       const raw = (askInput.value ?? "").trim();
       if (!raw) return;
-      const msg = `**About my schedules** (${rangeHeading()})\n${raw}`;
+      const tz = localTimeZoneId() || localTimeZoneLabel(nowFn());
+      const msg = `About my schedules (${rangeHeading()}, ${tz}):\n${raw}`;
       if (typeof h.askAgent === "function") {
         // S8: Preserve both drafts and clear Schedules input only after handoff succeeds.
         try {
