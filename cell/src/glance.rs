@@ -135,7 +135,7 @@ async fn logs(env: &Env, o: &crate::config::ObservabilityConfig, now: i64, day_s
 async fn kept(cache: &Cache, key: &str) -> Option<(i64, Read)> {
     let mut resp = match cache.get(key, true).await {
         Ok(found) => found?,
-        Err(e) => {
+        Err(_) => {
             console_error!("{}", serde_json::json!({ "event": "glance.cache-unread" }));
             return None;
         }
@@ -157,7 +157,7 @@ async fn keep(cache: &Cache, key: &str, at: i64, read: &Read) {
         resp.headers_mut().set("cache-control", &format!("max-age={}", core::LOGS_KEPT_MS / 1000))?;
         cache.put(key, resp).await
     };
-    if let Err(e) = kept.await {
+    if kept.await.is_err() {
         console_error!("{}", serde_json::json!({ "event": "glance.cache-unkept" }));
     }
 }

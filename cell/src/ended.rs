@@ -410,7 +410,7 @@ impl FragmentCell {
             async move { self.tell_index(&u.principal, &change).await }
         }))
         .await;
-        let (mut failed, mut first_error) = (0usize, None::<String>);
+        let (mut failed, mut first_error) = (0usize, None::<&'static str>);
         for (u, told) in due.iter().zip(told) {
             let key = vec![SqlStorageValue::Integer(u.incarnation), u.principal.as_str().into()];
             let done = match told {
@@ -422,7 +422,8 @@ impl FragmentCell {
                         Failure::Refused(m) => Failure::Refused(format!("{}: {m}", u.principal)),
                     };
                     failed += 1;
-                    first_error.get_or_insert_with(|| failure.message().to_string());
+                    // its kind, never its words: those its row keeps (FIN-1108)
+                    first_error.get_or_insert(if matches!(failure, Failure::Refused(_)) { "refused" } else { "transient" });
                     let update = "UPDATE ended_index SET attempts = ?, next_at = ? WHERE incarnation = ? AND principal = ?";
                     self.failed_part(u.incarnation, PART_LISTS, u.attempts, &failure, update, key).map(|_| ())
                 }

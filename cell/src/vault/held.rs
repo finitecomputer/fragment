@@ -486,8 +486,8 @@ impl VaultCell {
                 self.keep_held(provider, &list)?;
                 Ok(held::inactive("needs_reauthorization").to_string())
             }
-            Refreshed::Failed(_) => {
-                // the vendor's words, never (FIN-1108)
+            Refreshed::Failed(why) => {
+                // the vendor's words in its answer alone, never its log (FIN-1108)
                 console_error!("{}", json!({ "vault": "held-refresh", "provider": provider, "failed": true }));
                 match held::alive(&h, now) {
                     true if self.still(provider, &h)? => Ok(held::token_answer(&grant.access, &h, credential).to_string()),

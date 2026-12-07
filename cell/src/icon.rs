@@ -236,7 +236,7 @@ impl FragmentCell {
         drop(bytes);
         let drawing = answer["image"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).ok_or_else(|| failed("draw", "no image in its answer"))?;
         let images = |steps: Vec<Value>, format: &'static str, call: String, from: Vec<u8>| async move {
-            let out = js::images(self.env.as_ref(), &from, &steps, format).await.map_err(|e| failed(&call, e.message))?;
+            let out = js::images(self.env.as_ref(), &from, &steps, format).await.map_err(|e| failed(&call, &format!("{:?}", e.code)))?;
             self.icon_charge(key, op, &call, Usage::Images { count: 1 });
             Ok::<Vec<u8>, Flaw>(out)
         };
