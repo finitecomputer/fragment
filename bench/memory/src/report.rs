@@ -52,6 +52,11 @@ pub struct GraderInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamHeader {
     pub kind: String,
+    /// Unique identity generated once per brand-new evaluation run and persisted before any
+    /// case dispatches, so independent runs against the same seed produce distinct turn
+    /// dispatch IDs while `--resume` reuses the exact persisted identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub seed_id: String,
     pub world_hash: String,
     pub cases_hash: String,

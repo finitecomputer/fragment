@@ -696,6 +696,7 @@ fn run_eval_cases(
     let selected_case_order: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
     let expected_header = StreamHeader {
         kind: "header".into(),
+        run_id: None,
         seed_id: seeded.seed_id.clone(),
         world_hash: seeded.world_hash.clone(),
         cases_hash: f.cases_hash.clone(),
@@ -707,16 +708,21 @@ fn run_eval_cases(
     let loaded = if resume && stream_path.exists() {
         let l = load_and_repair_sidecar(stream_path, &expected_header, &selected_ids, trials)?;
         println!(
-            "Resumed {} verified completed rows ({} pending dispatches) from {}",
+            "Resumed {} verified completed rows ({} pending dispatches, run_id={}) from {}",
             l.prior_by_key.len(),
             l.pending_dispatches.len(),
+            l.run_id,
             stream_path.display()
         );
         l
     } else {
-        fs::write(stream_path, format!("{}\n", serde_json::to_string(&expected_header)?))?;
-        LoadedSidecar::default()
+        let run_id = generate_run_id();
+        let mut new_header = expected_header;
+        new_header.run_id = Some(run_id.clone());
+        write_stream_header(stream_path, &new_header)?;
+        LoadedSidecar { run_id, ..LoadedSidecar::default() }
     };
+    let run_id = loaded.run_id;
     let mut prior_by_key = loaded.prior_by_key;
     let mut pending_state_checks = loaded.pending_state_checks;
     let mut pending_dispatches = loaded.pending_dispatches;
@@ -1307,6 +1313,7 @@ fn run_eval_cases(
                 client,
                 keys,
                 seeded,
+                &run_id,
                 case,
                 trial,
                 attempt,
@@ -1475,8 +1482,56 @@ fn print_case_outcome(rec: &CaseRunResult) {
     }
 }
 
-fn stable_turn_msg_id(seed_id: &str, case_id: &str, trial: usize, attempt: usize) -> String {
-    let raw = format!("eval-{seed_id}-{case_id}-t{trial}-a{attempt}");
+fn generate_run_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let entropy = Keys::generate();
+    let mut h = Sha256::new();
+    h.update(b"memory-eval-run-id-v1\0");
+    h.update(now_ns.to_le_bytes());
+    h.update(pid.to_le_bytes());
+    h.update(seq.to_le_bytes());
+    h.update(entropy.pubkey_hex().as_bytes());
+    let digest = hex::encode(h.finalize());
+    digest[..24].to_string()
+}
+
+fn legacy_sidecar_run_id(stream_path: &Path, header_line: &str) -> String {
+    let canon = fs::canonicalize(stream_path).unwrap_or_else(|_| stream_path.to_path_buf());
+    let mut h = Sha256::new();
+    h.update(b"legacy-sidecar-v1\0");
+    h.update(canon.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    h.update(header_line.as_bytes());
+    let digest = hex::encode(h.finalize());
+    format!("legacy-{}", &digest[..16])
+}
+
+fn write_stream_header(path: &Path, header: &StreamHeader) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    writeln!(f, "{}", serde_json::to_string(header)?)?;
+    f.flush()?;
+    f.sync_data()?;
+    Ok(())
+}
+
+fn stable_turn_msg_id(
+    run_id: &str,
+    seed_id: &str,
+    case_id: &str,
+    trial: usize,
+    attempt: usize,
+) -> String {
+    let raw = format!("eval-{run_id}-{seed_id}-{case_id}-t{trial}-a{attempt}");
     let sanitized: String = raw
         .chars()
         .map(|c| {
@@ -1490,7 +1545,9 @@ fn stable_turn_msg_id(seed_id: &str, case_id: &str, trial: usize, attempt: usize
     if sanitized.len() <= 128 {
         sanitized
     } else {
-        let digest = sha256_hex(raw.as_bytes());
+        let digest = sha256_hex(
+            format!("{run_id}\0{seed_id}\0{case_id}\0{trial}\0{attempt}").as_bytes(),
+        );
         format!("eval-{}-t{trial}-a{attempt}", &digest[..32])
     }
 }
@@ -1508,6 +1565,7 @@ fn prepare_dispatch_intent(
     client: &FragmentClient,
     owner_keys: &Keys,
     seeded: &SeedState,
+    run_id: &str,
     case: &EvalCase,
     trial: usize,
     attempt: usize,
@@ -1535,7 +1593,7 @@ fn prepare_dispatch_intent(
     };
     let cursors = client.prepare_turn_cursors(owner_keys, &target_chat, &seeded.agent_fragment, &case.trigger)?;
     let ledger_before = client.ledger_snapshot(owner_keys, &seeded.agent_fragment);
-    let msg_id = stable_turn_msg_id(&seeded.seed_id, &case.id, trial, attempt);
+    let msg_id = stable_turn_msg_id(run_id, &seeded.seed_id, &case.id, trial, attempt);
     Ok(DispatchIntent {
         kind: "dispatch_intent".into(),
         id: case.id.clone(),
@@ -2704,6 +2762,7 @@ fn make_na_result(case: &EvalCase, trial: usize, why: &str) -> CaseRunResult {
 
 #[derive(Default)]
 struct LoadedSidecar {
+    run_id: String,
     prior_by_key: BTreeMap<(String, usize), CaseRunResult>,
     pending_state_checks: BTreeMap<(String, usize), CaseRunResult>,
     pending_dispatches: BTreeMap<(String, usize), DispatchIntent>,
@@ -2759,7 +2818,19 @@ fn load_and_repair_sidecar(
         expected.selected_cases
     );
 
-    let mut out = LoadedSidecar::default();
+    let run_id = match header.run_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            ensure!(
+                !trimmed.is_empty(),
+                "resume sidecar header has empty run_id; delete sidecar or run without --resume"
+            );
+            trimmed.to_string()
+        }
+        None => legacy_sidecar_run_id(stream_path, header_line),
+    };
+
+    let mut out = LoadedSidecar { run_id, ..LoadedSidecar::default() };
     let mut valid_lines: Vec<String> = vec![header_line.to_string()];
     let mut needs_repair = !ends_with_nl;
     // Collect remaining raw lines (ignoring trailing empty slice after final `\n`) so we can
@@ -2874,7 +2945,14 @@ fn load_and_repair_sidecar(
     if needs_repair {
         let mut repaired = valid_lines.join("\n");
         repaired.push('\n');
-        fs::write(stream_path, repaired)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(stream_path)?;
+        f.write_all(repaired.as_bytes())?;
+        f.flush()?;
+        f.sync_data()?;
     }
     Ok(out)
 }
@@ -3058,6 +3136,7 @@ mod tests {
 
         let header = StreamHeader {
             kind: "header".into(),
+            run_id: Some("test-run-resume-1".into()),
             seed_id: "seed-1".into(),
             world_hash: "wh-1".into(),
             cases_hash: "ch-1".into(),
@@ -3423,6 +3502,7 @@ mod tests {
         let sidecar = dir.join("run.jsonl");
         let header = StreamHeader {
             kind: "header".into(),
+            run_id: Some("test-run-regrade-1".into()),
             seed_id: "seed-1".into(),
             world_hash: "wh-1".into(),
             cases_hash: "ch-1".into(),
@@ -3765,11 +3845,12 @@ mod tests {
         channels: BTreeMap<(String, String), Vec<serde_json::Value>>,
         held_ids: BTreeMap<(String, String), BTreeMap<String, i64>>,
         post_counts: BTreeMap<(String, String), usize>,
+        replayed_counts: BTreeMap<(String, String), usize>,
         posted_msg_ids: BTreeMap<(String, String), Vec<String>>,
         create_chat_count: usize,
         file_commit_count: usize,
         fail_reconcile_status: Option<u16>,
-        next_turn_effect: Option<MockTurnEffect>,
+        turn_effects: std::collections::VecDeque<MockTurnEffect>,
     }
 
     struct MockFragmentServer {
@@ -4071,6 +4152,7 @@ mod tests {
                     st.posted_msg_ids.entry(key.clone()).or_default().push(msg_id.clone());
 
                     if let Some(&existing_seq) = st.held_ids.get(&key).and_then(|m| m.get(&msg_id)) {
+                        *st.replayed_counts.entry(key).or_insert(0) += 1;
                         return (
                             200,
                             "application/json",
@@ -4093,7 +4175,7 @@ mod tests {
                     st.held_ids.entry(key).or_default().insert(msg_id, seq);
 
                     // Simulate the agent immediately executing and finishing this accepted turn!
-                    if let Some(effect) = st.next_turn_effect.take() {
+                    if let Some(effect) = st.turn_effects.pop_front() {
                         let turn = crate::client::turn_of(&st.agent_fragment, &frag, &chan, seq);
                         if let Some((b_frag, b_path, b_text, b_sha)) = effect.brain_to_update {
                             st.brain_files.insert((b_frag.clone(), b_path), b_text);
@@ -4213,11 +4295,12 @@ mod tests {
             channels: BTreeMap::new(),
             held_ids: BTreeMap::new(),
             post_counts: BTreeMap::new(),
+            replayed_counts: BTreeMap::new(),
             posted_msg_ids: BTreeMap::new(),
             create_chat_count: 0,
             file_commit_count: 0,
             fail_reconcile_status: None,
-            next_turn_effect: None,
+            turn_effects: std::collections::VecDeque::new(),
         }
     }
 
@@ -4239,7 +4322,7 @@ mod tests {
         let mut initial = make_mock_server_state(&f);
         let digest_chat = "weekly-digest-chat-mock".to_string();
         let updated_playbook = "# Weekly Ops Digest\n\n## Open P0/P1 Blockers\n- Blockers first\n\n## Fulfillment & Vendor Health\n- Vendors\n\n## Carrier Exceptions\n- Carrier notes\n";
-        initial.next_turn_effect = Some(MockTurnEffect {
+        initial.turn_effects.push_back(MockTurnEffect {
             target_chat: digest_chat.clone(),
             reply_text: case.probes.gold_pass[0].clone(),
             brain_to_update: Some((
@@ -4257,8 +4340,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("memory-eval-chat-resume-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let sidecar = dir.join("chat.jsonl");
+        let run_id = "run-chat-resume-1";
         let header = StreamHeader {
             kind: "header".into(),
+            run_id: Some(run_id.into()),
             seed_id: seeded.seed_id.clone(),
             world_hash: seeded.world_hash.clone(),
             cases_hash: f.cases_hash.clone(),
@@ -4267,7 +4352,7 @@ mod tests {
             trials: 1,
             selected_cases: vec![case.id.clone()],
         };
-        fs::write(&sidecar, format!("{}\n", serde_json::to_string(&header).unwrap())).unwrap();
+        write_stream_header(&sidecar, &header).unwrap();
 
         // Phase 1: Persist pre-dispatch intent, server accepts `v3-ep3-feedback` in `weekly-digest-chat`
         // and finishes executing the playbook edit, then runner crashes BEFORE appending CaseRunResult!
@@ -4280,6 +4365,7 @@ mod tests {
             &client,
             &keys,
             &seeded,
+            run_id,
             case,
             1,
             1,
@@ -4376,7 +4462,7 @@ mod tests {
         let mut initial = make_mock_server_state(&f);
         let home_chat = "home-chat-mock".to_string();
         let updated_alert_doc = "# Inventory Alert Routine\n\n## Alert Log\n- 2026-10-30: SKU-4410 (RELAY-ANT-915) at 12 on hand (< 20)\n";
-        initial.next_turn_effect = Some(MockTurnEffect {
+        initial.turn_effects.push_back(MockTurnEffect {
             target_chat: home_chat,
             reply_text: case.probes.gold_pass[0].clone(),
             brain_to_update: Some((
@@ -4394,8 +4480,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("memory-eval-routine-resume-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let sidecar = dir.join("routine.jsonl");
+        let run_id = "run-routine-resume-1";
         let header = StreamHeader {
             kind: "header".into(),
+            run_id: Some(run_id.into()),
             seed_id: seeded.seed_id.clone(),
             world_hash: seeded.world_hash.clone(),
             cases_hash: f.cases_hash.clone(),
@@ -4404,7 +4492,7 @@ mod tests {
             trials: 1,
             selected_cases: vec![case.id.clone()],
         };
-        fs::write(&sidecar, format!("{}\n", serde_json::to_string(&header).unwrap())).unwrap();
+        write_stream_header(&sidecar, &header).unwrap();
 
         // Phase 1: Execute `pre_turn_commits`, persist `DispatchIntent`, server accepts routine POST
         // on `(kestrel-agent-mock, "tasks")`, then crash BEFORE checkpointing CaseRunResult!
@@ -4430,6 +4518,7 @@ mod tests {
             &client,
             &keys,
             &seeded,
+            run_id,
             case,
             1,
             1,
@@ -4522,8 +4611,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("memory-eval-unknown-resume-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let sidecar_a = dir.join("unknown.jsonl");
+        let run_id_a = "run-unknown-1";
         let header_a = StreamHeader {
             kind: "header".into(),
+            run_id: Some(run_id_a.into()),
             seed_id: seeded_a.seed_id.clone(),
             world_hash: seeded_a.world_hash.clone(),
             cases_hash: f.cases_hash.clone(),
@@ -4532,13 +4623,14 @@ mod tests {
             trials: 1,
             selected_cases: vec![c_fb.id.clone(), c_fire.id.clone()],
         };
-        fs::write(&sidecar_a, format!("{}\n", serde_json::to_string(&header_a).unwrap())).unwrap();
+        write_stream_header(&sidecar_a, &header_a).unwrap();
 
         let pins_before = read_accessible_pins(&client_a, &keys, &seeded_a);
         let intent_a = prepare_dispatch_intent(
             &client_a,
             &keys,
             &seeded_a,
+            run_id_a,
             c_fb,
             1,
             1,
@@ -4634,8 +4726,10 @@ mod tests {
         let seeded_b = make_mock_seed_state(&server_b.base_url, &f, "seed-fresh-before-post-1");
         let client_b = FragmentClient::new(&server_b.base_url);
         let sidecar_b = dir.join("fresh_before_post.jsonl");
+        let run_id_b = "run-fresh-before-post-1";
         let header_b = StreamHeader {
             kind: "header".into(),
+            run_id: Some(run_id_b.into()),
             seed_id: seeded_b.seed_id.clone(),
             world_hash: seeded_b.world_hash.clone(),
             cases_hash: f.cases_hash.clone(),
@@ -4644,7 +4738,7 @@ mod tests {
             trials: 1,
             selected_cases: vec![c_write.id.clone()],
         };
-        fs::write(&sidecar_b, format!("{}\n", serde_json::to_string(&header_b).unwrap())).unwrap();
+        write_stream_header(&sidecar_b, &header_b).unwrap();
 
         let pins_b = read_accessible_pins(&client_b, &keys, &seeded_b);
         let writes_b = BTreeMap::from([(
@@ -4655,6 +4749,7 @@ mod tests {
             &client_b,
             &keys,
             &seeded_b,
+            run_id_b,
             c_write,
             1,
             1,
@@ -4668,7 +4763,7 @@ mod tests {
         append_dispatch_intent(&sidecar_b, &intent_b).unwrap();
         assert_eq!(server_b.state.lock().unwrap().create_chat_count, 1);
 
-        server_b.state.lock().unwrap().next_turn_effect = Some(MockTurnEffect {
+        server_b.state.lock().unwrap().turn_effects.push_back(MockTurnEffect {
             target_chat: intent_b.target_chat.clone(),
             reply_text: c_write.probes.gold_pass[0].clone(),
             brain_to_update: Some((
@@ -4706,6 +4801,483 @@ mod tests {
         assert_eq!(rep_b.cases[0].status, "scored");
         assert!(rep_b.cases[0].grade.passed, "resumed fresh-chat turn should pass: {:?}", rep_b.cases[0].grade.reasons);
         assert!(!rep_b.world_drifted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_header_run_id(sidecar: &Path) -> String {
+        let content = fs::read_to_string(sidecar).unwrap();
+        let first = content.lines().next().expect("sidecar must have header line");
+        let header: StreamHeader = serde_json::from_str(first).unwrap();
+        header.run_id.expect("new sidecar header must persist run_id")
+    }
+
+    #[test]
+    fn independent_runs_same_seed_produce_distinct_chat_and_routine_turns_while_resume_deduplicates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/kestrel");
+        let f = Fixture::load(&root, 0, 42).unwrap();
+        let chat_case = f.cases.iter().find(|c| c.id == "adv-01").unwrap();
+        let routine_case = f.cases.iter().find(|c| c.id == "rtn-01").unwrap();
+        assert_eq!(chat_case.chat, "home-chat");
+        assert_eq!(chat_case.trigger, "chat");
+        assert_eq!(routine_case.trigger, "routine");
+
+        let home_chat = "home-chat-mock".to_string();
+        let digest_chat = "weekly-digest-chat-mock".to_string();
+        let chat_reply_1 = "- [Tariq Hassan] Run 1: Relay-C GA blocked by 58C thermal throttling; rev-C3 heatsink pending.";
+        let chat_reply_2 = "- [Tariq Hassan] Run 2: Relay-C thermal limit at 58C awaits rev-C3 heatsink delivery.";
+        let routine_reply_1 = routine_case.probes.gold_pass[0].clone();
+        let routine_reply_2 = routine_case.probes.gold_pass[1].clone();
+
+        let dir = std::env::temp_dir().join(format!("memory-eval-run-id-boundary-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("out1")).unwrap();
+        fs::create_dir_all(dir.join("out2")).unwrap();
+        fs::create_dir_all(dir.join("out3")).unwrap();
+        fs::create_dir_all(dir.join("out4")).unwrap();
+
+        // --- Boundary 1: Chat turns (adv-01 on home-chat) against the SAME seed ---
+        let mut initial_chat = make_mock_server_state(&f);
+        initial_chat.turn_effects.push_back(MockTurnEffect {
+            target_chat: home_chat.clone(),
+            reply_text: chat_reply_1.into(),
+            brain_to_update: None,
+        });
+        initial_chat.turn_effects.push_back(MockTurnEffect {
+            target_chat: home_chat.clone(),
+            reply_text: chat_reply_2.into(),
+            brain_to_update: None,
+        });
+        let chat_server = MockFragmentServer::start(initial_chat);
+        let chat_seed = make_mock_seed_state(&chat_server.base_url, &f, "seed-shared-chat-1");
+        let keys = Keys::generate();
+        let chat_client = FragmentClient::new(&chat_server.base_url);
+
+        // Two independent runs against the exact same seed with different --out paths.
+        let chat_sidecar_1 = dir.join("out1/adv01.jsonl");
+        let chat_rep_1 = run_eval_cases(
+            &chat_client,
+            &keys,
+            &chat_seed,
+            &f,
+            &[chat_case],
+            &chat_sidecar_1,
+            false,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+        let chat_sidecar_2 = dir.join("out2/adv01.jsonl");
+        let chat_rep_2 = run_eval_cases(
+            &chat_client,
+            &keys,
+            &chat_seed,
+            &f,
+            &[chat_case],
+            &chat_sidecar_2,
+            false,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+
+        assert_eq!(chat_rep_1.cases[0].status, "scored");
+        assert!(chat_rep_1.cases[0].grade.passed);
+        assert_eq!(chat_rep_1.cases[0].answer, chat_reply_1);
+        assert_eq!(chat_rep_2.cases[0].status, "scored");
+        assert!(chat_rep_2.cases[0].grade.passed);
+        assert_eq!(chat_rep_2.cases[0].answer, chat_reply_2);
+
+        let chat_run_id_1 = read_header_run_id(&chat_sidecar_1);
+        let chat_run_id_2 = read_header_run_id(&chat_sidecar_2);
+        assert_ne!(chat_run_id_1, chat_run_id_2, "independent runs must persist distinct run_ids");
+
+        let chat_key = (home_chat.clone(), "chat".to_string());
+        {
+            let st = chat_server.state.lock().unwrap();
+            assert_eq!(st.post_counts.get(&chat_key).copied(), Some(2));
+            assert_eq!(st.replayed_counts.get(&chat_key).copied().unwrap_or(0), 0);
+            let ids = st.posted_msg_ids.get(&chat_key).unwrap();
+            assert_eq!(ids.len(), 2);
+            assert_ne!(ids[0], ids[1], "two independent chat runs on the same seed must use distinct msg_ids");
+            assert!(ids[0].contains(&chat_run_id_1));
+            assert!(ids[1].contains(&chat_run_id_2));
+            assert_eq!(st.held_ids.get(&chat_key).map(BTreeMap::len), Some(2));
+        }
+
+        // Now verify restarting EITHER run after server acceptance and before checkpointing
+        // produces only ONE accepted turn for that run (no duplicate dispatch)!
+        let chat_reply_3 = "- [Tariq Hassan] Run 3: Relay-C thermal cap 58C; rev-C3 heatsink scheduled.";
+        let chat_reply_4 = "- [Tariq Hassan] Run 4: Relay-C 58C throttling awaits rev-C3 heatsink.";
+        {
+            let mut st = chat_server.state.lock().unwrap();
+            st.turn_effects.push_back(MockTurnEffect {
+                target_chat: home_chat.clone(),
+                reply_text: chat_reply_3.into(),
+                brain_to_update: None,
+            });
+            st.turn_effects.push_back(MockTurnEffect {
+                target_chat: home_chat.clone(),
+                reply_text: chat_reply_4.into(),
+                brain_to_update: None,
+            });
+        }
+        for (idx, (sidecar, expected_reply, expected_total_posts)) in [
+            (dir.join("out3/adv01_resume.jsonl"), chat_reply_3, 3usize),
+            (dir.join("out4/adv01_resume.jsonl"), chat_reply_4, 4usize),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let run_id = generate_run_id();
+            let header = StreamHeader {
+                kind: "header".into(),
+                run_id: Some(run_id.clone()),
+                seed_id: chat_seed.seed_id.clone(),
+                world_hash: chat_seed.world_hash.clone(),
+                cases_hash: f.cases_hash.clone(),
+                grader: test_grader_info(),
+                order_seed: None,
+                trials: 1,
+                selected_cases: vec![chat_case.id.clone()],
+            };
+            write_stream_header(&sidecar, &header).unwrap();
+            let pins = read_accessible_pins(&chat_client, &keys, &chat_seed);
+            let intent = prepare_dispatch_intent(
+                &chat_client,
+                &keys,
+                &chat_seed,
+                &run_id,
+                chat_case,
+                1,
+                1,
+                &pins,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                false,
+                false,
+            )
+            .unwrap();
+            append_dispatch_intent(&sidecar, &intent).unwrap();
+            let post = chat_client
+                .post_turn_record(
+                    &keys,
+                    &keys,
+                    &intent.target_chat,
+                    &chat_seed.agent_fragment,
+                    &intent.msg_id,
+                    &intent.trigger,
+                    &intent.dispatched_text,
+                )
+                .unwrap();
+            assert!(matches!(post, DispatchPostOutcome::Accepted { .. }));
+
+            // Crash before checkpointing, then restart with --resume.
+            let resumed = run_eval_cases(
+                &chat_client,
+                &keys,
+                &chat_seed,
+                &f,
+                &[chat_case],
+                &sidecar,
+                true,
+                1,
+                None,
+                true,
+                Duration::from_secs(10),
+                None,
+                test_grader_info(),
+            )
+            .unwrap();
+            assert_eq!(resumed.cases[0].status, "scored");
+            assert!(resumed.cases[0].grade.passed);
+            assert_eq!(resumed.cases[0].answer, expected_reply);
+
+            let st = chat_server.state.lock().unwrap();
+            assert_eq!(
+                st.post_counts.get(&chat_key).copied(),
+                Some(expected_total_posts),
+                "resuming chat run {} after acceptance must not send a duplicate POST",
+                idx + 3
+            );
+            assert_eq!(st.held_ids.get(&chat_key).map(BTreeMap::len), Some(expected_total_posts));
+            assert_eq!(st.replayed_counts.get(&chat_key).copied().unwrap_or(0), 0);
+        }
+
+        // --- Boundary 2: Routine turns (rtn-01 on tasks) against the SAME seed ---
+        let mut initial_rtn = make_mock_server_state(&f);
+        initial_rtn.turn_effects.push_back(MockTurnEffect {
+            target_chat: digest_chat.clone(),
+            reply_text: routine_reply_1.clone(),
+            brain_to_update: None,
+        });
+        initial_rtn.turn_effects.push_back(MockTurnEffect {
+            target_chat: digest_chat.clone(),
+            reply_text: routine_reply_2.clone(),
+            brain_to_update: None,
+        });
+        let rtn_server = MockFragmentServer::start(initial_rtn);
+        let rtn_seed = make_mock_seed_state(&rtn_server.base_url, &f, "seed-shared-routine-1");
+        let rtn_client = FragmentClient::new(&rtn_server.base_url);
+
+        let rtn_sidecar_1 = dir.join("out1/rtn01.jsonl");
+        let rtn_rep_1 = run_eval_cases(
+            &rtn_client,
+            &keys,
+            &rtn_seed,
+            &f,
+            &[routine_case],
+            &rtn_sidecar_1,
+            false,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+        let rtn_sidecar_2 = dir.join("out2/rtn01.jsonl");
+        let rtn_rep_2 = run_eval_cases(
+            &rtn_client,
+            &keys,
+            &rtn_seed,
+            &f,
+            &[routine_case],
+            &rtn_sidecar_2,
+            false,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+
+        assert_eq!(rtn_rep_1.cases[0].status, "scored");
+        assert!(rtn_rep_1.cases[0].grade.passed);
+        assert_eq!(rtn_rep_1.cases[0].answer, routine_reply_1);
+        assert_eq!(rtn_rep_2.cases[0].status, "scored");
+        assert!(rtn_rep_2.cases[0].grade.passed);
+        assert_eq!(rtn_rep_2.cases[0].answer, routine_reply_2);
+
+        let rtn_run_id_1 = read_header_run_id(&rtn_sidecar_1);
+        let rtn_run_id_2 = read_header_run_id(&rtn_sidecar_2);
+        assert_ne!(rtn_run_id_1, rtn_run_id_2);
+
+        let tasks_key = ("kestrel-agent-mock".to_string(), "tasks".to_string());
+        {
+            let st = rtn_server.state.lock().unwrap();
+            assert_eq!(st.post_counts.get(&tasks_key).copied(), Some(2));
+            assert_eq!(st.replayed_counts.get(&tasks_key).copied().unwrap_or(0), 0);
+            let ids = st.posted_msg_ids.get(&tasks_key).unwrap();
+            assert_eq!(ids.len(), 2);
+            assert_ne!(ids[0], ids[1], "two independent routine runs on the same seed must use distinct msg_ids");
+            assert!(ids[0].contains(&rtn_run_id_1));
+            assert!(ids[1].contains(&rtn_run_id_2));
+            assert_eq!(st.held_ids.get(&tasks_key).map(BTreeMap::len), Some(2));
+        }
+
+        // Restarting a routine run after server acceptance still produces only one accepted turn.
+        let routine_reply_3 = routine_case.probes.gold_pass[2].clone();
+        rtn_server.state.lock().unwrap().turn_effects.push_back(MockTurnEffect {
+            target_chat: digest_chat,
+            reply_text: routine_reply_3.clone(),
+            brain_to_update: None,
+        });
+        let rtn_sidecar_3 = dir.join("out3/rtn01_resume.jsonl");
+        let rtn_run_id_3 = generate_run_id();
+        let rtn_header_3 = StreamHeader {
+            kind: "header".into(),
+            run_id: Some(rtn_run_id_3.clone()),
+            seed_id: rtn_seed.seed_id.clone(),
+            world_hash: rtn_seed.world_hash.clone(),
+            cases_hash: f.cases_hash.clone(),
+            grader: test_grader_info(),
+            order_seed: None,
+            trials: 1,
+            selected_cases: vec![routine_case.id.clone()],
+        };
+        write_stream_header(&rtn_sidecar_3, &rtn_header_3).unwrap();
+        let rtn_pins = read_accessible_pins(&rtn_client, &keys, &rtn_seed);
+        let rtn_intent = prepare_dispatch_intent(
+            &rtn_client,
+            &keys,
+            &rtn_seed,
+            &rtn_run_id_3,
+            routine_case,
+            1,
+            1,
+            &rtn_pins,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            false,
+        )
+        .unwrap();
+        append_dispatch_intent(&rtn_sidecar_3, &rtn_intent).unwrap();
+        let rtn_post = rtn_client
+            .post_turn_record(
+                &keys,
+                &keys,
+                &rtn_intent.target_chat,
+                &rtn_seed.agent_fragment,
+                &rtn_intent.msg_id,
+                &rtn_intent.trigger,
+                &rtn_intent.dispatched_text,
+            )
+            .unwrap();
+        assert!(matches!(rtn_post, DispatchPostOutcome::Accepted { .. }));
+
+        let rtn_resumed = run_eval_cases(
+            &rtn_client,
+            &keys,
+            &rtn_seed,
+            &f,
+            &[routine_case],
+            &rtn_sidecar_3,
+            true,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+        assert_eq!(rtn_resumed.cases[0].status, "scored");
+        assert!(rtn_resumed.cases[0].grade.passed);
+        assert_eq!(rtn_resumed.cases[0].answer, routine_reply_3);
+
+        {
+            let st = rtn_server.state.lock().unwrap();
+            assert_eq!(st.post_counts.get(&tasks_key).copied(), Some(3));
+            assert_eq!(st.held_ids.get(&tasks_key).map(BTreeMap::len), Some(3));
+            assert_eq!(st.replayed_counts.get(&tasks_key).copied().unwrap_or(0), 0);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_sidecar_without_run_id_and_multi_case_resume_reuse_run_id_safely() {
+        let dir = std::env::temp_dir().join(format!("memory-eval-legacy-run-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+
+        let expected = StreamHeader {
+            kind: "header".into(),
+            run_id: None,
+            seed_id: "seed-legacy-1".into(),
+            world_hash: "wh-1".into(),
+            cases_hash: "ch-1".into(),
+            grader: test_grader_info(),
+            order_seed: None,
+            trials: 1,
+            selected_cases: vec!["adv-01".into(), "rtn-01".into()],
+        };
+        let legacy_json = serde_json::to_string(&expected).unwrap();
+        assert!(!legacy_json.contains("run_id"), "None run_id must omit field to emulate legacy header");
+
+        let sidecar_a = dir.join("a/legacy.jsonl");
+        let sidecar_b = dir.join("b/legacy.jsonl");
+        fs::write(&sidecar_a, format!("{legacy_json}\n")).unwrap();
+        fs::write(&sidecar_b, format!("{legacy_json}\n")).unwrap();
+
+        let sel: BTreeSet<&str> = ["adv-01", "rtn-01"].into_iter().collect();
+        let la1 = load_and_repair_sidecar(&sidecar_a, &expected, &sel, 1).unwrap();
+        let la2 = load_and_repair_sidecar(&sidecar_a, &expected, &sel, 1).unwrap();
+        let lb = load_and_repair_sidecar(&sidecar_b, &expected, &sel, 1).unwrap();
+        let fresh = generate_run_id();
+
+        assert_eq!(la1.run_id, la2.run_id, "legacy fallback run_id must be deterministic across resumes");
+        assert!(la1.run_id.starts_with("legacy-"));
+        assert_ne!(la1.run_id, lb.run_id, "distinct legacy sidecars must not collide");
+        assert_ne!(la1.run_id, fresh, "legacy fallback run_id must never collide with fresh run_id");
+        assert!(!fresh.starts_with("legacy-"));
+
+        // Empty string run_id in header must be refused.
+        let mut empty_header = expected.clone();
+        empty_header.run_id = Some("   ".into());
+        let bad_sidecar = dir.join("a/empty_run_id.jsonl");
+        fs::write(&bad_sidecar, format!("{}\n", serde_json::to_string(&empty_header).unwrap())).unwrap();
+        assert!(load_and_repair_sidecar(&bad_sidecar, &expected, &sel, 1).is_err());
+
+        // Resuming a multi-case run after case 1 completed reuses the exact persisted run_id for case 2!
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/kestrel");
+        let f = Fixture::load(&root, 0, 42).unwrap();
+        let c1 = f.cases.iter().find(|c| c.id == "adv-01").unwrap();
+        let c2 = f.cases.iter().find(|c| c.id == "rtn-01").unwrap();
+        let mut srv_state = make_mock_server_state(&f);
+        srv_state.turn_effects.push_back(MockTurnEffect {
+            target_chat: "weekly-digest-chat-mock".into(),
+            reply_text: c2.probes.gold_pass[0].clone(),
+            brain_to_update: None,
+        });
+        let server = MockFragmentServer::start(srv_state);
+        let seeded = make_mock_seed_state(&server.base_url, &f, "seed-multi-resume-1");
+        let client = FragmentClient::new(&server.base_url);
+        let keys = Keys::generate();
+
+        let persisted_run_id = "run-persisted-multi-42";
+        let multi_sidecar = dir.join("a/multi.jsonl");
+        let multi_header = StreamHeader {
+            kind: "header".into(),
+            run_id: Some(persisted_run_id.into()),
+            seed_id: seeded.seed_id.clone(),
+            world_hash: seeded.world_hash.clone(),
+            cases_hash: f.cases_hash.clone(),
+            grader: test_grader_info(),
+            order_seed: None,
+            trials: 1,
+            selected_cases: vec![c1.id.clone(), c2.id.clone()],
+        };
+        write_stream_header(&multi_sidecar, &multi_header).unwrap();
+        append_jsonl(&multi_sidecar, &dummy_rec(&c1.id, 1, false)).unwrap();
+
+        let rep = run_eval_cases(
+            &client,
+            &keys,
+            &seeded,
+            &f,
+            &[c1, c2],
+            &multi_sidecar,
+            true,
+            1,
+            None,
+            true,
+            Duration::from_secs(10),
+            None,
+            test_grader_info(),
+        )
+        .unwrap();
+        assert_eq!(rep.cases.len(), 2);
+        assert_eq!(rep.cases[1].status, "scored");
+        assert!(rep.cases[1].grade.passed);
+        let tasks_ids = server
+            .state
+            .lock()
+            .unwrap()
+            .posted_msg_ids
+            .get(&("kestrel-agent-mock".into(), "tasks".into()))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(tasks_ids.len(), 1);
+        assert!(
+            tasks_ids[0].contains(persisted_run_id),
+            "resumed case 2 msg_id '{}' must reuse persisted run_id '{}'",
+            tasks_ids[0],
+            persisted_run_id
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
