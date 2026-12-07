@@ -498,3 +498,65 @@ test("only the pressed action shows busy: Decline spins Decline, not Save to Vau
   assert.equal(btn2("Save to Vault").classList.contains("busy"), true, "Save to Vault shows busy");
   assert.equal(btn2("Decline").classList.contains("busy"), false, "Decline does not spin");
 });
+
+test("a 1-frame stale dock-at during Save still shows the confirmation once the chat's room settles", async (t) => {
+  const ASK2 = "vault_ask:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const ask2 = ask({ id: ASK2, title: "dome asks for linear-key" });
+  const p = page(t, [ask(), ask2]);
+  p.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  // frame narrows before the chat's fresh dock-at arrives: stale left+width > frameWidth
+  p.shell.open = { frame: p.frames.chat, at: { left: 260, width: 760, bottom: 120 }, agents: [AGENT] };
+  p.render();
+  assert.equal(p.dockBox.hidden, true, "never stays clipped during the resize gap");
+  // POST and notice read finish while the stale dock-at is still in place
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p.calls[1].ok({ notices: [ask2] });
+  await settle();
+  p.render();
+  assert.equal(p.dockBox.hidden, true, "still hidden until the room fits");
+  // 10 ms later, the chat's fresh dock-at arrives: confirmation shows, ask2 waits in band
+  p.c.tick(10);
+  p.shell.open = { frame: p.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p.ui.placeDock();
+  assert.equal(p.dockBox.hidden, false);
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"], "confirmation recovered");
+  assert.deepEqual(p.band.children.map((r) => r.dataset.id), [ASK2], "second ask waits in band");
+  p.c.tick(2_600);
+  p.c.tick(200);
+  assert.equal(p.band.children.length, 0);
+  assert.equal(p.dockBox.children[0].dataset.id, ASK2, "second ask rises once confirmation ends");
+});
+
+test("a deferred Save confirmation clears if the user leaves the chat or waits past DONE_MS", async (t) => {
+  // leaving the chat clears it
+  const p1 = page(t, [ask()]);
+  p1.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p1.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  p1.shell.open = { frame: p1.frames.chat, at: { left: 260, width: 760, bottom: 120 }, agents: [AGENT] };
+  p1.render();
+  p1.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p1.calls[1].ok({ notices: [] });
+  await settle();
+  p1.shell.open = null;
+  p1.render();
+  p1.shell.open = { frame: p1.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p1.render();
+  assert.equal(p1.dockBox.hidden, true, "no stale confirmation after leaving the chat");
+  // waiting past DONE_MS while narrow expires it
+  const p2 = page(t, [ask()]);
+  p2.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p2.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  p2.shell.open = { frame: p2.frames.chat, at: { left: 260, width: 760, bottom: 120 }, agents: [AGENT] };
+  p2.render();
+  p2.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p2.calls[1].ok({ notices: [] });
+  await settle();
+  p2.c.tick(2_700);
+  p2.shell.open = { frame: p2.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p2.ui.placeDock();
+  assert.equal(p2.dockBox.hidden, true, "no stale confirmation after DONE_MS elapsed");
+});
