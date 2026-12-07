@@ -1727,17 +1727,18 @@ const CRASH_CHECKS: [&str; 12] = [
     "its wake says what it restored: the save after its last turn, after a sleep, no rollback",
     "a turn cut by a crash (the kill as it runs) comes back at once and counts a rollback; the turn ends once, as an error, and its model was called once (P1)",
     "the cut turn is continued once, by the computer, told what the crash cut, from the journal; the messages after it are answered, told nothing (P5, phase 4)",
-    "while its owner lets Finite diagnose it, its model call's log line names its computer and agent fragment, the call's status and time; before, no line named it; turned off, its view says so, and its next model call on the same start is in no line (FIN-1108)",
-    "turned off, its model calls name it in no line, across its starts since (FIN-1108)",
+    "while its owner lets Finite diagnose it, its model call's log line says what it did: its agent fragment, the call's path, status and time; before, no line said it; turned off, its view says so, and its next model call on the same start is in no such line (FIN-1108)",
+    "turned off, no line says what its model calls did, across its starts since (FIN-1108)",
 ];
 
-/// The log lines of model calls (`"egress": "model"`) that name computer
-/// `id`: `crate::diagnose`'s, written only while its owner lets Finite
-/// diagnose it (FIN-1108).
+/// The log lines of computer `id`'s model calls (`"egress": "model"`) that
+/// say what it did (its path): `crate::diagnose`'s, written only while its
+/// owner lets Finite diagnose it (FIN-1108). A failed call's line, its
+/// health, names it always, and says no path.
 fn model_lines(s: &Suite, id: &str) -> Vec<Value> {
     let lines = super::vault::logs(s);
     let parsed = lines.lines().filter_map(|l| l.find('{').map(|at| &l[at..])).filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok));
-    parsed.filter(|v| v["egress"] == "model" && v["computer"] == id).collect()
+    parsed.filter(|v| v["egress"] == "model" && v["computer"] == id && v.get("path").is_some()).collect()
 }
 
 /// Who the crash checks act as, and on what.

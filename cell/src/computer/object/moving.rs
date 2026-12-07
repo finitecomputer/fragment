@@ -23,7 +23,7 @@ use fragment_core::computer::moving::{Said, Step};
 use fragment_core::computer::{fpac, moving, Event, NotChosen, Phase, Saving};
 use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
-use worker::{console_error, console_log, Delay, SqlStorageValue};
+use worker::{console_error, Delay, SqlStorageValue};
 
 use super::{wiped_computer, ComputerCell, MetaKey, AFTER_SNAPSHOT_MS, MARK_EXEC_MS, SNAPSHOT_MIN_MS, WIPE_PAGES_PER_CALL};
 use crate::error::{CellError, CellResult};
@@ -119,14 +119,14 @@ impl ComputerCell {
             // what every sleep of a computer that never moves says: nothing
             Err(moving::Stays::OnDisk | moving::Stays::NotOnDisks) => return None,
             Err(stays) => {
-                move_said(id, generation, "not now", stays.word(), 0);
+                self.move_said(id, generation, "not now", stays.word(), 0);
                 return None;
             }
         }
         let g = JsValue::from_f64(generation as f64);
         // an image from before the move's steps never moves, no try spent
         if self.move_sh(&g, moving::HAS_MOVE).await.0 != Some(0) {
-            move_said(id, generation, "not now", "its image has no computer-move", 0);
+            self.move_said(id, generation, "not now", "its image has no computer-move", 0);
             return None;
         }
         // what an earlier try put in the bucket, deleted first: its life
@@ -136,14 +136,14 @@ impl ComputerCell {
             match js::blob_delete_under(&self.env, js::BLOBS, &prefix, WIPE_PAGES_PER_CALL).await {
                 Ok((objects, false)) => {
                     let _ = self.delete_meta(MetaKey::MoveLeftovers);
-                    move_said(id, generation, "leftovers deleted", "an earlier try's objects", objects as i64);
+                    self.move_said(id, generation, "leftovers deleted", "an earlier try's objects", objects as i64);
                 }
                 Ok((objects, true)) => {
-                    move_said(id, generation, "not now", "an earlier try's objects are still being deleted", objects as i64);
+                    self.move_said(id, generation, "not now", "an earlier try's objects are still being deleted", objects as i64);
                     return None;
                 }
                 Err(e) => {
-                    move_said(id, generation, "not now", &format!("an earlier try's objects: {}", e.message), 0);
+                    self.move_said(id, generation, "not now", &format!("an earlier try's objects: {}", e.message), 0);
                     return None;
                 }
             }
@@ -156,7 +156,7 @@ impl ComputerCell {
             .and_then(|()| self.delete_meta(MetaKey::MoveHead))
             .and_then(|()| self.set_meta(MetaKey::MoveStep, &moving::write_step(Step::Copy, began)));
         if let Err(e) = kept {
-            move_said(id, generation, "not now", &format!("its state was not kept: {}", e.message), 0);
+            self.move_said(id, generation, "not now", &format!("its state was not kept: {}", e.message), 0);
             return None;
         }
         if let Err(why) = self.move_start(generation, id, Step::Copy, began).await {
@@ -229,7 +229,7 @@ impl ComputerCell {
                     return if killed { Moved::No } else { Moved::Unkilled };
                 }
                 Said::Running if now + moving::POLL_MS as i64 >= pass_until => {
-                    move_said(id, generation, "under way", step.word(), now - began);
+                    self.move_said(id, generation, "under way", step.word(), now - began);
                     return Moved::Under;
                 }
                 Said::Running => Delay::from(Duration::from_millis(moving::POLL_MS)).await,
@@ -243,12 +243,12 @@ impl ComputerCell {
                     return Moved::No;
                 }
                 Said::Done(said) if step == Step::Copy => {
-                    move_did(id, generation, "copied", &said);
+                    self.move_did(id, generation, "copied", &said);
                     // the lever's `cut`: as if this isolate went here; the
                     // next look goes on from its step
                     if self.move_lever().as_deref() == Some("cut") {
                         let _ = self.delete_meta(MetaKey::MoveFail);
-                        move_said(id, generation, "under way", "the lever's cut", now - began);
+                        self.move_said(id, generation, "under way", "the lever's cut", now - began);
                         return Moved::Under;
                     }
                     if self.move_lever().as_deref() == Some("mismatch") {
@@ -269,7 +269,7 @@ impl ComputerCell {
                     step = Step::Check;
                 }
                 Said::Done(said) => {
-                    move_did(id, generation, "checked", &said);
+                    self.move_did(id, generation, "checked", &said);
                     let switched = match self.move_head_checked(generation) {
                         Some(head) => self.switch(generation, &head),
                         None => Err(CellError::host("its head changed as it was checked")),
@@ -277,7 +277,7 @@ impl ComputerCell {
                     return match switched {
                         Ok(()) => {
                             // one line per move (lesson 14)
-                            move_said(id, generation, "switched", &head_line(self).unwrap_or_default(), self.now() - began);
+                            self.move_said(id, generation, "switched", &head_line(self).unwrap_or_default(), self.now() - began);
                             Moved::Switched
                         }
                         Err(e) => {
@@ -295,7 +295,7 @@ impl ComputerCell {
     async fn move_kill(&self, g: &JsValue, (id, generation): (&str, u64), step: Step) -> bool {
         let (exit, out) = self.move_sh(g, &moving::kill_script(step)).await;
         if exit != Some(0) {
-            move_said(id, generation, "job outlived its kill", &format!("its {}: exit {exit:?}: {}", step.word(), out.chars().take(300).collect::<String>()), 0);
+            self.move_said(id, generation, "job outlived its kill", &format!("its {}: exit {exit:?}: {}", step.word(), out.chars().take(300).collect::<String>()), 0);
         }
         exit == Some(0)
     }
@@ -311,8 +311,8 @@ impl ComputerCell {
         let Some(generation) = woken.filter(|g| self.move_under_way(*g) && !self.moving.get()) else { return };
         let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
         match self.alarm_by(self.now()).await {
-            Ok(()) => move_said(&id, generation, "look asked", "woken as it moved", 0),
-            Err(e) => move_said(&id, generation, "look not asked", &e.message, 0),
+            Ok(()) => self.move_said(&id, generation, "look asked", "woken as it moved", 0),
+            Err(e) => self.move_said(&id, generation, "look not asked", &e.message, 0),
         }
     }
 
@@ -382,7 +382,7 @@ impl ComputerCell {
     /// gone but its leftovers' mark (what it put is deleted at the next try).
     fn move_gives_way(&self, generation: u64, id: &str, why: &str, ms: i64) {
         let _ = self.delete_meta(MetaKey::MoveLife).and_then(|()| self.delete_meta(MetaKey::MoveStep)).and_then(|()| self.delete_meta(MetaKey::MoveHead));
-        move_said(id, generation, "not now", why, ms);
+        self.move_said(id, generation, "not now", why, ms);
     }
 
     /// A move that failed: a try spent, its state gone but its leftovers'
@@ -398,9 +398,9 @@ impl ComputerCell {
             .and_then(|()| self.delete_meta(MetaKey::MoveHead));
         // its tries the number; the last says they are spent
         let spent = if tries >= moving::TRIES_MAX { " (its tries are spent)" } else { "" };
-        move_said(id, generation, "failed", &format!("{why}{spent}"), i64::from(tries));
+        self.move_said(id, generation, "failed", &format!("{why}{spent}"), i64::from(tries));
         if let Err(e) = kept {
-            move_said(id, generation, "state not kept", &e.message, i64::from(tries));
+            self.move_said(id, generation, "state not kept", &e.message, i64::from(tries));
         }
     }
 
@@ -454,7 +454,7 @@ impl ComputerCell {
         }
         match self.update_saves(|s| s.let_go_taken_by(at)) {
             Ok(lost) => self.forget(lost).await,
-            Err(e) => console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "move": "old saves kept", "error": e.message })),
+            Err(e) => self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "move": "old saves kept", "error": e.code }), json!({ "message": e.message })),
         }
     }
 
@@ -492,7 +492,7 @@ impl ComputerCell {
             (SET_META, vec![MetaKey::MoveLeftovers.key().into(), "1".into()]),
             (DELETE_META, vec![MetaKey::MovedAt.key().into()]),
         ])?;
-        move_said(id, 0, "went back", "an operator chose a save it had before its move", number as i64);
+        self.move_said(id, 0, "went back", "an operator chose a save it had before its move", number as i64);
         Ok(Some(chosen))
     }
 
@@ -548,20 +548,25 @@ impl ComputerCell {
     }
 }
 
-/// One line of a move's (lesson 14): what it did or why not, and a
-/// number (the time it had left, or objects deleted). Not async, so each
-/// caller's state machine holds no encoder of its own.
-fn move_said(id: &str, generation: u64, what: &str, why: &str, n: i64) {
-    let line = json!({ "computer": id, "move": what, "generation": generation, "why": why, "n": n });
-    match what {
-        "failed" | "job outlived its kill" | "state not kept" | "look not asked" => console_error!("{line}"),
-        _ => console_log!("{line}"),
+impl ComputerCell {
+    /// One line of a move's (lesson 14): what it did, naming its computer,
+    /// and a number (the time it had left, or objects deleted); why not (a
+    /// job's words may hold a path) only while its owner lets Finite
+    /// diagnose it (FIN-1108). Not async, so each caller's state machine
+    /// holds no encoder of its own.
+    fn move_said(&self, id: &str, generation: u64, what: &str, why: &str, n: i64) {
+        let (line, why) = (json!({ "computer": id, "move": what, "generation": generation, "n": n }), json!({ "why": why }));
+        match what {
+            "failed" | "job outlived its kill" | "state not kept" | "look not asked" => self.say_failed(line, why),
+            _ => self.say(line, why),
+        }
     }
-}
 
-/// A step's answer on its line (`copied`, `checked`): what its job said.
-fn move_did(id: &str, generation: u64, what: &str, said: &Value) {
-    console_log!("{}", json!({ "computer": id, "move": what, "generation": generation, "said": said }));
+    /// A step's answer on its line (`copied`, `checked`): what its job said,
+    /// only while its owner lets Finite diagnose it.
+    fn move_did(&self, id: &str, generation: u64, what: &str, said: &Value) {
+        self.say(json!({ "computer": id, "move": what, "generation": generation }), json!({ "said": said }));
+    }
 }
 
 /// The head stored, for the switch's line.

@@ -31,7 +31,7 @@ export class DoorEgress extends DoorCalls {
     if (request.method !== "GET" || (request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") return Response.json({ error: "invalid", message: "a relay is a WebSocket" }, { status: 400 });
     const target = rs.DoorRelay.target(this.env, url.searchParams.get("host") ?? "", url.searchParams.get("port") ?? "");
     if (target.error) {
-      console.log(JSON.stringify({ relay: "refused", door: this.ctx.props.door, message: target.message }));
+      console.log(JSON.stringify({ relay: "refused", door: this.ctx.props.door, error: target.error }));
       return Response.json(target, { status: 403 });
     }
     return relay(this.ctx, target, { door: this.ctx.props.door }, async () => {});
@@ -639,7 +639,7 @@ class ContainerHost {
     try {
       return await restoreChecked({
         restore,
-        again: (tried, why) => console.log(JSON.stringify({ restore: "asked again", tried, dir: record.dir, why, key: this.#key(record) })),
+        again: (tried) => console.log(JSON.stringify({ restore: "asked again", tried, dir: record.dir, key: this.#key(record) })),
       });
     } catch (e) {
       if (SandboxBackupError.is(e) && e.code === "BACKUP_NOT_FOUND") {
@@ -885,7 +885,7 @@ class ContainerHost {
 
   #tellUsed() {
     this.#usedAt = Date.now();
-    this.#report("computer/tab", { open: true, used: true }).catch((e) => console.error(JSON.stringify({ tab: "used", error: String((e && e.message) || e) })));
+    this.#report("computer/tab", { open: true, used: true }).catch(() => console.error(JSON.stringify({ tab: "used", failed: true })));
   }
 }
 
