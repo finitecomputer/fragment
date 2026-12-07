@@ -418,6 +418,8 @@ fn simulated_interleavings_keep_the_invariants() {
                         reached[10] += 1;
                     }
                     ComputerNotice::DiskFilling { room, .. } => assert!(*room < ROOM_CLEAR_MIN, "a disk told filling has no clear room (seed {seed0}): {n:?}"),
+                    // its guest's reach is its Computer's to add (`reach::Reach`), never its lifecycle's
+                    ComputerNotice::Unreached { .. } => panic!("the lifecycle's notices tell no reach (seed {seed0}): {n:?}"),
                 }
             }
             // its owner puts an update off, now and then

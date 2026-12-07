@@ -9,7 +9,8 @@
 //! to its owner's SimpleX app (groundwork: nothing runs it yet); `transfer`
 //! a file's bytes, streamed, through a bounded `scratch` folder; `moving`
 //! a computer's move onto a disk; `hosts` the platform's names, pinned in
-//! `/etc/hosts` at each start.
+//! `/etc/hosts` at each start; `reach` what the guest tells the platform of
+//! reaching it.
 
 pub mod answer;
 pub mod api;
@@ -26,6 +27,7 @@ pub mod log;
 pub mod moving;
 pub mod net;
 pub mod note;
+pub mod reach;
 pub mod ready;
 pub mod records;
 pub mod runtime;
