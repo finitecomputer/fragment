@@ -279,6 +279,59 @@ test("an answer whose server says no words of its own says Done", async (t) => {
   assert.deepEqual(p.words(p.dockBox), ["Done"]);
 });
 
+// FIN-1144: a card for a secret its person keeps already, the field for
+// a new value beside Allow, or leading when the agent asked to replace it
+const kept = (o = {}) =>
+  ask({
+    title: "dome asks to use github-readonly",
+    field: { placeholder: "Paste a new value" },
+    actions: [
+      { label: "Allow", post: ROUTE, body: { allow: true, held: "r1" }, done: "github-readonly allowed" },
+      { label: "Replace", post: ROUTE, body: { replace: true, held: "r1" }, field: true, done: "github-readonly replaced in your Vault" },
+      { label: "Decline", post: `${ROUTE}/decline`, body: {} },
+    ],
+    ...o,
+  });
+const replacing = () => kept({ title: "dome asks you to replace github-readonly", actions: kept().actions.slice(1) });
+
+test("Replace beside Allow posts the paste as the new value, and says so a moment as Save does (FIN-1144)", async (t) => {
+  const p = page(t, [kept()]);
+  p.render();
+  assert.deepEqual(p.buttons(p.dockBox), ["Allow", "Replace", "Decline"]);
+  p.dockBox.querySelector("input").value = "github_pat_new";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Replace").onclick();
+  assert.deepEqual([p.calls[0].path, p.calls[0].body], [ROUTE, { replace: true, held: "r1", value: "github_pat_new" }]);
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  p.render();
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly replaced in your Vault"], "the server's words, naming it");
+});
+
+test("Enter in the field presses its card's main answer alone: Save or a leading Replace, never Replace beside Allow (FIN-1144)", (t) => {
+  const enter = (p) => {
+    const input = p.dockBox.querySelector("input");
+    input.value = "github_pat_new";
+    let pressed = false;
+    input.onkeydown({ key: "Enter", preventDefault: () => (pressed = true) });
+    return pressed;
+  };
+  const p = page(t, [kept()]);
+  p.render();
+  assert.equal(enter(p), false);
+  assert.equal(p.calls.length, 0, "beside Allow, Enter replaces nothing");
+  p.shell.notices = [replacing()];
+  p.render();
+  assert.deepEqual(p.buttons(p.dockBox), ["Replace", "Decline"]);
+  assert.equal(enter(p), true);
+  assert.deepEqual([p.calls[0].path, p.calls[0].body], [ROUTE, { replace: true, held: "r1", value: "github_pat_new" }]);
+  const q = page(t, [ask()]);
+  q.render();
+  assert.equal(enter(q), true);
+  assert.deepEqual([q.calls[0].path, q.calls[0].body], [ROUTE, { held: "none", value: "github_pat_new" }], "a new secret's Save, as before");
+});
+
 test("declined, expired or answered elsewhere, it folds away with nothing said", (t) => {
   const p = page(t, [ask()]);
   p.render();
