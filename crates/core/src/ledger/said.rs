@@ -39,7 +39,7 @@ pub fn spending_step(micros: i64) -> Option<i64> {
 pub fn spending(micros: i64, until_ms: Option<i64>) -> Option<Notice> {
     let over = spending_step(micros)?;
     Some(Notice {
-        id: "spending".into(),
+        id: format!("spending:{over}"),
         kind: "spending".into(),
         level: NoticeLevel::Info,
         title: format!("Your agents spent over {} on tools in the last hour", usd(over)),
@@ -153,9 +153,10 @@ mod tests {
         assert!(spending(SPENDING_MICROS - 1, Some(1)).is_none());
         let told = spending(12_340_000, Some(9_000)).expect("past $10");
         assert_eq!(told.until, Some(Until { at: 9_000, said: "It clears".into() }), "gone as its spend ages out");
-        assert_eq!((told.id.as_str(), told.kind.as_str(), told.level, told.title.as_str()), ("spending", "spending", NoticeLevel::Info, "Your agents spent over $10 on tools in the last hour"));
+        assert_eq!((told.id.as_str(), told.kind.as_str(), told.level, told.title.as_str()), ("spending:10000000", "spending", NoticeLevel::Info, "Your agents spent over $10 on tools in the last hour"));
         assert!(told.actions.is_empty() && !told.must_answer);
         assert_eq!(spending(12_340_000, Some(9_000)), spending(19_000_000, Some(9_000)), "the same step, the same words: told once");
+        assert_ne!(spending(5_000_000, None).unwrap().id, told.id, "each doubling step gets its own notice id");
     }
 
     #[test]
@@ -171,5 +172,38 @@ mod tests {
         for none in [Standing::Ok, Standing::AgentsStopped { why: Why::Guest }, Standing::AgentsStopped { why: Why::SeatCanceled }] {
             assert!(standing(none, true).is_none(), "{none:?} is no credit notice");
         }
+    }
+
+    /// Goal: a person who read the hour's spending warning is told again,
+    /// unread, when it passes its next step, and when it comes back after it
+    /// lapsed, with no read of their inbox between; the same step, still
+    /// running, stays read. Through what the platform runs: the warning as
+    /// `spending` makes it, the ledger's freshness (`LedgerCell::told` keeps
+    /// `spending_at` from `ledger_fresh_notices`), and the inbox's
+    /// `notice::finalize` with the person's read ack.
+    #[test]
+    fn a_read_spending_warning_is_unread_again_past_its_next_step_and_after_it_lapses() {
+        use crate::notice::{finalize, FreshSince, NoticeAck};
+        let told = |n: &Notice| json!({ "notices": [n] }).to_string();
+        // the ledger's tell, then the inbox, as the cell runs them: whether
+        // the warning shows as read by an ack taken at `read_at`
+        let inbox = |kept: &Notice, now: &Notice, now_ms: i64, read: &Notice, read_at: i64| -> bool {
+            let (_, fresh) = ledger_fresh_notices(Some(&told(kept)), &told(now), now_ms);
+            let watermark = FreshSince { credit_at: None, spending_at: fresh.then_some(now_ms) };
+            let ack = NoticeAck { id: read.id.clone(), read_at: Some(read_at), dismissed_at: None };
+            let list = finalize(&[told(now).as_bytes()], &[ack], true, "https://finite.chat", watermark).expect("the told list reads");
+            list.list.notices.iter().find(|n| n.kind == "spending").expect("the warning is shown").read
+        };
+        let five = spending(5_100_000, Some(4_000)).expect("past $5");
+        // the same step, its hour still running: read stays read
+        let still = spending(5_400_000, Some(4_000)).expect("past $5");
+        assert!(inbox(&five, &still, 2_000, &five, 1_010), "an unchanged step stays read");
+        // past $10: unread again
+        let ten = spending(10_200_000, Some(4_000)).expect("past $10");
+        assert!(!inbox(&five, &ten, 2_500, &five, 1_010), "a doubling is unread");
+        // the $5 warning lapsed at 4_000, nothing told since (no inbox read
+        // pruned its ack), and $5 is passed again: unread
+        let again = spending(5_200_000, Some(9_000)).expect("past $5");
+        assert!(!inbox(&five, &again, 5_000, &five, 1_010), "a recurrence after it lapsed is unread");
     }
 }
