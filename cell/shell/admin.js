@@ -10,7 +10,7 @@
 // and sees only that. Every value reaches the page as text, never as
 // markup.
 
-import { ago, troubleWhat, waitingMoves, waitingMoveStatus } from "./admin-glance.js";
+import { ago, loadWaitingMoves, troubleWhat, waitingMovesView, waitingMoveStatus } from "./admin-glance.js";
 
 const $ = (id) => document.getElementById(id);
 const status = $("status");
@@ -411,31 +411,18 @@ function openFromGlance(npub) {
   });
 }
 
-const MOVES_PAGES_MAX = 100;
-
-async function loadWaitingMoves() {
-  const all = [];
-  let after = "";
-  for (let i = 0; i < MOVES_PAGES_MAX; i++) {
-    const q = after ? `?after=${encodeURIComponent(after)}` : "";
-    const r = await fetch(`/api/admin/migrations${q}`, { headers: { "x-fragment-shell": "1" }, credentials: "same-origin" });
-    if (r.status === 404) return [];
-    const v = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(v.message || `GET /api/admin/migrations: ${r.status}`);
-    if (Array.isArray(v.moves)) all.push(...v.moves);
-    if (!v.next) break;
-    after = v.next;
-  }
-  return waitingMoves(all);
+function fetchMovesPage(after) {
+  const q = after ? `?after=${encodeURIComponent(after)}` : "";
+  return fetch(`/api/admin/migrations${q}`, { headers: { "x-fragment-shell": "1" }, credentials: "same-origin" });
 }
 
 async function glance() {
   const midnight = new Date();
   midnight.setHours(0, 0, 0, 0);
-  const [v, h, waiting] = await Promise.all([
+  const [v, h, waitingResult] = await Promise.all([
     api("GET", `/api/admin/glance?dayStart=${midnight.getTime()}`),
     api("GET", "/api/admin/health"),
-    loadWaitingMoves().catch(() => []),
+    loadWaitingMoves(fetchMovesPage),
   ]);
   const logs = v.logs;
   const read = logs.state === "read";
@@ -455,9 +442,13 @@ async function glance() {
   const trouble = read ? logs.trouble : [];
   $("trouble-head").hidden = $("trouble").hidden = trouble.length === 0;
   $("trouble-rows").replaceChildren(...trouble.map((t) => row([t.email || t.npub || "no one's", el("code", t.computer), troubleCell(t), String(t.lines)], t.npub ? openFromGlance(t.npub) : undefined)));
-  $("moves-waiting-head").hidden = $("moves-waiting").hidden = waiting.length === 0;
+  const waiting = waitingMovesView(waitingResult);
+  $("moves-waiting-head").hidden = !waiting.showSection;
+  $("moves-waiting-note").textContent = waiting.note;
+  $("moves-waiting-note").hidden = !waiting.note;
+  $("moves-waiting").hidden = !waiting.showTable;
   $("moves-waiting-rows").replaceChildren(
-    ...waiting.map((m) =>
+    ...waiting.moves.map((m) =>
       row(
         [el("code", m.old), waitingMoveStatus(m), when(m.since_ms), m.deadline_ms ? when(m.deadline_ms) : "–", short(m.person) || "–"],
         m.person ? openFromGlance(m.person) : undefined,

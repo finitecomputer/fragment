@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ago, isWaitingMove, troubleWhat, waitingMoves, waitingMoveStatus } from "../shell/admin-glance.js";
+import { ago, isWaitingMove, loadWaitingMoves, troubleWhat, waitingMoves, waitingMovesView, waitingMoveStatus } from "../shell/admin-glance.js";
 
 const AT = Date.UTC(2026, 10, 18, 14, 2);
 const when = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ");
@@ -79,4 +79,93 @@ test("waiting moves: retiring without a command and held, oldest first", () => {
       ["p_newer", "waiting for retire"],
     ],
   );
+});
+
+const jsonRes = (status, body) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+});
+
+test("waiting moves section hides only when migrations are disabled or a complete read is empty", async () => {
+  const disabled = waitingMovesView(await loadWaitingMoves(async () => jsonRes(404, {})));
+  assert.deepEqual(disabled, { showSection: false, showTable: false, note: "", moves: [] });
+
+  const empty = waitingMovesView(
+    await loadWaitingMoves(async () => jsonRes(200, { moves: [{ old: "p_done", state: "moved", since_ms: AT }], next: null })),
+  );
+  assert.deepEqual(empty, { showSection: false, showTable: false, note: "", moves: [] });
+});
+
+test("waiting moves later-page 503 keeps section visible with partial rows, then a healthy refresh recovers", async () => {
+  const held = { old: "p_held", state: "held", reason: "import_timed_out", since_ms: AT - 60_000 };
+  const retiring = { old: "p_retire", state: "retiring", command: null, since_ms: AT };
+
+  // First refresh: page 1 has a held move, page 2 fails with 503.
+  const failed = waitingMovesView(
+    await loadWaitingMoves(async (after) => {
+      if (!after) return jsonRes(200, { moves: [held], next: "p_held" });
+      return jsonRes(503, { message: "migrations unavailable" });
+    }),
+  );
+  assert.equal(failed.showSection, true);
+  assert.equal(failed.showTable, true);
+  assert.match(failed.note, /incomplete.*migrations unavailable/);
+  assert.deepEqual(failed.moves.map((m) => m.old), ["p_held"]);
+
+  // Second refresh: both pages succeed; warning clears and every waiting move shows.
+  const recovered = waitingMovesView(
+    await loadWaitingMoves(async (after) => {
+      if (!after) return jsonRes(200, { moves: [held], next: "p_held" });
+      return jsonRes(200, { moves: [retiring], next: null });
+    }),
+  );
+  assert.equal(recovered.showSection, true);
+  assert.equal(recovered.showTable, true);
+  assert.equal(recovered.note, "");
+  assert.deepEqual(recovered.moves.map((m) => m.old), ["p_held", "p_retire"]);
+
+  // Third refresh: once all moves are handled, section hides cleanly.
+  const cleared = waitingMovesView(
+    await loadWaitingMoves(async () => jsonRes(200, { moves: [], next: null })),
+  );
+  assert.deepEqual(cleared, { showSection: false, showTable: false, note: "", moves: [] });
+});
+
+test("waiting moves page-1 failure, mid-pagination 404, and page cap never masquerade as empty", async () => {
+  const netFail = waitingMovesView(
+    await loadWaitingMoves(async () => {
+      throw new Error("network down");
+    }),
+  );
+  assert.equal(netFail.showSection, true);
+  assert.equal(netFail.showTable, false);
+  assert.match(netFail.note, /couldn't be read.*network down/);
+
+  const mid404 = waitingMovesView(
+    await loadWaitingMoves(async (after) => {
+      if (!after) return jsonRes(200, { moves: [], next: "cursor1" });
+      return jsonRes(404, {});
+    }),
+  );
+  assert.equal(mid404.showSection, true);
+  assert.equal(mid404.showTable, false);
+  assert.match(mid404.note, /incomplete.*404/);
+
+  const capped = waitingMovesView(
+    await loadWaitingMoves(
+      async (after) => {
+        const page = after ? Number(after) : 1;
+        return jsonRes(200, {
+          moves: [{ old: `p_${page}`, state: "retiring", command: null, since_ms: AT + page }],
+          next: String(page + 1),
+        });
+      },
+      { maxPages: 2 },
+    ),
+  );
+  assert.equal(capped.showSection, true);
+  assert.equal(capped.showTable, true);
+  assert.match(capped.note, /incomplete.*2 pages/);
+  assert.deepEqual(capped.moves.map((m) => m.old), ["p_1", "p_2"]);
 });

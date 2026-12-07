@@ -554,7 +554,7 @@ The old agents that must not move are the moves staff withdrew: the
 one list, in `Migrations`, with nothing kept on the old side.
 
 ```
-fragment operator moves [--withdrawn]       every move, or the list alone, each with its why
+fragment operator moves [--waiting | --withdrawn]  every move, those waiting on staff (oldest first), or the withdrawn list alone
 fragment operator withdraw <old> --why "…"  out of the move
 fragment operator include <old>             back in
 ```

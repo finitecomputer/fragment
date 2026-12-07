@@ -1385,7 +1385,7 @@ fragment operator log [--before N] [--key-file F]
 fragment operator credit <org> <usd> --why W --id REF [--key-file F]
 fragment operator budget <org> <usd> [--id I] [--key-file F]
 fragment operator payer <org> <email|npub> [--id I] [--key-file F]
-fragment operator moves [--withdrawn] [--key-file F]   # the finite.computer move; --withdrawn: the will-not-move list, each with its why
+fragment operator moves [--waiting | --withdrawn] [--key-file F]   # the finite.computer move; --waiting: moves waiting on staff, oldest first; --withdrawn: the will-not-move list, each with its why
 fragment operator withdraw <old> --why W [--key-file F]   # keep an old agent out of the move (ahead of the roster too)
 fragment operator include <old> [--key-file F]   # take a withdrawal back
 fragment operator retry <old> [--key-file F]   # a held move tried again where it was held: a new attempt at its stage, or its retirement or (phase 2) import again

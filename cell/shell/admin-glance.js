@@ -61,3 +61,60 @@ export function waitingMoveStatus(m) {
   if (m.state === "held") return m.reason ? `held (${m.reason})` : "held";
   return m.state || "";
 }
+
+export const MOVES_PAGES_MAX = 100;
+
+/** Load every page of `/api/admin/migrations` and return a tagged state so
+ * Glance never mistakes a failed or truncated read for zero waiting moves:
+ * - `{ state: "disabled" }`: page 1 returned 404 (migrations disabled here)
+ * - `{ state: "ok", moves }`: every page read cleanly
+ * - `{ state: "incomplete", moves, partial, why }`: a page failed or the
+ *   page cap was reached with a cursor remaining. */
+export async function loadWaitingMoves(fetchPage, { maxPages = MOVES_PAGES_MAX } = {}) {
+  const all = [];
+  let after = "";
+  let pagesRead = 0;
+  const fail = (why) => ({ state: "incomplete", moves: waitingMoves(all), partial: pagesRead > 0, why });
+  for (let i = 0; i < maxPages; i++) {
+    let r;
+    try {
+      r = await fetchPage(after);
+    } catch (e) {
+      return fail(e?.message || String(e));
+    }
+    if (r.status === 404 && !after) return { state: "disabled" };
+    let v = null;
+    try {
+      v = await r.json();
+    } catch {
+      v = null;
+    }
+    if (!r.ok) return fail(v?.message || `GET /api/admin/migrations: ${r.status}`);
+    if (!v || !Array.isArray(v.moves)) return fail("GET /api/admin/migrations: unexpected response");
+    all.push(...v.moves);
+    pagesRead++;
+    if (!v.next) return { state: "ok", moves: waitingMoves(all) };
+    after = v.next;
+  }
+  return fail(`stopped after ${maxPages} pages with more moves unread`);
+}
+
+/** Decide what Glance's waiting-moves section shows for a `loadWaitingMoves`
+ * result. Hides the section only when migrations are disabled or a complete
+ * read found zero waiting moves. */
+export function waitingMovesView(result) {
+  if (!result || result.state === "disabled") {
+    return { showSection: false, showTable: false, note: "", moves: [] };
+  }
+  if (result.state === "ok") {
+    const hasMoves = result.moves.length > 0;
+    return { showSection: hasMoves, showTable: hasMoves, note: "", moves: result.moves };
+  }
+  const prefix = result.partial ? "Waiting moves list is incomplete" : "Waiting moves couldn't be read";
+  return {
+    showSection: true,
+    showTable: result.moves.length > 0,
+    note: `${prefix}: ${result.why}`,
+    moves: result.moves,
+  };
+}
