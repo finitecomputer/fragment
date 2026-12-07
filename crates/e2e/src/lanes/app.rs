@@ -79,9 +79,10 @@ pub fn ops(s: &mut Suite, api: &Api) -> Result<()> {
     let at = api.op(&owner, &name, "count", "edge", json!({ "text": "x".repeat(edge) }))?;
     let r = api.op(&owner, &name, "count", "big", json!({ "text": "x".repeat(edge + 1) }))?;
     s.ok("an input of exactly the limit runs, and a byte over it is 413", at.status == 200 && r.code() == Some(ErrorCode::TooLarge), format!("{at} {r}"));
-    // serde_json's own key, anywhere in an input (fragment_proto::RESERVED_KEY):
-    // sent as text, after another key, as any client may; a `Value` sent
-    // here would sort it first, which the cell's parser refuses on its own
+    // serde_json's own key (fragment_proto::RESERVED_KEY) in an input, as the
+    // least key of an object, so first once sorted: sent as text, after
+    // another key, as any client may (a `Value` sent here would be written
+    // with it first, which the cell's parser refuses on its own)
     let text = format!(r#"{{"id":"reserved","input":{{"text":"kept","x":{{"b":1,"{RESERVED_KEY}":2}}}}}}"#);
     let call = Call { method: "POST", url: format!("{}/api/f/{name}/ops/add_todo", api.base), body: Some(text.into_bytes()), content_type: Some("application/json"), keys: Some(&owner), ..Call::default() };
     let r = api.call(call)?;

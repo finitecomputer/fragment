@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use fragment_core::permit::Action;
 use fragment_core::facet::{self, Answer, Answered, Refusal};
 use fragment_core::npub;
-use fragment_proto::{canonical_json, holds_reserved_key, limits, valid_op_id, ErrorCode, OpCall, OpDecl, OpKind, Role, Via, RESERVED_KEY};
+use fragment_proto::{canonical_json, kept_raw, limits, valid_op_id, ErrorCode, OpCall, OpDecl, OpKind, Role, Via};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -320,11 +320,10 @@ impl FragmentCell {
         if input_text.len() > limits::INPUT_MAX_BYTES {
             return Err(CellError::too_large("operation input", input_text.len(), limits::INPUT_MAX_BYTES));
         }
-        // the app keeps what it is given, and answers it as raw JSON, which
-        // serde_json refuses with its own key in it (fragment_proto::RESERVED_KEY)
-        if holds_reserved_key(&inv.input) {
-            return Err(CellError::invalid(format!("an operation's input may not name the key {RESERVED_KEY:?}, which serde_json keeps for itself")));
-        }
+        // the app is handed this text, and answers what it keeps of it as
+        // raw JSON: text serde_json will not keep so (fragment_proto::RESERVED_KEY)
+        // is refused before anything runs
+        kept_raw(&input_text).map_err(|why| CellError::invalid(format!("an operation's input: {why}")))?;
         if let Some(schema) = &inv.decl.input {
             fragment_core::schema::validate(schema, &inv.input).map_err(|e| CellError::invalid(format!("input {e}")))?;
         }

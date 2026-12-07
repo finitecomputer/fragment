@@ -179,9 +179,10 @@ pub fn posts(s: &mut Suite, api: &Api) -> Result<()> {
         r.status == 413 && r.code() == Some(ErrorCode::TooLarge) && records(api, &owner, &name, "chat").len() == 1,
         &r,
     );
-    // serde_json's own key, anywhere in a body (fragment_proto::RESERVED_KEY):
-    // sent as text, after another key, as any client may; a `Value` sent
-    // here would sort it first, which the cell's parser refuses on its own
+    // serde_json's own key (fragment_proto::RESERVED_KEY) in a body, as the
+    // least key of an object, so first once sorted: sent as text, after
+    // another key, as any client may (a `Value` sent here would be written
+    // with it first, which the cell's parser refuses on its own)
     let text = format!(r#"{{"id":"reserved","body":{{"text":"hi","x":{{"b":1,"{RESERVED_KEY}":2}}}}}}"#);
     let call = Call { method: "POST", url: format!("{}/api/f/{name}/channels/chat", api.base), body: Some(text.into_bytes()), content_type: Some("application/json"), keys: Some(&editor), ..Call::default() };
     let r = api.call(call)?;
