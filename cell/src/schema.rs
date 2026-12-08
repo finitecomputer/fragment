@@ -69,7 +69,9 @@ impl Schema {
                 Schema { refused: RefCell::new(None) }
             }
             Err(r) => {
-                console_error!("{}", json!({ "schema": class.name, "object": id, "refused": r.why, "lasting": r.lasting }));
+                // whether it is refused for good, never its words (an error's,
+                // its SQL's): its answer says them (FIN-1108)
+                console_error!("{}", json!({ "schema": class.name, "object": id, "refused": true, "lasting": r.lasting }));
                 Schema { refused: RefCell::new(Some(r)) }
             }
         }
@@ -118,11 +120,11 @@ impl Schema {
     /// still does: a fragment's ended lives) when sooner, never later than
     /// an alarm already set. Answers whether it was refused.
     pub(crate) async fn refused_alarm(&self, state: &State, due: Option<i64>) -> Result<bool> {
-        let (why, lasting) = match &*self.refused.borrow() {
+        let lasting = match &*self.refused.borrow() {
             None => return Ok(false),
-            Some(r) => (r.why.clone(), r.lasting),
+            Some(r) => r.lasting,
         };
-        console_error!("{}", json!({ "schema": "alarm.refused", "refused": why, "lasting": lasting }));
+        console_error!("{}", json!({ "schema": "alarm.refused", "refused": true, "lasting": lasting }));
         let again = (!lasting).then(|| js::now_ms() + REFUSED_ALARM_MS);
         let set = state.storage().get_alarm().await?;
         let at = [due, again, set].into_iter().flatten().min();

@@ -102,9 +102,13 @@ what the asker sent or may already see.
   For a model call it also says whether the call was charged. Callers
   rely on this.
 - **A vendor's own words are never in a message.** Their answer body or
-  `message` may name the vendor's internals, an id of ours, or a path. They
-  are logged where the call is made (`error::vendor_said`, at most 300
-  characters) and the refusal names only the vendor and the status:
+  `message` may name the vendor's internals, an id of ours, or a path.
+  Logs carry them only for WorkOS, Stripe and code.storage, where the call
+  is made (`error::vendor_said`, at most 300 characters). Elsewhere their
+  words may echo what a person or their agent sent (the embeddings model's,
+  a model call's, an OAuth provider's refusals), and a line names the call
+  and its status alone (FIN-1108). The refusal names only the vendor and
+  the status:
   - code.storage (`cell/src/cs.rs`, `upstream`);
   - the embeddings model behind a fragment's search index
     (`cell/src/searchable.rs`): "the embeddings model refused (<status>)";
@@ -119,8 +123,8 @@ what the asker sent or may already see.
     decode say so with no path or id ("Stripe did not answer").
   - a model call that got no answer (`cell/src/models.rs`, `unanswered`):
     the Workers AI binding's exception, or a fetch's failure, names the
-    runtime's internals, so it is logged and the refusal says only "the
-    model did not answer". A fragment's search, which embeds through
+    runtime's internals, so its line names the call alone and the refusal
+    says only "the model did not answer". A fragment's search, which embeds through
     this, passes on only that.
   - The rest of the 502s that still quote a vendor's or the runtime's
     text are tracked in FIN-654.

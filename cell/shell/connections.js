@@ -138,12 +138,13 @@ export function createConnections({ api, el, section, named, seg, computer, getA
   const notAllowed = (p, missing) => el("span", "provider-detail provider-missing", `Not allowed: ${[...new Set(missing.map((s) => scopeName(p, s)))].join(", ")}`);
   // An account of several, for people: its label, or the provider's name.
   const accountLabel = (p, a) => a.account ?? `A ${providerLabel(p)} account`;
+  const accountDisplay = (p, a) => (a.nickname ? `${a.nickname} · ${accountLabel(p, a)}` : accountLabel(p, a));
   // A connection that takes several accounts: each of the person's, oldest
-  // first, with its label and state, what it was not allowed with a
-  // Reconnect to add (that account), and its own Disconnect. One whose
-  // disconnect did not finish (Pipes holds it still) says so, with
-  // Disconnect again, and nothing else.
-  function accountsList(p) {
+  // first, with its optional nickname, default badge, label and state, what
+  // it was not allowed with a Reconnect to add (that account), and its own
+  // Rename, Make default and Disconnect. One whose disconnect did not finish
+  // (Pipes holds it still) says so, with Disconnect again, and nothing else.
+  function accountsList(p, theirs) {
     const list = el("div", "provider-accounts");
     for (const a of p.accounts) {
       const item = el("div", "provider-account-row");
@@ -152,7 +153,20 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       const head = el("div", "provider-head");
       const who = el("div", "provider-identity");
       const stateName = a.disconnecting ? "Disconnecting didn't finish" : PROVIDER_STATE[a.state] ?? a.state;
-      who.append(el("span", "provider-account", accountLabel(p, a)), el("span", `provider-state ${a.disconnecting ? "disconnecting" : a.state}`, stateName));
+      if (!a.disconnecting && a.nickname) {
+        const nick = el("span", "provider-account-nickname", a.nickname);
+        nick.dataset.nickname = a.nickname;
+        who.append(nick);
+      }
+      who.append(el("span", "provider-account", accountLabel(p, a)));
+      const meta = el("span", "provider-account-meta");
+      meta.append(el("span", `provider-state ${a.disconnecting ? "disconnecting" : a.state}`, stateName));
+      if (!a.disconnecting && a.default && theirs.length >= 2) {
+        const def = el("span", "provider-account-default", "Default");
+        def.dataset.default = "true";
+        meta.append(def);
+      }
+      who.append(meta);
       if (!a.disconnecting && a.access) who.append(accessSaid(a.access));
       const actions = el("div", "settings-actions");
       const said = el("span", "muted provider-detail provider-said");
@@ -176,47 +190,308 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       }
       if (a.state === "connected" && a.access === "read" && offers(p, "write")) actions.append(allowChanges(p, said, { account: a.id }));
       if (a.state === "connected" && a.access === "write" && offers(p, "read")) details.push(readOnlyHow());
-      actions.append(disconnectButton(p, said, a));
+      if (a.state === "connected" && theirs.length >= 2 && !a.default) {
+        const setDef = el("button", "quiet", "Make default");
+        setDef.type = "button";
+        setDef.dataset.action = "set-default";
+        setDef.onclick = async () => {
+          const visit = asks.now("settings");
+          setDef.disabled = true;
+          said.textContent = "";
+          openSheet = { provider: p.provider, visit };
+          try {
+            await api("PUT", `/api/connections/${encodeURIComponent(p.provider)}/accounts/${encodeURIComponent(a.id)}`, { default: true });
+            await reopenSettings();
+          } catch (e) {
+            said.textContent = e.message;
+            setDef.disabled = false;
+          }
+        };
+        actions.append(setDef);
+      }
+      // Inline nickname editor (optional, max 40 chars)
+      const nickForm = el("form", "provider-nickname-form");
+      nickForm.hidden = true;
+      const nickInput = el("input");
+      nickInput.type = "text";
+      nickInput.maxLength = 40;
+      nickInput.placeholder = "Nickname (e.g. Work, Personal)";
+      nickInput.setAttribute("aria-label", `Nickname for ${accountLabel(p, a)}`);
+      nickInput.value = a.nickname ?? "";
+      const nickSave = el("button", "quiet", "Save");
+      nickSave.type = "submit";
+      const nickCancel = el("button", "quiet", "Cancel");
+      nickCancel.type = "button";
+      nickCancel.dataset.action = "cancel-nickname";
+      nickForm.append(nickInput, nickSave, nickCancel);
+      if (a.nickname) {
+        const nickClear = el("button", "quiet", "Clear");
+        nickClear.type = "button";
+        nickClear.dataset.action = "clear-nickname";
+        nickClear.onclick = async () => {
+          const visit = asks.now("settings");
+          nickClear.disabled = true;
+          nickSave.disabled = true;
+          nickCancel.disabled = true;
+          said.textContent = "";
+          openSheet = { provider: p.provider, visit };
+          try {
+            await api("PUT", `/api/connections/${encodeURIComponent(p.provider)}/accounts/${encodeURIComponent(a.id)}`, { nickname: null });
+            await reopenSettings();
+          } catch (e) {
+            said.textContent = e.message;
+            nickClear.disabled = false;
+            nickSave.disabled = false;
+            nickCancel.disabled = false;
+          }
+        };
+        nickForm.append(nickClear);
+      }
+      nickForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const visit = asks.now("settings");
+        nickSave.disabled = true;
+        nickCancel.disabled = true;
+        said.textContent = "";
+        openSheet = { provider: p.provider, visit };
+        const value = nickInput.value.trim();
+        try {
+          await api("PUT", `/api/connections/${encodeURIComponent(p.provider)}/accounts/${encodeURIComponent(a.id)}`, { nickname: value || null });
+          await reopenSettings();
+        } catch (err) {
+          said.textContent = err.message;
+          nickSave.disabled = false;
+          nickCancel.disabled = false;
+        }
+      };
+      const rename = el("button", "quiet", a.nickname ? "Rename" : "Add nickname");
+      rename.type = "button";
+      rename.dataset.action = "nickname";
+      const closeNick = () => {
+        nickForm.hidden = true;
+        nickInput.value = a.nickname ?? "";
+        said.textContent = "";
+      };
+      nickCancel.onclick = () => {
+        closeNick();
+        rename.focus();
+      };
+      nickInput.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeNick();
+          rename.focus();
+        }
+      });
+      rename.onclick = () => {
+        nickForm.hidden = !nickForm.hidden;
+        if (!nickForm.hidden) {
+          nickInput.focus();
+          nickInput.select();
+        }
+      };
+      actions.append(rename, disconnectButton(p, said, a));
       head.append(who, actions);
-      item.append(head, ...details, said);
+      item.append(head, nickForm, ...details, said);
       list.append(item);
     }
     return list;
   }
-  // Which of the person's accounts an agent uses there: Default (the oldest
-  // connected) first, then each of theirs, its state said where it is not
-  // connected, and the agent's saved pick as it is stored, gone or not, so
-  // a pick the platform refuses (one to reconnect) is never shown as another.
-  // Shown with two or more accounts, or a saved pick to change.
+  // Short, always-distinct labels for accounts in chips and dropdown options:
+  // nickname alone when unique, adding the email when labels collide (including
+  // a nickname colliding with another account's email), then adding connection
+  // status and appending the account id if rendered labels still collide.
+  function shortLabels(p, theirs) {
+    const countOf = (list) => {
+      const m = new Map();
+      for (const s of list) m.set(s.toLowerCase(), (m.get(s.toLowerCase()) ?? 0) + 1);
+      return m;
+    };
+    const base = theirs.map((c) => c.nickname?.trim() || accountLabel(p, c));
+    const baseCounts = countOf(base);
+    const withEmail = theirs.map((c, i) => (baseCounts.get(base[i].toLowerCase()) > 1 ? accountDisplay(p, c) : base[i]));
+    const emailCounts = countOf(withEmail);
+    const plain = new Map(theirs.map((c, i) => [c.id, emailCounts.get(withEmail[i].toLowerCase()) > 1 ? `${withEmail[i]} (${c.id})` : withEmail[i]]));
+    const withStatus = theirs.map((c) => (c.state === "connected" ? plain.get(c.id) : `${plain.get(c.id)} (needs reconnecting)`));
+    const statusCounts = countOf(withStatus);
+    const full = new Map(theirs.map((c, i) => [c.id, statusCounts.get(withStatus[i].toLowerCase()) > 1 ? `${withStatus[i]} (${c.id})` : withStatus[i]]));
+    return { plain, full };
+  }
+  // Effective accounts an agent may use at `p`, mirroring the server's
+  // `Grants::allowed_accounts`: an explicit `accountSets` list is filtered
+  // to live accounts; a legacy single `accounts` pick stays `[pick]` while
+  // held and falls back to the single owner-default connected account once
+  // disconnected (never widening); neither means every account.
+  function effectiveAllowed(p, a, theirs) {
+    const explicitSet = a.accountSets?.[p.provider];
+    if (Array.isArray(explicitSet)) {
+      const allowed = theirs.filter((c) => explicitSet.includes(c.id));
+      return { allowed, ids: allowed.map((c) => c.id) };
+    }
+    const legacyPick = a.accounts?.[p.provider];
+    if (legacyPick) {
+      const held = theirs.find((c) => c.id === legacyPick);
+      if (held) return { allowed: [held], ids: [held.id] };
+      const fallback = theirs.find((c) => c.default && c.state === "connected") ?? theirs.find((c) => c.state === "connected") ?? null;
+      return { allowed: fallback ? [fallback] : [], ids: fallback ? [fallback.id] : [] };
+    }
+    return { allowed: theirs, ids: theirs.map((c) => c.id) };
+  }
+  // Shared per-(agent, provider) save lock: `pendingAccountSaves` tracks the
+  // Settings visit of an in-flight account/default PUT so redraws during the
+  // same visit keep chips and picker disabled, while opening Settings anew
+  // (a new visit) or retrying after failure (`finally` clears before reload)
+  // never leaves controls stuck disabled.
+  const pendingAccountSaves = new Map();
+  let agentLocks = new WeakMap();
+  function lockFor(a, provider) {
+    const key = `${a.fragment}\0${provider}`;
+    let byProvider = agentLocks.get(a);
+    if (!byProvider) {
+      byProvider = new Map();
+      agentLocks.set(a, byProvider);
+    }
+    let lock = byProvider.get(provider);
+    if (!lock) {
+      const pendingNow = () => {
+        const v = pendingAccountSaves.get(key);
+        return v !== undefined && asks.current(v);
+      };
+      lock = {
+        busy: false,
+        controls: [],
+        add(node, accountControl = false) {
+          this.controls.push(node);
+          if (accountControl && pendingNow()) node.disabled = true;
+        },
+        take(visit) {
+          if (this.busy || (visit !== undefined && pendingNow())) return false;
+          this.busy = true;
+          if (visit !== undefined) pendingAccountSaves.set(key, visit);
+          for (const node of this.controls) node.disabled = true;
+          return true;
+        },
+        release(visit) {
+          if (visit !== undefined && pendingAccountSaves.get(key) === visit) pendingAccountSaves.delete(key);
+        },
+      };
+      byProvider.set(provider, lock);
+    }
+    return lock;
+  }
+  // Which of the agent's allowed accounts it uses by default: Default (the
+  // owner's chosen default among allowed accounts, else oldest connected)
+  // first, then each allowed account, its state said where it is not
+  // connected, and any saved pick that is no longer held so it can be cleared.
   function accountPick(p, a, theirs) {
     const pick = el("select", "provider-account-pick");
     pick.dataset.agent = a.fragment;
-    named(pick, a.fragment, (t) => `${t}'s ${providerLabel(p)} account`, "aria-label");
+    named(pick, a.fragment, (t) => `${t}'s default ${providerLabel(p)} account`, "aria-label");
     const option = (value, text) => {
       const o = el("option", "", text);
       o.value = value;
       pick.append(o);
     };
-    const first = theirs.find((c) => c.state === "connected");
-    option("", first ? `Default (${accountLabel(p, first)})` : "Default");
-    for (const c of theirs) option(c.id, c.state === "connected" ? accountLabel(p, c) : `${accountLabel(p, c)} (needs reconnecting)`);
+    const { plain: plainLabels, full: fullLabels } = shortLabels(p, theirs);
+    const { allowed: choices, ids } = effectiveAllowed(p, a, theirs);
+    const first = choices.find((c) => c.default && c.state === "connected") ?? choices.find((c) => c.state === "connected");
+    option("", first ? `Default (${plainLabels.get(first.id)})` : "Default");
+    for (const c of choices) option(c.id, fullLabels.get(c.id));
     const mine = a.accounts?.[p.provider];
-    if (mine && !theirs.some((c) => c.id === mine)) option(mine, "An account no longer connected (the default is used)");
+    if (mine && !choices.some((c) => c.id === mine)) option(mine, "An account no longer connected (the default is used)");
     pick.value = mine ?? "";
+    const lock = lockFor(a, p.provider);
+    lock.add(pick, true);
     pick.onchange = async () => {
       const visit = asks.now("settings");
-      pick.disabled = true;
-      // Default is no pick: the agent follows it
+      if (!lock.take(visit)) return;
+      openSheet = { provider: p.provider, visit };
+      // Preserve the agent's allowlist policy when changing only its default:
+      // - If an explicit `accountSets` exists, only clear back to unrestricted
+      //   when `Default` is chosen, there are 2+ live accounts, every live
+      //   account is allowed, and no disconnected id was dropped from the set.
+      // - If no explicit set exists, clearing a legacy pin with 2+ accounts
+      //   keeps the single-account restriction; with 1 account it restores
+      //   unrestricted access.
       const account = pick.value || null;
+      const existingSet = a.accountSets?.[p.provider];
+      let clearAll = false;
+      if (account === null) {
+        if (Array.isArray(existingSet)) {
+          const hasStale = existingSet.some((id) => !theirs.some((c) => c.id === id));
+          clearAll = !hasStale && theirs.length >= 2 && theirs.every((c) => ids.includes(c.id));
+        } else {
+          clearAll = !mine || theirs.length <= 1;
+        }
+      }
+      const payload = clearAll ? { account: null, accounts: null } : { account, accounts: ids };
       let refused = null;
       try {
-        computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, { account }));
+        computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
       } catch (e) {
         refused = e;
+      } finally {
+        lock.release(visit);
       }
-      await reopenSettings(refused && asks.current(visit) ? ["That was not changed", refused.message] : null);
+      const failed = refused && asks.current(visit);
+      if (failed) openSheet = null;
+      await reopenSettings(failed ? ["That was not changed", refused.message] : null);
     };
     return pick;
+  }
+  // Per-account access toggles for an agent when two or more accounts are
+  // connected: lets the owner allow one, several, or all accounts for that
+  // agent while keeping un-narrowed agents automatically open to new ones.
+  function agentAccountsToggle(p, a, theirs) {
+    const wrap = el("div", "provider-agent-accounts");
+    wrap.dataset.agent = a.fragment;
+    wrap.setAttribute("role", "group");
+    named(wrap, a.fragment, (t) => `${t}'s ${providerLabel(p)} accounts`, "aria-label");
+    const { full: labels } = shortLabels(p, theirs);
+    const { ids } = effectiveAllowed(p, a, theirs);
+    const current = new Set(ids);
+    const legacyPick = a.accounts?.[p.provider];
+    const lock = lockFor(a, p.provider);
+    for (const c of theirs) {
+      const on = current.has(c.id);
+      const chip = el("button", "provider-account-chip", labels.get(c.id));
+      chip.type = "button";
+      chip.dataset.agent = a.fragment;
+      chip.dataset.accountId = c.id;
+      chip.setAttribute("aria-pressed", String(on));
+      const lastOn = on && current.size === 1;
+      if (lastOn) {
+        chip.disabled = true;
+        chip.title = "Use the switch above to turn off access";
+      } else {
+        chip.title = accountDisplay(p, c);
+      }
+      lock.add(chip, true);
+      chip.onclick = async () => {
+        if (chip.disabled) return;
+        const visit = asks.now("settings");
+        if (!lock.take(visit)) return;
+        openSheet = { provider: p.provider, visit };
+        const nextIds = theirs.map((x) => x.id).filter((id) => (id === c.id ? !on : current.has(id)));
+        const nextDefault = legacyPick && nextIds.includes(legacyPick) ? legacyPick : null;
+        const allOn = theirs.every((x) => nextIds.includes(x.id)) && nextDefault === null;
+        const payload = allOn ? { account: null, accounts: null } : { account: nextDefault, accounts: nextIds };
+        let refused = null;
+        try {
+          computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
+        } catch (e) {
+          refused = e;
+        } finally {
+          lock.release(visit);
+        }
+        const failed = refused && asks.current(visit);
+        if (failed) openSheet = null;
+        await reopenSettings(failed ? ["That was not changed", refused.message] : null);
+      };
+      wrap.append(chip);
+    }
+    return wrap;
   }
   // ---- the section (Skyler's design, 2026-11-04): a card per provider, in
   // two groups (the person's own accounts and keys; the platform's keys,
@@ -245,6 +520,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     return ["connected", "set", "offered"].includes(p.state) ? "on" : "";
   };
   function connectionsSection(linked, uses) {
+    agentLocks = new WeakMap();
     const s = section("Connections");
     s.id = "settings-connections";
     const offered = linked?.providers ?? [];
@@ -486,7 +762,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     const more = el("div", "provider-details");
     more.append(...new Set(details));
     if (more.childElementCount) inner.append(more);
-    if (several && p.accounts.length) inner.append(accountsList(p));
+    if (several && p.accounts.length) inner.append(accountsList(p, theirs));
     // which agents may use it: all by default; one narrowed to a list uses
     // those; of two or more accounts, or a pick saved, which each uses
     if (agents.length) {
@@ -510,9 +786,11 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         flip.dataset.agent = a.fragment;
         flip.setAttribute("aria-pressed", String(allowed));
         named(flip, a.fragment, (t) => `${t} may use ${name}`, "aria-label");
+        const lock = lockFor(a, p.provider);
+        lock.add(flip);
         flip.onclick = async () => {
+          if (!lock.take()) return;
           const visit = asks.now("settings");
-          flip.disabled = true;
           openSheet = { provider: p.provider, visit };
           const all = offered.map((x) => x.provider);
           const now = a.connections ?? all;
@@ -536,7 +814,26 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         };
         line.append(face, use, flip);
         who.append(line);
-        if (allowed && several && (theirs.length >= 2 || a.accounts?.[p.provider])) who.append(accountPick(p, a, theirs));
+        if (allowed && several && (theirs.length >= 2 || a.accounts?.[p.provider] || Array.isArray(a.accountSets?.[p.provider]))) {
+          const { allowed: allowedList } = effectiveAllowed(p, a, theirs);
+          const mine = a.accounts?.[p.provider];
+          const showChips = theirs.length >= 2 || Array.isArray(a.accountSets?.[p.provider]);
+          const showPick = allowedList.length >= 2 || !!mine;
+          if (showChips || showPick) {
+            const controls = el("div", "provider-agent-controls");
+            if (showChips) {
+              const row = el("div", "provider-agent-control");
+              row.append(el("span", "provider-agent-control-label", "Accounts"), agentAccountsToggle(p, a, theirs));
+              controls.append(row);
+            }
+            if (showPick) {
+              const row = el("div", "provider-agent-control");
+              row.append(el("span", "provider-agent-control-label", "Default"), accountPick(p, a, theirs));
+              controls.append(row);
+            }
+            who.append(controls);
+          }
+        }
       }
       inner.append(who);
     }
