@@ -1143,11 +1143,14 @@ async fn hermes_running_with_modes(tier: Option<&str>) -> (Fake, Model, String, 
         fake.with(|w| {
             let models = &mut w.computer["models"];
             models["images"] = json!([CHEAP_ID, ROUTE_FALLBACK_ID, FALLBACK_ID, "deepseek/deepseek-v4.1-flash"]);
-            models["routes"]["cheap"]["private"] = json!(true);
+            let choices = models["choices"].as_array_mut().expect("the view's routes");
             for (tier, deep, fallback) in [("cheap", ROUTE_FALLBACK_ID, CHEAP_ID), ("medium", "deepseek/deepseek-v4.1-flash", FALLBACK_ID)] {
-                models["routes"][tier]["reasoning"] = json!("high");
-                models["routes"][tier]["deep"] = json!({ "id": deep, "reasoning": "max", "fallback": fallback });
+                let route = choices.iter_mut().find(|r| r["name"] == tier).expect("a listed route");
+                route["reasoning"] = json!("high");
+                route["deep"] = json!({ "id": deep, "reasoning": "max", "fallback": fallback });
             }
+            // a third route, by a name no code knows (FIN-1185)
+            choices.push(json!({ "name": THIRD_ROUTE, "private": false, "id": THIRD_ID, "fallback": FALLBACK_ID, "vision": FALLBACK_ID, "reasoning": "high" }));
             w.fragments.get_mut("juniper--k3x9").unwrap().files.insert("agent.json".into(), bytes::Bytes::from(json!({ "tier": tier, "reasoning": "low" }).to_string()));
         });
     }
@@ -1522,6 +1525,28 @@ async fn private_deep_falls_back_to_private_fast() {
 #[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
 async fn standard_deep_falls_back_to_cloudflare() {
     background_delegate_gate(false, Some("medium"), true).await;
+}
+
+/// The route a third agent.json picks (`hermes_running_with_modes`): a
+/// name no code knows, and its model's id.
+const THIRD_ROUTE: &str = "inkling";
+const THIRD_ID: &str = "inkling-2-small";
+
+/// Goal: an agent whose agent.json picks a route no code names, a third
+/// one its deployment lists (FIN-1185), runs on that route's model by its
+/// id, its route said in each call, at the route's effort; its config
+/// names both. Failed before FIN-1185: Hermes read two fixed routes, and
+/// ran an unknown pick on `cheap`'s.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn an_agent_on_a_third_route_runs_on_it() {
+    let (_fake, model, _chat, c) = hermes_running_with_modes(Some(THIRD_ROUTE)).await;
+    let calls: Vec<_> = model.calls.lock().unwrap().iter().filter(|c| c.path.ends_with("/chat/completions") && c.body.get("tools").is_some()).cloned().collect();
+    assert!(!calls.is_empty() && calls.iter().all(|c| c.model == THIRD_ID && c.tier.as_deref() == Some(THIRD_ROUTE) && c.body["reasoning_effort"] == "high"), "its route's model, its route said, at its effort: {calls:?}");
+    let config = c.exec_out(&["cat", "/data/hermes/profiles/juniper--k3x9/config.yaml"]);
+    for want in [format!("  default: \"{THIRD_ID}\"\n"), format!("    x-fragment-tier: \"{THIRD_ROUTE}\"\n")] {
+        assert!(config.contains(&want), "its config has {want:?}:\n{config}");
+    }
 }
 
 async fn background_delegate_gate(deploying: bool, tier: Option<&str>, fallback: bool) {
@@ -6017,7 +6042,7 @@ async fn an_agent_runs_on_its_owners_model() {
     // the deployment's models change while it runs (a release): its view
     // names the new id, and the next turn's calls name it, nothing restarted
     let next = "z-ai/glm-5.4-flash";
-    fake.with(|w| w.computer["models"]["cheap"] = json!(next));
+    fake.with(|w| w.computer["models"]["choices"][0]["id"] = json!(next));
     let t = Instant::now();
     while !config().contains(&format!("  default: \"{next}\"\n")) {
         assert!(t.elapsed() < Duration::from_secs(30), "the profile never named the new id; its config:\n{}", config());
