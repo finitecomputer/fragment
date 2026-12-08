@@ -1226,10 +1226,12 @@ sleep answers within 14 minutes.
     Each record that wakes the computer (below, "A wake subscription")
     is said on it as `{"type":"posted", agent, fragment, channel, seq}`,
     `agent` the subscriber's identity (an npub), before the computer's
-    own bookkeeping of the wake. It keeps nothing awake and the lifecycle
-    never counts it, so a guest holds it all the time it runs. Only the
-    running start's socket is told, and one at a time: opening another
-    closes those before it. A notice is not a delivery: one sent while
+    own bookkeeping of the wake, and only for an agent the computer runs.
+    It keeps nothing awake and the lifecycle never counts it, so a guest
+    holds it all the time it runs. Only the running start's socket is
+    told, and one at a time: opening another closes those before it. One
+    a browser opens (naming an `Origin`) is refused 403: a page in the
+    guest's browser is not the guest. A notice is not a delivery: one sent while
     the socket is down, or lost with it, is never sent again, so a guest
     reads every channel it follows once each time it opens the socket,
     and pings it as it pings the keepalive. A platform before it answers
@@ -1258,8 +1260,9 @@ sleep answers within 14 minutes.
   computer on each new record but that agent's own words (it was awake
   to post them): another agent's of the same computer wakes it too (an
   ask the CLI posts as one agent is another's to answer), and so does
-  the agent's own record on its `tasks` (an ask's answer, which its
-  bridge posts there as it) or one its door relays (its owner's words).
+  the agent's own record on its own fragment's `tasks` (an ask's answer,
+  which its bridge posts there as it) or one its door relays (its owner's
+  words).
   Only a computer's egress can ask for one, as a member who may read the
   channel; it goes with the membership. No record is pushed into the
   guest: each wake tells its notices socket which chat has news

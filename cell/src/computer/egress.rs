@@ -241,6 +241,12 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         // keeping nothing awake): each the computer object's own WebSocket
         "/api/computer/keepalive" | "/api/computer/notices" => {
             let kind = path.trim_start_matches("/api/computer/");
+            // a page in the guest's browser could open it too (a browser
+            // names its page's origin on every WebSocket); the guest's own
+            // client names none
+            if kind == "notices" && req.headers().get("origin")?.is_some() {
+                return Err(CellError::new(ErrorCode::Forbidden, "the notices socket is the guest's own, not a page's"));
+            }
             let headers = Headers::new();
             headers.set(KIND_HEADER, kind)?;
             for k in ["upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"] {

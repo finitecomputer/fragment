@@ -5062,12 +5062,20 @@ impl ComputerCell {
     }
 
     /// A wake's notice (its frame, as the fragment wrote it), sent to each
-    /// notices socket of the running start. One not sent is passed over,
-    /// never the wake's failure: the guest reads every chat as it opens its
+    /// notices socket of the running start, for an agent it runs: one moved
+    /// off it keeps its wake subscriptions elsewhere, and its chats are no
+    /// longer its guest's to hear of. One not sent is passed over, never
+    /// the wake's failure: the guest reads every chat as it opens its
     /// socket again.
     fn send_notice(&self, frame: &str) {
         let open = self.state.get_websockets_with_tag("notices");
         if open.is_empty() {
+            return;
+        }
+        let Some(agent) = crate::json_text::<Value>(frame).ok().and_then(|v| v["agent"].as_str().map(str::to_string)) else { return };
+        // bounded: at most AGENTS_MAX rows
+        let Ok(rows) = self.rows("SELECT identity FROM agents", vec![]) else { return };
+        if !rows.iter().any(|r| r["identity"].as_str().is_some_and(|i| fragment_core::npub::display(i) == agent)) {
             return;
         }
         let Ok(life) = self.lifecycle() else { return };
