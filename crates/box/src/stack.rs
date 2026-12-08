@@ -577,27 +577,18 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
     }
     // From here on a stop (systemd's SIGINT to the unit's group) reaches the
-    // node, which stops its image builds and itself, while this process
-    // outlives it to remove a build it left; a stop during the first
-    // start's image build ends the build, never leaves it. Any other
-    // termination kills what this process started, then removes the same.
-    // Before anything starts, so nothing is left unwatched. The agents'
-    // computers are never removed here: the node keeps them (`KEEP_VAR`)
-    // for its next start, where each agent's takes its own back.
+    // node, which stops itself, while this process outlives it to say how
+    // the run ended. Any other termination kills what this process started.
+    // Before anything starts, so nothing is left unwatched. Nothing on the
+    // engine is removed here: the node keeps the agents' computers
+    // (`KEEP_VAR`) for its next start, where each agent's takes its own
+    // back, and a box builds no image (`computer_image`), so its node never
+    // starts celld's image builder.
     let interrupt = devstack::signals::outlive_interrupt()?;
-    let engine = tools.engine.clone();
     devstack::signals::on_termination(move |signal| {
         println!("fragment-box: signal {signal}: stopped the node; its computers stay on the engine for its next start");
-        // a stop asked for (an operator's SIGTERM), as the unit's SIGINT
-        // is: it ends clean, unless an image build the node left stays
-        let code = match engine.remove_orphan_builder() {
-            Ok(_) => 0,
-            Err(e) => {
-                println!("fragment-box: could not remove the image build the node left: {e:#}");
-                1
-            }
-        };
-        std::process::exit(code);
+        // a stop asked for (an operator's SIGTERM), as the unit's SIGINT is
+        std::process::exit(0);
     })?;
     let Plan { fleet, door } = plan(config, release, &state)?;
     // the start, judged once: a stop asked for during it (systemd's SIGINT,
@@ -607,13 +598,8 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         Ok(started) => started,
         Err(e) => {
             devstack::signals::wait_if_terminating();
-            let removed = tools.engine.remove_orphan_builder();
-            match &removed {
-                Ok(_) => println!("fragment-box: stopped before its node was ready; its computers stay on the engine for its next start"),
-                Err(r) => println!("fragment-box: could not remove the image build the node left: {r:#}"),
-            }
+            println!("fragment-box: stopped before its node was ready; its computers stay on the engine for its next start");
             if interrupt.settle()? {
-                removed?;
                 println!("fragment-box: stopped during its start, as asked");
                 return Ok(());
             }
@@ -658,7 +644,6 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     // until a stop is asked for, or the node or OpenBao ends by itself,
     // which fails the run, whatever its status (devstack's watch.rs)
     let end = devstack::watch::until_end(node, Some(&mut bao), interrupt)?;
-    tools.engine.remove_orphan_builder()?;
     println!("fragment-box: {}; its computers left running stay on the engine for its next start", end.line());
     drop(bao);
     drop(inbox);
