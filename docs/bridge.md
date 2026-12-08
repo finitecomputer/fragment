@@ -82,7 +82,9 @@ with its default. What an image sets:
   flight, so a save never misses a claim that lands after it.
   `BRIDGE_SAVING` stays up past the hold while `/data/work` and the
   post-save disk read run, so the load watcher ignores the backup's own
-  CPU and network while new turns still claim normally.
+  CPU and network while new turns still claim normally (ignored once its
+  mtime exceeds `SAVING_MARKER_MAX_AGE_MS`, 15 minutes, so a failed
+  cleanup or cell rollback never strands it).
   `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out. An image with
   more to quiet names another file and answers the platform itself.
 - `BRIDGE_RUNTIME`: `relay` (with `BRIDGE_RELAY_SECRET_FILE`, the secret

@@ -391,6 +391,7 @@ impl ComputerCell {
                 v["heldUntil"] = json!(life.held_until_ms());
                 v["saveDue"] = json!(life.save_due_ms());
                 v["unmarkDue"] = json!(life.unmark_due_ms());
+                v["unmarkOwed"] = json!(life.unmark_owed());
                 v["phase"] = json!(life.phase);
                 v["failures"] = json!(life.failures());
                 // a container runs for this object, whichever start's

@@ -1386,6 +1386,13 @@ impl ComputerCell {
         while let Some(event) = queue.pop() {
             let mut life = self.lifecycle()?;
             let was = phase_told(&life, self.now());
+            // Remember whether the claim hold was still up before `Event::Saved`
+            // (e.g. an idle sleep cancelled during `/data/work` backup where
+            // `HomeSaved` ran while still sleeping and left `unheld: false`).
+            // In that case, release `hold`/`held`/`unheld` before `read_disk`
+            // so waiting claims never wait up to `SIZES_READ_MS` (30 s) for `du`,
+            // while keeping `/run/computer/saving` up until `perform`'s final unmark.
+            let held_before_saved = matches!(event, Event::Saved { .. }) && matches!(life.saving(), Some(Saving::Save { unheld: false, .. }));
             let logged = json!(event);
             let applied = event.clone();
             let now = self.now();
@@ -1439,8 +1446,13 @@ impl ComputerCell {
             // its disk and what its /data restores to, once an awake save
             // worked: read before the save's final unmark removes
             // `/run/computer/saving`, so `du` over `/data` never trips the
-            // guest's load watcher either (FIN-1134)
+            // guest's load watcher either (FIN-1134). If the claim hold was
+            // still up (e.g. a cancelled idle sleep), remove `hold`/`held`/`unheld`
+            // first while keeping `/run/computer/saving` up across `du`.
             if let Some(generation) = reads_disk_after(&applied, &life) {
+                if held_before_saved {
+                    self.unhold_claim(generation).await;
+                }
                 self.read_disk(generation, true).await;
             }
             for next in self.perform(step, until_ms, matches!(applied, Event::Held { .. } | Event::Saved { .. } | Event::SaveFailed { .. } | Event::Alarm)).await? {
@@ -1554,10 +1566,11 @@ impl ComputerCell {
         let hosts = self.swap_hosts().await?;
         self.arm(generation, &id, hosts).await?;
         // If the previous isolate went while final `/run/computer/saving`
-        // cleanup was still owed (and no newer save is under way), recover it
-        // now so the guest's load watcher is never left blind (FIN-1134).
-        if life.unmark_owed() && life.saving().is_none() {
-            return Ok(self.unhold(generation, true).await);
+        // cleanup was still owed (and no newer save is under way, and no retry
+        // alarm is already armed), arm the retry alarm via `Event::UnmarkFailed`
+        // rather than awaiting a container exec under the takeover lock (FIN-1134).
+        if life.unmark_owed() && life.saving().is_none() && life.unmark_due_ms().is_none() {
+            return Ok(Some(Event::UnmarkFailed { generation }));
         }
         Ok(None)
     }
@@ -3019,6 +3032,19 @@ impl ComputerCell {
                 console_error!("{}", json!({ "computer": id, "forget": rid, "error": e.message }));
             }
         }
+    }
+
+    /// Removes only the claim hold (`HOLD_UNMARK`, leaving `/run/computer/saving`
+    /// in place) before the post-save `du` read when a save ended with its claim
+    /// hold still up (e.g. a cancelled idle sleep), so waiting turns claim
+    /// immediately without waiting up to `SIZES_READ_MS` (FIN-1134).
+    async fn unhold_claim(&self, generation: u64) {
+        let _marking = self.marking.lock().await;
+        if !self.lifecycle().is_ok_and(|l| l.lets_go(generation)) || !self.container_running().await {
+            return;
+        }
+        let g = JsValue::from_f64(generation as f64);
+        let _ = self.mark(&g, HOLD_UNMARK, UNMARK_EXEC_MS).await;
     }
 
     /// Lets go of the guest's hold, within `UNMARK_EXEC_MS` (an `rm`): an

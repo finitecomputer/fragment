@@ -1581,7 +1581,7 @@ const CANCEL_CHECKS: [&str; 5] = [
     "a message as its idle sleep saves cancels the sleep: awake on the same container, the save going on and its guest still held, the message not yet taken",
     "its save let go, it answers the message on that container with no start made, its sleep's save kept as its newest, no failure told",
     "its owner's sleep asked as a save's let-go is in flight (the lever's stall-unhold): that let-go lands before the sleep's hold, never after, so a message during the sleep's held save is not taken there, and is answered once it slept and woke",
-    "a failed final unmark after HomeSaved retries on the alarm without starting another save, then clears unmarkDue cleanly",
+    "a failed final unmark after HomeSaved retries on the alarm without starting another save, then clears unmarkOwed and unmarkDue cleanly",
 ];
 /// The lever's `stall-unhold` in the cancel checks: how long a save's
 /// let-go of its hold waits between its look and its command.
@@ -1717,6 +1717,7 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
             after_failed_unmark = saves_of(api, c.id);
             after_failed_unmark["saving"].is_null()
                 && after_failed_unmark["saves"][0]["id"] != save_before["id"]
+                && after_failed_unmark["unmarkOwed"] == json!(true)
                 && after_failed_unmark["unmarkDue"].is_i64()
         });
     let saved_id = after_failed_unmark["saves"][0]["id"].clone();
@@ -1724,7 +1725,7 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
     let mut after_retry = Value::Null;
     let cleared = s.eventually(Duration::from_secs(30), || {
         after_retry = saves_of(api, c.id);
-        after_retry["unmarkDue"].is_null()
+        after_retry["unmarkOwed"] == json!(false) && after_retry["unmarkDue"].is_null()
     });
     s.ok(
         CANCEL_CHECKS[4],

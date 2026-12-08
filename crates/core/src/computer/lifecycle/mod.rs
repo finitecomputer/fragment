@@ -4,7 +4,7 @@
 use fragment_proto::computer::LifeEnd;
 use serde::{Deserialize, Serialize};
 
-use crate::computer::limits::{ALARM_LATE_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, SAVES_KEPT, SAVE_EVERY_MS, SAVE_SETTLE_MS, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, WONT_WAKE_RETRY_MS};
+use crate::computer::limits::{ALARM_LATE_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, SAVES_KEPT, SAVE_EVERY_MS, SAVE_SETTLE_MS, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, UNMARK_RETRY_MS, WONT_WAKE_RETRY_MS};
 
 mod event;
 mod legacy;
@@ -1086,13 +1086,16 @@ impl Lifecycle {
                     if settled || busy {
                         self.hold_for_save(generation, now_ms, &mut step);
                     } else if self.unmark_due_ms.is_some_and(|due| now_ms >= due) {
-                        self.unmark_due_ms = None;
+                        // Keep a fallback retry due until `Event::Unmarked` confirms
+                        // cleanup landed, so a failed `alarm_at()` or mid-exec crash
+                        // never strands `unmark_owed` without a due time (FIN-1134).
+                        self.unmark_due_ms = Some(now_ms + UNMARK_RETRY_MS);
                         self.unmark(generation, now_ms, &mut step);
                     }
                 } else if self.export_due_ms.is_some_and(|due| now_ms >= due) {
                     self.hold_for_save(generation, now_ms, &mut step);
                 } else if self.unmark_due_ms.is_some_and(|due| now_ms >= due) {
-                    self.unmark_due_ms = None;
+                    self.unmark_due_ms = Some(now_ms + UNMARK_RETRY_MS);
                     self.unmark(generation, now_ms, &mut step);
                 }
             }

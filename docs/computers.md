@@ -579,7 +579,8 @@ stays in place until `/data/work` and the post-save disk read finish, so
 the guest's load watcher ignores the backup's own CPU and network without
 blocking new claims; the DO removes it when the save ends or fails, and
 retries via the lifecycle alarm if that cleanup fails transiently or an
-isolate restarts mid-cleanup (never touching a newer save's marker). A
+isolate restarts mid-cleanup (never touching a newer save's marker), while
+the bridge also ignores a marker older than 15 minutes (`SAVING_MARKER_MAX_AGE_MS`). A
 sleep keeps both until its container is gone. A guest that never answers
 is saved anyway, the save recorded as not `held`. What the guest already
 claimed may run on. A fresh container never has the files: the DO removes

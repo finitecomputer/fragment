@@ -704,6 +704,10 @@ mod tests {
         // Alarm fires at `retry_at`: retries `Unhold` without starting another save (`Action::Hold`).
         let s = l.apply(Event::Alarm, retry_at);
         assert!(s.actions.contains(&Action::Unhold { generation: g }) && !s.actions.iter().any(|a| matches!(a, Action::Hold { .. })), "retries cleanup only, no Hold/Save: {s:?}");
+        // Even before `Event::UnmarkFailed` lands, a fallback `unmark_due_ms`
+        // stays armed so a failed `alarm_at()` or mid-exec crash cannot strand cleanup.
+        assert_eq!(l.unmark_due_ms(), Some(retry_at + UNMARK_RETRY_MS));
+        assert!(l.unmark_owed());
         // A second transient failure backs off (2 * UNMARK_RETRY_MS).
         let s = l.apply(Event::UnmarkFailed { generation: g }, retry_at + 100);
         assert_eq!(l.unmark_due_ms(), Some(retry_at + 100 + 2 * UNMARK_RETRY_MS));
