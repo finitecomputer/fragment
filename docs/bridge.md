@@ -80,11 +80,10 @@ with its default. What an image sets:
   and save markers (docs/computers.md, "The hold"). The bridge claims no
   turn while the hold exists, and answers it only while no claim is in
   flight, so a save never misses a claim that lands after it.
-  `BRIDGE_SAVING` stays up past the hold while `/data/work` and the
-  post-save disk read run, so the load watcher ignores the backup's own
-  CPU and network while new turns still claim normally (ignored once its
-  mtime exceeds `SAVING_MARKER_MAX_AGE_MS`, 15 minutes, so a failed
-  cleanup or cell rollback never strands it).
+  `BRIDGE_SAVING` holds the save's end and stays past the hold while
+  `/data/work` and the disk read after it run: the load watcher alone
+  reads it, believed until that end (`load::save_marked`), while new
+  turns claim as ever (below, "Work left running").
   `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out. An image with
   more to quiet names another file and answers the platform itself.
 - `BRIDGE_RUNTIME`: `relay` (with `BRIDGE_RELAY_SECRET_FILE`, the secret
@@ -496,10 +495,17 @@ own work. An idle server, an idle runtime and its desktop never do
   the computer is working while one of its last `LOAD_SLICES` (2
   minutes) was, counting only slices that began after its agents' work
   stopped holding it: a turn's own work (its last tool, the runtime's
-  reply) never holds the computer on. A slice the platform's hold
-  overlapped says nothing: the save's own work would hold the computer it
-  saves, and its end save it again; a hold stays as it was through a
-  save, so a long one never ends it while work runs. Disk writes are no measure: idle
+  reply) never holds the computer on. A slice a platform save overlapped
+  says nothing: the save's own work would hold the computer it saves, and
+  its end save it again (FIN-1134). One did when the hold was up at any
+  moment of it, or the save's marker (`BRIDGE_SAVING`) was believed at
+  its start or its end: the marker is written with the hold and stands
+  until the save is over, so one look at each slice's ends sees it. It
+  is believed until the end the platform wrote in it, at most
+  `SAVING_AHEAD_MAX_MS` (30 minutes) ahead, its one expiry: a marker the
+  platform failed to remove says nothing past it (FIN-1176). A hold stays
+  as it was through a save, so a long one never ends it while work runs.
+  Disk writes are no measure: idle
   write-back alone passes any useful floor. The measurements behind the
   floors are beside them.
 - **The bound is this life's**, never saved: a new life (a restart, a

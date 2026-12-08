@@ -332,11 +332,16 @@ pub const MEDIA_REDIRECTS_MAX: usize = 3;
 /// The bridge looks at the platform's hold this often, to answer it (the
 /// platform waits 20 s for the answer: docs/computers.md).
 pub const HOLD_POLL_MS: u64 = 100;
-/// Maximum age of `/run/computer/saving` (`BRIDGE_SAVING`) that still
-/// suppresses `load::watch` (FIN-1134): `HOLD_DEADLINE_MS` (90 s) +
-/// `SAVE_DEADLINE_MS` (13 m) + `SIZES_READ_MS` (30 s) = 15 minutes
-/// (`ALARM_WALL_MS`). Bounds the marker's effect if a cleanup alarm fails or
-/// the cell rolls back to an older release that does not remove `saving`.
+/// The platform's save marker (`BRIDGE_SAVING`, load.rs `save_marked`)
+/// holds its save's end, which it writes 15 minutes ahead
+/// (docs/computers.md, "The hold"). One further ahead than twice that, on
+/// this clock, is no save's: a clock that far off, or a file it did not
+/// write. The marker is a line of digits: at most this long.
+pub const SAVING_AHEAD_MAX_MS: u64 = 30 * 60 * 1000;
+pub const SAVING_MARKER_MAX_BYTES: usize = 32;
+/// An empty marker, as a platform from before the end was written leaves
+/// it (FIN-1134's `touch`), is believed this long from its mtime: that
+/// platform's save's bound (the debt ledger).
 pub const SAVING_MARKER_MAX_AGE_MS: u64 = 15 * 60 * 1000;
 /// An answer to the hold (what the save may leave out) is at most this
 /// long: the platform reads it whole, and refuses a longer one.

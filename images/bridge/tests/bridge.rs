@@ -2588,7 +2588,9 @@ async fn held_it_claims_nothing() {
 
 /// Goal (FIN-1134): while `/run/computer/saving` remains up after
 /// `/run/computer/hold` is released (backing up `/data/work`), the bridge
-/// still claims and answers new messages immediately (P9 preserved).
+/// still claims and answers new messages immediately (P9 preserved): the
+/// marker, with its save's end in it (FIN-1176), is the load watcher's
+/// alone.
 #[tokio::test]
 async fn saving_without_hold_still_claims_turns() {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
@@ -2596,7 +2598,7 @@ async fn saving_without_hold_still_claims_turns() {
     let dir = support::dir("saving-claims");
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
     following(&fake, 2).await;
-    std::fs::write(dir.join("saving"), b"").expect("saving marker");
+    std::fs::write(dir.join("saving"), format!("{}\n", fragment_bridge::log::now_ms() + 15 * 60_000)).expect("saving marker");
     let one = fake.say(&chat, &person("paul"), json!({ "text": "during work backup" }));
     let t = turn_of("juniper", &chat, seq(&one));
     fake.until(WAIT, "turn claimed and ended while saving marker exists without hold", |w| !ends_of(w, &chat, &t).is_empty()).await;
