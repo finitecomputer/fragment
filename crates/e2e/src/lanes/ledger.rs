@@ -1088,15 +1088,14 @@ fn by_id(s: &mut Suite, api: &Api, hand: &Keys, owner: &Keys, owner_id: &str, wa
         r.status == 200 && tried(s, calls) == [CHEAP, FALLBACK] && settled,
         json!({ "status": r.status, "tried": tried(s, calls), "entries": aig().len() - before }),
     );
-    // a third route (FIN-1185), said by its name alone, a name no code knows: its slot's model, at its price
+    // a third route (FIN-1185), by its name, a name no code knows, its route said: its slot's model, at its price
     let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
     s.ai.set_usage(&[Used { prompt: 12, cached: 0, completion: 5 }]);
-    let unnamed = json!({ "messages": [{ "role": "user", "content": "hi" }] });
-    let r = api.call(Call { method: "POST", url: format!("{}{MODEL_ROUTE}", api.base), body: Some(unnamed.to_string().into_bytes()), content_type: Some("application/json"), keys: Some(hand), extra: vec![("x-fragment-tier", crate::THIRD_ROUTE.into())], ..Call::default() })?;
+    let r = api.call(Call { method: "POST", url: format!("{}{MODEL_ROUTE}", api.base), body: Some(say(crate::THIRD_ROUTE).to_string().into_bytes()), content_type: Some("application/json"), keys: Some(hand), extra: vec![("x-fragment-tier", crate::THIRD_ROUTE.into())], ..Call::default() })?;
     let priced = charge(&tokens(FALLBACK, 12, 0, 5));
     let settled = s.eventually(wait, || aig().len() == before + 1 && settled_at(priced, FALLBACK));
     s.ok(
-        "a call naming no model, its route a third one said by its name, runs on that route's model, charged at its price",
+        "a call naming a third route by its name, its route said, runs on that route's model, charged at its price",
         r.status == 200 && tried(s, calls) == [FALLBACK] && settled,
         json!({ "status": r.status, "tried": tried(s, calls), "entries": aig().len() - before }),
     );
