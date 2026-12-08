@@ -137,8 +137,9 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Risk:** none known: the rules above leave an unbound row no other
   life to act for. The window only costs the code above.
 - **Delete when:** production has run this release and its log says the
-  binding left nothing (`signin-lives` lines stop, or `bound`, `forgotten`
-  and `waiting` are 0), by 2026-12-22. Then a Registry step forgets any
+  binding left nothing: `signin-lives` lines (one each run while a name is
+  left, `waiting` counting names whose fragment did not answer) stop while
+  people still sign in, by 2026-12-22. Then a Registry step forgets any
   unbound row left and drops the `*_unbound` indexes and `site_lives`;
   `its_life` takes a row's life only, the create asks the registry
   nothing, `UNBOUND`, `BINDS`, `FORGETS_UNBOUND` and `bind_lives` go, and
