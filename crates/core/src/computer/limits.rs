@@ -143,6 +143,20 @@ const _: () = assert!(DISK_EXIT_WAIT_MS < SLEEP_DEADLINE_MS, "a disk's stop fits
 /// Object's alarm leaves them, so a full disk's save fits): this catches a
 /// report its isolate lost.
 pub const SAVE_DEADLINE_MS: i64 = 13 * 60_000;
+/// How long a hold's markers (`hold_mark`: `hold` and `saving`) stand from
+/// its touch: the end each carries, which its guest believes no longer.
+/// The longest the lifecycle holds a guest from one touch: a sleep's hold,
+/// save and stop, each to its deadline (an awake save's hold, save and the
+/// disk read after it end sooner; a hold asked again touches again). So a
+/// marker whose removal was lost ends on its own, never retried, and none
+/// ends while the hold that wrote it is under way (FIN-1176).
+pub const MARKED_MS: i64 = HOLD_DEADLINE_MS + SAVE_DEADLINE_MS + SLEEP_DEADLINE_MS;
+/// An image believes no marker's end further ahead than this, on its own
+/// clock (docs/computers.md, "The hold"; images/bridge limits.rs
+/// `MARKER_AHEAD_MAX_MS`): a clock that far off, or a file the platform
+/// did not write.
+const MARKED_AHEAD_MAX_MS: i64 = 30 * 60_000;
+const _: () = assert!(MARKED_MS + 5 * 60_000 <= MARKED_AHEAD_MAX_MS, "a marker's end is believed by a guest whose clock is minutes behind");
 /// Saves of `/data` kept: a wake restores the newest that restores, and
 /// falls back to the one before it (docs/computers.md, "Saves and what a
 /// wake restores"). Beside these, the save its running life came up from

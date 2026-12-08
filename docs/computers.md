@@ -566,7 +566,8 @@ only to itself.
 ### The hold
 
 A handshake before every save. The DO removes `/run/computer/held`,
-touches `/run/computer/hold`, writes `/run/computer/saving`, and waits up
+writes `/run/computer/hold` and `/run/computer/saving` (their end in
+each: "The markers' end", below), and waits up
 to `HOLD_WAIT_MS` (20 s) for the guest to touch `/run/computer/held`: its
 answer that it claims nothing now (no claim in flight, none new while the
 hold exists) and has copied what a hot copy would tear. Then the DO
@@ -578,21 +579,29 @@ any save, and nothing in it is copied under the hold). A sleep keeps the
 hold until its container is gone. A guest that never answers is saved
 anyway, the save recorded as not `held`. What the guest already claimed
 may run on. A fresh container never has the files: the DO removes them
-from one started from a snapshot. A new isolate's takeover lets go of a
-guest its lifecycle says nothing holds, since the isolate before it may
-have gone between a save's end and its let-go.
+from one started from a snapshot. An awake save's disk read after it
+runs only once a let-go just before it landed, so a turn waiting on the
+hold never waits behind it.
 
-- **The save's marker.** `/run/computer/saving` holds the save's end:
+- **The save's marker.** `/run/computer/saving` stays past the hold,
+  until `/data/work` and the disk read after the save are done: until
+  then the guest's load watcher takes the computer's CPU and network for
+  the save's own, never its agents' work, while new turns are claimed as
+  ever.
+
+- **The markers' end.** `hold` and `saving` each hold the hold's end:
   one decimal line, milliseconds since the Unix epoch in real time,
-  `HOLD_DEADLINE_MS` + `SAVE_DEADLINE_MS` + the disk read after it (15
-  minutes) past the hold's touch (`fragment_core::computer::hold_mark`).
-  Until then, or until the DO removes it, the guest's load watcher takes
-  the computer's CPU and network for the save's own (`/data/work`'s backup
-  and the disk read), never its agents' work, while new turns are claimed
-  as ever. The end it carries is its one expiry: the DO removes it when
-  the save ends, fails or is cancelled, in one try that is never retried
-  (FIN-1176), and a guest believes none past its end. A newer hold writes
-  its own end over it.
+  `MARKED_MS` (the longest the lifecycle holds a guest: a sleep's hold,
+  save and stop, each to its deadline, 20.5 minutes) past the hold's
+  touch (`fragment_core::computer::hold_mark`), and never more than 30
+  minutes ahead, which a guest believes no further. A guest believes each
+  until its end or until the DO removes it. The DO removes them when the
+  save ends, fails or is cancelled, each let-go in one try that is never
+  retried (FIN-1176): one that is lost ends at its end, so no lost removal
+  keeps a guest from its turns. A newer hold writes its own end over them.
+  A guest reads a marker with no end (from a release before the end was
+  written) as before: `hold` while it exists, `saving` 15 minutes from its
+  mtime.
 
 - **What the save leaves out.** `held` may name, one per line, what the
   save of `/data` leaves out: gitignore patterns relative to `/data`, the

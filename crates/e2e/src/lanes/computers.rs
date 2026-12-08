@@ -1576,12 +1576,13 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
 
 /// The checks of a wake into an idle sleep (docs/computers.md, Lifecycle),
 /// each skipped off the stub and the fakes.
-const CANCEL_CHECKS: [&str; 5] = [
+const CANCEL_CHECKS: [&str; 6] = [
     "with nothing holding it, it goes to sleep on its own, its sleep's save under way (held there by the lever's hold-saves)",
     "a message as its idle sleep saves cancels the sleep: awake on the same container, the save going on and its guest still held, the message not yet taken",
     "its save let go, it answers the message on that container with no start made, its sleep's save kept as its newest, no failure told",
     "its owner's sleep asked as a save's let-go is in flight (the lever's stall-unhold): that let-go lands before the sleep's hold, never after, so a message during the sleep's held save is not taken there, and is answered once it slept and woke",
-    "its isolate gone as an awake save let go of its guest past its home (the node crashed in that let-go's stall-unhold): the new isolate's takeover lets go, so a message is answered on that container at once, not at the lost save's deadline, which its clock then passes",
+    "an idle sleep cancelled past its home's backup (the lever's hold-work), its let-go before its disk's read failing (the lever's fail-unhold): the message, held till then, is answered, that read never made under the hold, its save's last let-go letting go (#1801's)",
+    "an idle sleep cancelled before its home's backup, its let-go past its home and the one before its disk's read both failing: the message, held till then, is answered, that read never made under the hold, its save's last let-go letting go (#1801's)",
 ];
 /// The lever's `stall-unhold` in the cancel checks: how long a save's
 /// let-go of its hold waits between its look and its command.
@@ -1684,7 +1685,7 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
         std::thread::sleep(left);
     }
     let before = replies().len();
-    let asked = say(42, "are you held?")?;
+    say(42, "are you held?")?;
     let quiet = !s.eventually(Duration::from_secs(10), || replies().len() > before);
     let let_go = lever_with(api, c.id, json!({ "op": "hold-saves", "on": false }))?;
     let answered = s.eventually(c.wake, || replies().len() > before);
@@ -1706,62 +1707,91 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
             && after["generation"].as_u64() > woke["generation"].as_u64(),
         json!({ "settling": settling, "sleeping": sleeping, "quiet": quiet, "after": after }),
     );
-    // its isolate gone as an awake save let go of its guest past its home
-    // (Codex on FIN-1176): its turn's end is saved, held at the gate, then
-    // let go of past its home, that let-go held after its look; the node
-    // crashes there, the home's record stored and the guest still held.
-    // The new isolate's takeover lets go, so a message is answered at once
-    // on that container, never at the lost save's deadline (13 minutes),
-    // which its clock then moves past, ending that save. On workerd alone:
-    // its containers outlive a crash of the node
-    let mut added = 2;
-    if s.on_celld() {
-        s.skip(CANCEL_CHECKS[4], "a celld node that starts again reaps the VMs it left, so no container is left to take over (docs/self-host.md, seam 2)");
-    } else {
-        let gate = lever_with(api, c.id, json!({ "op": "hold-saves", "on": true }))?;
-        let (due, settling) = drive_settle(s, api, c.id, asked.body["record"]["at"].as_i64().unwrap_or(i64::MAX))?;
-        let gated = due
-            && s.eventually(SAVE_TAKEN, || {
-                let v = saves_of(api, c.id);
-                v["phase"]["phase"] == "awake" && v["saving"]["step"] == "save"
-            });
-        let stall = lever_with(api, c.id, json!({ "op": "stall-unhold", "ms": UNHOLD_STALL.as_millis() as u64 }))?;
-        let opened = lever_with(api, c.id, json!({ "op": "hold-saves", "on": false }))?;
-        let mut lost = Value::Null;
-        let stalled = s.eventually(Duration::from_secs(30), || {
-            lost = saves_of(api, c.id);
-            lost["saving"]["unheld"] == true && lost["stallUnhold"] == false
-        });
-        s.crash()?;
-        s.start(false)?;
-        let before = replies().len();
-        let back = say(43, "back after the crash?")?;
-        let answered = s.eventually(c.wake, || replies().len() > before);
-        let after = view();
-        let past = clock_on(api, c.id, fragment_core::computer::SAVE_DEADLINE_MS).is_ok();
-        let ended = s.eventually(Duration::from_secs(60), || saves_of(api, c.id)["saving"].is_null());
-        s.ok(
-            CANCEL_CHECKS[4],
-            gate.status == 200
-                && gated
-                && stall.status == 200
-                && opened.status == 200
-                && stalled
-                && back.status == 200
-                && answered
-                && replies().last().is_some_and(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("back after the crash?")))
-                && after["generation"] == lost["generation"]
-                && past
-                && ended,
-            json!({ "settling": settling, "lost": lost, "after": after }),
-        );
-        added += 1;
-    }
+    // a sleep's save cancelled by a message, its claim's let-go failing,
+    // never keeps that message behind its disk's read (#1801): cancelled
+    // past its home (its claim let go only before the read) and before it
+    // (let go past its home, and again before the read)
+    failed_release_check(s, api, c, say, FailedRelease { check: CANCEL_CHECKS[4], gate: "hold-work", fails: 1, n: 43, text: "are you back now?" })?;
+    failed_release_check(s, api, c, say, FailedRelease { check: CANCEL_CHECKS[5], gate: "hold-saves", fails: 2, n: 44, text: "and back again?" })?;
     // asleep, as the checks after it begin
     std::thread::sleep(QUEUE_DRAIN);
     let slept = api.signed(c.owner, "POST", &format!("/api/computers/{}/sleep", c.id), Some(&json!({})))?;
     anyhow::ensure!(slept.body["phase"] == "asleep", "asleep after the cancel checks: {slept}");
-    Ok(added)
+    Ok(4)
+}
+
+/// One of the failed-release cancel checks (#1801's): where its sleep's
+/// save is held (`gate`: `hold-work` past its home, `hold-saves` before
+/// it), and how many of its let-gos fail (`fail-unhold`), and its message.
+struct FailedRelease<'a> {
+    check: &'a str,
+    gate: &'a str,
+    fails: u32,
+    n: u32,
+    text: &'a str,
+}
+
+/// Asleep, then awake on always-on and asleep on its own, its sleep's save
+/// held at `gate`; a message cancels the sleep, its let-gos set to fail.
+/// The message is held until the gate opens, then answered, its disk not
+/// read since the gate (its sizes' time unchanged: the read after the save
+/// is made only once its claim is let go) and its save's last let-go done.
+/// Ends awake.
+fn failed_release_check(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) -> Result<crate::api::Reply>, f: FailedRelease) -> Result<()> {
+    let view = || api.signed(c.owner, "GET", &format!("/api/computers/{}", c.id), None).map(|r| r.body).unwrap_or(Value::Null);
+    let replies = || agent_replies(&records(api, c.owner, c.chat, "chat"), c.identity);
+    // when its disk was last read after a save (none: never), as its owner's view says
+    let read_at = || api.signed(c.owner, "GET", &format!("/api/computers/{}", c.id), None).ok().filter(|r| r.status == 200).map(|r| r.body["sizes"]["at"].clone());
+    std::thread::sleep(QUEUE_DRAIN);
+    let slept = api.signed(c.owner, "POST", &format!("/api/computers/{}/sleep", c.id), Some(&json!({})))?;
+    anyhow::ensure!(slept.body["phase"] == "asleep", "asleep before a failed release's check: {slept}");
+    let on = lever_with(api, c.id, json!({ "op": "always-on", "on": true }))?;
+    let up = s.eventually(c.wake, || view()["phase"] == "awake");
+    let gated = lever_with(api, c.id, json!({ "op": f.gate, "on": true }))?;
+    let off = lever_with(api, c.id, json!({ "op": "always-on", "on": false }))?;
+    // its sleep's save under way, its guest held, at the gate
+    let mut at_gate = Value::Null;
+    let held = s.eventually(Duration::from_secs(60), || {
+        at_gate = saves_of(api, c.id);
+        at_gate["phase"]["phase"] == "sleeping" && at_gate["saving"]["step"] == "save" && at_gate["saving"]["held"] == true && (f.gate != "hold-work" || at_gate["holdWork"] == "waiting")
+    });
+    let read_before = read_at();
+    let fail = lever_with(api, c.id, json!({ "op": "fail-unhold", "times": f.fails }))?;
+    let before = replies().len();
+    say(f.n, f.text)?;
+    let cancelled = s.eventually(Duration::from_secs(15), || saves_of(api, c.id)["phase"]["phase"] == "awake");
+    // its save holds its guest to the gate: the message not taken yet
+    std::thread::sleep(QUEUE_DRAIN);
+    let waiting = replies().len() == before;
+    let opened = lever_with(api, c.id, json!({ "op": f.gate, "on": false }))?;
+    let answered = s.eventually(c.wake, || replies().len() > before);
+    // read at once: its turn's own save comes `SAVE_SETTLE_MS` after it
+    let read_after = read_at();
+    let mut after = Value::Null;
+    let cleared = s.eventually(Duration::from_secs(30), || {
+        after = saves_of(api, c.id);
+        after["saving"].is_null()
+    });
+    s.ok(
+        f.check,
+        on.status == 200
+            && up
+            && gated.status == 200
+            && off.status == 200
+            && held
+            && fail.status == 200
+            && cancelled
+            && waiting
+            && opened.status == 200
+            && answered
+            && replies().last().is_some_and(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains(f.text)))
+            && read_before.is_some()
+            && read_after == read_before
+            && after["failUnhold"] == 0
+            && cleared,
+        json!({ "atGate": at_gate, "after": after, "waiting": waiting, "readBefore": read_before, "readAfter": read_after }),
+    );
+    Ok(())
 }
 
 /// The crash checks, each skipped off the stub and the fakes. The ones

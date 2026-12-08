@@ -24,17 +24,20 @@ const _: () = assert!(LEFT_OUT_MAX * 2 <= HELD_ANSWER_MAX_BYTES, "the answer's b
 pub const SAVED_DIRS: [&str; 2] = ["/data", "/data/work"];
 
 /// The hold's touch (docs/computers.md, "The hold"), run in the guest
-/// through `sh -c`: it clears the last answer, touches `hold`, and writes
-/// `saving`: its save's end, `until_ms` (ms since the Unix epoch, real
-/// time), as one decimal line. The guest takes the computer's CPU and
-/// network for the save's own until then, or until the platform removes
-/// the file, whichever is first: the end it carries is its one expiry. A
-/// newer hold's touch replaces it whole. Written after `hold`, so a guest
-/// reading it as it is written is held already. A bridge that reads only
-/// its mtime (an image from before the end was written) finds it fresh.
+/// through `sh -c`: it clears the last answer, then writes `hold` (claim
+/// nothing) and `saving` (the computer's CPU and network are the save's),
+/// each holding the hold's end, `until_ms` (ms since the Unix epoch, real
+/// time; `MARKED_MS` on), as one decimal line. Its guest believes each
+/// until then, or until the platform removes it, whichever is first: the
+/// end it carries is its one expiry, so one whose removal was lost ends on
+/// its own. A newer hold's touch writes both whole again. `hold` first, so
+/// a guest that finds `saving` is held already; each by one `printf`, so
+/// a guest reads it empty (as a cell before the end wrote it) or whole.
+/// An image from before the end was written reads `hold` while it exists
+/// and `saving` by its mtime, as before.
 pub fn hold_mark(until_ms: i64) -> String {
-    assert!(until_ms > 0, "a save's end is a time");
-    format!("rm -f /run/computer/held /run/computer/unheld && mkdir -p /run/computer /data/work && touch /run/computer/hold && printf '%s\\n' {until_ms} > /run/computer/saving")
+    assert!(until_ms > 0, "a hold's end is a time");
+    format!("rm -f /run/computer/held /run/computer/unheld && mkdir -p /run/computer /data/work && printf '%s\\n' {until_ms} > /run/computer/hold && printf '%s\\n' {until_ms} > /run/computer/saving")
 }
 
 /// What a guest's answer to the hold (`/run/computer/held`, docs/computers.md)
@@ -103,10 +106,10 @@ mod tests {
     }
 
     /// Goal (FIN-1176): the hold's touch, run by `sh` with its paths moved
-    /// under a scratch root, clears the last answer, touches `hold`, and
-    /// leaves `saving` holding its save's end alone, one decimal line (what
-    /// the bridge reads: images/bridge load.rs). Replay: a newer hold's
-    /// touch replaces the end whole, never appends to it. Invalid: a hold
+    /// under a scratch root, clears the last answer and leaves `hold` and
+    /// `saving` each holding the hold's end alone, one decimal line (what
+    /// the bridge reads: images/bridge marker.rs). Replay: a newer hold's
+    /// touch replaces each end whole, never appends to it. Invalid: a hold
     /// with no end is refused.
     #[test]
     fn a_hold_marks_its_saves_end() {
@@ -120,12 +123,13 @@ mod tests {
         };
         std::fs::write(run.join("held"), "an answer to the hold before").unwrap();
         std::fs::write(run.join("unheld"), "its word").unwrap();
+        let ends = || ["hold", "saving"].map(|m| std::fs::read_to_string(run.join(m)).unwrap());
         mark(1_765_000_000_000);
-        assert_eq!(std::fs::read_to_string(run.join("saving")).unwrap(), "1765000000000\n");
-        assert!(run.join("hold").exists() && work.is_dir());
+        assert_eq!(ends(), ["1765000000000\n"; 2]);
+        assert!(work.is_dir());
         assert!(!run.join("held").exists() && !run.join("unheld").exists(), "only an answer to this hold counts");
         mark(1_765_000_900_000);
-        assert_eq!(std::fs::read_to_string(run.join("saving")).unwrap(), "1765000900000\n", "a newer hold's end, alone");
+        assert_eq!(ends(), ["1765000900000\n"; 2], "a newer hold's end, alone");
         assert!(std::panic::catch_unwind(|| hold_mark(0)).is_err(), "no end");
         assert!(std::panic::catch_unwind(|| hold_mark(-1)).is_err(), "no end");
         std::fs::remove_dir_all(&root).unwrap();
