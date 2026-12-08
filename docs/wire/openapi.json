@@ -410,6 +410,14 @@
           "key": {
             "type": "string"
           },
+          "lease": {
+            "default": null,
+            "description": "Optional placement lease token; when present, only clears the pending\nrow if its stored lease still matches so a stale writer cannot clear\na newer reservation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "shard": {
             "type": "string"
           }
@@ -3046,7 +3054,10 @@
           "private_while_reaching",
           "unshare_first",
           "trial_seat_of_one",
-          "prepaid_seats_taken"
+          "prepaid_seats_taken",
+          "not_private",
+          "placement_stale",
+          "head_moved"
         ],
         "type": "string",
         "x-fragment-direction": "out",
@@ -3558,6 +3569,84 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "SessionCommitAnswer": {
+        "description": "Answer to `POST /api/f/{name}/sessions/commit`.",
+        "properties": {
+          "commit": {
+            "description": "New `main` commit SHA (or existing `main` head when `unchanged` is true).",
+            "type": "string"
+          },
+          "unchanged": {
+            "default": false,
+            "description": "True when `CodeStorage` reported 412 (all file bytes were already at `main`).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "commit",
+          "unchanged"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SessionCommitFile": {
+        "additionalProperties": false,
+        "description": "One file upserted in `POST /api/f/{name}/sessions/commit`.",
+        "properties": {
+          "base64": {
+            "description": "Base64-encoded file bytes (standard alphabet).",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "base64"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SessionCommitRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/f/{name}/sessions/commit`: atomically commits a batch of\nprivate Session Archive files (`sessions/<key>.json`, `files/...`, and/or\n`index/<kind>.json`) to `main` while enforcing strict `only_you` privacy\non the `Fragment` DO and verifying the caller's fenced placement `lease`\non the owner's `Principal` DO across the `CodeStorage` commit.",
+        "properties": {
+          "expectedHead": {
+            "default": null,
+            "description": "Expected `main` commit SHA for compare-and-swap (`None` only before `main` exists).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "description": "Upserted archive files in this batch.",
+            "items": {
+              "$ref": "#/components/schemas/SessionCommitFile"
+            },
+            "type": "array"
+          },
+          "lease": {
+            "default": null,
+            "description": "Fenced placement lease returned by `POST /api/sessions/placement`.\nRequired whenever `files` contains any `sessions/<key>.json` file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "Commit message recorded on `main`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "files"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "SessionCreatePlacement": {
         "additionalProperties": false,
         "description": "One conversation routed to a newly created Session Archive shard.",
@@ -3687,6 +3776,10 @@
             },
             "type": "array"
           },
+          "lease": {
+            "description": "Fenced placement lease token authorizing commits for this wave's keys.\nMoving any key with `replaceFrom` or placing a newer wave immediately\nsupersedes earlier leases for that key at commit time.",
+            "type": "string"
+          },
           "version": {
             "format": "int64",
             "type": "integer"
@@ -3694,6 +3787,7 @@
         },
         "required": [
           "version",
+          "lease",
           "created"
         ],
         "type": "object",
@@ -5214,6 +5308,195 @@
         "summary": "What of theirs an agent member's owner lends it here for someone else's ask (the share sheet's lend card); its owner's alone, in person.",
         "tags": [
           "members"
+        ]
+      }
+    },
+    "/api/f/{name}/sessions/commit": {
+      "post": {
+        "operationId": "sessions.commit",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+            "in": "query",
+            "name": "for",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionCommitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionCommitAnswer"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Atomically commit private Session Archive files while enforcing only-you privacy and the caller's fenced placement lease.",
+        "tags": [
+          "sessions"
         ]
       }
     },

@@ -25,10 +25,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
 use clap::Subcommand;
 use fragment_core::blob;
 use fragment_core::session::{self, Entry, Index, Kind, Session};
-use fragment_proto::{CreateFragment, Created, FragmentKind, FragmentList, RepoPath, Role};
+use fragment_proto::{
+    limits, CreateFragment, Created, ErrorBody, FragmentKind, FragmentList, Reason, RepoPath, Role, SessionCommitAnswer, SessionCommitFile, SessionCommitRequest,
+};
 use serde::Serialize;
 
 use crate::api::{Client, Code, CodedError};
@@ -796,6 +799,542 @@ fn commit(
         }
     }
     unreachable!("the last try returns")
+}
+
+/// Batching options and optional per-batch hook for [`write_private`].
+struct PrivateWriteOptions<'a> {
+    pub max_batch_files: usize,
+    pub max_batch_bytes: usize,
+    pub before_batch: Option<&'a mut dyn FnMut(usize)>,
+}
+
+impl Default for PrivateWriteOptions<'static> {
+    fn default() -> Self {
+        Self {
+            max_batch_files: limits::SESSION_COMMIT_FILES_MAX,
+            max_batch_bytes: 1024 * 1024,
+            before_batch: None,
+        }
+    }
+}
+
+/// Keys and counts already durably committed on earlier batches before a later
+/// batch was rejected (`NotPrivate` or `PlacementStale`).
+struct PartialCommit {
+    pub committed_keys: Vec<String>,
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+}
+
+enum PrivateWriteError {
+    /// Destination shard is no longer strictly private (`only_you`).
+    NotPrivate { why: String, partial: PartialCommit },
+    /// Placement lease was superseded (moved via `replaceFrom`) or another
+    /// commit for one of its keys is in flight.
+    PlacementStale { why: String, partial: PartialCommit },
+    /// Any other failure.
+    Other(anyhow::Error),
+}
+
+enum ServerCommitOutcome {
+    Landed(SessionCommitAnswer),
+    HeadMoved,
+    NotPrivate(String),
+    PlacementStale(String),
+    OutcomeUnknown(anyhow::Error),
+}
+
+fn post_private_commit(c: &Client, name: &str, req: &SessionCommitRequest) -> Result<ServerCommitOutcome> {
+    let resp = match c.post_json(&format!("/api/f/{name}/sessions/commit"), req) {
+        Ok(r) => r,
+        Err(err) => {
+            if err.downcast_ref::<CodedError>().is_some_and(|e| e.code == Code::OutcomeUnknown) {
+                return Ok(ServerCommitOutcome::OutcomeUnknown(err));
+            }
+            return Err(err);
+        }
+    };
+    if resp.ok() {
+        let answer: SessionCommitAnswer = c.call_as(resp)?;
+        return Ok(ServerCommitOutcome::Landed(answer));
+    }
+    if let Ok(err) = serde_json::from_slice::<ErrorBody>(&resp.body) {
+        if resp.status == 403 && err.reason == Some(Reason::NotPrivate) {
+            return Ok(ServerCommitOutcome::NotPrivate(err.message));
+        }
+        if resp.status == 409 && err.reason == Some(Reason::PlacementStale) {
+            return Ok(ServerCommitOutcome::PlacementStale(err.message));
+        }
+        if resp.status == 409 && err.reason == Some(Reason::HeadMoved) {
+            return Ok(ServerCommitOutcome::HeadMoved);
+        }
+    }
+    let _: SessionCommitAnswer = c.call_as(resp)?;
+    unreachable!("non-2xx response returns error in call_as")
+}
+
+fn commit_files_payload(changes: &[Change]) -> Vec<SessionCommitFile> {
+    changes
+        .iter()
+        .filter_map(|ch| match ch {
+            Change::Upsert { path, bytes } => Some(SessionCommitFile {
+                path: path.as_str().to_string(),
+                base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            }),
+            Change::Delete { .. } => None,
+        })
+        .collect()
+}
+
+enum PrivateBatchError {
+    NotPrivate(String),
+    PlacementStale(String),
+    Other(anyhow::Error),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_private_batch(
+    c: &Client,
+    name: &str,
+    storage: &CodeStorage,
+    blobs: &Blobs<'_>,
+    mut head: Option<String>,
+    lease: Option<&str>,
+    message: &str,
+    mut changes: Vec<Change>,
+    entries: &mut BTreeMap<String, Entry>,
+) -> std::result::Result<Committed, PrivateBatchError> {
+    let mut last_remote: Option<BTreeMap<String, Entry>> = None;
+    let mut skipped: Vec<(String, String)> = Vec::new();
+    for attempt in 1..=COMMIT_TRIES {
+        let written_keys: Vec<String> = changes
+            .iter()
+            .filter_map(|ch| match ch {
+                Change::Upsert { path, .. } => session::key_of_path(path.as_str()).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        let req = SessionCommitRequest {
+            expected_head: head.clone(),
+            lease: lease.map(str::to_string),
+            message: message.to_string(),
+            files: commit_files_payload(&changes),
+        };
+        match post_private_commit(c, name, &req).map_err(PrivateBatchError::Other)? {
+            ServerCommitOutcome::Landed(ans) if ans.unchanged => {
+                let remote = held(storage, blobs).map_err(PrivateBatchError::Other)?;
+                let mut remote_entries = remote.indexed.clone();
+                for e in found(c, name, storage, &remote).map_err(PrivateBatchError::Other)? {
+                    remote_entries.insert(e.key.clone(), e);
+                }
+                return Ok(Committed {
+                    head: Some(ans.commit),
+                    tip: None,
+                    keys: written_keys,
+                    remote: Some(remote_entries),
+                    skipped,
+                });
+            }
+            ServerCommitOutcome::Landed(ans) => {
+                return Ok(Committed {
+                    head: Some(ans.commit.clone()),
+                    tip: Some(ans.commit),
+                    keys: written_keys,
+                    remote: last_remote,
+                    skipped,
+                });
+            }
+            ServerCommitOutcome::NotPrivate(why) => return Err(PrivateBatchError::NotPrivate(why)),
+            ServerCommitOutcome::PlacementStale(why) => return Err(PrivateBatchError::PlacementStale(why)),
+            outcome @ (ServerCommitOutcome::HeadMoved | ServerCommitOutcome::OutcomeUnknown(_)) => {
+                if attempt >= COMMIT_TRIES {
+                    return match outcome {
+                        ServerCommitOutcome::OutcomeUnknown(e) => Err(PrivateBatchError::Other(e.context("writing the archive's conversations"))),
+                        _ => Err(PrivateBatchError::Other(anyhow!(
+                            "archive main kept moving across {COMMIT_TRIES} private session commits"
+                        ))),
+                    };
+                }
+                let outcome_unknown = matches!(outcome, ServerCommitOutcome::OutcomeUnknown(_));
+                let remote = held(storage, blobs).map_err(PrivateBatchError::Other)?;
+                let mut remote_entries = remote.indexed.clone();
+                for e in found(c, name, storage, &remote).map_err(PrivateBatchError::Other)? {
+                    remote_entries.insert(e.key.clone(), e);
+                }
+                changes.retain(|ch| {
+                    let Change::Upsert { path, .. } = ch else { return true };
+                    let Some(key) = session::key_of_path(path.as_str()) else { return true };
+                    let Some(rem) = remote_entries.get(key) else { return true };
+                    let inc = entries.get(key);
+                    let same_sha = inc.is_some_and(|i| i.sha256 == rem.sha256);
+                    let keep = inc.is_some_and(|i| i.sha256 != rem.sha256 && i.newer(rem));
+                    if !keep {
+                        if !(outcome_unknown && same_sha) {
+                            skipped.push((key.to_string(), rem.sha256.clone()));
+                        }
+                        entries.insert(key.to_string(), rem.clone());
+                    }
+                    keep
+                });
+                head = remote.head;
+                last_remote = Some(remote_entries);
+                if changes.is_empty() {
+                    return Ok(Committed { head, tip: None, keys: Vec::new(), remote: last_remote, skipped });
+                }
+            }
+        }
+    }
+    unreachable!("the last try returns")
+}
+
+/// Writes `spool` into a strictly private (`only_you`) Session Archive shard
+/// exclusively through `POST /api/f/{name}/sessions/commit` (never minting a
+/// direct `git:write` storage token) and `PUT /api/f/{name}/blobs/{sha}?onlyYou=1`.
+///
+/// Every conversation batch verifies `lease` against the owner's `Principal` DO
+/// and holds the `Fragment` DO's `sharing` mutex across `only_you` + `CodeStorage`
+/// commit, preventing both moved-reservation duplicate writes and mid-check /
+/// mid-batch sharing leaks.
+fn write_private(
+    c: &Client,
+    name: &str,
+    spool: &Spool,
+    lease: Option<&str>,
+    mut opts: PrivateWriteOptions<'_>,
+) -> std::result::Result<Written, PrivateWriteError> {
+    let storage = CodeStorage::connect(c, name, Wants::Read).map_err(|e| PrivateWriteError::Other(anyhow::Error::new(e)))?;
+    let blobs = Blobs::new_private(c, name);
+    let h = held(&storage, &blobs).map_err(PrivateWriteError::Other)?;
+    let incoming: Vec<(Entry, PathBuf)> = spool.entries.values().map(|e| (e.clone(), spool.path(&e.key))).collect();
+    let unindexed = found(c, name, &storage, &h).map_err(PrivateWriteError::Other)?;
+    let (mut said_since, mut set_aside) = (0, 0);
+    let stored = h.keys();
+    let prior: BTreeMap<&String, &Entry> = h
+        .indexed
+        .iter()
+        .filter(|(k, _)| stored.contains(*k))
+        .chain(unindexed.iter().filter(|e| stored.contains(&e.key)).map(|e| (&e.key, e)))
+        .collect();
+    for (e, _) in &incoming {
+        match prior.get(&e.key) {
+            None if e.kind != Kind::Files => said_since += 1,
+            Some(held) if e.kind != Kind::Files && e.said_later(held) => said_since += 1,
+            Some(held) if held.sha256 != e.sha256 && !e.newer(held) => set_aside += 1,
+            _ => {}
+        }
+    }
+    let prior_keys: BTreeSet<String> = prior.keys().map(|k| (*k).clone()).collect();
+    let mut merge = session::merge(&h.indexed, &stored, unindexed, incoming)
+        .map_err(too_much)
+        .map_err(PrivateWriteError::Other)?;
+    let (mut added, mut updated, mut unchanged) = (merge.added, merge.updated, merge.unchanged);
+    let mut head = h.head.clone();
+
+    let named: BTreeSet<&String> = merge.writes.keys().filter_map(|k| spool.attached.get(k)).flatten().collect();
+    let files: Vec<(String, &PathBuf)> = named
+        .into_iter()
+        .filter(|p| !h.media.contains(*p))
+        .filter_map(|p| spool.media.get(p).map(|at| (p.clone(), at)))
+        .collect();
+    let holding = merge.entries.len() + h.media.len() + files.len() + Kind::KNOWN.len() + 1;
+    if holding > session::FILES_MAX {
+        return Err(PrivateWriteError::Other(anyhow!(CodedError {
+            code: Code::TooLarge,
+            msg: format!("the archive would hold {holding} files, past the {} a person's export takes", session::FILES_MAX),
+        })));
+    }
+    let conversations: Vec<(String, &PathBuf)> = merge.writes.iter().map(|(key, at)| (session::session_path(key), at)).collect();
+    let total = files.len() + conversations.len();
+    let max_files = opts.max_batch_files.clamp(1, limits::SESSION_COMMIT_FILES_MAX);
+    let max_bytes = opts.max_batch_bytes.clamp(1, limits::SESSION_COMMIT_RAW_MAX_BYTES);
+
+    let mut committed_keys: Vec<String> = spool
+        .entries
+        .keys()
+        .filter(|k| !merge.writes.contains_key(*k))
+        .cloned()
+        .collect();
+    let mut partial_added = 0usize;
+    let mut partial_updated = 0usize;
+    let mut partial_unchanged = merge.unchanged;
+
+    let (mut batch, mut batch_bytes, mut sent, mut batch_index) = (Vec::new(), 0usize, 0usize, 0usize);
+    let mut landed: Vec<(Vec<String>, Option<String>)> = Vec::new();
+    let mut rebased_remote: Option<BTreeMap<String, Entry>> = None;
+
+    let record_rebase_skip = |key: &str, rem_sha: &str, added: &mut usize, updated: &mut usize, unchanged: &mut usize, set_aside: &mut usize, partial_unchanged: &mut usize, committed_keys: &mut Vec<String>| {
+        if prior_keys.contains(key) {
+            *updated = updated.saturating_sub(1);
+        } else {
+            *added = added.saturating_sub(1);
+        }
+        *unchanged += 1;
+        *partial_unchanged += 1;
+        committed_keys.push(key.to_string());
+        if !spool.entries.get(key).is_some_and(|inc| inc.sha256 == rem_sha) {
+            *set_aside += 1;
+        }
+    };
+
+    let flush_batch = |batch: &mut Vec<Change>,
+                       batch_bytes: &mut usize,
+                       sent: &mut usize,
+                       batch_index: &mut usize,
+                       head: &mut Option<String>,
+                       entries: &mut BTreeMap<String, Entry>,
+                       rebased_remote: &mut Option<BTreeMap<String, Entry>>,
+                       landed: &mut Vec<(Vec<String>, Option<String>)>,
+                       committed_keys: &mut Vec<String>,
+                       partial_added: &mut usize,
+                       partial_updated: &mut usize,
+                       partial_unchanged: &mut usize,
+                       added: &mut usize,
+                       updated: &mut usize,
+                       unchanged: &mut usize,
+                       set_aside: &mut usize,
+                       before_batch: &mut Option<&mut dyn FnMut(usize)>|
+     -> std::result::Result<(), PrivateWriteError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if let Some(hook) = before_batch.as_deref_mut() {
+            hook(*batch_index);
+        }
+        *batch_index += 1;
+        *sent += batch.len();
+        let to_send = std::mem::take(batch);
+        *batch_bytes = 0;
+        let msg = format!("session import: {} of {total} files", *sent);
+        let done = match commit_private_batch(c, name, &storage, &blobs, head.clone(), lease, &msg, to_send, entries) {
+            Ok(d) => d,
+            Err(PrivateBatchError::NotPrivate(why)) => {
+                return Err(PrivateWriteError::NotPrivate {
+                    why,
+                    partial: PartialCommit {
+                        committed_keys: std::mem::take(committed_keys),
+                        added: *partial_added,
+                        updated: *partial_updated,
+                        unchanged: *partial_unchanged,
+                    },
+                });
+            }
+            Err(PrivateBatchError::PlacementStale(why)) => {
+                return Err(PrivateWriteError::PlacementStale {
+                    why,
+                    partial: PartialCommit {
+                        committed_keys: std::mem::take(committed_keys),
+                        added: *partial_added,
+                        updated: *partial_updated,
+                        unchanged: *partial_unchanged,
+                    },
+                });
+            }
+            Err(PrivateBatchError::Other(e)) => return Err(PrivateWriteError::Other(e)),
+        };
+        *head = done.head;
+        for (skipped_key, rem_sha) in done.skipped {
+            record_rebase_skip(&skipped_key, &rem_sha, added, updated, unchanged, set_aside, partial_unchanged, committed_keys);
+        }
+        if let Some(rem) = done.remote {
+            *rebased_remote = Some(rem);
+        }
+        if !done.keys.is_empty() {
+            for k in &done.keys {
+                if prior_keys.contains(k) {
+                    *partial_updated += 1;
+                } else {
+                    *partial_added += 1;
+                }
+                committed_keys.push(k.clone());
+            }
+            landed.push((done.keys, done.tip));
+        }
+        Ok(())
+    };
+
+    for (i, (repo_path, path)) in files.into_iter().chain(conversations).enumerate() {
+        let mut include = true;
+        if let (Some(rem_map), Some(key)) = (&rebased_remote, session::key_of_path(&repo_path)) {
+            if let Some(rem) = rem_map.get(key) {
+                let keep = merge.entries.get(key).is_some_and(|inc| inc.sha256 != rem.sha256 && inc.newer(rem));
+                if !keep {
+                    record_rebase_skip(
+                        key,
+                        &rem.sha256,
+                        &mut added,
+                        &mut updated,
+                        &mut unchanged,
+                        &mut set_aside,
+                        &mut partial_unchanged,
+                        &mut committed_keys,
+                    );
+                    merge.entries.insert(key.to_string(), rem.clone());
+                    include = false;
+                }
+            }
+        }
+        if include {
+            let raw = std::fs::read(path)
+                .with_context(|| format!("reading back {}", path.display()))
+                .map_err(PrivateWriteError::Other)?;
+            let stored = match blobs.store(raw) {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Some(np) = e.downcast_ref::<crate::blobs::BlobNotPrivate>() {
+                        return Err(PrivateWriteError::NotPrivate {
+                            why: np.0.clone(),
+                            partial: PartialCommit {
+                                committed_keys,
+                                added: partial_added,
+                                updated: partial_updated,
+                                unchanged: partial_unchanged,
+                            },
+                        });
+                    }
+                    return Err(PrivateWriteError::Other(e));
+                }
+            };
+            if !batch.is_empty() && (batch.len() >= max_files || batch_bytes + stored.len() > max_bytes) {
+                flush_batch(
+                    &mut batch,
+                    &mut batch_bytes,
+                    &mut sent,
+                    &mut batch_index,
+                    &mut head,
+                    &mut merge.entries,
+                    &mut rebased_remote,
+                    &mut landed,
+                    &mut committed_keys,
+                    &mut partial_added,
+                    &mut partial_updated,
+                    &mut partial_unchanged,
+                    &mut added,
+                    &mut updated,
+                    &mut unchanged,
+                    &mut set_aside,
+                    &mut opts.before_batch,
+                )?;
+            }
+            batch_bytes += stored.len();
+            let parsed = RepoPath::parse(&repo_path)
+                .map_err(|e| anyhow!("{e}"))
+                .map_err(PrivateWriteError::Other)?;
+            batch.push(Change::Upsert { path: parsed, bytes: stored });
+        }
+        if !batch.is_empty() && (batch.len() >= max_files || batch_bytes >= max_bytes || i + 1 == total) {
+            flush_batch(
+                &mut batch,
+                &mut batch_bytes,
+                &mut sent,
+                &mut batch_index,
+                &mut head,
+                &mut merge.entries,
+                &mut rebased_remote,
+                &mut landed,
+                &mut committed_keys,
+                &mut partial_added,
+                &mut partial_updated,
+                &mut partial_unchanged,
+                &mut added,
+                &mut updated,
+                &mut unchanged,
+                &mut set_aside,
+                &mut opts.before_batch,
+            )?;
+        }
+    }
+
+    for (keys, tip) in landed {
+        for key in keys {
+            merge.entries.get_mut(&key).expect("a write is an entry").commit = tip.clone();
+        }
+    }
+
+    let (mut entries, mut indexes, mut base) = (merge.entries, h.indexes, h.head.clone());
+    let mut now = total > 0;
+    for attempt in 1..=COMMIT_TRIES {
+        if now {
+            let mut main = held(&storage, &blobs).map_err(PrivateWriteError::Other)?;
+            main.indexed.extend(entries.into_iter().filter(|(k, e)| e.describes(main.stored.get(k))));
+            let read = found(c, name, &storage, &main).map_err(PrivateWriteError::Other)?;
+            main.indexed.extend(read.into_iter().map(|e| (e.key.clone(), e)));
+            (entries, indexes, base) = (main.indexed, main.indexes, main.head);
+        }
+        let kinds: BTreeSet<Kind> = entries.values().map(|e| e.kind.clone()).chain(indexes.keys().cloned()).collect();
+        let mut changes = Vec::new();
+        for kind in kinds {
+            let file = Index::of(kind.clone(), &entries).file();
+            if indexes.get(&kind) != Some(&file) {
+                let stored = match blobs.store(file) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if let Some(np) = e.downcast_ref::<crate::blobs::BlobNotPrivate>() {
+                            return Err(PrivateWriteError::NotPrivate {
+                                why: np.0.clone(),
+                                partial: PartialCommit {
+                                    committed_keys,
+                                    added: partial_added,
+                                    updated: partial_updated,
+                                    unchanged: partial_unchanged,
+                                },
+                            });
+                        }
+                        return Err(PrivateWriteError::Other(e));
+                    }
+                };
+                let parsed = RepoPath::parse(&session::index_path(&kind))
+                    .map_err(|e| anyhow!("{e}"))
+                    .map_err(PrivateWriteError::Other)?;
+                changes.push(Change::Upsert { path: parsed, bytes: stored });
+            }
+        }
+        if changes.is_empty() {
+            break;
+        }
+        let req = SessionCommitRequest {
+            expected_head: base.clone(),
+            lease: None,
+            message: "session import: the indexes".to_string(),
+            files: commit_files_payload(&changes),
+        };
+        match post_private_commit(c, name, &req).map_err(PrivateWriteError::Other)? {
+            ServerCommitOutcome::Landed(_) => break,
+            ServerCommitOutcome::NotPrivate(why) => {
+                return Err(PrivateWriteError::NotPrivate {
+                    why,
+                    partial: PartialCommit {
+                        committed_keys,
+                        added: partial_added,
+                        updated: partial_updated,
+                        unchanged: partial_unchanged,
+                    },
+                });
+            }
+            ServerCommitOutcome::PlacementStale(why) => {
+                return Err(PrivateWriteError::PlacementStale {
+                    why,
+                    partial: PartialCommit {
+                        committed_keys,
+                        added: partial_added,
+                        updated: partial_updated,
+                        unchanged: partial_unchanged,
+                    },
+                });
+            }
+            ServerCommitOutcome::HeadMoved | ServerCommitOutcome::OutcomeUnknown(_) if attempt < COMMIT_TRIES => now = true,
+            ServerCommitOutcome::OutcomeUnknown(e) => {
+                return Err(PrivateWriteError::Other(e.context("writing the archive's indexes")));
+            }
+            ServerCommitOutcome::HeadMoved => {
+                return Err(PrivateWriteError::Other(anyhow!(
+                    "archive main kept moving across {COMMIT_TRIES} index commits"
+                )));
+            }
+        }
+    }
+
+    Ok(Written { added, updated, unchanged, said_since, set_aside, entries })
 }
 
 /// An import as a person reads it.

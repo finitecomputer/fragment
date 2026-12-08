@@ -104,6 +104,11 @@ pub struct FragmentCell {
     /// Serializes an agent's renames: each reads its job, commits it and
     /// sets its face (members.rs `face_put`).
     pub(crate) renaming: futures_util::lock::Mutex<()>,
+    /// Serializes sharing changes (members, invites, visibility) against
+    /// private Session Archive writes (`files.rs::session_commit`,
+    /// `blobs.rs::store_blob`, `searchable.rs::search_write`) so a shard
+    /// cannot become shared mid-commit. Lock order: `sharing` -> `plane`.
+    pub(crate) sharing: futures_util::lock::Mutex<()>,
     pub(crate) rate: RefCell<fragment_core::ratelimit::Rate>,
     /// Whether this activation has swept its pending mutations.
     pub(crate) swept: Cell<bool>,
@@ -180,6 +185,7 @@ impl DurableObject for FragmentCell {
             plane: futures_util::lock::Mutex::new(()),
             seeding: futures_util::lock::Mutex::new(()),
             renaming: futures_util::lock::Mutex::new(()),
+            sharing: futures_util::lock::Mutex::new(()),
             rate: RefCell::new(rate),
             swept: Cell::new(false),
             woke: Cell::new(false),
@@ -739,6 +745,12 @@ pub(crate) fn as_themselves(standing: Standing) -> bool {
     standing.member.is_some() || standing.owns_member_agent
 }
 
+/// Whether a request explicitly asks the fragment to enforce strict `only_you`
+/// privacy (`?onlyYou=1` or `?onlyYou=true`).
+pub(crate) fn only_you_requested(url: &Url) -> bool {
+    url.query_pairs().any(|(k, v)| k == "onlyYou" && (v == "1" || v.eq_ignore_ascii_case("true")))
+}
+
 /// The caller's role for `action`, or the refusal and why
 /// (`permit::decide`), over the visibility and standing a request read once.
 pub(crate) fn decide(visibility: Visibility, standing: Standing, action: Action) -> CellResult<Role> {
@@ -894,6 +906,20 @@ impl FragmentCell {
     pub(crate) fn visibility(&self) -> CellResult<Visibility> {
         let v = self.must(MetaKey::Visibility)?;
         Visibility::parse(&v).ok_or_else(|| CellError::host(format!("stored visibility {v:?}")))
+    }
+
+    /// Fails with `403 Forbidden` (`Reason::NotPrivate`) unless this fragment
+    /// is strictly private (`Sharing::only_you()`: `members` visibility, no
+    /// non-owner members, and no unexpired pending invites).
+    pub(crate) fn require_only_you(&self) -> CellResult<()> {
+        if !self.sharing_counts()?.only_you() {
+            return Err(CellError::new(
+                ErrorCode::Forbidden,
+                "session archive shard is no longer private (only you); refusing private archive write",
+            )
+            .because(fragment_proto::Reason::NotPrivate));
+        }
+        Ok(())
     }
 
     pub(crate) fn member_role(&self, principal: &str) -> CellResult<Option<Role>> {
@@ -1332,6 +1358,10 @@ impl FragmentCell {
             (Method::Post, ["api", "files"]) => {
                 let body = body_json(&mut req).await?;
                 self.write_files_api(&caller, body).await
+            }
+            (Method::Post, ["api", "sessions", "commit"]) => {
+                let body = body_json(&mut req).await?;
+                self.session_commit(&caller, body).await
             }
             (Method::Post, ["api", "deploy"]) => {
                 let bytes = req.bytes().await?;

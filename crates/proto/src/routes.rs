@@ -21,9 +21,9 @@ use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
     Archived, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, PostsHeld, PostsHeldAsk, Pinned, PostRecord, Posted, PutDraft, SearchAnswer, Seen,
-    SessionPlacementApplied, SessionPlacementConfirm, SessionPlacementConfirmed, SessionPlacementRequest, SessionPlacementState, SetArchived, SetDock, SetMicrophone, Microphone, SetPinned,
+    SessionCommitAnswer, SessionCommitRequest, SessionPlacementApplied, SessionPlacementConfirm, SessionPlacementConfirmed, SessionPlacementRequest, SessionPlacementState, SetArchived, SetDock, SetMicrophone, Microphone, SetPinned,
 };
-use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
+use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated, UpstreamFailed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -430,6 +430,26 @@ pub const ROUTES: &[Route] = &[
         request: Some(Body::Json(ty::<Lend>())),
         answer: Answer::Json(ty::<Lend>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "sessions.commit",
+        method: Method::Post,
+        path: "/api/f/{name}/sessions/commit",
+        summary: "Atomically commit private Session Archive files while enforcing only-you privacy and the caller's fenced placement lease.",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param {
+                name: "for",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+            },
+        ],
+        request: Some(Body::Json(ty::<SessionCommitRequest>())),
+        answer: Answer::Json(ty::<SessionCommitAnswer>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, Conflict, TooLarge, BudgetUsedUp, UpstreamFailed],
     },
     Route {
         operation: "channels.read",

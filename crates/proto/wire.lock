@@ -21,6 +21,7 @@ bound Command.attempt range u32
 bound Command.phase default null
 bound Command.secrets default []
 bound Command.stage default null
+bound ConfirmedSessionPlacement.lease default null
 bound Counts.events range u64
 bound Counts.files range u64
 bound Counts.members range u64
@@ -165,6 +166,9 @@ bound Secret.revision default null
 bound Secret.setAt range i64
 bound SecretAsk.expiresAt range i64
 bound Seen.unread range u32
+bound SessionCommitAnswer.unchanged default false
+bound SessionCommitRequest.expectedHead default null
+bound SessionCommitRequest.lease default null
 bound SessionCreatePlacement.bytes default 0
 bound SessionCreatePlacement.bytes range u64
 bound SessionCreatePlacement.chunks default 0
@@ -256,6 +260,7 @@ field Command.phase optional Phase|null
 field Command.secrets optional array<SecretKind>
 field Command.stage optional string|null
 field ConfirmedSessionPlacement.key required string
+field ConfirmedSessionPlacement.lease optional string|null
 field ConfirmedSessionPlacement.shard required string
 field Counts.events required integer
 field Counts.files required integer
@@ -589,6 +594,14 @@ field Seen.name required string
 field Seen.unread required integer
 field SessionArchiveShard.active required boolean
 field SessionArchiveShard.name required string
+field SessionCommitAnswer.commit required string
+field SessionCommitAnswer.unchanged required boolean
+field SessionCommitFile.base64 required string
+field SessionCommitFile.path required string
+field SessionCommitRequest.expectedHead optional string|null
+field SessionCommitRequest.files required array<SessionCommitFile>
+field SessionCommitRequest.lease optional string|null
+field SessionCommitRequest.message required string
 field SessionCreatePlacement.bytes optional integer
 field SessionCreatePlacement.chunks optional integer
 field SessionCreatePlacement.files optional integer
@@ -605,6 +618,7 @@ field SessionExistingPlacement.key required string
 field SessionExistingPlacement.replaceFrom optional string|null
 field SessionExistingPlacement.shard required string
 field SessionPlacementApplied.created required array<CreatedSessionShard>
+field SessionPlacementApplied.lease required string
 field SessionPlacementApplied.version required integer
 field SessionPlacementConfirm.confirmed required array<ConfirmedSessionPlacement>
 field SessionPlacementConfirmed.cleared required integer
@@ -697,6 +711,8 @@ field migrations.zip.path.stage required string
 field notices.list.query.field optional string
 field notices.list.query.inbox optional string
 field search.find.query.q required string
+field sessions.commit.path.name required string
+field sessions.commit.query.for optional string
 field sessions.confirm.query.for optional string
 field sessions.place.query.for optional string
 field sessions.placement.query.for optional string
@@ -942,6 +958,13 @@ route search.find accepts session
 route search.find path search.find.path
 route search.find query search.find.query
 route search.find response SearchAnswer
+route sessions.commit POST /api/f/{name}/sessions/commit
+route sessions.commit accepts nip98
+route sessions.commit accepts session
+route sessions.commit path sessions.commit.path
+route sessions.commit query sessions.commit.query
+route sessions.commit request SessionCommitRequest
+route sessions.commit response SessionCommitAnswer
 route sessions.confirm POST /api/sessions/placement/confirm
 route sessions.confirm accepts nip98
 route sessions.confirm accepts session
@@ -1154,6 +1177,9 @@ type SecretList out object
 type SecretRemoved out object
 type Seen out object
 type SessionArchiveShard out object
+type SessionCommitAnswer out object
+type SessionCommitFile in object closed
+type SessionCommitRequest in object closed
 type SessionCreatePlacement in object closed
 type SessionCreateShard in object closed
 type SessionExistingPlacement in object closed
@@ -1253,6 +1279,8 @@ type notices.read.path in object
 type notices.read.query in object
 type search.find.path in object
 type search.find.query in object
+type sessions.commit.path in object
+type sessions.commit.query in object
 type sessions.confirm.path in object
 type sessions.confirm.query in object
 type sessions.place.path in object
@@ -1407,6 +1435,7 @@ value Phase p2
 value Reason admins_full
 value Reason already_offered
 value Reason gone
+value Reason head_moved
 value Reason holds_seat
 value Reason last_admin
 value Reason last_paid_seat
@@ -1414,6 +1443,7 @@ value Reason no_seat
 value Reason not_admin
 value Reason not_an_email
 value Reason not_payer
+value Reason not_private
 value Reason not_sold
 value Reason offers_per_day
 value Reason org_full
@@ -1421,6 +1451,7 @@ value Reason org_not_paying
 value Reason org_pays
 value Reason payer_only
 value Reason pays
+value Reason placement_stale
 value Reason prepaid_seats_taken
 value Reason private_while_reaching
 value Reason step_down_first

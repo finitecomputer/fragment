@@ -10,17 +10,18 @@
 //! commits nothing twice. A move of `main` that the cell's own commit made
 //! carries that write's depth, so file triggers count toward the hop budget.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use fragment_core::codestorage::{commit_pack, FileChange};
+use base64::Engine as _;
+use fragment_core::codestorage::{self as core_cs, commit_pack, FileChange};
 use fragment_core::effects::FileContent;
-use fragment_core::{blob, npub};
-use fragment_proto::{limits, ErrorCode, RepoPath};
+use fragment_core::{blob, npub, session};
+use fragment_proto::{limits, ErrorCode, FragmentKind, IdentityKind, Reason, RepoPath, Role, SessionCommitAnswer, SessionCommitRequest};
 use serde_json::{json, Value};
 use worker::*;
 
 use crate::error::{CellError, CellResult};
-use crate::fragment::{FragmentCell, MetaKey};
+use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
 use crate::js;
 
 /// Commits tried against a `main` that keeps moving.
@@ -256,5 +257,189 @@ impl FragmentCell {
             Some(bytes) => Ok(Response::from_bytes(bytes)?),
             None => Err(CellError::new(ErrorCode::NotFound, format!("no file {path}"))),
         }
+    }
+
+    /// `POST /api/f/{name}/sessions/commit`: atomically commits a batch of
+    /// private Session Archive files (`sessions/<key>.json`, `files/...`,
+    /// `index/<kind>.json`) to `main` while enforcing:
+    /// 1. Caller is the archive's owner (or their own agent acting `for=<owner>` at editor+).
+    /// 2. Fragment is `kind = "sessions"` and strictly private (`Sharing::only_you()`),
+    ///    held under `self.sharing` across the `CodeStorage` commit so concurrent
+    ///    member/invite/visibility changes cannot interleave with the write.
+    /// 3. Whenever any `sessions/<key>.json` conversation file is written, `lease`
+    ///    is verified and locked against the owner's `Principal` DO across the
+    ///    `CodeStorage` commit (`BeginSessionCommit` / `EndSessionCommit`), so a
+    ///    moved or superseded reservation is rejected before touching `CodeStorage`
+    ///    and an in-flight commit blocks concurrent `replaceFrom` moves.
+    pub(crate) async fn session_commit(&self, caller: &Caller, body: SessionCommitRequest) -> CellResult<Response> {
+        self.require(caller, false, Role::Editor)?;
+        if self.kind()? != FragmentKind::Sessions {
+            return Err(CellError::invalid("only a sessions archive fragment accepts private session archive commits"));
+        }
+        let owner = self.must(MetaKey::Owner)?;
+        let signed = caller.signed.as_ref().ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "sign this request"))?;
+        if signed.other_asker().is_some() {
+            return Err(CellError::new(
+                ErrorCode::Forbidden,
+                "an agent commits private session archives only for its owner, never for someone else who asked it",
+            ));
+        }
+        match signed.identity.kind {
+            IdentityKind::Person if signed.identity.id == owner => {}
+            IdentityKind::Agent if signed.identity.owner.as_deref() == Some(owner.as_str()) && signed.acting_for.as_deref() == Some(owner.as_str()) => {}
+            IdentityKind::Agent => {
+                return Err(CellError::new(
+                    ErrorCode::Forbidden,
+                    "an agent must act for the archive owner (?for=<owner>) to commit private session archive batches",
+                ));
+            }
+            IdentityKind::Person => {
+                return Err(CellError::new(ErrorCode::Forbidden, "only the archive owner may commit private session archive batches"));
+            }
+        }
+        if body.files.is_empty() || body.files.len() > limits::SESSION_COMMIT_FILES_MAX {
+            return Err(CellError::invalid(format!("files must contain between 1 and {} entries", limits::SESSION_COMMIT_FILES_MAX)));
+        }
+        if body.message.trim().is_empty() || body.message.chars().count() > 512 {
+            return Err(CellError::invalid("commit message must be 1 to 512 characters"));
+        }
+        if let Some(head) = body.expected_head.as_deref() {
+            if !core_cs::is_sha(head) {
+                return Err(CellError::invalid(format!("expectedHead {head:?} is not a git commit sha")));
+            }
+        }
+        let mut decoded: Vec<(RepoPath, Vec<u8>)> = Vec::with_capacity(body.files.len());
+        let mut seen_paths: HashSet<String> = HashSet::with_capacity(body.files.len());
+        let mut keys: Vec<String> = Vec::new();
+        let mut total_bytes: usize = 0;
+        for f in &body.files {
+            let path = RepoPath::parse(&f.path).map_err(|not| CellError::invalid(not.to_string()))?;
+            let p = path.as_str();
+            let allowed = if let Some(key) = session::key_of_path(p) {
+                if !session::valid_key(key) {
+                    return Err(CellError::invalid(format!("{p:?} does not name a valid session archive key")));
+                }
+                keys.push(key.to_string());
+                true
+            } else if let Some(kind) = p.strip_prefix("index/").and_then(|s| s.strip_suffix(".json")) {
+                session::Kind::parse(kind).is_some()
+            } else {
+                p.starts_with("files/")
+            };
+            if !allowed {
+                return Err(CellError::invalid(format!("{p:?} is not a session archive path (sessions/<key>.json, index/<kind>.json, or files/...)")));
+            }
+            if !seen_paths.insert(p.to_string()) {
+                return Err(CellError::invalid(format!("duplicate path {p:?} in session commit batch")));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(f.base64.as_bytes())
+                .map_err(|e| CellError::invalid(format!("{p}: invalid base64 ({e})")))?;
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > limits::SESSION_COMMIT_RAW_MAX_BYTES {
+                return Err(CellError::too_large("the session commit files", total_bytes, limits::SESSION_COMMIT_RAW_MAX_BYTES));
+            }
+            decoded.push((path, bytes));
+        }
+        let lease = body.lease.clone().unwrap_or_default();
+        if !keys.is_empty() && lease.is_empty() {
+            return Err(CellError::invalid("a placement lease is required when committing conversation files"));
+        }
+
+        let life = self.life()?;
+        self.writable().await?;
+        self.same_life(life, "while its ledger was asked")?;
+        let repo = self.repo_ready().await?;
+        self.same_life(life, "while its repository was prepared")?;
+        let who = self.caller_id(caller)?.to_string();
+        let asker = caller.signed.as_ref().and_then(|s| s.acting_for.clone());
+        let shard = self.name()?;
+        let commit_id = js::random_hex::<16>();
+
+        // Lock order: `sharing` -> `plane`. Holding `self.sharing` across the
+        // privacy check, Principal lease check, and CodeStorage commit guarantees
+        // no concurrent member/invite/visibility mutation can share the shard
+        // before or during this commit.
+        let _sharing = self.sharing.lock().await;
+        self.same_life(life, "while waiting for sharing gate")?;
+        self.require_only_you()?;
+        if !keys.is_empty() {
+            crate::principal::ask(
+                &self.env,
+                &owner,
+                &crate::principal::calls::BeginSessionCommit {
+                    shard: shard.clone(),
+                    lease: lease.clone(),
+                    keys: keys.clone(),
+                    commit_id: commit_id.clone(),
+                },
+            )
+            .await?;
+        }
+
+        let outcome: CellResult<(String, bool)> = async {
+            self.same_life(life, "while verifying placement lease")?;
+            self.require_only_you()?;
+            self.stamp_others(&who, asker.as_deref())?;
+            let cs = self.cs()?;
+            let (author_name, author_email) = author(&who);
+            let changes: Vec<FileChange<'_>> = decoded
+                .iter()
+                .map(|(path, bytes)| FileChange::Upsert { path: path.as_str(), bytes })
+                .collect();
+            let pack = commit_pack("main", body.expected_head.as_deref(), &body.message, (&author_name, &author_email), &changes);
+            let held = self.plane.lock().await;
+            let now = SqlStorageValue::Integer(js::now_ms());
+            let landed = match cs.commit(&repo, pack).await? {
+                crate::cs::Packed::Landed(tip) => {
+                    self.exec(
+                        "INSERT OR IGNORE INTO own_commits (sha, depth, at) VALUES (?, ?, ?)",
+                        vec![tip.as_str().into(), SqlStorageValue::Integer(0), now],
+                    )?;
+                    (tip, false)
+                }
+                crate::cs::Packed::Moved => {
+                    return Err(CellError::new(
+                        ErrorCode::Conflict,
+                        "archive main moved before this batch committed; rebase and retry",
+                    )
+                    .because(Reason::HeadMoved));
+                }
+                crate::cs::Packed::Unchanged => {
+                    let tip = cs
+                        .branch_head(&repo, "main")
+                        .await?
+                        .ok_or_else(|| CellError::host("code.storage: nothing to commit to a main that is gone"))?;
+                    (tip, true)
+                }
+            };
+            drop(held);
+            Ok(landed)
+        }
+        .await;
+
+        if !keys.is_empty() {
+            let committed = outcome.is_ok();
+            let _ = crate::principal::ask(
+                &self.env,
+                &owner,
+                &crate::principal::calls::EndSessionCommit {
+                    shard,
+                    lease,
+                    keys,
+                    commit_id,
+                    committed,
+                },
+            )
+            .await;
+        }
+        drop(_sharing);
+
+        let (commit, unchanged) = outcome?;
+        if let Err(e) = self.interpret(&["main"]).await {
+            self.event("files.refresh-failed", &e.message, json!({ "commit": commit }));
+            self.may_lag().await?;
+        }
+        json_response(&SessionCommitAnswer { commit, unchanged })
     }
 }

@@ -253,6 +253,10 @@ impl FragmentCell {
         if let By::Caller(caller) = by {
             self.admit(&facts, caller, false, Role::Editor)?;
         }
+        let only_you = matches!(by, By::Caller(c) if crate::fragment::only_you_requested(&c.url));
+        if only_you {
+            self.require_only_you()?;
+        }
         rules::check(&up).map_err(CellError::invalid)?;
         let life = self.search_life()?;
         let scope = rules::scope(&self.state.id().to_string(), life);
@@ -288,8 +292,17 @@ impl FragmentCell {
             }
             // the life it began in, still: else nothing is sent
             self.search_same_life(life)?;
+            let _sharing = if only_you {
+                let guard = self.sharing.lock().await;
+                self.search_same_life(life)?;
+                self.require_only_you()?;
+                Some(guard)
+            } else {
+                None
+            };
             let write = index_write(&up, &chunks, &vectors, space.clone());
             let wrote: Wrote = self.search_index(&scope, "upsert", &write).await?;
+            drop(_sharing);
             // and after: an end that overtook it refused it
             self.search_same_life(life)?;
             match wrote {

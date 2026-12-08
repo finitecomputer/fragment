@@ -207,7 +207,7 @@ pub(crate) struct ClaimSessionPlacement {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ClaimSessionPlacementAnswer {
-    Committed { version: i64 },
+    Committed { version: i64, lease: String },
     CreateReserved,
 }
 
@@ -254,6 +254,41 @@ pub(crate) struct ConfirmSessionPlacement {
 impl Call for ConfirmSessionPlacement {
     const PATH: &'static str = "/sessions/placement/confirm";
     type Answer = u64;
+}
+
+/// Validates and locks the caller's fenced placement `lease` for `keys` on
+/// `shard` before a `Fragment` DO commits those conversations to `CodeStorage`.
+/// Rejects stale/moved leases and overlapping in-flight commits with `409 Conflict`
+/// (`Reason::PlacementStale`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct BeginSessionCommit {
+    pub shard: String,
+    pub lease: String,
+    pub keys: Vec<String>,
+    pub commit_id: String,
+}
+
+impl Call for BeginSessionCommit {
+    const PATH: &'static str = "/sessions/placement/begin-commit";
+    type Answer = ();
+}
+
+/// Releases an in-flight conversation commit lock after `CodeStorage` returns.
+/// When `committed` is true, atomically removes the matching `(key, shard, lease)`
+/// pending rows and bumps the placement version so a concurrent `replaceFrom`
+/// can never move a conversation that already materialized.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct EndSessionCommit {
+    pub shard: String,
+    pub lease: String,
+    pub keys: Vec<String>,
+    pub commit_id: String,
+    pub committed: bool,
+}
+
+impl Call for EndSessionCommit {
+    const PATH: &'static str = "/sessions/placement/end-commit";
+    type Answer = ();
 }
 
 /// `POST /api/export`: their export started, or the one building (export.rs).

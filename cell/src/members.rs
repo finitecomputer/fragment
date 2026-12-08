@@ -829,7 +829,10 @@ impl FragmentCell {
     /// them"): anyone else joins by their own yes to an invite, but for a
     /// test's `lever`.
     async fn put_member(&self, actor: &Actor, target: &Identity, body: SetRole, lever: bool, laps: &mut crate::js::Laps) -> CellResult<Member> {
-        let member = self.write_member(actor, target, body, lever)?;
+        let member = {
+            let _sharing = self.sharing.lock().await;
+            self.write_member(actor, target, body, lever)?
+        };
         // the agent's list holds this fragment before its computer is told
         self.flush_index().await;
         laps.lap("list");
@@ -1134,12 +1137,6 @@ impl FragmentCell {
             Err(e) => return Err(e),
         }
         self.drop_spent_invites().await?;
-        // none on an agent's own (alone.rs), decided in the write's turn
-        self.share_while_alone()?;
-        let before = self.rows("SELECT email, role, expires_at, created_by, created_at FROM invites WHERE email = ?", vec![email.as_str().into()])?;
-        if before.is_empty() && self.count("SELECT COUNT(*) AS n FROM invites")? >= limits::INVITES_MAX as u64 {
-            return Err(CellError::invalid(format!("a fragment has at most {} invites waiting", limits::INVITES_MAX)));
-        }
         let now = js::now_ms();
         let expires_at = now + limits::INVITE_TTL_S * 1000;
         let write = |role: &str, expires_at: i64, by: &str, at: i64| {
@@ -1150,7 +1147,17 @@ impl FragmentCell {
                 vec![email.as_str().into(), role.into(), SqlStorageValue::Integer(expires_at), by.into(), SqlStorageValue::Integer(at)],
             )
         };
-        write(body.role.as_str(), expires_at, &actor.by, now)?;
+        let before = {
+            let _sharing = self.sharing.lock().await;
+            // none on an agent's own (alone.rs), decided in the write's turn
+            self.share_while_alone()?;
+            let before = self.rows("SELECT email, role, expires_at, created_by, created_at FROM invites WHERE email = ?", vec![email.as_str().into()])?;
+            if before.is_empty() && self.count("SELECT COUNT(*) AS n FROM invites")? >= limits::INVITES_MAX as u64 {
+                return Err(CellError::invalid(format!("a fragment has at most {} invites waiting", limits::INVITES_MAX)));
+            }
+            write(body.role.as_str(), expires_at, &actor.by, now)?;
+            before
+        };
         let asked = InviteEmail {
             email: email.clone(),
             fragment: name.clone(),
@@ -1261,42 +1268,46 @@ impl FragmentCell {
         self.name()?;
         assert!(npub::is_identity(&claim.identity), "the registry names a person by their npub");
         self.drop_spent_invites().await?;
-        let rows = self.rows("SELECT role, created_by FROM invites WHERE email = ?", vec![claim.email.as_str().into()])?;
-        let Some(row) = rows.first() else {
-            return Err(CellError::new(ErrorCode::NotFound, "no invite waits on that email"));
-        };
-        let role = row["role"].as_str().and_then(Role::parse).ok_or_else(|| CellError::host("invites.role"))?;
-        let by = row["created_by"].as_str().unwrap_or_default().to_string();
-        let who = claim.identity.as_str();
-        let current = self.member_role(who)?;
-        let kept = current.is_some_and(|c| c >= role);
-        // a yes kept waiting on an agent's own lets no one in (alone.rs)
-        if !kept {
-            self.share_while_alone()?;
-        }
-        // the owner is in already, with their agents as they chose them
-        let owner = current == Some(Role::Owner);
-        let agents: &[String] = if owner { &[] } else { &claim.agents };
-        self.room_for(u64::from(current.is_none()) + self.not_members(agents)?)?;
-        self.exec("DELETE FROM invites WHERE email = ?", vec![claim.email.as_str().into()])?;
-        // met, whatever it grants: the owner's list counts it no more
-        self.sharing_changed()?;
-        let now = if kept { current.expect("kept is a role held") } else { role };
-        if !kept {
-            self.exec(
-                "INSERT INTO members (principal, role, added_by, added_at, kind) VALUES (?, ?, ?, ?, 'person')
-                 ON CONFLICT (principal) DO UPDATE SET role = excluded.role",
-                vec![who.into(), role.as_str().into(), by.as_str().into(), SqlStorageValue::Integer(js::now_ms())],
-            )?;
-            self.index_change(who, Some(role))?;
-            self.event("member.joined", &format!("{who} joined as {}, invited by email, with their agents", role.as_str()), json!({ "principal": who, "role": role, "by": by }));
-            if current.is_some() {
-                self.reopen_sockets(&format!("p:{who}"), "your role changed");
+        let now = {
+            let _sharing = self.sharing.lock().await;
+            let rows = self.rows("SELECT role, created_by FROM invites WHERE email = ?", vec![claim.email.as_str().into()])?;
+            let Some(row) = rows.first() else {
+                return Err(CellError::new(ErrorCode::NotFound, "no invite waits on that email"));
+            };
+            let role = row["role"].as_str().and_then(Role::parse).ok_or_else(|| CellError::host("invites.role"))?;
+            let by = row["created_by"].as_str().unwrap_or_default().to_string();
+            let who = claim.identity.as_str();
+            let current = self.member_role(who)?;
+            let kept = current.is_some_and(|c| c >= role);
+            // a yes kept waiting on an agent's own lets no one in (alone.rs)
+            if !kept {
+                self.share_while_alone()?;
             }
-        }
-        if !owner {
-            self.agents_join(who, agents, now)?;
-        }
+            // the owner is in already, with their agents as they chose them
+            let owner = current == Some(Role::Owner);
+            let agents: &[String] = if owner { &[] } else { &claim.agents };
+            self.room_for(u64::from(current.is_none()) + self.not_members(agents)?)?;
+            self.exec("DELETE FROM invites WHERE email = ?", vec![claim.email.as_str().into()])?;
+            // met, whatever it grants: the owner's list counts it no more
+            self.sharing_changed()?;
+            let now = if kept { current.expect("kept is a role held") } else { role };
+            if !kept {
+                self.exec(
+                    "INSERT INTO members (principal, role, added_by, added_at, kind) VALUES (?, ?, ?, ?, 'person')
+                     ON CONFLICT (principal) DO UPDATE SET role = excluded.role",
+                    vec![who.into(), role.as_str().into(), by.as_str().into(), SqlStorageValue::Integer(js::now_ms())],
+                )?;
+                self.index_change(who, Some(role))?;
+                self.event("member.joined", &format!("{who} joined as {}, invited by email, with their agents", role.as_str()), json!({ "principal": who, "role": role, "by": by }));
+                if current.is_some() {
+                    self.reopen_sockets(&format!("p:{who}"), "your role changed");
+                }
+            }
+            if !owner {
+                self.agents_join(who, agents, now)?;
+            }
+            now
+        };
         self.flush_index().await;
         self.flush_joined().await;
         Ok(now)
@@ -1390,13 +1401,16 @@ impl FragmentCell {
         if !npub::is_identity(&person) || !npub::is_identity(&agent) {
             return Err(CellError::invalid("an agent made names identities"));
         }
-        if self.entity_of(&person)?.as_deref() != Some(person.as_str()) {
-            return Ok(());
+        {
+            let _sharing = self.sharing.lock().await;
+            if self.entity_of(&person)?.as_deref() != Some(person.as_str()) {
+                return Ok(());
+            }
+            let role = self.member_role(&person)?.expect("a person in is a member");
+            let agents = [agent];
+            self.room_for(self.not_members(&agents)?)?;
+            self.agents_join(&person, &agents, role)?;
         }
-        let role = self.member_role(&person)?.expect("a person in is a member");
-        let agents = [agent];
-        self.room_for(self.not_members(&agents)?)?;
-        self.agents_join(&person, &agents, role)?;
         self.flush_index().await;
         self.flush_joined().await;
         Ok(())
@@ -1432,33 +1446,36 @@ impl FragmentCell {
 
     pub(crate) async fn set_visibility(&self, caller: &Caller, body: SetVisibility) -> CellResult<Response> {
         let actor = self.require_owner(caller)?;
-        // members only narrows it; its link or public, only while they may
-        // open it (reach.rs `link_shut`)
-        if body.visibility != Visibility::Members {
-            self.link_refused()?;
+        {
+            let _sharing = self.sharing.lock().await;
+            // members only narrows it; its link or public, only while they may
+            // open it (reach.rs `link_shut`)
+            if body.visibility != Visibility::Members {
+                self.link_refused()?;
+            }
+            let before = self.visibility()?;
+            self.set_meta(MetaKey::Visibility, body.visibility.as_str())?;
+            // opened again from members only, it gets a new share link: one
+            // that stopped working when it was restricted stays dead
+            let renewed = before == Visibility::Members && body.visibility != Visibility::Members;
+            if renewed {
+                self.set_meta(MetaKey::ViewToken, &js::random_hex::<12>())?;
+            }
+            self.sharing_changed()?;
+            if body.visibility != Visibility::Public {
+                self.close_sockets("anon", "the fragment is no longer public");
+            }
+            if body.visibility == Visibility::Members {
+                self.close_sockets("view", "the fragment is now members only");
+                // and what is pushed reaches its members alone (push.rs)
+                self.drop_outsiders_pushes()?;
+            }
+            self.event(
+                "visibility",
+                &format!("visibility {} → {}{}{}", before.as_str(), body.visibility.as_str(), if renewed { ", with a new share link" } else { "" }, actor.said()),
+                actor.noted(json!({ "from": before, "to": body.visibility, "newLink": renewed })),
+            );
         }
-        let before = self.visibility()?;
-        self.set_meta(MetaKey::Visibility, body.visibility.as_str())?;
-        // opened again from members only, it gets a new share link: one
-        // that stopped working when it was restricted stays dead
-        let renewed = before == Visibility::Members && body.visibility != Visibility::Members;
-        if renewed {
-            self.set_meta(MetaKey::ViewToken, &js::random_hex::<12>())?;
-        }
-        self.sharing_changed()?;
-        if body.visibility != Visibility::Public {
-            self.close_sockets("anon", "the fragment is no longer public");
-        }
-        if body.visibility == Visibility::Members {
-            self.close_sockets("view", "the fragment is now members only");
-            // and what is pushed reaches its members alone (push.rs)
-            self.drop_outsiders_pushes()?;
-        }
-        self.event(
-            "visibility",
-            &format!("visibility {} → {}{}{}", before.as_str(), body.visibility.as_str(), if renewed { ", with a new share link" } else { "" }, actor.said()),
-            actor.noted(json!({ "from": before, "to": body.visibility, "newLink": renewed })),
-        );
         self.flush_index().await;
         json_response(&json!({ "ok": true, "visibility": body.visibility }))
     }

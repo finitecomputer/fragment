@@ -412,6 +412,12 @@ pub mod limits {
     /// Maximum new `sessions` archive shards created in a single
     /// `POST /api/sessions/placement` call.
     pub const SESSION_PLACEMENT_CREATE_MAX: usize = 16;
+    /// Maximum HTTP body accepted by `POST /api/f/{name}/sessions/commit`.
+    pub const SESSION_COMMIT_MAX_BYTES: usize = 4 * 1024 * 1024;
+    /// Maximum files in one `POST /api/f/{name}/sessions/commit` batch.
+    pub const SESSION_COMMIT_FILES_MAX: usize = 100;
+    /// Maximum decoded file bytes in one `POST /api/f/{name}/sessions/commit` batch.
+    pub const SESSION_COMMIT_RAW_MAX_BYTES: usize = 2 * 1024 * 1024;
 }
 
 // A person's list keeps every entry one fragment sends it, and room for
@@ -865,10 +871,19 @@ pub enum Reason {
     /// The org pays by invoice, and its prepaid seats are all held or
     /// offered: an operator raises them.
     PrepaidSeatsTaken,
+    /// A private Session Archive write, blob upload, or search upsert
+    /// targeted a shard that is no longer strictly private (`only_you`).
+    NotPrivate,
+    /// A Session Archive commit's placement lease is stale, moved to another
+    /// shard, or conflicts with an in-flight commit for one of its keys.
+    PlacementStale,
+    /// A Session Archive commit's `expectedHead` no longer matches `main`
+    /// while the placement lease is still valid; rebase onto `main` and retry.
+    HeadMoved,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 29] = [
+    pub const ALL: [Reason; 32] = [
         Reason::TrialUnknown,
         Reason::TrialEnded,
         Reason::TrialUsed,
@@ -898,6 +913,9 @@ impl Reason {
         Reason::UnshareFirst,
         Reason::TrialSeatOfOne,
         Reason::PrepaidSeatsTaken,
+        Reason::NotPrivate,
+        Reason::PlacementStale,
+        Reason::HeadMoved,
     ];
 
     /// Its name on the wire.
@@ -932,6 +950,9 @@ impl Reason {
             Reason::UnshareFirst => "unshare_first",
             Reason::TrialSeatOfOne => "trial_seat_of_one",
             Reason::PrepaidSeatsTaken => "prepaid_seats_taken",
+            Reason::NotPrivate => "not_private",
+            Reason::PlacementStale => "placement_stale",
+            Reason::HeadMoved => "head_moved",
         }
     }
 
@@ -2956,6 +2977,10 @@ pub struct CreatedSessionShard {
 #[serde(rename_all = "camelCase")]
 pub struct SessionPlacementApplied {
     pub version: i64,
+    /// Fenced placement lease token authorizing commits for this wave's keys.
+    /// Moving any key with `replaceFrom` or placing a newer wave immediately
+    /// supersedes earlier leases for that key at commit time.
+    pub lease: String,
     pub created: Vec<CreatedSessionShard>,
 }
 
@@ -2966,6 +2991,12 @@ pub struct SessionPlacementApplied {
 pub struct ConfirmedSessionPlacement {
     pub key: String,
     pub shard: String,
+    /// Optional placement lease token; when present, only clears the pending
+    /// row if its stored lease still matches so a stale writer cannot clear
+    /// a newer reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub lease: Option<String>,
 }
 
 /// `POST /api/sessions/placement/confirm`: clears pending placement rows whose
@@ -2983,6 +3014,52 @@ pub struct SessionPlacementConfirm {
 #[serde(rename_all = "camelCase")]
 pub struct SessionPlacementConfirmed {
     pub cleared: u64,
+}
+
+/// One file upserted in `POST /api/f/{name}/sessions/commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCommitFile {
+    pub path: String,
+    /// Base64-encoded file bytes (standard alphabet).
+    pub base64: String,
+}
+
+/// `POST /api/f/{name}/sessions/commit`: atomically commits a batch of
+/// private Session Archive files (`sessions/<key>.json`, `files/...`, and/or
+/// `index/<kind>.json`) to `main` while enforcing strict `only_you` privacy
+/// on the `Fragment` DO and verifying the caller's fenced placement `lease`
+/// on the owner's `Principal` DO across the `CodeStorage` commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCommitRequest {
+    /// Expected `main` commit SHA for compare-and-swap (`None` only before `main` exists).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub expected_head: Option<String>,
+    /// Fenced placement lease returned by `POST /api/sessions/placement`.
+    /// Required whenever `files` contains any `sessions/<key>.json` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub lease: Option<String>,
+    /// Commit message recorded on `main`.
+    pub message: String,
+    /// Upserted archive files in this batch.
+    pub files: Vec<SessionCommitFile>,
+}
+
+/// Answer to `POST /api/f/{name}/sessions/commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCommitAnswer {
+    /// New `main` commit SHA (or existing `main` head when `unchanged` is true).
+    pub commit: String,
+    /// True when `CodeStorage` reported 412 (all file bytes were already at `main`).
+    #[serde(default)]
+    pub unchanged: bool,
 }
 
 pub mod computer;
@@ -3535,6 +3612,9 @@ mod tests {
             (UnshareFirst, "unshare_first"),
             (TrialSeatOfOne, "trial_seat_of_one"),
             (PrepaidSeatsTaken, "prepaid_seats_taken"),
+            (NotPrivate, "not_private"),
+            (PlacementStale, "placement_stale"),
+            (HeadMoved, "head_moved"),
         ];
         assert_eq!(all.len(), Reason::ALL.len(), "every reason is named here");
         for (reason, wire) in all {

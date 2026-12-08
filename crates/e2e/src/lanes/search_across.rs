@@ -494,25 +494,87 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
             "create": []
         })),
     )?;
+    let lease_old = place_existing_ok.body["lease"].as_str().unwrap_or("").to_string();
+    let lease_moved = place_move_ok.body["lease"].as_str().unwrap_or("").to_string();
+
+    // ---- Blocking #1 (real Principal + Fragment DO): moving a pending reservation
+    // via `replaceFrom` immediately invalidates the old writer's `lease` at commit time
+    // (`409 Conflict`, `reason: "placement_stale"`), landing ZERO files in `shard2`,
+    // while committing with the moved `lease` lands the file in `shard3_name` and
+    // atomically clears the pending placement so later `replaceFrom` moves are refused.
+    use base64::Engine as _;
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let sess_file_path = format!("sessions/{test_key}.json");
+    let sess_bytes = serde_json::to_vec(&json!({
+        "format": "session-archive/1",
+        "origin": "fragment",
+        "id": "e2e-placed-chat",
+        "kind": "chat",
+        "title": "Placed chat",
+        "messages": [{ "role": "user", "text": "hello from moved placement" }]
+    }))?;
+    let shard2_status = api.signed(&cli, "GET", &format!("/api/f/{shard2}/status"), None)?;
+    let shard2_head = shard2_status.body["pins"]["main"].as_str().map(str::to_string);
+    let stale_commit = api.signed(
+        &cli,
+        "POST",
+        &format!("/api/f/{shard2}/sessions/commit"),
+        Some(&json!({
+            "expectedHead": shard2_head,
+            "lease": lease_old,
+            "message": "stale writer attempt",
+            "files": [{ "path": sess_file_path, "base64": b64(&sess_bytes) }]
+        })),
+    )?;
+    let shard2_still_absent = api.signed(&cli, "GET", &format!("/api/f/{shard2}/file?path={sess_file_path}"), None)?;
+
+    let shard3_status = api.signed(&cli, "GET", &format!("/api/f/{shard3_name}/status"), None)?;
+    let shard3_head = shard3_status.body["pins"]["main"].as_str().map(str::to_string);
+    let moved_commit = api.signed(
+        &cli_agent,
+        "POST",
+        &format!("/api/f/{shard3_name}/sessions/commit?for={cli_id}"),
+        Some(&json!({
+            "expectedHead": shard3_head,
+            "lease": lease_moved,
+            "message": "moved writer commit",
+            "files": [{ "path": sess_file_path, "base64": b64(&sess_bytes) }]
+        })),
+    )?;
+    let shard3_has_file = api.signed(&cli, "GET", &format!("/api/f/{shard3_name}/file?path={sess_file_path}"), None)?;
+    let place_after_commit = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
+    let v_after_commit = place_after_commit.body["version"].as_i64().unwrap_or(-1);
+    let move_after_commit = api.signed(
+        &cli_agent,
+        "POST",
+        &format!("/api/sessions/placement?for={cli_id}"),
+        Some(&json!({
+            "ifVersion": v_after_commit,
+            "existing": [{ "key": test_key, "shard": shard2, "isNew": true, "bytes": 4096, "chunks": 3, "files": 1, "replaceFrom": shard3_name }],
+            "create": []
+        })),
+    )?;
+
     let place_confirm = api.signed(
         &cli_agent,
         "POST",
         &format!("/api/sessions/placement/confirm?for={cli_id}"),
         Some(&json!({
             "confirmed": [
-                { "key": test_key, "shard": shard3_name },
+                { "key": test_key, "shard": shard3_name, "lease": lease_moved },
                 { "key": test_key2, "shard": shard3_name }
             ]
         })),
     )?;
     let place_after_confirm = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
     s.ok(
-        "POST /api/sessions/placement serializes existing-shard and new-shard placements with pending budgets via Principal DO (409 on stale version, archived new target, replay, conflicting key, or wrong replaceFrom; 200 on commit, create, CAS move, and confirm)",
+        "POST /api/sessions/placement + POST /api/f/{name}/sessions/commit enforce fenced placement leases end-to-end (409 placement_stale for superseded lease with zero files written to old shard; 200 on live lease atomically clears pending row so post-commit replaceFrom is refused)",
         cas_stale.status == 409
             && cas_stale.body["error"] == "conflict"
             && cas_archived.status == 409
             && cas_archived.body["error"] == "conflict"
             && place_existing_ok.status == 200
+            && !lease_old.is_empty()
             && v_after_existing > v_after
             && place_mid_read.status == 200
             && mid_entry["shard"] == shard2
@@ -528,8 +590,18 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
             && place_create_ok.status == 200
             && !shard3_name.is_empty()
             && place_move_ok.status == 200
+            && !lease_moved.is_empty()
+            && lease_moved != lease_old
+            && stale_commit.status == 409
+            && stale_commit.body["reason"] == "placement_stale"
+            && shard2_still_absent.status == 404
+            && moved_commit.status == 200
+            && shard3_has_file.status == 200
+            && place_after_commit.status == 200
+            && place_after_commit.body["placements"].get(test_key).is_none()
+            && move_after_commit.status == 409
             && place_confirm.status == 200
-            && place_confirm.body["cleared"] == 2
+            && place_confirm.body["cleared"] == 1
             && place_after_confirm.status == 200
             && place_after_confirm.body["placements"].as_object().is_some_and(|m| m.is_empty()),
         json!({
@@ -538,12 +610,144 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
             "midRead": place_mid_read.body,
             "badReplace": place_bad_replace.body,
             "moveOk": place_move_ok.body,
-            "existingOk": place_existing_ok.body,
-            "replay": place_replay.body,
-            "conflictKey": place_conflict_key.body,
-            "createOk": place_create_ok.body,
+            "staleCommit": stale_commit.body,
+            "shard2File": shard2_still_absent.status,
+            "movedCommit": moved_commit.body,
+            "shard3File": shard3_has_file.status,
+            "afterCommit": place_after_commit.body,
+            "moveAfterCommit": move_after_commit.body,
             "confirm": place_confirm.body,
             "afterConfirm": place_after_confirm.body,
+        }),
+    );
+
+    // ---- Blocking #2 (real Fragment DO): enforce `only_you` atomically across
+    // multi-batch commits, index commits, and `?onlyYou=1` search upserts so
+    // adding a member, creating an invite, or widening visibility immediately
+    // blocks later batches with `403 Forbidden` (`reason: "not_private"`).
+    let v_priv = place_after_confirm.body["version"].as_i64().unwrap_or(-1);
+    let priv_key1 = "fragment-priv-batch1--1111";
+    let priv_key2 = "fragment-priv-batch2--2222";
+    let priv_path1 = format!("sessions/{priv_key1}.json");
+    let priv_path2 = format!("sessions/{priv_key2}.json");
+    let priv_place = api.signed(
+        &cli,
+        "POST",
+        "/api/sessions/placement",
+        Some(&json!({
+            "ifVersion": v_priv,
+            "existing": [
+                { "key": priv_key1, "shard": shard3_name, "isNew": true, "bytes": 512, "chunks": 1, "files": 1 },
+                { "key": priv_key2, "shard": shard3_name, "isNew": true, "bytes": 512, "chunks": 1, "files": 1 }
+            ],
+            "create": []
+        })),
+    )?;
+    let lease_priv = priv_place.body["lease"].as_str().unwrap_or("").to_string();
+    let shard3_head_b1 = moved_commit.body["commit"].as_str().map(str::to_string);
+    let batch1_ok = api.signed(
+        &cli,
+        "POST",
+        &format!("/api/f/{shard3_name}/sessions/commit"),
+        Some(&json!({
+            "expectedHead": shard3_head_b1,
+            "lease": lease_priv,
+            "message": "private batch 1",
+            "files": [{ "path": priv_path1, "base64": b64(br#"{"format":"session-archive/1","origin":"fragment","id":"priv-batch1--1111","kind":"chat","messages":[]}"#) }]
+        })),
+    )?;
+    let shard3_head_b2 = batch1_ok.body["commit"].as_str().map(str::to_string);
+
+    // Add a non-owner member between batch 1 and batch 2.
+    let reader_id = api.identity(&reader)?;
+    let shared_s3 = api.share(&shard3_name, &reader_id, "viewer")?;
+    let batch2_member_blocked = api.signed(
+        &cli,
+        "POST",
+        &format!("/api/f/{shard3_name}/sessions/commit"),
+        Some(&json!({
+            "expectedHead": shard3_head_b2,
+            "lease": lease_priv,
+            "message": "private batch 2 after member add",
+            "files": [{ "path": priv_path2, "base64": b64(br#"{"format":"session-archive/1","origin":"fragment","id":"priv-batch2--2222","kind":"chat","messages":[]}"#) }]
+        })),
+    )?;
+    let index_blocked = api.signed(
+        &cli,
+        "POST",
+        &format!("/api/f/{shard3_name}/sessions/commit"),
+        Some(&json!({
+            "expectedHead": shard3_head_b2,
+            "message": "private index after member add",
+            "files": [{ "path": "index/chat.json", "base64": b64(br#"{"format":"session-archive/1","kind":"chat","sessions":[]}"#) }]
+        })),
+    )?;
+    let search_only_you_blocked = api.signed(
+        &cli,
+        "POST",
+        &format!("/api/f/{shard3_name}/search/upsert?onlyYou=1"),
+        Some(&upsert(&priv_path1, "Private", "Must not index after share")),
+    )?;
+    let priv2_absent_after_member = api.signed(&cli, "GET", &format!("/api/f/{shard3_name}/file?path={priv_path2}"), None)?;
+
+    // Remove the member, then add a pending invite -> still blocked as non-private.
+    let rm_reader = api.signed(&cli, "DELETE", &format!("/api/f/{shard3_name}/members/{reader_id}"), None)?;
+    let invite_email = "pending-invite@example.test";
+    let invited = api.signed(&cli, "POST", &format!("/api/f/{shard3_name}/invites"), Some(&json!({ "email": invite_email, "role": "viewer" })))?;
+    let batch2_invite_blocked = api.signed(
+        &cli,
+        "POST",
+        &format!("/api/f/{shard3_name}/sessions/commit"),
+        Some(&json!({
+            "expectedHead": shard3_head_b2,
+            "lease": lease_priv,
+            "message": "private batch 2 while invite pending",
+            "files": [{ "path": priv_path2, "base64": b64(br#"{"format":"session-archive/1","origin":"fragment","id":"priv-batch2--2222","kind":"chat","messages":[]}"#) }]
+        })),
+    )?;
+    let revoke = api.signed(&cli, "DELETE", &format!("/api/f/{shard3_name}/invites/{invite_email}"), None)?;
+    let widen = api.signed(&cli, "PUT", &format!("/api/f/{shard3_name}/visibility"), Some(&json!({ "visibility": "link" })))?;
+    let batch2_link_blocked = api.signed(
+        &cli,
+        "POST",
+        &format!("/api/f/{shard3_name}/sessions/commit"),
+        Some(&json!({
+            "expectedHead": shard3_head_b2,
+            "lease": lease_priv,
+            "message": "private batch 2 while link visibility",
+            "files": [{ "path": priv_path2, "base64": b64(br#"{"format":"session-archive/1","origin":"fragment","id":"priv-batch2--2222","kind":"chat","messages":[]}"#) }]
+        })),
+    )?;
+    let priv2_still_absent = api.signed(&cli, "GET", &format!("/api/f/{shard3_name}/file?path={priv_path2}"), None)?;
+
+    s.ok(
+        "POST /api/f/{name}/sessions/commit and ?onlyYou=1 search upserts enforce strict only_you atomically on Fragment DO across later batches (403 not_private when a member is added, an invite waits, or visibility opens, with zero private files landing)",
+        priv_place.status == 200
+            && batch1_ok.status == 200
+            && shared_s3.status == 200
+            && batch2_member_blocked.status == 403
+            && batch2_member_blocked.body["reason"] == "not_private"
+            && index_blocked.status == 403
+            && index_blocked.body["reason"] == "not_private"
+            && search_only_you_blocked.status == 403
+            && search_only_you_blocked.body["reason"] == "not_private"
+            && priv2_absent_after_member.status == 404
+            && rm_reader.status == 200
+            && invited.status == 200
+            && batch2_invite_blocked.status == 403
+            && batch2_invite_blocked.body["reason"] == "not_private"
+            && revoke.status == 200
+            && widen.status == 200
+            && batch2_link_blocked.status == 403
+            && batch2_link_blocked.body["reason"] == "not_private"
+            && priv2_still_absent.status == 404,
+        json!({
+            "batch1": batch1_ok.body,
+            "memberBlocked": batch2_member_blocked.body,
+            "indexBlocked": index_blocked.body,
+            "searchBlocked": search_only_you_blocked.body,
+            "inviteBlocked": batch2_invite_blocked.body,
+            "linkBlocked": batch2_link_blocked.body,
         }),
     );
     Ok(())

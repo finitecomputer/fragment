@@ -88,7 +88,7 @@ use std::collections::BTreeMap;
 use fragment_core::npub;
 use fragment_core::search::{self, Query};
 use fragment_proto::{
-    limits, valid_channel_name, ErrorCode, FragmentKind, FragmentList, ListedFragment, ListedRecord, MessageHit, PendingSessionPlacement, Role, SearchAnswer, Seen, SessionArchiveShard,
+    limits, valid_channel_name, ErrorCode, FragmentKind, FragmentList, ListedFragment, ListedRecord, MessageHit, PendingSessionPlacement, Reason, Role, SearchAnswer, Seen, SessionArchiveShard,
     SessionCreatePlacement, SessionExistingPlacement, SessionPlacementState, Sharing,
 };
 use serde::de::DeserializeOwned;
@@ -100,15 +100,18 @@ use worker::*;
 use crate::error::{CellError, CellResult};
 use crate::routed::{decode, reply};
 use calls::{
-    AbortSessionPlacement, Call, Changed, ClaimSessionPlacement, ClaimSessionPlacementAnswer, CommitSessionPlacement, ConfirmSessionPlacement, DismissNoticeCall, ExportDownload, ExportLever,
-    ExportNow, ExportStart, Face, ForgetNoticeAcksCall, GetSessionPlacement, IndexChange, List, ListLever, MarkNoticesReadCall, MarkSeen, NoticeAcks, Own, Search, SearchApplied, SearchBatch,
-    SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView,
+    AbortSessionPlacement, BeginSessionCommit, Call, Changed, ClaimSessionPlacement, ClaimSessionPlacementAnswer, CommitSessionPlacement, ConfirmSessionPlacement, DismissNoticeCall,
+    EndSessionCommit, ExportDownload, ExportLever, ExportNow, ExportStart, Face, ForgetNoticeAcksCall, GetSessionPlacement, IndexChange, List, ListLever, MarkNoticesReadCall, MarkSeen,
+    NoticeAcks, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView,
 };
 
 /// Safety TTL for an in-flight guarded Session Archive placement/creation gate
 /// in case the router worker terminates before calling `CommitSessionPlacement`
 /// or `AbortSessionPlacement`.
 const PLACEMENT_CLAIM_TTL_MS: i64 = 30_000;
+/// Safety TTL for an in-flight conversation commit held by a `Fragment` DO
+/// across `CodeStorage` commit so `replaceFrom` cannot move a key mid-commit.
+const SESSION_COMMIT_TTL_MS: i64 = 60_000;
 /// Window during which a newly created `sessions` shard name is remembered in
 /// memory if its `IndexChange` has not yet landed in `memberships`.
 const PLACEMENT_RECENT_TTL_MS: i64 = 60_000;
@@ -124,10 +127,17 @@ const PLACEMENT_VERSION_KEY: &str = "sessions-placement-version";
 pub(crate) struct PlacementGate {
     in_flight: Option<InFlightPlacement>,
     recent: Vec<(String, i64)>,
+    committing: BTreeMap<String, InFlightSessionCommit>,
 }
 
 struct InFlightPlacement {
     token: String,
+    expires_at: i64,
+}
+
+struct InFlightSessionCommit {
+    commit_id: String,
+    shard: String,
     expires_at: i64,
 }
 
@@ -363,6 +373,8 @@ impl PrincipalCell {
             CommitSessionPlacement::PATH => reply::<CommitSessionPlacement>(self.commit_session_placement(decode(&body)?)),
             AbortSessionPlacement::PATH => reply::<AbortSessionPlacement>(self.abort_session_placement(decode(&body)?)),
             ConfirmSessionPlacement::PATH => reply::<ConfirmSessionPlacement>(self.confirm_session_placement(decode(&body)?)),
+            BeginSessionCommit::PATH => reply::<BeginSessionCommit>(self.begin_session_commit(decode(&body)?)),
+            EndSessionCommit::PATH => reply::<EndSessionCommit>(self.end_session_commit(decode(&body)?)),
             NoticeAcks::PATH => {
                 decode::<NoticeAcks>(&body)?;
                 reply::<NoticeAcks>(self.notice_acks())
@@ -707,7 +719,9 @@ impl PrincipalCell {
             self.rows("DELETE FROM search_entries WHERE fragment = ?", vec![c.fragment.as_str().into()])?;
             self.rows("DELETE FROM seen WHERE fragment = ?", vec![c.fragment.as_str().into()])?;
             self.rows("DELETE FROM session_placements WHERE shard = ?", vec![c.fragment.as_str().into()])?;
-            self.placement_gate.borrow_mut().recent.retain(|(name, _)| name != &c.fragment);
+            let mut gate = self.placement_gate.borrow_mut();
+            gate.recent.retain(|(name, _)| name != &c.fragment);
+            gate.committing.retain(|_, active| active.shard != c.fragment);
         } else if c.searched.is_some() {
             self.rows(
                 "DELETE FROM search_entries WHERE fragment = ? AND channel NOT IN (SELECT value FROM json_each(?))",
@@ -852,22 +866,38 @@ impl PrincipalCell {
         Ok(())
     }
 
-    fn upsert_session_placement(&self, key: &str, shard: &str, bytes: u64, chunks: u64, files: u64, now: i64) -> CellResult<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_session_placement(&self, key: &str, shard: &str, lease: &str, bytes: u64, chunks: u64, files: u64, now: i64) -> CellResult<()> {
         let bytes_i64 = i64::try_from(bytes).unwrap_or(i64::MAX);
         let chunks_i64 = i64::try_from(chunks).unwrap_or(i64::MAX);
         let files_i64 = i64::try_from(files).unwrap_or(i64::MAX);
         self.rows(
-            "INSERT INTO session_placements (key, shard, bytes, chunks, files, at) VALUES (?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (key) DO UPDATE SET shard = excluded.shard, bytes = excluded.bytes, chunks = excluded.chunks, files = excluded.files, at = excluded.at",
+            "INSERT INTO session_placements (key, shard, lease, bytes, chunks, files, at) VALUES (?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (key) DO UPDATE SET shard = excluded.shard, lease = excluded.lease, bytes = excluded.bytes, chunks = excluded.chunks, files = excluded.files, at = excluded.at",
             vec![
                 key.into(),
                 shard.into(),
+                lease.into(),
                 SqlStorageValue::Integer(bytes_i64),
                 SqlStorageValue::Integer(chunks_i64),
                 SqlStorageValue::Integer(files_i64),
                 SqlStorageValue::Integer(now),
             ],
         )?;
+        Ok(())
+    }
+
+    fn reject_if_committing(&self, now: i64, existing: &[SessionExistingPlacement], create_items: &[SessionCreatePlacement]) -> CellResult<()> {
+        let mut gate = self.placement_gate.borrow_mut();
+        gate.committing.retain(|_, active| active.expires_at > now);
+        for key in existing.iter().map(|e| e.key.as_str()).chain(create_items.iter().map(|c| c.key.as_str())) {
+            if gate.committing.contains_key(key) {
+                return Err(CellError::new(
+                    ErrorCode::Conflict,
+                    "a commit for this conversation is currently in flight; reload and retry",
+                ).because(Reason::PlacementStale));
+            }
+        }
         Ok(())
     }
 
@@ -892,6 +922,7 @@ impl PrincipalCell {
                 "session archive placement changed since inspection; reload and retry",
             ));
         }
+        self.reject_if_committing(now, &req.existing, &req.create_items)?;
         let owned = self.owned_session_shards(now)?;
         let placed = self.stored_session_placements()?;
         Self::validate_session_placements(&owned, &placed, &req.existing, &req.create_items)?;
@@ -913,11 +944,12 @@ impl PrincipalCell {
         }
 
         if req.create_items.is_empty() {
+            let lease = req.token;
             for e in &req.existing {
-                self.upsert_session_placement(&e.key, &e.shard, e.bytes, e.chunks, e.files, now)?;
+                self.upsert_session_placement(&e.key, &e.shard, &lease, e.bytes, e.chunks, e.files, now)?;
             }
             let version = self.bump_placement_version()?;
-            return Ok(ClaimSessionPlacementAnswer::Committed { version });
+            return Ok(ClaimSessionPlacementAnswer::Committed { version, lease });
         }
 
         self.placement_gate.borrow_mut().in_flight = Some(InFlightPlacement {
@@ -951,19 +983,23 @@ impl PrincipalCell {
                 "session archive placement claim expired before commit; reload and retry",
             ));
         }
+        let create_items: Vec<SessionCreatePlacement> = req.created.iter().flat_map(|(_, ks)| ks.iter().cloned()).collect();
+        if let Err(err) = self.reject_if_committing(now, &req.existing, &create_items) {
+            let _ = self.bump_placement_version()?;
+            return Err(err);
+        }
         let owned = self.owned_session_shards(now)?;
         let placed = self.stored_session_placements()?;
-        let create_items: Vec<SessionCreatePlacement> = req.created.iter().flat_map(|(_, ks)| ks.iter().cloned()).collect();
         if let Err(err) = Self::validate_session_placements(&owned, &placed, &req.existing, &create_items) {
             let _ = self.bump_placement_version()?;
             return Err(err);
         }
         for e in &req.existing {
-            self.upsert_session_placement(&e.key, &e.shard, e.bytes, e.chunks, e.files, now)?;
+            self.upsert_session_placement(&e.key, &e.shard, &req.token, e.bytes, e.chunks, e.files, now)?;
         }
         for (shard, items) in &req.created {
             for item in items {
-                self.upsert_session_placement(&item.key, shard, item.bytes, item.chunks, item.files, now)?;
+                self.upsert_session_placement(&item.key, shard, &req.token, item.bytes, item.chunks, item.files, now)?;
             }
         }
         self.bump_placement_version()
@@ -988,14 +1024,94 @@ impl PrincipalCell {
         Ok(())
     }
 
+    fn begin_session_commit(&self, req: BeginSessionCommit) -> CellResult<()> {
+        let now = crate::js::now_ms();
+        if req.lease.is_empty() {
+            return Err(CellError::new(
+                ErrorCode::Conflict,
+                "session archive placement lease is missing or stale; reload and retry",
+            ).because(Reason::PlacementStale));
+        }
+        {
+            let mut gate = self.placement_gate.borrow_mut();
+            gate.committing.retain(|_, active| active.expires_at > now);
+            for key in &req.keys {
+                if gate.committing.get(key).is_some_and(|a| a.commit_id != req.commit_id) {
+                    return Err(CellError::new(
+                        ErrorCode::Conflict,
+                        "another commit for this conversation is already in flight; reload and retry",
+                    ).because(Reason::PlacementStale));
+                }
+            }
+        }
+        for key in &req.keys {
+            let rows = self.rows("SELECT shard, lease FROM session_placements WHERE key = ?", vec![key.as_str().into()])?;
+            let valid = rows.first().is_some_and(|r| {
+                r["shard"].as_str() == Some(req.shard.as_str()) && r["lease"].as_str() == Some(req.lease.as_str())
+            });
+            if !valid {
+                return Err(CellError::new(
+                    ErrorCode::Conflict,
+                    "session archive placement lease is stale or moved to another shard; reload and retry",
+                ).because(Reason::PlacementStale));
+            }
+        }
+        let mut gate = self.placement_gate.borrow_mut();
+        for key in req.keys {
+            gate.committing.insert(
+                key,
+                InFlightSessionCommit {
+                    commit_id: req.commit_id.clone(),
+                    shard: req.shard.clone(),
+                    expires_at: now + SESSION_COMMIT_TTL_MS,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn end_session_commit(&self, req: EndSessionCommit) -> CellResult<()> {
+        {
+            let mut gate = self.placement_gate.borrow_mut();
+            for key in &req.keys {
+                if gate.committing.get(key).is_some_and(|a| a.commit_id == req.commit_id) {
+                    gate.committing.remove(key);
+                }
+            }
+        }
+        if req.committed {
+            let mut cleared = 0u64;
+            for key in &req.keys {
+                let gone = self.rows(
+                    "DELETE FROM session_placements WHERE key = ? AND shard = ? AND lease = ? RETURNING key",
+                    vec![key.as_str().into(), req.shard.as_str().into(), req.lease.as_str().into()],
+                )?;
+                cleared += gone.len() as u64;
+            }
+            if cleared > 0 {
+                let _ = self.bump_placement_version()?;
+            }
+        }
+        Ok(())
+    }
+
     fn confirm_session_placement(&self, req: ConfirmSessionPlacement) -> CellResult<u64> {
         let mut cleared = 0u64;
         for item in &req.confirmed {
-            let gone = self.rows(
-                "DELETE FROM session_placements WHERE key = ? AND shard = ? RETURNING key",
-                vec![item.key.as_str().into(), item.shard.as_str().into()],
-            )?;
+            let gone = match item.lease.as_deref().filter(|l| !l.is_empty()) {
+                Some(lease) => self.rows(
+                    "DELETE FROM session_placements WHERE key = ? AND shard = ? AND lease = ? RETURNING key",
+                    vec![item.key.as_str().into(), item.shard.as_str().into(), lease.into()],
+                )?,
+                None => self.rows(
+                    "DELETE FROM session_placements WHERE key = ? AND shard = ? RETURNING key",
+                    vec![item.key.as_str().into(), item.shard.as_str().into()],
+                )?,
+            };
             cleared += gone.len() as u64;
+        }
+        if cleared > 0 {
+            let _ = self.bump_placement_version()?;
         }
         Ok(cleared)
     }

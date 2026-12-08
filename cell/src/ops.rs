@@ -851,6 +851,7 @@ impl FragmentCell {
                 // an agent fragment opened by its link or public before
                 // FIN-544 (2026-11-18), as such fragments were left (alone.rs)
                 let v = body["visibility"].as_str().and_then(fragment_proto::Visibility::parse).ok_or_else(|| CellError::invalid("legacy-visibility names a visibility"))?;
+                let _sharing = self.sharing.lock().await;
                 self.set_meta(MetaKey::Visibility, v.as_str())?;
                 self.sharing_changed()?;
                 json!({ "visibility": v })
@@ -871,6 +872,7 @@ impl FragmentCell {
             }
             Some("members") => {
                 let fill = body["fill"].as_u64().ok_or_else(|| CellError::invalid("fill is a count"))?;
+                let _sharing = self.sharing.lock().await;
                 json!({ "members": self.fill_members(fill)? })
             }
             Some("member") => {

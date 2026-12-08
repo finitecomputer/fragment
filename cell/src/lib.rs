@@ -858,8 +858,8 @@ async fn sessions_placement_commit(
     )
     .await?
     {
-        principal::calls::ClaimSessionPlacementAnswer::Committed { version } => {
-            json_answer(&fragment_proto::SessionPlacementApplied { version, created: vec![] })
+        principal::calls::ClaimSessionPlacementAnswer::Committed { version, lease } => {
+            json_answer(&fragment_proto::SessionPlacementApplied { version, lease, created: vec![] })
         }
         principal::calls::ClaimSessionPlacementAnswer::CreateReserved => {
             let mut created_pairs: Vec<(String, Vec<fragment_proto::SessionCreatePlacement>)> = Vec::with_capacity(ask.create.len());
@@ -902,13 +902,13 @@ async fn sessions_placement_commit(
                 env,
                 &owner,
                 &principal::calls::CommitSessionPlacement {
-                    token,
+                    token: token.clone(),
                     existing: ask.existing,
                     created: created_pairs,
                 },
             )
             .await?;
-            json_answer(&fragment_proto::SessionPlacementApplied { version, created: created_summary })
+            json_answer(&fragment_proto::SessionPlacementApplied { version, lease: token, created: created_summary })
         }
     }
 }
@@ -1896,8 +1896,14 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
                 (_, [] | [""]) => return Err(CellError::new(ErrorCode::NotFound, format!("no route {path}"))),
                 _ => format!("/api/{}", rest.join("/")),
             };
-            // a search source is written whole, so its upsert's body is larger
-            let max = if rest == ["search", "upsert"] { fragment_proto::search::UPSERT_MAX_BYTES } else { limits::BODY_MAX_BYTES };
+            // a search source or private session archive batch carries larger payloads
+            let max = if rest == ["search", "upsert"] {
+                fragment_proto::search::UPSERT_MAX_BYTES
+            } else if rest == ["sessions", "commit"] {
+                limits::SESSION_COMMIT_MAX_BYTES
+            } else {
+                limits::BODY_MAX_BYTES
+            };
             let body = read_body(&mut req, max).await?;
             // the inbox takes its token instead of a signature
             let mut extra = vec![];
