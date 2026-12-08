@@ -117,7 +117,7 @@ an image may rely on this:
   sleep's snapshot the runtime still takes holds its container past the
   sleep's destroy (it takes no signal), so the next start can find that
   container still running. That start started nothing: it is made again
-  at once, told as `starting`, no strike, until the container has had a
+  at once by its alarm, told as `starting`, no strike, until the container has had a
   stop's deadline (`SLEEP_DEADLINE_MS`, 6 minutes) since the first such
   try; after that each try is a strike, so one that never goes gives up
   as failing starts do. Nothing it would have started from is forgotten.
@@ -133,12 +133,13 @@ an image may rely on this:
   deadline; one that does not fit is set aside, not waited for.
 - **A start owed after its container goes** (a sleep's end with a
   restart asked or a wake it did not cancel, a crash while wanted, a
-  start that fell back past a bad save) is due at once, told as `starting`: the request that saw it go
-  (a restart's aside) makes it, and each
-  one after it as a start falls back (`STARTS_OWED_MAX` at most), or, in
-  an alarm, the alarm it asks for, never the rest of the alarm that ran
-  the sleep (see Bounds). Its owner's sleep before it is made lets it go,
-  unless the computer is always on.
+  start that fell back past a bad save) is due at once, told as `starting`,
+  and made by the alarm it asks for, one start an alarm
+  (`STARTS_OWED_MAX` in a row at most), never in the rest of the request
+  or the alarm that saw it go (see Bounds): a wake whose start falls back
+  answers `starting`, and its owner's page follows the phase from there.
+  Its owner's sleep before it is made lets it go, unless the computer is
+  always on.
 - **Won't wake**: after `STARTS_FAILED_MAX` failed starts in a row it
   starts no container until its owner asks.
 - **Trying again**: "won't wake" is never for good, since what failed may
@@ -545,8 +546,8 @@ only to itself.
 - As it starts, the image reads its own view (`GET /api/computer`),
   retrying at least every 30 s until it answers: that read is how the DO
   knows a start from a snapshot came up alive (#362). One unheard within
-  `ALIVE_MS` is destroyed, and the same wake starts the image and its
-  save.
+  `ALIVE_MS` is destroyed, and the start after it, its alarm's, starts
+  the image and its save.
 - A snapshot keeps the files, not the processes: a start from one runs
   the entrypoint again.
 - SIGTERM means stop now: flush and exit within 5 s. `/data` was saved
@@ -902,8 +903,9 @@ authority; after it, its disk is, as a computer made on one.
   save}`): a wake uses it only when `save` is the current save and
   `image` the pinned image's reference (or, while its update waits for
   room, the image it ran: below, "An image's share of the disk"), and one
-  that fails or comes up dead is forgotten as the same wake starts the
-  image and the save. So a snapshot makes a wake faster, never different.
+  that fails or comes up dead is forgotten as the start after it (its
+  alarm's) starts the image and the save. So a snapshot makes a wake
+  faster, never different.
 - **What a wake restored.** Each start that comes up records which save
   it restored and how the life before it ended (the view's `restored`). A
   start that went back in time is a rollback, counted in `rollbacks`: the
@@ -1182,10 +1184,13 @@ owner's sleep, which answers within its steps. The stop's deadline is six
 minutes, but every minute (`STOP_LOOK_MS`) its alarm looks whether its
 container is gone, so one whose end its isolate lost is found as soon as
 before. A start takes an alarm of its
-own: the one start an alarm makes (a retry's, or one owed after a sleep),
-its disk's read among its steps, with the alarm's other events, fits
-15 minutes (`RESTORE_MS` leaves them their 65 seconds). So an owner's
-sleep answers within 14 minutes.
+own: the one start an alarm makes (a retry's, one owed after a sleep, or
+a fallback past a bad save), its disk's read among its steps, with the
+alarm's other events, fits 15 minutes (`RESTORE_MS` leaves them their 65
+seconds). A request makes one start at most (a wake's), never one its
+events leave due, so it ends within the same 15 minutes, and a
+self-hosted box gives each handler that and a minute (docs/self-host.md).
+So an owner's sleep answers within 14 minutes.
 
 ### The fragment API
 

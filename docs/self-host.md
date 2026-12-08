@@ -476,14 +476,16 @@ Rolling back).
   setting is refused by `box pack` and by `fragment-box`, never run open.
 - **Handlers:** celld cuts a JavaScript handler at 300 s by default,
   which would cut a computer's save or a start from a save mid-way. The
-  box gives each 5,460 s (`CELLD_HANDLER_BUDGET_S`, crates/box
-  `HANDLER_BUDGET_S`): the longest any of the cell's handlers runs, a
-  request that wakes a computer, its start and each fallback past a save
-  that would not restore (`STARTS_OWED_MAX`), each within one Durable
-  Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
-  Cloudflare's 15 minutes), and a minute. celld's queue leases grow with
-  it, and end only when they expire: a message in flight as celld stops
-  comes back up to 91 minutes later.
+  box gives each 960 s (`CELLD_HANDLER_BUDGET_S`, crates/box
+  `HANDLER_BUDGET_S`): the longest any of the cell's handlers runs, one
+  Durable Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
+  Cloudflare's 15 minutes), and a minute. A request runs one drive within
+  that wall, as an alarm does: a request that wakes a computer makes its
+  start, and each fallback past a save that would not restore is made by
+  the computer's alarm, one an alarm, while the wake answers `starting`.
+  celld's queue leases grow with the budget, and end only when they
+  expire: a message in flight as celld stops comes back up to 16 minutes
+  later.
 - **A stop saves first.** The unit's `ExecStop`, `fragment-box stop`,
   runs before its SIGINT reaches celld, by the running release's own
   binary (`/proc/$MAINPID/exe`: after `activate` or `rollback`, `current`

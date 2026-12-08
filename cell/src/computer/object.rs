@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use fragment_core::catalog::{self, AccountHost, Kind, Takes};
 use fragment_core::computer::{
     alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALARM_WALL_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, SAVE_DEADLINE_MS,
-    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
+    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
 };
 use fragment_core::computer::fpac;
 use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
@@ -754,7 +754,7 @@ impl DurableObject for ComputerCell {
             // what it keeps in the bucket, when due: a task of its own, so
             // the alarm its events set is theirs or the count's next
             self.count_stored_later();
-            if let Err(e) = self.drive_with(Some(Event::Alarm), false).await {
+            if let Err(e) = self.drive(Event::Alarm).await {
                 self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "failed": "alarm", "error": e.code }), json!({ "message": e.message }));
             }
         }
@@ -1120,46 +1120,29 @@ impl ComputerCell {
     /// `drive`, after closing the keepalives its lifecycle counts that the
     /// runtime no longer holds open (`keepalives_lost`); with no `first`,
     /// those alone (a keepalive's close).
+    ///
+    /// A request drives as the DO's alarm does. Each start its events leave
+    /// due (a sleep's end, a crash, a fallback past a bad save, one held up:
+    /// `Lifecycle::start_due`) is made by the alarm they ask for, an
+    /// invocation of its own, never in what is left of this one: a drive
+    /// fits one alarm's wall (`ALARM_WALL_MS`), and its start, or its
+    /// sleep's steps, took most of it. So a request that wakes it waits for
+    /// that one start at most, and answers `starting` while the alarm makes
+    /// the next (FIN-1176), and a self-hosted box gives each handler one
+    /// alarm's wall (crates/box `HANDLER_BUDGET_S`). An owner's restart
+    /// answers `starting` so on every path (`restart`), and its sleep within
+    /// its steps' bound (docs/api.md).
     async fn drive_after(&self, first: Option<Event>) -> CellResult<Option<String>> {
-        self.drive_with(first, true).await
+        self.drive_answering(first, None).await
     }
 
-    /// `drive_after`, in a request (`asked`) or the DO's alarm. Each start its
-    /// events leave due (a sleep's end, a crash, a fallback past a bad save:
-    /// `Lifecycle::start_due`) a request makes at once, one after another
-    /// as each fails over to the next, since nothing ends a request that
-    /// waits (`STARTS_OWED_MAX` of them at most); an alarm leaves it to the
-    /// alarm its events asked for, an invocation of its own, since an alarm
-    /// ends at `ALARM_WALL_MS` and its sleep's steps took most of this one.
-    /// An owner's restart leaves its start to the alarm too, so it answers
-    /// the same on every path (`restart`), and so does its sleep, so it
-    /// answers within its steps' bound (docs/api.md).
-    async fn drive_with(&self, first: Option<Event>, asked: bool) -> CellResult<Option<String>> {
-        self.drive_answering(first, asked, None).await
-    }
-
-    /// `drive_with`, its answer taken as its start is owed when `answer` is
+    /// `drive_after`, its answer taken as its start is owed when `answer` is
     /// asked for (an owner's restart: `drive_events`).
-    async fn drive_answering(&self, first: Option<Event>, asked: bool, mut answer: Option<&mut Option<Unasked>>) -> CellResult<Option<String>> {
+    async fn drive_answering(&self, first: Option<Event>, mut answer: Option<&mut Option<Unasked>>) -> CellResult<Option<String>> {
         let told = (self.notices()?, phase_told(&self.lifecycle()?, self.now()));
         // a deploy since its last look is news, told as any change is
         self.look_logged().await;
-        let mut refused = self.drive_events(first, answer.as_deref_mut()).await;
-        if asked {
-            // bounded: the lifecycle owes at most STARTS_OWED_MAX in a row
-            for _ in 0..STARTS_OWED_MAX {
-                let Ok(said) = &refused else { break };
-                if !self.lifecycle()?.start_due(self.now()) {
-                    break;
-                }
-                let said = said.clone();
-                refused = self.drive_events(Some(Event::Alarm), None).await.map(|again| said.or(again));
-            }
-            if refused.is_ok() && self.lifecycle()?.start_due(self.now()) {
-                // past the lifecycle's own bound: its alarm makes the next
-                console_error!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "starts": "owed past the bound", "max": STARTS_OWED_MAX }));
-            }
-        }
+        let refused = self.drive_events(first, answer.as_deref_mut()).await;
         if answer.is_some() {
             // the lever's slow owner notification (`slow-tell`): the window
             // in which the alarm makes the start a restart owed
@@ -1715,8 +1698,8 @@ impl ComputerCell {
     ///
     /// It answers once the restart is under way: its save done or failed and
     /// its stop ended, the start after it owed (`Lifecycle::starting`). That
-    /// start is its alarm's, never this request's (`drive_with`, not asked),
-    /// so the answer says `starting` on every path, the stub's and a real
+    /// start is its alarm's, never this request's (`drive_after`), so the
+    /// answer says `starting` on every path, the stub's and a real
     /// image's alike (FIN-399: the alarm the owed start asks for raced this
     /// request to make it, so it answered `awake` or `starting` by timing).
     /// Its owner's page follows the phase from there to awake.
@@ -1735,7 +1718,7 @@ impl ComputerCell {
         // its answer, the view as its start was owed (`drive_events`); one
         // that never was (a sleep under way, now the restart's) as it ends
         let mut answer = None;
-        self.drive_answering(Some(Event::Restart { generation: asked }), false, Some(&mut answer)).await?;
+        self.drive_answering(Some(Event::Restart { generation: asked }), Some(&mut answer)).await?;
         match answer {
             Some(unasked) => self.asked(unasked).await,
             None => self.view().await,
@@ -4002,11 +3985,11 @@ impl ComputerCell {
                     if matches!(life.phase, Phase::Failed { .. }) {
                         return json_response(&json!({ "save": null, "setAside": null, "unsaved": "it would not wake" }));
                     }
-                    // its events here make no start a request would make at once
-                    // (`drive_with`, as an alarm's): a start owed is its alarm's,
-                    // never the export's to wait for (Codex on #1552)
+                    // its events here make no start (`drive_after`): a start
+                    // owed is its alarm's, never the export's to wait for
+                    // (Codex on #1552)
                     if !b.wake {
-                        self.drive_with(Some(Event::ExportDropped), false).await?;
+                        self.drive(Event::ExportDropped).await?;
                         return json_response(&json!({ "pending": true }));
                     }
                     // woken as its owner's wake is; one refused (no credit) or
@@ -4027,7 +4010,7 @@ impl ComputerCell {
                     }
                     // then due, its alarm takes it: this ask only looks; due for
                     // this life alone, the export asking again while it waits
-                    self.drive_with(Some(Event::ExportAsked { since_ms: since }), false).await?;
+                    self.drive(Event::ExportAsked { since_ms: since }).await?;
                     return json_response(&json!({ "pending": true }));
                 }
                 let save = saves.all().iter().find(|s| !s.unusable);
@@ -4336,7 +4319,7 @@ impl ComputerCell {
             (Method::Post, ["sleep"]) => {
                 // a start a wake during its stop owes is its alarm's, as a
                 // restart's is: the sleep answers within its steps' bound
-                self.drive_with(Some(Event::Sleep), false).await?;
+                self.drive(Event::Sleep).await?;
                 json_response(&self.view().await?)
             }
             (Method::Post, ["restart"]) => {
@@ -4732,7 +4715,7 @@ impl ComputerCell {
         console_log!("{}", json!({ "computer": id, "chosen": number, "aside": aside }));
         // unasked: a start due meanwhile (a retry's) is its alarm's, never
         // this call's, which answers at once (Codex on this PR)
-        self.drive_with(Some(Event::SaveChosen), false).await?;
+        self.drive(Event::SaveChosen).await?;
         self.view().await
     }
 

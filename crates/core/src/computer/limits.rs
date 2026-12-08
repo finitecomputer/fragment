@@ -19,9 +19,10 @@ pub const WONT_WAKE_RETRY_MS: i64 = 30 * 60_000;
 /// and a save's steps run inside the alarm whose events asked for them
 /// (the cell's `drive_events`): an idle sleep's hold, save and stop, an
 /// awake save's hold, save and unhold, all in one. Each of a computer's
-/// drives is bounded to fit it (cell/src/computer.rs); a request may run
-/// several, one start after another (`STARTS_OWED_MAX`), and a self-hosted
-/// box's runtime gives each handler room for them (crates/box).
+/// drives is bounded to fit it (cell/src/computer.rs), a request's as an
+/// alarm's: each start its events leave due is the next alarm's, never
+/// made in what is left of a drive, so a self-hosted box's runtime gives
+/// each handler this wall and a minute (crates/box).
 pub const ALARM_WALL_MS: i64 = 15 * 60_000;
 /// A start that has not reported ready by then has failed: a new image's
 /// first pull at a location takes 24–40 s (spike S3b), and a start from a
@@ -169,9 +170,10 @@ pub const SET_ASIDE_MAX: usize = 2 * SAVES_KEPT;
 /// once): the one after its container went, one past a snapshot that
 /// would not start, and one past each kept save that would not restore
 /// (`restore_fallbacks`); the next failure is a strike, retried after a
-/// pause. A request makes them all as it waits (the cell's `drive_with`),
-/// as it does starts the container before them held up
-/// (`Event::StartBlocked`), and its alarm the rest.
+/// pause. Each is made by an alarm of its own (`Lifecycle::start_due`),
+/// as a start the container before it held up is (`Event::StartBlocked`):
+/// a request that wakes it waits for its own start alone, and answers
+/// `starting` while its alarms make the rest.
 pub const STARTS_OWED_MAX: u32 = SAVES_KEPT as u32 + 2;
 /// A start from a snapshot is up only once its guest has read its own view
 /// (`GET /api/computer`, which an image reads as its entrypoint starts:
