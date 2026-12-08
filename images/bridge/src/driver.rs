@@ -76,6 +76,10 @@ pub struct Config {
     /// (docs/computers.md, "The hold"). An image with more to quiet than the
     /// bridge names another file, and answers the platform itself.
     pub held: PathBuf,
+    /// `BRIDGE_SAVING`: while this file (or `hold`) exists, a platform backup
+    /// is running (including `/data/work` after the claim hold is released),
+    /// so the load watcher ignores backup CPU/network spikes (FIN-1134).
+    pub saving: PathBuf,
     /// `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out, written into
     /// the answer one per line (gitignore patterns relative to `/data`):
     /// files the image keeps another way. None by default.
@@ -282,8 +286,11 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     // yet, and no SimpleX core runs: `quiet` is false only while one does)
     let claims_in_flight = Arc::new(AtomicUsize::new(0));
     let quiet = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    // the hold as the runtimes see it, and what of theirs it waits on
+    // the hold as the runtimes see it, and what of theirs it waits on;
+    // `saving_rx` stays true through `/data/work` too so `load::watch` ignores
+    // the backup's own CPU and network after the claim hold is released (FIN-1134)
     let (held_tx, held_rx) = watch::channel(false);
+    let (saving_tx, saving_rx) = watch::channel(false);
     let runtimes_unquiet = Arc::new(AtomicUsize::new(0));
     // and the state's log, written into its snapshot before the answer
     // (store.rs, `Gate`): unknown until the store opens, so no answer
@@ -294,7 +301,20 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     if let Some(sc) = &cfg.simplex {
         crate::simplex::run::kill_strays(sc).await;
     }
-    tokio::spawn(answer_holds(cfg.hold.clone(), cfg.held.clone(), answer, claims_in_flight.clone(), quiet.clone(), held_tx, runtimes_unquiet.clone(), gate.clone(), stop.clone()));
+    tokio::spawn(answer_holds(
+        cfg.hold.clone(),
+        cfg.held.clone(),
+        cfg.saving.clone(),
+        Duration::from_millis(limits::SAVING_MARKER_MAX_AGE_MS),
+        answer,
+        claims_in_flight.clone(),
+        quiet.clone(),
+        held_tx,
+        saving_tx,
+        runtimes_unquiet.clone(),
+        gate.clone(),
+        stop.clone(),
+    ));
     // SimpleX, when the image names its core: told of the computer at each
     // read; it says which agents' links are bound (`relaying`), whose
     // relayed records alone the engine honors, each with its SimpleX chat
@@ -380,7 +400,7 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     let held = Held::default();
     let runtime_lanes: BTreeMap<String, RuntimeLane> = to_runtime.into_iter().map(|(serves, (tx, memory))| (serves.clone(), RuntimeLane::spawn(&serves, api.clone(), tx, memory, marks.clone(), scratch.clone(), turn_files.clone(), held.clone(), inbox_tx.clone()))).collect();
     tokio::spawn(keepalive(api.clone(), keep_rx, cfg.keepalive_ping, stop.clone()));
-    tokio::spawn(crate::load::watch(inbox_tx.clone(), Msg::Input, Duration::from_millis(limits::LOAD_SLICE_MS), held_rx.clone(), stop.clone()));
+    tokio::spawn(crate::load::watch(inbox_tx.clone(), Msg::Input, Duration::from_millis(limits::LOAD_SLICE_MS), saving_rx, stop.clone()));
     assert!(cfg.follows_max >= 1, "an agent can follow at least its own tasks");
     assert!(cfg.discover_max >= 1, "a discovery reads at least one fragment");
     let follows = Follows {
@@ -2612,6 +2632,20 @@ async fn cut_note(api: &Api, ts: &TurnStart, before: Option<&note::Before>) -> O
 // ---- the hold ----
 // ---- the hold ----
 
+/// Whether `/run/computer/saving` exists and its mtime is still within
+/// `max_age` of now (FIN-1134). Bounds load suppression if a cleanup alarm
+/// fails or the cell rolls back to an older Worker that does not remove
+/// `saving`; a newer save refreshes its mtime via `touch`.
+fn saving_fresh(path: &Path, max_age: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    match meta.modified().and_then(|m| m.elapsed().map_err(std::io::Error::other)) {
+        Ok(age) => age < max_age,
+        // Clock skew (mtime slightly in the future) or unsupported mtime:
+        // treat as fresh rather than dropping suppression during a live save.
+        Err(_) => true,
+    }
+}
+
 /// The bridge's answer to the platform's hold (docs/computers.md, "The
 /// hold"): `held` exists while `hold` does, no claim is in flight (a claim
 /// looks at the hold before each try, so none starts once it holds), and no
@@ -2626,15 +2660,17 @@ async fn cut_note(api: &Api, ts: &TurnStart, before: Option<&note::Before>) -> O
 /// save may leave out, one per line (none, empty). Looked at every
 /// `HOLD_POLL_MS`, for the bridge's life.
 #[allow(clippy::too_many_arguments)]
-async fn answer_holds(hold: PathBuf, held: PathBuf, answer: String, in_flight: Arc<AtomicUsize>, cores_quiet: Arc<std::sync::atomic::AtomicBool>, runtimes_held: watch::Sender<bool>, runtimes_unquiet: Arc<AtomicUsize>, gate: Arc<Gate>, mut stop: watch::Receiver<bool>) {
+async fn answer_holds(hold: PathBuf, held: PathBuf, saving: PathBuf, saving_max_age: Duration, answer: String, in_flight: Arc<AtomicUsize>, cores_quiet: Arc<std::sync::atomic::AtomicBool>, runtimes_held: watch::Sender<bool>, load_saving: watch::Sender<bool>, runtimes_unquiet: Arc<AtomicUsize>, gate: Arc<Gate>, mut stop: watch::Receiver<bool>) {
     assert!(hold != held, "a hold and its answer are two files");
     assert!(answer.len() <= limits::HELD_ANSWER_MAX_BYTES, "an answer the platform reads whole");
     // bounded by the bridge's life: one look per `HOLD_POLL_MS`, ended by `stop`
     loop {
         let holding = hold.exists();
+        let is_saving = holding || saving_fresh(&saving, saving_max_age);
         // stored before the log is looked at (store.rs, `Gate`)
         gate.holding.store(holding, Ordering::SeqCst);
         runtimes_held.send_if_modified(|was| std::mem::replace(was, holding) != holding);
+        load_saving.send_if_modified(|was| std::mem::replace(was, is_saving) != is_saving);
         let quiet = holding && in_flight.load(Ordering::SeqCst) == 0 && cores_quiet.load(Ordering::SeqCst) && runtimes_unquiet.load(Ordering::SeqCst) == 0;
         match (quiet, held.exists()) {
             // written whole, then renamed: the platform never reads half.
@@ -2930,5 +2966,125 @@ mod tests {
             vec!["orbitron-3d--6qeh", "z-chat--5555", "zz-new--9999", "m-chat--4444", "legacy--6666", "a-archived-chat--3999", "a-app--1111"],
             "own fragment first, busy chats next, joined next, active chats (and untyped legacy) before archived chats and apps, deduped, bounded to discover_max + 1"
         );
+    }
+
+    /// Goal (FIN-1134): releasing `/run/computer/hold` after home is copied
+    /// lets runtimes and claims proceed, while keeping `/run/computer/saving`
+    /// keeps `load_saving` true so `load::watch` ignores `/data/work` backup
+    /// CPU and network until the full save finishes. Backwards-compatible
+    /// with an older cell that only touches `hold`.
+    #[tokio::test]
+    async fn saving_marker_keeps_load_suppressed_after_hold_is_released() {
+        let dir = std::env::temp_dir().join(format!("bridge-saving-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let hold = dir.join("hold");
+        let held = dir.join("held");
+        let saving = dir.join("saving");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let quiet = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let runtimes_unquiet = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Gate::default());
+        let (held_tx, mut held_rx) = watch::channel(false);
+        let (saving_tx, mut saving_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(answer_holds(
+            hold.clone(),
+            held.clone(),
+            saving.clone(),
+            Duration::from_millis(limits::SAVING_MARKER_MAX_AGE_MS),
+            String::new(),
+            in_flight,
+            quiet,
+            held_tx,
+            saving_tx,
+            runtimes_unquiet,
+            gate,
+            stop_rx,
+        ));
+
+        // 1. Hold + saving both set (start of awake save).
+        std::fs::write(&hold, b"").unwrap();
+        std::fs::write(&saving, b"").unwrap();
+        held_rx.changed().await.unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(*held_rx.borrow(), "runtimes held while hold exists");
+        assert!(*saving_rx.borrow(), "load suppressed while hold+saving exist");
+
+        // 2. Home saved: `hold` removed, `saving` kept for `/data/work`.
+        std::fs::remove_file(&hold).unwrap();
+        held_rx.changed().await.unwrap();
+        assert!(!*held_rx.borrow(), "runtimes unheld once hold is removed");
+        assert!(!held.exists(), "held answer removed once hold is gone");
+        assert!(*saving_rx.borrow(), "load stays suppressed while saving exists");
+
+        // 3. Full save finished: `saving` removed.
+        std::fs::remove_file(&saving).unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(!*saving_rx.borrow(), "load resumes once saving is removed");
+
+        // 4. Older cell without `saving`: `hold` alone still suppresses load.
+        std::fs::write(&hold, b"").unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(*saving_rx.borrow(), "hold alone suppresses load");
+        std::fs::remove_file(&hold).unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(!*saving_rx.borrow(), "load resumes once hold is removed");
+
+        stop_tx.send_replace(true);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Goal (FIN-1134): a stranded `/run/computer/saving` marker (e.g. from a
+    /// failed cleanup alarm or rolling the cell back to an older Worker) stops
+    /// suppressing `load::watch` once its mtime exceeds `saving_max_age`, and a
+    /// fresh `touch` for a newer save suppresses it again.
+    #[tokio::test]
+    async fn saving_marker_expires_past_max_age() {
+        let dir = std::env::temp_dir().join(format!("bridge-saving-ttl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let hold = dir.join("hold");
+        let held = dir.join("held");
+        let saving = dir.join("saving");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let quiet = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let runtimes_unquiet = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Gate::default());
+        let (held_tx, _held_rx) = watch::channel(false);
+        let (saving_tx, mut saving_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(answer_holds(
+            hold,
+            held,
+            saving.clone(),
+            Duration::from_millis(250),
+            String::new(),
+            in_flight,
+            quiet,
+            held_tx,
+            saving_tx,
+            runtimes_unquiet,
+            gate,
+            stop_rx,
+        ));
+
+        std::fs::write(&saving, b"").unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(*saving_rx.borrow(), "fresh saving marker suppresses load");
+
+        // Without removing `saving`, wait past `saving_max_age` (250ms).
+        tokio::time::timeout(Duration::from_secs(2), saving_rx.changed()).await.expect("stale marker expires").unwrap();
+        assert!(!*saving_rx.borrow(), "stale saving marker stops suppressing load once older than max_age");
+
+        // Touching `saving` again for a newer save refreshes its mtime and re-suppresses load.
+        std::fs::write(&saving, b"").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), saving_rx.changed()).await.expect("fresh touch re-suppresses").unwrap();
+        assert!(*saving_rx.borrow(), "refreshed saving marker suppresses load again");
+
+        stop_tx.send_replace(true);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

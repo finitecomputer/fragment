@@ -684,7 +684,7 @@ async fn may_create(env: &Env, maker: &str) -> CellResult<()> {
         Ok(_) => Ok(()),
         Err(e) if e.refused.is_some() => Err(CellError::new(e.code, e.message)),
         Err(e) => {
-            console_error!("{}", json!({ "event": "create.standing-unknown", "maker": maker, "message": e.message }));
+            console_error!("{}", json!({ "event": "create.standing-unknown", "maker": maker, "error": e.code }));
             Ok(())
         }
     }
@@ -1515,6 +1515,8 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         }
         // what the signer is told now, each owner's in its own words (notices.rs)
         (Method::Get, ["api", "notices"]) => notices::route(&req, env, cfg, &url).await,
+        (Method::Post, ["api", "notices", "read"]) => notices::mark_read(req, env, &url).await,
+        (Method::Post, ["api", "notices", "dismiss"]) => notices::dismiss(req, env, &url).await,
         // the invites waiting on the signer's emails, theirs to answer (share.rs)
         (_, ["api", "invites", rest @ ..]) => {
             let rest = rest.to_vec();

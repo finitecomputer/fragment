@@ -144,6 +144,8 @@ Every change is checked against this table.
 | What members are doing: each one's newest listed record | the channel's records | the fragment's `listed`, and each member's list row (docs/api.md, Listed records) |
 | Native iPhone drafts and pending sends | protected, backup-excluded Application Support files, scoped to platform and person (`ios/Sources/ChatDraftStore.swift`) | bounded to 32 saved chats, 16 pending sends each; a send is saved before HTTP, retried only with the same id and body, never once refused; editing, saving and loading hold one set of bounds (`SavedChat`), and no saved file stops a chat; device keys live only in Keychain |
 | A person's own view of their fragments (archived, docked, read up to) | their list, the `Principal` cell | none |
+| Operator broadcast announcements (`/api/admin/notifications`) | the `Registry` (`announcements`), filtered per person by audience and join time into `GET /api/notices` | none: each person's read and dismiss acks live in their `Principal` cell (`notice_acks`, cleared on wipe) |
+| The deployment's changelog fragment | the public changelog fragment's git repo, named by `changelog_fragment` (`FRAGMENT_CHANGELOG_FRAGMENT`: local fragment name or `https://` URL) | none: the shell frames it anonymously in the viewer without `/auth/frame` |
 | A finite.computer old agent's move: its roster row, its person's answers, its state and deadlines, the mover's command | the `Migrations` object (docs/migrations.md; removable with the move) | none: the mover acts on its commands alone, and staff read and act through its operators' routes |
 | A person's export | their list, the `Principal` cell, and its archive in R2 | the archive is a copy as read, never updated, deleted after seven days (docs/api.md, Export) |
 
@@ -211,7 +213,8 @@ release was deployed (`release::DEPLOYED`), which no release reads now
   forward only, by a schema step (Fragment step 6, FIN-328; Migrations
   step 7, a move waiting for staff; Fragment step 9, an inbox's JSON
   `inbox_secret`, FIN-508; Computer step 5, an agent's grants taken by
-  its fragment, #1309).
+  its fragment, #1309; Vault step 5, a value with a space inside,
+  FIN-1144).
 
 A deploy is all at once (a gradual deployment would refuse between its
 two versions), and done when every object class answers it within 90 s

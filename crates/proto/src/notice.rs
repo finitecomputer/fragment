@@ -72,6 +72,38 @@ pub struct Notice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub agent: Option<String>,
+    /// Shown in the notifications inbox only (not in the top banner above chat).
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub quiet: bool,
+    /// Whether the person has already read this notice in the inbox.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub read: bool,
+    /// Whether the person may dismiss this notice (`POST /api/notices/dismiss`).
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub dismissible: bool,
+    /// When the notice was created (ms since the epoch), for relative time in the inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub at: Option<i64>,
+}
+
+/// `POST /api/notices/read`: mark these notice IDs as read in the inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MarkNoticesRead {
+    pub ids: Vec<String>,
+}
+
+/// `POST /api/notices/dismiss`: dismiss a dismissible notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DismissNotice {
+    pub id: String,
 }
 
 /// A notice's secret field: what it says while empty.
@@ -85,12 +117,13 @@ pub struct NoticeField {
 ///
 /// Open (`x-fragment-open`, docs/wire): a level a reader does not know is
 /// shown as `info`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(extend("x-fragment-open" = true)))]
 #[serde(rename_all = "snake_case")]
 pub enum NoticeLevel {
     /// Something to know.
+    #[default]
     Info,
     /// Something wrong, or about to be.
     Warn,
@@ -184,6 +217,10 @@ mod tests {
             image: None,
             field: None,
             agent: None,
+            quiet: false,
+            read: false,
+            dismissible: false,
+            at: None,
         };
         let v = serde_json::to_value(&n).unwrap();
         assert_eq!(

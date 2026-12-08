@@ -2586,6 +2586,23 @@ async fn held_it_claims_nothing() {
     bridge.stop().await;
 }
 
+/// Goal (FIN-1134): while `/run/computer/saving` remains up after
+/// `/run/computer/hold` is released (backing up `/data/work`), the bridge
+/// still claims and answers new messages immediately (P9 preserved).
+#[tokio::test]
+async fn saving_without_hold_still_claims_turns() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("saving-claims");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    std::fs::write(dir.join("saving"), b"").expect("saving marker");
+    let one = fake.say(&chat, &person("paul"), json!({ "text": "during work backup" }));
+    let t = turn_of("juniper", &chat, seq(&one));
+    fake.until(WAIT, "turn claimed and ended while saving marker exists without hold", |w| !ends_of(w, &chat, &t).is_empty()).await;
+    bridge.stop().await;
+}
+
 /// Goal (P2's handshake): the bridge answers the platform's hold (`held`)
 /// once no claim of its is in flight, never while one is (a claim that
 /// lands after the save would be a turn the save does not know), and takes

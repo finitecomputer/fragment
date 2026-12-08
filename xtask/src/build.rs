@@ -47,7 +47,10 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// would add only 20 KB here (the object reads the catalog, the models and
 /// the price book itself), so a guard holds it to `config::Computer`
 /// (guards.rs, `the_computer_reads_its_own_settings`), not this budget.
-pub const COMPUTER_WASM_MAX_BYTES: u64 = 1_900_000;
+/// 1.90 MB on 2026-12-08, once its lines went through `diagnose` (FIN-1108,
+/// #1793) and serde_json became 1.0.157 (#1783): each fit alone, together
+/// 1,977 bytes past 1.9 MB.
+pub const COMPUTER_WASM_MAX_BYTES: u64 = 1_950_000;
 
 /// The admin Worker's build, in the cell's `build/` (so a build's lock,
 /// mark and the e2e's staged copy hold both: devstack's built.rs), beside
