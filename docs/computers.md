@@ -686,8 +686,12 @@ the deployment does not put on disks.
   awake again, as a sleep whose save failed does, and its next sleep waits
   again; past the unsaved bound it stops anyway, saying what was lost.
   Drained, SIGTERM; its image's boot stops its own
-  programs and its daemon's final flush ships what is left and posts a
-  clean head; the DO waits for the container to exit
+  programs, then ends every other process in its container (all but its
+  init's own: `fragment_bridge::disk::end_others`), so its daemon's final
+  flush unmounts `/data`, ships what is left and posts a clean head. A
+  process left holding `/data` made FPAC freeze it instead, and that
+  process's next write waited beyond any signal, so its container never
+  exited (FIN-1175). The DO waits for the container to exit
   (`DISK_EXIT_WAIT_MS`), destroys it, and logs its sleep's line. A final
   flush that cannot land (its store unreachable: FPAC tries again) keeps
   the container (FIN-783): signalled once (its runtime's idle stop moved
@@ -728,9 +732,10 @@ the deployment does not put on disks.
   `/data` with it, waits for the mount (on a new disk, until its format
   has shipped), says what it did with its first read of its view, tells
   a head that will not open, a blank device or an unmountable filesystem
-  apart in its word, and on SIGTERM waits for its daemon's final flush
-  before it exits (`fragment_bridge::disk`: our Hermes image's boot, and
-  the stub's bridge as its PID 1). The runtime gives its container FUSE
+  apart in its word, and on SIGTERM ends every other process in its
+  container, then waits for its daemon's final flush, before it exits
+  (`fragment_bridge::disk`: our Hermes image's boot, and the stub's
+  bridge as its PID 1). The runtime gives its container FUSE
   and a loop device: Cloudflare's does, and krun's on a self-hosted box;
   workerd's Docker does not.
 - **A wipe** deletes its disk's objects with its saves', and is done only

@@ -4,15 +4,17 @@
 //! (`BRIDGE_MOUNTS_DISK`), the Hermes boot's pre-init. The daemon (`fpac`,
 //! each image's Dockerfile pins its release by its SHA-256) runs from the
 //! mount to the stop, and makes its final flush on SIGTERM, which the boot
-//! waits for before it exits (`flush`). Its state, its log and status, is
+//! waits for before it exits (`flush`), once every other process in the
+//! container has ended (`end_others`). Its state, its log and status, is
 //! on a tmpfs of its own at `/run/fpac`, never on the disk its cache fills
 //! (FPAC's docs/release.md).
 //!
 //! What the mount did, the boot says with its first read of its view
 //! (`query`): the start line's numbers (cell `computer/guest`).
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -204,17 +206,32 @@ fn unmounted(events: &[Value], status: &str) -> Unmounted {
     }
 }
 
-/// Ends its life's disk: SIGTERM to its daemon, which unmounts (or
-/// freezes) `/data`, ships what is left and posts a clean head, then waits
-/// for it to be gone, at most `flush_ms`. Answers whether it ended
-/// within that, and how long it took; a computer on no disk, or one whose
-/// daemon is gone already, `None`. Its own child or not: a daemon that
-/// exited is gone once it is a zombie.
-pub fn flush() -> Option<(bool, u64)> {
+/// What a life's final flush did (`flush`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flushed {
+    /// Its daemon is gone, and said its last flush landed.
+    pub flushed: bool,
+    /// Its ext4 was unmounted, not frozen: nothing held `/data` when its
+    /// daemon was signalled.
+    pub unmounted: bool,
+    /// From its daemon's signal until it was gone, or its bound.
+    pub ms: u64,
+    /// What was ended before that signal.
+    pub ended: Ended,
+}
+
+/// Ends its life's disk: every other process in its container first
+/// (`end_others`), then SIGTERM to its daemon, which unmounts `/data`,
+/// ships what is left and posts a clean head; then waits for it to be
+/// gone, at most `flush_ms`. A computer on no disk, or one whose daemon is
+/// gone already, `None`. Its own child or not: a daemon that exited is gone
+/// once it is a zombie.
+pub fn flush() -> Option<Flushed> {
     let pid: libc::pid_t = std::fs::read_to_string(PID).ok()?.trim().parse().ok()?;
     if !alive(pid) {
         return None;
     }
+    let ended = end_others(pid);
     let t0 = Instant::now();
     let bound = flush_ms(std::env::var("FRAGMENT_DISK_FLUSH_MS").ok().as_deref());
     // SAFETY: a signal to a pid this boot started.
@@ -223,8 +240,135 @@ pub fn flush() -> Option<(bool, u64)> {
     while alive(pid) && t0.elapsed() < Duration::from_millis(bound) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let flushed = events_of(LOG).iter().any(|e| e["fpac"] == "flushed" && e["error"].is_null());
-    Some((!alive(pid) && flushed, t0.elapsed().as_millis() as u64))
+    let events = events_of(LOG);
+    let flushed = events.iter().any(|e| e["fpac"] == "flushed" && e["error"].is_null());
+    let unmounted = events.iter().any(|e| e["fpac"] == "ext4-unmounted" && e["ok"] == true);
+    Some(Flushed { flushed: !alive(pid) && flushed, unmounted, ms: t0.elapsed().as_millis() as u64, ended })
+}
+
+/// What `end_others` gives each process to stop on SIGTERM before SIGKILL:
+/// the grace s6 gave each in the Hermes image (`S6_KILL_GRACETIME`), whose
+/// kill now comes after the flush.
+pub const END_GRACE_MS: u64 = 1_000;
+/// The most `end_others` waits for them all to be gone. Past it the daemon
+/// is signalled anyway, its own guard meeting whatever is left.
+pub const END_MS_MAX: u64 = 3_000;
+const _: () = assert!(END_GRACE_MS < END_MS_MAX && FLUSH_MS_MAX + END_MS_MAX <= 145_000, "within the platform's exit wait (150 s), with the boot's own stop");
+
+/// What `end_others` did: how many processes it sent SIGTERM and SIGKILL,
+/// and any still there past `END_MS_MAX` (`<pid> <program>` each).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ended {
+    pub termed: usize,
+    pub killed: usize,
+    pub left: Vec<String>,
+}
+
+/// Before its daemon's signal, every other process in the container ends
+/// (FIN-1175): SIGTERM, then SIGKILL past `END_GRACE_MS`, each pass
+/// looking again for any started meanwhile, at most `END_MS_MAX`. Only
+/// `flush`'s, in the container whose daemon it found: anywhere else it
+/// would end a host's processes. Which ones is `to_end`'s: whatever the
+/// computer runs, however it started. A process can leave its starter's
+/// group and session (Hermes starts its browser in a session of its own),
+/// outlive its parent, or be started as root from an agent's terminal, and
+/// still hold `/data`. One that held it
+/// at the daemon's unmount made FPAC freeze the file system instead (its
+/// guard). That process's next write then waited uninterruptibly, so no
+/// signal ended it, and the container never exited (an init waits for
+/// every process in its namespace). Its stop was kept until the unsaved
+/// bound (30 minutes on preview).
+fn end_others(daemon: libc::pid_t) -> Ended {
+    let me = std::process::id() as libc::pid_t;
+    let t0 = Instant::now();
+    let (mut termed, mut killed) = (BTreeSet::new(), BTreeSet::new());
+    // bounded by END_MS_MAX
+    loop {
+        let procs = processes();
+        let rest = to_end(&procs, me, daemon);
+        let past = t0.elapsed();
+        if rest.is_empty() || past >= Duration::from_millis(END_MS_MAX) {
+            let left = procs.iter().filter(|p| rest.contains(&p.pid)).map(|p| format!("{} {}", p.pid, p.name)).collect();
+            return Ended { termed: termed.len(), killed: killed.len(), left };
+        }
+        let (signal, sent) = if past < Duration::from_millis(END_GRACE_MS) { (libc::SIGTERM, &mut termed) } else { (libc::SIGKILL, &mut killed) };
+        for pid in rest {
+            // each once; a pid read this pass still names its process:
+            // the kernel hands pids out in turn, so one freed is not
+            // handed out again within it
+            if sent.insert(pid) {
+                // SAFETY: a signal to a process of this container.
+                unsafe { libc::kill(pid, signal) };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// One process of the container, as `/proc/<pid>/stat` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Proc {
+    pid: libc::pid_t,
+    ppid: libc::pid_t,
+    name: String,
+    /// Exited and not yet reaped: it holds nothing.
+    zombie: bool,
+    /// The kernel's own thread (`PF_KTHREAD`): seen where the container's
+    /// init is its machine's.
+    kernel: bool,
+    /// A supervisor of the init's own services: a child of PID 1 running
+    /// `s6-supervise` from PID 1's own directory (s6's, in the Hermes image).
+    supervisor: bool,
+}
+
+/// `PF_KTHREAD`, in `/proc/<pid>/stat`'s flags.
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+/// Which of `procs` `end_others` ends: all but PID 1 (the init), `me` and
+/// the processes it runs under, `daemon`, the init's supervisors and
+/// whatever they run (the image's own services: s6's own processes, a
+/// placeholder and an unused dashboard in the Hermes image, none on
+/// `/data`), kernel threads and zombies.
+fn to_end(procs: &[Proc], me: libc::pid_t, daemon: libc::pid_t) -> Vec<libc::pid_t> {
+    let by_pid: HashMap<libc::pid_t, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    // a process and those above it: at most one step per process, so a
+    // cycle in a snapshot taken while processes come and go ends it
+    let line = |pid: libc::pid_t| -> Vec<&Proc> {
+        let mut up = vec![];
+        let mut at = by_pid.get(&pid);
+        while let Some(p) = at.filter(|_| up.len() < procs.len()) {
+            up.push(*p);
+            at = by_pid.get(&p.ppid);
+        }
+        up
+    };
+    let mine: HashSet<libc::pid_t> = line(me).iter().map(|p| p.pid).chain([me]).collect();
+    procs.iter().filter(|p| p.pid != 1 && p.pid != daemon && !mine.contains(&p.pid) && !p.zombie && !p.kernel && !line(p.pid).iter().any(|a| a.supervisor)).map(|p| p.pid).collect()
+}
+
+/// The container's processes now; one gone while they are read is left out.
+fn processes() -> Vec<Proc> {
+    let supervise: Option<PathBuf> = std::fs::read_link("/proc/1/exe").ok().and_then(|init| init.parent().map(|d| d.join("s6-supervise")));
+    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
+    // bounded by the container's processes
+    dir.filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+        .filter_map(|pid| {
+            let mut p = parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
+            p.supervisor = p.ppid == 1 && supervise.as_ref().is_some_and(|s| std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| &exe == s));
+            Some(p)
+        })
+        .collect()
+}
+
+/// A process from its `/proc/<pid>/stat`: `<pid> (<name>) <state> <ppid>`
+/// and on, its flags the ninth field. The name may hold spaces and `)`.
+fn parse_stat(stat: &str) -> Option<Proc> {
+    let (head, rest) = stat.rsplit_once(')')?;
+    let (pid, name) = head.split_once(" (")?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let flags: u64 = fields.get(6)?.parse().ok()?;
+    Some(Proc { pid: pid.trim().parse().ok()?, ppid: fields.get(1)?.parse().ok()?, name: name.to_string(), zombie: matches!(*fields.first()?, "Z" | "X"), kernel: flags & PF_KTHREAD != 0, supervisor: false })
 }
 
 fn alive(pid: libc::pid_t) -> bool {
@@ -362,6 +506,71 @@ mod tests {
         // an open that refused its head, as before; and one that said nothing
         assert!(matches!(unmounted(&[error("the disk does not open: no such checkpoint")], "exit status: 1"), Unmounted::Unusable(_)));
         assert!(matches!(unmounted(&[], "exit status: 9"), Unmounted::Failed(why) if why.contains("saying nothing")));
+    }
+
+    fn proc(pid: libc::pid_t, ppid: libc::pid_t) -> Proc {
+        Proc { pid, ppid, name: format!("p{pid}"), zombie: false, kernel: false, supervisor: false }
+    }
+
+    /// Goal (FIN-1175): before its daemon's signal, everything the computer
+    /// runs ends, however it started (its own session, orphaned to PID 1,
+    /// under the gateway the pre-init started), and nothing of the init's,
+    /// the boot's own line, or its daemon does. Method: the Hermes image's
+    /// tree as `ps` showed it, with the browser that kept a computer's
+    /// container from exiting.
+    #[test]
+    fn a_flush_ends_everything_but_the_init_the_boot_and_its_daemon() {
+        let supervisor = |pid, ppid| Proc { supervisor: true, ..proc(pid, ppid) };
+        let procs = [
+            proc(1, 0),         // s6-svscan, the pre-init's exec
+            proc(8, 1),         // the gateway, preloaded by the pre-init
+            proc(9, 1),         // the disk's daemon, started by the pre-init
+            supervisor(35, 1),  // s6-supervise s6-linux-init-shutdownd
+            proc(37, 35),       // s6-linux-init-shutdownd
+            supervisor(48, 1),  // s6-supervise main-hermes
+            proc(143, 48),      // its `sleep infinity`
+            proc(144, 143),     // and anything under it
+            proc(34, 1),        // rc.init, running the boot
+            proc(166, 34),      // the boot
+            proc(200, 166),     // the bridge, the boot's own child
+            proc(72, 1),        // the agent's browser: its own session, orphaned
+            proc(73, 72),       // one of its helpers
+            proc(80, 8),        // a terminal's background job
+            Proc { zombie: true, ..proc(33, 8) },
+            Proc { kernel: true, ..proc(2, 0) },
+            Proc { kernel: true, ..proc(3, 2) },
+        ];
+        assert_eq!(to_end(&procs, 166, 9), vec![8, 200, 72, 73, 80]);
+        // the stub's bridge is PID 1 itself, with its daemon beside it
+        assert_eq!(to_end(&[proc(1, 0), proc(9, 1), proc(20, 1), proc(21, 20)], 1, 9), vec![20, 21]);
+        // invalid: a process that is not a supervisor is ended, wherever it runs
+        assert_eq!(to_end(&[proc(1, 0), proc(166, 1), proc(5, 1), proc(6, 5)], 166, 9), vec![5, 6]);
+        // a snapshot taken while processes come and go may hold a cycle: it ends
+        assert_eq!(to_end(&[proc(1, 0), proc(166, 1), proc(5, 6), proc(6, 5)], 166, 9), vec![5, 6]);
+        // the boot not in its own snapshot (it raced the read): still spared
+        assert_eq!(to_end(&[proc(1, 0), proc(5, 1)], 166, 9), vec![5]);
+    }
+
+    #[test]
+    fn a_processs_stat_names_its_parent_and_whether_it_is_gone_or_the_kernels() {
+        let p = parse_stat("72 (chromium) S 1 72 72 0 -1 4194560 1180 0 0 0 3 1 0 0 20 0 22 0 4106 0\n").unwrap();
+        assert_eq!((p.pid, p.ppid, p.name.as_str(), p.zombie, p.kernel), (72, 1, "chromium", false, false));
+        // a name with spaces and a parenthesis
+        let p = parse_stat("80 (my (odd) job) R 8 80 80 0 -1 4194304 0 0").unwrap();
+        assert_eq!((p.pid, p.ppid, p.name.as_str()), (80, 8, "my (odd) job"));
+        assert!(parse_stat("33 (python) Z 8 33 33 0 -1 4227084 0 0").unwrap().zombie);
+        assert!(parse_stat("2 (kthreadd) S 0 0 0 0 -1 2129984 0 0").unwrap().kernel);
+        // invalid: cut short, or not a stat line
+        assert_eq!(parse_stat("72 (chromium) S 1 72"), None);
+        assert_eq!(parse_stat("not a stat"), None);
+    }
+
+    #[test]
+    fn this_hosts_processes_are_read_with_their_parents() {
+        // read only: nothing is signalled (`end_others` is the container's alone)
+        let procs = processes();
+        let me = procs.iter().find(|p| p.pid == std::process::id() as libc::pid_t).expect("this test's own process");
+        assert!(!me.zombie && !me.kernel && me.ppid > 0, "{me:?}");
     }
 
     #[test]
