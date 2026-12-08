@@ -1149,15 +1149,18 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** an outbox carries it (the person's list, retrying on
   its alarm), or a fragment reconciles a person's agents as it is read.
 
-## Invites from before their yes are met by a sign-in
+## The Registry keeps `invite_claims`, which nothing reads
 
-- **Shortcut:** invites mailed before decision 63 (role NULL) are met
-  at sign-in (cell/src/registry/invites.rs `meet_invites`).
-- **Risk:** such an invitee joins without being asked.
-- **Delete when:** `INVITE_TTL_S` has passed since the release that
-  carries decision 63; then `meet_invites`, the kept claims, the alarm's
-  claims and the `role IS NULL` clauses go, and `invite_claims` with
-  them (a step that drops it).
+- **Shortcut:** invites mailed before decision 63 (role NULL) ran out by
+  2026-11-22 (`INVITE_TTL_S` after that release reached production), so
+  a sign-in meets none now and the Registry's alarm retries no claim of
+  one (FIN-1176). Their kept claims' table, `invite_claims`, stays: the
+  release before this one reads and writes it at every sign-in and alarm,
+  and a step that drops it is forward only.
+- **Risk:** none: a table nothing reads.
+- **Delete when:** production runs a release without `meet_invites` (no
+  rollback wanted past it), by 2026-12-31: a Registry step drops
+  `invite_claims` and its index.
 
 ## The finite.computer move (FIN-463)
 
