@@ -1105,14 +1105,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   asking public DNS (a draft upstream issue awaits Paul); then the fleet
   var, `computer_internet` and the lane's drop go.
 
-## The dev proxy may answer an early refusal with its own 500
-
-- **Shortcut:** the e2e accepts miniflare's 500 for an early 413
-  locally, saying so (crates/e2e/src/lanes/control.rs).
-- **Risk:** a weaker local check; none in production.
-- **Delete when:** the hosted lane checks the 413 itself, or miniflare
-  passes the early answer through.
-
 ## The hosted lane runs part of the suite, and not from CI
 
 - **Shortcut:** local workerd has no CPU, memory or subrequest limits
@@ -1427,12 +1419,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   (docs/api.md).
 - **Delete when:** the router strips the platform's cookie names from an
   app's answer, with an e2e app that tries.
-
-## Neither domain sends HSTS
-
-- **Shortcut:** no answer carries `Strict-Transport-Security`.
-- **Risk:** a first visit can be held to http; no cookie is sent there.
-- **Delete when:** both zones send HSTS, checked by the hosted lane.
 
 ## Preview cards drive Browser Rendering over a CDP client of our own
 
