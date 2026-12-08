@@ -102,7 +102,8 @@ pub struct ModelIds {
     /// (`fragment_core::models::VIEW_ROUTES`): `cheap`, `medium`, the
     /// default route's `fallback` and `vision`, and `routes`. Debt
     /// (docs/technical-debt-ledger.md, "The computer's view carries two
-    /// fixed routes beside the list"); nothing new reads them.
+    /// fixed routes beside the list"); nothing new reads them, and they go
+    /// once every pinned image reads `choices`, by 2027-01-31.
     pub cheap: String,
     pub medium: String,
     pub fallback: String,

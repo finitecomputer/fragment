@@ -719,8 +719,9 @@ fn private_closed(models: &Models) -> Result<(), String> {
 /// older than the list (`ModelIds::choices`) decodes them and nothing
 /// else, so each is the route of that name, else the default
 /// (`Models::ids_by_name`). Debt (docs/technical-debt-ledger.md): gone
-/// once every deployment's pinned image reads the list. The old configs'
-/// tiers (`legacy`) are named by it too, a debt of their own.
+/// once every deployment's pinned image reads the list, by 2027-01-31.
+/// The old configs' tiers (`legacy`) are named by it too, a debt of their
+/// own.
 pub const VIEW_ROUTES: [&str; 2] = ["cheap", "medium"];
 
 /// A deployment's `models` as configs named them before 2026-11-17 (four

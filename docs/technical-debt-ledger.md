@@ -1472,9 +1472,9 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   production's config offers no third route until production's pinned
   image reads the list.
 - **Delete when:** every deployment's pinned image (production, preview,
-  each self-hosted box's) reads `choices`; then the view drops the five
-  fields, `TierRoutes`, `TierRoute` and `VIEW_ROUTES`'s use in
-  `ids_by_name`.
+  each self-hosted box's) reads `choices`, and by 2027-01-31; then the
+  view drops the five fields, `TierRoutes`, `TierRoute` and
+  `VIEW_ROUTES`'s use in `ids_by_name`.
 
 ## Model configs of the four-slot shape are read through a converter
 
