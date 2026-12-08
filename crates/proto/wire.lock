@@ -640,7 +640,6 @@ field migrations.secrets.path.old required string
 field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
 field notices.list.query.field optional string
-field notices.list.query.inbox optional string
 field search.find.query.q required string
 field vault.answer.path.ask required string
 field vault.asked.path.ask required string
