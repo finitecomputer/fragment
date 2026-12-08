@@ -12,8 +12,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LEDGER: &str = "docs/technical-debt-ledger.md";
-/// An entry's line, a bullet of its own.
-const MARK: &str = "- **Retire by:** ";
+/// An entry's line, a bullet of its own (an empty one is read, and warns).
+const MARK: &str = "- **Retire by:**";
 
 /// Why one entry is due.
 #[derive(Debug, PartialEq, Eq)]
@@ -61,10 +61,20 @@ fn by(value: &str) -> Option<By<'_>> {
     let date = value.get(..10)?;
     let b = date.as_bytes();
     let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
-    let (month, day) = (date.get(5..7)?.parse::<u32>().ok()?, date.get(8..10)?.parse::<u32>().ok()?);
-    let then = value[10..].chars().next();
-    (digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10) && (1..=12).contains(&month) && (1..=31).contains(&day) && then.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-'))
-        .then_some(By::Date(date))
+    if !(digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10)) || value[10..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let (year, month, day): (u32, u32, u32) = (date[..4].parse().ok()?, date[5..7].parse().ok()?, date[8..10].parse().ok()?);
+    // a day its month has, February's in a leap year too
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    (1..=days).contains(&day).then_some(By::Date(date))
 }
 
 /// Every entry of `ledger` due on `today` (YYYY-MM-DD).
@@ -169,13 +179,15 @@ mod tests {
     /// taken as a date. Method: each form in an entry of its own.
     #[test]
     fn a_line_that_does_not_read_warns() {
-        for (value, unread) in [("soon", true), ("2027-1-15", true), ("2027-13-01", true), ("15/01/2027", true), ("2027-01-15x", true), ("20270115", true), ("after Two doors", true), ("after \"\"", true), ("after \"Me\"", true), ("2027-01-15, FIN-947", false), ("2027-01-15", false)] {
+        for (value, unread) in [("soon", true), ("", true), ("2027-1-15", true), ("2027-13-01", true), ("2027-02-29", true), ("2027-04-31", true), ("1900-02-29", true), ("15/01/2027", true), ("2027-01-15x", true), ("20270115", true), ("after Two doors", true), ("after \"\"", true), ("after \"Me\"", true), ("2027-01-15, FIN-947", false), ("2027-01-15", false), ("2028-02-29", false), ("2000-02-29", false)] {
             let text = format!("## Me\n\n- **Retire by:** {value}\n");
             let got = whys(&text, "2000-01-01");
             assert_eq!(got.iter().any(|(_, _, w)| matches!(w, Why::Unread(_))), unread, "{value}");
         }
         let twice = "## Me\n\n- **Retire by:** 2027-01-15\n- **Retire by:** 2027-02-15\n";
         assert_eq!(whys(twice, "2000-01-01"), vec![(4, "Me".into(), Why::Twice)]);
+        // a bullet with nothing after it, not even a space, is still its line
+        assert_eq!(whys("## Me\n\n- **Retire by:**\n", "2000-01-01"), vec![(3, "Me".into(), Why::Unread(String::new()))]);
     }
 
     /// Goal: the real ledger's lines all read, so a typo is caught when it

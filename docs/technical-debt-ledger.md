@@ -810,10 +810,12 @@ feature we have not scheduled, carry no date.
 ## Archive saves beside FPAC disks
 
 - **Shortcut:** a computer keeps `/data` two ways. A computer on a disk
-  (docs/computers.md, "A disk") keeps it in FPAC's checksummed blocks,
-  with no save, restore, gate or snapshot. Every other computer is saved
-  whole at each sleep and restored whole at each wake (its hold, its
-  three saves, `cell/backups.mjs`, the restore gate, room to restore).
+  (docs/computers.md, "A disk") keeps it in FPAC's checksummed blocks: a
+  wake mounts it, with no restore, gate or snapshot, and it is saved only
+  for its owner's export (taken awake, as that export asks). Every other
+  computer is saved whole at each sleep and restored whole at each wake
+  (its three saves, `cell/backups.mjs`, the restore gate, room to
+  restore).
   Production puts no computer on a disk (`computers.disks` is empty
   there), and a computer moves onto one only at a sleep (FIN-851).
 - **Why:** disks went to preview first (FIN-744): a computer moves onto
@@ -825,11 +827,12 @@ feature we have not scheduled, carry no date.
   answers.
 - **Delete when:** production puts computers on disks, every computer of
   production and preview is on one (one that has not woken since is woken
-  and put to sleep, which moves it: `fragment operator` `wake`, then
-  `sleep-running`), and a month has passed with no way back to saves.
-  Then a sleep's save, a wake's restore and its gate, room to restore,
-  and the saves' rows and their objects go, and "A wake from a snapshot
-  waits for its guest to be heard (#362)" with them.
+  and put to sleep, which moves it: the operators' `POST
+  /api/admin/computers/wake`, then `POST
+  /api/admin/computers/sleep-running`), and a month has passed with no
+  way back to saves. Then a sleep's save, a wake's restore and its gate,
+  and room to restore go, and "A wake from a snapshot waits for its guest
+  to be heard (#362)" with them. An export's save stays.
 - **Retire by:** 2027-03-31: disks on in production by 2027-01-31, every
   computer moved by 2027-02-28. The timing is Paul's.
 
