@@ -3276,3 +3276,68 @@ async fn repeated_joins_during_persistent_503_stay_at_follows_max() {
     }
     bridge.stop().await;
 }
+
+/// Goal (FIN-1133): eviction at `follows_max` never drops a chat with an
+/// unfinished turn (running or waiting on a prompt card), so Stop and card
+/// answers always reach the engine; when busy chats fill the cap, newly joined
+/// chats are deferred until a busy turn ends and then admitted immediately
+/// without waiting for periodic rediscovery.
+#[tokio::test]
+async fn eviction_protects_running_and_waiting_turns_and_admits_deferred_chat_when_idle() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let running_chat = fake.chat("a-running", &["juniper"]);
+    let waiting_chat = fake.chat("b-waiting", &["juniper"]);
+    let dir = support::dir("evict-protects-busy");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    // Cap = 3: `tasks` + `a-running` + `b-waiting` fills the cap completely.
+    cfg.follows_max = 3;
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 3).await;
+
+    // 1. Put `a-running` into `Phase::Running` (`steer-me` waits for steer/Stop)
+    //    and `b-waiting` into `Phase::Waiting` (`approve` opens a prompt card).
+    let running_msg = fake.say(&running_chat, &person("paul"), json!({ "text": "steer-me please" }));
+    let running_turn = turn_of("juniper", &running_chat, seq(&running_msg));
+    fake.until(WAIT, "running chat entered active turn", |w| w.drafts.iter().any(|d| d.2 == running_turn && d.3.as_deref() == Some("waiting to be steered…"))).await;
+
+    let waiting_msg = fake.say(&waiting_chat, &person("paul"), json!({ "text": "approve this" }));
+    let waiting_turn = turn_of("juniper", &waiting_chat, seq(&waiting_msg));
+    fake.until(WAIT, "waiting chat opened prompt card", |w| !w.bodies(&waiting_chat, "work", "turn.prompt").is_empty()).await;
+    let prompt_id = fake.with(|w| w.bodies(&waiting_chat, "work", "turn.prompt")[0]["prompt"].as_str().unwrap().to_string());
+
+    // 2. Join a higher-priority new chat while both existing chats are busy.
+    //    Neither busy chat may be evicted, and live sockets stay at follows_max.
+    let joined = fake.chat("zz-deferred", &[]);
+    fake.join(&joined, "juniper");
+    fake.say(&joined, &person("paul"), json!({ "text": "hello once free" }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fake.with(|w| {
+        assert_eq!(w.live_sockets(), 3, "cap respected while busy chats defer admission");
+        assert_eq!(w.fragments["juniper--k3x9"].subscriptions.len(), 1, "tasks stays followed");
+        assert_eq!(w.fragments[&running_chat].subscriptions.len(), 1, "running chat is not evicted");
+        assert_eq!(w.fragments[&waiting_chat].subscriptions.len(), 1, "waiting chat is not evicted");
+        assert_eq!(w.fragments[&joined].subscriptions.len(), 0, "new chat is deferred while cap is full of busy turns");
+    });
+
+    // 3. Send Stop in `a-running`: its follower is still alive, so the turn
+    //    stops cleanly, frees a slot, and immediately triggers discovery to
+    //    admit `zz-deferred` while `b-waiting` remains protected!
+    fake.say(&running_chat, &person("paul"), json!({ "kind": "stop", "turn": running_turn }));
+    fake.until(WAIT, "running chat received Stop", |w| ends_of(w, &running_chat, &running_turn).iter().any(|e| e["outcome"] == "stopped")).await;
+    fake.until(WAIT, "deferred chat admitted and answered once a busy turn ended", |w| replies(w, &joined).len() == 1).await;
+    fake.until(WAIT, "live sockets stay at follows_max after deferred admission", |w| w.live_sockets() == 3).await;
+    fake.with(|w| {
+        assert_eq!(w.fragments["juniper--k3x9"].subscriptions.len(), 1, "tasks stays followed");
+        assert_eq!(w.fragments[&waiting_chat].subscriptions.len(), 1, "waiting chat is still protected");
+        assert_eq!(w.fragments[&joined].subscriptions.len(), 1, "deferred chat is now followed");
+    });
+
+    // 4. Answer the card in `b-waiting`: its follower is still alive, so the
+    //    card closes and the turn finishes with `(approved)`.
+    fake.say(&waiting_chat, &person("paul"), json!({ "kind": "prompt_response", "prompt": prompt_id, "option": "once" }));
+    fake.until(WAIT, "waiting chat received card answer and finished", |w| !ends_of(w, &waiting_chat, &waiting_turn).is_empty()).await;
+    fake.with(|w| {
+        assert!(replies(w, &waiting_chat)[0]["text"].as_str().unwrap().ends_with("(approved)"), "card answer landed cleanly");
+    });
+    bridge.stop().await;
+}
