@@ -141,7 +141,7 @@ mod tests {
     fn an_edge_looks_at_the_marker_first() {
         let dir = scratch("edge");
         let marker = dir.join("saving");
-        std::fs::write(&marker, format!("{}\n", crate::log::now_ms() + 60_000)).unwrap();
+        std::fs::write(&marker, "60000\n").unwrap();
         let ending = edge(&marker, || {
             std::fs::remove_file(&marker).unwrap();
             Some((1, 2))
@@ -216,8 +216,8 @@ mod tests {
         assert_eq!(over(rx.recv().await), None, "nor in the slice the hold ended in");
         assert_eq!(over(rx.recv().await), Some(true), "and after it, work again");
         // the hold let go, its marker standing while its work is copied
-        let end = |ms: u64| std::fs::write(&marker, format!("{}\n", crate::log::now_ms() + ms)).unwrap();
-        end(60_000);
+        let lasting = |ms: u64| std::fs::write(&marker, format!("{ms}\n")).unwrap();
+        lasting(60_000);
         rx.recv().await;
         assert_eq!(over(rx.recv().await), None, "marked, it says nothing");
         assert_eq!(over(rx.recv().await), None, "still marked");
@@ -229,7 +229,7 @@ mod tests {
         }
         assert!(after.len() <= 3 && after.last() == Some(&Some(true)) && after[0].is_none(), "{after:?}");
         // a marker its platform never removed: over at its end
-        end(1_500);
+        lasting(1_500);
         rx.recv().await;
         assert_eq!(over(rx.recv().await), None, "marked");
         let mut after = vec![];

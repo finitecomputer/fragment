@@ -333,14 +333,15 @@ pub const MEDIA_REDIRECTS_MAX: usize = 3;
 /// platform waits 20 s for the answer: docs/computers.md).
 pub const HOLD_POLL_MS: u64 = 100;
 /// The platform's markers (`BRIDGE_HOLD` and `BRIDGE_SAVING`, marker.rs)
-/// hold their hold's end, which it writes 20.5 minutes ahead
-/// (docs/computers.md, "The hold"). One further ahead than this, on this
-/// clock, is no hold's: a clock that far off, or a file it did not write.
+/// hold how long they hold from their write, 20.5 minutes
+/// (docs/computers.md, "The hold"). One whose end is further ahead than
+/// this, on this clock, is no hold's: a file it did not write, or one
+/// dated that far ahead (a clock set back after its write).
 /// A marker is a line of digits: at most this long.
 pub const MARKER_AHEAD_MAX_MS: u64 = 30 * 60 * 1000;
 pub const MARKER_MAX_BYTES: usize = 32;
-/// A platform from before the end was written only touches `saving`
-/// (FIN-1134's `touch`), so one with no end is believed this long from its
+/// A platform from before the lifetime was written only touches `saving`
+/// (FIN-1134's `touch`), so one with none is believed this long from its
 /// mtime: that platform's save's bound (the debt ledger).
 pub const SAVING_MARKER_MAX_AGE_MS: u64 = 15 * 60 * 1000;
 /// An answer to the hold (what the save may leave out) is at most this

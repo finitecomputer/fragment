@@ -68,8 +68,8 @@ pub struct Config {
     /// `RESTORE_PENDING=1`: wait for `restored` before reading `/data`.
     pub restore_pending: bool,
     pub restored: PathBuf,
-    /// `BRIDGE_HOLD`: while this file stands (until the end it holds:
-    /// marker.rs, `held`) the platform holds the computer (a save, a
+    /// `BRIDGE_HOLD`: while this file stands (the lifetime it holds, from
+    /// its write: marker.rs, `held`) the platform holds the computer (a save, a
     /// sleep's included), and the bridge claims nothing.
     pub hold: PathBuf,
     /// `BRIDGE_HELD`: the bridge's answer to a hold, which it writes once the
@@ -77,8 +77,8 @@ pub struct Config {
     /// (docs/computers.md, "The hold"). An image with more to quiet than the
     /// bridge names another file, and answers the platform itself.
     pub held: PathBuf,
-    /// `BRIDGE_SAVING`: the platform's save marker, which holds its save's
-    /// end (docs/computers.md, "The hold"): until then the load watcher
+    /// `BRIDGE_SAVING`: the platform's save marker, which holds how long its
+    /// save runs (docs/computers.md, "The hold"): that long the load watcher
     /// takes the computer's CPU and network for the save's own, through
     /// `/data/work` and the disk read after the hold is let go (load.rs,
     /// `save_marked`).
@@ -2404,8 +2404,8 @@ async fn cut_note(api: &Api, ts: &TurnStart, before: Option<&note::Before>) -> O
 // ---- the hold ----
 
 /// The bridge's answer to the platform's hold (docs/computers.md, "The
-/// hold"): `held` exists while `hold` stands (to its end: marker.rs,
-/// `held`), no claim is in flight (a claim
+/// hold"): `held` exists while `hold` stands (its lifetime from its write:
+/// marker.rs, `held`), no claim is in flight (a claim
 /// looks at the hold before each try, so none starts once it holds), and no
 /// SimpleX core runs (`cores_quiet`: SimpleX stops them all as it sees the
 /// hold, and starts none while it lasts; always true with no SimpleX), and
@@ -2423,7 +2423,7 @@ async fn answer_holds(hold: PathBuf, held: PathBuf, answer: String, in_flight: A
     assert!(answer.len() <= limits::HELD_ANSWER_MAX_BYTES, "an answer the platform reads whole");
     // bounded by the bridge's life: one look per `HOLD_POLL_MS`, ended by `stop`
     loop {
-        // to its end (marker.rs): one whose removal was lost holds no longer
+        // its lifetime (marker.rs): one whose removal was lost holds no longer
         let holding = crate::marker::held(&hold);
         // stored before the log is looked at (store.rs, `Gate`)
         gate.holding.store(holding, Ordering::SeqCst);

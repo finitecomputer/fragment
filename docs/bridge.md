@@ -82,13 +82,15 @@ with its default. What an image sets:
   flight, so a save never misses a claim that lands after it.
   `BRIDGE_SAVING` stays past the hold while `/data/work` and the disk
   read after it run: the load watcher alone reads it, while new turns
-  claim as ever (below, "Work left running"). Each marker holds its
-  hold's end, and is believed until then, at most `MARKER_AHEAD_MAX_MS`
-  (30 minutes) ahead, its one expiry (`marker.rs`): one the platform
-  failed to remove holds and says nothing past it (FIN-1176). A marker
-  with no end, from a platform before the end was written, is read as
-  before: the hold while it exists, the save's for 15 minutes from its
-  mtime (the debt ledger).
+  claim as ever (below, "Work left running"). Each marker holds how long
+  it lasts, and is believed that long from its last write (its mtime),
+  on the guest's own clock, its one expiry (`marker.rs`): one the
+  platform failed to remove holds and says nothing past it (FIN-1176),
+  and one touched again lasts that long from the touch. One whose end is
+  further ahead than `MARKER_AHEAD_MAX_MS` (30 minutes) is no hold's. A
+  marker with no lifetime, from a platform before it was written, is
+  read as before: the hold while it exists, the save's for 15 minutes
+  from its mtime (the debt ledger).
   `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out. An image with
   more to quiet names another file and answers the platform itself.
 - `BRIDGE_RUNTIME`: `relay` (with `BRIDGE_RELAY_SECRET_FILE`, the secret
@@ -507,7 +509,7 @@ own work. An idle server, an idle runtime and its desktop never do
   its start or its end: the marker is written with the hold and stands
   until the save is over, and the guest is held before a save's first
   work, so one look at each slice's ends sees it (the marker, then the
-  counters, then the hold), each believed to its end (above). A hold
+  counters, then the hold), each believed its lifetime (above). A hold
   stays as it was through a save, so a long one never ends it while
   work runs.
   Disk writes are no measure: idle

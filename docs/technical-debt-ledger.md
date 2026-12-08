@@ -171,11 +171,11 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   provider and tells the provider a switch (Core 1.0's `prompt=login`),
   proven on preview as the self-host rule asks of a cell change.
 
-## The bridge reads a marker with no end as before
+## The bridge reads a marker with no lifetime as before
 
-- **Shortcut:** the platform writes its hold's end into
+- **Shortcut:** the platform writes how long its hold lasts into
   `/run/computer/hold` and `/run/computer/saving` (FIN-1176), and the
-  bridge believes each until then. One with no end it reads as it read
+  bridge believes each that long from its write. One with none it reads as it read
   every marker before (images/bridge marker.rs): the hold while it
   exists, the save's for `SAVING_MARKER_MAX_AGE_MS` (15 minutes) from its
   mtime.
@@ -188,14 +188,16 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Risk:** none beyond the release before's: that cell retries its
   removals, and its markers are read as they always were. One more: that
   cell's touch keeps what the file held, so a marker a newer cell failed
-  to remove, its end long past, stays over though touched again; that
-  save is then not held (as a guest that never answers) and its work
-  counts as work. It takes a lost removal and a rollback on one
+  to remove is read with its lifetime from that touch, 20.5 minutes,
+  where that cell's own marker would hold while it exists. Its save and
+  its sleep fit in that; a move onto a disk longer than that, in that
+  cell's sleep, would not (its guest let go, the move fails, one try
+  spent). It takes a lost removal, a rollback and a long move on one
   container.
-- **Delete when:** production's cell writes the end, and so does the
-  release its rollback would go to (one production deploy after the
-  first that writes it), by 2027-01-31. Then a marker with no end is
-  none, and `SAVING_MARKER_MAX_AGE_MS` goes.
+- **Delete when:** production's cell writes the lifetime, and so does
+  the release its rollback would go to (one production deploy after the
+  first that writes it), by 2027-01-31. Then a marker with no lifetime
+  is none, and `SAVING_MARKER_MAX_AGE_MS` goes.
 
 ## A computer's lifecycle reads its old flags
 
