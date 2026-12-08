@@ -1664,7 +1664,7 @@ pub(super) const VAULT_ASK_CHECKS: &[&str] = &[
     "the stand-in works toward the host asked: the value in its place, and the agent shown only its name",
     "an ask that ended is not answered again (409), and its decline answers it as it stands",
     "a Decline ends an ask: the agent's CLI is told, and nothing is put in the Vault",
-    "asked for a name its person keeps already toward a new host, the card offers Allow and Decline (no field): overwrite is refused, stale revision is 409, and Allow keeps the value while adding the new host",
+    "asked for a name its person keeps already toward a new host, the card offers Allow, Replace (with its masked field: FIN-1144) and Decline: a value beside neither is refused, stale revision is 409, and Allow keeps the value while adding the new host",
     "no value pasted is in any answer, in the agent's view, or in a node log",
     "a secret named `asks` is still its person's to set and remove: the asks' routes take only a POST or an id",
     "a card answered after a secret of its name was set meanwhile grants nothing: 409, and the secret stays as set",
@@ -1673,6 +1673,7 @@ pub(super) const VAULT_ASK_CHECKS: &[&str] = &[
     "an ask for a new secret in a Vault that keeps 64 already is refused as the agent asks, in the Vault's words, and no card is drawn",
     "an Allow adds the asking agent and keeps every other grant on the life it was given: an app lent the secret, deleted and made again under its name before the Allow, stays the first life's, never the new one's (FIN-678)",
     "a Settings edit (one naming the revision it read) keeps each grant on the life it was given, so the app made again stays without it; `renew` grants an agent it names as it is now, and is refused (400) without `held` or for an agent it does not name (FIN-678)",
+    "its call refused, the agent asks its person to replace the secret (`fragment vault ask --replace`): the card leads with the masked field and Replace; a Replace onto a stale revision is 409, and one onto the card's swaps the value (its ends trimmed), keeps its hosts and lent apps, tells the agent it was saved, and the same stand-in then sends the new value (FIN-1144)",
 ];
 
 /// The person's waiting card for `name` (a `vault_ask` notice), once
@@ -1838,13 +1839,17 @@ pub(super) fn vault_ask_checks(
     let seen2 = last_seen(s, before2);
     s.ok(
         VAULT_ASK_CHECKS[7],
-        card["field"].is_null()
-            && actions.len() == 2
+        card["field"]["placeholder"].is_string()
+            && actions.len() == 3
             && actions[0]["label"] == "Allow"
             && actions[0]["body"]["allow"] == true
+            && actions[0]["field"].is_null()
             && actions[0]["body"]["held"].is_string()
             && actions[0]["body"]["held"] != before_lend_body["held"]
-            && actions[1]["label"] == "Decline"
+            && actions[1]["label"] == "Replace"
+            && actions[1]["field"] == true
+            && actions[1]["body"] == json!({ "replace": true, "held": actions[0]["body"]["held"] })
+            && actions[2]["label"] == "Decline"
             && lent.status == 200
             && stale_after_lend.status == 409
             && overwrite.status == 400
@@ -1897,6 +1902,47 @@ pub(super) fn vault_ask_checks(
             && unheld.status == 400
             && unnamed.status == 400,
         json!({ "edited": edited.body, "renewed": renewed.body, "unheld": [unheld.status, &unheld.body], "unnamed": [unnamed.status, &unnamed.body] }),
+    );
+
+    // FIN-1144: its call refused, the agent asks its person to replace the
+    // value; their Replace swaps it, and the same stand-in sends the new one
+    let fresh_value = format!("replaced-e2e-{}", &fragment_nip98::Keys::generate().pubkey_hex()[..24]);
+    let held_before = api.signed(w.owner, "GET", "/api/vault", None)?.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == name).cloned()).unwrap_or_default();
+    let turn = start(710, &format!("vault-ask --replace {name} {host} The API refused the token you gave"))?;
+    let card = ask_card(s, api, w.owner, name)?;
+    let actions = card["actions"].as_array().cloned().unwrap_or_default();
+    let replace_post = actions.first().and_then(|a| a["post"].as_str()).unwrap_or("").to_string();
+    let led = card["title"].as_str().is_some_and(|t| t.ends_with(&format!("asks you to replace {name}")))
+        && card["field"]["placeholder"].is_string()
+        && actions.len() == 2
+        && actions[0]["label"] == "Replace"
+        && actions[0]["field"] == true
+        && actions[0]["body"] == json!({ "replace": true, "held": held_before["revision"] })
+        && actions[1]["label"] == "Decline";
+    let stale_replace = api.signed(w.owner, "POST", &replace_post, Some(&json!({ "held": "0".repeat(64), "replace": true, "value": fresh_value })))?;
+    let mut body = actions.first().map(|a| a["body"].clone()).unwrap_or(Value::Null);
+    body["value"] = json!(format!(" {fresh_value}\n"));
+    let replaced = api.signed(w.owner, "POST", &replace_post, Some(&body))?;
+    let reply = replied(s, &turn)?;
+    said.push(reply.clone());
+    let held_after = api.signed(w.owner, "GET", "/api/vault", None)?.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == name).cloned()).unwrap_or_default();
+    let before = s.upstream.seen().len();
+    let r = fetched(s, 711, &format!("fetch https://{host}/v1/me with {stand_in}"))?;
+    said.push(r.clone());
+    let seen = last_seen(s, before);
+    s.ok(
+        VAULT_ASK_CHECKS[16],
+        led && stale_replace.status == 409
+            && replaced.status == 200
+            && replaced.body["state"] == "saved"
+            && !replaced.text.contains(&fresh_value)
+            && reply == format!("vault-asked saved {stand_in}")
+            && ["hosts", "place", "apps", "agents"].iter().all(|f| held_after[*f] == held_before[*f])
+            && held_after["setAt"].as_i64() > held_before["setAt"].as_i64()
+            && r.starts_with("fetched 200")
+            && seen["auth"]["authorization"] == format!("Bearer {fresh_value}")
+            && !r.contains(&fresh_value),
+        json!({ "card": card, "stale": stale_replace.status, "replaced": replaced.body, "reply": reply, "before": held_before, "after": held_after, "said": r, "seen": seen }),
     );
 
     // Non-blocking two-step flow (`--no-wait` + `wait`) for Telegram/SimpleX bridges
@@ -1975,12 +2021,12 @@ pub(super) fn vault_ask_checks(
 
     let view = api.signed(w.owner, "GET", &format!("/api/computers/{}", w.id), None)?;
     let logs = super::vault::logs(s);
-    s.ok(VAULT_ASK_CHECKS[8], !said.iter().any(|t| t.contains(&value)) && !view.text.contains(&value) && !logs.contains(&value), json!({ "said": said }));
+    s.ok(VAULT_ASK_CHECKS[8], ![&value, &fresh_value].iter().any(|v| said.iter().any(|t| t.contains(v.as_str())) || view.text.contains(v.as_str()) || logs.contains(v.as_str())), json!({ "said": said }));
     // the run's other checks find the Vault as they left it
     api.signed(w.owner, "DELETE", &format!("/api/vault/{name}"), None)?;
 
     let set = api.signed(w.owner, "PUT", "/api/vault/asks", Some(&json!({ "value": "asks-e2e", "hosts": [], "agents": [w.agent] })))?;
     let gone = api.signed(w.owner, "DELETE", "/api/vault/asks", None)?;
     s.ok(VAULT_ASK_CHECKS[9], set.status == 200 && gone.status == 200 && gone.body["removed"] == true, json!({ "set": set.body, "removed": gone.body }));
-    Ok(9)
+    Ok(11)
 }

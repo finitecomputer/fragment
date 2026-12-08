@@ -1246,8 +1246,12 @@ fragment vault ask github --why "To push your shop's code" --to api.github.com
 They get a card on their page (who asks, your why, where it goes), also at
 its own link (`{{platform}}/vault/ask/<id>`). For a new secret, the card
 has a masked field; what they paste goes into their Vault, never to you.
-For one they already keep, it offers Allow or Decline: Allow shares the
-saved secret (and any new hosts) without asking for it again. The command
+For one they already keep, it offers Allow, Replace or Decline: Allow
+shares the saved secret (and any new hosts) without asking for it again,
+and Replace swaps its value. If its provider refuses the secret they gave
+(a 401, "invalid token"), don't ask again the same way: ask with
+`--replace` and say why, and the card leads with a field for the new
+value. The command
 waits (at most 10 minutes) and prints the stand-in to
 send in the secret's place (`fck_github_…`, as a bearer token unless they set
 it otherwise), which works only toward the hosts named. Pass `--no-wait` to
@@ -1347,7 +1351,7 @@ fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
 fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault list                      fragment vault rm <secret>
-fragment vault ask <secret> --why "…" [--to HOST] [--no-wait]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in
+fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused
 fragment vault wait <id>                 # wait for an ask created with --no-wait and print its stand-in
 fragment deploy <name> [--dir D] [--note N]
 fragment read <name> <path>              # one file at main, as a viewer may

@@ -7,8 +7,10 @@
 # fact gone on purpose is retired in wire.retired.
 
 bound AnswerAsk.allow default false
+bound AnswerAsk.replace default false
 bound AnswerAsk.value default null
 bound AskSecret.hosts default []
+bound AskSecret.replace default false
 bound ChannelPage.more default false
 bound ChannelPage.next range i64
 bound ChannelRecord.asker default null
@@ -196,6 +198,7 @@ extends LiveOut.presence Present
 extends LiveOut.record ChannelRecord
 field AnswerAsk.allow optional boolean
 field AnswerAsk.held required string
+field AnswerAsk.replace optional boolean
 field AnswerAsk.value optional string|null
 field AppUse.app required string
 field AppUse.key required string
@@ -203,6 +206,7 @@ field Archived.archived required boolean
 field Archived.name required string
 field AskSecret.hosts optional array<string>
 field AskSecret.name required string
+field AskSecret.replace optional boolean
 field AskSecret.why required string
 field ChannelNewest.channel required string
 field ChannelNewest.records required array<ChannelRecord>
