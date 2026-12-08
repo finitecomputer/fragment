@@ -3281,7 +3281,8 @@ async fn throwaway_browser_profiles_never_fail_a_hold() {
     save_data(&c, &whole, &held_save);
     let listed = Command::new("tar").arg("-tf").arg(&held_save).output().expect("tar runs");
     let listed = String::from_utf8_lossy(&listed.stdout);
-    assert!(listed.lines().any(|l| l.contains("hermes/state.db")) && !listed.lines().any(|l| l.contains("chromium-headless/scoped_dir") || l.contains("cache/browser/chromium/0a1b")), "the save has Hermes' state and none of them");
+    // Hermes' databases ride as the hold's copies, the live files left out
+    assert!(listed.lines().any(|l| l == "./held-copies/manifest.json") && !listed.lines().any(|l| l.contains("chromium-headless/scoped_dir") || l.contains("cache/browser/chromium/0a1b")), "the save has the hold's copies and none of them");
     // the save as an image before this took it: them in it, hot
     let older: Vec<String> = left_out.iter().filter(|l| !l.contains("chromium-headless") && !l.contains("cache/browser/chromium")).cloned().collect();
     let save = dir.join("older.tar");
