@@ -346,11 +346,11 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             // 2. Capture grant timestamp BEFORE the async state check so a concurrent
             // disconnect during validation always records `at >= granted_at` (Council A34).
             let granted_at = crate::js::now_ms();
-            let mut listed = BTreeMap::new();
+            let mut listed = ListedAccounts::default();
             let states = connection_states(env, cfg, who, workos_user(env, cfg, who), Some(&mut listed)).await?;
             let (account_identifier, account_label) = match (p.several(), req_body.account.as_deref()) {
                 (true, Some(acc_id)) => {
-                    let theirs = listed.get(*provider).map(Vec::as_slice).unwrap_or_default();
+                    let theirs = listed.accounts.get(*provider).map(Vec::as_slice).unwrap_or_default();
                     let found = theirs
                         .iter()
                         .find(|a| a.id.as_deref() == Some(acc_id) && !a.fenced)
@@ -364,7 +364,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                     if states.get(*provider).copied() != Some(ProviderState::Connected) {
                         return Err(CellError::new(ErrorCode::Conflict, format!("connect {provider} first before lending it to an app")));
                     }
-                    let first = listed.get(*provider).and_then(|v| v.first());
+                    let first = listed.accounts.get(*provider).and_then(|v| v.first());
                     (first.and_then(|a| a.identifier.clone()), first.and_then(|a| a.label.clone()))
                 }
                 _ => return Err(CellError::invalid("invalid account selection for provider")),
