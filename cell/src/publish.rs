@@ -229,6 +229,8 @@ impl FragmentCell {
                     return Err(ended);
                 }
                 self.set_meta(MetaKey::Repo, &repo)?;
+                // for a rollback alone (`MetaKey::RepoOfLife`)
+                self.set_meta(MetaKey::RepoOfLife, "1")?;
                 self.event("template.repo", &format!("{name}'s repo is made ({repo})"), json!({ "repo": repo }));
                 Ok(vec![Event::RepoMade])
             }

@@ -80,6 +80,20 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** a sweep deletes the repos no live fragment names
   (FIN-540).
 
+## A fragment still marks a repo named by its life's key
+
+- **Shortcut:** create and a seed still set the `repo_of_life` meta beside
+  a repo named by the life's key, and the ops `repo` lever still clears it
+  (cell/src/fragment.rs `MetaKey::RepoOfLife`), though nothing in this
+  release reads it: a delete takes its repo however it is named.
+- **Why:** the release before FIN-1176's, rolled back to, deletes only a
+  repo so marked. Without the mark, a fragment made meanwhile and deleted
+  after the rollback would keep its files at code.storage.
+- **Risk:** none: a meta row nothing reads.
+- **Delete when:** production runs the release that stopped reading it
+  (no rollback wanted past it), by 2026-12-31: create, the seed and the
+  lever stop writing it, and `MetaKey::RepoOfLife` goes.
+
 ## An agent's ask of its person is polled
 
 - **Shortcut:** `fragment vault ask` reads its ask every 2 s until it ends

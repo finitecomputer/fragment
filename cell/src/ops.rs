@@ -560,6 +560,9 @@ impl FragmentCell {
                     return Err(CellError::invalid(format!("repo is this fragment's name as repos were named before their owner: {own}")));
                 }
                 self.set_meta(MetaKey::Repo, &own)?;
+                // named by no life's key: a release rolled back to leaves it
+                // (`MetaKey::RepoOfLife`)
+                self.del_meta(MetaKey::RepoOfLife)?;
                 json!({ "repo": own })
             }
             Some("alarm") => {

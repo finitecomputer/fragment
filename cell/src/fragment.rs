@@ -353,6 +353,12 @@ pub(crate) enum MetaKey {
     InboxToken,
     /// Its code.storage repo.
     Repo,
+    /// Set beside `Repo` when the repo is named by this life's own key,
+    /// read by nothing in this release: a release before FIN-1176's, rolled
+    /// back to, deletes only a repo so marked. Goes by 2026-12-31, once
+    /// production runs this release (docs/technical-debt-ledger.md, "A
+    /// fragment still marks a repo named by its life's key").
+    RepoOfLife,
     /// The name's life as the registry counted it at this life's create
     /// (`fragment_core::site_signin`): its delete forgets only this life's
     /// sign-ins. A life made before that count has none.
@@ -585,6 +591,7 @@ impl MetaKey {
             MetaKey::ViewToken => "view_token",
             MetaKey::InboxToken => "inbox_token",
             MetaKey::Repo => "repo",
+            MetaKey::RepoOfLife => "repo_of_life",
             MetaKey::SiteLife => "site_life",
             MetaKey::IndexVersion => "index_version",
             MetaKey::PollAt => "poll_at",
@@ -1583,6 +1590,8 @@ impl FragmentCell {
         let created_at = now.to_string();
         if let Some(repo) = &repo {
             self.set_meta(MetaKey::Repo, repo)?;
+            // for a rollback alone (`MetaKey::RepoOfLife`)
+            self.set_meta(MetaKey::RepoOfLife, "1")?;
         }
         for (k, v) in [
             (MetaKey::Owner, owner.as_str()),
