@@ -353,11 +353,6 @@ pub(crate) enum MetaKey {
     InboxToken,
     /// Its code.storage repo.
     Repo,
-    /// Set beside `Repo` when the repo is named by this life's own key
-    /// (`fragment_core::codestorage::repo_name`): only such a repo goes
-    /// with a delete (`fragment_core::ended::repo_goes`). A life made
-    /// before that naming has none: its repo, named by its owner, stays.
-    RepoOfLife,
     /// The name's life as the registry counted it at this life's create
     /// (`fragment_core::site_signin`): its delete forgets only this life's
     /// sign-ins. A life made before that count has none.
@@ -590,7 +585,6 @@ impl MetaKey {
             MetaKey::ViewToken => "view_token",
             MetaKey::InboxToken => "inbox_token",
             MetaKey::Repo => "repo",
-            MetaKey::RepoOfLife => "repo_of_life",
             MetaKey::SiteLife => "site_life",
             MetaKey::IndexVersion => "index_version",
             MetaKey::PollAt => "poll_at",
@@ -1589,8 +1583,6 @@ impl FragmentCell {
         let created_at = now.to_string();
         if let Some(repo) = &repo {
             self.set_meta(MetaKey::Repo, repo)?;
-            // named by this life's key above: a delete takes it
-            self.set_meta(MetaKey::RepoOfLife, "1")?;
         }
         for (k, v) in [
             (MetaKey::Owner, owner.as_str()),
