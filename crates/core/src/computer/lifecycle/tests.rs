@@ -1162,6 +1162,7 @@ fn a_cancelled_sleep_is_metered_once_without_a_gap() {
                     Action::Sleep { generation } | Action::Hold { generation } => queue.push(Event::Held { generation, held: true }),
                     Action::Save { generation, seq, .. } => queue.push(Event::Saved { generation, seq }),
                     Action::Stop { generation, .. } => queue.push(Event::Asleep { generation }),
+                    Action::Unhold { generation } => queue.push(Event::Unmarked { generation }),
                     _ => {}
                 }
             }
@@ -1221,6 +1222,7 @@ fn a_turn_open_at_a_cancel_is_saved_as_it_runs() {
     let at = T + IDLE_MS + HOLD_WAIT_MS + 500;
     l.apply(Event::Wake { why: Wake::Record }, at);
     assert_eq!(l.apply(Event::Saved { generation: g, seq: 1 }, at + 1_000).actions, vec![Action::Unhold { generation: g }]);
+    l.apply(Event::Unmarked { generation: g }, at + 1_100);
     let due = l.next_alarm().filter(|due| *due <= at + SAVE_EVERY_MS);
     let mut s = Step::default();
     // bounded: a meter's alarm every five minutes, then the save's

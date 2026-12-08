@@ -2416,17 +2416,38 @@ async fn cut_note(api: &Api, ts: &TurnStart, before: Option<&note::Before>) -> O
 // ---- the hold ----
 // ---- the hold ----
 
-/// Whether `/run/computer/saving` exists and its mtime is still within
-/// `max_age` of now (FIN-1134). Bounds load suppression if a cleanup alarm
-/// fails or the cell rolls back to an older Worker that does not remove
-/// `saving`; a newer save refreshes its mtime via `touch`.
-fn saving_fresh(path: &Path, max_age: Duration) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
-    match meta.modified().and_then(|m| m.elapsed().map_err(std::io::Error::other)) {
-        Ok(age) => age < max_age,
-        // Clock skew (mtime slightly in the future) or unsupported mtime:
-        // treat as fresh rather than dropping suppression during a live save.
-        Err(_) => true,
+/// Whether the platform's `saving` marker still suppresses the load
+/// watcher: for at most `max_age` of the bridge's own (monotonic) time from
+/// when the marker was written, so a lost cleanup never suppresses it for
+/// long (FIN-1134). Its mtime says when it was written, counted against the
+/// wall clock only when that is sane: a mtime ahead of the clock (the
+/// guest's clock stepped back) counts from when the bridge first saw it,
+/// and one it cannot read is stale (FIN-1168). A new mtime (a newer save's
+/// touch) begins its time again.
+#[derive(Default)]
+struct SavingMarker {
+    /// The mtime last seen, and until when it is fresh.
+    seen: Option<(std::time::SystemTime, tokio::time::Instant)>,
+}
+
+impl SavingMarker {
+    fn fresh(&mut self, path: &Path, max_age: Duration) -> bool {
+        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            self.seen = None;
+            return false;
+        };
+        let now = tokio::time::Instant::now();
+        let until = match self.seen {
+            Some((seen, until)) if seen == mtime => until,
+            _ => {
+                // its age by the wall clock; none (ahead of it) counts from now
+                let age = std::time::SystemTime::now().duration_since(mtime).unwrap_or(Duration::ZERO);
+                let until = now + max_age.saturating_sub(age);
+                self.seen = Some((mtime, until));
+                until
+            }
+        };
+        now < until
     }
 }
 
@@ -2447,10 +2468,11 @@ fn saving_fresh(path: &Path, max_age: Duration) -> bool {
 async fn answer_holds(hold: PathBuf, held: PathBuf, saving: PathBuf, saving_max_age: Duration, answer: String, in_flight: Arc<AtomicUsize>, cores_quiet: Arc<std::sync::atomic::AtomicBool>, runtimes_held: watch::Sender<bool>, load_saving: watch::Sender<bool>, runtimes_unquiet: Arc<AtomicUsize>, gate: Arc<Gate>, mut stop: watch::Receiver<bool>) {
     assert!(hold != held, "a hold and its answer are two files");
     assert!(answer.len() <= limits::HELD_ANSWER_MAX_BYTES, "an answer the platform reads whole");
+    let mut marker = SavingMarker::default();
     // bounded by the bridge's life: one look per `HOLD_POLL_MS`, ended by `stop`
     loop {
         let holding = hold.exists();
-        let is_saving = holding || saving_fresh(&saving, saving_max_age);
+        let is_saving = holding || marker.fresh(&saving, saving_max_age);
         // stored before the log is looked at (store.rs, `Gate`)
         gate.holding.store(holding, Ordering::SeqCst);
         runtimes_held.send_if_modified(|was| std::mem::replace(was, holding) != holding);
@@ -2793,6 +2815,35 @@ mod tests {
         task.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Goal (FIN-1168): a `saving` marker whose mtime is ahead of the clock
+    /// (the guest's clock stepped back) suppresses load for `max_age` from
+    /// when the bridge saw it, no longer; one whose mtime is past `max_age`
+    /// is stale at once, and a newer touch is fresh again. On master a
+    /// marker an hour ahead stayed fresh for that hour and `max_age` more.
+    #[tokio::test]
+    async fn a_saving_marker_ahead_of_the_clock_expires_too() {
+        let dir = std::env::temp_dir().join(format!("bridge-saving-ahead-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let saving = dir.join("saving");
+        let max_age = Duration::from_millis(250);
+        let set_mtime = |at: std::time::SystemTime| std::fs::File::options().write(true).open(&saving).and_then(|f| f.set_modified(at)).unwrap();
+        let mut marker = SavingMarker::default();
+        assert!(!marker.fresh(&saving, max_age), "no marker, nothing suppressed");
+        std::fs::write(&saving, b"").unwrap();
+        set_mtime(std::time::SystemTime::now() + Duration::from_secs(3600));
+        assert!(marker.fresh(&saving, max_age), "ahead of the clock: fresh as it is seen");
+        tokio::time::sleep(max_age + Duration::from_millis(100)).await;
+        assert!(!marker.fresh(&saving, max_age), "ahead of the clock, stale once max_age passed since it was seen");
+        // one already older than max_age is stale at once
+        set_mtime(std::time::SystemTime::now() - Duration::from_secs(60));
+        assert!(!marker.fresh(&saving, max_age), "an old marker is stale");
+        // a newer save's touch is fresh again
+        set_mtime(std::time::SystemTime::now());
+        assert!(marker.fresh(&saving, max_age), "a newer touch is fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     /// Goal (FIN-1134): a stranded `/run/computer/saving` marker (e.g. from a
     /// failed cleanup alarm or rolling the cell back to an older Worker) stops
@@ -2829,7 +2880,7 @@ mod tests {
         ));
 
         std::fs::write(&saving, b"").unwrap();
-        saving_rx.changed().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), saving_rx.changed()).await.expect("a fresh marker suppresses").unwrap();
         assert!(*saving_rx.borrow(), "fresh saving marker suppresses load");
 
         // Without removing `saving`, wait past `saving_max_age` (250ms).

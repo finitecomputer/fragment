@@ -577,10 +577,16 @@ made the work whole (what the guest already claimed writes to it during
 any save, and nothing in it is copied under the hold). `/run/computer/saving`
 stays in place until `/data/work` and the post-save disk read finish, so
 the guest's load watcher ignores the backup's own CPU and network without
-blocking new claims; the DO removes it when the save ends or fails, and
-retries via the lifecycle alarm if that cleanup fails transiently or an
-isolate restarts mid-cleanup (never touching a newer save's marker), while
-the bridge also ignores a marker older than 15 minutes (`SAVING_MARKER_MAX_AGE_MS`). A
+blocking new claims; the DO removes it when the save ends or fails. That
+cleanup has a retry due from the moment it is owed (`UNMARK_FALLBACK_MS`,
+a minute; sooner after a failure it reports), so one that fails, never
+runs, or loses its isolate is tried again on the lifecycle alarm (never
+touching a newer save's marker). A save that ends with its hold still up
+(an idle sleep cancelled past its home) lets go of the claim before the
+disk read; if that fails, the read is skipped and the cleanup runs at once,
+so a waiting message never waits behind it. The bridge also ignores a
+marker 15 minutes after it was written (`SAVING_MARKER_MAX_AGE_MS`), timed
+on its own clock once its mtime is ahead of the wall clock. A
 sleep keeps both until its container is gone. A guest that never answers
 is saved anyway, the save recorded as not `held`. What the guest already
 claimed may run on. A fresh container never has the files: the DO removes

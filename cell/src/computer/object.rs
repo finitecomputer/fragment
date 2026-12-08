@@ -223,6 +223,7 @@ const DESTROY_MS: i64 = 15_000;
 /// go) answers within this: one that took no destroy is likely sick, and
 /// the stop is not held for it.
 const UNMARK_EXEC_MS: i64 = 5_000;
+const _: () = assert!(UNMARK_EXEC_MS + SIZES_READ_MS + UNMARK_EXEC_MS < fragment_core::computer::UNMARK_FALLBACK_MS, "an owed unmark's fallback retry comes only after its own path could report: the claim's early let-go, the disk's read, the unmark");
 /// A hold's steps (its mark, the wait for the guest's answer, the read of
 /// its word) end within this, before the lifecycle's deadline for it.
 const HOLD_STEPS_MS: i64 = MARK_EXEC_MS + HOLD_WAIT_MS + UNHELD_EXEC_MS;
@@ -376,12 +377,22 @@ enum MetaKey {
     /// The test lever's hold on its saves (`hold-saves`): while set, each
     /// save waits before its backups until the lever lets it go.
     HoldSaves,
+    /// The test lever's hold on its saves' work (`hold-work`): while set,
+    /// each save waits after its home's backup, before its work's, until the
+    /// lever lets it go; `waiting` once one waits there.
+    HoldWork,
     /// The test lever's wait in its next let-go of a hold (`stall-unhold`),
     /// between its look and its command, in ms.
     StallUnhold,
     /// The test lever's final save unmarks (`SAVE_UNMARK`) still to fail
     /// (`fail-unmark`), leaving `/run/computer/saving` up until the retry alarm.
     FailUnmark,
+    /// The test lever's early claim releases (`HOLD_UNMARK` before a save's
+    /// disk read, `unhold_claim`) still to fail (`fail-hold-unmark`).
+    FailHoldUnmark,
+    /// The test lever's wait in its next read of what takes its disk
+    /// (`stall-disk-read`), in ms: a slow `du`.
+    StallDiskRead,
     /// The test lever's save whose restore stops for want of room
     /// (`fail-restore`): its number.
     FailRestore,
@@ -457,8 +468,11 @@ impl MetaKey {
             MetaKey::FailTakeOverDestroys => "fail_take_over_destroys",
             MetaKey::GrantsOwed => "grants_owed",
             MetaKey::HoldSaves => "hold_saves",
+            MetaKey::HoldWork => "hold_work",
             MetaKey::StallUnhold => "stall_unhold",
             MetaKey::FailUnmark => "fail_unmark",
+            MetaKey::FailHoldUnmark => "fail_hold_unmark",
+            MetaKey::StallDiskRead => "stall_disk_read",
             MetaKey::FailRestore => "fail_restore",
             MetaKey::Sizes => "sizes",
             MetaKey::SimplexMoves => "simplex_moves",
@@ -1467,11 +1481,13 @@ impl ComputerCell {
             // guest's load watcher either (FIN-1134). If the claim hold was
             // still up (e.g. a cancelled idle sleep), remove `hold`/`held`/`unheld`
             // first while keeping `/run/computer/saving` up across `du`.
+            // A release that failed skips the read (FIN-1168): the read is
+            // best-effort, and the final unmark just below, retried until it
+            // lands, lets go of the claim at once instead of after it.
             if let Some(generation) = reads_disk_after(&applied, &life) {
-                if held_before_saved {
-                    self.unhold_claim(generation).await;
+                if !held_before_saved || self.unhold_claim(generation).await {
+                    self.read_disk(generation, true).await;
                 }
-                self.read_disk(generation, true).await;
             }
             for next in self.perform(step, until_ms, matches!(applied, Event::Held { .. } | Event::Saved { .. } | Event::SaveFailed { .. } | Event::Alarm)).await? {
                 queue.push(next);
@@ -1587,6 +1603,8 @@ impl ComputerCell {
         // cleanup was still owed (and no newer save is under way, and no retry
         // alarm is already armed), arm the retry alarm via `Event::UnmarkFailed`
         // rather than awaiting a container exec under the takeover lock (FIN-1134).
+        // A lifecycle stored since FIN-1168 always has its retry due while
+        // owed; this recovers one a release before it stored without.
         if life.unmark_owed() && life.saving().is_none() && life.unmark_due_ms().is_none() {
             return Ok(Some(Event::UnmarkFailed { generation }));
         }
@@ -2566,6 +2584,10 @@ impl ComputerCell {
     /// that save did), a line of its own. Best effort: a read that fails is
     /// logged and changes nothing.
     async fn read_disk(&self, generation: u64, sizes: bool) -> Option<fragment_core::computer::ComputerDisk> {
+        // (the lever's `stall-disk-read`: a slow `du`)
+        if sizes {
+            self.lever_wait(MetaKey::StallDiskRead, SIZES_READ_MS as u64).await;
+        }
         let at = self.now();
         let (read, bound, keep) = if sizes { (sizes_read(&self.left_out.borrow()), SIZES_READ_MS, fragment_core::computer::SIZES_READ_MAX_BYTES) } else { (DISK_READ.to_string(), DISK_READ_MS, 4096) };
         // on a disk, its /data is a filesystem of its own (Codex on #1552),
@@ -2902,6 +2924,14 @@ impl ComputerCell {
             // the guest's own state (its home) leaves its work out (a record
             // of its own) and what it copied or named; its work leaves out
             // only the caches it named in it
+            // the lever's `hold-work`: held here, past its home, as `hold-saves`
+            // is before it (a test cancels a sleep whose home is saved)
+            if dir != "/data" && self.meta(MetaKey::HoldWork).ok().flatten().is_some() {
+                let _ = self.set_meta(MetaKey::HoldWork, "waiting");
+                while self.meta(MetaKey::HoldWork).ok().flatten().is_some() && self.now() < until {
+                    Delay::from(std::time::Duration::from_millis(100)).await;
+                }
+            }
             let (name, exclude) = match dir {
                 "/data" => ("home", std::iter::once(WORK_LEFT_OUT.to_string()).chain(left_out.iter().cloned()).collect::<Vec<_>>()),
                 // what it named in its work (its agents' caches), relative to it
@@ -3061,14 +3091,24 @@ impl ComputerCell {
     /// Removes only the claim hold (`HOLD_UNMARK`, leaving `/run/computer/saving`
     /// in place) before the post-save `du` read when a save ended with its claim
     /// hold still up (e.g. a cancelled idle sleep), so waiting turns claim
-    /// immediately without waiting up to `SIZES_READ_MS` (FIN-1134).
-    async fn unhold_claim(&self, generation: u64) {
+    /// immediately without waiting up to `SIZES_READ_MS` (FIN-1134). Whether
+    /// the read may go on: false only when its `rm` failed (FIN-1168), the
+    /// claim still held; with no hold of this start's to let go (a newer one
+    /// holds, or no container runs) there is nothing to wait behind the read.
+    async fn unhold_claim(&self, generation: u64) -> bool {
         let _marking = self.marking.lock().await;
         if !self.lifecycle().is_ok_and(|l| l.lets_go(generation)) || !self.container_running().await {
-            return;
+            return true;
         }
         let g = JsValue::from_f64(generation as f64);
-        let _ = self.mark(&g, HOLD_UNMARK, UNMARK_EXEC_MS).await;
+        let released = match self.lever_take(MetaKey::FailHoldUnmark) {
+            true => Err(CellError::host("the lever's fail-hold-unmark")),
+            false => self.mark(&g, HOLD_UNMARK, UNMARK_EXEC_MS).await,
+        };
+        if let Err(e) = &released {
+            self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "unhold_claim": "failed", "generation": generation, "error": e.code }), json!({ "message": e.message }));
+        }
+        released.is_ok()
     }
 
     /// Lets go of the guest's hold, within `UNMARK_EXEC_MS` (an `rm`): an

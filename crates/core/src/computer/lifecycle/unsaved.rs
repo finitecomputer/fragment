@@ -238,6 +238,8 @@ mod tests {
             assert!(matches!(l.phase, Phase::Awake { generation, .. } if generation == g), "the same container, awake");
             assert!(matches!(&s.note, SaveNote::Says(why) if why.contains("could not save") && why.contains("R2 is down")), "{:?}", s.note);
             assert_eq!(l.unsaved_since_ms(), Some(first + 2_000));
+            // its cleanup reports, as the cell's does
+            s = l.apply_with(Event::Unmarked { generation: g }, at + 100, &rules);
             let bound = first + 2_000 + rules.unsaved_max_ms;
             let due = l.save_due_ms.expect("its next try is due");
             assert_eq!(due - at, (SAVE_RETRY_MS << (tries - 1).min(8)).min(SAVE_EVERY_MS).min(bound - at), "try {tries}'s pause, the last at the bound");
@@ -460,6 +462,8 @@ mod tests {
             if s.actions.contains(&Action::Unhold { generation: g }) {
                 tries += 1;
                 assert!(matches!(l.phase, Phase::Awake { .. }) && l.unsaved(&rules).is_some_and(|u| u.failures == tries), "try {tries} failed at its deadline");
+                // its cleanup reports, as the cell's does
+                l.apply_with(Event::Unmarked { generation: g }, at + 100, &rules);
             }
         };
         assert!(tries >= 3, "tried again within the bound: {tries}");

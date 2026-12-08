@@ -249,8 +249,9 @@ pub struct Lifecycle {
     /// a newer save/sleep, or start end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unmark_owed: bool,
-    /// When the next retry alarm for a failed final save cleanup fires
-    /// (`Event::UnmarkFailed`, backed off up to `METER_EVERY_MS`: FIN-1134).
+    /// When the next retry alarm for a final save cleanup fires: set as the
+    /// cleanup becomes owed (`UNMARK_FALLBACK_MS`: FIN-1168), sooner after
+    /// an `Event::UnmarkFailed` (backed off up to `METER_EVERY_MS`: FIN-1134).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unmark_due_ms: Option<i64>,
     /// Consecutive final save cleanup failures on this awake start (for backoff).

@@ -1576,13 +1576,17 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
 
 /// The checks of a wake into an idle sleep (docs/computers.md, Lifecycle),
 /// each skipped off the stub and the fakes.
-const CANCEL_CHECKS: [&str; 5] = [
+const CANCEL_CHECKS: [&str; 6] = [
     "with nothing holding it, it goes to sleep on its own, its sleep's save under way (held there by the lever's hold-saves)",
     "a message as its idle sleep saves cancels the sleep: awake on the same container, the save going on and its guest still held, the message not yet taken",
     "its save let go, it answers the message on that container with no start made, its sleep's save kept as its newest, no failure told",
     "its owner's sleep asked as a save's let-go is in flight (the lever's stall-unhold): that let-go lands before the sleep's hold, never after, so a message during the sleep's held save is not taken there, and is answered once it slept and woke",
     "a failed final unmark after HomeSaved retries on the alarm without starting another save, then clears unmarkOwed and unmarkDue cleanly",
+    "an idle sleep cancelled past its home's backup, its claim's early release failing (the lever's fail-hold-unmark): the message is answered without waiting out its disk's slow read (the lever's stall-disk-read, never reached), its final unmark letting go (FIN-1168)",
 ];
+/// The lever's `stall-disk-read` in the cancel checks: a `du` as slow as
+/// its bound lets one be.
+const DISK_READ_STALL: Duration = Duration::from_secs(30);
 /// The lever's `stall-unhold` in the cancel checks: how long a save's
 /// let-go of its hold waits between its look and its command.
 const UNHOLD_STALL: Duration = Duration::from_secs(10);
@@ -1737,11 +1741,64 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
             && after_retry["saves"][0]["id"] == saved_id,
         json!({ "afterFailedUnmark": after_failed_unmark, "afterRetry": after_retry }),
     );
+    // Goal (FIN-1168): a sleep whose home is saved, cancelled as its work
+    // is copied, lets go of its claim before its disk's read; a release
+    // that fails skips the read, so the message waiting on the claim is
+    // answered at the final unmark, never after a slow `du`. Asleep first,
+    // then as at the first check: awake on always-on, and asleep on its own.
+    std::thread::sleep(QUEUE_DRAIN);
+    let slept = api.signed(c.owner, "POST", &format!("/api/computers/{}/sleep", c.id), Some(&json!({})))?;
+    anyhow::ensure!(slept.body["phase"] == "asleep", "asleep before the cancelled sleep's failed release: {slept}");
+    let on = lever_with(api, c.id, json!({ "op": "always-on", "on": true }))?;
+    let up = s.eventually(c.wake, || view()["phase"] == "awake");
+    let hold_work = lever_with(api, c.id, json!({ "op": "hold-work", "on": true }))?;
+    let off = lever_with(api, c.id, json!({ "op": "always-on", "on": false }))?;
+    // its sleep's save past its home, at the lever's hold on its work
+    let mut at_work = Value::Null;
+    let past_home = s.eventually(Duration::from_secs(60), || {
+        at_work = saves_of(api, c.id);
+        at_work["phase"]["phase"] == "sleeping" && at_work["saving"]["step"] == "save" && at_work["holdWork"] == "waiting"
+    });
+    let fail_release = lever_with(api, c.id, json!({ "op": "fail-hold-unmark", "times": 1 }))?;
+    let stall_read = lever_with(api, c.id, json!({ "op": "stall-disk-read", "ms": DISK_READ_STALL.as_millis() as u64 }))?;
+    let before = replies().len();
+    say(43, "are you back now?")?;
+    let cancelled = s.eventually(Duration::from_secs(15), || saves_of(api, c.id)["phase"]["phase"] == "awake");
+    let let_go_at = std::time::Instant::now();
+    let let_go = lever_with(api, c.id, json!({ "op": "hold-work", "on": false }))?;
+    // well inside the stalled read: answered only if the read was skipped
+    let answered = s.eventually(DISK_READ_STALL / 2, || replies().len() > before);
+    let took = let_go_at.elapsed();
+    let after = saves_of(api, c.id);
+    let cleared = s.eventually(Duration::from_secs(30), || {
+        let v = saves_of(api, c.id);
+        v["saving"].is_null() && v["unmarkOwed"] == json!(false)
+    });
+    s.ok(
+        CANCEL_CHECKS[5],
+        on.status == 200
+            && up
+            && hold_work.status == 200
+            && off.status == 200
+            && past_home
+            && fail_release.status == 200
+            && stall_read.status == 200
+            && cancelled
+            && let_go.status == 200
+            && answered
+            && replies().last().is_some_and(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("are you back now?")))
+            && after["failHoldUnmark"] == 0
+            && after["stallDiskRead"] == true
+            && cleared,
+        json!({ "atWork": at_work, "after": after, "tookMs": took.as_millis() as u64 }),
+    );
+    // the read it skipped would have taken the stall: no later one does
+    lever_with(api, c.id, json!({ "op": "stall-disk-read", "ms": 0 }))?;
     // asleep, as the checks after it begin
     std::thread::sleep(QUEUE_DRAIN);
     let slept = api.signed(c.owner, "POST", &format!("/api/computers/{}/sleep", c.id), Some(&json!({})))?;
     anyhow::ensure!(slept.body["phase"] == "asleep", "asleep after the cancel checks: {slept}");
-    Ok(2)
+    Ok(3)
 }
 
 /// The crash checks, each skipped off the stub and the fakes. The ones

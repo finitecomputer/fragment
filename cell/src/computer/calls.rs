@@ -527,8 +527,8 @@ impl Call for Tab {
 }
 
 /// A test fleet's lever on it (`POST /api/test/computer`; levers.rs):
-/// `times` is `fail-saves`' and `damage-restores`', `on` is `always-on`'s
-/// and `hold-saves`', `ms` is `hang-backups`' and `alive-check`'s, `freeze`
+/// `times` is `fail-saves`' and `damage-restores`', `on` is `always-on`'s,
+/// `hold-saves`' and `hold-work`'s, `ms` is `hang-backups`' and `alive-check`'s, `freeze`
 /// is `alive-check`'s, `total` and `free` are `disk`'s.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

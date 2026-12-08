@@ -198,10 +198,12 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
         (Method::Post, ["computer"]) => {
             /// `{computer, op, times?, on?, ms?, freeze?,
             /// generation?, agent?, row?, provider?, key?, month?, total?, free?, data?, save?}`: a lever on that computer (computer.rs, `lever`):
-            /// `times` is `fail-saves`', `fail-starts`' and
-            /// `fail-takeover-destroys`', `on` is `always-on`'s, `ms` is
+            /// `times` is `fail-saves`', `fail-starts`',
+            /// `fail-takeover-destroys`', `fail-unmark`'s and `fail-hold-unmark`'s,
+            /// `on` is `always-on`'s, `hold-saves`' and `hold-work`'s, `ms` is
             /// `hang-backups`', `alive-check`'s, `slow-tell`'s, `slow-start-tell`'s,
-            /// `stall-failing-start`'s, `alarm-in`'s and `clock`'s, `freeze` is `alive-check`'s,
+            /// `stall-failing-start`'s, `stall-unhold`'s, `stall-disk-read`'s,
+            /// `alarm-in`'s and `clock`'s, `freeze` is `alive-check`'s,
             /// `generation` is `exit`'s, `agent`
             /// and `row` are `legacy-grants`', `provider` is `legacy-own-key`'s
             /// and `legacy-sign-in`'s, `key` is `legacy-own-key`'s,

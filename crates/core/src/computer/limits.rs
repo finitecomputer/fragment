@@ -97,6 +97,14 @@ pub const SAVE_RETRY_MS: i64 = 60_000;
 /// leaves the guest's load watcher suppressed indefinitely (FIN-1134).
 pub const UNMARK_RETRY_MS: i64 = 10_000;
 const _: () = assert!(UNMARK_RETRY_MS > 0 && UNMARK_RETRY_MS < METER_EVERY_MS && UNMARK_RETRY_MS < IDLE_MS, "unmark retry fires well before meter or idle");
+/// When a final save unmark is tried again if it has not reported by then
+/// (FIN-1168): set as soon as the unmark is owed, so one whose alarm's write
+/// failed before it ran, or that never ran, is never left without a retry.
+/// Longer than the cell's own path to its report (an early let-go of the
+/// claim, the disk's read and the unmark itself: the cell asserts it), so it
+/// fires only for one that was lost.
+pub const UNMARK_FALLBACK_MS: i64 = 60_000;
+const _: () = assert!(UNMARK_FALLBACK_MS > UNMARK_RETRY_MS && UNMARK_FALLBACK_MS < METER_EVERY_MS && UNMARK_FALLBACK_MS < IDLE_MS, "a lost unmark is tried again before meter or idle");
 /// How long a computer stays awake for a sleep whose save keeps failing,
 /// by default (`Rules`, the deployment's `computer_unsaved_max_ms`): thirty
 /// minutes, Paul's (2026-10-08; docs/computers.md, Lifecycle).
