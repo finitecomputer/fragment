@@ -439,18 +439,22 @@ pub fn pinned_reference(image: &str) -> bool {
     image.rsplit_once("@sha256:").is_some_and(|(name, digest)| !name.is_empty() && !name.contains(char::is_whitespace) && hex64(digest))
 }
 
-/// The slots a rendered `models` leaves on Workers AI (its `slots`, and
-/// its embeddings and transcription), by name.
+/// The slots a rendered `models` leaves on Workers AI (its `slots`, its
+/// embeddings, and a transcription slot named there: one named nowhere
+/// transcribes nothing), by name.
 fn workers_ai_slots(models: &serde_json::Value) -> Vec<String> {
     let mut found = vec![];
     if let Some(slots) = models.get("slots").and_then(|s| s.as_object()) {
         found.extend(slots.iter().filter(|(_, r)| r["provider"] == "workers_ai").map(|(n, _)| n.clone()));
     }
-    for named in [fragment_core::embed::EMBEDDINGS, fragment_core::transcribe::TRANSCRIPTION] {
-        match models.get(named) {
-            Some(r) if r["provider"] != "workers_ai" => {}
-            _ => found.push(named.to_string()),
-        }
+    let embeddings = fragment_core::embed::EMBEDDINGS;
+    match models.get(embeddings) {
+        Some(r) if r["provider"] != "workers_ai" => {}
+        _ => found.push(embeddings.to_string()),
+    }
+    let transcription = fragment_core::transcribe::TRANSCRIPTION;
+    if models.get(transcription).is_some_and(|r| r["provider"] == "workers_ai") {
+        found.push(transcription.to_string());
     }
     found
 }
@@ -506,6 +510,12 @@ pub(crate) mod tests {
         let unnamed: String = MODELS.lines().filter(|l| !l.contains("\"fallback\"") && !l.contains("\"vision\"") && !l.contains("\"embeddings\"")).collect::<Vec<_>>().join("\n").replace("\"request\": 0 } },", "\"request\": 0 } }");
         let c = Config::parse(&config_text(&unnamed)).unwrap();
         assert_eq!(c.workers_ai_slots, ["fallback", "vision", "embeddings"]);
+        // a transcription slot named nowhere transcribes nothing: none is
+        // left on Workers AI; one named on it is said
+        let none: String = MODELS.lines().filter(|l| !l.contains("\"transcription\"")).collect::<Vec<_>>().join("\n");
+        let c = Config::parse(&config_text(&none)).unwrap();
+        assert!(c.workers_ai_slots.is_empty(), "{:?}", c.workers_ai_slots);
+        assert_eq!(workers_ai_slots(&serde_json::json!({ "embeddings": { "provider": "openai" }, "transcription": { "provider": "workers_ai" } })), ["transcription"]);
     }
 
     /// Goal: what a box can't serve, or would serve wrong, is refused before

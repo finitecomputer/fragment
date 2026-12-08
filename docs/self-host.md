@@ -220,8 +220,10 @@ block alone, as its config writes it, checked as a deploy checks it
 (`devstack::models::cell`) but for its URLs, which may be this machine's
 (`http://127.0.0.1:<port>`, as a local fleet's egress reaches it). The key
 its OpenAI-compatible slots name is the value in `FRAGMENT_MODEL_KEY_FILE`
-(one; a server that takes none still gets a word). Slots it leaves out,
-and image steps, stay on the Workers AI fake. It is `--real-agent`'s
+(one; a server that takes none still gets a word). Text and embedding
+slots it leaves out, and image steps, stay on the Workers AI fake; a file
+naming no `transcription` slot transcribes nothing, so name one (below,
+the fake's Whisper). It is `--real-agent`'s
 models without our Hermes image, and the two are one or the other. A
 self-hosted model names its price in its slot, zero for the box's own:
 
@@ -229,7 +231,9 @@ self-hosted model names its price in its slot, zero for the box's own:
 {
   "cheap":  { "provider": "openai", "base_url": "http://127.0.0.1:18087/v1", "key": "local-key", "model": "local-27b",
               "price": { "input": 0, "output": 0 } },
-  "medium": { … the same }
+  "medium": { … the same },
+  "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo",
+                     "price": { "neurons_a_minute": 46.63 } }
 }
 ```
 
