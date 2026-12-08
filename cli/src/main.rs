@@ -1175,8 +1175,10 @@ enum VaultCmd {
     },
     /// As an agent on a computer: ask your person for a secret. They get a
     /// card on their screen (a link only for Telegram, SimpleX) with a
-    /// masked field for a new secret or Allow/Decline for one they already
-    /// keep (ask by its name to add a host); you never see the value.
+    /// masked field for a new secret, or for one they already keep Allow,
+    /// Replace (a new value) and Decline (ask by its name to add a host);
+    /// you never see the value. If a provider refused the one they keep,
+    /// ask again with `--replace`
     /// Waits for their answer (at most 10 minutes) unless `--no-wait` is
     /// given, then prints the stand-in to send in its place, toward the
     /// hosts it works with
@@ -1196,6 +1198,11 @@ enum VaultCmd {
         /// shows the card); wait later with `fragment vault wait <id>`
         #[arg(long)]
         no_wait: bool,
+        /// Ask them to replace the value they keep (its provider refused
+        /// it, say): the card leads with a field for the new one. For a
+        /// name they don't keep yet, the same as any ask
+        #[arg(long)]
+        replace: bool,
     },
     /// As an agent on a computer: wait for a Vault ask you created with
     /// `fragment vault ask --no-wait` until your person answers or it
@@ -1303,7 +1310,14 @@ fn vault_ask_id(id: &str) -> Result<String, String> {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum ConnectionCmd {
+    /// List the connected accounts this agent may use for a multi-account
+    /// provider (email, nickname, default, access, scopes — never tokens).
+    Accounts {
+        /// The connection's name, as Settings' Connections lists it (e.g. google)
+        provider: String,
+    },
     /// Call the connected service's API: the service's placeholder is
     /// found in the environment and sent as a bearer token, which the
     /// computer swaps for a short-lived one on the way to that service's
@@ -1347,6 +1361,10 @@ enum ConnectionCmd {
         /// computer: any token of the service's)
         #[arg(long)]
         env: Option<String>,
+        /// Target a specific connected account by email, nickname, or id
+        /// when this agent has access to several accounts for `provider`
+        #[arg(long)]
+        account: Option<String>,
         /// Seconds the call may take (default 120; a large file takes more)
         #[arg(long)]
         timeout: Option<u64>,
@@ -1859,8 +1877,12 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         // a connected service's API, never the platform's: no host, no key
-        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, timeout } } => {
-            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, timeout }).map_err(|e| usage(format!("{e:#}")))?;
+        Cmd::Connection { sub: ConnectionCmd::Accounts { provider } } => {
+            let status = connected::run_accounts(&provider).map_err(|e| usage(format!("{e:#}")))?;
+            std::process::exit(status);
+        }
+        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, account, timeout } } => {
+            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, account, timeout }).map_err(|e| usage(format!("{e:#}")))?;
             std::process::exit(status);
         }
         Cmd::Operator { sub: OperatorCmd::Key { path } } => {
@@ -3001,7 +3023,7 @@ fn run(cli: Cli) -> Result<()> {
                 json_exit(j, &v);
                 println!("{}", if v.removed { format!("secret {name} removed") } else { format!("no secret {name}") });
             }
-            VaultCmd::Ask { name, why, hosts, no_wait } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts }, no_wait)?,
+            VaultCmd::Ask { name, why, hosts, no_wait, replace } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts, replace }, no_wait)?,
             VaultCmd::Wait { id } => vault_wait(&c, j, &id)?,
         },
         Cmd::Inbox { name, payload, source } => {
@@ -3408,7 +3430,7 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &rm);
             println!("{}: {}", rm.app, if rm.removed { format!("revoked {} ({})", rm.key, rm.provider) } else { "no such lend".into() });
         }
-        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { sub: ConnectionCmd::Call { .. } } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
+        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { sub: ConnectionCmd::Call { .. } | ConnectionCmd::Accounts { .. } } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -3898,6 +3920,8 @@ mod tests {
         assert!(parses(&["fragment", "vault", "list"]) && parses(&["fragment", "vault", "rm", "linear"]));
         assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com"]));
         assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com", "--no-wait"]));
+        assert!(parses(&["fragment", "vault", "ask", "cloudflare", "--replace", "--why", "the API refused the key you gave", "--to", "api.cloudflare.com"]));
+        assert!(!parses(&["fragment", "vault", "ask", "cloudflare", "--replace=yes", "--why", "x"]), "a flag, no value of its own");
         assert!(parses(&["fragment", "vault", "wait", "0123456789abcdef0123456789abcdef"]));
         assert!(!parses(&["fragment", "vault", "wait", "not-an-id"]), "vault wait requires 32 lower-case hex");
         assert!(parses(&["fragment", "inbox", "x--k3x9", "--payload", "{}"]));

@@ -488,7 +488,7 @@ async fn asker(env: &Env, signed: &Signed, named: bool) -> CellResult<(String, S
 /// notices again as it reconnects.
 async fn tell(env: &Env, person: &str) {
     if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
-        console_error!("{}", serde_json::json!({ "vault": "told", "error": e.message }));
+        console_error!("{}", serde_json::json!({ "vault": "told", "error": e.code }));
     }
 }
 
@@ -562,12 +562,18 @@ pub struct VaultCell {
 /// Vault's schema has no step for asks, and a release from before them,
 /// which never reads these keys, still serves the Vault after a rollback
 /// (docs/secrets.md, "An agent asks"). At most `rules::ASKS_KEPT_MAX`.
+/// Whether it asks to replace a kept secret (FIN-1144) is kept beside the
+/// ask, never in it (`AskSecret::replace` written false, so not at all): a
+/// release from before reads every field it knows and passes this one by,
+/// where the ask's own type refuses a field it doesn't know.
 #[derive(Serialize, Deserialize)]
 struct KeptAsk {
     ask: Asked,
     at: i64,
     expires: i64,
     state: AskState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replace: bool,
 }
 
 /// The prefix of each kept ask's key.
@@ -710,6 +716,8 @@ impl VaultCell {
             }
             return self.place(name, put, still, given).await;
         };
+        // as the rules check it and it is kept: its ends' whitespace trimmed
+        let value = rules::trimmed(value);
         // with a value, what is held is not read by the rules
         let checked = rules::check(name, put, None, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
         if checked.placing == Placing::Nip98 && fragment_nip98::Keys::from_secret_hex(value).is_none() {
@@ -1488,7 +1496,8 @@ impl VaultCell {
         match &held {
             None => self.room_for_one_more()?,
             Some(h) => {
-                let allow = AnswerAsk { held: String::new(), value: None, allow: true };
+                // a Replace is held to the same: it grants as an Allow does
+                let allow = AnswerAsk { held: String::new(), value: None, allow: true, replace: false };
                 rules::answered(a, agent, Some(h), &allow).map_err(|e| CellError::invalid(e.to_string()))?;
             }
         }
@@ -1514,7 +1523,9 @@ impl VaultCell {
         let id = hex::encode(js::random_bytes::<16>());
         let expires = now + rules::ASK_TTL_MS;
         let name = a.name.clone();
-        self.keep_ask(&id, &KeptAsk { ask: asked, at: now, expires, state: AskState::Waiting })?;
+        let mut asked = asked;
+        let replace = std::mem::take(&mut asked.3.replace);
+        self.keep_ask(&id, &KeptAsk { ask: asked, at: now, expires, state: AskState::Waiting, replace })?;
         self.ask_text(&id, &name, AskState::Waiting, expires)
     }
 
@@ -1526,8 +1537,9 @@ impl VaultCell {
         }
     }
 
-    /// Its person's answer to the ask `id`: what they pasted (new secret)
-    /// or Allow (existing secret, keeping its sealed value), put under the
+    /// Its person's answer to the ask `id`: what they pasted (new secret),
+    /// Allow (existing secret, keeping its sealed value), or Replace (the
+    /// existing secret with what they pasted in its place), put under the
     /// Vault's own rules (`rules::answered`, then `put`), and the ask saved.
     /// It grants the asking agent the life it asked as, and keeps each other
     /// grant's life (`rules::answer_lives`); an agent of its name made again
@@ -1599,7 +1611,8 @@ impl VaultCell {
         let mut waiting: Vec<(String, KeptAsk)> = self.kept_asks()?.into_iter().filter(|(_, k)| k.state == AskState::Waiting && k.expires > now).collect();
         waiting.sort_by_key(|(_, k)| k.at);
         let mut notices = Vec::with_capacity(waiting.len());
-        for (id, KeptAsk { ask: Asked(by, title, picture, ask, _), expires, .. }) in waiting {
+        for (id, KeptAsk { ask: Asked(by, title, picture, mut ask, _), expires, replace, .. }) in waiting {
+            ask.replace = replace;
             let (held, revision) = self.held_at(&ask.name)?;
             let card = rules::ask_notice(&id, &ask, &by, &title, picture, expires, (held.as_ref(), &revision));
             notices.push(if fields { card } else { rules::linked(card, &rules::ask_url(&self.cfg.platform(), &id)) });

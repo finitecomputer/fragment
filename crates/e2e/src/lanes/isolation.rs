@@ -108,8 +108,9 @@ pub fn isolation(s: &mut Suite, _: &Api) -> Result<()> {
     result
 }
 
-/// The fragments' suffix's own name, with the platform elsewhere, is the
-/// platform's, cached nowhere; any other name under it is no one's.
+/// The fragments' suffix's own name and its www, with the platform
+/// elsewhere, are the platform's, cached nowhere; any other name under it
+/// is no one's.
 fn hosts(s: &mut Suite, api: &Api) -> Result<()> {
     let get = |url: String| api.call(Call { method: "GET", url, ..Call::default() });
     let r = get(format!("http://{}:{}/cli?key=x", crate::BOATS, api.port))?;
@@ -117,6 +118,13 @@ fn hosts(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         "the fragments' suffix's own name answers 308 to the platform, cached nowhere",
         r.status == 308 && to == format!("{}/cli?key=x", api.base) && r.header("cache-control") == "no-store",
+        format!("{r} → {to}"),
+    );
+    let r = get(format!("http://www.{}:{}/settings?tab=x", crate::BOATS, api.port))?;
+    let to = r.header("location");
+    s.ok(
+        "the suffix's www answers as its own name does: 308 to the platform, path and query kept, cached nowhere",
+        r.status == 308 && to == format!("{}/settings?tab=x", api.base) && r.header("cache-control") == "no-store",
         format!("{r} → {to}"),
     );
     let r = get(format!("http://a.{}:{}/", crate::BOATS, api.port))?;
