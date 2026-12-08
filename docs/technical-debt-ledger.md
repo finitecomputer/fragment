@@ -15,8 +15,8 @@ entry, and a comment in the code names the entry (AGENTS.md, "Rules and
 approvals"). `cargo xtask check` warns, never fails, for each date passed
 and for each entry waiting on one the ledger no longer holds
 (xtask/src/retire.rs). Moving a date is a PR that says why. A vendor's
-workaround that waits on someone else's fix, and a gap waiting on a
-feature we have not scheduled, carry no date.
+workaround that waits on someone else's fix, a gap waiting on a feature
+we have not scheduled, and a move still under way carry no date.
 
 ## A move's chat is a meta row
 
@@ -390,8 +390,8 @@ feature we have not scheduled, carry no date.
 - **Delete when:** they are counted and narrowed. Then drop the sheet's
   switch for an agent's link (share.rs `alone_now`) and the
   `legacy-visibility` lever.
-- **Retire by:** 2027-01-31: Paul narrows the ones `fragment operator
-  reach` lists.
+- **Retire by:** 2027-01-31: the operators narrow the ones `fragment
+  operator reach` lists.
 
 ## An app facet's subrequests are the account's, for the facet's life
 
@@ -820,7 +820,7 @@ feature we have not scheduled, carry no date.
   there), and a computer moves onto one only at a sleep (FIN-851).
 - **Why:** disks went to preview first (FIN-744): a computer moves onto
   one only once its image can, and production keeps the path it has run
-  on until Paul turns disks on there.
+  on until disks are turned on there.
 - **Risk:** every fix to keeping a computer's files is two fixes, and
   three in the fortnight to 2026-12-08 went to the save path alone
   (#1563, #1773, #1797). A wake restores the whole disk before its agent
@@ -834,7 +834,7 @@ feature we have not scheduled, carry no date.
   and room to restore go, and "A wake from a snapshot waits for its guest
   to be heard (#362)" with them. An export's save stays.
 - **Retire by:** 2027-03-31: disks on in production by 2027-01-31, every
-  computer moved by 2027-02-28. The timing is Paul's.
+  computer moved by 2027-02-28.
 
 ## A SimpleX door's object is JavaScript in the cell's Worker
 
@@ -1295,8 +1295,6 @@ feature we have not scheduled, carry no date.
   What stays: `fragment home`, the `import-agent-home` skill and its
   `hermes` layout, must-answer notices, the comp's `until`, the vault,
   the wire's bytes answer, and "What the next migration keeps".
-- **Retire by:** 2027-06-15, if Paul sets phase 2's cutoff by
-  2027-02-28 (its 90 days, then two weeks).
 
 ## The registry is one Durable Object for the fleet
 
@@ -1320,8 +1318,8 @@ feature we have not scheduled, carry no date.
   2026-10-19 (preview.finite.build, finite.chat) has been woken by
   `fragment operator wake`, each answering ready; `adopt` and the wake
   route then go together.
-- **Retire by:** 2027-01-31: one wake pass on each deployment, Paul's
-  to run.
+- **Retire by:** 2027-01-31: one wake pass on each deployment, an
+  operator's to run.
 
 ## An app facet's operation ledger has no schema version
 
@@ -1372,21 +1370,6 @@ feature we have not scheduled, carry no date.
 - **Risk:** others see an agent's old name until it speaks.
 - **Delete when:** a fragment's pages hear its agents' face changes (an
   agent fragment's install telling the chats it is in).
-
-## Quiet notices only for a client that asks
-
-- **Shortcut:** a notice may be quiet: for the notifications inbox, not
-  the band at the top (FIN-1110, #1757). `GET /api/notices` leaves quiet
-  ones out unless the client asks with `?inbox=1` (cell/src/notices.rs),
-  so an older shell, and the iPhone app, which has no inbox, never show
-  one in a band that cannot be dismissed. It also prunes stale read
-  marks only on such a read.
-- **Risk:** a person who uses only the iPhone app never sees a quiet
-  notice; two answers for one route.
-- **Delete when:** the iPhone app shows quiet notices its own way and
-  asks with `?inbox=1`, and no build before it is supported. Then every
-  read answers quiet notices, and the query goes.
-- **Retire by:** 2027-02-28.
 
 ## The effects sweep has no fault-injection test
 
@@ -1636,22 +1619,6 @@ feature we have not scheduled, carry no date.
 - **Retire by:** 2027-01-15 (the images count, as for "An older CLI
   renames by its fragment.json").
 
-## The bridge reads its computer every minute
-
-- **Shortcut:** the bridge reads `GET /api/computer` again every minute
-  while awake (`limits::COMPUTER_EVERY_MS`, images/bridge/src/driver.rs),
-  so an agent assigned to its computer, an agent's new runtime and the
-  view's other changes reach it within a minute. Its joins also come as
-  they happen; the read is how it hears everything else.
-- **Risk:** each awake computer asks every minute whether anything
-  changed, mostly to hear nothing, and a change waits up to a minute.
-- **Delete when:** the platform tells a computer's bridge what changed
-  on a connection it holds (FIN-1133's), and the bridge reads its
-  computer only at start and when told; then `COMPUTER_EVERY_MS` and
-  `BRIDGE_COMPUTER_EVERY_MS` go, once no computer runs an image before
-  it.
-- **Retire by:** 2027-01-31 (FIN-1133).
-
 ## A Telegram setup in a tab of its own offers no Vault bot
 
 - **Shortcut:** a Vault secret is lent to a fragment only on its
@@ -1723,8 +1690,6 @@ feature we have not scheduled, carry no date.
   one (FIN-780). Then each import's commit names its old brain, its
   sequence and the folders its copy could read, the page at the last
   import's commit is the base, and the file goes.
-- **Retire by:** after "The finite.computer move (FIN-463)", whose step 5
-  takes the profile that holds it, or sooner with FIN-780.
 
 ## A box's release is packed by hand
 
