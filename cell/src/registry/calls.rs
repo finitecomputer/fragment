@@ -544,6 +544,11 @@ pub(crate) enum TestHook {
     /// itself (`{ends}`, each null when it never does), which no route
     /// shows.
     CompEnds(String),
+    /// Whether the sweep asking every person's Vault to bind its grants
+    /// from before lives is still under way (`{sweeping}`, registry/
+    /// vaults.rs); a place (an npub, or any text that sorts among them)
+    /// sets it going again from there, its next run now.
+    VaultBinds(Option<String>),
 }
 
 /// `TestHook::E2eSignIn`: who, and the paid calls they are lent (the
