@@ -969,6 +969,27 @@ fn first_call_answered(s: &mut Suite, id: &str) -> Result<()> {
     Ok(())
 }
 
+const BY_NOTICE: &str = "its bridge opened the computer's notices socket once and was never refused it: that message was read at its notice, not by a sweep";
+
+/// The guest's bridge follows its chats by notice (docs/bridge.md, "What
+/// it follows"): it opened `GET /api/computer/notices` once (each opening
+/// reads every chat it follows), and the platform never refused it (it
+/// would read every chat every 30 s instead), so the message just answered
+/// was read as the platform told it of it. Its container's log, from
+/// Docker: only a local run's computers are Docker's.
+fn read_by_notice(s: &mut Suite, id: &str) -> Result<()> {
+    if s.hosted() || s.on_celld() {
+        s.skip(BY_NOTICE, "it reads the guest's own log, which only a local run's Docker keeps");
+        return Ok(());
+    }
+    let log = s.guest_log(id)?.unwrap_or_default();
+    let opened = log.matches(r#""event":"notices.open""#).count();
+    let refused = log.contains(r#""event":"notices.refused""#);
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains(r#""event":"notices."#)).take(8).collect();
+    s.ok(BY_NOTICE, opened == 1 && !refused, json!(lines));
+    Ok(())
+}
+
 /// A deployment's stop and its start again, for its running computers
 /// (admin/running.rs: what a self-hosted box's `fragment-box stop` asks
 /// before its runtime stops, and its `run` once it is up again): each
@@ -3583,6 +3604,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         answered && replies.first().is_some_and(|r| if scripted { echoed(r, "hello there") } else { said_something(r) }),
         json!(replies),
     );
+    read_by_notice(s, &id)?;
     // its end is posted just after its reply
     let started_and_ended = |work: &[Value]| ["turn.start", "turn.end"].iter().all(|k| work.iter().any(|r| r["body"]["kind"] == *k && r["principal"] == identity.as_str()));
     s.eventually(Duration::from_secs(10), || started_and_ended(&records(api, &owner, &chat_name, "work")));
