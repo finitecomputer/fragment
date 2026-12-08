@@ -29,6 +29,10 @@ pub fn invite(fragment: &str, edit: bool, title: &str, from: Option<&str>) -> No
         image: None,
         field: None,
         agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 
@@ -56,6 +60,10 @@ pub fn access_asked(fragment: &str, requester: &str, from: &str, title: &str) ->
         image: None,
         field: None,
         agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 
@@ -77,6 +85,10 @@ pub fn seat_lapsed(admin: bool, pay_again: bool) -> Notice {
         image: None,
         field: None,
         agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 
@@ -114,6 +126,10 @@ pub fn seat_ends(ending: Ending, at_ms: i64, now_ms: i64, portal: bool) -> Optio
         image: None,
         field: None,
         agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     })
 }
 

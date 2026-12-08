@@ -714,6 +714,10 @@ pub fn ask_notice(
         field,
         // the card shows beside that agent's chat (FIN-1056)
         agent: Some(agent_fragment.to_string()),
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 

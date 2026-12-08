@@ -5450,6 +5450,9 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
     let _ = b.screenshot(page, &shots.join("vault-ask-docked-390.png"));
     s.ok("on a phone (390 px) too, above the composer and inside the chat", narrow, &phone);
     b.viewport(page, 1280, 800, false)?;
+    // let the desktop layout and the chat's fresh `dock-at` settle after the
+    // phone viewport before clicking Save
+    let _ = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| fits(&v)).unwrap_or(false));
     // Save from it: said a moment, then gone, the chat's room closed
     // what the dock showed, each change, and anything the page threw: a
     // failure says what happened between the press and the card going

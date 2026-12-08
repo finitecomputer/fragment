@@ -7,22 +7,6 @@ unfinished design, not debt. From 2026-12-02, a PR that adds or changes
 an entry for code kept for older releases, moves or rollbacks also names
 the date by which it goes (AGENTS.md, "Rules and approvals").
 
-## Log lines that name someone
-
-- **Shortcut:** `xtask`'s guard `only_diagnose_names_who` (guards.rs)
-  holds a count per file of the cell's log lines that name a computer,
-  an agent, a person or what they reached (`NAMING_TODAY`), outside
-  `crate::diagnose`. A count may only go down; a file not listed names
-  no one.
-- **Why:** FIN-1108 puts every such line behind its owner's "Let Finite
-  diagnose" (cell/src/diagnose.rs). Its first cut moved the model call's
-  line; the rest (about 180 lines in 26 files) are audited and moved, or
-  cut to counts, file by file.
-- **Risk:** until then, those lines still name computers and agents with
-  a time, in Cloudflare's logs, as before FIN-1108.
-- **Delete when:** FIN-1108's audit brings every count to zero, by
-  2027-01-31: `NAMING_TODAY` goes, and the guard holds every file to none.
-
 ## A move's chat is a meta row
 
 - **Shortcut:** the chat a move's Yes named for its import (FIN-702) is

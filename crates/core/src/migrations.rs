@@ -1109,6 +1109,10 @@ pub fn offer(old: &str, name: &str, picture: bool, page: &str) -> Notice {
         image: picture.then(|| format!("/api/migrations/offers/{old}/picture")),
         field: None,
         agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 

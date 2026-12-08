@@ -74,7 +74,7 @@ export function platformImage(img, path) {
     .catch(() => img.remove?.());
 }
 
-export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
+export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, openNoticeLink = () => false, onRender = () => {}, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
   // ---- the computer: awake while the person is here, and its updates ----
   // The person's computer, made once (making it again is the same one:
   // docs/api.md).
@@ -298,6 +298,14 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       copy.append(go);
     }
     (n.actions ?? []).forEach((a, i) => actions.append(actionOf(n, a, i === 0)));
+    if (n.dismissible) {
+      const d = el("button", null, "Dismiss");
+      d.type = "button";
+      d.dataset.answer = "dismiss";
+      d.disabled = pending.has(n.id);
+      d.onclick = () => dismissBanner(n);
+      actions.append(d);
+    }
     // its picture (an agent's), a platform path; one that won't load goes
     if (n.image) {
       const pic = el("img", "notice-image");
@@ -314,10 +322,21 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       link.href = a.open;
       // a page of the platform's own opens here (`/move`), any other apart
       const here = globalThis.location?.origin;
-      if (!here || new URL(a.open, here).origin !== here) {
+      let external = !here;
+      if (here) {
+        try {
+          external = new URL(a.open, here).origin !== here;
+        } catch {
+          external = false;
+        }
+      }
+      if (external) {
         link.target = "_blank";
         link.rel = "noopener";
       }
+      link.onclick = (e) => {
+        if (openNoticeLink(a.open)) e.preventDefault();
+      };
       link.dataset.answer = `open ${a.open}`;
       return link;
     }
@@ -348,6 +367,21 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     row.append(copy, actions);
     return row;
   }
+  async function dismissBanner(n) {
+    if (pending.has(n.id)) return;
+    pending.set(n.id, "dismiss");
+    failed.delete(n.id);
+    renderComputer();
+    try {
+      await api("POST", "/api/notices/dismiss", { id: n.id });
+    } catch (e) {
+      const refused = !!e?.status;
+      failed.set(n.id, { said: refused ? e.message : "Couldn't dismiss. Try again.", refused, title: n.title, level: n.level });
+    }
+    await load(true).catch(() => {});
+    pending.delete(n.id);
+    renderComputer();
+  }
   // An action: its route posted with its body, then the notices read again,
   // one more read in the page's sequence (`load`: the newest wins), which
   // decides what shows whatever the post answered. Its notice's actions are
@@ -356,8 +390,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // 2026-11-09: an invite's app, a checkout), opened once that read has it.
   async function act(n, a) {
     // the start the server named, so a stale row's press restarts nothing newer
-    if (restarts(a)) return restartComputer(a.body?.generation);
-    if (pending.has(n.id)) return;
+    if (restarts(a)) { restartComputer(a.body?.generation); return true; }
+    if (pending.has(n.id)) return false;
     // an action that takes its notice's field sends what it holds as `value`
     // (a client of before posts none, and the server refuses the empty)
     const input = a.field ? fields.get(fieldKey(n)) : null;
@@ -365,17 +399,20 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       failed.set(n.id, { said: "Paste it first.", refused: false, title: n.title, level: n.level });
       renderComputer();
       input?.focus();
-      return;
+      return false;
     }
+    const fromDock = dockedId === n.id ? dockedFrame : null;
     pending.set(n.id, answerKey(a));
     failed.delete(n.id);
     renderComputer();
     let answer = null;
+    let ok = true;
     try {
       answer = await api("POST", a.post, input ? { ...(a.body ?? {}), value: input.value } : (a.body ?? {}));
       // taken: no copy of it stays in the page
       if (input) input.value = "";
     } catch (e) {
+      ok = false;
       const refused = !!e?.status;
       failed.set(n.id, { said: refused ? e.message : "Couldn't do that. Try again.", refused, title: n.title, level: n.level });
     }
@@ -383,8 +420,11 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // its main answer, or another with words of its own (Replace beside
     // Allow), taken, from the docked card: said there a moment, in the
     // server's words (`done`), as the read after it takes the card away
-    // (a read that still has it, or another card, says nothing of it)
-    if (dockedId === n.id && !failed.has(n.id) && (a === (n.actions ?? [])[0] || a.done)) doneSaid = { id: n.id, said: a.done ?? "Done" };
+    // (kept across a brief frame resize while POST is out; the DONE_MS expiry
+    // clock starts only if the confirmation is waiting for dock space)
+    if (fromDock && !failed.has(n.id) && (a === (n.actions ?? [])[0] || a.done)) {
+      doneSaid = { id: n.id, frame: fromDock, said: a.done ?? "Done", deferredAt: null };
+    }
     await load(true).catch(() => {});
     pending.delete(n.id);
     if (focusedNotice() === n.id && !failed.has(n.id) && !(notices() ?? []).some((x) => x.id === n.id)) {
@@ -394,6 +434,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // drawn again whatever the read came to (failed: as the last read said)
     renderComputer();
     if (typeof answer?.open === "string") openPage(answer.open);
+    return ok;
   }
   // The countdowns, live: each line said again as its minute changes (in
   // place: a button under the person's finger stays), and the band drawn
@@ -488,15 +529,26 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     if (bottom < 0 || bottom + DOCK_GAP >= f.height) return null;
     return { f, left, width, bottom, avail: f.height - bottom - DOCK_GAP };
   }
+  function liveDone(d) {
+    if (!doneSaid) return null;
+    if (!d || d.frame !== doneSaid.frame || (doneSaid.deferredAt !== null && now() - doneSaid.deferredAt > DONE_MS)) {
+      doneSaid = null;
+      return null;
+    }
+    return doneSaid;
+  }
   function dockedOf(told) {
     const d = dock();
+    const pendingDone = liveDone(d);
     if (!dockRoom(d)) return null;
     // a card whose answer is still in flight, or whose confirmation is
-    // showing, holds its slot in this chat until it finishes; another ask
-    // for the same agent waits in the band until then
-    const holding = dockedFrame === d.frame && (doneShowing || (dockedId !== null && (pending.has(dockedId) || doneSaid?.id === dockedId)));
+    // showing (or waiting for its chat's room after a resize), holds its slot
+    // in this chat until it finishes; another ask for the same agent waits in
+    // the band until then
+    const holding = (dockedFrame === d.frame && (doneShowing || (dockedId !== null && pending.has(dockedId)))) || pendingDone !== null;
     if (holding) {
-      return dockedId !== null ? (told.find((n) => n.id === dockedId && n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null) : null;
+      const keepId = dockedId ?? pendingDone?.id ?? null;
+      return keepId !== null ? (told.find((n) => n.id === keepId && n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null) : null;
     }
     return told.find((n) => n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null;
   }
@@ -516,7 +568,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     if (!box || !d) return;
     const room = dockRoom(d);
     if (box.hidden) {
-      if (room && dockedOf(notices() ?? [])) renderComputer();
+      const pendingDone = liveDone(d);
+      if (room && (dockedOf(notices() ?? []) || (pendingDone && !pending.has(pendingDone.id)))) renderComputer();
       return;
     }
     if (!room || Math.ceil(box.offsetHeight) > room.avail) {
@@ -593,6 +646,30 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     card.append(actions);
     return card;
   }
+  function showDone(box, room, said) {
+    const done = el("div", "ask-done");
+    const ok = el("span", "ask-ok");
+    ok.append(icon("check"));
+    done.append(ok, el("span", null, said));
+    box.replaceChildren(done);
+    box.hidden = false;
+    positionDock(box, room);
+    if (Math.ceil(box.offsetHeight) > room.avail) {
+      clearDock();
+      return false;
+    }
+    doneShowing = true;
+    sayDockHeight();
+    doneTimer = timers.setTimeout(() => {
+      done.classList.add("leaving");
+      leaveTimer = timers.setTimeout(() => {
+        doneShowing = false;
+        doneTimer = leaveTimer = null;
+        renderComputer();
+      }, LEAVE_MS);
+    }, DONE_MS);
+    return true;
+  }
   function drawDock(n) {
     const box = dockBox();
     if (!box) return null;
@@ -602,6 +679,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     }
     const d = dock();
     const room = dockRoom(d);
+    const pendingDone = liveDone(d);
     if (n) {
       const beforeCount = counting.length;
       const card = askCard(n);
@@ -615,7 +693,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         // leave it for the band instead of letting it clip
         counting.length = beforeCount;
         dockedId = null;
-        doneSaid = null;
+        if (!pendingDone || pendingDone.id !== n.id) doneSaid = null;
         clearDock();
         return null;
       }
@@ -641,33 +719,14 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       }
       const was = dockedId;
       dockedId = null;
-      if (doneSaid?.id === was && room && d.frame === dockedFrame) {
+      if (pendingDone?.id === was && room && d.frame === dockedFrame) {
         // answered here: a line says so, then goes, letting any next ask
         // waiting in the band rise into its place
-        const done = el("div", "ask-done");
-        const ok = el("span", "ask-ok");
-        ok.append(icon("check"));
-        done.append(ok, el("span", null, doneSaid.said));
         doneSaid = null;
-        box.replaceChildren(done);
-        box.hidden = false;
-        positionDock(box, room);
-        if (Math.ceil(box.offsetHeight) > room.avail) {
-          clearDock();
-          return null;
-        }
-        doneShowing = true;
-        sayDockHeight();
-        doneTimer = timers.setTimeout(() => {
-          done.classList.add("leaving");
-          leaveTimer = timers.setTimeout(() => {
-            doneShowing = false;
-            doneTimer = leaveTimer = null;
-            renderComputer();
-          }, LEAVE_MS);
-        }, DONE_MS);
+        showDone(box, room, pendingDone.said);
       } else {
-        doneSaid = null;
+        if (pendingDone?.id !== was || d?.frame !== pendingDone.frame) doneSaid = null;
+        else if (!pending.has(pendingDone.id)) pendingDone.deferredAt ??= now();
         if (room && d.frame === dockedFrame) {
           // gone otherwise (declined, expired, answered elsewhere): it folds away
           box.firstElementChild?.classList.add("leaving");
@@ -678,6 +737,16 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         }
       }
       return null;
+    }
+    // saved from the dock, then briefly hidden by a frame resize while POST
+    // was in flight: show the confirmation once this chat's room fits again
+    if (pendingDone && !pending.has(pendingDone.id)) {
+      if (room) {
+        doneSaid = null;
+        showDone(box, room, pendingDone.said);
+        return null;
+      }
+      pendingDone.deferredAt ??= now();
     }
     // nothing to show, and nothing leaving (or the chat a confirmation was
     // drawn over closed / no longer fits): none there, and its room closed
@@ -728,7 +797,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     const card = drawDock(docked);
     if (!card) docked = null;
     const rising = docked && docked.id !== wasDockedId;
-    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && n !== docked).map(noticeRow), ...refusals];
+    // Quiet notices live in the notifications inbox only; docked asks live over their agent's chat.
+    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && !n.quiet && n !== docked).map(noticeRow), ...refusals];
     box.replaceChildren(...rows);
     const want = focusedNotice();
     if (typing) {
@@ -755,6 +825,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     drawAsked(told.find((n) => n.mustAnswer && !answeredHere(n)), own);
     countdown();
     paintSettings();
+    onRender();
   }
   // On the platform's page one of its answers opens (the move's `/move`),
   // a notice that must be answered is answered there: its cover stands
@@ -1053,13 +1124,31 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     };
     asks.replaceChildren(go);
   }
-  return { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, dispose: () => {
-    document.removeEventListener("visibilitychange", followVisibility);
-    if (tick !== null) timers.clearTimeout(tick);
-    dockSized?.disconnect();
-    timers.clearTimeout(doneTimer);
-    timers.clearTimeout(leaveTimer);
-    raised.disconnect();
-    follow.dispose();
-  } };
+  // The inbox's way to a notice where it is drawn: its row in the band, or
+  // its card docked over its agent's chat (`askCard`, by its notice id),
+  // its field focused (a Vault ask's masked input), else its first answer.
+  function focusNotice(id) {
+    const band = document.getElementById("computer-notices");
+    const dock = dockBox();
+    const rows = [...(band?.children ?? []), ...(dock && !dock.hidden ? dock.children : [])];
+    const row = rows.find((r) => r.dataset?.id === id);
+    if (!row) return false;
+    row.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    (row.querySelector("input") ?? row.querySelector("button, a"))?.focus?.();
+    return true;
+  }
+  return {
+    computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act, focusNotice,
+    noticeError: (id) => failed.get(id)?.said ?? "",
+    noticePending: (id) => pending.has(id),
+    dispose: () => {
+      document.removeEventListener("visibilitychange", followVisibility);
+      if (tick !== null) timers.clearTimeout(tick);
+      dockSized?.disconnect();
+      timers.clearTimeout(doneTimer);
+      timers.clearTimeout(leaveTimer);
+      raised.disconnect();
+      follow.dispose();
+    },
+  };
 }

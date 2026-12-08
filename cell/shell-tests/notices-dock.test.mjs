@@ -34,8 +34,18 @@ class Node {
   setAttribute(k, v) {
     this.attrs[k] = v;
   }
-  querySelector(tag) {
-    return walk(this).find((n) => n.tag === tag) ?? null;
+  // a tag, a class (`.a`) or both (`input.a`), or a list of them: enough
+  // for what the page asks of its rows
+  querySelectorAll(sel) {
+    const one = (s) => {
+      const [tag, cls] = s.trim().split(".");
+      return (n) => (!tag || n.tag === tag) && (!cls || n.className.split(" ").includes(cls));
+    };
+    const tests = sel.split(",").map(one);
+    return walk(this).filter((n) => tests.some((m) => m(n)));
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] ?? null;
   }
   focus() {
     globalThis.document.activeElement = this;
@@ -550,4 +560,110 @@ test("only the pressed action shows busy: Decline spins Decline, not Save to Vau
   btn2("Save to Vault").onclick();
   assert.equal(btn2("Save to Vault").classList.contains("busy"), true, "Save to Vault shows busy");
   assert.equal(btn2("Decline").classList.contains("busy"), false, "Decline does not spin");
+});
+
+test("a 1-frame stale dock-at during Save still shows the confirmation once the chat's room settles", async (t) => {
+  const ASK2 = "vault_ask:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const ask2 = ask({ id: ASK2, title: "dome asks for linear-key" });
+  const p = page(t, [ask(), ask2]);
+  p.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  // frame narrows before the chat's fresh dock-at arrives: stale left+width > frameWidth
+  p.shell.open = { frame: p.frames.chat, at: { left: 260, width: 760, bottom: 120 }, agents: [AGENT] };
+  p.render();
+  assert.equal(p.dockBox.hidden, true, "never stays clipped during the resize gap");
+  // POST and notice read finish while the stale dock-at is still in place
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p.calls[1].ok({ notices: [ask2] });
+  await settle();
+  p.render();
+  assert.equal(p.dockBox.hidden, true, "still hidden until the room fits");
+  // 10 ms later, the chat's fresh dock-at arrives: confirmation shows, ask2 waits in band
+  p.c.tick(10);
+  p.shell.open = { frame: p.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p.ui.placeDock();
+  assert.equal(p.dockBox.hidden, false);
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"], "confirmation recovered");
+  assert.deepEqual(p.band.children.map((r) => r.dataset.id), [ASK2], "second ask waits in band");
+  p.c.tick(2_600);
+  p.c.tick(200);
+  assert.equal(p.band.children.length, 0);
+  assert.equal(p.dockBox.children[0].dataset.id, ASK2, "second ask rises once confirmation ends");
+});
+
+test("a deferred Save confirmation clears if the user leaves the chat or waits past DONE_MS", async (t) => {
+  // leaving the chat clears it
+  const p1 = page(t, [ask()]);
+  p1.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p1.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  p1.shell.open = { frame: p1.frames.chat, at: { left: 260, width: 760, bottom: 120 }, agents: [AGENT] };
+  p1.render();
+  p1.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p1.calls[1].ok({ notices: [] });
+  await settle();
+  p1.shell.open = null;
+  p1.render();
+  p1.shell.open = { frame: p1.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p1.render();
+  assert.equal(p1.dockBox.hidden, true, "no stale confirmation after leaving the chat");
+  // waiting past DONE_MS while narrow expires it
+  const p2 = page(t, [ask()]);
+  p2.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p2.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  p2.shell.open = { frame: p2.frames.chat, at: { left: 260, width: 760, bottom: 120 }, agents: [AGENT] };
+  p2.render();
+  p2.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p2.calls[1].ok({ notices: [] });
+  await settle();
+  p2.c.tick(2_700);
+  p2.shell.open = { frame: p2.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p2.ui.placeDock();
+  assert.equal(p2.dockBox.hidden, true, "no stale confirmation after DONE_MS elapsed");
+});
+
+test("a slow notice refresh (> DONE_MS) on a continuously fitting dock still shows the Save confirmation", async (t) => {
+  const p = page(t, [ask()]);
+  p.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  // notice refresh takes longer than DONE_MS without any resize
+  p.c.tick(3_000);
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  p.render();
+  assert.equal(p.dockBox.hidden, false);
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"], "slow refresh still confirms");
+  p.c.tick(2_600);
+  assert.ok(p.dockBox.children[0].classList.contains("leaving"));
+  p.c.tick(200);
+  assert.equal(p.dockBox.hidden, true);
+  assert.deepEqual(p.told.at(-1), ["chat", 0]);
+});
+
+test("the inbox's Save to Vault focuses that ask's own field, docked over its chat or in the band", (t) => {
+  // its agent's chat open: the ask is docked over it, the band empty
+  const p = page(t, [ask()]);
+  p.render();
+  globalThis.document.activeElement = null;
+  assert.equal(p.ui.focusNotice(ASK), true, "found where it is drawn");
+  const docked = p.dockBox.querySelector("input");
+  assert.ok(docked, "the docked card has its field");
+  assert.equal(globalThis.document.activeElement, docked, "the docked card's masked field has the focus");
+  // that chat closed: the same ask in the band, its field there
+  p.shell.open = null;
+  p.render();
+  assert.equal(p.dockBox.hidden, true);
+  globalThis.document.activeElement = null;
+  assert.equal(p.ui.focusNotice(ASK), true);
+  const row = p.band.children.find((r) => r.dataset.id === ASK);
+  assert.equal(globalThis.document.activeElement, row.querySelector("input"), "the band row's masked field has the focus");
+  assert.ok(walk(row).includes(globalThis.document.activeElement), "inside that row, not elsewhere");
+  // one drawn nowhere is not found, and takes no focus
+  globalThis.document.activeElement = null;
+  assert.equal(p.ui.focusNotice("vault_ask:00000000000000000000000000000000"), false);
+  assert.equal(globalThis.document.activeElement, null);
 });
