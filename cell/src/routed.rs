@@ -293,20 +293,12 @@ pub(crate) fn internal_stream(path: &str, method: Method, headers: &[(&str, &str
 }
 
 /// Stamps a call into a platform object with this release
-/// (`release::HEADER`), and when it was deployed (`release::DEPLOYED`),
-/// which no release reads now: an object of a release before this one read
-/// it to restart onto a newer caller's, so it stays on the wire until none
-/// can be live (docs/technical-debt-ledger.md).
+/// (`release::HEADER`).
 fn stamp(req: &Request, env: &Env) -> CellResult<()> {
     // its release alone (`config::Release`), not the cell's whole `Config`:
     // an object's own module calls out too, and carries no `Config`
     let ours = crate::config::Release::from_env(env);
-    let headers = req.headers();
-    headers.set(release::HEADER, &ours.deploy_id)?;
-    match ours.deployed_at {
-        Some(at) => headers.set(release::DEPLOYED, &at.to_string())?,
-        None => headers.delete(release::DEPLOYED)?,
-    }
+    req.headers().set(release::HEADER, &ours.deploy_id)?;
     Ok(())
 }
 

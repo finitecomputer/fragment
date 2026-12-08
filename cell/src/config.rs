@@ -200,10 +200,8 @@ pub struct Config {
     pub cli_version: Option<String>,
     /// `FRAGMENT_DEPLOYED_AT`: when this release was deployed, whole
     /// seconds since 1970 (the deploy sets it; none where a fleet sets none,
-    /// dev's default). Every call into a platform object carries it beside
-    /// the release, and an object that refuses a call from a release
-    /// deployed after its own restarts onto it (fragment_core::release
-    /// `restarts`). A Worker variable, as the release is.
+    /// dev's default), which the platform's page names (shell.rs). A Worker
+    /// variable, as the release is.
     pub deployed_at: Option<u64>,
     /// `FRAGMENT_PROVIDERS` (and its parts after it, `providers`): the
     /// provider catalog (`fragment_core::catalog`),
@@ -268,16 +266,14 @@ fn egress_local(env: &Env) -> bool {
 }
 
 /// Its release, as every build reads it, each as `Config` derives it: the
-/// release every call into an object carries and is checked against, when
-/// it was deployed (`routed::stamp`), and whether this fleet has test
-/// levers. What an object in a Wasm module of its own reads of its
+/// release every call into an object carries and is checked against
+/// (`routed::stamp`), and whether this fleet has test levers. What an object in a Wasm module of its own reads of its
 /// deployment (lib.rs, "One Worker, several Wasm modules") besides its own
 /// settings (`Computer`): not `Config`, whose build parses every setting
 /// (the models, the connectors, the egress list), code and time such a
 /// module would carry and spend again at its first object.
 pub struct Release {
     pub deploy_id: String,
-    pub deployed_at: Option<u64>,
     /// SearchIndex's alone: the Computer reads its own (`Computer`), and
     /// the cell's build its `Config`'s.
     #[cfg(feature = "search_index")]
@@ -291,7 +287,6 @@ impl Release {
     pub fn from_env(env: &Env) -> &'static Release {
         let release = RELEASE.get_or_init(|| Release {
             deploy_id: deploy_id(env),
-            deployed_at: deployed_at(env),
             #[cfg(feature = "search_index")]
             test_hooks: test_secret(env, levers_fleet(egress_local(env), var(env, "FRAGMENT_HOST_LABEL_SUFFIX").is_some())).is_some(),
         });

@@ -388,18 +388,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   Dynamic Worker). Then set a per-call budget again, beside `APP_CPU_MS`,
   and turn `capability-cost`'s across-calls check into its refusal.
 
-## Every call still carries its release's deploy time
-
-- **Shortcut:** an object of a release before #826 read
-  `x-fragment-release-deployed` to restart onto a newer caller's
-  release, so `routed::stamp` still sets it on every call into an object
-  (`fragment_core::release::DEPLOYED`, never renamed), though no release
-  reads it now.
-- **Risk:** none beyond a header's bytes on each internal call.
-- **Delete when:** no release from before #826 can be live (it has
-  reached production, and a rollback past it is no longer allowed); then
-  drop it from `stamp`, the constant, and MODEL.md's truth-map row.
-
 ## Hermes' explicit auxiliary vision overrides native image routing
 
 - **Shortcut:** Hermes' explicit auxiliary backend turns images into text
@@ -910,15 +898,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** the ledger's monthly allowance replaces plans' rules:
   the `plan` command goes, operators comp or end seats instead, and the
   e2e makes guests through seats.
-
-## A paid org pack is still credited, though none is sold
-
-- **Shortcut:** orgs pay out of band now (decision 66), but `pack_paid`
-  (cell/src/billing.rs) still grants a Checkout whose `fragment_payer`
-  names an org, so one opened on preview before #736 is not lost.
-- **Risk:** none: nothing opens such a Checkout.
-- **Delete when:** three days (Stripe's retries) have passed since #736
-  reached preview (2026-10-30): then the org arm of `pack_paid` goes.
 
 ## A fragment's git repository is not metered, and storage is sampled daily
 
