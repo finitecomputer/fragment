@@ -311,7 +311,9 @@ struct Proc {
     pid: libc::pid_t,
     ppid: libc::pid_t,
     name: String,
-    /// Exited and not yet reaped: it holds nothing.
+    /// Exited, every thread of it, and not yet reaped: it holds nothing.
+    /// A leader whose own thread exited while others still run says `Z`
+    /// too, with its threads counted (Codex on FIN-1175): not one.
     zombie: bool,
     /// The kernel's own thread (`PF_KTHREAD`): seen where the container's
     /// init is its machine's.
@@ -328,7 +330,8 @@ const PF_KTHREAD: u64 = 0x0020_0000;
 /// the processes it runs under, `daemon`, the init's supervisors and
 /// whatever they run (the image's own services: s6's own processes, a
 /// placeholder and an unused dashboard in the Hermes image, none on
-/// `/data`), kernel threads and zombies.
+/// `/data`), the daemon's own children (FPAC's `mke2fs` while it mounts),
+/// kernel threads and zombies.
 fn to_end(procs: &[Proc], me: libc::pid_t, daemon: libc::pid_t) -> Vec<libc::pid_t> {
     let by_pid: HashMap<libc::pid_t, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
     // a process and those above it: at most one step per process, so a
@@ -343,7 +346,7 @@ fn to_end(procs: &[Proc], me: libc::pid_t, daemon: libc::pid_t) -> Vec<libc::pid
         up
     };
     let mine: HashSet<libc::pid_t> = line(me).iter().map(|p| p.pid).chain([me]).collect();
-    procs.iter().filter(|p| p.pid != 1 && p.pid != daemon && !mine.contains(&p.pid) && !p.zombie && !p.kernel && !line(p.pid).iter().any(|a| a.supervisor)).map(|p| p.pid).collect()
+    procs.iter().filter(|p| p.pid != 1 && !mine.contains(&p.pid) && !p.zombie && !p.kernel && !line(p.pid).iter().any(|a| a.supervisor || a.pid == daemon)).map(|p| p.pid).collect()
 }
 
 /// The container's processes now; one gone while they are read is left out.
@@ -354,7 +357,9 @@ fn processes() -> Vec<Proc> {
     dir.filter_map(Result::ok)
         .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
         .filter_map(|pid| {
-            let mut p = parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
+            // bytes: a name cut at 15 bytes may end mid-character, and one
+            // unread would be a process unended
+            let mut p = parse_stat(&String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/stat")).ok()?))?;
             p.supervisor = p.ppid == 1 && supervise.as_ref().is_some_and(|s| std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| &exe == s));
             Some(p)
         })
@@ -362,13 +367,16 @@ fn processes() -> Vec<Proc> {
 }
 
 /// A process from its `/proc/<pid>/stat`: `<pid> (<name>) <state> <ppid>`
-/// and on, its flags the ninth field. The name may hold spaces and `)`.
+/// and on, its flags the ninth field and its threads the twentieth. The
+/// name may hold spaces and `)`.
 fn parse_stat(stat: &str) -> Option<Proc> {
     let (head, rest) = stat.rsplit_once(')')?;
     let (pid, name) = head.split_once(" (")?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
     let flags: u64 = fields.get(6)?.parse().ok()?;
-    Some(Proc { pid: pid.trim().parse().ok()?, ppid: fields.get(1)?.parse().ok()?, name: name.to_string(), zombie: matches!(*fields.first()?, "Z" | "X"), kernel: flags & PF_KTHREAD != 0, supervisor: false })
+    let threads: u64 = fields.get(17)?.parse().ok()?;
+    let exited = matches!(*fields.first()?, "Z" | "X");
+    Some(Proc { pid: pid.trim().parse().ok()?, ppid: fields.get(1)?.parse().ok()?, name: name.to_string(), zombie: exited && threads <= 1, kernel: flags & PF_KTHREAD != 0, supervisor: false })
 }
 
 fn alive(pid: libc::pid_t) -> bool {
@@ -515,9 +523,9 @@ mod tests {
     /// Goal (FIN-1175): before its daemon's signal, everything the computer
     /// runs ends, however it started (its own session, orphaned to PID 1,
     /// under the gateway the pre-init started), and nothing of the init's,
-    /// the boot's own line, or its daemon does. Method: the Hermes image's
-    /// tree as `ps` showed it, with the browser that kept a computer's
-    /// container from exiting.
+    /// the boot's own line, or its daemon's (itself and what it runs) does.
+    /// Method: the Hermes image's tree as `ps` showed it, with the browser
+    /// that kept a computer's container from exiting.
     #[test]
     fn a_flush_ends_everything_but_the_init_the_boot_and_its_daemon() {
         let supervisor = |pid, ppid| Proc { supervisor: true, ..proc(pid, ppid) };
@@ -525,6 +533,7 @@ mod tests {
             proc(1, 0),         // s6-svscan, the pre-init's exec
             proc(8, 1),         // the gateway, preloaded by the pre-init
             proc(9, 1),         // the disk's daemon, started by the pre-init
+            proc(10, 9),        // its `mke2fs` (Codex on FIN-1175: a stop while it mounts)
             supervisor(35, 1),  // s6-supervise s6-linux-init-shutdownd
             proc(37, 35),       // s6-linux-init-shutdownd
             supervisor(48, 1),  // s6-supervise main-hermes
@@ -542,7 +551,7 @@ mod tests {
         ];
         assert_eq!(to_end(&procs, 166, 9), vec![8, 200, 72, 73, 80]);
         // the stub's bridge is PID 1 itself, with its daemon beside it
-        assert_eq!(to_end(&[proc(1, 0), proc(9, 1), proc(20, 1), proc(21, 20)], 1, 9), vec![20, 21]);
+        assert_eq!(to_end(&[proc(1, 0), proc(9, 1), proc(10, 9), proc(20, 1), proc(21, 20)], 1, 9), vec![20, 21]);
         // invalid: a process that is not a supervisor is ended, wherever it runs
         assert_eq!(to_end(&[proc(1, 0), proc(166, 1), proc(5, 1), proc(6, 5)], 166, 9), vec![5, 6]);
         // a snapshot taken while processes come and go may hold a cycle: it ends
@@ -556,10 +565,16 @@ mod tests {
         let p = parse_stat("72 (chromium) S 1 72 72 0 -1 4194560 1180 0 0 0 3 1 0 0 20 0 22 0 4106 0\n").unwrap();
         assert_eq!((p.pid, p.ppid, p.name.as_str(), p.zombie, p.kernel), (72, 1, "chromium", false, false));
         // a name with spaces and a parenthesis
-        let p = parse_stat("80 (my (odd) job) R 8 80 80 0 -1 4194304 0 0").unwrap();
+        let p = parse_stat("80 (my (odd) job) R 8 80 80 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 4200 0").unwrap();
         assert_eq!((p.pid, p.ppid, p.name.as_str()), (80, 8, "my (odd) job"));
-        assert!(parse_stat("33 (python) Z 8 33 33 0 -1 4227084 0 0").unwrap().zombie);
-        assert!(parse_stat("2 (kthreadd) S 0 0 0 0 -1 2129984 0 0").unwrap().kernel);
+        // a name cut mid-character at its 15 bytes, read as bytes: still seen
+        let p = parse_stat(&String::from_utf8_lossy(b"81 (aaaaaaaaaaaaaa\xc3) S 8 81 81 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 4300 0")).unwrap();
+        assert_eq!((p.pid, p.ppid, p.name.as_str()), (81, 8, "aaaaaaaaaaaaaa\u{fffd}"));
+        // exited and unreaped (these from Linux 7.3): gone, but not a
+        // leader whose own thread exited while another runs
+        assert!(parse_stat("33 (z) Z 32 31 30 0 -1 4227148 20 0 0 0 0 0 0 0 20 0 1 0 2130792 0 0").unwrap().zombie);
+        assert!(!parse_stat("34 (z) Z 31 31 30 0 -1 4227084 128 0 0 0 0 0 0 0 20 0 2 0 2130812 0 0").unwrap().zombie);
+        assert!(parse_stat("2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 8 0 0 20 0 1 0 14 0 0").unwrap().kernel);
         // invalid: cut short, or not a stat line
         assert_eq!(parse_stat("72 (chromium) S 1 72"), None);
         assert_eq!(parse_stat("not a stat"), None);

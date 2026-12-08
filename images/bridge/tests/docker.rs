@@ -3287,6 +3287,9 @@ async fn a_disk_computer_that_browsed_exits_at_its_signal() {
     assert!(c.exec_out(&["cat", "/proc/mounts"]).lines().any(|l| l.contains(" /data ext4 ")), "/data is its disk: {}", c.exec_out(&["cat", "/run/fpac/log"]));
     let browsed = tool_said(&fake, &chat, &c, "browse: https://example.com").await;
     assert!(desktop_browser(&c, "juniper--k3x9").is_object(), "its browser runs: {browsed}");
+    // the last write before its stop, which its next life reads back exactly
+    let written = format!("written {} ms before its stop", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    assert!(c.exec(&["sh", "-c", &format!("printf %s '{written}' > /data/hermes/last-write")]));
     assert!(hold(&c).is_some(), "held, as its sleep holds it first; the container said:\n{}", c.logs());
     let Some((took, code)) = stopped_within(&c, Duration::from_secs(60)).await else {
         let stuck = still_running(&c);
@@ -3311,6 +3314,7 @@ async fn a_disk_computer_that_browsed_exits_at_its_signal() {
     let opened = c.exec_out(&["sh", "-c", "grep '\"fpac\":\"opened\"' /run/fpac/log"]);
     let opened: serde_json::Value = serde_json::from_str(opened.trim()).unwrap_or_else(|e| panic!("its daemon's open: {e}: {opened:?}"));
     assert_eq!((&opened["new"], &opened["replayed"]), (&json!(false), &json!(0)), "the disk as its last life left it, clean: {opened}");
+    assert_eq!(c.exec_out(&["cat", "/data/hermes/last-write"]), written, "its last write before its stop, shipped");
     assert!(c.exec(&["test", "-d", "/data/hermes/profiles/juniper--k3x9/bot-desktop/browser-profile/Default"]), "its browser's profile came back on its disk");
 }
 
