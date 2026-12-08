@@ -872,7 +872,9 @@ impl Follows {
             // bounded by the platform's answers, or `stop`: one listing a pass
             loop {
                 let joins: Vec<String> = recent_joins.lock().expect("recent joins").get(&agent.fragment).map(|q| q.iter().cloned().collect()).unwrap_or_default();
-                match list_follows(&api, &agent, missed.take(), &joins, discover_max, follows_max).await {
+                let mut busy_names: Vec<String> = shared.busy.lock().expect("busy").iter().filter(|(a, _)| a == &agent.fragment).map(|(_, f)| f.clone()).collect();
+                busy_names.sort();
+                match list_follows(&api, &agent, missed.take(), &busy_names, &joins, discover_max, follows_max).await {
                     Ok(listed) => {
                         crate::ev!("discover", { "agent": agent.fragment, "follows": listed.follows.len(), "missed": listed.missed.len() });
                         if let Some(order) = listed.order {
@@ -963,7 +965,7 @@ impl Follows {
                                     h.abort();
                                 }
                             }
-                            if any_deferred {
+                            if any_deferred || (listed.bounded && !busy.is_empty()) {
                                 deferred.lock().expect("deferred").insert(agent.fragment.clone());
                             }
                         }
@@ -1001,19 +1003,24 @@ struct Listed {
     gone: HashSet<String>,
     /// The full pass's prioritized fragment list (`None` on retry passes).
     order: Option<Vec<String>>,
+    /// Whether `follows_max` cut off remaining fragments in this listing.
+    bounded: bool,
 }
 
 /// Orders the fragments an agent's discovery checks (FIN-1133):
 /// 1. the agent's own fragment (`tasks`) first, never crowded out;
-/// 2. fragments recently announced by `joined`, newest first;
-/// 3. unarchived chat fragments (and entries with no `kind`, for older
+/// 2. chats with an unfinished (`Queued`/`Running`/`Waiting`) turn, so a
+///    bridge restart always restores their followers (and Stop / card answers)
+///    before applying the ordinary chat cutoff;
+/// 3. fragments recently announced by `joined`, newest first;
+/// 4. unarchived chat fragments (and entries with no `kind`, for older
 ///    platforms/fakes), preserving the platform's newest-first order;
-/// 4. archived chat fragments, preserving the platform's newest-first order;
-/// 5. other fragments (apps, brains, etc., unarchived before archived), in
+/// 5. archived chat fragments, preserving the platform's newest-first order;
+/// 6. other fragments (apps, brains, etc., unarchived before archived), in
 ///    case one declares a `chat` channel.
 ///
 /// Deduplicated and bounded to `discover_max + 1`.
-fn prioritize_fragments(agent_fragment: &str, entries: Vec<api::FragmentEntry>, joined: &[String], discover_max: usize) -> Vec<String> {
+fn prioritize_fragments(agent_fragment: &str, entries: Vec<api::FragmentEntry>, busy: &[String], joined: &[String], discover_max: usize) -> Vec<String> {
     assert!(discover_max >= 1, "a listing reads at least one fragment");
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
@@ -1023,6 +1030,9 @@ fn prioritize_fragments(agent_fragment: &str, entries: Vec<api::FragmentEntry>, 
         }
     };
     push(agent_fragment.to_string());
+    for f in busy {
+        push(f.clone());
+    }
     for f in joined {
         push(f.clone());
     }
@@ -1042,20 +1052,21 @@ fn prioritize_fragments(agent_fragment: &str, entries: Vec<api::FragmentEntry>, 
 /// A fragment whose channels do not read is passed over (the agent left it,
 /// or asking again changes nothing) or missed, and keeps the agent from no
 /// other.
-async fn list_follows(api: &Api, agent: &Agent, only: Option<Vec<String>>, joined: &[String], discover_max: usize, follows_max: usize) -> Result<Listed, ApiError> {
+async fn list_follows(api: &Api, agent: &Agent, only: Option<Vec<String>>, busy: &[String], joined: &[String], discover_max: usize, follows_max: usize) -> Result<Listed, ApiError> {
     let (names, order) = match only {
         Some(names) => (names, None),
         None => {
             let entries = api.fragments(&agent.fragment).await?;
-            let ordered = prioritize_fragments(&agent.fragment, entries, joined, discover_max);
+            let ordered = prioritize_fragments(&agent.fragment, entries, busy, joined, discover_max);
             (ordered.clone(), Some(ordered))
         }
     };
     assert!(names.len() <= discover_max + 1, "a listing reads a bounded set of fragments");
-    let mut out = Listed { follows: Vec::new(), missed: Vec::new(), gone: HashSet::new(), order };
+    let mut out = Listed { follows: Vec::new(), missed: Vec::new(), gone: HashSet::new(), order, bounded: false };
     for name in names {
         // a miss holds a follow's place: one asked again stays within the bound
         if out.follows.len() + out.missed.len() >= follows_max {
+            out.bounded = true;
             crate::ev!("discover.bounded", { "agent": agent.fragment, "max": follows_max });
             break;
         }
@@ -2911,12 +2922,13 @@ mod tests {
             entry("legacy--6666", "", false),
             entry("orbitron-3d--6qeh", "agent", false),
         ];
+        let busy = vec!["z-chat--5555".to_string()];
         let joined = vec!["zz-new--9999".to_string(), "m-chat--4444".to_string()];
-        let ordered = super::prioritize_fragments("orbitron-3d--6qeh", entries, &joined, 6);
+        let ordered = super::prioritize_fragments("orbitron-3d--6qeh", entries, &busy, &joined, 6);
         assert_eq!(
             ordered,
-            vec!["orbitron-3d--6qeh", "zz-new--9999", "m-chat--4444", "z-chat--5555", "legacy--6666", "a-archived-chat--3999", "a-app--1111"],
-            "own fragment first, joined next, active chats (and untyped legacy) before archived chats and apps, deduped, bounded to discover_max + 1"
+            vec!["orbitron-3d--6qeh", "z-chat--5555", "zz-new--9999", "m-chat--4444", "legacy--6666", "a-archived-chat--3999", "a-app--1111"],
+            "own fragment first, busy chats next, joined next, active chats (and untyped legacy) before archived chats and apps, deduped, bounded to discover_max + 1"
         );
     }
 }

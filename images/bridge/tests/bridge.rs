@@ -3341,3 +3341,58 @@ async fn eviction_protects_running_and_waiting_turns_and_admits_deferred_chat_wh
     });
     bridge.stop().await;
 }
+
+/// Goal (FIN-1133): after a bridge restart at `follows_max`, discovery reserves
+/// slots for chats with recovered unfinished turns right after `tasks` and
+/// before ordinary chats, so a resumed turn still receives Stop even when a
+/// higher-ranked chat was added while the bridge was down; once stopped, the
+/// higher-ranked chat is admitted without waiting for periodic rediscovery.
+#[tokio::test]
+async fn restart_restores_follower_for_recovered_unfinished_turn_before_ordinary_cap() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let busy_chat = fake.chat("z-busy", &["juniper"]);
+    let dir = support::dir("restart-recovers-busy");
+    let state_dir = dir.join("bridge");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    // Cap = 2: `tasks` + 1 chat slot.
+    cfg.follows_max = 2;
+    let bridge = support::start(cfg.clone(), support::script());
+    following(&fake, 2).await;
+
+    // 1. Open a prompt card in `z-busy`, then queue a `steer-me` turn behind it.
+    fake.say(&busy_chat, &person("paul"), json!({ "text": "approve this" }));
+    fake.until(WAIT, "prompt card opened in busy chat", |w| !w.bodies(&busy_chat, "work", "turn.prompt").is_empty()).await;
+    let queued_msg = fake.say(&busy_chat, &person("paul"), json!({ "text": "steer-me please" }));
+    let queued_turn = turn_of("juniper", &busy_chat, seq(&queued_msg));
+    support::until(WAIT, "queued turn persisted before restart", || {
+        fragment_bridge::store::load(&state_dir).is_ok_and(|s| s.turns.contains_key(&queued_turn))
+    })
+    .await;
+
+    // 2. Stop the bridge, add a higher-ranked chat `a-higher`, and restart.
+    bridge.stop().await;
+    fake.until(WAIT, "sockets closed on stop", |w| w.live_sockets() == 0).await;
+    let higher = fake.chat("a-higher", &["juniper"]);
+    let bridge = support::start(cfg, support::script());
+
+    // 3. The queued turn resumes after restart, `tasks` + `z-busy` fill the cap,
+    //    and Stop reaches `z-busy` cleanly.
+    fake.until(WAIT, "recovered queued turn resumed", |w| w.drafts.iter().any(|d| d.2 == queued_turn && d.3.as_deref() == Some("waiting to be steered…"))).await;
+    fake.until(WAIT, "tasks and recovered busy chat followed at cap", |w| {
+        w.live_sockets() == 2 && w.fragments["juniper--k3x9"].subscriptions.len() == 1 && w.fragments[&busy_chat].subscriptions.len() == 1
+    })
+    .await;
+    fake.say(&busy_chat, &person("paul"), json!({ "kind": "stop", "turn": queued_turn }));
+    fake.until(WAIT, "recovered turn received Stop after restart", |w| ends_of(w, &busy_chat, &queued_turn).iter().any(|e| e["outcome"] == "stopped")).await;
+
+    // 4. Once the recovered turn ends, discovery admits `a-higher` immediately
+    //    while keeping `tasks` followed and sockets bounded at `follows_max`.
+    fake.say(&higher, &person("paul"), json!({ "text": "hello higher" }));
+    fake.until(WAIT, "higher-ranked chat admitted and answered once busy chat stopped", |w| replies(w, &higher).len() == 1).await;
+    fake.until(WAIT, "live sockets stay at follows_max", |w| w.live_sockets() == 2).await;
+    fake.with(|w| {
+        assert_eq!(w.fragments["juniper--k3x9"].subscriptions.len(), 1, "tasks stays followed");
+        assert_eq!(w.fragments[&higher].subscriptions.len(), 1, "higher-ranked chat is now followed");
+    });
+    bridge.stop().await;
+}
