@@ -46,7 +46,8 @@ an image may rely on this:
   anything a page's presence says, typing included: a page sets its
   own), its own guest's traffic, a page loading, a tab shown again, a
   socket reconnecting, or a timer.
-- **It stays awake** while the guest holds its keepalive socket, and
+- **It stays awake** while the guest holds its keepalive socket (its
+  notices socket holds nothing: "The guest's contract"), and
   `IDLE_MS` (20 minutes) after what last held it: a keepalive's close, a
   wake, or a port tab's opening, close or use (a message from its page).
   A port tab merely open holds nothing (Paul, 2026-11-18: "an open tab,
@@ -1221,6 +1222,18 @@ sleep answers within 14 minutes.
     platform then counts it closed, so a guest still busy sends
     `{"type":"ping"}` (answered `{"type":"pong"}`) and opens it again
     when it goes silent.
+  - `GET /api/computer/notices` (a WebSocket): told which chat has news.
+    Each record that wakes the computer (below, "A wake subscription")
+    is said on it as `{"type":"posted", agent, fragment, channel, seq}`,
+    `agent` the subscriber's identity (an npub), before the computer's
+    own bookkeeping of the wake. It keeps nothing awake and the lifecycle
+    never counts it, so a guest holds it all the time it runs. Only the
+    running start's socket is told, and one at a time: opening another
+    closes those before it. A notice is not a delivery: one sent while
+    the socket is down, or lost with it, is never sent again, so a guest
+    reads every channel it follows once each time it opens the socket,
+    and pings it as it pings the keepalive. A platform before it answers
+    the route 401 (it names no agent).
   - `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
     redeemed with its door's public key (docs/api.md, "An agent's
     doors").
@@ -1242,14 +1255,20 @@ sleep answers within 14 minutes.
     route logs one line of it naming no computer (`"guest": "reach"`).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
   sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
-  computer on each new record from anyone but that computer's own agents.
+  computer on each new record but that agent's own words (it was awake
+  to post them): another agent's of the same computer wakes it too (an
+  ask the CLI posts as one agent is another's to answer), and so does
+  the agent's own record on its `tasks` (an ask's answer, which its
+  bridge posts there as it) or one its door relays (its owner's words).
   Only a computer's egress can ask for one, as a member who may read the
-  channel; it goes with the membership. Nothing is pushed into the guest:
-  waking, it reads each channel after its last sequence number and
-  follows it live. A record's `(fragment, channel, seq)` is the id of
-  whatever it starts, so a catch-up never starts something twice (lesson
-  2). Each agent subscribes once per channel, after listing its own
-  (`GET …/subscriptions`).
+  channel; it goes with the membership. No record is pushed into the
+  guest: each wake tells its notices socket which chat has news
+  (above), and the guest reads that channel after its last sequence
+  number; waking, it reads each channel it follows. A record's
+  `(fragment, channel, seq)` is the id of whatever it starts, so a
+  catch-up never starts something twice (lesson 2). Each agent
+  subscribes once per channel, after listing its own (`GET
+  …/subscriptions`).
 - **An agent added to a fragment wakes its computer** (Paul, 2026-10-03:
   to hide a wake's latency): the agent fragment posts `{kind: "joined",
   fragment}` on its `tasks` once for that membership, and the computer

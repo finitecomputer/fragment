@@ -724,7 +724,8 @@ impl FragmentCell {
                     let env = self.env.clone();
                     worker::wasm_bindgen_futures::spawn_local(async move {
                         // its join's notice, posted just now on its agent's tasks
-                        let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()) };
+                        // no notice: its `joined` record on `tasks` carries its own
+                        let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()), notice: None };
                         if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
                             console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
                         }

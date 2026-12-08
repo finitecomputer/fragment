@@ -191,7 +191,7 @@ impl FragmentCell {
 
     /// Subscription `sub`'s subscriber and channel, while this fragment is
     /// in its life `incarnation` (one made again since holds none of it).
-    fn sub_of(&self, sub: i64, incarnation: &str) -> CellResult<Option<(String, String)>> {
+    pub(crate) fn sub_of(&self, sub: i64, incarnation: &str) -> CellResult<Option<(String, String)>> {
         if self.meta(MetaKey::CreatedAt)?.as_deref() != Some(incarnation) {
             return Ok(None);
         }
@@ -219,22 +219,29 @@ impl FragmentCell {
     /// `published`).
     pub(crate) fn outbox_record(&self, record: &ChannelRecord) -> CellResult<()> {
         self.test_countdown(MetaKey::TestFailOutbox, "the record's outbox write failed after its append")?;
-        // a computer is never woken by what its own agents post (its poster
-        // holds a wake subscription to the same computer): it was awake to
-        // post. The poster is the record's as stored, not as answered: the
-        // fragment's own key (its cron's, the platform's records) is shown
-        // as its npub, which on an agent's fragment is its agent's identity,
-        // yet it is no agent posting, and wakes it.
+        // An agent's own words wake no computer for it: it was awake to post
+        // them. Everyone else's wake each computer subscribed, its guest
+        // told which chat has news (docs/computers.md, "A wake
+        // subscription"): another agent's of the same computer too (an ask
+        // the CLI posts as one agent is another's to answer, and no bridge
+        // saw it posted), and the agent's own that are not its words: a
+        // record on its `tasks` (an ask's answer its bridge posts there as
+        // it) and one its door relays (its owner's words). The poster is the
+        // record's as stored, not as answered: the fragment's own key (its
+        // cron's, the platform's records) is shown as its npub, which on an
+        // agent's fragment is its agent's identity, yet it is no agent
+        // posting, and wakes it.
         self.exec(
             "INSERT INTO delivery_outbox (kind, sub, channel, seq, next_at) SELECT 'record', id, channel, ?, ? FROM subs WHERE channel = ? \
-             AND NOT (url LIKE 'computer:%' AND url IN (SELECT url FROM subs WHERE url LIKE 'computer:%' \
-               AND principal = (SELECT principal FROM records WHERE channel = ? AND seq = ?)))",
+             AND NOT (url LIKE 'computer:%' AND principal IS (SELECT principal FROM records WHERE channel = ? AND seq = ? \
+               AND channel != ? AND json_type(body, '$.relayed') IS NULL))",
             vec![
                 SqlStorageValue::Integer(record.seq),
                 SqlStorageValue::Integer(crate::js::now_ms()),
                 record.channel.as_str().into(),
                 record.channel.as_str().into(),
                 SqlStorageValue::Integer(record.seq),
+                crate::runs_on::TASKS.into(),
             ],
         )?;
         self.exec(

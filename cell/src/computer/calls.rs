@@ -168,6 +168,12 @@ pub(crate) struct WakeUp {
     /// When the record (or the join's notice) that brings it was posted.
     #[serde(default)]
     pub at: Option<i64>,
+    /// A record's: the frame its guest's notices socket is sent (`GET
+    /// /api/computer/notices`), `{"type":"posted", agent, fragment,
+    /// channel, seq}` as the fragment wrote it (deliveries.rs `wake`),
+    /// passed on as it is. None from a release before it.
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 impl Call for WakeUp {
