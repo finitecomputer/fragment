@@ -1,4 +1,4 @@
-//! `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--out <dir>] [--version <id>]`: a
+//! `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]`: a
 //! self-hosted box's release (crates/box, release.rs), made from this
 //! checkout: the directory `<out>/<version>/` and its tarball,
 //! `<out>/fragment-box-<version>-linux-<arch>.tar.gz`, with its SHA-256
@@ -11,7 +11,8 @@
 //!   github.com/finitecomputer/celld's default branch (`selfhost`) for
 //!   this machine's architecture, whose `--version` it records, and which
 //!   must open a box's own services beside public-only egress
-//!   (`CELLD_EGRESS_SERVICES`);
+//!   (`CELLD_EGRESS_SERVICES`) and keep its computers across restarts
+//!   (`CELLD_KEEP_CONTAINERS`: `selfhost` 7effe7121 on);
 //! - `bin/esbuild`, the one devstack's celld bundles with here
 //!   (`devstack::celld::esbuild`), and `bin/openbao`, the pinned one;
 //! - `cell/`: the release's build of the cell (`cargo xtask build`, its
@@ -21,8 +22,14 @@
 //! - `deploy/providers/`: the connection rows a box's config may name
 //!   (`connections`; devstack::rows), as this checkout tested them;
 //! - `release.json`: its manifest (version, commit, architecture, schema,
-//!   celld, the agents' computer image and its id, and every file's
-//!   SHA-256).
+//!   celld, the agents' computer image and its id, the CLI release its
+//!   people install, and every file's SHA-256).
+//!
+//! That CLI release is `--cli`, else the one finite.chat names as it is
+//! packed (`x-fragment-cli`: production's, which CI published and
+//! verified): the box's platform names it in turn, so its own `/cli/`
+//! install sends each machine to that exact release, and a box never asks
+//! finite.chat.
 //!
 //! The agents' image is not built here, nor on the box: `--computer-image`
 //! names it, as CI built and published it for every architecture, by its
@@ -59,20 +66,23 @@ use fragment_devstack as devstack;
 struct Args {
     celld: PathBuf,
     computer_image: String,
+    /// The CLI release its people install: `--cli`, else finite.chat's.
+    cli: Option<String>,
     out: PathBuf,
     version: Option<String>,
 }
 
 fn args(args: &[String]) -> Result<Args> {
-    let usage = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--out <dir>] [--version <id>]";
+    let usage = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]";
     let Some(("pack", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) else { bail!("{usage}") };
-    let (mut celld, mut image, mut out, mut version) = (None, None, None, None);
+    let (mut celld, mut image, mut cli, mut out, mut version) = (None, None, None, None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().context(usage);
         match a.as_str() {
             "--celld" => celld = Some(PathBuf::from(value()?)),
             "--computer-image" => image = Some(value()?),
+            "--cli" => cli = Some(value()?),
             "--out" => out = Some(PathBuf::from(value()?)),
             "--version" => version = Some(value()?),
             _ => bail!("{usage}"),
@@ -83,7 +93,10 @@ fn args(args: &[String]) -> Result<Args> {
         fragment_box::config::pinned_reference(&computer_image),
         "--computer-image is a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), or an image the box's engine holds (`celld-image:<64 hex>`), not {computer_image:?}: a box builds no image"
     );
-    Ok(Args { celld: celld.context(usage)?, computer_image, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
+    if let Some(v) = cli.as_deref() {
+        anyhow::ensure!(fragment_core::release::cli_version(v).is_some(), "--cli is a published CLI release, major.minor.patch, not {v:?}");
+    }
+    Ok(Args { celld: celld.context(usage)?, computer_image, cli, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
 }
 
 pub fn run(argv: &[String]) -> Result<()> {
@@ -97,11 +110,21 @@ pub fn run(argv: &[String]) -> Result<()> {
         anyhow::ensure!(release::valid_version(v), "--version is a release id that starts with a letter or digit: 1 to {} of letters, digits, `.`, `_` and `-`, not {v:?}", fragment_core::release::ID_MAX_BYTES);
     }
     let celld_version = celld_version(&a.celld)?;
+    // before any build: a pack while finite.chat names none stops here
+    let cli = match a.cli.clone() {
+        Some(v) => v,
+        None => crate::cli_release::shipped().context("the CLI release the box's people install: name one with --cli <version>")?,
+    };
     // the box runs it with public-only egress and its own services opened
-    // (fragment_box::stack::egress_settings): a celld from before that is
-    // refused here, not at the box's first start
-    let sample = [(fragment_box::stack::PUBLIC_ONLY_VAR.to_string(), "1".to_string()), (fragment_box::stack::SERVICES_VAR.to_string(), "127.0.0.1:8792".to_string())];
-    fragment_box::stack::takes_egress_services(&a.celld, &sample)?;
+    // (fragment_box::stack::egress_settings), keeping its computers across
+    // restarts (`KEEP_VAR`): a celld from before either is refused here,
+    // not at the box's first start
+    let sample = [
+        (fragment_box::stack::PUBLIC_ONLY_VAR.to_string(), "1".to_string()),
+        (fragment_box::stack::SERVICES_VAR.to_string(), "127.0.0.1:8792".to_string()),
+        (fragment_box::stack::KEEP_VAR.to_string(), "1".to_string()),
+    ];
+    fragment_box::stack::takes_box_settings(&a.celld, &sample)?;
     // the release's cell, its Wasm held to the budget, and the box's binary
     crate::build::cell()?;
     crate::run(devstack::outside_cargo("cargo").args(["build", "--release", "--locked", "-p", "fragment-box", "--manifest-path"]).arg(root.join("Cargo.toml")))?;
@@ -123,10 +146,10 @@ pub fn run(argv: &[String]) -> Result<()> {
     release::walk(&dir, &dir, &mut files)?;
     let version = match a.version {
         Some(v) => v,
-        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files, &a.computer_image)[..8]),
+        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files, &a.computer_image, &cli)[..8]),
     };
     let trusted_images = trusted_images(&a.computer_image, arch)?;
-    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), trusted_images, files };
+    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), trusted_images, cli: Some(cli), files };
     fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&manifest)?)?;
     // named for its version: a pack of the same contents again replaces
     // its own copy here, under --out, and nothing else
@@ -143,6 +166,7 @@ pub fn run(argv: &[String]) -> Result<()> {
     let name = tarball.file_name().and_then(|n| n.to_str()).context("the tarball's name")?;
     fs::write(a.out.join(format!("{name}.sha256")), format!("{sum}  {name}\n"))?;
     println!("box release {version} ({arch}, schema {}, {}): {} files; computers on {}", manifest.schema, manifest.celld, manifest.files.len(), manifest.computer_image.as_deref().unwrap_or_default());
+    println!("  cli:       {}", manifest.cli.as_deref().unwrap_or_default());
     println!("  trusted:   {}", if manifest.trusted_images.is_empty() { "none (the engine holds the image)".to_string() } else { manifest.trusted_images.join(", ") });
     println!("  directory: {}", dir.display());
     println!("  cell:      {}", dir.join("cell").display());
@@ -307,12 +331,15 @@ mod registry {
 
 /// The SHA-256 of a release's files as its manifest lists them (each path
 /// and its SHA-256, in order): what it holds, in hex.
-fn contents_key(files: &BTreeMap<String, String>, computer_image: &str) -> String {
+fn contents_key(files: &BTreeMap<String, String>, computer_image: &str, cli: &str) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
-    // the image it names, which no file holds: one commit packed again
-    // with a new image is another release, never one unpacked over it
+    // the image and CLI release it names, which no file holds: one commit
+    // packed again with another is another release, never one unpacked
+    // over it
     hasher.update(computer_image.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(cli.as_bytes());
     hasher.update(b"\n");
     for (path, sum) in files {
         hasher.update(path.as_bytes());
@@ -455,6 +482,13 @@ mod tests {
         }
         let without: Vec<String> = ["pack", "--celld", "/x/celld"].iter().map(|s| s.to_string()).collect();
         assert!(args(&without).err().expect("refused").to_string().contains("--computer-image"));
+        // the CLI release: finite.chat's unless named, and named only exactly
+        assert_eq!(args(&argv(&pinned)).unwrap().cli, None);
+        let with_cli = |v: &str| args(&[argv(&pinned), vec!["--cli".into(), v.into()]].concat());
+        assert_eq!(with_cli("0.15.26").unwrap().cli.as_deref(), Some("0.15.26"));
+        for bad in ["latest", "v0.15.26", "0.15", ""] {
+            assert!(with_cli(bad).is_err(), "taken: {bad:?}");
+        }
     }
 
     /// Goal: a release's name follows what it holds: a file changed (a
@@ -465,11 +499,13 @@ mod tests {
         let mut other = files.clone();
         other.insert("bin/celld".into(), "c".repeat(64));
         let image = format!("ghcr.io/o/hermes@sha256:{}", "d".repeat(64));
-        assert_eq!(contents_key(&files, &image), contents_key(&files.clone(), &image));
-        assert_ne!(contents_key(&files, &image), contents_key(&other, &image));
-        // the same files naming another image: another release
-        assert_ne!(contents_key(&files, &image), contents_key(&files, &image.replace('d', "e")));
-        assert_eq!(contents_key(&files, &image).len(), 64);
+        let key = |files: &BTreeMap<String, String>, image: &str| contents_key(files, image, "0.15.26");
+        assert_eq!(key(&files, &image), key(&files.clone(), &image));
+        assert_ne!(key(&files, &image), key(&other, &image));
+        // the same files naming another image, or another CLI release: another release
+        assert_ne!(key(&files, &image), key(&files, &image.replace('d', "e")));
+        assert_ne!(key(&files, &image), contents_key(&files, &image, "0.15.27"));
+        assert_eq!(key(&files, &image).len(), 64);
     }
 
     /// Goal: the npm packages a release carries are the cell's

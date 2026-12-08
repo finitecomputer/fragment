@@ -70,15 +70,37 @@ impl TagKey {
         mac
     }
 
+    fn mac_account(&self, computer: &str, agent: &str, provider: &str, account: &str) -> Hmac<Sha256> {
+        // 4 NUL-separated non-empty parts: domain-separated from the 3-part MAC above.
+        assert!(![computer, agent, provider, account].iter().any(|s| s.is_empty() || s.contains('\0')), "an account tag names a computer, an agent, a provider and an account");
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC takes a key of any length");
+        for part in [computer, agent, provider, account] {
+            mac.update(part.as_bytes());
+            mac.update(b"\0");
+        }
+        mac
+    }
+
     /// The tag of `agent` on `computer` for `provider`.
     pub fn tag(&self, computer: &str, agent: &str, provider: &str) -> String {
         hex::encode(&self.mac(computer, agent, provider).finalize().into_bytes()[..TAG_BYTES])
+    }
+
+    /// The tag of `agent` on `computer` for a specific connected `account` at `provider`.
+    pub fn account_tag(&self, computer: &str, agent: &str, provider: &str, account: &str) -> String {
+        hex::encode(&self.mac_account(computer, agent, provider, account).finalize().into_bytes()[..TAG_BYTES])
     }
 
     /// Whether `tag` is that one (in constant time).
     pub fn verifies(&self, computer: &str, agent: &str, provider: &str, tag: &str) -> bool {
         let Ok(bytes) = hex::decode(tag) else { return false };
         bytes.len() == TAG_BYTES && self.mac(computer, agent, provider).verify_truncated_left(&bytes).is_ok()
+    }
+
+    /// Whether `tag` is `agent`'s tag for `account` at `provider` (in constant time).
+    pub fn verifies_account(&self, computer: &str, agent: &str, provider: &str, account: &str, tag: &str) -> bool {
+        let Ok(bytes) = hex::decode(tag) else { return false };
+        bytes.len() == TAG_BYTES && self.mac_account(computer, agent, provider, account).verify_truncated_left(&bytes).is_ok()
     }
 }
 
@@ -88,6 +110,25 @@ impl TagKey {
 pub fn agent_of<'a>(keys: &[TagKey], computer: &str, agents: &'a [String], provider: &str, tag: &str) -> Option<&'a str> {
     assert!(!keys.is_empty(), "a tag is verified under at least one key");
     agents.iter().find(|a| keys.iter().any(|k| k.verifies(computer, a, provider, tag))).map(String::as_str)
+}
+
+/// The agent (and optional specific account id) whose tag for `provider`
+/// this is: first checks the 3-part `(computer, agent, provider)` tag
+/// (`None` account, for single-account providers and older guests), then
+/// checks 4-part `(computer, agent, provider, account)` tags across
+/// `accounts` (for multi-account connections).
+pub fn target_of<'a, 'b>(keys: &[TagKey], computer: &str, agents: &'a [String], provider: &str, accounts: &'b [String], tag: &str) -> Option<(&'a str, Option<&'b str>)> {
+    if let Some(agent) = agent_of(keys, computer, agents, provider, tag) {
+        return Some((agent, None));
+    }
+    for agent in agents {
+        for account in accounts {
+            if keys.iter().any(|k| k.verifies_account(computer, agent, provider, account, tag)) {
+                return Some((agent.as_str(), Some(account.as_str())));
+            }
+        }
+    }
+    None
 }
 
 /// A placeholder, as a guest sends it.
@@ -354,6 +395,12 @@ pub fn resolved(wanted: &[Placeholder], answered: &[(Placeholder, String)]) -> B
     wanted.iter().filter_map(|w| answered.iter().find(|(p, s)| p == w && !s.is_empty()).map(|(_, s)| (w.clone(), s.clone()))).collect()
 }
 
+/// Whether `s` is a credential the swap may place: printable ASCII, a
+/// space only inside (no line break, so it never adds a header).
+fn credential_ok(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x20..=0x7e).contains(&b)) && !s.starts_with(' ') && !s.ends_with(' ')
+}
+
 /// Headers some servers read a request's method from instead of its own
 /// (`X-HTTP-Method-Override: GET` on a POST): a row's `deny` reads each.
 const METHOD_OVERRIDES: [&str; 3] = ["x-http-method-override", "x-http-method", "x-method-override"];
@@ -472,11 +519,13 @@ impl Plan {
     /// header is its placement's format around the secret, a query
     /// parameter the secret (percent-encoded), a half of basic auth the
     /// secret (the other half as it came). Everything else goes as it came.
-    /// Every wanted placeholder is in `secrets`, each a printable token.
+    /// Every wanted placeholder is in `secrets`, each printable ASCII: a
+    /// token, or a Vault's value with a space inside, where its person's
+    /// place carries one (`vault::check`; a query's is encoded).
     pub fn apply(&self, headers: &[(String, String)], query: Option<&str>, catalog: &Catalog, secrets: &BTreeMap<Placeholder, String>) -> Outgoing {
         for w in &self.wanted {
             let s = secrets.get(w).expect("every wanted placeholder is resolved before the swap");
-            assert!(!s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b)), "a credential is a printable token (checked as it is resolved)");
+            assert!(credential_ok(s), "a credential is printable ASCII, a space only inside (checked as it is resolved)");
         }
         let at = |loc: &Location| self.found.iter().find(|f| &f.at == loc);
         let format_of = |f: &Found| {
@@ -576,6 +625,16 @@ mod tests {
         let m = key().tag(COMPUTER, "maple--k3x9", "google");
         assert_ne!(m, t);
         assert_eq!(agent_of(&[key()], COMPUTER, &agents, "google", &m), Some("maple--k3x9"), "each agent's own");
+        // account-bound tags are domain-separated from provider-only tags and resolve to (agent, Some(account))
+        let accounts = vec!["data_installation_1".to_string(), "data_installation_2".to_string()];
+        let a1 = key().account_tag(COMPUTER, "juniper--k3x9", "google", "data_installation_1");
+        let a2 = key().account_tag(COMPUTER, "juniper--k3x9", "google", "data_installation_2");
+        assert_ne!(a1, t, "domain-separated from 3-part tag");
+        assert_ne!(a1, a2, "distinct per account");
+        assert_eq!(target_of(&[key()], COMPUTER, &agents, "google", &accounts, &t), Some(("juniper--k3x9", None)));
+        assert_eq!(target_of(&[key()], COMPUTER, &agents, "google", &accounts, &a1), Some(("juniper--k3x9", Some("data_installation_1"))));
+        assert_eq!(target_of(&[key()], COMPUTER, &agents, "google", &accounts, &a2), Some(("juniper--k3x9", Some("data_installation_2"))));
+        assert_eq!(target_of(&[key()], COMPUTER, &agents, "google", &["data_installation_2".to_string()], &a1), None, "disconnected account's tag no longer verifies");
         let p = ph(Kind::Operator, "perplexity", "juniper--k3x9");
         assert!(p.text().starts_with("fck_perplexity_") && p.text().len() == "fck_perplexity_".len() + TAG_HEX);
         assert!(ph(Kind::Connection, "google", "juniper--k3x9").text().starts_with("fcx_google_"));
@@ -794,12 +853,47 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a credential is a printable token")]
+    #[should_panic(expected = "a credential is printable ASCII")]
     fn a_secret_with_a_line_break_is_a_bug() {
         let c = catalog();
         let p = ph(Kind::Operator, "perplexity", "juniper--k3x9");
         let headers = h(&[("authorization", &p.text())]);
         Plan::of("GET", &headers, None, "/", &c, "api.perplexity.ai").unwrap().apply(&headers, None, &c, &secrets(&[(&p, "a\r\nx-evil: 1")]));
+    }
+
+    #[test]
+    #[should_panic(expected = "a credential is printable ASCII")]
+    fn a_secret_with_a_space_at_an_end_is_a_bug() {
+        let c = catalog();
+        let p = ph(Kind::Operator, "perplexity", "juniper--k3x9");
+        let headers = h(&[("authorization", &p.text())]);
+        Plan::of("GET", &headers, None, "/", &c, "api.perplexity.ai").unwrap().apply(&headers, None, &c, &secrets(&[(&p, "token ")]));
+    }
+
+    /// Valid (FIN-1144): a Vault value with a space inside, as its person
+    /// may keep one for a header or basic auth (`vault::check`), goes whole
+    /// in its header's format, and whole in basic auth's base64, the other
+    /// half as it came; in a query parameter (one kept before its place
+    /// moved there) it goes encoded, never splitting the query.
+    #[test]
+    fn a_vault_value_with_a_space_inside_goes_whole() {
+        let key = ph(Kind::Own, "acme", "ada--k3x9");
+        let row = |p: Placement| crate::vault::row("acme", vec!["api.acme.test".into()], p);
+        let spaced = "ab12 cd34";
+        let with = catalog().with(vec![row(Placement::Header { name: "authorization".into(), format: "Token {}".into() })]);
+        let headers = h(&[("authorization", &format!("Token {}", key.text()))]);
+        let out = Plan::of("GET", &headers, None, "/", &with, "api.acme.test").expect("planned").apply(&headers, None, &with, &secrets(&[(&key, spaced)]));
+        assert_eq!(out.headers, h(&[("authorization", "Token ab12 cd34")]));
+        let with = catalog().with(vec![row(Placement::Basic { half: Half::Password })]);
+        let given = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("ada:{}", key.text())));
+        let headers = h(&[("authorization", &given)]);
+        let out = Plan::of("GET", &headers, None, "/", &with, "api.acme.test").expect("planned").apply(&headers, None, &with, &secrets(&[(&key, spaced)]));
+        let sent = out.headers[0].1.strip_prefix("Basic ").map(|b| base64::engine::general_purpose::STANDARD.decode(b).unwrap());
+        assert_eq!(sent.as_deref(), Some(b"ada:ab12 cd34".as_slice()));
+        let with = catalog().with(vec![row(Placement::Query { name: "key".into() })]);
+        let query = format!("key={}&q=1", key.text());
+        let out = Plan::of("GET", &[], Some(&query), "/", &with, "api.acme.test").expect("planned").apply(&[], Some(&query), &with, &secrets(&[(&key, spaced)]));
+        assert_eq!(out.query.as_deref(), Some("key=ab12+cd34&q=1"));
     }
 
     /// Valid: a request's placeholders are found before any catalog is

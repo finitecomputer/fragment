@@ -2266,12 +2266,12 @@ impl FragmentCell {
             Ok(Some(at)) => at,
             Ok(None) => return false,
             Err(e) => {
-                console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code, "message": e.message }));
+                console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code }));
                 return false;
             }
         };
         if let Err(e) = self.schedule_by(due).await {
-            console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code, "message": e.message }));
+            console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code }));
             return false;
         }
         true

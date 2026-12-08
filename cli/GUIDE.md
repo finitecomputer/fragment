@@ -18,7 +18,7 @@ You drive fragments with the `fragment` CLI. On macOS or Linux, with no
 sudo (on Windows, in WSL; the same command updates it):
 
 ```
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 ```
 
 If `fragment` is then not found, run it as `~/.local/bin/fragment`, or
@@ -1278,8 +1278,12 @@ fragment vault ask github --why "To push your shop's code" --to api.github.com
 They get a card on their page (who asks, your why, where it goes), also at
 its own link (`{{platform}}/vault/ask/<id>`). For a new secret, the card
 has a masked field; what they paste goes into their Vault, never to you.
-For one they already keep, it offers Allow or Decline: Allow shares the
-saved secret (and any new hosts) without asking for it again. The command
+For one they already keep, it offers Allow, Replace or Decline: Allow
+shares the saved secret (and any new hosts) without asking for it again,
+and Replace swaps its value. If its provider refuses the secret they gave
+(a 401, "invalid token"), don't ask again the same way: ask with
+`--replace` and say why, and the card leads with a field for the new
+value. The command
 waits (at most 10 minutes) and prints the stand-in to
 send in the secret's place (`fck_github_…`, as a bearer token unless they set
 it otherwise), which works only toward the hosts named. Pass `--no-wait` to
@@ -1308,11 +1312,18 @@ a key's of the same name (`fck_`). Each connection's skill says its
 addresses and quirks; the command is the same for all of them:
 
 ```
+fragment connection accounts google
 fragment connection call linear POST https://api.linear.app/graphql --query 'query { viewer { name } }'
-fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10
+fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10 --account Work
 fragment connection call hubspot POST https://api.hubapi.com/crm/v3/objects/contacts --body '{"properties": {"email": "ada@example.com"}}'
 fragment connection call dropbox POST https://content.dropboxapi.com/2/files/download --header 'Dropbox-API-Arg: {"path": "/plan.pdf"}' --out plan.pdf
 ```
+
+When an owner connects several accounts for one provider (such as Google),
+`fragment connection accounts <provider>` lists the accounts this agent may
+use (email, nickname, default, access, scopes — never tokens), and
+`--account <email|nickname|id>` (or `FRAGMENT_CONNECTION_ACCOUNT`) targets
+a specific account without falling back to the default on a miss.
 
 A refusal is one line of JSON on stderr, `{error, status, message, hint,
 body}`, and exit 1. `body` is what the service answered, as it came: read
@@ -1349,7 +1360,8 @@ fragment new <dir> [--template T]        fragment triggers <name>
 fragment new --list                      fragment pause|unpause <name> <op>
 fragment create <name> [--visibility V] [--template T [--title T]] [--show-tokens]
 fragment inbox <name> --payload JSON [--source S]   # the token from $FRAGMENT_INBOX_TOKEN, else stdin
-fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR]   # a connected service's API, as an agent
+fragment connection accounts <connection>   # list connected accounts this agent may use (multi-account providers)
+fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR] [--account SELECTOR]   # a connected service's API, as an agent
 fragment connection lends [--app <name>] [--provider <provider>]   # connected accounts lent to your private apps
 fragment connection lend <provider> <app> <key> [--account <id>]   # lend a connected account to an owned private app as {{<key>}}
 fragment connection unlend <provider> <app> <key>                  # revoke a connected-account lend from an app
@@ -1384,7 +1396,7 @@ fragment gardener set <brain> [--cadence off|hourly|daily|weekly] [--agent A] [-
 fragment gardener run <brain> [--force]  # trigger the brain's Gardener immediately ("Garden now")
 fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault list                      fragment vault rm <secret>
-fragment vault ask <secret> --why "…" [--to HOST] [--no-wait]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in
+fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused
 fragment vault wait <id>                 # wait for an ask created with --no-wait and print its stand-in
 fragment deploy <name> [--dir D] [--note N]
 fragment read <name> <path>              # one file at main, as a viewer may

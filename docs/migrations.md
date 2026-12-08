@@ -492,7 +492,11 @@ Its person reads it as done ("Upgraded.") and has their new agent. The `done`
 comes from an agent following a skill, so nothing irreversible follows
 it: staff check the import, then `retire` (the mover told to retire it
 and mark it moved, its day from then), `retry` (a new attempt into the
-same new agent, as after a held import), or `restart-old` (the old agent
+same new agent, as after a held import — its routine names the stage
+with `repair_routine_text`, telling the agent explicitly to re-read
+`import-agent-home` and run `fragment session import` first rather than
+relying on prior chat context, and stays so if that repair is held and
+retried again), or `restart-old` (the old agent
 runs again, the offer is open again). Until staff retire it, its old
 agent has no moved mark, so finite.computer does not redirect its person
 yet. Staff find them in `fragment operator moves --json`: `retiring`

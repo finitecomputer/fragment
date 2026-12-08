@@ -190,6 +190,13 @@ pub struct AskSecret {
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub hosts: Vec<String>,
+    /// A secret its person keeps already (its value refused, say): its
+    /// card leads with a masked field and Replace, which swaps the sealed
+    /// value and keeps the rest (FIN-1144). For a new name, no different.
+    /// Written only when true, so an ask without it reads as before.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub replace: bool,
 }
 
 /// Where an ask stands.
@@ -241,7 +248,8 @@ pub struct SecretAsk {
 }
 
 /// `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a
-/// new secret, or `allow: true` to share or widen a secret they already keep.
+/// new secret, `allow: true` to share or widen a secret they already keep,
+/// or `replace: true` with what they pasted to swap its value.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -259,6 +267,12 @@ pub struct AnswerAsk {
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub allow: bool,
+    /// True for Replace on a card for an existing secret (FIN-1144), with
+    /// `value`: swaps its sealed value and keeps its place, hosts and
+    /// grants, adds the asking agent and unions any asked hosts, as Allow.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub replace: bool,
 }
 
 /// `PUT /api/connections/{provider}/apps/{app}` (FIN-1101): lends one of
