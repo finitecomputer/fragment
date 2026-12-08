@@ -325,5 +325,7 @@ applied:
   never keep a copy synced by hand. A PR that adds a second copy says
   why, and files its removal in Linear.
 - **Transitional code carries a removal date:** code kept for older
-  releases, moves or rollbacks names the condition and the date for its
-  removal, in a comment beside it and in `docs/technical-debt-ledger.md`.
+  releases, moves or rollbacks is a retirement in
+  `docs/technical-debt-ledger.md`: its condition, and its `Retire by`
+  date, which lives there alone. A comment beside the code names the
+  entry; `cargo xtask check` warns once the date passes.
