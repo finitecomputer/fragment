@@ -283,10 +283,6 @@ pub struct FragmentEntry {
     /// titles an agent fragment so); empty when it has none.
     #[serde(default)]
     pub title: String,
-    /// When its chat was last said something in, in ms (none when nothing
-    /// was, or from a platform before it): a sweep reads the newest first.
-    #[serde(default, rename = "previewAt")]
-    pub preview_at: Option<i64>,
 }
 
 /// A fragment name's label: `todo` of `todo--k3x9` (decision 47).
@@ -1055,7 +1051,7 @@ mod tests {
     use super::*;
 
     fn listed(name: &str, kind: &str, owned: bool) -> FragmentEntry {
-        FragmentEntry { name: name.into(), role: "editor".into(), kind: kind.into(), owned, title: String::new(), preview_at: None }
+        FragmentEntry { name: name.into(), role: "editor".into(), kind: kind.into(), owned, title: String::new() }
     }
 
     /// Valid: the chat its owner owns labelled `<label>-chat`, whatever its

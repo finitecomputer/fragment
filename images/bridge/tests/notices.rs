@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use fragment_bridge::records;
-use support::fake::{person, Fake, World};
+use support::fake::{person, Chan, Fake, World};
 
 const WAIT: u64 = 8_000;
 
@@ -275,6 +275,112 @@ async fn a_chat_its_agent_left_is_read_by_no_later_sweep() {
     fake.until(WAIT, "the sweep after", |w| w.notices_opens == 3 && w.reads_of(&talk, "chat") == 3).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     fake.with(|w| assert_eq!(asked(w), after, "grove asked of by no later sweep: {:?}", &w.calls[w.calls.len().saturating_sub(20)..]));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133 review): a read owed to one agent's chat outlives
+/// another agent of the computer joining it. Method: juniper's read held
+/// (a writer its view never named, asked for slowly), and meanwhile a
+/// second message for juniper and rowan joined; juniper answers it.
+#[tokio::test]
+async fn a_join_keeps_the_read_another_agent_owes_the_chat() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper", "rowan"]).await;
+    let talk = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("notices-join-owed");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 3).await;
+    let people = |w: &World| w.calls.iter().filter(|c| c.ends_with(&format!("/f/{talk}/__people"))).count();
+    let before = fake.with(|w| {
+        w.people_delay_ms = 2_000;
+        people(w)
+    });
+    fake.say(&talk, &person("ivy"), json!({ "text": "hello from someone new" }));
+    fake.until(WAIT, "juniper's read held, asking who wrote", |w| people(w) > before).await;
+    let second = fake.say(&talk, &person("paul"), json!({ "text": "and again", "to": ["npub1juniper"] }));
+    fake.join(&talk, "rowan");
+    let turn = turn_of("juniper", &talk, seq(&second));
+    fake.until(WAIT, "juniper's answer to the second", |w| replies(w, &talk).iter().any(|r| r["turn"] == turn.as_str())).await;
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133 review): a chat its agent was removed from while the
+/// notices socket stays open (no sweep comes) is asked of once more at the
+/// next listing, where the bridge finds the agent gone (the engine lets
+/// its turns there go), and by no listing after. Method: listings every
+/// 500 ms; the agent removed from one of two chats, as the platform
+/// removes a member (its wake subscription dropped).
+#[tokio::test]
+async fn a_chat_its_agent_left_is_found_gone_at_the_next_listing() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    fake.chat("talk", &["juniper"]);
+    let grove = fake.chat("grove", &["juniper"]);
+    let dir = support::dir("notices-left-listing");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.list_every = Duration::from_millis(500);
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 3).await;
+    let asked = |w: &World| w.calls.iter().filter(|c| c.contains(&format!("/api/f/{grove}/"))).count();
+    let before = fake.with(|w| {
+        let f = w.fragments.get_mut(&grove).expect("a chat");
+        f.members.retain(|m| m.principal != "npub1juniper");
+        f.subscriptions.clear();
+        asked(w)
+    });
+    fake.until(WAIT, "grove asked of at a listing", |w| asked(w) > before).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let after = fake.with(|w| asked(w));
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    fake.with(|w| {
+        assert_eq!(asked(w), after, "grove asked of by no listing after");
+        assert_eq!(w.notices_opens, 1, "no sweep: one notices socket");
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133 review): a fragment with no chat the agent may post in
+/// is looked at again at each listing, so one that gains a chat is
+/// followed: its wake subscription made, its messages answered. Method:
+/// listings every 500 ms; a fragment of the agent's whose `chat` is made
+/// after the bridge first looked at it.
+#[tokio::test]
+async fn a_fragment_that_gains_a_chat_is_followed_at_the_next_listing() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let app = fake.chat("app", &["juniper"]);
+    fake.with(|w| {
+        w.fragments.get_mut(&app).expect("a fragment").channels.remove("chat");
+    });
+    let dir = support::dir("notices-gains-chat");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.list_every = Duration::from_millis(500);
+    let bridge = support::start(cfg, support::script());
+    let looked = format!("GET /api/f/{app}/channels");
+    fake.until(WAIT, "the fragment looked at", |w| w.calls.contains(&looked)).await;
+    fake.with(|w| {
+        w.fragments.get_mut(&app).expect("a fragment").channels.insert("chat".into(), Chan { post: Some("viewer".into()), ..Chan::default() });
+    });
+    fake.until(WAIT, "its wake subscription made", |w| !w.fragments[&app].subscriptions.is_empty()).await;
+    fake.say(&app, &person("paul"), json!({ "text": "hello in its new chat" }));
+    fake.until(WAIT, "its reply", |w| replies(w, &app).len() == 1).await;
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133 review): while an agent's listing fails, one listing is
+/// under way at a time, asked again on its backoff (0.5-1.5 s, then 1-3 s,
+/// then 2-6 s), however many listing times pass. Method: every listing
+/// failing, listings due every 200 ms; listings asked in 4 s counted.
+#[tokio::test]
+async fn a_failing_listing_is_one_at_a_time() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    fake.with(|w| w.fail_lists = 1_000);
+    let dir = support::dir("notices-listing-outage");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.list_every = Duration::from_millis(200);
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 1).await;
+    let before = fake.with(|w| listings(w));
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    let asked = fake.with(|w| listings(w)) - before;
+    assert!(asked <= 4, "{asked} listings asked in 4 s: one at a time, on its backoff");
     bridge.stop().await;
 }
 

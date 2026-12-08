@@ -32,13 +32,6 @@ pub const AGENTS_MAX: usize = 32;
 /// of agent its image carries (Hermes today; Claude Code and Codex in view).
 pub const RUNTIMES_MAX: usize = 4;
 
-/// Fragments one listing of an agent's takes (`GET /api/fragments` lists
-/// every membership of the agent, apps included), at most: each one new is
-/// read once, a task waiting on its notices from then on. Past it the
-/// newest are kept, and a notice still reaches any chat (driver.rs,
-/// `Router`).
-pub const LISTED_FRAGMENTS_MAX: usize = 2000;
-
 /// Reads of the chats an agent follows under way at once, across agents:
 /// a sweep (a start, a notices socket opened again) reads every one, own
 /// `tasks` first, then the newest, this many at a time.
@@ -434,8 +427,9 @@ pub const COMPUTER_EVERY_MS: u64 = 60 * 1000;
 
 /// The agent's fragments are listed again this often while awake, for a
 /// chat never seen (a new one is announced on its `tasks` channel, which is
-/// immediate). A listing that failed is asked again on the reconnect
-/// backoff, never left to this.
+/// immediate), one it left (read once more, its agent found gone) and one
+/// that gained a chat it may post in. A listing that failed is asked again
+/// on the reconnect backoff, never left to this (`BRIDGE_LIST_EVERY_MS`).
 pub const DISCOVER_EVERY_MS: u64 = 5 * 60 * 1000;
 
 /// SIGTERM means stop now (docs/computers.md): the bridge is gone within

@@ -71,11 +71,15 @@ sight, and the channel read from the engine's cursor. The notices socket
 bridge reads that chat; each time the socket opens (a start, or again
 after a deploy cut it), it reads every chat once, each agent's `tasks`
 first, then the latest, `SWEEP_READS_AT_ONCE` at a time. A `joined` on
-`tasks` names the chat to follow; an agent's fragments are listed at a
-start and every `DISCOVER_EVERY_MS`, for a chat never seen. Nothing caps
-the chats followed (`LISTED_FRAGMENTS_MAX` bounds a listing): one idle
-costs a subscription and a task that waits. A platform that refuses the
-socket has every chat read every `NOTICES_REFUSED_SWEEP_MS` instead
+`tasks` names the chat to follow, and makes every view of that chat
+stale before its next record. An agent's fragments are listed at a start
+and every `DISCOVER_EVERY_MS`, one listing at a time: a chat never seen
+is read, and one no longer listed is read once more, where the bridge
+finds its agent gone and lets its turns there go. A fragment with no
+chat the agent may post in is looked at again at each listing. Nothing
+caps the chats followed but the listing's own answer: one idle costs a
+subscription and a task that waits. A platform that refuses the socket
+has every chat read every `NOTICES_REFUSED_SWEEP_MS` instead
 (docs/technical-debt-ledger.md).
 
 ## Settings
