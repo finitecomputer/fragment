@@ -73,14 +73,16 @@ service with `fragment connection call <name>`; its catalog row is
 `deploy/providers/<name>.jsonc`, which a deployment names and never
 copies (that folder's README says how one is added).
 
-And seven are integrations Paul retains:
+And nine are integrations Paul retains:
 
 | Skill | Its prerequisites |
 |---|---|
 | cocod-finite | Cashu wallet / Lightning payments; initialized wallet required |
 | nostr-agent-interface-cli-finite | Nostr CLI and schema discovery; signing material required for writes |
 | x-api-finite | Read-only app-bearer X API helper; operator key required |
-| deep-web-research-finite | Firecrawl v2 Alexandria, `/map`, `/batch/scrape`, structured JSON and prompt-injection checks; operator key required |
+| official-records-finite | Firecrawl v2 Alexandria official records (OFAC/OpenSanctions, SEC/13F, FRED/Tiingo, FDA/ClinicalTrials, USPTO, CourtListener, eCFR, wider public catalog); operator key required |
+| people-and-companies-finite | Firecrawl v2 Alexandria people, contacts, LinkedIn, and company enrichment with per-record cost estimation and privacy guardrails; operator key required |
+| deep-web-research-finite | Firecrawl v2 `/map`, metered parallel `/scrape`, structured JSON, and prompt-injection checks; operator key required |
 | music-generation-finite | Direct ElevenLabs/FAL music execution; operator key required |
 | trading-agent-finite | Multi-source market analysis and charts; public reads are keyless |
 | polymarket-finite | Deterministic public-data helper; no trading or key required |
