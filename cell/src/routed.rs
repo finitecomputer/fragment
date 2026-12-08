@@ -65,12 +65,23 @@ pub struct Signed {
     /// before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mandate: Option<String>,
+    /// A fragment's site session's: the life it was signed in to (its
+    /// npub, registry/calls.rs `LiveSession::life`). The fragment takes it
+    /// only as its own life's (`fragment_core::site_signin::its_life`): a
+    /// name made again since knows no one. None for every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<String>,
 }
 
 impl Signed {
     /// Who signed, acting as themselves.
     pub fn new(identity: Identity, key: Option<String>) -> Signed {
-        Signed { identity, key, acting_for: None, mandated: false, mandate: None }
+        Signed { identity, key, acting_for: None, mandated: false, mandate: None, life: None }
+    }
+
+    /// Who a fragment's site session names, signed in to the life it names.
+    pub fn of_site(live: calls::LiveSession) -> Signed {
+        Signed { life: live.life, ..Signed::new(live.identity, None) }
     }
 
     /// Whom an agent's request acts for when that is not its owner, proven
@@ -122,8 +133,8 @@ impl Credential {
                 let identity = crate::ask_registry(env, &calls::Resolve { key: key.clone() }).await?;
                 Ok(Some(Signed::new(identity, Some(key))))
             }
-            Credential::Session(token) => Ok(site_session(env, token, fragment, false).await?.map(|live| Signed::new(live.identity, None))),
-            Credential::Frame(token) => Ok(site_session(env, token, fragment, true).await?.map(|live| Signed::new(live.identity, None))),
+            Credential::Session(token) => Ok(site_session(env, token, fragment, false).await?.map(Signed::of_site)),
+            Credential::Frame(token) => Ok(site_session(env, token, fragment, true).await?.map(Signed::of_site)),
         }
     }
 }

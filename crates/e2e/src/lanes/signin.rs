@@ -17,6 +17,7 @@ use fragment_proto::{limits, ErrorCode};
 use serde_json::{json, Value};
 
 use super::app::ship;
+use super::isolation::as_browser;
 use crate::api::{url_enc, Api, Call, Reply, Socket};
 use crate::{Suite, SIGNINS_PENDING_MAX};
 
@@ -158,8 +159,47 @@ fn yes_to_a_name_made_again(s: &mut Suite, api: &Api) -> Result<()> {
     let again = with_session(api, "GET", &at, &visitor)?;
     s.ok(
         "a yes on a page asked before its name was deleted and made again by someone else is refused (409), and asked again they see the page again, nothing kept",
-        page.status == 200 && page.text.contains("Continue as") && life.parse::<u64>().is_ok() && deleted.status == 200 && remade.status == 200 && yes.status == 409 && again.status == 200 && again.text.contains("Continue as"),
+        page.status == 200 && page.text.contains("Continue as") && npub::is_identity(&life) && deleted.status == 200 && remade.status == 200 && yes.status == 409 && again.status == 200 && again.text.contains("Continue as"),
         format!("page {} life {life:?} deleted {} remade {} yes {yes} again {}", page.status, deleted.status, remade.status, again.status),
+    );
+    Ok(())
+}
+
+/// A name deleted and made again is another life, its npub another: a
+/// browser's site session, frame session and yes on the old one carry
+/// nothing over, even for someone the new one lets in (docs/MODEL.md,
+/// "Which life of a name a thing is").
+fn a_name_made_again_inherits_nothing(s: &mut Suite, api: &Api) -> Result<()> {
+    let (owner, owner_session) = super::templates::person(api)?;
+    let (_, visitor) = super::templates::person(api)?;
+    let (stranger, _) = super::templates::person(api)?;
+    let name = api.qualified(&owner, &s.name("madeagain"))?;
+    let members = json!({ "visibility": "members" });
+    let made = api.create(&owner, &name)?;
+    anyhow::ensure!(made.status == 200, "making {name}: {made}");
+    api.signed(&owner, "PUT", &format!("/api/f/{name}/visibility"), Some(&members))?;
+    let framed = |cookie: &str| as_browser(api, "GET", api.site_url(&name, ""), "iframe", "cross-site", cookie).map(|r| r.status);
+    let site = |cookie: &str| api.page(&name, "", Some(&format!("fragment_site={cookie}"))).map(|r| r.status);
+    let old_site = site_cookie(api, &owner_session, &name)?;
+    let mint = as_browser(api, "GET", format!("{}/auth/frame?name={name}&return=/", api.base), "iframe", "same-origin", &format!("fragment_session={owner_session}"))?;
+    let redeemed = as_browser(api, "GET", mint.header("location"), "iframe", "cross-site", "")?;
+    let old_frame = redeemed.cookies().into_iter().find_map(|c| c.strip_prefix("fragment_frame=").map(str::to_string)).context("a frame cookie")?;
+    let yes = consent(api, &visitor, &name, &api.base)?;
+    let at = format!("/auth/fragment?name={name}&return=/");
+    let remembered = with_session(api, "GET", &at, &visitor)?;
+    let before = (site(&old_site)?, framed(&format!("fragment_frame={old_frame}"))?, remembered.status, site("")?);
+    let deleted = api.signed(&owner, "DELETE", &format!("/api/f/{name}"), None)?;
+    let remade = api.create(&stranger, &name)?;
+    api.signed(&stranger, "PUT", &format!("/api/f/{name}/visibility"), Some(&members))?;
+    api.share(&name, &owner.pubkey_hex(), "viewer")?;
+    let asked = with_session(api, "GET", &at, &visitor)?;
+    let after = (site(&old_site)?, framed(&format!("fragment_frame={old_frame}"))?, asked.status, site(&site_cookie(api, &owner_session, &name)?)?);
+    s.ok(
+        "a name deleted and made again by someone else inherits nothing of its old life: the old owner's site and frame cookies read as no one (401) though the new one lets them in, and a visitor's yes is asked again",
+        before.0 != 401 && before.1 != 401 && matches!(yes.status, 302 | 303) && before.2 == 302 && before.3 == 401
+            && deleted.status == 200 && remade.status == 200
+            && after.0 == 401 && after.1 == 401 && after.2 == 200 && asked.text.contains("Continue as") && after.3 != 401 && after.3 != 403,
+        format!("before {before:?} yes {} deleted {} remade {} after {after:?}", yes.status, deleted.status, remade.status),
     );
     Ok(())
 }
@@ -1234,6 +1274,7 @@ pub fn signin(s: &mut Suite, api: &Api) -> Result<()> {
     }
     browser_logout(s, api)?;
     yes_to_a_name_made_again(s, api)?;
+    a_name_made_again_inherits_nothing(s, api)?;
 
     // sign-in's rows: bounded, and swept on the registry's alarm, never on a request
     // (paul is not in f: he says yes to it once, and its redemptions follow)
