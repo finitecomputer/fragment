@@ -503,7 +503,9 @@ own work. An idle server, an idle runtime and its desktop never do
   until the save is over, so one look at each slice's ends sees it. It
   is believed until the end the platform wrote in it, at most
   `SAVING_AHEAD_MAX_MS` (30 minutes) ahead, its one expiry: a marker the
-  platform failed to remove says nothing past it (FIN-1176). A hold stays
+  platform failed to remove says nothing past it (FIN-1176). Until no
+  platform that only touches the marker can run, it is also believed for
+  15 minutes from its mtime (the debt ledger). A hold stays
   as it was through a save, so a long one never ends it while work runs.
   Disk writes are no measure: idle
   write-back alone passes any useful floor. The measurements behind the

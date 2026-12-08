@@ -339,9 +339,10 @@ pub const HOLD_POLL_MS: u64 = 100;
 /// write. The marker is a line of digits: at most this long.
 pub const SAVING_AHEAD_MAX_MS: u64 = 30 * 60 * 1000;
 pub const SAVING_MARKER_MAX_BYTES: usize = 32;
-/// An empty marker, as a platform from before the end was written leaves
-/// it (FIN-1134's `touch`), is believed this long from its mtime: that
-/// platform's save's bound (the debt ledger).
+/// A platform from before the end was written only touches the marker
+/// (FIN-1134's `touch`, which keeps what the file held), so a marker is
+/// believed this long from its mtime too: that platform's save's bound
+/// (the debt ledger).
 pub const SAVING_MARKER_MAX_AGE_MS: u64 = 15 * 60 * 1000;
 /// An answer to the hold (what the save may leave out) is at most this
 /// long: the platform reads it whole, and refuses a longer one.

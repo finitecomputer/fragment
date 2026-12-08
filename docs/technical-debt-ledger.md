@@ -171,25 +171,28 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   provider and tells the provider a switch (Core 1.0's `prompt=login`),
   proven on preview as the self-host rule asks of a cell change.
 
-## The bridge believes an empty save marker by its mtime
+## The bridge believes a save marker by its mtime too
 
 - **Shortcut:** the platform writes its save's end into
   `/run/computer/saving` (FIN-1176), and the bridge believes the marker
-  until then. An empty marker is believed for `SAVING_MARKER_MAX_AGE_MS`
-  (15 minutes) from its mtime instead (images/bridge load.rs
-  `save_marked`), as every marker was before.
+  until then. It also believes any marker for `SAVING_MARKER_MAX_AGE_MS`
+  (15 minutes) from its mtime (images/bridge load.rs `save_marked`), as
+  it believed every marker before.
 - **Why:** a cell from before FIN-1176 (FIN-1134's, #1773) only touches
-  the file. Images and cells ship apart: an image is pinned per computer,
-  and a cell rolled back keeps the newer image on the computers already
-  running it. Without this, those computers' work backups would count as
-  their agents' work again, and each save would ask for the next
-  (FIN-1134).
-- **Risk:** none beyond the release before's: an empty marker is
-  believed for that release's bound, as it always was.
+  the file, which keeps what it held: empty, or after a rollback an end a
+  newer cell left there, long past. Images and cells ship apart: an image
+  is pinned per computer, and a cell rolled back keeps the newer image on
+  the computers already running it. Without this, those computers' work
+  backups would count as their agents' work again, and each save would
+  ask for the next (FIN-1134).
+- **Risk:** none beyond the release before's: a marker is believed for
+  that release's bound at most, as it always was. A cell that writes the
+  end writes it 15 minutes past its touch, so its end and this bound
+  coincide.
 - **Delete when:** production's cell writes the end, and so does the
   release its rollback would go to (one production deploy after the
-  first that writes it), by 2027-01-31. Then `save_marked`'s empty case
-  is no save, and `SAVING_MARKER_MAX_AGE_MS` goes.
+  first that writes it), by 2027-01-31. Then `save_marked` believes the
+  end alone, and `SAVING_MARKER_MAX_AGE_MS` goes.
 
 ## A computer's lifecycle reads its old flags
 
