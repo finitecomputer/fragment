@@ -1320,7 +1320,7 @@ fn disk_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
 /// skipped off the stub and the fakes.
 const BOUND_CHECKS: [&str; 8] = [
     "a start that waits for its guest, as one from a snapshot does, is up once its guest reads its view",
-    "one whose guest never reads it came up dead: the same wake starts it again from its save (#362)",
+    "one whose guest never reads it came up dead: its wake answers starting, and its alarm starts it again from its save (#362)",
     "a sleep whose backups never answer (a sick container's) fails at their bound, and keeps its container, saying why",
     "its backups answering again, its owner's sleep saves it, and it sleeps",
     "a sleep whose snapshot takes 45 s (a big disk's first, which 30 s cut) waits for it and keeps it, its container gone",
@@ -1352,8 +1352,9 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
         asleep["phase"] == "asleep" && check.status == 200 && r.body["phase"] == "awake" && r.body["generation"].as_u64() == Some(g + 1) && r.body["restored"]["from"] == "backup" && r.body["restored"]["save"] == save["id"],
         format!("{check} / {r}"),
     );
-    // its guest frozen as it starts: never heard, the start is dead, and the
-    // same wake starts the image and the save again, nothing gone back
+    // its guest frozen as it starts: never heard, the start is dead, and its
+    // wake answers starting; its alarm starts the image and the save again
+    // (FIN-1176: a wake waits for its own start alone), nothing gone back
     std::thread::sleep(QUEUE_DRAIN);
     let slept = api.signed(c.owner, "POST", &path("/sleep"), Some(&json!({})))?;
     let save = newest_save(api, c.id);
@@ -1362,25 +1363,32 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     let t0 = std::time::Instant::now();
     let woke = api.signed(c.owner, "POST", &path("/wake"), Some(&json!({})))?;
     let took = t0.elapsed();
-    let restored = &woke.body["restored"];
+    let mut up = Value::Null;
+    let came = s.eventually(WAKE, || {
+        up = api.signed(c.owner, "GET", &path(""), None).map(|r| r.body).unwrap_or(Value::Null);
+        up["phase"] == "awake" || up["phase"] == "wont_wake"
+    });
+    let restored = &up["restored"];
     s.ok(
         BOUND_CHECKS[1],
         slept.body["phase"] == "asleep"
             && check.status == 200
-            && woke.body["phase"] == "awake"
-            && woke.body["generation"].as_u64() == Some(g + 3)
+            && woke.body["phase"] == "starting"
+            && came
+            && up["phase"] == "awake"
+            && up["generation"].as_u64() == Some(g + 3)
             && restored["generation"].as_u64() == Some(g + 3)
             && restored["from"] == "backup"
             && restored["save"] == save["id"]
             && restored["rollback"] == false
-            && notice(&woke.body, "wont_wake").is_null()
+            && notice(&up, "wont_wake").is_null()
             && took >= wait,
-        format!("woken in {took:.1?}; {woke}"),
+        format!("answered in {took:.1?}: {woke}; then {up}"),
     );
     // a sick container's backups: they never answer, and its owner's sleep
     // fails at their bound (the lever's), awake, its container kept
     std::thread::sleep(QUEUE_DRAIN);
-    let generation = woke.body["generation"].clone();
+    let generation = up["generation"].clone();
     let before = newest_save(api, c.id);
     let bound = Duration::from_secs(5);
     let hang = lever_with(api, c.id, json!({ "op": "hang-backups", "ms": bound.as_millis() as u64 }))?;
@@ -4577,7 +4585,14 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         let named = |s: &Suite| s.engine_containers().ok().and_then(|l| l.into_iter().find(|c| c["name"] == name.as_str())).unwrap_or(Value::Null);
         // kept through the start: a node that reaped it would leave nothing
         let stale = named(s);
+        // its view once up: a start the stale container held up is made
+        // again by its alarm, the wake answering starting (FIN-1176)
         let woke = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})))?;
+        let mut up = woke.body.clone();
+        s.eventually(WAKE, || {
+            up = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+            up["phase"] == "awake"
+        });
         let read = said(s, &api, 2, "read notes/newest.txt")?;
         let now = named(s);
         s.ok(
@@ -4586,14 +4601,15 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
                 && slept
                 && started.is_ok()
                 && stale["labels"]["fragment-e2e"] == "stale"
-                && woke.body["phase"] == "awake"
-                && woke.body["restored"]["after"] == "sleep"
-                && woke.body["restored"]["save"] == saved
+                && woke.status == 200
+                && up["phase"] == "awake"
+                && up["restored"]["after"] == "sleep"
+                && up["restored"]["save"] == saved
                 && now["startedAtMs"].is_number()
                 && now["startedAtMs"] != stale["startedAtMs"]
                 && now["labels"]["fragment-e2e"].is_null()
                 && read == "read notes/newest.txt: the newest",
-            json!({ "wrote": wrote, "saved": saved, "started": started.as_ref().map_err(|e| format!("{e:#}")).err(), "stale": stale, "woke": woke.body, "now": now, "read": read }),
+            json!({ "wrote": wrote, "saved": saved, "started": started.as_ref().map_err(|e| format!("{e:#}")).err(), "stale": stale, "woke": woke.body, "up": up, "now": now, "read": read }),
         );
         api
     };
@@ -4654,7 +4670,7 @@ const ROOM_CHECKS: [&str; 6] = [
     "the save set aside is kept through the saves after it, its view says so, and its owner's export copies it beside the newest save, each record as stored",
     "with no save before it, a save that does not fit is a strike as before: it won't wake, nothing set aside, never started with nothing",
     "its owner's wake makes that one start and answers starting: the start from the save before is its alarm's, never the wake's to wait for",
-    "the node crashed as its wake falls back, it still comes up from the save before once the node is back: that save set aside, no strike kept",
+    "the node crashed as its wake falls back (its start from the bad save failed, its isolate gone before it said so): the node back, its alarm takes it over and comes up from the save before, that save set aside, no strike",
 ];
 
 /// A save that no longer fits its computer's disk (Paul, 2026-11-20:
@@ -4668,8 +4684,9 @@ const ROOM_CHECKS: [&str; 6] = [
 /// this, each such start was a strike, and it ended `wont_wake`.
 /// The wake that finds the bad save makes that one start and answers
 /// `starting`: the start from the save before is its alarm's (FIN-1176),
-/// so a request waits for one start at most, and still does across a
-/// crash of the node as it falls back.
+/// so a request waits for one start at most; and a crash of the node as
+/// it falls back loses nothing, its alarm making that start once the node
+/// is back.
 pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("computer-room", &[crate::Need::Computers, crate::Need::Levers]) {
         return Ok(());
@@ -4754,10 +4771,12 @@ pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "view": gave_up, "saves": kept["saves"], "restored": kept["restored"] }),
     );
     let _ = lever_with(api, &lone, json!({ "op": "fail-restore", "save": 0 }));
-    // the node crashes as a wake falls back, the alarm's start from the
-    // save before under way or not yet made: that start is stored with
-    // its alarm, so the node back makes it (or takes over the one cut
-    // short, as any start a crash cut), and it comes up from that save
+    // the node crashes as a wake falls back: its start from the bad save
+    // failed and stored so (`destroying`), and its isolate goes before it
+    // says so (the lever's stall-failing-start holds it in that gap). What
+    // the fallback needs is stored: the node back, its alarm (the lever's
+    // alarm-in) takes it over, finds that save set aside, and makes the
+    // start from the save before, an alarm's as every fallback is
     if s.hosted() {
         s.skip(ROOM_CHECKS[5], "it crashes the node");
         return Ok(());
@@ -4766,7 +4785,15 @@ pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
     let (cut, ok) = computer_saved(s, api, &other, 2)?;
     let saves = lever(api, &cut, "saves")?.body["saves"].clone();
     let failing = lever_with(api, &cut, json!({ "op": "fail-restore", "save": saves[0]["number"] }))?;
-    let woke = api.signed(&other, "POST", &format!("/api/computers/{cut}/wake"), Some(&json!({})))?;
+    let stall = lever_with(api, &cut, json!({ "op": "stall-failing-start", "ms": 600_000 }))?;
+    // its wake waits on the stall: given up on here, as a page's would be
+    let _ = api.impatient(Duration::from_secs(20)).signed(&other, "POST", &format!("/api/computers/{cut}/wake"), Some(&json!({})));
+    let mut held = Value::Null;
+    let gap = s.eventually(Duration::from_secs(60), || {
+        held = saves_of(api, &cut);
+        held["phase"]["phase"] == "starting" && held["phase"]["destroying"] == true
+    });
+    let soon = lever_with(api, &cut, json!({ "op": "alarm-in", "ms": 5_000 }))?;
     s.crash()?;
     let fresh = s.start(false)?;
     let mut v = Value::Null;
@@ -4779,15 +4806,16 @@ pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
         ROOM_CHECKS[5],
         ok && saves[0]["number"] == 2
             && failing.status == 200
-            && woke.status == 200
-            && woke.body["phase"] == "starting"
+            && stall.status == 200
+            && gap
+            && soon.status == 200
             && up
             && v["phase"] == "awake"
             && v["restored"]["save"] == saves[1]["id"]
             && v["restored"]["rollback"] == true
             && kept["aside"][0]["id"] == saves[0]["id"]
             && kept["failures"] == 0,
-        json!({ "woke": woke.body, "view": v, "saves": kept["saves"], "aside": kept["aside"], "failures": kept["failures"] }),
+        json!({ "held": held, "view": v, "saves": kept["saves"], "aside": kept["aside"], "failures": kept["failures"] }),
     );
     let _ = lever_with(&fresh, &cut, json!({ "op": "fail-restore", "save": 0 }));
     Ok(())
