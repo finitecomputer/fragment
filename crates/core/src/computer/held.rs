@@ -23,6 +23,20 @@ const _: () = assert!(LEFT_OUT_MAX * 2 <= HELD_ANSWER_MAX_BYTES, "the answer's b
 /// names (`glance::why` keeps them).
 pub const SAVED_DIRS: [&str; 2] = ["/data", "/data/work"];
 
+/// The hold's touch (docs/computers.md, "The hold"), run in the guest
+/// through `sh -c`: it clears the last answer, touches `hold`, and writes
+/// `saving`: its save's end, `until_ms` (ms since the Unix epoch, real
+/// time), as one decimal line. The guest takes the computer's CPU and
+/// network for the save's own until then, or until the platform removes
+/// the file, whichever is first: the end it carries is its one expiry. A
+/// newer hold's touch replaces it whole. Written after `hold`, so a guest
+/// reading it as it is written is held already. A bridge that reads only
+/// its mtime (an image from before the end was written) finds it fresh.
+pub fn hold_mark(until_ms: i64) -> String {
+    assert!(until_ms > 0, "a save's end is a time");
+    format!("rm -f /run/computer/held /run/computer/unheld && mkdir -p /run/computer /data/work && touch /run/computer/hold && printf '%s\\n' {until_ms} > /run/computer/saving")
+}
+
 /// What a guest's answer to the hold (`/run/computer/held`, docs/computers.md)
 /// names as left out of its save: one gitignore pattern a line, relative to
 /// `/data`, of letters, digits and `._-/*?[]` (empty lines skipped). These
@@ -86,6 +100,35 @@ mod tests {
         let named: Vec<String> = ["/hermes/state.db", "/work/*/home/.cache/pip/", "/work/*/browser-profile/**/Code?Cache/", "/work/", "/work/**/x", "/workshop/a", "/hermes/.cache/uv/"].iter().map(|s| s.to_string()).collect();
         assert_eq!(work_left_out(&named), ["/*/home/.cache/pip/", "/*/browser-profile/**/Code?Cache/"]);
         assert!(work_left_out(&[]).is_empty());
+    }
+
+    /// Goal (FIN-1176): the hold's touch, run by `sh` with its paths moved
+    /// under a scratch root, clears the last answer, touches `hold`, and
+    /// leaves `saving` holding its save's end alone, one decimal line (what
+    /// the bridge reads: images/bridge load.rs). Replay: a newer hold's
+    /// touch replaces the end whole, never appends to it. Invalid: a hold
+    /// with no end is refused.
+    #[test]
+    fn a_hold_marks_its_saves_end() {
+        let root = std::env::temp_dir().join(format!("hold-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (run, work) = (root.join("run"), root.join("work"));
+        std::fs::create_dir_all(&run).unwrap();
+        let mark = |until: i64| {
+            let script = hold_mark(until).replace("/run/computer", run.to_str().unwrap()).replace("/data/work", work.to_str().unwrap());
+            assert!(std::process::Command::new("sh").arg("-c").arg(&script).status().unwrap().success(), "{script}");
+        };
+        std::fs::write(run.join("held"), "an answer to the hold before").unwrap();
+        std::fs::write(run.join("unheld"), "its word").unwrap();
+        mark(1_765_000_000_000);
+        assert_eq!(std::fs::read_to_string(run.join("saving")).unwrap(), "1765000000000\n");
+        assert!(run.join("hold").exists() && work.is_dir());
+        assert!(!run.join("held").exists() && !run.join("unheld").exists(), "only an answer to this hold counts");
+        mark(1_765_000_900_000);
+        assert_eq!(std::fs::read_to_string(run.join("saving")).unwrap(), "1765000900000\n", "a newer hold's end, alone");
+        assert!(std::panic::catch_unwind(|| hold_mark(0)).is_err(), "no end");
+        assert!(std::panic::catch_unwind(|| hold_mark(-1)).is_err(), "no end");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Valid and invalid answers to the hold: the patterns a guest names

@@ -58,9 +58,6 @@ impl Lifecycle {
         self.phase = Phase::Sleeping { generation, since_ms: now_ms, owner, restarting, owes_start };
         self.saving = Some(Saving::Hold { since_ms: now_ms });
         self.save_due_ms = None;
-        self.unmark_owed = false;
-        self.unmark_due_ms = None;
-        self.unmark_failures = 0;
         self.busy_since_ms = None;
         self.save_asked_ms = now_ms;
         step.actions.push(Action::Sleep { generation });
@@ -95,19 +92,8 @@ impl Lifecycle {
             if self.keepalives == 0 {
                 self.save_due_ms = Some(now_ms + SAVE_SETTLE_MS);
             }
-            self.unmark(generation, now_ms, step);
+            step.actions.push(Action::Unhold { generation });
         }
-    }
-
-    /// Asks the DO to run final save cleanup (`SAVE_UNMARK`, removing
-    /// `/run/computer/saving` and hold markers) and persists `unmark_owed`
-    /// until `Event::Unmarked` confirms it landed (FIN-1134). If it fails
-    /// transiently, `Event::UnmarkFailed` arms a backed-off alarm retry; if
-    /// the isolate restarts before it finishes, `adopt()` recovers it.
-    pub(super) fn unmark(&mut self, generation: u64, _now_ms: i64, step: &mut Step) {
-        assert!(self.saving.is_none(), "final unmark runs only when no save is under way");
-        self.unmark_owed = true;
-        step.actions.push(Action::Unhold { generation });
     }
 
     /// Begins a save while it stays awake: its hold first.
@@ -115,9 +101,6 @@ impl Lifecycle {
         assert!(matches!(self.phase, Phase::Awake { .. }) && self.saving.is_none(), "an awake save begins with none under way");
         self.saving = Some(Saving::Hold { since_ms: now_ms });
         self.save_due_ms = None;
-        self.unmark_owed = false;
-        self.unmark_due_ms = None;
-        self.unmark_failures = 0;
         self.save_asked_ms = now_ms;
         step.actions.push(Action::Hold { generation });
     }
@@ -425,8 +408,7 @@ mod tests {
             if let Some(Action::Hold { generation }) = s.actions.last().cloned() {
                 asked.push(at);
                 let (_, _, seq) = save_asked(&l.apply(Event::Held { generation, held: true }, at + 100));
-                l.apply(Event::Saved { generation, seq }, at + 200);
-                alarm = l.apply(Event::Unmarked { generation }, at + 200).alarm_ms;
+                alarm = l.apply(Event::Saved { generation, seq }, at + 200).alarm_ms;
             }
         }
         asked
@@ -670,74 +652,37 @@ mod tests {
         assert!(s.actions.is_empty() && matches!(l.phase, Phase::Sleeping { .. }), "{s:?}");
     }
 
-    /// Goal (FIN-1134): if final cleanup (`SAVE_UNMARK`) fails or the DO
-    /// restarts after `Event::HomeSaved` + `Event::Saved`, the lifecycle
-    /// retries `Action::Unhold` on the alarm without starting another save
-    /// until `Event::Unmarked` lands, and yields cleanly if a newer save
-    /// starts meanwhile so the newer save's `/run/computer/saving` is never
-    /// cleared by a stale cleanup.
+    /// Goal (FIN-1176): a save's end asks its let-go once, and owes nothing
+    /// after it: the marker that let-go removes carries its own end, so one
+    /// that failed is over then, never retried. Restart: a lifecycle the
+    /// release before stored with a let-go owed and its retry due (FIN-1134)
+    /// reads as nothing owed, is written back without them, and its alarm at
+    /// that due asks no let-go and no save. Rollback: what it writes lacks
+    /// them, as that release's own did with nothing owed (each defaulted).
     #[test]
-    fn failed_final_unmark_retries_without_resaving_and_yields_to_newer_save() {
+    fn a_saves_end_lets_go_once_and_owes_nothing() {
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
         l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
         l.apply(Event::Closed { socket: Socket::Keepalive }, T + 10_000);
-        let save_at = T + 10_000 + SAVE_SETTLE_MS;
-        assert_eq!(l.apply(Event::Alarm, save_at).actions.last(), Some(&Action::Hold { generation: g }));
-        let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, save_at + 500));
-        // Home finishes: unhold releases `hold` only, leaving `/run/computer/saving` up.
-        let s = l.apply(Event::HomeSaved { generation: g, seq }, save_at + 2_000);
-        assert_eq!(s.actions, vec![Action::Unhold { generation: g }]);
-        assert!(!l.unmark_owed() && l.unmark_due_ms().is_none(), "save still in progress; final cleanup not owed yet");
-        // Work finishes: `Saved` asks for final unmark and persists `unmark_owed`.
-        let saved_at = save_at + 5_000;
-        let s = l.apply(Event::Saved { generation: g, seq }, saved_at);
-        assert_eq!(s.actions, vec![Action::Unhold { generation: g }]);
-        assert!(l.unmark_owed() && l.unmark_due_ms().is_none());
-        // Simulate first cleanup failing (`Event::UnmarkFailed`) AND DO restart before retry.
-        let s = l.apply(Event::UnmarkFailed { generation: g }, saved_at + 100);
-        let retry_at = saved_at + 100 + UNMARK_RETRY_MS;
-        assert_eq!(l.unmark_due_ms(), Some(retry_at));
-        assert_eq!(s.alarm_ms, Some(retry_at));
-        let mut l = Lifecycle::read(&serde_json::to_string(&l).unwrap()).unwrap().0;
-        assert!(l.unmark_owed() && l.unmark_due_ms() == Some(retry_at));
-        // Alarm fires at `retry_at`: retries `Unhold` without starting another save (`Action::Hold`).
-        let s = l.apply(Event::Alarm, retry_at);
-        assert!(s.actions.contains(&Action::Unhold { generation: g }) && !s.actions.iter().any(|a| matches!(a, Action::Hold { .. })), "retries cleanup only, no Hold/Save: {s:?}");
-        // Even before `Event::UnmarkFailed` lands, a fallback `unmark_due_ms`
-        // stays armed so a failed `alarm_at()` or mid-exec crash cannot strand cleanup.
-        assert_eq!(l.unmark_due_ms(), Some(retry_at + UNMARK_RETRY_MS));
-        assert!(l.unmark_owed());
-        // A second transient failure backs off (2 * UNMARK_RETRY_MS).
-        let s = l.apply(Event::UnmarkFailed { generation: g }, retry_at + 100);
-        assert_eq!(l.unmark_due_ms(), Some(retry_at + 100 + 2 * UNMARK_RETRY_MS));
-        assert_eq!(s.alarm_ms, Some(retry_at + 100 + 2 * UNMARK_RETRY_MS));
-        // Cleanup succeeds: `Event::Unmarked` clears `unmark_owed` and `unmark_due_ms`.
-        let s = l.apply(Event::Unmarked { generation: g }, retry_at + 2 * UNMARK_RETRY_MS + 200);
-        assert!(s.actions.is_empty() && !l.unmark_owed() && l.unmark_due_ms().is_none());
-        assert!(s.alarm_ms.is_some_and(|at| at > retry_at + 2 * UNMARK_RETRY_MS + 200), "back to normal meter/idle alarm");
-
-        // Overlapping newer save while cleanup is still pending:
-        let mut l = Lifecycle::new();
-        let g = started(&mut l, T);
-        l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
-        l.apply(Event::Closed { socket: Socket::Keepalive }, T + 10_000);
-        let save1_at = T + 10_000 + SAVE_SETTLE_MS;
-        l.apply(Event::Alarm, save1_at);
-        let (_, _, seq1) = save_asked(&l.apply(Event::Held { generation: g, held: true }, save1_at + 500));
-        l.apply(Event::HomeSaved { generation: g, seq: seq1 }, save1_at + 2_000);
-        // Save 1 finishes, first unmark fails -> `unmark_owed` and `unmark_due_ms` pending.
-        l.apply(Event::Saved { generation: g, seq: seq1 }, save1_at + 5_000);
-        l.apply(Event::UnmarkFailed { generation: g }, save1_at + 5_100);
-        assert!(l.unmark_owed() && l.unmark_due_ms().is_some());
-        // Before cleanup succeeds, owner asks for a sleep (overlapping newer save/hold).
-        let s = l.apply(Event::Sleep, save1_at + 6_000);
-        assert_eq!(s.actions, vec![Action::Sleep { generation: g }]);
-        assert!(!l.unmark_owed() && l.unmark_due_ms().is_none(), "newer save owns /run/computer/saving");
-        assert!(!l.lets_go(g), "stale unhold from save 1 cannot touch newer save's marker");
-        // Late `Unmarked` / `UnmarkFailed` from save 1 are ignored while save 2 holds.
-        assert!(l.apply(Event::Unmarked { generation: g }, save1_at + 6_100).actions.is_empty());
-        assert!(l.apply(Event::UnmarkFailed { generation: g }, save1_at + 6_200).actions.is_empty());
-        assert!(!l.unmark_owed() && l.unmark_due_ms().is_none() && !l.lets_go(g));
+        let at = T + 10_000 + SAVE_SETTLE_MS;
+        assert_eq!(l.apply(Event::Alarm, at).actions.last(), Some(&Action::Hold { generation: g }));
+        let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, at + 500));
+        assert_eq!(l.apply(Event::HomeSaved { generation: g, seq }, at + 2_000).actions, vec![Action::Unhold { generation: g }], "the claim let go past its home");
+        let s = l.apply(Event::Saved { generation: g, seq }, at + 5_000);
+        assert_eq!(s.actions, vec![Action::Unhold { generation: g }], "its end's one let-go");
+        let mut row = serde_json::to_value(&l).unwrap();
+        assert!(row.as_object().unwrap().keys().all(|k| !k.starts_with("unmark")), "{row}");
+        // as the release before kept one whose let-go failed twice
+        row["unmark_owed"] = json!(true);
+        row["unmark_due_ms"] = json!(at + 15_000);
+        row["unmark_failures"] = json!(2);
+        let (mut read, legacy) = Lifecycle::read(&row.to_string()).unwrap();
+        assert!(!legacy);
+        assert_eq!(read, l, "read as nothing owed");
+        assert!(!serde_json::to_string(&read).unwrap().contains("unmark"), "never written again");
+        let s = read.apply(Event::Alarm, at + 15_000);
+        assert!(s.actions.iter().all(|a| matches!(a, Action::Meter { .. })), "its old retry's due asks no let-go and no save: {s:?}");
+        assert!(s.alarm_ms > Some(at + 15_000), "{s:?}");
     }
 }
