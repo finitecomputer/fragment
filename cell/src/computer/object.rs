@@ -85,8 +85,9 @@ const EXIT_WAIT_MS: i64 = 5_000;
 /// A hold clears the last answer before it asks, so only an answer to it
 /// counts. Each needs only `sh` (and its `test` and `printf`), `mkdir`,
 /// `touch`, `rm` and `cat`, which every image carries. The hold's own is
-/// `fragment_core::computer::hold_mark`, whose markers carry their end
-/// (`MARKED_MS` on): one whose removal is lost ends then, never retried.
+/// `fragment_core::computer::hold_mark`, whose markers carry how long they
+/// last (`MARKED_MS` from their write, on the guest's clock): one whose
+/// removal is lost ends then, never retried.
 const RESTORED_MARK: &str = "mkdir -p /run/computer && touch /run/computer/restored";
 /// Releases the claim hold once home is copied (`home_saved`), leaving
 /// `saving` in place while `/data/work` is backed up (FIN-1134).
@@ -1583,6 +1584,12 @@ impl ComputerCell {
         let id = self.must(MetaKey::Id)?;
         let hosts = self.swap_hosts().await?;
         self.arm(generation, &id, hosts).await?;
+        // a let-go its last isolate went before making (a save's end
+        // stored, then the isolate gone), or one an older cell owed: a
+        // guest nothing holds is let go here, as the lifecycle says, not
+        // left to its markers' lifetime, nor held for good by an image that
+        // reads no lifetime (Codex on FIN-1176). One try, as every let-go.
+        self.unhold(generation, true, false).await;
         Ok(None)
     }
 
@@ -2425,9 +2432,9 @@ impl ComputerCell {
         let size = fragment_core::price::instance_size(fragment_core::price::INSTANCE).map_err(CellError::host)?;
         // what its egress catches before it starts: the platform's hosts and
         // the catalog's, asking nothing; its agents' Vault secrets' hosts
-        // too when its guest runs at once (nothing restored), asked first
-        // as before, so no guest ever runs with one uncaught
-        // (`Plan::vault_asked`)
+        // too when its guest may run at once (nothing restored, a disk, a
+        // snapshot), asked first as before, so no guest ever runs with one
+        // uncaught (`Plan::vault_asked`)
         let asked = planned.plan.vault_asked();
         let mut hosts = self.catalog_hosts();
         if asked == VaultAsked::Before {
@@ -2449,10 +2456,10 @@ impl ComputerCell {
         let args = [g.clone(), planned.image.as_str().into(), snapshot_js, env, js::to_js(&size), id.as_str().into(), js::to_js(&hosts), self.codestorage_through_egress(), JsValue::from_f64(RUNTIME_IDLE_MS as f64), disk, diagnose];
         // as armed from its start, for a read of its view during it to add to
         *self.armed.borrow_mut() = Some((generation, hosts));
-        // a guest held until the start lets it go (a restore's gate, a
-        // snapshot's hold): its Vault hosts asked beside the start, never
-        // before it, and caught before the start lets it go (any set since,
-        // its view's read catches before it answers; `arm_more`)
+        // a guest held until the start lets it go (a restore's gate): its
+        // Vault hosts asked beside the start, never before it, and caught
+        // before the start lets it go (any set since, its view's read
+        // catches before it answers; `arm_more`)
         let beside = async {
             match asked {
                 VaultAsked::Beside => self.vault_hosts().await,
@@ -2463,8 +2470,8 @@ impl ComputerCell {
         if started?.as_bool() != Some(true) {
             return Err(Unstarted::Overtaken);
         }
-        // before its guest is let go (a restore's gate, a snapshot's hold): a
-        // host that will not register fails the start, as any intercept does
+        // before its guest is let go (a restore's gate): a host that will
+        // not register fails the start, as any intercept does
         if !self.arm_vault(vault).await? {
             return Err(Unstarted::Overtaken);
         }
@@ -2536,12 +2543,12 @@ impl ComputerCell {
                 self.starts.borrow_mut().up(generation, self.now());
                 // its disk, before its guest is let go (as a restore's)
                 self.read_disk(generation, false).await;
-                // unless its owner's sleep held it meanwhile (`lets_go`), as
-                // any unhold (Codex on #1378)
-                let _marking = self.marking.lock().await;
-                if self.lifecycle()?.lets_go(generation) {
-                    self.mark(&g, SAVE_UNMARK, MARK_EXEC_MS).await.map_err(|e| CellError::host(format!("letting go of the snapshot's hold: {}", e.message)))?;
-                }
+                // unless its owner's sleep held it meanwhile (`lets_go`, Codex
+                // on #1378), in one try as any let-go: its guest may already
+                // run, its markers' lifetime past (a snapshot keeps their
+                // write's time), so a failed let-go fails no start, whose
+                // fallback would drop what it did (Codex on FIN-1176)
+                self.unhold(generation, true, false).await;
             }
             // its boot mounts its disk and its guest runs: nothing to restore
             Restore::Nothing | Restore::Disk => {}
@@ -2780,9 +2787,7 @@ impl ComputerCell {
         // `UNMARK_EXEC_MS`): the hold's steps stay within `HOLD_STEPS_MS`
         let marked = {
             let _marking = self.marking.lock().await;
-            // its markers' end on the guest's clock: real time, never the lever's
-            let until = js::now_ms() + MARKED_MS;
-            self.mark(&g, &fragment_core::computer::hold_mark(until), (MARK_EXEC_MS - (self.now() - t0)).max(1)).await
+            self.mark(&g, &fragment_core::computer::hold_mark(), (MARK_EXEC_MS - (self.now() - t0)).max(1)).await
         };
         if let Err(e) = marked {
             // a guest the DO cannot mark is saved as it is
@@ -3066,9 +3071,9 @@ impl ComputerCell {
 
     /// Lets go of the guest's hold, within `UNMARK_EXEC_MS` (an `rm`), in
     /// one try: an awake save past its home, before the read of its disk,
-    /// or at its end, or a sleep that kept its container. One that fails,
-    /// or never runs, is not tried again: the markers it would remove end
-    /// on their own (`hold_mark`). Whether its `rm` landed. A container
+    /// or at its end; a new isolate's takeover; a start from a snapshot.
+    /// One that fails, or never runs, is not tried again: the markers it
+    /// would remove end on their own (`hold_mark`). Whether its `rm` landed. A container
     /// that is gone has nothing to let go, and one a
     /// newer hold, save or stop holds now is that one's (`Lifecycle::lets_go`:
     /// its owner's sleep just after a wake cancelled one, or one asked as an

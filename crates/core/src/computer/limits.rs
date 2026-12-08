@@ -144,19 +144,21 @@ const _: () = assert!(DISK_EXIT_WAIT_MS < SLEEP_DEADLINE_MS, "a disk's stop fits
 /// report its isolate lost.
 pub const SAVE_DEADLINE_MS: i64 = 13 * 60_000;
 /// How long a hold's markers (`hold_mark`: `hold` and `saving`) stand from
-/// its touch: the end each carries, which its guest believes no longer.
-/// The longest the lifecycle holds a guest from one touch: a sleep's hold,
-/// save and stop, each to its deadline (an awake save's hold, save and the
-/// disk read after it end sooner; a hold asked again touches again). So a
-/// marker whose removal was lost ends on its own, never retried, and none
-/// ends while the hold that wrote it is under way (FIN-1176).
+/// their write: the lifetime each carries, which its guest believes from
+/// the file's mtime, on its own clock, no longer. The longest the
+/// lifecycle holds a guest from one touch: a sleep's hold, save and stop,
+/// each to its deadline (an awake save's hold, save and the disk read
+/// after it end sooner; a hold asked again touches again; a move onto a
+/// disk keeps it up, `HOLD_KEEP`). So a marker whose removal was lost ends
+/// on its own, never retried, and none ends while the hold that wrote it
+/// is under way (FIN-1176).
 pub const MARKED_MS: i64 = HOLD_DEADLINE_MS + SAVE_DEADLINE_MS + SLEEP_DEADLINE_MS;
-/// An image believes no marker's end further ahead than this, on its own
-/// clock (docs/computers.md, "The hold"; images/bridge limits.rs
-/// `MARKER_AHEAD_MAX_MS`): a clock that far off, or a file the platform
-/// did not write.
+/// An image believes no marker whose end is further ahead than this, on
+/// its own clock (docs/computers.md, "The hold"; images/bridge limits.rs
+/// `MARKER_AHEAD_MAX_MS`): a file the platform did not write, or one dated
+/// that far ahead (its clock set back after the write).
 const MARKED_AHEAD_MAX_MS: i64 = 30 * 60_000;
-const _: () = assert!(MARKED_MS + 5 * 60_000 <= MARKED_AHEAD_MAX_MS, "a marker's end is believed by a guest whose clock is minutes behind");
+const _: () = assert!(MARKED_MS + 5 * 60_000 <= MARKED_AHEAD_MAX_MS, "a marker is believed by a guest whose clock was set back minutes after its write");
 /// Saves of `/data` kept: a wake restores the newest that restores, and
 /// falls back to the one before it (docs/computers.md, "Saves and what a
 /// wake restores"). Beside these, the save its running life came up from

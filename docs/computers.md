@@ -449,10 +449,10 @@ before the container starts, at once, so the guest's first request never
 races them (`cell/intercepts.mjs`): the platform's hosts and the catalog's
 providers', asking nothing. Its agents' Vault secrets' hosts are asked of
 its owner's Vault: beside the container's start when the start holds its
-guest until it lets it go (a restore's gate; a snapshot's hold, when its
-save was held), and caught before that; before the start when its guest
-runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
-no guest runs with one uncaught. A container takes 128 intercept
+guest until it lets it go (a restore's gate), and caught before that;
+before the start when its guest may run at once (a fresh start, a disk,
+or a snapshot, whose sleep's hold lasts its lifetime from its write: "The
+hold"), so no guest runs with one uncaught. A container takes 128 intercept
 entries, and one past them fails its start: a host costs 2 on each scheme
 it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
 catalog and Vault host on HTTPS alone. An intercept is never taken back
@@ -589,19 +589,27 @@ hold never waits behind it.
   the save's own, never its agents' work, while new turns are claimed as
   ever.
 
-- **The markers' end.** `hold` and `saving` each hold the hold's end:
-  one decimal line, milliseconds since the Unix epoch in real time,
-  `MARKED_MS` (the longest the lifecycle holds a guest: a sleep's hold,
-  save and stop, each to its deadline, 20.5 minutes) past the hold's
-  touch (`fragment_core::computer::hold_mark`), and never more than 30
-  minutes ahead, which a guest believes no further. A guest believes each
-  until its end or until the DO removes it. The DO removes them when the
-  save ends, fails or is cancelled, each let-go in one try that is never
-  retried (FIN-1176): one that is lost ends at its end, so no lost removal
-  keeps a guest from its turns. A newer hold writes its own end over them.
-  A guest reads a marker with no end (from a release before the end was
-  written) as before: `hold` while it exists, `saving` 15 minutes from its
-  mtime.
+- **The markers' end.** `hold` and `saving` each hold how long they
+  last: one decimal line, `MARKED_MS` in milliseconds (the longest the
+  lifecycle holds a guest: a sleep's hold, save and stop, each to its
+  deadline, 20.5 minutes), written at the hold's touch
+  (`fragment_core::computer::hold_mark`). A guest believes each that long
+  from the file's mtime, on its own clock alone (so no skew between the
+  DO's clock and the guest's reaches it), or until the DO removes it; one
+  whose end is more than 30 minutes ahead (dated ahead, its clock set
+  back) it believes not at all. A touch keeps a marker up that long
+  again: a move onto a disk touches them at each look at its job
+  (`HOLD_KEEP`), since it can outlast them and its image keeps the
+  copies it staged for the save only while it is held. The DO removes
+  them when the save ends, fails or is cancelled, each let-go in one try
+  that is never retried (FIN-1176): one that is lost ends with its
+  lifetime, so no lost removal keeps a guest from its turns, and a new
+  isolate's takeover lets go of a guest its lifecycle says nothing holds.
+  A newer hold writes its own over them. A start from a snapshot lets go
+  in one try too, its guest perhaps already running (its markers' time
+  passed), so a failed let-go fails no start. A guest reads a marker with
+  no lifetime (from a release before it was written) as before: `hold`
+  while it exists, `saving` 15 minutes from its mtime.
 
 - **What the save leaves out.** `held` may name, one per line, what the
   save of `/data` leaves out: gitignore patterns relative to `/data`, the

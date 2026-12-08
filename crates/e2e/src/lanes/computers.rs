@@ -1576,13 +1576,14 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
 
 /// The checks of a wake into an idle sleep (docs/computers.md, Lifecycle),
 /// each skipped off the stub and the fakes.
-const CANCEL_CHECKS: [&str; 6] = [
+const CANCEL_CHECKS: [&str; 7] = [
     "with nothing holding it, it goes to sleep on its own, its sleep's save under way (held there by the lever's hold-saves)",
     "a message as its idle sleep saves cancels the sleep: awake on the same container, the save going on and its guest still held, the message not yet taken",
     "its save let go, it answers the message on that container with no start made, its sleep's save kept as its newest, no failure told",
     "its owner's sleep asked as a save's let-go is in flight (the lever's stall-unhold): that let-go lands before the sleep's hold, never after, so a message during the sleep's held save is not taken there, and is answered once it slept and woke",
     "an idle sleep cancelled past its home's backup (the lever's hold-work), its let-go before its disk's read failing (the lever's fail-unhold): the message, held till then, is answered, that read never made under the hold, its save's last let-go letting go (#1801's)",
     "an idle sleep cancelled before its home's backup, its let-go past its home and the one before its disk's read both failing: the message, held till then, is answered, that read never made under the hold, its save's last let-go letting go (#1801's)",
+    "its isolate gone as an awake save let go of its guest past its home (the node crashed in that let-go's stall-unhold): the new isolate's takeover lets go, so a message is answered on that container at once, not at its hold's lifetime's end, nor at the lost save's deadline, which its clock then passes",
 ];
 /// The lever's `stall-unhold` in the cancel checks: how long a save's
 /// let-go of its hold waits between its look and its command.
@@ -1713,11 +1714,67 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
     // (let go past its home, and again before the read)
     failed_release_check(s, api, c, say, FailedRelease { check: CANCEL_CHECKS[4], gate: "hold-work", fails: 1, n: 43, text: "are you back now?" })?;
     failed_release_check(s, api, c, say, FailedRelease { check: CANCEL_CHECKS[5], gate: "hold-saves", fails: 2, n: 44, text: "and back again?" })?;
+    // its isolate gone as an awake save let go of its guest past its home
+    // (Codex on FIN-1176): a turn's end is saved, held at the gate, then
+    // let go of past its home, that let-go held after its look; the node
+    // crashes there, the home's record stored and the guest still held.
+    // The new isolate's takeover lets go, so a message is answered at once
+    // on that container, never at its hold's lifetime's end (20.5 minutes
+    // of the guest's clock) nor the lost save's deadline (13 minutes),
+    // which its clock then moves past, ending that save. On workerd alone:
+    // its containers outlive a crash of the node
+    let mut added = 4;
+    if s.on_celld() {
+        s.skip(CANCEL_CHECKS[6], "a celld node that starts again reaps the VMs it left, so no container is left to take over (docs/self-host.md, seam 2)");
+    } else {
+        let before = replies().len();
+        let asked = say(45, "one more turn?")?;
+        let turned = s.eventually(c.wake, || replies().len() > before);
+        let gate = lever_with(api, c.id, json!({ "op": "hold-saves", "on": true }))?;
+        let (due, settling) = drive_settle(s, api, c.id, asked.body["record"]["at"].as_i64().unwrap_or(i64::MAX))?;
+        let gated = due
+            && s.eventually(SAVE_TAKEN, || {
+                let v = saves_of(api, c.id);
+                v["phase"]["phase"] == "awake" && v["saving"]["step"] == "save"
+            });
+        let stall = lever_with(api, c.id, json!({ "op": "stall-unhold", "ms": UNHOLD_STALL.as_millis() as u64 }))?;
+        let opened = lever_with(api, c.id, json!({ "op": "hold-saves", "on": false }))?;
+        let mut lost = Value::Null;
+        let stalled = s.eventually(Duration::from_secs(30), || {
+            lost = saves_of(api, c.id);
+            lost["saving"]["unheld"] == true && lost["stallUnhold"] == false
+        });
+        s.crash()?;
+        s.start(false)?;
+        let before = replies().len();
+        let back = say(46, "back after the crash?")?;
+        let answered = s.eventually(c.wake, || replies().len() > before);
+        let after = view();
+        let past = clock_on(api, c.id, fragment_core::computer::SAVE_DEADLINE_MS).is_ok();
+        let ended = s.eventually(Duration::from_secs(60), || saves_of(api, c.id)["saving"].is_null());
+        s.ok(
+            CANCEL_CHECKS[6],
+            turned
+                && gate.status == 200
+                && gated
+                && stall.status == 200
+                && opened.status == 200
+                && stalled
+                && back.status == 200
+                && answered
+                && replies().last().is_some_and(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("back after the crash?")))
+                && after["generation"] == lost["generation"]
+                && past
+                && ended,
+            json!({ "settling": settling, "lost": lost, "after": after }),
+        );
+        added += 2;
+    }
     // asleep, as the checks after it begin
     std::thread::sleep(QUEUE_DRAIN);
     let slept = api.signed(c.owner, "POST", &format!("/api/computers/{}/sleep", c.id), Some(&json!({})))?;
     anyhow::ensure!(slept.body["phase"] == "asleep", "asleep after the cancel checks: {slept}");
-    Ok(4)
+    Ok(added)
 }
 
 /// One of the failed-release cancel checks (#1801's): where its sleep's
