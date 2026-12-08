@@ -90,38 +90,69 @@ pub struct ComputerAgent {
     pub key: Option<String>,
 }
 
-/// The model route's models' ids by the route's names
-/// (`fragment_core::models::Models::ids_by_name`): what a call may name
-/// each slot by besides its name.
+/// The deployment's model routes as a computer's guest and its owner's
+/// Settings read them (`fragment_core::models::Models::ids_by_name`):
+/// every route, in its config's order, and which is the default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelIds {
     /// Model ids declared image-capable by the deployment. Absent on old cells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
+    /// The two routes an image older than `choices` reads
+    /// (`fragment_core::models::VIEW_ROUTES`): `cheap`, `medium`, the
+    /// default route's `fallback` and `vision`, and `routes`. Debt
+    /// (docs/technical-debt-ledger.md, "The computer's view carries two
+    /// fixed routes beside the list"); nothing new reads them.
     pub cheap: String,
     pub medium: String,
     pub fallback: String,
     pub vision: String,
-    /// Each tier's route, as Settings offers it (2026-10-24; add-only: a
-    /// reader that does not know it offers the tiers by their names, and
-    /// an agent's runtime names `fallback` and `vision` as before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routes: Option<TierRoutes>,
+    /// Every route the deployment lists, in its config's order (FIN-1185,
+    /// 2026-12-08; add-only: a reader older than it reads the two above).
+    /// Settings offers each labelled one, and an agent runs on the one its
+    /// `agent.json`'s `tier` names, else on `default`. Empty from a cell
+    /// before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<RouteChoice>,
+    /// The default route's name: what an agent naming none, or one not
+    /// listed, runs on. None from a cell before `choices`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
 }
 
-/// The two tiers' routes (`ModelIds::routes`).
+/// A route as the view lists it (`ModelIds::choices`): its name (what
+/// `agent.json`'s `tier` stores and a call's `x-fragment-tier` says), what
+/// Settings calls it (none: its name), whether it is private (every model
+/// its agents reach is), its model's id (its Fast), its fallback's and
+/// vision model's ids, the effort its turns think at, and its Deep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteChoice {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub private: bool,
+    pub id: String,
+    pub fallback: String,
+    pub vision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep: Option<RouteMode>,
+}
+
+/// The two tiers' routes (`ModelIds::routes`), each a `RouteChoice` as an
+/// image older than the list reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierRoutes {
     pub cheap: TierRoute,
     pub medium: TierRoute,
 }
 
-/// A tier's route: what Settings names it (the deployment's `label` for
-/// it; none, it is offered by its tier's name alone, as before), whether
-/// it is private (every model its agents reach is), the ids of its
-/// fallback and its vision model, and its modes (Paul, 2026-10-27; both
-/// add-only): the effort its turns think at, its Fast's, when the
-/// deployment names one, and its Deep, which its agents' delegates run on.
+/// A tier's route as an image older than the list reads it: a
+/// `RouteChoice` without its name and id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,9 +167,9 @@ pub struct TierRoute {
     pub deep: Option<RouteMode>,
 }
 
-/// A route's mode beside its tier's own (`TierRoute::deep`): its model's
-/// id, the effort it thinks at when the deployment names one, and its
-/// fallback's id, when it has one.
+/// A route's Deep (`RouteChoice::deep`), which its agents' delegates run
+/// on (Paul, 2026-10-27): its model's id, the effort it thinks at when the
+/// deployment names one, and its fallback's id, when it has one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteMode {
     pub id: String,
