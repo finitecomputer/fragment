@@ -266,6 +266,20 @@ applied:
   their result before counting on a new image.
 - Paul tries preview, then promotes it to production by pushing
   `production`. That run keeps its own proof before it deploys.
+- **A fix for what people hit in production now** is ready to merge once
+  it has:
+  - the fix's own test, failing before and passing after;
+  - `cargo xtask check`;
+  - the e2e lanes for its changed files;
+  - `images/`' tests when it touches them;
+  - one review round with no blocker.
+
+  The Docker lanes, the Wasm delta and any extra fail-first runs may
+  follow the merge, posted on the PR. Merging `master` into a proven head
+  needs no new proof when the merge is clean. When it resolves a conflict,
+  it needs `cargo xtask check`. A rare failure that `master` already has,
+  and the fix leaves no worse, is filed in Linear rather than blocking.
+  Master's own run is the backstop, and Paul promotes the fix the same day.
 
 ## Rules and approvals
 
