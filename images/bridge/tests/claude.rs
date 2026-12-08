@@ -256,7 +256,7 @@ impl Scenario {
     }
 
     async fn following(&self) {
-        self.fake.until(wait(), "the bridge to follow its channels", |w| w.live_sockets() >= 2).await;
+        self.fake.until(wait(), "the bridge to follow its channels", |w| w.follows() >= 2).await;
     }
 
     fn done(&self) {

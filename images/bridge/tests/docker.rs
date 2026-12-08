@@ -239,7 +239,7 @@ async fn the_stub_image() {
 
     let t = Instant::now();
     let c = Container::run("fragment-stub:test", fake.addr.port(), model.addr.port(), &[]);
-    fake.until(30_000, "the stub's bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    fake.until(30_000, "the stub's bridge to follow its chat", |w| w.follows() >= 2).await;
     let ready = t.elapsed();
     eprintln!("stub: docker run to following its chat: {} ms", ready.as_millis());
     // no SimpleX core in it: its reads never say SimpleX
@@ -272,7 +272,7 @@ async fn the_stub_image() {
     assert_eq!(fake.with(|w| w.calls.len()), calls_before, "the gate holds: {:?}\n{}", fake.with(|w| w.calls[calls_before.min(w.calls.len())..].to_vec()), gated.logs());
     let opened = Instant::now();
     assert!(gated.exec(&["touch", "/run/computer/restored"]), "the marker, as the DO touches it");
-    fake.until(30_000, "the gated stub to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(30_000, "the gated stub to follow", |w| w.follows() >= 2).await;
     eprintln!("stub: marker to following: {} ms", opened.elapsed().as_millis());
 }
 
@@ -302,7 +302,7 @@ async fn the_stub_image_pins_the_platforms_names_on_a_read_only_hosts_file() {
     std::fs::write(&hosts, "127.0.0.1\tlocalhost\n").unwrap();
     let mount = format!("{}:/etc/hosts:ro", hosts.display());
     let c = Container::run_with(Runtime::Docker, "fragment-stub:test", fake.addr.port(), model.addr.port(), &[("FRAGMENT_INTERNAL_PIN", gateway.as_str())], &["--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "-v", &mount]);
-    fake.until(30_000, "the stub's bridge to reach the platform by its pinned names", |w| w.live_sockets() >= 2).await;
+    fake.until(30_000, "the stub's bridge to reach the platform by its pinned names", |w| w.follows() >= 2).await;
     let seen = c.exec_out(&["cat", "/etc/hosts"]);
     assert!(seen.starts_with("127.0.0.1\tlocalhost\n") && seen.contains(&format!("{gateway} api.fragment.internal model.fragment.internal")), "{seen}\n{}", c.logs());
     assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "127.0.0.1\tlocalhost\n", "the runtime's own file is left as it was");
@@ -396,7 +396,7 @@ async fn the_hermes_image() {
     let gate = Instant::now();
     let marker_at = fragment_bridge::log::now_ms();
     assert!(c.exec(&["touch", "/run/computer/restored"]));
-    fake.until(120_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    fake.until(120_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     eprintln!("hermes: marker to the bridge following: {} ms ({} ms since docker run)", gate.elapsed().as_millis(), t.elapsed().as_millis());
 
     // Ready means Hermes answers: the first message waits for its gateway.
@@ -833,7 +833,7 @@ fn cold_steps(logs: &str, from: u64, fake: &Fake, chat: &str, message: &serde_js
         ("configured", first("boot.configured", false)),
         ("last life ended", first("boot.cut_turns_settled", false)),
         ("gateway told", first("boot.ready", false)),
-        ("bridge following", first("follow.live", false)),
+        ("bridge listed its chats", first("discover", false)),
         ("turn claimed", first("turn.claiming", true)),
         ("gateway up", first("relay.connected", false)),
         ("turn handed", first("relay.inbound", true)),
@@ -935,7 +935,7 @@ async fn native_images_are_bounded_and_unknown_models_keep_the_describer() {
     let chat = fake.chat("talk", &["juniper"]);
     let fallback_chat = fake.chat("text-only", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake,&chat,&c,120_000,"the bridge follows both image chats",|w|w.live_sockets()>=3).await;
+    within(&fake,&chat,&c,120_000,"the bridge follows both image chats",|w|w.follows()>=3).await;
     asked(&fake,&chat,&c,"hello",|w,t|w.bodies(&chat,"work","turn.end").iter().any(|r|r["turn"]==t)).await;
     let config = || c.exec_out(&["cat", "/data/hermes/profiles/juniper--k3x9/config.yaml"]);
     fake.with(|w| w.computer["models"]["images"] = json!([CHEAP_ID, FALLBACK_ID]));
@@ -1050,7 +1050,7 @@ async fn chat_attachments_have_tool_usable_paths_with_native_images() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("talk", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake, &chat, &c, 120_000, "the bridge follows the attachment chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 120_000, "the bridge follows the attachment chat", |w| w.follows() >= 2).await;
     let fixtures = [("logo.png", "image/png", support::model::IMAGE), ("guide.pdf", "application/pdf", include_bytes!("../../../crates/e2e/fixtures/chat-preview.pdf").as_slice())];
     let refs: Vec<_> = fixtures.iter().map(|(name, mime, bytes)| {
         let sha = fragment_bridge::records::hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes));
@@ -1112,7 +1112,7 @@ async fn a_large_attachment_reaches_hermes_by_its_path() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("talk", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake, &chat, &c, 120_000, "the bridge follows the chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 120_000, "the bridge follows the chat", |w| w.follows() >= 2).await;
     let size = 64 * 1024 * 1024;
     let bytes = bytes::Bytes::from(support::big(size));
     let sha = fragment_bridge::records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
@@ -1154,7 +1154,7 @@ async fn hermes_running_with_modes(tier: Option<&str>) -> (Fake, Model, String, 
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("talk", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    fake.until(120_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    fake.until(120_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let first = fake.say(&chat, &person("paul"), json!({ "text": "hello" }));
     let t = fragment_bridge::records::turn_id("juniper--k3x9", &chat, "chat", first["seq"].as_u64().unwrap());
     fake.until(180_000, "Hermes' first reply", |w| w.bodies(&chat, "work", "turn.end").iter().any(|e| e["turn"] == t)).await;
@@ -1175,7 +1175,7 @@ async fn real_hermes_keeps_a_conversation_per_room() {
     // announced on the agent's `tasks`, as the platform does a chat it joins
     // (the image lists its chats again only every 5 minutes)
     fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1paul", json!({ "kind": "joined", "fragment": door })));
-    within(&fake, &chat, &c, 120_000, "the bridge follows the door's chat", |w| w.live_sockets() >= 3).await;
+    within(&fake, &chat, &c, 120_000, "the bridge follows the door's chat", |w| w.follows() >= 3).await;
     let said = |room: &str, text: &str| {
         let body = json!({ "text": text, "to": ["npub1juniper"], "heard": { "via": "slack", "from": "U0456", "name": "Maple" }, "room": { "id": room, "name": format!("#{}", room.to_lowercase()) } });
         fragment_bridge::records::turn_id("juniper--k3x9", &door, "chat", fake.say_as_door(&door, "npub1slack", body)["seq"].as_u64().unwrap())
@@ -2404,7 +2404,7 @@ async fn the_hermes_desktop() {
     let chat = fake.chat("desk", &["juniper"]);
     let c = Container::run_on(Runtime::Hosted, &tag, fake.addr.port(), model.addr.port(), &[]);
     assert!(!c.exec(&["test", "-e", "/dev/shm"]) && !c.exec(&["test", "-e", "/.dockerenv"]), "run as Containers runs it: no /dev/shm, no Docker marker");
-    fake.until(180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    fake.until(180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let base = Base::parse(&format!("http://127.0.0.1:{}", c.port(6080))).unwrap();
     let before = anon_mib(&c);
     eprintln!("desktop: the container holds {before} MiB before any screen");
@@ -2653,7 +2653,7 @@ async fn a_saved_browser_lock_never_keeps_the_next_lifes_browser_from_starting()
     save_data(&c, &left_out, &save);
     assert!(Command::new(docker()).args(["kill", "--signal", "KILL", &c.id]).output().expect("docker runs").status.success());
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
 
     // the next life: another container, another host, woken from the save
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[("RESTORE_PENDING", "1")]);
@@ -2662,7 +2662,7 @@ async fn a_saved_browser_lock_never_keeps_the_next_lifes_browser_from_starting()
     let (code, said) = c.exec_code(&["/usr/local/bin/computer-check"]);
     assert_eq!(code, 0, "the save checks: {said}");
     assert!(c.exec(&["touch", "/run/computer/restored"]));
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat again", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat again", |w| w.follows() >= 2).await;
     let t = Instant::now();
     let navigated = tool_said(&fake, &chat, &c, "browse: https://example.com").await;
     eprintln!("lock: the next life's first browse took {} ms: {navigated}", t.elapsed().as_millis());
@@ -2711,7 +2711,7 @@ async fn the_agents_browser_lives_as_long_as_its_desktop() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("browser-life", &["juniper"]);
     let c = Container::run_on(Runtime::Hosted, &tag, fake.addr.port(), model.addr.port(), &[("HERMES_BOOT_SCREEN_IDLE_MS", "15000")]);
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let profile = "juniper--k3x9";
     // the idle stop is the boot's alone: Hermes' own watchers, its gateway's
     // and its desktop launcher's, which stop it with no close, are off
@@ -2935,7 +2935,7 @@ async fn two_agents_two_desktops() {
     let model = Model::start("0.0.0.0:0").await;
     let (jchat, fchat) = (fake.chat("juniper-desk", &["juniper"]), fake.chat("fred-desk", &["fred"]));
     let c = Container::run_on(Runtime::Hosted, &tag, fake.addr.port(), model.addr.port(), &[("HERMES_BOOT_SCREEN_IDLE_MS", "30000")]);
-    fake.until(180_000, "Hermes' bridge to follow both agents' chats", |w| w.live_sockets() >= 4).await;
+    fake.until(180_000, "Hermes' bridge to follow both agents' chats", |w| w.follows() >= 4).await;
     let base = Base::parse(&format!("http://127.0.0.1:{}", c.port(6080))).unwrap();
     let screens: serde_json::Value = serde_json::from_str(&c.exec_out(&["cat", "/var/lib/fragment-run/screens.json"])).unwrap_or_default();
     eprintln!("two desktops: the screens file {screens}");
@@ -3077,7 +3077,7 @@ async fn homes(runtime: Runtime) -> Homes {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("home", &["juniper"]);
     let c = Container::run_on(runtime, &hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let guess = c.exec_out(&["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", "import os; os.chdir('/opt/hermes'); from hermes_platform.host.runtime import is_container; print(is_container())"]);
     let ask = |text: &str| {
         let said = fake.say(&chat, &person("paul"), json!({ "text": text }));
@@ -3191,7 +3191,7 @@ async fn a_browser_the_agent_runs_keeps_its_databases_in_its_work() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("browse", &["juniper"]);
     let c = Container::run_on(Runtime::Hosted, &hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let said = fake.say(&chat, &person("paul"), json!({ "text": "start: DISPLAY=:99 /opt/fragment/bin/chromium --headless=new about:blank" }));
     let turn = fragment_bridge::records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
     within(&fake, &chat, &c, 240_000, "the terminal's reply", |w| w.bodies(&chat, "chat", "reply").iter().any(|r| r["turn"] == turn)).await;
@@ -3248,7 +3248,7 @@ async fn throwaway_browser_profiles_never_fail_a_hold() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("throwaway", &["juniper"]);
     let c = Container::run_on(Runtime::Hosted, &hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let leaked = "/data/hermes/.config/chromium-headless /data/hermes/.cache/chromium-headless /data/hermes/profiles/juniper--k3x9/cache/browser/chromium";
     let profiles = |c: &Container| c.exec_out(&["sh", "-c", &format!("find {leaked} -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort")]);
 
@@ -3296,7 +3296,7 @@ async fn throwaway_browser_profiles_never_fail_a_hold() {
     assert_eq!(tmp.trim(), "1", "its throwaway profile went to /tmp");
     assert!(Command::new(docker()).args(["kill", "--signal", "KILL", &c.id]).output().expect("docker runs").status.success());
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
 
     // the next life, woken from that save: its check passes, its start
     // removes them before anything runs, and Hermes follows its chat
@@ -3306,7 +3306,7 @@ async fn throwaway_browser_profiles_never_fail_a_hold() {
     let (code, said) = c.exec_code(&["/usr/local/bin/computer-check"]);
     assert_eq!(code, 0, "the save checks: {said}");
     assert!(c.exec(&["touch", "/run/computer/restored"]));
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat again", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat again", |w| w.follows() >= 2).await;
     assert_eq!(profiles(&c).trim(), "", "the start removed them");
     let removed: Vec<serde_json::Value> = events_since(&c.logs(), 0).into_iter().filter(|e| e["event"].as_str().is_some_and(|n| n.starts_with("boot.throwaway"))).collect();
     assert_eq!(removed.len(), 1, "{removed:?}");
@@ -3365,7 +3365,7 @@ async fn a_tools_temp_files_are_its_work() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("temp", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let (work, real) = ("/data/work/juniper--k3x9/tmp", |p: &str| c.exec_out(&["realpath", "-e", p]).trim().to_string());
     let terminal = tool_said(&fake, &chat, &c, "run: echo tmpdir=$TMPDIR made=$(mktemp)").await;
     let started = "/data/work/juniper--k3x9/started-temp.txt";
@@ -3427,7 +3427,7 @@ async fn an_agent_runs_hermes_by_name() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("by-name", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     // what Hermes says it is, by its full path: `Hermes Agent v0.21.7`
     let full = c.exec_out(&["/command/s6-setuidgid", "hermes", "/opt/hermes/bin/hermes", "--version"]);
     let version = full.lines().next().and_then(|l| l.split(" (").next()).unwrap_or("").to_string();
@@ -3636,7 +3636,7 @@ async fn an_image_sent_by_url_is_the_replys_file() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("talk", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[("BRIDGE_MEDIA_LOCAL", "allow")]);
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let url = format!("http://model.fragment.internal:{}/generated/cat.png", model.addr.port());
     let ended = |w: &support::fake::World, turn: &str| w.bodies(&chat, "work", "turn.end").iter().any(|e| e["turn"] == turn);
     let turn = asked(&fake, &chat, &c, &format!("image: {url}"), ended).await;
@@ -3904,7 +3904,7 @@ async fn a_memory_review_is_a_notice() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("talk", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[("BRIDGE_MEDIA_LOCAL", "allow")]);
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let ended = |w: &support::fake::World, turn: &str| w.bodies(&chat, "work", "turn.end").iter().any(|e| e["turn"] == turn);
     let reviewed = |w: &support::fake::World| w.bodies(&chat, "work", "turn.notice").into_iter().find(|n| n["category"] == "memory");
     let reviews = || model.calls.lock().unwrap().iter().filter(|call| content_text(call.body["messages"].as_array().and_then(|m| m.last()).unwrap_or(&json!(null))).starts_with("Review the conversation")).count();
@@ -3988,7 +3988,7 @@ impl Expiry {
         let chat = fake.chat("talk", &["juniper"]);
         let x = Expiry { fake, model, chat };
         let c = x.container(&[]);
-        within(&x.fake, &x.chat, &c, 120_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+        within(&x.fake, &x.chat, &c, 120_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
         let first = x.say("hello");
         within(&x.fake, &x.chat, &c, 180_000, "Hermes' first reply", |w| !x.ends(w, &first).is_empty()).await;
         (x, c)
@@ -4088,7 +4088,7 @@ async fn an_expired_card_ends_its_turn() {
         eprintln!("expired: the keepalive let go under the card; held, saved and stopped ({} ms to exit)", took.as_millis());
         let _ = told(fake, chat, &c);
         drop(c);
-        fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+        fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
         // bounded: the card's life
         while fragment_bridge::log::now_ms() < expires_at + 3_000 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -4298,7 +4298,7 @@ async fn a_turn_cut_by_a_restart_is_closed_and_told() {
     eprintln!("cut: held, saved and stopped under the card ({} ms to exit)", took.as_millis());
     let _ = told(fake, chat, &c);
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     let calls_before = x.model.calls.lock().unwrap().len();
 
     // the next message wakes it from the save
@@ -4366,7 +4366,7 @@ async fn a_turn_cut_by_a_crash_or_a_deploy_never_wedges_its_chat() {
         let calls_before = x.model.calls.lock().unwrap().len();
         assert!(Command::new(docker()).args(["kill", "--signal", signal, &c.id]).output().expect("docker runs").status.success());
         let _ = Command::new(docker()).args(["wait", &c.id]).output();
-        fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+        fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
         if broken {
             // a profile the last life left of an agent since gone, its
             // database not one: the sweep meets it before juniper's
@@ -4436,7 +4436,7 @@ async fn a_turn_cut_while_its_tool_runs_is_continued_once() {
     save_data(&c, &left_out, &save);
     let _ = c.sigterm();
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     let calls_before = x.model.calls.lock().unwrap().len();
 
     // woken from that save, nothing said
@@ -4496,10 +4496,10 @@ async fn a_computer_blown_away_tells_its_agent_the_chat() {
     assert!(c.exec(&["test", "-d", "/data/hermes/profiles/juniper--k3x9"]), "its profile is on the disk; {}", told(fake, chat, &c));
     // blown away: the computer goes, and one with an empty disk takes its place
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     let calls_before = x.model.calls.lock().unwrap().len();
     let c = x.container(&[]);
-    within(fake, chat, &c, 120_000, "the new computer's bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(fake, chat, &c, 120_000, "the new computer's bridge to follow its chat", |w| w.follows() >= 2).await;
     let asked = x.say("what was the codeword?");
     within(fake, chat, &c, 240_000, "the question's turn to end", |w| !x.ends(w, &asked).is_empty()).await;
     let after = x.say("and after that?");
@@ -4587,7 +4587,7 @@ async fn a_chat_read_again_is_told_after_a_sleep() {
     let x = Expiry { fake, model, chat };
     let (fake, chat) = (&x.fake, x.chat.as_str());
     let c = x.container(&[]);
-    within(fake, chat, &c, 120_000, "Hermes' bridge to follow both chats", |w| w.live_sockets() >= 3).await;
+    within(fake, chat, &c, 120_000, "Hermes' bridge to follow both chats", |w| w.follows() >= 3).await;
     let hello = x.say("hello");
     within(fake, chat, &c, 180_000, "Hermes' first reply", |w| !x.ends(w, &hello).is_empty()).await;
     let say_other = |text: &str| fragment_bridge::records::turn_id("juniper--k3x9", &other, "chat", fake.say(&other, &person("paul"), json!({ "text": text }))["seq"].as_u64().unwrap());
@@ -4596,7 +4596,7 @@ async fn a_chat_read_again_is_told_after_a_sleep() {
     within(fake, chat, &c, 180_000, "the other chat's turn to end", |w| ended(w, &colour)).await;
     // blown away: a computer with an empty disk reads both chats again
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     let c = x.container(&[]);
     let calls_before = x.model.calls.lock().unwrap().len();
     let here = x.say("what did I say first here?");
@@ -4644,7 +4644,7 @@ async fn a_compressed_chat_answers_on_after_a_cut_turn() {
     within(fake, chat, &c, 120_000, "the long command runs", |_| c.exec(&["pgrep", "-f", "^sleep 300$"])).await;
     assert!(Command::new(docker()).args(["kill", "--signal", "KILL", &c.id]).output().expect("docker runs").status.success());
     let _ = Command::new(docker()).args(["wait", &c.id]).output();
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     c.start();
     let next = x.say("good morning after the compression");
     within(fake, chat, &c, 240_000, "the next message's turn to end", |w| !x.ends(w, &next).is_empty()).await;
@@ -4709,7 +4709,7 @@ async fn a_card_answered_after_a_sleep_starts_one_fresh_turn() {
     save_data(&c, &left_out, &save);
     c.sigterm();
     drop(c);
-    x.fake.until(30_000, "sleep sockets closed", |w| w.live_sockets() == 0).await;
+    x.fake.until(30_000, "sleep sockets closed", |w| w.follows() == 0).await;
     // its owner answers while it sleeps; the wake meets a deploy
     let response = json!({ "kind": "prompt_response", "agent": "npub1juniper", "turn": asked, "prompt": card["prompt"], "option": publish });
     let answer = x.fake.say(&x.chat, &person("paul"), response.clone());
@@ -4810,7 +4810,7 @@ async fn a_card_answered_live_runs_once_after_a_rollback() {
     x.fake.with(|w| assert!(x.ends(w, &first).is_empty(), "its turn still waits"));
     c.sigterm();
     drop(c);
-    x.fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    x.fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     x.fake.with(|w| w.fail_closures = false);
     let c = restore(&save, Container::run(&hermes_tag(), x.fake.addr.port(), x.model.addr.port(), &[("RESTORE_PENDING", "1")]));
     within(&x.fake, &x.chat, &c, 180_000, "the answer, never recorded, run once as a fresh turn", |w| !x.ends(w, &rebuilt).is_empty()).await;
@@ -4828,7 +4828,7 @@ async fn a_card_answered_live_runs_once_after_a_rollback() {
     assert_eq!(effects_asked(&x.model), 2);
     c.sigterm();
     drop(c);
-    x.fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    x.fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     let c = restore(&save, x.container(&[("RESTORE_PENDING", "1")]));
     let next = x.say("good morning");
     within(&x.fake, &x.chat, &c, 180_000, "the next message's end, after the answer read again", |w| !x.ends(w, &next).is_empty()).await;
@@ -5066,7 +5066,7 @@ async fn a_catalog_refresh_forced_under_the_hold_writes_nothing() {
     let (took, _) = c.sigterm();
     eprintln!("catalog: held, saved with torn caches, stopped ({} ms to exit)", took.as_millis());
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     let next = x.say("good morning");
     let c = x.container(&[("RESTORE_PENDING", "1")]);
     c.restore(&save);
@@ -5272,7 +5272,7 @@ async fn an_open_chat_lists_a_managed_skill_added_while_it_runs() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("talk", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[("HERMES_BOOT_SKILLS_MS", "2000")]);
-    fake.until(120_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    fake.until(120_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let installed = |path: &str| c.exec(&["test", "-f", &format!("/data/hermes/managed-skills/{path}")]);
     let t = Instant::now();
     while !installed("notes/garden-log/SKILL.md") {
@@ -5361,7 +5361,7 @@ async fn teammates_ask_each_other() {
     let (jchat, mchat) = (fake.chat_named("juniper-chat--h6j7", &["juniper"]), fake.chat_named("maple-chat--z8w6", &["maple"]));
     let (jchat2, garden) = (fake.chat_named("juniper-chat-2--m4q8", &["juniper"]), fake.chat_named("garden--r2d5", &["fern"]));
     let c = Container::run(&tag, fake.addr.port(), model.addr.port(), &[]);
-    fake.until(180_000, "Hermes' bridge to follow the agents' chats", |w| w.live_sockets() >= 7).await;
+    fake.until(180_000, "Hermes' bridge to follow the agents' chats", |w| w.follows() >= 7).await;
     let yaml = c.exec_out(&["cat", "/data/hermes/profiles/maple--k3x9/profile.yaml"]);
     assert!(yaml.contains("display_name: \"Maple\"\n") && !yaml.contains("hermes-bots"), "maple is named by her fragment's title, and no Bot Mode bot: {yaml}");
     assert!(c.exec_out(&["cat", "/etc/hermes/config.yaml"]).contains("\n  bot_mode_protocol: false\n"), "Bot Mode's protocol is off");
@@ -5541,7 +5541,7 @@ async fn teammates_ask_each_other() {
     let calls_before = model.calls.lock().unwrap().len();
     c.sigterm();
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     let c = Container::run(&tag, fake.addr.port(), model.addr.port(), &[("RESTORE_PENDING", "1")]);
     c.restore(&save);
     let (code, checked) = c.exec_code(&["/usr/local/bin/computer-check"]);
@@ -5589,7 +5589,7 @@ async fn an_old_bot_chat_is_rebuilt_without_bot_mode() {
 
     // the older image: juniper's own chat is her Bot Chat, its prompt Bot Mode's
     let c = Container::run(&old, fake.addr.port(), model.addr.port(), &[]);
-    fake.until(180_000, "the older image's bridge to follow", |w| w.live_sockets() >= 4).await;
+    fake.until(180_000, "the older image's bridge to follow", |w| w.followed_either() >= 4).await;
     let before = say("hello from before");
     within(&fake, &jchat, &c, 180_000, "the turn before", |w| ended(w, &before)).await;
     let old_call = turn_call("hello from before");
@@ -5602,7 +5602,7 @@ async fn an_old_bot_chat_is_rebuilt_without_bot_mode() {
     save_data(&c, &left_out, &save);
     c.sigterm();
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.followed_either() == 0).await;
 
     // this image, from that save
     let c = Container::run(&tag, fake.addr.port(), model.addr.port(), &[("RESTORE_PENDING", "1")]);
@@ -5667,7 +5667,7 @@ async fn a_computer_upgrades_hermes_in_place() {
 
     // the older image: a turn of each agent's, juniper's writing into her work
     let c = Container::run(&old, fake.addr.port(), model.addr.port(), &[]);
-    fake.until(180_000, "the older image's bridge to follow", |w| w.live_sockets() >= 4).await;
+    fake.until(180_000, "the older image's bridge to follow", |w| w.followed_either() >= 4).await;
     let wrote = say(&jchat, "juniper", "run: echo kept-before > /data/work/juniper--k3x9/before.txt && echo wrote-before");
     within(&fake, &jchat, &c, 180_000, "juniper's turn before", |w| !ends(w, &jchat, &wrote).is_empty()).await;
     let hello = say(&mchat, "maple", "hello maple from before");
@@ -5683,7 +5683,7 @@ async fn a_computer_upgrades_hermes_in_place() {
     save_data(&c, &left_out, &save);
     c.sigterm();
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.followed_either() == 0).await;
 
     // this image, from that save
     let c = Container::run(&tag, fake.addr.port(), model.addr.port(), &[("RESTORE_PENDING", "1")]);
@@ -5870,7 +5870,7 @@ sys.exit(subprocess.run([env.get("SHELL", "/bin/sh"), "-c", sys.argv[2]], env=en
 
     // a restart
     c.restart();
-    fake.until(180_000, "the bridge back after the restart", |w| w.live_sockets() >= 3).await;
+    fake.until(180_000, "the bridge back after the restart", |w| w.follows() >= 3).await;
     assert_eq!(on_disk(&c), installed, "the same install after the restart");
     let restarted = ask_rowan("hello after the restart");
     signing_in(&fake, &workshop, &c, &restarted, 1).await;
@@ -5894,14 +5894,14 @@ sys.exit(subprocess.run([env.get("SHELL", "/bin/sh"), "-c", sys.argv[2]], env=en
     eprintln!("claude install: the save is {} MB", bytes / 1_000_000);
     c.sigterm();
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     let c = Container::run(&next, fake.addr.port(), model.addr.port(), &[("RESTORE_PENDING", "1")]);
     c.restore(&save);
     let (code, checked) = c.exec_code(&["/usr/local/bin/computer-check"]);
     assert_eq!(code, 0, "the save checks: {checked}");
     assert!(c.exec(&["touch", "/run/computer/restored"]));
     assert!(c.exec(&["test", "-e", "/opt/fragment/next-image"]), "the next image");
-    fake.until(180_000, "the next image's bridge", |w| w.live_sockets() >= 3).await;
+    fake.until(180_000, "the next image's bridge", |w| w.follows() >= 3).await;
     assert_eq!(on_disk(&c), installed, "the same install after the update");
     let updated = ask_rowan("hello after the update");
     signing_in(&fake, &workshop, &c, &updated, 1).await;
@@ -5927,7 +5927,7 @@ async fn an_agent_runs_on_its_owners_model() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("talk", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[("HERMES_BOOT_MODEL_MS", "1000")]);
-    fake.until(120_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    fake.until(120_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     let replied = |w: &support::fake::World, turn: &str| w.bodies(&chat, "work", "turn.end").iter().any(|e| e["turn"] == turn);
     let calls_of = |since: usize| model.calls.lock().unwrap()[since..].iter().filter(|c| c.path.ends_with("/chat/completions")).cloned().collect::<Vec<_>>();
     let config = || c.exec_out(&["cat", "/data/hermes/profiles/juniper--k3x9/config.yaml"]);
@@ -6110,7 +6110,7 @@ async fn simplex_on_the_hermes_image() {
     let xftp = lab.xftp.clone().expect("a lab with files");
     let servers = [("BRIDGE_SIMPLEX_SMP", lab.server.as_str()), ("BRIDGE_SIMPLEX_XFTP", xftp.as_str())];
     let c = Container::run_with(Runtime::Docker, &hermes_tag(), fake.addr.port(), model.addr.port(), &servers, &["--network", &net]);
-    fake.until(180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    fake.until(180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     // its bridge's reads say the image does SimpleX (so its owner's Settings offer it)
     assert!(fake.with(|w| w.simplex_said) >= 1, "the bridge's read of its computer says SimpleX");
     simplex_until(&c, "", 60_000, "its SimpleX, off", |v| v["phase"] == "off").await;
@@ -6269,7 +6269,7 @@ async fn simplex_on_the_hermes_image() {
     let (took, _) = c.sigterm();
     eprintln!("simplex: stopped ({} ms)", took.as_millis());
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     fake.with(|w| {
         w.computer["generation"] = json!(3);
         w.computer["restored"] = json!({ "generation": 3, "rollback": true, "from": "backup", "at": 1 });
@@ -6311,7 +6311,7 @@ async fn a_step_says_how_its_call_ended() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("talk", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake, &chat, &c, 120_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 120_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     // the plugin's memory of the person's turns keeps one still calling
     // tools past many newer runs (tests/activity_turns.py)
     let (code, said) = c.exec_code(&["/command/s6-setuidgid", "hermes", "env", "HOME=/data/hermes", "HERMES_HOME=/data/hermes", "/opt/hermes/.venv/bin/python", "-c", include_str!("activity_turns.py")]);
@@ -6431,7 +6431,7 @@ async fn the_computers_python_keeps_what_its_agents_install() {
     save_data(&c, &left_out, &save);
     c.sigterm();
     drop(c);
-    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[("RESTORE_PENDING", "1")]);
     c.restore(&save);
     let (code, checked) = c.exec_code(&["/usr/local/bin/computer-check"]);
@@ -6605,7 +6605,7 @@ async fn a_slides_deck_builds_in_an_agents_terminal() {
     let model = Model::start("0.0.0.0:0").await;
     let chat = fake.chat("slides", &["juniper"]);
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
-    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.follows() >= 2).await;
     // two decks in its work, as `fragment new` puts them there, the first's
     // site the e2e's prebuilt deck
     let work = "/data/work/juniper--k3x9";

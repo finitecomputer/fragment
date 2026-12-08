@@ -1,0 +1,301 @@
+//! Following by notices (FIN-1133): the platform tells the computer which
+//! chat has news (`GET /api/computer/notices`, `posted`), and the bridge
+//! reads that chat from its cursor; each time the socket opens, a sweep
+//! reads every chat once. Method: the fake fragment API, whose notices
+//! follow the cell's wake rule (`outbox_record`), and the `script` runtime,
+//! as tests/bridge.rs.
+
+mod support;
+
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use fragment_bridge::records;
+use support::fake::{person, Fake, World};
+
+const WAIT: u64 = 8_000;
+
+fn turn_of(agent: &str, chat: &str, seq: u64) -> String {
+    records::turn_id(&format!("{agent}--k3x9"), chat, "chat", seq)
+}
+
+fn seq(r: &Value) -> u64 {
+    r["seq"].as_u64().expect("a record's seq")
+}
+
+fn replies(w: &World, chat: &str) -> Vec<Value> {
+    w.bodies(chat, "chat", "reply")
+}
+
+fn ends_of(w: &World, chat: &str, turn: &str) -> Vec<Value> {
+    w.bodies(chat, "work", "turn.end").into_iter().filter(|e| e["turn"] == turn).collect()
+}
+
+/// The agents' fragments listed (`GET /api/fragments`), failed or not.
+fn listings(w: &World) -> usize {
+    w.calls.iter().filter(|c| *c == "GET /api/fragments").count()
+}
+
+/// The bridge is following: the notices socket open, and `channels` read
+/// since.
+async fn following(fake: &Fake, channels: usize) {
+    fake.until(WAIT, "the bridge to follow its channels", |w| w.follows() >= channels).await;
+}
+
+/// Goal (FIN-1133): an agent in more chats than a bridge before notices
+/// followed (200, a socket each) hears a message in one it never touched:
+/// each chat is read once by the start's sweep, and again only at its
+/// notice; no `__live` socket opens. Method: 300 chats that list before
+/// the agent's own fragment and one after it, none spoken in; a message in
+/// the last once the bridge has subscribed to 200 of them. A bridge before
+/// notices follows the first 200 listed, and never answers it.
+#[tokio::test]
+async fn an_agent_in_more_than_200_chats_hears_one_it_never_touched() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let old: Vec<String> = (0..300).map(|i| fake.chat(&format!("a-old-{i:03}"), &["juniper"])).collect();
+    let last = fake.chat("z-last", &["juniper"]);
+    let dir = support::dir("notices-past-200");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    let subscribed = |w: &World| w.fragments.values().filter(|f| !f.subscriptions.is_empty()).count();
+    fake.until(WAIT * 2, "200 chats subscribed", |w| subscribed(w) >= 200).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let said = fake.say(&last, &person("paul"), json!({ "text": "hello from the last chat" }));
+    fake.until(WAIT, "its reply in the chat it never touched", |w| replies(w, &last).len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fake.with(|w| {
+        assert_eq!(replies(w, &last)[0]["turn"], turn_of("juniper", &last, seq(&said)));
+        assert_eq!(w.live_opens, 0, "no `__live` socket");
+        assert_eq!(subscribed(w), 302, "every chat, and its tasks, subscribed");
+        let reads: Vec<usize> = old.iter().map(|c| w.reads_of(c, "chat")).collect();
+        assert!(reads.iter().all(|n| *n == 1), "each other chat read once, by the sweep: {reads:?}");
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133, #1772's case): a chat whose reads fail during the
+/// start's sweep is read again after a backoff and answered, and keeps no
+/// other chat waiting. Method: twenty chats, the first's next two reads
+/// answering 503; a message in the last, then in the first.
+#[tokio::test]
+async fn a_chat_whose_read_fails_keeps_no_other_waiting() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chats: Vec<String> = (0..20).map(|i| fake.chat(&format!("c-{i:02}"), &["juniper"])).collect();
+    fake.with(|w| w.fail_reads_of.insert(chats[0].clone(), 2));
+    let dir = support::dir("notices-failed-read");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    // its tasks and the nineteen that read
+    following(&fake, 20).await;
+    let t = Instant::now();
+    fake.say(&chats[19], &person("paul"), json!({ "text": "hello last" }));
+    fake.until(WAIT, "the last chat's reply", |w| replies(w, &chats[19]).len() == 1).await;
+    assert!(t.elapsed() < Duration::from_secs(2), "not held behind the failing chat: {:?}", t.elapsed());
+    fake.say(&chats[0], &person("paul"), json!({ "text": "hello first" }));
+    fake.until(WAIT, "the failing chat's reply, read again", |w| replies(w, &chats[0]).len() == 1).await;
+    fake.with(|w| assert_eq!(w.fail_reads_of[&chats[0]], 0, "both failed reads were asked"));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133, #1772's case): after a restart, a turn recovered from
+/// the state takes its Stop through a notice, and a chat spoken in while
+/// the bridge was down is answered by the start's sweep. Method: a card
+/// open in one chat and a turn queued behind it; the bridge stops; a new
+/// chat, spoken in; the bridge starts again.
+#[tokio::test]
+async fn a_restart_hears_its_recovered_turn_and_a_new_chat() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let busy = fake.chat("z-busy", &["juniper"]);
+    let dir = support::dir("notices-restart");
+    let state_dir = dir.join("bridge");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start(cfg.clone(), support::script());
+    following(&fake, 2).await;
+    fake.say(&busy, &person("paul"), json!({ "text": "approve this" }));
+    fake.until(WAIT, "the open card", |w| !w.bodies(&busy, "work", "turn.prompt").is_empty()).await;
+    let queued = turn_of("juniper", &busy, seq(&fake.say(&busy, &person("paul"), json!({ "text": "steer-me please" }))));
+    support::until(WAIT, "the queued turn kept", || fragment_bridge::store::load(&state_dir).is_ok_and(|s| s.turns.contains_key(&queued))).await;
+    bridge.stop().await;
+    fake.until(WAIT, "its notices socket closed", |w| w.notices_open == 0).await;
+
+    let first = fake.chat("a-first", &["juniper"]);
+    fake.say(&first, &person("paul"), json!({ "text": "hello while you were away" }));
+    let bridge = support::start(cfg, support::script());
+    fake.until(WAIT, "the recovered turn running", |w| w.drafts.iter().any(|d| d.2 == queued && d.3.as_deref() == Some("waiting to be steered…"))).await;
+    fake.say(&busy, &person("paul"), json!({ "kind": "stop", "turn": queued }));
+    fake.until(WAIT, "the recovered turn stopped", |w| ends_of(w, &busy, &queued).iter().any(|e| e["outcome"] == "stopped")).await;
+    fake.until(WAIT, "the new chat answered", |w| replies(w, &first).len() == 1).await;
+    fake.with(|w| assert_eq!(w.live_opens, 0, "no `__live` socket"));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133, #1772's case): a start's listing that answers late keeps
+/// no chat from its news: a chat spoken in and one joined meanwhile are
+/// both answered before it answers (a notice names the one; the `joined`
+/// on its `tasks`, read at once, names the other). Method: a life that
+/// followed its chat; the next start's listing answers 10 s late.
+#[tokio::test]
+async fn a_slow_listing_keeps_no_chat_waiting() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let talk = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("notices-slow-listing");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start(cfg.clone(), support::script());
+    following(&fake, 2).await;
+    bridge.stop().await;
+    fake.until(WAIT, "its notices socket closed", |w| w.notices_open == 0).await;
+
+    fake.with(|w| w.list_delay_ms = 10_000);
+    let t = Instant::now();
+    let bridge = support::start(cfg, support::script());
+    fake.until(WAIT, "the notices socket open", |w| w.notices_open == 1).await;
+    fake.say(&talk, &person("paul"), json!({ "text": "hello while it lists" }));
+    let next = fake.chat("next", &[]);
+    fake.join(&next, "juniper");
+    fake.say(&next, &person("paul"), json!({ "text": "hello in the new chat" }));
+    fake.until(WAIT, "both answered", |w| replies(w, &talk).len() == 1 && replies(w, &next).len() == 1).await;
+    assert!(t.elapsed() < Duration::from_secs(10), "before the listing answered: {:?}", t.elapsed());
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133): a chat an agent joins is followed by the name its
+/// `joined` says, with no listing of its fragments.
+#[tokio::test]
+async fn a_join_is_followed_without_a_listing() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    fake.chat("talk", &["juniper"]);
+    let dir = support::dir("notices-join");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let listed = fake.with(|w| listings(w));
+    let next = fake.chat("next", &[]);
+    fake.join(&next, "juniper");
+    fake.say(&next, &person("paul"), json!({ "text": "hello in the new chat" }));
+    fake.until(WAIT, "its reply there", |w| replies(w, &next).len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fake.with(|w| assert_eq!(listings(w), listed, "no listing"));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133): notices that come while a chat is read fold into one
+/// read after it, however many come: a burst of a thousand records, each
+/// with its notice, is two reads at most. Method: a thousand records of a
+/// kind no turn starts at, written at once.
+#[tokio::test]
+async fn a_burst_of_notices_is_two_reads_at_most() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let talk = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("notices-burst");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    let before = fake.with(|w| w.reads_of(&talk, "chat"));
+    fake.with(|w| {
+        for n in 0..1000 {
+            w.append(&talk, "chat", &person("paul"), json!({ "kind": "note", "n": n }));
+        }
+    });
+    fake.until(WAIT, "a thousand notices sent", |w| w.notices_sent.iter().filter(|n| n.1 == talk).count() == 1000).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let reads = fake.with(|w| w.reads_of(&talk, "chat")) - before;
+    assert!((1..=2).contains(&reads), "a thousand notices, {reads} reads");
+    // and it reads on as ever
+    fake.say(&talk, &person("paul"), json!({ "text": "still there?" }));
+    fake.until(WAIT, "its reply", |w| replies(w, &talk).len() == 1).await;
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133): two agents of one computer in one chat are told each
+/// other's words (the cell's wake rule passes over a subscriber's own words
+/// alone, not every agent of the poster's computer), so one's hand-off
+/// reaches the other; neither is told of its own. Method: a person asks
+/// juniper to ask rowan; juniper's reply names rowan, who answers it.
+#[tokio::test]
+async fn agents_of_one_computer_are_told_each_others_words() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper", "rowan"]).await;
+    let group = fake.chat("group", &["juniper", "rowan"]);
+    let dir = support::dir("notices-two-agents");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 4).await;
+    fake.say(&group, &person("paul"), json!({ "text": "juniper, ask @rowan too", "to": ["npub1juniper"] }));
+    fake.until(WAIT, "juniper's hand-off, and rowan's answer to it", |w| replies(w, &group).len() == 2).await;
+    fake.with(|w| {
+        let by = |principal: &str| -> Vec<u64> { w.records(&group, "chat").iter().filter(|r| r["principal"] == principal && r["body"].get("turn").is_some()).map(seq).collect() };
+        let told = |agent: &str, s: u64| w.notices_sent.iter().any(|(a, f, c, n)| a == agent && *f == group && c == "chat" && *n == s);
+        let (juniper, rowan) = (by("npub1juniper"), by("npub1rowan"));
+        assert_eq!((juniper.len(), rowan.len()), (1, 1), "juniper hands off, rowan answers");
+        assert!(told("npub1rowan", juniper[0]) && !told("npub1juniper", juniper[0]), "juniper's words told to rowan alone");
+        assert!(told("npub1juniper", rowan[0]) && !told("npub1rowan", rowan[0]), "rowan's told to juniper alone");
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133): a notices socket a deploy cut silently (no close
+/// reaches the bridge, its pings unanswered) is opened again after twice
+/// its ping with nothing heard, and the sweep as it opens reads what was
+/// said meanwhile. Method: pings every 200 ms; the socket cut; a message.
+#[tokio::test]
+async fn a_silent_notices_socket_is_opened_again_and_swept() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let talk = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("notices-cut");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.keepalive_ping = Duration::from_millis(200);
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 2).await;
+    fake.cut_notices();
+    fake.say(&talk, &person("paul"), json!({ "text": "hello through the cut" }));
+    fake.until(WAIT, "its reply, read by the sweep", |w| replies(w, &talk).len() == 1).await;
+    fake.with(|w| assert_eq!(w.notices_opens, 2, "opened again once"));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133): a chat its agent was removed from is asked of once
+/// more, at the next sweep, where the bridge finds the agent gone, and by
+/// no sweep after: the bridge keeps no chat it no longer follows. Method:
+/// the agent removed from one of two chats, then two sweeps (the notices
+/// socket cut twice).
+#[tokio::test]
+async fn a_chat_its_agent_left_is_read_by_no_later_sweep() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let talk = fake.chat("talk", &["juniper"]);
+    let grove = fake.chat("grove", &["juniper"]);
+    let dir = support::dir("notices-left");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.keepalive_ping = Duration::from_millis(200);
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 3).await;
+    fake.with(|w| w.fragments.get_mut(&grove).expect("a chat").members.retain(|m| m.principal != "npub1juniper"));
+    let asked = |w: &World| w.calls.iter().filter(|c| c.contains(&format!("/api/f/{grove}/"))).count();
+    let before = fake.with(|w| asked(w));
+    fake.cut_notices();
+    fake.until(WAIT, "the next sweep, grove asked of", |w| w.notices_opens == 2 && w.reads_of(&talk, "chat") == 2 && asked(w) > before).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = fake.with(|w| asked(w));
+    fake.cut_notices();
+    fake.until(WAIT, "the sweep after", |w| w.notices_opens == 3 && w.reads_of(&talk, "chat") == 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fake.with(|w| assert_eq!(asked(w), after, "grove asked of by no later sweep: {:?}", &w.calls[w.calls.len().saturating_sub(20)..]));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133; docs/technical-debt-ledger.md): on a platform that
+/// refuses the notices socket (one before it: a rolled-back cell answers
+/// 401), every chat is read every `NOTICES_REFUSED_SWEEP_MS` instead, so a
+/// message is answered within it; no `__live` socket opens. Method: the
+/// route refused from the start; a message once the start's sweep read.
+#[tokio::test]
+async fn a_refused_notices_socket_has_every_chat_read_every_30_s() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let talk = fake.chat("talk", &["juniper"]);
+    fake.with(|w| w.refuse_notices = true);
+    let dir = support::dir("notices-refused");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    fake.until(WAIT, "the start's sweep", |w| w.reads_of(&talk, "chat") == 1).await;
+    let t = Instant::now();
+    fake.say(&talk, &person("paul"), json!({ "text": "hello without notices" }));
+    let within = fragment_bridge::limits::NOTICES_REFUSED_SWEEP_MS + WAIT;
+    fake.until(within, "its reply, read by the next sweep", |w| replies(w, &talk).len() == 1).await;
+    eprintln!("refused notices: a message to its reply in {} ms", t.elapsed().as_millis());
+    fake.with(|w| assert_eq!((w.notices_opens, w.live_opens), (0, 0), "no notices socket, nor `__live`"));
+    bridge.stop().await;
+}

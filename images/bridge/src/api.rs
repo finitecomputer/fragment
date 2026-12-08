@@ -283,6 +283,10 @@ pub struct FragmentEntry {
     /// titles an agent fragment so); empty when it has none.
     #[serde(default)]
     pub title: String,
+    /// When its chat was last said something in, in ms (none when nothing
+    /// was, or from a platform before it): a sweep reads the newest first.
+    #[serde(default, rename = "previewAt")]
+    pub preview_at: Option<i64>,
 }
 
 /// A fragment name's label: `todo` of `todo--k3x9` (decision 47).
@@ -460,11 +464,16 @@ pub struct Posted {
     pub seq: Option<u64>,
 }
 
-/// A page of records: `{channel, records, next}`.
+/// A page of records: `{channel, records, next, more}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub records: Vec<Record>,
     pub next: u64,
+    /// Records remain past it: a page cut short by its bodies' bytes
+    /// (`limits::CHANNEL_PAGE_MAX_BYTES`) says so. False from a platform
+    /// before it, whose pages end at their count alone.
+    #[serde(default)]
+    pub more: bool,
 }
 
 /// One file of a fragment at main (`GET /api/f/{name}/files`).
@@ -699,6 +708,13 @@ impl Api {
         net::connect_ws(&self.base, "/api/computer/keepalive", &[]).await
     }
 
+    /// `GET /api/computer/notices`, a WebSocket that says which chat has
+    /// news for which agent (`posted`), holding nothing awake; refused by a
+    /// platform before it (`WsError::Refused`).
+    pub async fn notices(&self) -> Result<ClientWs, net::WsError> {
+        net::open_ws(&self.base, "/api/computer/notices", &[]).await
+    }
+
     // ---- as an agent ----
 
     /// `GET /api/fragments`: the fragments the agent holds a role on.
@@ -787,9 +803,12 @@ impl Api {
         self.json(Method::POST, &format!("/api/f/{}/subscriptions", name(fragment)?), Some(agent), Some(json!({ "channel": channel, "wake": true }))).await
     }
 
-    /// `GET /api/f/{name}/channels/{channel}?after=&limit=`.
+    /// `GET /api/f/{name}/channels/{channel}?after=&limit=`, read whole up
+    /// to a page's own bound (`PAGE_ANSWER_MAX_BYTES`).
     pub async fn records(&self, agent: &str, fragment: &str, channel: &str, after: u64, limit: u32) -> Result<Page, ApiError> {
-        self.json(Method::GET, &format!("/api/f/{}/channels/{}?after={after}&limit={limit}", name(fragment)?, encode(channel)), Some(agent), None).await
+        let path = format!("/api/f/{}/channels/{}?after={after}&limit={limit}", name(fragment)?, encode(channel));
+        let bytes = self.call(Method::GET, &path, Some(agent), None, limits::PAGE_ANSWER_MAX_BYTES).await?;
+        serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(format!("{path}: {e}")))
     }
 
     /// A recovery page, capped by the lookup's remaining byte budget before
@@ -1024,12 +1043,6 @@ impl Api {
         let path = if itself { path } else { format!("{path}?for={}", encode(owner)) };
         self.json(method, &path, Some(agent), body).await
     }
-
-    /// `GET /f/{name}/__live`, as the agent.
-    pub async fn live(&self, agent: &str, fragment: &str) -> Result<ClientWs, String> {
-        let fragment = name(fragment).map_err(|e| e.to_string())?;
-        net::connect_ws(&self.base, &format!("/f/{fragment}/__live"), &[(AGENT_HEADER, agent.to_string())]).await
-    }
 }
 
 /// Whether a status is the platform's "too many": a draft past the pace.
@@ -1042,7 +1055,7 @@ mod tests {
     use super::*;
 
     fn listed(name: &str, kind: &str, owned: bool) -> FragmentEntry {
-        FragmentEntry { name: name.into(), role: "editor".into(), kind: kind.into(), owned, title: String::new() }
+        FragmentEntry { name: name.into(), role: "editor".into(), kind: kind.into(), owned, title: String::new(), preview_at: None }
     }
 
     /// Valid: the chat its owner owns labelled `<label>-chat`, whatever its

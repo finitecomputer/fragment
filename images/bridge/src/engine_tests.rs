@@ -1462,7 +1462,7 @@ fn two_agents_run_at_once() {
 }
 
 /// Goal: a routine on the agent's `tasks` channel is a turn in its chat, as
-/// its owner; `joined` asks for a new listing.
+/// its owner; `joined` names the fragment to follow.
 #[test]
 fn tasks_start_routines() {
     let a = agent("juniper");
@@ -1475,7 +1475,7 @@ fn tasks_start_routines() {
     assert_eq!((t.fragment.as_str(), t.asker.as_str()), ("talk--k3x9", "npub1paul"));
     assert_eq!(t.turn, records::turn_id(&a.fragment, &a.fragment, "tasks", 1));
     let j = e.step(Input::Record { agent: a.fragment.clone(), fragment: a.fragment.clone(), record: task(2, json!({ "kind": "joined", "fragment": "new--k3x9" })), view: None, since: 0 }, T0);
-    assert!(j.effects.contains(&Effect::Discover { agent: a.fragment.clone(), joined: Some("new--k3x9".into()) }));
+    assert!(j.effects.contains(&Effect::Joined { agent: a.fragment.clone(), fragment: Some("new--k3x9".into()) }));
     // a `tasks` record on another fragment is no task
     let other = e.step(Input::Record { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), record: task(3, json!({ "kind": "joined" })), view: None, since: 0 }, T0);
     assert!(other.effects.is_empty());
@@ -3250,7 +3250,7 @@ impl World {
                     };
                     self.tells.push(Told { life: self.lives, turn, seq, claim, held });
                 }
-                Effect::Draft { .. } | Effect::Keepalive(_) | Effect::Discover { .. } | Effect::ComputerAnswered { .. } | Effect::Runtime { command: Command::Aside { .. }, .. } => {}
+                Effect::Draft { .. } | Effect::Keepalive(_) | Effect::Joined { .. } | Effect::ComputerAnswered { .. } | Effect::Runtime { command: Command::Aside { .. }, .. } => {}
             }
         }
     }

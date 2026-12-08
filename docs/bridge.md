@@ -43,11 +43,11 @@ computer's own:
 - the computer's: `GET /api/computer` (`?simplex=1` from an image that
   names a SimpleX core; on a disk, what its mount did, until a read has
   said it: `disk.rs`), `POST /api/computer/door`, and the WebSockets
-  `GET /api/computer/keepalive` and `GET /api/computer/relay`;
+  `GET /api/computer/keepalive`, `GET /api/computer/notices` and
+  `GET /api/computer/relay`;
 - what an agent follows: `GET /api/fragments`, and on each fragment
   `GET …/channels`, `…/channels/{c}`, `…/members` and `…/subscriptions`
-  (`POST` one when it has none), `GET /f/{f}/__people`, and the
-  `/f/{f}/__live` socket;
+  (`POST` one when it has none), and `GET /f/{f}/__people`;
 - what it writes: `POST …/channels/chat`, `…/channels/work` and its own
   `…/channels/tasks` (an ask's answer), `PUT …/channels/chat/draft`,
   `PUT` and `GET …/blobs/{sha256}` (an upload refused, as a viewer's in
@@ -61,6 +61,22 @@ The script runtime also calls its own fragment's `…/schedules?for=`, and
 a connector's `…/door?for=` (the lanes' refused bind). `hermes-boot`
 calls its own fragment's `…/files`, `…/file` and `POST …/files`, and its
 owner's skills' `…/files?for=` and `…/file?for=`.
+
+## What it follows
+
+Each agent follows its own `tasks` and the `chat` of every other
+fragment it is in and may post in: a wake subscription made at first
+sight, and the channel read from the engine's cursor. The notices socket
+(docs/computers.md) says which chat has news for which agent, and the
+bridge reads that chat; each time the socket opens (a start, or again
+after a deploy cut it), it reads every chat once, each agent's `tasks`
+first, then the latest, `SWEEP_READS_AT_ONCE` at a time. A `joined` on
+`tasks` names the chat to follow; an agent's fragments are listed at a
+start and every `DISCOVER_EVERY_MS`, for a chat never seen. Nothing caps
+the chats followed (`LISTED_FRAGMENTS_MAX` bounds a listing): one idle
+costs a subscription and a task that waits. A platform that refuses the
+socket has every chat read every `NOTICES_REFUSED_SWEEP_MS` instead
+(docs/technical-debt-ledger.md).
 
 ## Settings
 
