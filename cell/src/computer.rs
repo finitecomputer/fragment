@@ -118,7 +118,18 @@ pub(crate) fn tell<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std
 /// failed: a computer not made has no guest, and a guest that missed it
 /// reads its view at its next start or socket opening.
 pub(crate) async fn view_changed(env: &Env, computer: &str, from: &str) {
-    match tell(env, computer, &calls::ViewChanged {}).await {
+    told_changed(env, computer, from, false).await;
+}
+
+/// `view_changed`, its owner's connections changed where they are kept (a
+/// sign-in): the states `computer` kept of them are forgotten, so its
+/// guest's next read takes them from there, never a copy older than it.
+pub(crate) async fn connections_changed(env: &Env, computer: &str) {
+    told_changed(env, computer, "connections", true).await;
+}
+
+async fn told_changed(env: &Env, computer: &str, from: &str, connections: bool) {
+    match tell(env, computer, &calls::ViewChanged { connections }).await {
         Ok(()) => {}
         Err(e) if e.code == ErrorCode::NotFound => {}
         Err(e) => console_log!("{}", serde_json::json!({ "view-changed": from, "computer": computer, "error": e.code })),

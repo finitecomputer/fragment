@@ -3693,11 +3693,11 @@ impl ComputerCell {
                 (BTreeMap::new(), now + STATES_RETRY_MS, true)
             }
         };
-        // told newer ones meanwhile (a disconnect's): those stand
+        // told newer ones meanwhile (a disconnect's), which stand, or told to
+        // forget them (a sign-in's: `forget_states`): what this read found
+        // may be older than that, and is kept by no one
         if self.states_told.get() != told {
-            if let Some((newer, _)) = self.states.borrow().as_ref() {
-                return newer.clone();
-            }
+            return self.states.borrow().as_ref().map_or(states, |(newer, _)| newer.clone());
         }
         *self.states.borrow_mut() = Some((states.clone(), until));
         self.states_failed.set(failed);
@@ -3721,6 +3721,16 @@ impl ComputerCell {
             self.set_meta(MetaKey::WorkosUser, &json!({ "owner": owner, "issuer": issuer, "subject": s }).to_string())?;
         }
         Ok(subject)
+    }
+
+    /// Its owner's connections changed where they are kept (a sign-in:
+    /// `calls::ViewChanged`): the states it kept are forgotten, read again
+    /// at their next use, and a read of them under way keeps nothing it
+    /// found (`connection_states`).
+    fn forget_states(&self) {
+        *self.states.borrow_mut() = None;
+        self.states_failed.set(false);
+        self.states_told.set(self.states_told.get() + 1);
     }
 
     /// One connection's state, as a swap just learned it from Pipes: its
@@ -4113,8 +4123,11 @@ impl ComputerCell {
                 reply::<calls::AlwaysOn>(self.view().await)
             }
             calls::ViewChanged::PATH => {
-                decode::<calls::ViewChanged>(&body)?;
+                let b: calls::ViewChanged = decode(&body)?;
                 self.must(MetaKey::Id)?;
+                if b.connections {
+                    self.forget_states();
+                }
                 self.view_changed();
                 reply::<calls::ViewChanged>(Ok(calls::Done {}))
             }

@@ -680,23 +680,17 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
     }
 }
 
-/// The person's computer told their connections' states after a sign-in
-/// connected one, so its guest is given it at once rather than once the
-/// states it kept age out (`disconnected_told`, the other way). Logged,
-/// never failed: the connection is made, and the guest has it by then.
+/// The person's computer told their connections changed after a sign-in
+/// connected one (`computer::connections_changed`): it forgets the states
+/// it kept, and its guest reads its view again, those states read from
+/// where they are kept (a read of them that fails makes the view partial,
+/// which its guest reads again). So its guest has the connection at once,
+/// and no copy of the states read here can land after a disconnect's.
+/// Logged, never failed: the connection is made.
 async fn connected_told(req: &Request, env: &Env, url: &Url) {
-    let cfg = Config::from_env(env);
-    let told = async {
-        let Some((_, live)) = crate::auth::platform_session(req, env, url).await? else { return Ok(()) };
-        let person = live.identity.id.as_str();
-        let mut listed = ListedAccounts::default();
-        let states = connection_states(env, cfg, person, workos_user(env, cfg, person), Some(&mut listed)).await?;
-        let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
-        crate::computer::tell(env, &fragment_core::computer::default_computer_of(person), &told).await
-    };
-    match told.await {
-        Ok(()) => {}
-        Err(e) if e.code == ErrorCode::NotFound => {}
+    match crate::auth::platform_session(req, env, url).await {
+        Ok(Some((_, live))) => crate::computer::connections_changed(env, &fragment_core::computer::default_computer_of(&live.identity.id)).await,
+        Ok(None) => {}
         Err(e) => console_error!("{}", json!({ "connection-sign-in": "connected", "computer-not-told": e.code })),
     }
 }
