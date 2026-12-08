@@ -1131,23 +1131,41 @@ mod tests {
             .to_string();
             for conn in platform.incoming() {
                 let mut conn = conn.unwrap();
-                let mut buf = [0u8; 8192];
-                let n = conn.read(&mut buf).unwrap();
-                tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).unwrap();
+                // the whole request, its body by its length
+                let (mut req, mut buf) = (Vec::new(), [0u8; 8192]);
+                let (head, body) = loop {
+                    let n = conn.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                        if req.len() >= end + 4 + len || n == 0 {
+                            break (text[..end].to_string(), text[end + 4..].to_string());
+                        }
+                    }
+                    assert!(n > 0, "the request ended early: {text}");
+                };
+                tx.send((head, body)).unwrap();
                 conn.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len()).as_bytes()).unwrap();
-                // what is left of the request read, so its close is no reset
-                let _ = std::io::copy(&mut conn, &mut std::io::sink());
             }
         });
+        let people_asked = |body: &str| {
+            let mut p: Vec<String> = serde_json::from_str::<serde_json::Value>(body).unwrap()["people"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+            p.sort();
+            p
+        };
         let lines = wake_slept(&state, &url).unwrap();
-        let req = asked.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(req.starts_with("POST /api/admin/computers/wake HTTP/1.1"), "{req}");
+        let (head, body) = asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(head.starts_with("POST /api/admin/computers/wake HTTP/1.1"), "{head}");
+        assert_eq!(people_asked(&body), ["failed", "falls-back", "slow", "up", "wont"]);
         assert!(lines.iter().any(|l| l == "woke c2 of falls-back: not awake") && lines.len() == 5, "{lines:?}");
         let mut left = asleep_at_stop(&state).unwrap();
         left.sort();
         assert_eq!(left, ["failed", "slow", "wont"]);
-        // replay: the next start asks for those left, and they stay
+        // replay: the next start asks for those left alone, and they stay
         wake_slept(&state, &url).unwrap();
+        let (_, body) = asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(people_asked(&body), ["failed", "slow", "wont"]);
         let mut again = asleep_at_stop(&state).unwrap();
         again.sort();
         assert_eq!(again, ["failed", "slow", "wont"]);

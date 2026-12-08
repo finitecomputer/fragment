@@ -4670,7 +4670,7 @@ const ROOM_CHECKS: [&str; 6] = [
     "the save set aside is kept through the saves after it, its view says so, and its owner's export copies it beside the newest save, each record as stored",
     "with no save before it, a save that does not fit is a strike as before: it won't wake, nothing set aside, never started with nothing",
     "its owner's wake makes that one start and answers starting: the start from the save before is its alarm's, never the wake's to wait for",
-    "the node crashed as its wake's start fails on the newest save, its isolate gone before it set that save aside (the lever's stall-failing-start): the node back, its alarms alone carry it on: that start a strike, made again, the save set aside as it fails again, and the start from the save before comes up",
+    "the node crashed as its wake's start fails on the newest save, its isolate gone before it set that save aside (the lever's stall-failing-start): the node back, its alarms alone carry it on: that start made again, the save set aside as it fails again, and the start from the save before comes up",
 ];
 
 /// A save that no longer fits its computer's disk (Paul, 2026-11-20:
@@ -4775,7 +4775,7 @@ pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
     // as failing (`destroying`), and its isolate goes before it sets that
     // save aside or says why (the lever's stall-failing-start holds it in
     // that gap). The node back, no request drives it: its alarm (the
-    // lever's alarm-in) takes it over, that start a strike (cell `adopt`);
+    // lever's alarm-in) takes it over, that start failed (cell `adopt`);
     // the start made again fails on that save, sets it aside, and the next
     // alarm makes the start from the save before (generations g, g+1, g+2)
     if s.hosted() {
