@@ -106,6 +106,12 @@ pub struct World {
     pub notices_sent: Vec<(String, String, String, u64)>,
     /// `{"type":"computer"}` frames sent (`view_changed`).
     pub views_told: u32,
+    /// While set, the notices socket says nothing of the view, as it opens
+    /// or as it changes: a cell before the view's notices (a rollback).
+    pub notices_say_no_view: bool,
+    /// The next this many reads of the view say `partial`, as one the
+    /// platform served while its owner's Vault did not answer.
+    pub partial_views: u32,
     /// The next this many catch-up reads of each fragment named here
     /// answer 503.
     pub fail_reads_of: BTreeMap<String, u32>,
@@ -305,6 +311,9 @@ impl World {
     /// seat, an agent's `agent.json`): each notices socket open is told so,
     /// as the cell's Computer tells its guest (`view_changed`); counted.
     pub fn view_changed(&mut self) {
+        if self.notices_say_no_view {
+            return;
+        }
         for (_, tx) in &self.notices {
             let _ = tx.send(Message::text(json!({ "type": "computer" }).to_string()));
         }
@@ -726,7 +735,12 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                 w.fail_computer_reads -= 1;
                 return refuse(StatusCode::SERVICE_UNAVAILABLE, "a failed read, as asked");
             }
-            return answer(StatusCode::OK, w.computer.clone());
+            let mut view = w.computer.clone();
+            if w.partial_views > 0 {
+                w.partial_views -= 1;
+                view["partial"] = json!(true);
+            }
+            return answer(StatusCode::OK, view);
         }
         (Method::POST, ["api", "computer", "door"]) => {
             let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
@@ -801,6 +815,10 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                     // one at a time, as the platform's: the one before is closed
                     for (_, before) in w.notices.drain(..) {
                         let _ = before.send(Message::Close(None));
+                    }
+                    // it opens saying the view changed, as the cell's does
+                    if !w.notices_say_no_view {
+                        let _ = tx.send(Message::text(json!({ "type": "computer" }).to_string()));
                     }
                     w.notices.push((id, tx));
                     w.notices_open = 1;

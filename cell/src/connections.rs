@@ -680,6 +680,27 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
     }
 }
 
+/// The person's computer told their connections' states after a sign-in
+/// connected one, so its guest is given it at once rather than once the
+/// states it kept age out (`disconnected_told`, the other way). Logged,
+/// never failed: the connection is made, and the guest has it by then.
+async fn connected_told(req: &Request, env: &Env, url: &Url) {
+    let cfg = Config::from_env(env);
+    let told = async {
+        let Some((_, live)) = crate::auth::platform_session(req, env, url).await? else { return Ok(()) };
+        let person = live.identity.id.as_str();
+        let mut listed = ListedAccounts::default();
+        let states = connection_states(env, cfg, person, workos_user(env, cfg, person), Some(&mut listed)).await?;
+        let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
+        crate::computer::tell(env, &fragment_core::computer::default_computer_of(person), &told).await
+    };
+    match told.await {
+        Ok(()) => {}
+        Err(e) if e.code == ErrorCode::NotFound => {}
+        Err(e) => console_error!("{}", json!({ "connection-sign-in": "connected", "computer-not-told": e.code })),
+    }
+}
+
 /// Their own keys changed (M16: their Vault's): their open pages read
 /// their computer again, whose agents' models may change, and so does its
 /// guest. Logged, never failed.
@@ -850,7 +871,10 @@ async fn finish_connection(req: &Request, env: &Env, url: &Url, provider: &str) 
     let code = crate::auth::query(url, "code").filter(|c| own_signin::valid_code(c) && crate::auth::query(url, "error").is_none());
     let call = FinishConnection::of(bound, session, provider.to_string(), code);
     Ok(match crate::ask_registry(env, &call).await {
-        Ok(ConnectionFinished::Connected) => Ok(()),
+        Ok(ConnectionFinished::Connected) => {
+            connected_told(req, env, url).await;
+            Ok(())
+        }
         Ok(ConnectionFinished::NotUnderWay) => Err(Unfinished::NotUnderWay),
         Ok(ConnectionFinished::Declined) => Err(Unfinished::Declined),
         Ok(ConnectionFinished::CodeRefused) => Err(Unfinished::CodeRefused),

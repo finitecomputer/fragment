@@ -121,6 +121,72 @@ async fn a_failed_view_read_is_asked_again() {
     bridge.stop().await;
 }
 
+/// Goal (FIN-1133): an agent assigned whose `agent.json` did not read at
+/// its notice is read again on a backoff, not left out until the view
+/// changes once more. Method: the next two reads of any `agent.json`
+/// answer 503 (the computer's two agents', each read again); maple
+/// assigned and spoken to.
+#[tokio::test]
+async fn an_agent_whose_file_did_not_read_is_read_again() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    fake.chat("talk", &["juniper"]);
+    let dir = support::dir("notices-view-unread");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    let grove = fake.chat("grove", &["maple"]);
+    fake.with(|w| w.fail_agent_json = 2);
+    fake.add_agent("maple");
+    fake.say(&grove, &person("paul"), json!({ "text": "hello maple" }));
+    fake.until(WAIT, "maple's reply, its file read again", |w| replies(w, &grove).len() == 1).await;
+    fake.with(|w| assert_eq!(w.fail_agent_json, 0, "both failed reads were asked"));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133): a view the platform served short of its credentials
+/// (`partial`) is read again on a backoff until it is whole, and no more
+/// after. Method: the next two reads of the view say `partial`; maple
+/// assigned; the view's reads counted.
+#[tokio::test]
+async fn a_partial_view_is_read_again_until_whole() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    fake.chat("talk", &["juniper"]);
+    let dir = support::dir("notices-view-partial");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    let reads = |w: &World| w.calls.iter().filter(|c| *c == "GET /api/computer").count();
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let before = fake.with(|w| reads(w));
+    fake.with(|w| w.partial_views = 2);
+    fake.add_agent("maple");
+    fake.until(WAIT, "two partial reads and a whole one", |w| w.partial_views == 0 && reads(w) == before + 3).await;
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    fake.with(|w| assert_eq!(reads(w), before + 3, "no read once it was whole"));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133, a rollback): against a cell before the view's notices
+/// (its notices socket says nothing of the view), a bridge reads its view
+/// once a ping's interval passes with nothing said, and on the sweep's
+/// beat after, so an agent assigned is still followed. Method: the fake's
+/// socket says no `computer`; pings every 2 s; maple assigned and spoken
+/// to as soon as the socket opened.
+#[tokio::test]
+async fn a_cell_before_view_notices_has_its_view_read_on_a_beat() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    fake.chat("talk", &["juniper"]);
+    fake.with(|w| w.notices_say_no_view = true);
+    let dir = support::dir("notices-view-older");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.keepalive_ping = Duration::from_millis(2_000);
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 2).await;
+    let grove = fake.chat("grove", &["maple"]);
+    fake.add_agent("maple");
+    fake.say(&grove, &person("paul"), json!({ "text": "hello maple" }));
+    fake.until(WAIT, "maple's reply, its view read on the older cell's beat", |w| replies(w, &grove).len() == 1).await;
+    bridge.stop().await;
+}
+
 /// Goal (FIN-1133, #1772's case): a chat whose reads fail during the
 /// start's sweep is read again after a backoff and answered, and keeps no
 /// other chat waiting. Method: twenty chats, the first's next two reads

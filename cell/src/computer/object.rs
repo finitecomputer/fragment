@@ -60,6 +60,8 @@ const USES_OWED: &str = "uses_owed:";
 const STATES_TTL_MS: i64 = 60_000;
 /// After WorkOS did not answer, its states are asked again no sooner.
 const STATES_RETRY_MS: i64 = 10_000;
+/// What its guest is told on its notices socket when its view changed.
+const VIEW_CHANGED: &str = r#"{"type":"computer"}"#;
 
 /// Agent fragments one computer runs.
 const AGENTS_MAX: u64 = 16;
@@ -623,6 +625,9 @@ pub struct ComputerCell {
     /// states (`computer/own-keys`): a read of its own begun before one
     /// answers older states, and does not draw over them.
     states_told: std::cell::Cell<u64>,
+    /// Whether the states it holds are the nothing a failed read of them
+    /// left (`connection_states`): the guest's view says it is partial.
+    states_failed: std::cell::Cell<bool>,
     /// Its owner was wiped (`wiped`'s row, read as it starts, or set by
     /// the wipe): no write lands, and it answers as no computer.
     wiped: std::cell::Cell<bool>,
@@ -709,6 +714,7 @@ impl DurableObject for ComputerCell {
             states: RefCell::default(),
             accounts: RefCell::default(),
             states_told: std::cell::Cell::new(0),
+            states_failed: std::cell::Cell::new(false),
             wiped: std::cell::Cell::new(wiped),
             heard_ms: std::cell::Cell::new(None),
             disk_unusable: RefCell::new(None),
@@ -1948,7 +1954,7 @@ impl ComputerCell {
                 return vec![];
             }
         };
-        self.vault_usable(&agents).await.0.into_iter().flat_map(|u| u.2).collect()
+        self.vault_usable(&agents).await.unwrap_or_default().0.into_iter().flat_map(|u| u.2).collect()
     }
 
     /// Sets its running start `generation`'s egress intercepts again
@@ -2021,16 +2027,16 @@ impl ComputerCell {
     /// owner's Vault answers (vault.rs `names`). A Vault that does not
     /// answer is logged and lends none: the catalog's other credentials
     /// never wait on it.
-    async fn vault_usable(&self, agents: &[(String, String)]) -> crate::vault::Names {
+    async fn vault_usable(&self, agents: &[(String, String)]) -> Option<crate::vault::Names> {
         let owner = match self.meta(MetaKey::Owner) {
             Ok(Some(owner)) if !agents.is_empty() => owner,
-            _ => return crate::vault::Names::default(),
+            _ => return Some(crate::vault::Names::default()),
         };
         match crate::vault::names(&self.env, &owner, agents).await {
-            Ok(names) => names,
+            Ok(names) => Some(names),
             Err(e) => {
                 self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "vault": "names", "error": e.code }), json!({ "message": e.message }));
-                crate::vault::Names::default()
+                None
             }
         }
     }
@@ -3555,7 +3561,10 @@ impl ComputerCell {
         // each agent's person's Vault's secrets bound to it, as own keys with
         // no variable (FIN-466): their hosts caught before the guest can know one
         let agents: Vec<(String, String)> = view.agents.iter().map(|a| (a.fragment.clone(), a.identity.clone())).collect();
-        let crate::vault::Names(usable, mut own) = self.vault_usable(&agents).await;
+        let names = self.vault_usable(&agents).await;
+        // a Vault that did not answer lends nothing now: its guest reads again
+        view.partial = names.is_none();
+        let crate::vault::Names(usable, mut own) = names.unwrap_or_default();
         // with any it still owes its owner's Vault: never handed over from its guest's request
         own.extend(self.owed_own()?);
         self.arm_more(usable.iter().flat_map(|u| u.2.iter().cloned()).collect()).await;
@@ -3582,6 +3591,7 @@ impl ComputerCell {
             return Ok(view);
         }
         let states = self.connection_states(&view.owner).await;
+        view.partial |= self.states_failed.get();
         let all_accounts = self.accounts.borrow().clone();
         for agent in &mut view.agents {
             let agent_grants = Grants { connections: agent.connections.clone(), accounts: agent.accounts.clone(), account_sets: agent.account_sets.clone(), lend: None };
@@ -3676,11 +3686,11 @@ impl ComputerCell {
         }
         let told = self.states_told.get();
         let mut listed = crate::connections::ListedAccounts::default();
-        let (states, until) = match crate::connections::connection_states(&self.env, self.cfg, owner, self.workos_user(owner), Some(&mut listed)).await {
-            Ok(s) => (s, now + STATES_TTL_MS),
+        let (states, until, failed) = match crate::connections::connection_states(&self.env, self.cfg, owner, self.workos_user(owner), Some(&mut listed)).await {
+            Ok(s) => (s, now + STATES_TTL_MS, false),
             Err(e) => {
                 self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "failed": "connection-states", "error": e.code }), json!({ "message": e.message }));
-                (BTreeMap::new(), now + STATES_RETRY_MS)
+                (BTreeMap::new(), now + STATES_RETRY_MS, true)
             }
         };
         // told newer ones meanwhile (a disconnect's): those stand
@@ -3690,6 +3700,7 @@ impl ComputerCell {
             }
         }
         *self.states.borrow_mut() = Some((states.clone(), until));
+        self.states_failed.set(failed);
         *self.accounts.borrow_mut() = crate::connections::held_of(self.cfg, &listed);
         states
     }
@@ -3712,10 +3723,19 @@ impl ComputerCell {
         Ok(subject)
     }
 
-    /// One connection's state, as a swap just learned it from Pipes.
+    /// One connection's state, as a swap just learned it from Pipes: its
+    /// guest is told when that changed what its view lists.
     fn note_state(&self, provider: &str, state: ProviderState) {
-        if let Some((states, _)) = self.states.borrow_mut().as_mut() {
-            states.insert(provider.to_string(), state);
+        if self.noted_state(provider, state) {
+            self.view_changed();
+        }
+    }
+
+    /// Whether `state` changed the one kept for `provider`.
+    fn noted_state(&self, provider: &str, state: ProviderState) -> bool {
+        match self.states.borrow_mut().as_mut() {
+            Some((states, _)) => states.insert(provider.to_string(), state) != Some(state),
+            None => false,
         }
     }
 
@@ -3724,12 +3744,16 @@ impl ComputerCell {
     fn note_account(&self, provider: &str, id: &str, state: ProviderState) {
         let mut accounts = self.accounts.borrow_mut();
         let Some(held) = accounts.get_mut(provider) else { return };
+        let mut changed = false;
         for a in held.iter_mut().filter(|a| a.id == id) {
+            changed |= a.state != state;
             a.state = state;
         }
         let connected = held.iter().any(|a| a.state == ProviderState::Connected);
         drop(accounts);
-        self.note_state(provider, if connected { ProviderState::Connected } else { state });
+        if self.noted_state(provider, if connected { ProviderState::Connected } else { state }) || changed {
+            self.view_changed();
+        }
     }
 
     /// The sign-in `nonce` names, begun here before the move (M16: a
@@ -3815,6 +3839,7 @@ impl ComputerCell {
                 }),
             room_first: saves.update_waits(),
             simplex_moved: vec![],
+            partial: false,
             kept: stored.and_then(|s| s.kept(&self.cfg.book)),
         }))
     }
@@ -4124,6 +4149,7 @@ impl ComputerCell {
                     // its guest reads its agents' connections again when they changed
                     let changed = self.states.borrow().as_ref().is_none_or(|(held, _)| *held != states) || *self.accounts.borrow() != accounts;
                     *self.states.borrow_mut() = Some((states, self.now() + STATES_TTL_MS));
+                    self.states_failed.set(false);
                     *self.accounts.borrow_mut() = accounts;
                     self.states_told.set(self.states_told.get() + 1);
                     if changed {
@@ -5075,6 +5101,9 @@ impl ComputerCell {
     /// lifecycle never counts it, and its close is no keepalive's. One at a
     /// time: a guest opens another only once it has given up on the last,
     /// so those before it are closed (bounded, however its connections end).
+    /// It opens saying the view changed (`view_changed`): the guest reads
+    /// its view at that, and a guest that hears nothing of it knows it
+    /// speaks with a cell before such notices (bridge.rs `notices`).
     fn notices_socket(&self, req: &Request) -> CellResult<Response> {
         if req.headers().get("upgrade")?.is_none_or(|u| !u.eq_ignore_ascii_case("websocket")) {
             return Err(CellError::invalid("the notices socket is a WebSocket"));
@@ -5086,6 +5115,7 @@ impl ComputerCell {
         // tagged with its container's start: an earlier start's is told nothing
         let generation = format!("n{}", self.lifecycle()?.generation());
         self.state.accept_websocket_with_tags(&pair.server, &["notices", &generation]);
+        pair.server.send_with_str(VIEW_CHANGED)?;
         Ok(Response::from_websocket(pair.client)?)
     }
 
@@ -5114,7 +5144,7 @@ impl ComputerCell {
     /// One not sent is passed over: a guest that missed it opens its socket
     /// again, and reads its view then.
     fn view_changed(&self) {
-        self.to_guest(r#"{"type":"computer"}"#);
+        self.to_guest(VIEW_CHANGED);
     }
 
     /// `frame` sent on each notices socket of the running start.

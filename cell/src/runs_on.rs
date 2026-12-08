@@ -133,7 +133,7 @@ pub(crate) fn wake_url(computer: &str) -> String {
 }
 
 impl FragmentCell {
-    /// Its `agent.json` moved (plane.rs `interpret`): the computer it runs
+    /// Its `agent.json` moved (plane.rs `interpret_locked`): the computer it runs
     /// on, if any, has its guest read it again (`computer::view_changed`),
     /// at once rather than at a poll.
     pub(crate) fn agent_json_moved(&self) {

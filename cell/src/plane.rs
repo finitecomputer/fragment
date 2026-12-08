@@ -1004,10 +1004,6 @@ impl FragmentCell {
                 if let Err(e) = self.card_content_moved() {
                     self.event("card.want-failed", &e.message, json!({ "code": e.code }));
                 }
-                // an agent's settings moved: its computer's guest reads them again
-                if moved.paths.iter().any(|p| p == crate::runs_on::AGENT_JSON) {
-                    self.agent_json_moved();
-                }
             }
         }
         self.schedule().await?;
@@ -1028,6 +1024,11 @@ impl FragmentCell {
             let moved = self.refresh_pin(which).await?;
             if *which == "main" && moved.changed {
                 self.broadcast_change(moved.to.as_deref(), &moved.paths);
+                // an agent's settings moved: its computer's guest reads them
+                // again (told in the pin's turn, so no failure after it is lost)
+                if moved.paths.iter().any(|p| p == crate::runs_on::AGENT_JSON) {
+                    self.agent_json_moved();
+                }
                 let depth = self.commit_depth(moved.to.as_deref())?;
                 self.fire_files(moved.to.as_deref(), &moved.paths, depth, read_only)?;
                 self.search_forget(&moved.removed)?;

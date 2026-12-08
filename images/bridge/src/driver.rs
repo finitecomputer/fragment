@@ -617,8 +617,11 @@ fn runtime_result(r: Result<Result<(), crate::runtime::RuntimeError>, tokio::tas
 
 /// Reads `GET /api/computer` in a task of its own (a slow platform never
 /// holds the engine), into the inbox, `reading` held until its view is in
-/// the inbox. A read that fails is asked again on a backoff: nothing else
-/// asks it again until the view changes once more.
+/// the inbox. A read short of something is asked again on a backoff,
+/// since nothing else asks it again until the view changes once more:
+/// one that fails, an agent's `agent.json` that did not read (each view
+/// read goes to the inbox meanwhile, its agents read so far), and a view
+/// the platform served short of its credentials (`partial`).
 fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<Msg>, reading: Reading, stop: watch::Receiver<bool>) {
     let (api, names, inbox) = (api.clone(), names.clone(), inbox.clone());
     tokio::spawn(async move {
@@ -626,9 +629,13 @@ fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<M
         // bounded by the platform's answer, or `stop`
         loop {
             if let Some(mut c) = ask_once(&api, simplex).await {
-                (c.agents, _) = with_runtimes(&api, c.agents, &names, true).await;
+                let unread;
+                (c.agents, unread) = with_runtimes(&api, c.agents, &names, true).await;
+                let whole = unread == 0 && !c.partial;
                 let _ = inbox.send(Msg::Computer(c)).await;
-                break;
+                if whole {
+                    break;
+                }
             }
             if !backoff.wait(stop.clone()).await {
                 break;
@@ -671,23 +678,26 @@ pub type RuntimeNames = Arc<Mutex<HashMap<String, (Option<String>, crate::runtim
 /// The computer's agents, each with the runtime its `agent.json` names
 /// (`runtime::named`; no file names none): every agent's file read again
 /// when `again`, else only one never read. The bridge reads them as it
-/// reads the computer (at start, every minute, and as the ready file
-/// changes), and a Hermes image's boot as it reads its agents, which runs
-/// a Hermes profile only for an agent of Hermes'. One whose file does not
-/// read keeps what it named last; one never read is left out (counted in
-/// the second value), as an agent not ready is, so no turn of it goes to a
-/// runtime it does not name. An agent's runtime changes within a minute.
+/// reads the computer (at start, as the platform says its view or an
+/// agent's file changed, and as the ready file changes), and a Hermes
+/// image's boot as it reads its agents, which runs a Hermes profile only
+/// for an agent of Hermes'. One whose file does not read keeps what it
+/// named last, and one never read is left out, as an agent not ready is,
+/// so no turn of it goes to a runtime it does not name; either is counted
+/// in the second value, for its reader to read again.
 pub async fn with_runtimes(api: &Api, mut agents: Vec<Agent>, names: &RuntimeNames, again: bool) -> (Vec<Agent>, usize) {
     let known: Vec<String> = if again { Vec::new() } else { names.lock().expect("runtime names").keys().cloned().collect() };
     let reads = agents.iter().filter(|a| !known.contains(&a.fragment)).map(|a| async move { (a.fragment.clone(), api.file(&a.fragment, &a.fragment, "agent.json", api::AGENT_JSON_MAX_BYTES).await) });
     let read = futures_util::future::join_all(reads).await;
     let mut named = names.lock().expect("runtime names");
+    let mut unread = 0;
     for (agent, r) in read {
         let now = match r {
             Ok(b) => (crate::runtime::named(Some(&b)), crate::runtime::ClaudeSettings::of(Some(&b))),
             Err(e) if e.status() == Some(404) => (None, Default::default()),
             Err(e) => {
                 crate::ev!("runtime.unread", { "agent": agent, "error": e.to_string() });
+                unread += 1;
                 continue;
             }
         };
@@ -701,12 +711,10 @@ pub async fn with_runtimes(api: &Api, mut agents: Vec<Agent>, names: &RuntimeNam
         named.insert(agent, now);
     }
     named.retain(|agent, _| agents.iter().any(|a| &a.fragment == agent));
-    let listed = agents.len();
     agents.retain(|a| named.contains_key(&a.fragment));
     for a in &mut agents {
         (a.runtime, a.claude) = named[&a.fragment].clone();
     }
-    let unread = listed - agents.len();
     (agents, unread)
 }
 
@@ -1021,11 +1029,12 @@ impl Router {
 /// told each `posted`, and to sweep each time it opens (a notice may have
 /// been missed while it was not) and at its first failure (a start's
 /// chats are not left waiting for it); `view` each `computer` (its view
-/// changed), and each time it opens. It pings every `every`, as the
-/// keepalive does, and is opened again after twice that with nothing
-/// heard. A platform that refuses it (one before it: a rolled-back cell)
-/// has every chat and its view read every `NOTICES_REFUSED_SWEEP_MS`
-/// instead (docs/technical-debt-ledger.md).
+/// changed: the platform's socket opens saying so too). It pings every
+/// `every`, as the keepalive does, and is opened again after twice that
+/// with nothing heard. A platform that refuses it (one before it: a
+/// rolled-back cell) has every chat and its view read every
+/// `NOTICES_REFUSED_SWEEP_MS` instead, and one whose socket says nothing
+/// of its view has its view read so (docs/technical-debt-ledger.md).
 async fn notices(api: Api, router: mpsc::Sender<Follow>, view: Arc<Notify>, every: Duration, stop: watch::Receiver<bool>) {
     assert!(!every.is_zero(), "the notices socket pings at an interval");
     let mut backoff = Backoff::default();
@@ -1067,7 +1076,6 @@ async fn notices(api: Api, router: mpsc::Sender<Follow>, view: Arc<Notify>, ever
         };
         crate::ev!("notices.open");
         swept = true;
-        view.notify_one();
         if router.send(Follow::Sweep).await.is_err() {
             return;
         }
@@ -1075,6 +1083,12 @@ async fn notices(api: Api, router: mpsc::Sender<Follow>, view: Arc<Notify>, ever
         let mut ping = tokio::time::interval(every);
         ping.tick().await;
         let mut heard = Instant::now();
+        // The platform's socket opens saying the view changed, and says it
+        // at each change: the view is read at that. One that says nothing of
+        // it within a ping's interval is a cell before such notices (a
+        // rollback), and its view is read then and at each sweep's beat.
+        let mut says_view = false;
+        let mut older = tokio::time::interval_at(tokio::time::Instant::now() + every, Duration::from_millis(limits::NOTICES_REFUSED_SWEEP_MS));
         let mut stop2 = stop.clone();
         // bounded by the socket, its silence, or `stop`
         let why = loop {
@@ -1083,6 +1097,7 @@ async fn notices(api: Api, router: mpsc::Sender<Follow>, view: Arc<Notify>, ever
                     let _ = sink.close().await;
                     return;
                 }
+                _ = older.tick(), if !says_view => view.notify_one(),
                 _ = ping.tick() => {
                     // dropped, not closed: its far side may hear nothing
                     if heard.elapsed() > 2 * every {
@@ -1098,6 +1113,7 @@ async fn notices(api: Api, router: mpsc::Sender<Follow>, view: Arc<Notify>, ever
                         backoff.reset();
                         let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
                         if v["type"] == "computer" {
+                            says_view = true;
                             view.notify_one();
                             continue;
                         }

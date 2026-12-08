@@ -1236,15 +1236,18 @@ sleep answers within 14 minutes.
     reads every channel it follows once each time it opens the socket,
     and pings it as it pings the keepalive. A platform before it answers
     the route 401 (it names no agent).
-    It also says `{"type":"computer"}` when what the guest reads of its
-    view (`GET /api/computer`) changed: an agent assigned or unassigned,
-    an agent's grants or accounts, its seat (always on), a SimpleX move,
-    a read of its disk, its owner's connections as their page reads them;
-    and, told by where they are kept (`ViewChanged`), an agent's
-    `agent.json` and its owner's Vault. The guest reads its view at its
-    start, at each `computer`, each time it opens the socket (a deploy
-    cuts it, and its configuration may have changed), and when it has
-    its reach to say (docs/bridge.md), at no other time.
+    It also says `{"type":"computer"}` as it opens (a deploy cuts it, and
+    its configuration may have changed), and when what the guest reads of
+    its view (`GET /api/computer`) changed: an agent assigned or
+    unassigned, an agent's grants or accounts, its seat (always on), a
+    SimpleX move, a read of its disk, its owner's connections as their
+    page, a sign-in or a swap finds them; and, told by where they are
+    kept (`ViewChanged`), an agent's `agent.json` and its owner's Vault.
+    The guest reads its view at its start, at each `computer`, and when it
+    has its reach to say (docs/bridge.md), at no other time, unless what
+    it read was short: an `agent.json` that did not read, or a view that
+    says `partial` (its owner's Vault or connections did not answer the
+    platform) is read again on a backoff.
   - `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
     redeemed with its door's public key (docs/api.md, "An agent's
     doors").

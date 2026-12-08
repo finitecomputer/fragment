@@ -361,7 +361,9 @@ struct HandOff<P>(String, P);
 /// secret since. It never takes the name of a secret bound to
 /// another agent (409).
 pub(crate) async fn hand_off(env: &Env, person: &str, name: &str, receipt: &str, put: &PutSecret) -> CellResult<Vec<u8>> {
-    crate::routed::ask_bytes(env, "VAULT", person, &op_path("handoff", name)?, &HandOff(receipt.to_string(), put)).await
+    let answer = crate::routed::ask_bytes(env, "VAULT", person, &op_path("handoff", name)?, &HandOff(receipt.to_string(), put)).await?;
+    changed(env, person).await;
+    Ok(answer)
 }
 
 /// Removes `name` from `person`'s Vault: its answer, a `SecretRemoved`.
