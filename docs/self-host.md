@@ -278,10 +278,8 @@ shape, so any server that answers that API serves it.
                      "model": "whisper-large-v3", "price": { "request": 0 }, "private": true }
   ```
 
-  The code names no transcription model. A config that names none is given
-  Workers AI's Whisper for now (the debt ledger), which a box without
-  Workers AI cannot run, and a box whose routes are private refuses: its
-  agents' voice memos fail.
+  The code names no transcription model. A config that names none
+  transcribes nothing.
 
 Not yet: a job's decisions (`ai.decide`, Clef) and its image step
 (`ai.image`, FLUX) still name Workers AI's models in code; they become
