@@ -2,8 +2,8 @@
 //! glance at who joined and what runs. The registry answers who joined and
 //! signed in; the deployment's Workers Logs, read through Cloudflare's
 //! Workers Observability with a read-only key (`keys::observability_query`),
-//! answer what runs: computers awake, fragments that ran, and computers in
-//! trouble, with why a save failed (`fragment_core::glance`). No person's
+//! answer what runs: computers awake, and computers in trouble, with why a
+//! save failed (`fragment_core::glance`). No person's
 //! object is called. The admin Worker's alone (admin.rs): every
 //! fragment's isolate holds neither this nor the key it reads with.
 //!
@@ -36,8 +36,6 @@ struct Read {
     awake_today: u64,
     /// The computers awake in the last week (at most `core::GROUPS_MAX`).
     awake_week: Vec<String>,
-    fragments_now: u64,
-    fragments_today: u64,
     trouble: Vec<(String, TroubleKind, u64)>,
     /// Each computer's newest failed save's reason, and when, of the lines
     /// read (`core::whys_of`), or why they were not read.
@@ -78,8 +76,6 @@ pub(crate) async fn glance(env: &Env, cfg: &Config, url: &Url) -> CellResult<Adm
             computers_awake_now: r.awake_now,
             computers_awake_today: r.awake_today,
             computers_awake_week: r.awake_week.len() as u64,
-            fragments_awake_now: r.fragments_now,
-            fragments_awake_today: r.fragments_today,
             trouble: r
                 .trouble
                 .into_iter()
@@ -108,7 +104,7 @@ pub(crate) async fn glance(env: &Env, cfg: &Config, url: &Url) -> CellResult<Adm
 async fn logs(env: &Env, o: &crate::config::ObservabilityConfig, now: i64, day_start: i64) -> Result<(Read, i64, Option<String>), String> {
     let cache = Cache::default();
     // its shape's version: a shape this release cannot read is no kept read
-    let key = format!("https://glance.admin.internal/v1/{}/{day_start}", o.script);
+    let key = format!("https://glance.admin.internal/v2/{}/{day_start}", o.script);
     let stale = match kept(&cache, &key).await {
         Some((at, read)) => match core::kept(at, now) {
             core::Kept::Fresh => return Ok((read, at, None)),
@@ -135,8 +131,8 @@ async fn logs(env: &Env, o: &crate::config::ObservabilityConfig, now: i64, day_s
 async fn kept(cache: &Cache, key: &str) -> Option<(i64, Read)> {
     let mut resp = match cache.get(key, true).await {
         Ok(found) => found?,
-        Err(e) => {
-            console_error!("{}", serde_json::json!({ "event": "glance.cache-unread", "error": e.to_string() }));
+        Err(_) => {
+            console_error!("{}", serde_json::json!({ "event": "glance.cache-unread" }));
             return None;
         }
     };
@@ -157,8 +153,8 @@ async fn keep(cache: &Cache, key: &str, at: i64, read: &Read) {
         resp.headers_mut().set("cache-control", &format!("max-age={}", core::LOGS_KEPT_MS / 1000))?;
         cache.put(key, resp).await
     };
-    if let Err(e) = kept.await {
-        console_error!("{}", serde_json::json!({ "event": "glance.cache-unkept", "error": e.to_string() }));
+    if kept.await.is_err() {
+        console_error!("{}", serde_json::json!({ "event": "glance.cache-unkept" }));
     }
 }
 
@@ -171,7 +167,7 @@ async fn keep(cache: &Cache, key: &str, at: i64, read: &Read) {
 /// failing leaves the rest, and says why (`why_unread`).
 async fn read(env: &Env, o: &crate::config::ObservabilityConfig, now: i64, day_start: i64) -> CellResult<Read> {
     let asked = futures_util::stream::iter(Question::ALL).map(|q| async move { (q, crate::keys::observability_query(env, o, &q.body(&o.script, now, day_start)).await) });
-    let mut read = Read { awake_now: 0, awake_today: 0, awake_week: vec![], fragments_now: 0, fragments_today: 0, trouble: vec![], whys: Ok(vec![]) };
+    let mut read = Read { awake_now: 0, awake_today: 0, awake_week: vec![], trouble: vec![], whys: Ok(vec![]) };
     let mut kinds = Vec::with_capacity(3);
     let mut answers = asked.buffer_unordered(core::QUERIES_AT_ONCE_MAX);
     // bounded: one answer per question, each as it comes; a `?` below
@@ -183,8 +179,6 @@ async fn read(env: &Env, o: &crate::config::ObservabilityConfig, now: i64, day_s
             Question::AwakeNow => read.awake_now = core::uniq_of(&answered?).map_err(why)?,
             Question::AwakeToday => read.awake_today = core::uniq_of(&answered?).map_err(why)?,
             Question::AwakeWeek => read.awake_week = core::by_computer_of(&answered?).map_err(why)?.into_iter().map(|(c, _)| c).collect(),
-            Question::FragmentsNow => read.fragments_now = core::uniq_of(&answered?).map_err(why)?,
-            Question::FragmentsToday => read.fragments_today = core::uniq_of(&answered?).map_err(why)?,
             Question::WontWake => kinds.push((TroubleKind::WontWake, core::by_computer_of(&answered?).map_err(why)?)),
             Question::SavesFailing => kinds.push((TroubleKind::SavesFailing, core::by_computer_of(&answered?).map_err(why)?)),
             Question::DiskFilling => kinds.push((TroubleKind::DiskFilling, core::by_computer_of(&answered?).map_err(why)?)),

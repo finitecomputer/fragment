@@ -318,7 +318,11 @@ fn stamp(req: &Request, env: &Env) -> CellResult<()> {
 pub(crate) fn refused(req: &Request, own: &str) -> worker::Result<Option<Response>> {
     let caller = req.headers().get(release::HEADER)?;
     let Err(skew) = release::admit(caller.as_deref(), own) else { return Ok(None) };
-    console_log!("{}", serde_json::json!({ "event": "release.refused", "caller": skew.caller, "callee": skew.callee, "path": req.path() }));
+    // its route's first segment, never its path (a site's file is a
+    // person's: FIN-1108)
+    let path = req.path();
+    let route = path.trim_start_matches('/').split('/').next().unwrap_or_default();
+    console_log!("{}", serde_json::json!({ "event": "release.refused", "caller": skew.caller, "callee": skew.callee, "route": route }));
     let mut resp = CellError::new(ErrorCode::Deploying, skew.message()).response()?;
     resp.headers_mut().set(release::REFUSED, own)?;
     Ok(Some(resp))

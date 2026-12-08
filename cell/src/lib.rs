@@ -684,7 +684,7 @@ async fn may_create(env: &Env, maker: &str) -> CellResult<()> {
         Ok(_) => Ok(()),
         Err(e) if e.refused.is_some() => Err(CellError::new(e.code, e.message)),
         Err(e) => {
-            console_error!("{}", json!({ "event": "create.standing-unknown", "maker": maker, "message": e.message }));
+            console_error!("{}", json!({ "event": "create.standing-unknown", "maker": maker, "error": e.code }));
             Ok(())
         }
     }

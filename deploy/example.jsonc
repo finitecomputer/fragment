@@ -92,6 +92,12 @@
   // it). Leave it out and the glance shows the registry's numbers and
   // says the logs' are not configured.
   // "observability_read": "fragment-observability-read",
+  // Cloudflare's own record of each request (its invocation log: the URL,
+  // the headers, a container's id), kept beside the platform's own lines
+  // when true. Off unless asked: production keeps none, and a preview asks,
+  // to debug its hosted runs. Our own lines are kept either way; traces
+  // never are (a fetch's URL may carry a filled secret).
+  // "request_logs": true,
   // The AI Gateway the model route and image steps call through: one of
   // your own, named (never "default", which makes one that logs), with
   // Unified Billing, zero data retention on and its logs off. Without it,

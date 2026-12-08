@@ -46,10 +46,11 @@ fn read() -> Option<(u64, u64)> {
 }
 
 /// Reads the counters every `every` for the bridge's life, and gives the
-/// engine each slice (`wrap` puts it in `inbox`). A slice the platform's
-/// hold overlapped (`held`: it saves then) says nothing: else a save would
-/// hold the computer it saves, and its end save it again. With no
-/// counters to read, it says so once and gives none.
+/// engine each slice (`wrap` puts it in `inbox`). A slice a platform save
+/// overlapped (`held`: either `/run/computer/hold` or `/run/computer/saving`,
+/// which stays up through `/data/work` and the post-save disk read: FIN-1134)
+/// says nothing: else a save would hold the computer it saves, and its end
+/// save it again. With no counters to read, it says so once and gives none.
 pub async fn watch<M>(inbox: mpsc::Sender<M>, wrap: fn(Input) -> M, every: Duration, mut held: watch::Receiver<bool>, mut stop: watch::Receiver<bool>) {
     // a slice's start as the engine's clock reads it, its length as a
     // monotonic one does (a guest clock set back would shrink it)

@@ -85,6 +85,12 @@ struct Deployment {
     /// glance shows the registry's numbers and says the logs' are not
     /// configured.
     observability_read: Option<String>,
+    /// Whether the Workers keep Cloudflare's own record of each request
+    /// (its invocation log: the URL, the headers, a container's id) beside
+    /// our own lines. Off unless asked: a preview asks, to debug its hosted
+    /// runs; production keeps no record of what each person did.
+    #[serde(default)]
+    request_logs: bool,
     /// Who may grant credit, set plans, and wipe a
     /// person (npubs, or identities). The hosted e2e's `wipe` signs with an
     /// operator key among them, its file named on its command line
@@ -1580,8 +1586,10 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     // (Cloudflare's spans and attributes), and a job's fetch carries a
     // secret filled into its URL (docs/secrets.md). Pinned off, so a
     // compatibility date that turns tracing on with `enabled` (Cloudflare's
-    // stated plan) cannot start keeping them (#814).
-    c.insert("observability".into(), json!({ "enabled": true, "traces": { "enabled": false } }));
+    // stated plan) cannot start keeping them (#814). Cloudflare's own
+    // record of each request only where the deployment asks for it
+    // (`request_logs`); our own lines always.
+    c.insert("observability".into(), json!({ "enabled": true, "logs": { "enabled": true, "invocation_logs": d.request_logs }, "traces": { "enabled": false } }));
     c.insert("routes".into(), json!(n.routes.iter().map(|r| json!({ "pattern": r.pattern, "zone_name": r.zone })).collect::<Vec<_>>()));
     c.insert("workflows".into(), json!([{ "name": n.jobs, "binding": "JOBS", "class_name": "Job" }]));
     let mut buckets = vec![json!({ "binding": "BLOBS", "bucket_name": n.bucket })];
@@ -2127,6 +2135,7 @@ mod tests {
             workos: WorkOs { client_id: "fragment-workos-client-id".into(), api_key: "fragment-workos-api-key".into() },
             stripe: None,
             observability_read: None,
+            request_logs: false,
             operators: vec![],
             migrations: None,
             ai_gateway: None,
@@ -2338,7 +2347,7 @@ mod tests {
             assert_eq!(admin["vars"]["FRAGMENT_DEPLOY_ID"], "abc123");
             assert_eq!(admin["compatibility_date"], cell["compatibility_date"]);
             assert_eq!((&admin["workers_dev"], &admin["preview_urls"]), (&json!(false), &json!(false)));
-            assert_eq!(admin["observability"], cell["observability"], "logs, never traces, as the cell's");
+            assert_eq!(admin["observability"], cell["observability"], "our logs, no request's record, never traces, as the cell's");
             for absent in ["routes", "migrations", "secrets_store_secrets", "services", "containers", "queues", "workflows", "ai", "images", "browser"] {
                 assert!(admin.get(absent).is_none(), "the admin has no {absent}");
             }
@@ -2796,8 +2805,36 @@ mod tests {
             let v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
             let d = load(&config_file("traces", &v)).unwrap();
             let cell = worker_config(&d, &names(&d, Some("p5")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
-            assert_eq!(cell["observability"], json!({ "enabled": true, "traces": { "enabled": false } }), "{file}");
+            assert_eq!((&cell["observability"]["enabled"], &cell["observability"]["traces"]), (&json!(true), &json!({ "enabled": false })), "{file}");
         }
+    }
+
+    /// Goal (2026-12-07): Cloudflare's own record of each request (its
+    /// invocation log: the URL, the headers, a container's id) is kept
+    /// only by a deployment that asks for it (`request_logs`: a preview's,
+    /// whose hosted runs are debugged with them); our own lines are kept
+    /// either way, and the admin Worker keeps what the cell does.
+    /// Method: the example config rendered without the field, and with it
+    /// false and true.
+    #[test]
+    fn a_deploy_keeps_request_logs_only_when_asked() {
+        let text = fs::read_to_string(devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        let mut v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
+        let root = devstack::repo_root();
+        for (asked, kept) in [(None, false), (Some(false), false), (Some(true), true)] {
+            match asked {
+                Some(a) => v["request_logs"] = json!(a),
+                None => assert!(v.get("request_logs").is_none(), "the example asks for none"),
+            }
+            let d = load(&config_file("request-logs", &v)).unwrap();
+            let n = names(&d, Some("p5")).unwrap();
+            let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &root).unwrap();
+            assert_eq!(cell["observability"], json!({ "enabled": true, "logs": { "enabled": true, "invocation_logs": kept }, "traces": { "enabled": false } }), "{asked:?}");
+            let admin = admin_config(&d, &cell, &n, "0f0e0d0c", &root).unwrap();
+            assert_eq!(admin["observability"], cell["observability"], "{asked:?}");
+        }
+        v["request_logs"] = json!("yes");
+        assert!(load(&config_file("request-logs", &v)).is_err(), "a boolean or nothing");
     }
 
     #[test]
