@@ -420,13 +420,12 @@ async function glance() {
   $("tiles").replaceChildren(
     tile("Signups today", v.signups.today, `${v.signups.hour} in the last hour · ${v.signups.week} this week · ${v.signups.total} in all`),
     tile("Computers awake now", read ? logs.computersAwakeNow : "–", read ? `${logs.computersAwakeToday} today · ${logs.computersAwakeWeek} this week` : "from the logs"),
-    tile("Fragments awake now", read ? logs.fragmentsAwakeNow : "–", read ? `${logs.fragmentsAwakeToday} today` : "from the logs"),
     tile("Seats paid", h.seatsPaid, `${h.seatsComped} comped · ${h.orgsPaying} orgs paying`),
     tile("Signed in, last 24 hours", v.signedIn.day, `${v.signedIn.week} in the last 7 days`),
   );
   $("glance-logs").textContent =
     logs.state === "notConfigured"
-      ? "Computers and fragments come from the deployment's logs, which aren't configured here (observability_read)."
+      ? "Computers come from the deployment's logs, which aren't configured here (observability_read)."
       : logs.state === "failed"
         ? `The logs couldn't be read: ${logs.why}`
         : [logs.whyKept && `Newer numbers couldn't be read: ${logs.whyKept}`, logs.whyUnread && `Why saves failed couldn't be read: ${logs.whyUnread}`].filter(Boolean).join(" ");

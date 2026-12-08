@@ -666,6 +666,8 @@ impl VaultCell {
             }
             return self.place(name, put, still, given).await;
         };
+        // as the rules check it and it is kept: its ends' whitespace trimmed
+        let value = rules::trimmed(value);
         // with a value, what is held is not read by the rules
         let checked = rules::check(name, put, None, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
         if checked.placing == Placing::Nip98 && fragment_nip98::Keys::from_secret_hex(value).is_none() {
