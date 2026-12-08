@@ -642,22 +642,22 @@ impl PrincipalCell {
         }
         let now = js::now_ms();
         if let Err(e) = self.run_sql("UPDATE exports SET state = 'expired' WHERE state = 'ready' AND expires_at <= ?", vec![SqlStorageValue::Integer(now)]) {
-            console_error!("{}", json!({ "export": "expire", "error": e.message }));
+            console_error!("{}", json!({ "export": "expire", "error": e.code }));
         }
         if let Err(e) = self.clean(now).await {
-            console_error!("{}", json!({ "export": "clean", "error": e.message }));
+            console_error!("{}", json!({ "export": "clean", "error": e.code }));
         }
         match self.newest() {
             Ok(Some(r)) if r.state == "building" => {
                 if let Err(e) = self.slice(&r).await {
-                    console_error!("{}", json!({ "export": r.id, "slice": "failed to keep its place", "error": e.message }));
+                    console_error!("{}", json!({ "export": r.id, "slice": "failed to keep its place", "error": e.code }));
                 }
             }
             Ok(_) => {}
-            Err(e) => console_error!("{}", json!({ "export": "read", "error": e.message })),
+            Err(e) => console_error!("{}", json!({ "export": "read", "error": e.code })),
         }
         if let Err(e) = self.arm_export().await {
-            console_error!("{}", json!({ "export": "alarm", "error": e.message }));
+            console_error!("{}", json!({ "export": "alarm", "error": e.code }));
         }
     }
 
@@ -747,11 +747,11 @@ impl PrincipalCell {
                 true
             }
             Err(e) if e.refused.is_some() => {
-                console_log!("{}", json!({ "export": r.id, "meter": "refused", "why": e.message }));
+                console_log!("{}", json!({ "export": r.id, "meter": "refused", "error": e.code }));
                 true
             }
             Err(e) => {
-                console_error!("{}", json!({ "export": r.id, "meter": "failed", "error": e.message }));
+                console_error!("{}", json!({ "export": r.id, "meter": "failed", "error": e.code }));
                 false
             }
         }
@@ -800,7 +800,7 @@ impl PrincipalCell {
                 // the slice is lost: its place is the last one kept
                 let mut kept: Job = crate::json_text(r.job.as_deref().unwrap_or("null")).map_err(|e| CellError::host(e.to_string()))?;
                 kept.attempt += 1;
-                console_error!("{}", json!({ "export": r.id, "retry": kept.attempt, "why": why }));
+                console_error!("{}", json!({ "export": r.id, "retry": kept.attempt }));
                 if kept.attempt >= limits::ATTEMPTS_MAX {
                     return self.end_failed(r, ExportError { code: ExportFailure::Unavailable, message: format!("a part kept failing ({} tries): {why}", kept.attempt) }).await;
                 }
@@ -814,7 +814,7 @@ impl PrincipalCell {
     /// The export stopped, saying why: nothing of it is kept (the alarm
     /// aborts its upload and deletes what it put aside).
     async fn end_failed(&self, r: &Row, e: ExportError) -> CellResult<()> {
-        console_log!("{}", json!({ "export": r.id, "failed": e.code, "message": e.message }));
+        console_log!("{}", json!({ "export": r.id, "failed": e.code }));
         let error = serde_json::to_string(&e).map_err(|e| CellError::host(e.to_string()))?;
         let requests = r.job.as_deref().and_then(|j| crate::json_text::<Job>(j).ok()).map_or(0, |j| j.requests);
         self.run_sql("UPDATE exports SET state = 'failed', error = ?, job = NULL, requests = ? WHERE id = ?", vec![error.into(), SqlStorageValue::Integer(requests as i64), r.id.as_str().into()])?;
@@ -913,7 +913,7 @@ impl PrincipalCell {
         })?;
         console_log!("{}", json!({ "export": r.id, "ready": size }));
         if let Err(e) = js::blob_delete_under(&self.env, js::BLOBS, &format!("{}spool/", prefix(&r.person, &r.id)), 10).await {
-            console_error!("{}", json!({ "export": r.id, "spool": "left, for its expiry", "error": e.message }));
+            console_error!("{}", json!({ "export": r.id, "spool": "left, for its expiry", "error": e.code }));
         }
         if let Some(to) = job.plan.as_ref().and_then(|p| p.email.clone()) {
             let cfg = Config::from_env(&self.env);
@@ -928,7 +928,7 @@ impl PrincipalCell {
                 ),
             };
             if let Err(e) = crate::mail::send(&self.env, cfg, &mail).await {
-                console_error!("{}", json!({ "export": r.id, "mail": "not sent", "error": e.message }));
+                console_error!("{}", json!({ "export": r.id, "mail": "not sent", "error": e.code }));
             }
         }
         Ok(())

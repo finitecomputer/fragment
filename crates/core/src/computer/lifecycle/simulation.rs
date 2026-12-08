@@ -321,7 +321,13 @@ fn simulated_interleavings_keep_the_invariants() {
                             pending.push(Event::Saved { generation: *g, seq: *seq });
                         }
                     }
-                    Action::Unhold { generation: g } => assert_eq!(*g, l.generation(), "only the current start is let go"),
+                    Action::Unhold { generation: g } => {
+                        assert_eq!(*g, l.generation(), "only the current start is let go");
+                        // simulate both successful final cleanup and transient failures retried on alarm
+                        if l.saving.is_none() {
+                            pending.push(if rng(&mut seed).is_multiple_of(3) { Event::UnmarkFailed { generation: *g } } else { Event::Unmarked { generation: *g } });
+                        }
+                    }
                     Action::Stop { generation: g, .. } => {
                         assert_eq!(*g, l.generation(), "only the current start stops");
                         // the stop reports its end; its container's exit,
@@ -418,6 +424,8 @@ fn simulated_interleavings_keep_the_invariants() {
                         reached[10] += 1;
                     }
                     ComputerNotice::DiskFilling { room, .. } => assert!(*room < ROOM_CLEAR_MIN, "a disk told filling has no clear room (seed {seed0}): {n:?}"),
+                    // its guest's reach is its Computer's to add (`reach::Reach`), never its lifecycle's
+                    ComputerNotice::Unreached { .. } => panic!("the lifecycle's notices tell no reach (seed {seed0}): {n:?}"),
                 }
             }
             // its owner puts an update off, now and then

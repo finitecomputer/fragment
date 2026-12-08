@@ -487,7 +487,8 @@ impl VaultCell {
                 Ok(held::inactive("needs_reauthorization").to_string())
             }
             Refreshed::Failed(why) => {
-                console_error!("{}", json!({ "vault": "held-refresh", "provider": provider, "failed": why }));
+                // the vendor's words in its answer alone, never its log (FIN-1108)
+                console_error!("{}", json!({ "vault": "held-refresh", "provider": provider, "failed": true }));
                 match held::alive(&h, now) {
                     true if self.still(provider, &h)? => Ok(held::token_answer(&grant.access, &h, credential).to_string()),
                     true => Err(changed()),
@@ -563,12 +564,12 @@ impl VaultCell {
                 Ok(grant) => match crate::keys::connection_revoke(&self.env, provider, revoke, &fragment_core::connection_signin::revoke_form(&grant.refresh)).await {
                     Ok(r) => r,
                     Err(e) => {
-                        console_error!("{}", json!({ "vault": "held-end", "provider": provider, "not-revoked": e.message }));
+                        console_error!("{}", json!({ "vault": "held-end", "provider": provider, "not-revoked": e.code }));
                         false
                     }
                 },
                 Err(e) => {
-                    console_error!("{}", json!({ "vault": "held-end", "provider": provider, "unopened": e.message }));
+                    console_error!("{}", json!({ "vault": "held-end", "provider": provider, "unopened": e.code }));
                     false
                 }
             },

@@ -25,6 +25,7 @@ pub mod computer;
 pub mod connectors;
 pub mod cron;
 pub mod decide;
+pub mod diagnose;
 pub mod door;
 pub mod effects;
 pub mod embed;

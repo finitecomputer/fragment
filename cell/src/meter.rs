@@ -136,7 +136,7 @@ impl FragmentCell {
     /// fails is lost, never the request.
     pub(crate) async fn count_request(&self) {
         if let Err(e) = self.count_request_once().await {
-            console_error!("{}", json!({ "event": "meter.count-failed", "message": e.message }));
+            console_error!("{}", json!({ "event": "meter.count-failed", "error": e.code }));
         }
     }
 
@@ -208,8 +208,8 @@ impl FragmentCell {
     /// twice (`fold_open`), nor counted by another life (`open_count`).
     async fn forget_open_key(&self) {
         let storage = self.state.storage();
-        if let Err(e) = storage.delete(OPEN_COUNT_KEY).await {
-            console_warn!("{}", json!({ "event": "meter.open-key-kept", "message": e.to_string() }));
+        if storage.delete(OPEN_COUNT_KEY).await.is_err() {
+            console_warn!("{}", json!({ "event": "meter.open-key-kept" }));
         }
     }
 
@@ -222,7 +222,7 @@ impl FragmentCell {
         }
         self.meter_armed.set(minute);
         if let Err(e) = self.schedule_by((minute + 1) * MINUTE_MS).await {
-            console_error!("{}", json!({ "event": "meter.arm-failed", "message": e.message }));
+            console_error!("{}", json!({ "event": "meter.arm-failed", "error": e.code }));
         }
     }
 
@@ -239,7 +239,7 @@ impl FragmentCell {
         let noted = self.meter_key().and_then(|key| self.outbox(&format!("dw:{key}:{id}:{day}"), Usage::DynamicWorkers { count: 1 }, now, None));
         match noted {
             Ok(()) => *self.dw_noted.borrow_mut() = Some((version.to_string(), day)),
-            Err(e) => console_error!("{}", json!({ "event": "meter.dw-failed", "message": e.message })),
+            Err(e) => console_error!("{}", json!({ "event": "meter.dw-failed", "error": e.code })),
         }
     }
 
@@ -331,7 +331,7 @@ impl FragmentCell {
             Ok(()) => self.exec("UPDATE meter_batches SET sent_at = ? WHERE id = ?", vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(batch.id)]),
             // tried again from the next alarm: the batch keeps its rows
             Err(e) => {
-                console_error!("{}", json!({ "event": "meter.deferred", "batch": message.meter.batch, "message": e.message }));
+                console_error!("{}", json!({ "event": "meter.deferred", "batch": message.meter.batch, "error": e.code }));
                 Ok(())
             }
         }
@@ -480,15 +480,16 @@ pub async fn consume(batch: MessageBatch<Value>, env: Env) -> Result<()> {
 async fn consume_one(raw: RawMessage, env: &Env) {
     let b = match js::queue_text(&raw).and_then(|text| MeterBatch::from_queue(text.as_bytes())) {
         Ok(b) => b,
-        Err(e) => {
-            // not one a fragment sent: nothing can take it
-            console_error!("{}", json!({ "event": "meter.unreadable", "message": e }));
+        Err(_) => {
+            // not one a fragment sent: nothing can take it (the decoder's
+            // words may quote its values: FIN-1108)
+            console_error!("{}", json!({ "event": "meter.unreadable" }));
             return;
         }
     };
-    let (metered, refused) = match ledger::ask(env, &b.payer, &b.meter).await {
-        Ok(metered) => (Some(metered), None),
-        Err(e) if e.refused.is_some() => (None, Some(e.message)),
+    let (metered, refused, code) = match ledger::ask(env, &b.payer, &b.meter).await {
+        Ok(metered) => (Some(metered), None, None),
+        Err(e) if e.refused.is_some() => (None, Some(e.message), Some(e.code)),
         Err(_) => {
             raw.retry_with_options(&QueueRetryOptionsBuilder::new().with_delay_seconds(RETRY_DELAY_S).build());
             return;
@@ -498,7 +499,8 @@ async fn consume_one(raw: RawMessage, env: &Env) {
         // a paid call's charge (`pipe::settle`): no outbox to tell, and nothing to send again
         let rows_refused = metered.as_ref().map_or(0, |m| m.refused.len());
         if refused.is_some() || rows_refused > 0 {
-            console_error!("{}", json!({ "event": "ledger.charge-refused", "batch": b.meter.batch, "refused": refused, "rows": metered.map(|m| m.refused) }));
+            // its error's code: its words are its acknowledgment's alone
+            console_error!("{}", json!({ "event": "ledger.charge-refused", "batch": b.meter.batch, "refused": code, "rows": metered.map(|m| m.refused) }));
         }
         raw.ack();
         return;
