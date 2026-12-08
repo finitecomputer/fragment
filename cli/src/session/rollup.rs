@@ -603,12 +603,13 @@ fn run_with_options(
                             .map(|(rev, n)| (Some(rev.as_str()), *n))
                             .unwrap_or((None, 0));
                         if indexed_rev != Some(entry.sha256.as_str()) {
-                            if let Ok(sess) = read_stored_session(c, &shard_name, &inspected.storage, head, k) {
-                                let committed_chunks = chat_rollup::estimate_session_chunks(&sess);
-                                let growth = committed_chunks.saturating_sub(indexed_chunks);
-                                unindexed_chunks = unindexed_chunks.saturating_add(growth);
-                                effective_source_chunks.insert(source_path, indexed_chunks.saturating_add(growth));
-                            }
+                            let sess = read_stored_session(c, &shard_name, &inspected.storage, head, k).with_context(|| {
+                                format!("reading unindexed conversation {k} in archive {shard_name} to compute chunk budget")
+                            })?;
+                            let committed_chunks = chat_rollup::estimate_session_chunks(&sess);
+                            let growth = committed_chunks.saturating_sub(indexed_chunks);
+                            unindexed_chunks = unindexed_chunks.saturating_add(growth);
+                            effective_source_chunks.insert(source_path, indexed_chunks.saturating_add(growth));
                         }
                     }
                 }
@@ -2389,6 +2390,20 @@ mod tests {
             .collect();
         let idx_bytes = Index::of(Kind::Chat, &entries).file();
         cs.external_commit(shard, "main", &[(session::index_path(&Kind::Chat).as_str(), Some(&idx_bytes))], "seed index");
+        cs.search_index(shard, |ix| {
+            for p in &paths {
+                ix.sources.insert(
+                    p.clone(),
+                    fragment_fakes::search::Held {
+                        revision: sha.clone(),
+                        title: None,
+                        at: None,
+                        fields: BTreeMap::new(),
+                        sections: Vec::new(),
+                    },
+                );
+            }
+        });
     }
 
     fn seed_indexed_sessions_preserving(cs: &FakeCs, shard: &str, count: usize, media_per_entry: u64) {
@@ -2431,6 +2446,20 @@ mod tests {
         }
         let idx_bytes = Index::of(Kind::Chat, &entries).file();
         cs.external_commit(shard, "main", &[(idx_path.as_str(), Some(&idx_bytes))], "seed padding index");
+        cs.search_index(shard, |ix| {
+            for p in &paths {
+                ix.sources.insert(
+                    p.clone(),
+                    fragment_fakes::search::Held {
+                        revision: sha.clone(),
+                        title: None,
+                        at: None,
+                        fields: BTreeMap::new(),
+                        sections: Vec::new(),
+                    },
+                );
+            }
+        });
     }
 
     /// Blocker 2: an archive holding `SESSIONS_MAX` (18,000) one-chunk
@@ -4249,11 +4278,23 @@ mod tests {
                     .flatten();
                 assert_eq!(rev_now.as_deref(), Some(old_a_rev.as_str()), "SearchIndex still holds A's old revision before sync");
 
-                // Second run rolls up new chat B with `--split-at 50000` while A's new
-                // revision is committed on shard1 but not yet indexed in SearchIndex.
+                // 1. Inject a one-time read failure for A's committed-but-unindexed file:
+                //    Run 2 MUST fail closed before placement rather than under-counting
+                //    shard1's chunk usage and placing B on the over-capacity shard.
+                host.cs.fail_file_read(Some(&path_a));
+                let failed_b = run(&agent_client, 0, vec![chat_b.into()], chat_rollup::CHUNKS_MAX, false);
+                host.cs.fail_file_read(None);
+                assert!(failed_b.is_err(), "run 2 must fail closed when A's unindexed file cannot be read");
+                let path_b_check = session::session_path(&session::key(chat_rollup::ORIGIN, chat_b).unwrap());
+                assert!(host.cs.file_at(shard1, "main", &path_b_check).is_none(), "B must never land on over-capacity shard1 after read failure");
+                assert_eq!(host.owned_session_shards(), vec![shard1.to_string()], "no shard created on failed inspection");
+                assert!(host.state.lock().unwrap().placements.is_empty(), "no placement committed on failed inspection");
+
+                // 2. Retry Run 2 now that A's file is readable: still before search sync,
+                //    so Run 2 counts A's committed-but-unindexed growth and spills B to shard2.
                 r_b = Some(
                     run(&agent_client, 0, vec![chat_b.into()], chat_rollup::CHUNKS_MAX, false)
-                        .expect("second run rolls up B cleanly while A is unindexed"),
+                        .expect("second run retry rolls up B cleanly while A is unindexed"),
                 );
             }
         };
