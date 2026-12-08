@@ -483,9 +483,10 @@ Rolling back).
   that wall, as an alarm does: a request that wakes a computer makes its
   start, and each fallback past a save that would not restore is made by
   the computer's alarm, one an alarm, while the wake answers `starting`.
-  celld's queue leases grow with the budget, and end only when they
-  expire: a message in flight as celld stops comes back up to 16 minutes
-  later.
+  celld's queue leases grow with the budget (a lease is its admission
+  wait, the budget and its settlement's, about 16 minutes in all), and end
+  only when they expire: a message in flight as celld stops comes back up
+  to about 16 minutes later.
 - **A stop saves first.** The unit's `ExecStop`, `fragment-box stop`,
   runs before its SIGINT reaches celld, by the running release's own
   binary (`/proc/$MAINPID/exe`: after `activate` or `rollback`, `current`
