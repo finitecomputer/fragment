@@ -846,9 +846,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// woken, as their owners wake them (`POST /api/admin/computers/wake`),
 /// from the saves that stop made: what ran before the stop runs again, an
 /// agent's interrupted turn among it. Once the cell answered, those it
-/// woke leave the list; the rest stay on it for the next start, with any a
-/// stop added meanwhile; it stays whole when the cell did not answer. A
-/// line each.
+/// woke leave the list (`woken`); the rest stay on it for the next start,
+/// with any a stop added meanwhile; it stays whole when the cell did not
+/// answer. A line each.
 pub fn wake_slept(state: &State, platform_url: &str) -> Result<Vec<String>> {
     let people = asleep_at_stop(state)?;
     if people.is_empty() {
@@ -857,7 +857,7 @@ pub fn wake_slept(state: &State, platform_url: &str) -> Result<Vec<String>> {
     let url = format!("{}/api/admin/computers/wake", platform_url.trim_end_matches('/'));
     let answer = operator_post(state, &url, &serde_json::to_vec(&json!({ "people": people }))?, WAKE_WAIT)?;
     let computers = answer["computers"].as_array().cloned().unwrap_or_default();
-    let woke: std::collections::BTreeSet<&str> = computers.iter().filter(|c| c["outcome"] == "awake").filter_map(|c| c["person"].as_str()).collect();
+    let woke: std::collections::BTreeSet<&str> = computers.iter().filter(|c| woken(c)).filter_map(|c| c["person"].as_str()).collect();
     change_asleep(state, |people| people.into_iter().filter(|p| !woke.contains(p.as_str())).collect())?;
     Ok(computers
         .iter()
@@ -866,6 +866,14 @@ pub fn wake_slept(state: &State, platform_url: &str) -> Result<Vec<String>> {
             format!("woke {} of {}: {}{why}", c["computer"].as_str().unwrap_or("?"), c["person"].as_str().unwrap_or("?"), c["outcome"].as_str().unwrap_or("?").replace('_', " "))
         })
         .collect())
+}
+
+/// Whether the cell's answer for one computer says it woke it: up, or its
+/// start under way (one that fell back is `starting`, its computer's alarm
+/// making the start after: FIN-1176). One kept on the list would be woken
+/// again at a later start, though its owner may have put it to sleep since.
+fn woken(answer: &serde_json::Value) -> bool {
+    answer["outcome"] == "awake" || answer["phase"] == "starting"
 }
 
 /// `url` posted with `body`, signed with the box's own operator key
@@ -1091,6 +1099,59 @@ mod tests {
         assert!(!state.asleep_at_stop().exists() && asleep_at_stop(&state).unwrap().is_empty());
         change_asleep(&state, |p| p).unwrap();
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: a start's wake takes off the list each computer the cell
+    /// woke: one up, and one whose start is under way (a start that fell
+    /// back answers `starting`, its computer's alarm making the start after:
+    /// FIN-1176). Kept, a later start would wake it again, though its
+    /// owner may have put it to sleep since. One that won't wake, failed or
+    /// timed out stays for the next start. Replay: woken again, those left
+    /// are asked again and stay.
+    #[test]
+    fn a_start_wakes_each_on_the_list_once() {
+        use std::io::{Read as _, Write as _};
+        let state = State { root: scratch() };
+        fs::create_dir_all(state.secrets()).unwrap();
+        fs::write(state.operator_key(), "01".repeat(32)).unwrap();
+        let people = ["up", "falls-back", "wont", "failed", "slow"];
+        change_asleep(&state, |_| people.map(String::from).to_vec()).unwrap();
+        // a stand-in for the cell's `POST /api/admin/computers/wake`
+        let platform = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", platform.local_addr().unwrap());
+        let (tx, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = json!({ "computers": [
+                { "person": "up", "computer": "c1", "outcome": "awake", "phase": "awake", "generation": 2 },
+                { "person": "falls-back", "computer": "c2", "outcome": "not_awake", "phase": "starting", "generation": 2 },
+                { "person": "wont", "computer": "c3", "outcome": "not_awake", "phase": "wont_wake", "generation": 2 },
+                { "person": "failed", "computer": "c4", "outcome": "failed", "why": "no" },
+                { "person": "slow", "computer": "c5", "outcome": "timed_out" },
+            ], "ms": 1 })
+            .to_string();
+            for conn in platform.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0u8; 8192];
+                let n = conn.read(&mut buf).unwrap();
+                tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).unwrap();
+                conn.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len()).as_bytes()).unwrap();
+                // what is left of the request read, so its close is no reset
+                let _ = std::io::copy(&mut conn, &mut std::io::sink());
+            }
+        });
+        let lines = wake_slept(&state, &url).unwrap();
+        let req = asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(req.starts_with("POST /api/admin/computers/wake HTTP/1.1"), "{req}");
+        assert!(lines.iter().any(|l| l == "woke c2 of falls-back: not awake") && lines.len() == 5, "{lines:?}");
+        let mut left = asleep_at_stop(&state).unwrap();
+        left.sort();
+        assert_eq!(left, ["failed", "slow", "wont"]);
+        // replay: the next start asks for those left, and they stay
+        wake_slept(&state, &url).unwrap();
+        let mut again = asleep_at_stop(&state).unwrap();
+        again.sort();
+        assert_eq!(again, ["failed", "slow", "wont"]);
+        fs::remove_dir_all(&state.root).unwrap();
     }
 
     use super::*;
