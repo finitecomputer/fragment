@@ -578,7 +578,9 @@ any save, and nothing in it is copied under the hold). A sleep keeps the
 hold until its container is gone. A guest that never answers is saved
 anyway, the save recorded as not `held`. What the guest already claimed
 may run on. A fresh container never has the files: the DO removes them
-from one started from a snapshot.
+from one started from a snapshot. A new isolate's takeover lets go of a
+guest its lifecycle says nothing holds, since the isolate before it may
+have gone between a save's end and its let-go.
 
 - **The save's marker.** `/run/computer/saving` holds the save's end:
   one decimal line, milliseconds since the Unix epoch in real time,

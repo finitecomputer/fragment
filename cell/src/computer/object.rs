@@ -1468,7 +1468,7 @@ impl ComputerCell {
             // first while keeping `/run/computer/saving` up across `du`.
             if let Some(generation) = reads_disk_after(&applied, &life) {
                 if held_before_saved {
-                    self.unhold_claim(generation).await;
+                    self.unhold(generation, true, true).await;
                 }
                 self.read_disk(generation, true).await;
             }
@@ -1584,6 +1584,11 @@ impl ComputerCell {
         let id = self.must(MetaKey::Id)?;
         let hosts = self.swap_hosts().await?;
         self.arm(generation, &id, hosts).await?;
+        // a let-go its last isolate went before making (a save's end stored,
+        // then the isolate gone): a guest nothing holds is let go here, as
+        // the lifecycle says, so no claim hold outlives its save (Codex on
+        // FIN-1176). One try, as every let-go.
+        self.unhold(generation, true, false).await;
         Ok(None)
     }
 
@@ -1619,7 +1624,7 @@ impl ComputerCell {
                 Action::Sleep { generation } => reported.extend(self.hold(generation, true).await),
                 Action::Hold { generation } => reported.extend(self.hold(generation, false).await),
                 Action::Save { generation, held, seq } => reported.push(self.save(generation, held, seq).await),
-                Action::Unhold { generation } => self.unhold(generation, after_held).await,
+                Action::Unhold { generation } => self.unhold(generation, after_held, false).await,
                 Action::Stop { generation, saved } => reported.extend(self.stop(generation, saved, until_ms).await),
                 Action::Look { generation } => {
                     if !self.container_running().await {
@@ -2976,7 +2981,7 @@ impl ComputerCell {
                 assert!(step.ended.is_none() && step.note == SaveNote::Same, "a save's home ends no life and says nothing of its saves");
                 for action in step.actions {
                     let Action::Unhold { generation } = action else { unreachable!("a save's home asks for its unhold alone") };
-                    self.unhold(generation, true).await;
+                    self.unhold(generation, true, false).await;
                 }
             }
             // held on to its end, as before: its end lets go
@@ -3054,22 +3059,9 @@ impl ComputerCell {
         }
     }
 
-    /// Removes only the claim hold (`HOLD_UNMARK`, leaving `/run/computer/saving`
-    /// in place) before the post-save `du` read when a save ended with its claim
-    /// hold still up (e.g. a cancelled idle sleep), so waiting turns claim
-    /// immediately without waiting up to `SIZES_READ_MS` (FIN-1134).
-    async fn unhold_claim(&self, generation: u64) {
-        let _marking = self.marking.lock().await;
-        if !self.lifecycle().is_ok_and(|l| l.lets_go(generation)) || !self.container_running().await {
-            return;
-        }
-        let g = JsValue::from_f64(generation as f64);
-        let _ = self.mark(&g, HOLD_UNMARK, UNMARK_EXEC_MS).await;
-    }
-
     /// Lets go of the guest's hold, within `UNMARK_EXEC_MS` (an `rm`): an
-    /// awake save past its home or at its end, or a sleep that kept its
-    /// container. A container that is gone has nothing to let go, and one a
+    /// awake save past its home or at its end, a sleep that kept its
+    /// container, or a new isolate's takeover (`adopt`). A container that is gone has nothing to let go, and one a
     /// newer hold, save or stop holds now is that one's (`Lifecycle::lets_go`:
     /// its owner's sleep just after a wake cancelled one, or one asked as an
     /// awake save copied its work): left as it is. It takes the marker's turn
@@ -3078,8 +3070,10 @@ impl ComputerCell {
     /// path (a wake's): a touch in flight hands it to its answer's let-go.
     /// That one (`after_held`, a late hold's answer, or an awake save's
     /// let-go past its home, in an alarm) waits for the turn, so it lands
-    /// after a let-go in flight, whether or not that one did.
-    async fn unhold(&self, generation: u64, after_held: bool) {
+    /// after a let-go in flight, whether or not that one did. `keep_marker`:
+    /// the claim alone, its save's marker kept (the disk read after a save
+    /// whose claim hold was still up, a cancelled sleep's: FIN-1134).
+    async fn unhold(&self, generation: u64, after_held: bool, keep_marker: bool) {
         let _marking = match after_held {
             true => self.marking.lock().await,
             false => match self.marking.try_lock() {
@@ -3098,6 +3092,7 @@ impl ComputerCell {
         // too, in one try: one that fails ends at its own end (`SAVE_MARKED_MS`)
         let cmd = match self.lifecycle().map(|l| (l.lets_go(generation), l.saving())) {
             Ok((true, Some(Saving::Save { unheld: true, .. }))) => HOLD_UNMARK,
+            Ok((true, _)) if keep_marker => HOLD_UNMARK,
             Ok((true, _)) => SAVE_UNMARK,
             _ => return,
         };
