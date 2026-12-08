@@ -1331,7 +1331,7 @@ pub(super) fn own_move_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &
 pub(super) const OWN_SIGNIN_MOVED_CHECKS: &[&str] = &[
     "an own key's sign-in begun on its computer before the move finishes after it, in the browser that began it: the key the provider made is its person's, given to the guest as a placeholder and never itself, and the sign-in comes back once",
     "no own key, kept from before the move, set, or made by a sign-in, is in the node's log",
-    "each swap through an own key logs how long it waited on the agent's fragment (grantsMs) and on its person's Vault (ownMs), each from one start, and never a key",
+    "while its owner lets Finite diagnose it, each swap through an own key logs how long it waited on the agent's fragment (grantsMs) and on its person's Vault (ownMs), each from one start, and never a key (FIN-1108: a swap that went is what its agent did)",
 ];
 
 /// The checks; answers how many turns of the agent's they took. Run after
@@ -1374,6 +1374,16 @@ pub(super) fn own_signin_moved_checks(s: &mut Suite, api: &Api, w: &Swapping, fe
     let gone = api.signed(w.owner, "DELETE", &format!("/api/connections/{SWAP_ROUTER}/key"), None)?;
     anyhow::ensure!(gone.status == 200, "the sign-in's key removed again: {gone}");
 
+    // its owner lets Finite diagnose it, for one fetch through an own key:
+    // the swap's line, what its agent did, is written only then (FIN-1108)
+    let mail = format!("fetch https://{SWAP_OWN_HOST}/v3/send with {} as basic api", placeholder(s, w.id, w.agent, SWAP_OWN));
+    let own_set = api.signed(w.owner, "PUT", &format!("/api/connections/{SWAP_OWN}/key"), Some(&json!({ "key": OWN_SINCE })))?;
+    let on = api.signed(w.owner, "PUT", &format!("/api/computers/{}/diagnose", w.id), Some(&json!({ "on": true })))?;
+    let diagnosed = say(s, 215, &mail)?;
+    let off = api.signed(w.owner, "PUT", &format!("/api/computers/{}/diagnose", w.id), Some(&json!({ "on": false })))?;
+    let own_gone = api.signed(w.owner, "DELETE", &format!("/api/connections/{SWAP_OWN}/key"), None)?;
+    anyhow::ensure!(own_set.status == 200 && on.status == 200 && off.status == 200 && own_gone.status == 200, "an own key set and its computer diagnosed, for one fetch, then neither: {own_set} {on} {off} {own_gone}");
+
     // every own key this lane gave, kept or made
     let log = s.node_log().unwrap_or_default();
     let mut keys: Vec<String> = [OWN_BEFORE, OWN_ROUTER_BEFORE, OWN_SINCE, SWAP_OWN_KEY, SWAP_OWN_BARE].iter().map(|k| k.to_string()).collect();
@@ -1387,7 +1397,7 @@ pub(super) fn own_signin_moved_checks(s: &mut Suite, api: &Api, w: &Swapping, fe
         .filter(|v| v["egress"] == "swap" && v["credentials"].as_array().is_some_and(|c| c.iter().any(|n| n == own_swap.as_str())) && v["status"] == 200)
         .collect();
     let both = timed.iter().filter(|v| v["grantsMs"].as_i64().is_some_and(|ms| ms >= 0) && v["ownMs"].as_i64().is_some_and(|ms| ms >= 0)).count();
-    s.ok(OWN_SIGNIN_MOVED_CHECKS[2], !timed.is_empty() && both == timed.len(), json!({ "lines": timed.len(), "both": both, "first": timed.first() }));
+    s.ok(OWN_SIGNIN_MOVED_CHECKS[2], diagnosed.starts_with("fetched 200") && !timed.is_empty() && both == timed.len(), json!({ "fetched": diagnosed, "lines": timed.len(), "both": both, "first": timed.first() }));
     Ok(turns)
 }
 
