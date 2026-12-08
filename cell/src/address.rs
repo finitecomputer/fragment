@@ -37,7 +37,8 @@ impl FragmentCell {
         }
         let origin = self.cfg.address_origin(&caller.url, label);
         let host = url::Url::parse(&origin).map_err(|e| CellError::host(e.to_string()))?;
-        if host.host_str().is_some_and(|host| self.cfg.is_platform_host(host)) {
+        // the platform's host, or the suffix's own `www`, which redirects to it
+        if host.host_str().is_some_and(|host| self.cfg.is_platform_host(host) || self.cfg.is_suffix(host)) {
             return Err(CellError::new(ErrorCode::AlreadyExists, "that address is reserved for the platform"));
         }
         let name = self.name()?;

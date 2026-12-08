@@ -87,14 +87,14 @@ pub(crate) const INDEX_FLUSH_MAX: i64 = 32;
 pub(crate) async fn agent_made(env: &Env, person: &str, agent: &str) {
     let theirs: Vec<String> = match crate::principal::ask(env, person, &List::default()).await {
         Ok(list) => list.fragments.into_iter().filter(|f| matches!(f.role, Role::Viewer | Role::Editor)).map(|f| f.name).collect(),
-        Err(e) => return console_error!("{}", json!({ "agent-made": agent, "list": person, "failed": e.message })),
+        Err(e) => return console_error!("{}", json!({ "agent-made": agent, "list": person, "failed": e.code })),
     };
     let made = AgentMade { person: person.to_string(), agent: agent.to_string() };
     for round in theirs.chunks(INDEX_FLUSH_MAX as usize) {
         let told = join_all(round.iter().map(|f| crate::fragment::call(env, f, &made))).await;
         for (f, told) in round.iter().zip(told) {
             if let Err(e) = told {
-                console_error!("{}", json!({ "agent-made": agent, "fragment": f, "failed": e.message, "code": e.code }));
+                console_error!("{}", json!({ "agent-made": agent, "fragment": f, "code": e.code }));
             }
         }
     }
@@ -428,22 +428,22 @@ impl FragmentCell {
     pub(crate) async fn flush_index(&self) {
         let (Ok(name), Ok(Some(incarnation)), Ok(owner)) = (self.must(MetaKey::Name), self.meta(MetaKey::CreatedAt), self.must(MetaKey::Owner)) else { return };
         if let Err(e) = self.search_fence() {
-            console_error!("{name}: its search was not fenced to the channels searched now ({:?}): {}", e.code, e.message);
+            console_error!("{name}: its search was not fenced to the channels searched now ({:?})", e.code);
         }
         let searched = match self.searched_channels() {
             Ok(searched) => searched,
-            Err(e) => return console_error!("{name}: its searched channels did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("{name}: its searched channels did not read ({:?})", e.code),
         };
         let agents = match self.listed_agents() {
             Ok(agents) => agents,
-            Err(e) => return console_error!("{name}: its agents did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("{name}: its agents did not read ({:?})", e.code),
         };
         if let Err(e) = self.listed_fence() {
-            console_error!("{name}: its listed records were not fenced to what its channels list now ({:?}): {}", e.code, e.message);
+            console_error!("{name}: its listed records were not fenced to what its channels list now ({:?})", e.code);
         }
         let listed = match self.listed_records() {
             Ok(listed) => listed,
-            Err(e) => return console_error!("{name}: its listed records did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("{name}: its listed records did not read ({:?})", e.code),
         };
         let due = self
             .rows(
@@ -487,14 +487,14 @@ impl FragmentCell {
                         shown.agents = agents.clone();
                         change.face = Some(shown);
                     }
-                    Err(e) => console_error!("{name}: its face did not read ({:?}): {}", e.code, e.message),
+                    Err(e) => console_error!("{name}: its face did not read ({:?})", e.code),
                 }
                 // the owner's row: the sharing now, which no later change
                 // undoes (a later one sends a newer version, made after it)
                 if principal == owner {
                     match self.sharing_counts() {
                         Ok(sharing) => change.sharing = Some(sharing),
-                        Err(e) => console_error!("{name}: its sharing did not read ({:?}): {}", e.code, e.message),
+                        Err(e) => console_error!("{name}: its sharing did not read ({:?})", e.code),
                     }
                 }
             }
@@ -532,7 +532,7 @@ impl FragmentCell {
         let left = self.rows("SELECT 1 FROM index_outbox LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
         if left || self.search_due_at().ok().flatten().is_some_and(|at| at <= js::now_ms()) {
             if let Err(e) = self.schedule().await {
-                console_error!("{name}: the alarm was not armed for its index or search outbox ({:?}): {}", e.code, e.message);
+                console_error!("{name}: the alarm was not armed for its index or search outbox ({:?})", e.code);
             }
         }
     }
@@ -1211,7 +1211,7 @@ impl FragmentCell {
         // (their yes then finds none waiting here, and says it is gone)
         let forget = ForgetInvite { email: Some(email.clone()), fragment: self.name()?, life: None };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {
-            console_error!("{}: its revoked invite was not forgotten by the registry ({:?}): {}", forget.fragment, e.code, e.message);
+            console_error!("{}: its revoked invite was not forgotten by the registry ({:?})", forget.fragment, e.code);
         }
         json_response(&json!({ "ok": true, "revoked": email }))
     }
@@ -1226,7 +1226,7 @@ impl FragmentCell {
     pub(crate) async fn forget_invites(&self, name: &str, life: &str) {
         let forget = ForgetInvite { email: None, fragment: name.to_string(), life: Some(life.to_string()) };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {
-            console_error!("{name}: its ended life's invites were not forgotten by the registry ({:?}): {}", e.code, e.message);
+            console_error!("{name}: its ended life's invites were not forgotten by the registry ({:?})", e.code);
         }
     }
 

@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use fragment_proto::{canonical_json, limits, valid_fragment_name, valid_op_name, AddSchedule, ChannelDecl, ErrorCode, Role, ScheduleWhen};
+use fragment_proto::{canonical_json, kept_raw, limits, valid_fragment_name, valid_op_name, AddSchedule, ChannelDecl, ErrorCode, Role, ScheduleWhen};
 use serde_json::Value;
 
 use crate::cron::Cron;
@@ -57,6 +57,9 @@ pub enum Refusal {
     When(String),
     /// Its pre-fire `when.input` exceeds `SCHEDULE_WHEN_INPUT_MAX_BYTES`.
     WhenInputTooLarge(usize),
+    /// Its record, as kept, is JSON serde_json will not keep as raw JSON
+    /// (`fragment_proto::kept_raw`): its fire's append would refuse it.
+    Unkept(String),
 }
 
 impl Refusal {
@@ -65,7 +68,7 @@ impl Refusal {
         match self {
             Refusal::RecordTooLarge(_) | Refusal::WhenInputTooLarge(_) => ErrorCode::TooLarge,
             Refusal::BelowPostRole { .. } | Refusal::Relays | Refusal::Answers | Refusal::AskerGone => ErrorCode::Forbidden,
-            Refusal::Cron(_) | Refusal::TooOften(_) | Refusal::NoChannel(_) | Refusal::TakesNoPosts(_) | Refusal::FromMembers(_) | Refusal::When(_) => ErrorCode::InvalidRequest,
+            Refusal::Cron(_) | Refusal::TooOften(_) | Refusal::NoChannel(_) | Refusal::TakesNoPosts(_) | Refusal::FromMembers(_) | Refusal::When(_) | Refusal::Unkept(_) => ErrorCode::InvalidRequest,
         }
     }
 }
@@ -90,6 +93,7 @@ impl fmt::Display for Refusal {
             Refusal::AskerGone => write!(f, "whoever asked for this schedule is no longer in this fragment, so it fires no more for them"),
             Refusal::When(why) => write!(f, "a schedule's `when` guard is invalid: {why}"),
             Refusal::WhenInputTooLarge(bytes) => write!(f, "a schedule's `when.input` is {bytes} bytes as JSON; at most {}", limits::SCHEDULE_WHEN_INPUT_MAX_BYTES),
+            Refusal::Unkept(why) => write!(f, "a scheduled record: {why}"),
         }
     }
 }
@@ -204,6 +208,7 @@ pub fn check(add: &AddSchedule) -> Result<Checked, Refusal> {
     if body.len() > limits::RECORD_SCHEDULE_BODY_MAX_BYTES {
         return Err(Refusal::RecordTooLarge(body.len()));
     }
+    kept_raw(&body).map_err(Refusal::Unkept)?;
     const { assert!(limits::RECORD_SCHEDULE_BODY_MAX_BYTES < limits::RECORD_BODY_MAX_BYTES, "a scheduled record fits a channel record") };
     fires(&add.record)?;
     let (when, when_json) = match &add.when {
@@ -381,6 +386,18 @@ mod tests {
 
     fn channel(post: Option<Role>, from: Option<IdentityKind>) -> ChannelDecl {
         ChannelDecl { read: Role::Viewer, post, signed_in: false, from, listed: None, newest: vec![] }
+    }
+
+    /// A record serde_json will not keep as raw JSON, kept as canonical
+    /// JSON (an object whose least key is `fragment_proto::RESERVED_KEY`),
+    /// is refused at its add, 400; with a key before it, it is kept.
+    #[test]
+    fn a_record_serde_json_will_not_keep_is_refused() {
+        let named = |before: &str| -> serde_json::Value { serde_json::from_str(&format!(r#"{{"{before}":1,"{}":2}}"#, fragment_proto::RESERVED_KEY)).unwrap() };
+        let refused = check(&add("0 * * * *", named("b"))).unwrap_err();
+        assert!(matches!(refused, Refusal::Unkept(_)) && refused.code() == ErrorCode::InvalidRequest, "{refused}");
+        assert!(refused.to_string().contains(fragment_proto::RESERVED_KEY), "{refused}");
+        assert!(check(&add("0 * * * *", named("!"))).is_ok());
     }
 
     /// Valid: an hourly, a weekday and a quarter-hourly schedule, kept with

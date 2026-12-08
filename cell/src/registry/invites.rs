@@ -258,7 +258,7 @@ impl RegistryCell {
     pub(super) async fn tell_person(&self, person: &str) {
         // their notices changed (the one frame: `GET /api/notices` again)
         if let Err(e) = crate::principal::ask(&self.env, person, &crate::principal::calls::Changed {}).await {
-            console_error!("{}", serde_json::json!({ "invites-told": person, "failed": e.message, "code": e.code }));
+            console_error!("{}", serde_json::json!({ "invites-told": person, "code": e.code }));
         }
     }
 
@@ -465,7 +465,7 @@ impl RegistryCell {
         };
         if let Some(e) = failure {
             let failed = failed.saturating_add(1);
-            console_error!("{}", serde_json::json!({ "invite-claim": fragment, "tries": failed, "failed": e.message, "code": e.code }));
+            console_error!("{}", serde_json::json!({ "invite-claim": fragment, "tries": failed, "code": e.code }));
             return match backoff::claim_retry_ms(failed) {
                 Some(wait) => self.exec(
                     "INSERT INTO invite_claims (email, fragment, due, failed) VALUES (?, ?, ?, ?)

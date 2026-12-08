@@ -228,7 +228,23 @@ async fn main() {
         }
         // the stub copies no database under its hold: nothing held to put
         "move" => fragment_bridge::moving::main(&std::env::args().skip(2).collect::<Vec<_>>(), &[], &[]),
+        // the start's pin, checked against the runtime's own answer in the
+        // background (fragment_bridge::hosts): an image whose boot pins the
+        // names itself (Hermes') runs it beside, past its exec of s6
+        "pin-check" => {
+            if let Some(pin) = env(fragment_bridge::hosts::PIN_ENV).and_then(|v| fragment_bridge::hosts::address(&v).ok()) {
+                fragment_bridge::hosts::check(pin).await;
+            }
+        }
         "run" => {
+            // the stub's PID 1 pins the platform's names first, before
+            // anything looks one up (fragment_bridge::hosts); an image whose
+            // boot does (Hermes') runs its bridge without
+            if env("BRIDGE_PINS_HOSTS").is_some_and(|v| v == "1") {
+                if let Some(pin) = fragment_bridge::hosts::pin_from_env() {
+                    tokio::spawn(fragment_bridge::hosts::check(pin));
+                }
+            }
             // the stub's PID 1 owns its disk (fragment_bridge::disk); an image
             // whose boot does (Hermes') runs its bridge without
             let disk = env("BRIDGE_MOUNTS_DISK").is_some_and(|v| v == "1") && fragment_bridge::disk::wanted();
@@ -246,6 +262,7 @@ async fn main() {
                 restored: PathBuf::from(env_or("BRIDGE_RESTORED", "/run/computer/restored")),
                 hold: PathBuf::from(env_or("BRIDGE_HOLD", "/run/computer/hold")),
                 held: PathBuf::from(env_or("BRIDGE_HELD", "/run/computer/held")),
+                saving: PathBuf::from(env_or("BRIDGE_SAVING", "/run/computer/saving")),
                 left_out: left_out(),
                 settings: Settings { prompt_ttl_ms: parse_ms("BRIDGE_PROMPT_TTL_MS", limits::PROMPT_TTL_MS_DEFAULT), turn_idle_ms: parse_ms("BRIDGE_TURN_IDLE_MS", limits::TURN_IDLE_MS_MAX) },
                 agents_file: env("BRIDGE_AGENTS_FILE").map(PathBuf::from),

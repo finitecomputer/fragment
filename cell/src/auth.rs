@@ -620,7 +620,7 @@ pub(crate) fn mail_key_added(ctx: &Context, env: &Env, email: Option<&str>, key:
     let env = env.clone();
     ctx.wait_until(async move {
         if let Err(e) = crate::mail::send(&env, cfg, &mail).await {
-            console_error!("{}", serde_json::json!({ "key-mail": npub, "failed": e.message }));
+            console_error!("{}", serde_json::json!({ "key-mail": npub, "failed": e.code }));
         }
     });
 }
@@ -1016,12 +1016,12 @@ async fn signed_in_here(req: &Request, env: &Env, name: &str, url: &Url) -> Cell
 async fn anyone_reads(env: &Env, name: &str) -> bool {
     let asked = std::pin::pin!(crate::fragment::call(env, name, &VisibilityOf {}));
     let waited = std::pin::pin!(Delay::from(std::time::Duration::from_millis(VISIBILITY_WAIT_MS)));
-    let why = match futures_util::future::select(asked, waited).await {
+    let error = match futures_util::future::select(asked, waited).await {
         futures_util::future::Either::Left((Ok(visibility), _)) => return visibility != Visibility::Members,
-        futures_util::future::Either::Left((Err(e), _)) => e.message,
-        futures_util::future::Either::Right(_) => format!("no answer in {VISIBILITY_WAIT_MS} ms"),
+        futures_util::future::Either::Left((Err(e), _)) => serde_json::json!(e.code),
+        futures_util::future::Either::Right(_) => serde_json::json!(format!("no answer in {VISIBILITY_WAIT_MS} ms")),
     };
-    console_error!("{}", serde_json::json!({ "event": "signin.visibility-unknown", "fragment": name, "message": why }));
+    console_error!("{}", serde_json::json!({ "event": "signin.visibility-unknown", "fragment": name, "error": error }));
     true
 }
 
@@ -1115,7 +1115,7 @@ pub async fn fragment(req: &Request, env: &Env, cfg: &Config, url: &Url, name: &
             let (site, frame) = (site_token(req, url)?, frame_token(req, url)?);
             if site.is_some() || frame.is_some() {
                 if let Err(e) = ask_registry(env, &calls::EndSession { site, frame, fragment: name.to_string() }).await {
-                    console_error!("__signout on {name}: the registry did not end the sessions ({:?}): {}", e.code, e.message);
+                    console_error!("__signout on {name}: the registry did not end the sessions ({:?})", e.code);
                 }
             }
             Ok(redirect(&base, &[set_cookie(SITE_COOKIE, "", "/", 0, secure(url)), frame_cookie(FRAME_COOKIE, "", "/", 0, secure(url))])?.with_status(303))

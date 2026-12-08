@@ -332,6 +332,12 @@ pub const MEDIA_REDIRECTS_MAX: usize = 3;
 /// The bridge looks at the platform's hold this often, to answer it (the
 /// platform waits 20 s for the answer: docs/computers.md).
 pub const HOLD_POLL_MS: u64 = 100;
+/// Maximum age of `/run/computer/saving` (`BRIDGE_SAVING`) that still
+/// suppresses `load::watch` (FIN-1134): `HOLD_DEADLINE_MS` (90 s) +
+/// `SAVE_DEADLINE_MS` (13 m) + `SIZES_READ_MS` (30 s) = 15 minutes
+/// (`ALARM_WALL_MS`). Bounds the marker's effect if a cleanup alarm fails or
+/// the cell rolls back to an older release that does not remove `saving`.
+pub const SAVING_MARKER_MAX_AGE_MS: u64 = 15 * 60 * 1000;
 /// An answer to the hold (what the save may leave out) is at most this
 /// long: the platform reads it whole, and refuses a longer one.
 pub const HELD_ANSWER_MAX_BYTES: usize = 2048;
