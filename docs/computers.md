@@ -581,12 +581,14 @@ blocking new claims; the DO removes it when the save ends or fails. That
 cleanup has a retry due from the moment it is owed (`UNMARK_FALLBACK_MS`,
 a minute; sooner after a failure it reports), so one that fails, never
 runs, or loses its isolate is tried again on the lifecycle alarm (never
-touching a newer save's marker). A save that ends with its hold still up
-(an idle sleep cancelled past its home) lets go of the claim before the
-disk read; if that fails, the read is skipped and the cleanup runs at once,
-so a waiting message never waits behind it. The bridge also ignores a
-marker 15 minutes after it was written (`SAVING_MARKER_MAX_AGE_MS`), timed
-on its own clock once its mtime is ahead of the wall clock. A
+touching a newer save's marker). The disk read runs only once the claim
+is surely let go: past the home, as its `rm` said, or again just before
+the read (an idle sleep cancelled past its home, or a let-go that
+failed). When that is in doubt the read is skipped and the cleanup runs
+at once, so a waiting message never waits behind it. The bridge also
+ignores a marker 15 minutes after it was written
+(`SAVING_MARKER_MAX_AGE_MS`), timed on its own clock once its mtime is
+ahead of the wall clock. A
 sleep keeps both until its container is gone. A guest that never answers
 is saved anyway, the save recorded as not `held`. What the guest already
 claimed may run on. A fresh container never has the files: the DO removes

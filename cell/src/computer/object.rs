@@ -260,7 +260,7 @@ const _: () = assert!(EXEC_READY_MS + RESTORE_MS + CHECK_EXEC_MS + DISK_READ_MS 
 const _: () = assert!(RESTORE_MS >= 9 * 60_000, "a restore of a full disk's save (17 GB at 31 MB/s; 5.7 GB took 147 s) is given nine minutes at least");
 const _: () = assert!(START_DEADLINE_MS <= ALARM_WALL_MS && EXEC_READY_MS + RESTORE_MS + CHECK_EXEC_MS + DISK_READ_MS + MARK_EXEC_MS + ALARM_OTHER_MS <= ALARM_WALL_MS, "a start, its disk's read among its steps, and an alarm's other events fit an alarm of its own");
 const _: () = assert!(SLEEP_STEPS_MS + ALARM_OTHER_MS <= ALARM_WALL_MS, "a sleep's steps, and an alarm's other events, fit the one alarm they run in");
-const _: () = assert!(HOLD_STEPS_MS + SAVE_STEPS_MS + 2 * UNMARK_EXEC_MS + SIZES_READ_MS + ALARM_OTHER_MS <= ALARM_WALL_MS, "an awake save, its unhold past its home and at its end, and the read of its disk and /data after it fit the one alarm they run in");
+const _: () = assert!(HOLD_STEPS_MS + SAVE_STEPS_MS + 3 * UNMARK_EXEC_MS + SIZES_READ_MS + ALARM_OTHER_MS <= ALARM_WALL_MS, "an awake save, its unhold past its home, again before its disk's read when that one was not sure (FIN-1168) and at its end, and the read of its disk and /data after it fit the one alarm they run in");
 const _: () = assert!(SAVE_STEPS_MS + UNMARK_EXEC_MS < SAVE_DEADLINE_MS, "an awake save, its unhold past its home among its steps, reports before its deadline");
 const _: () = assert!(BACKUPS_MS >= 11 * 60_000, "a full disk's save (10.8 GB at 16.1 MB/s) is given eleven minutes at least");
 const _: () = assert!(SLEEP_STEPS_MS <= 14 * 60_000, "docs/api.md: a sleep answers within 14 minutes");
@@ -387,8 +387,9 @@ enum MetaKey {
     /// The test lever's final save unmarks (`SAVE_UNMARK`) still to fail
     /// (`fail-unmark`), leaving `/run/computer/saving` up until the retry alarm.
     FailUnmark,
-    /// The test lever's early claim releases (`HOLD_UNMARK` before a save's
-    /// disk read, `unhold_claim`) still to fail (`fail-hold-unmark`).
+    /// The test lever's early claim releases (`HOLD_UNMARK`: an awake save's
+    /// past its home, or `unhold_claim`'s before its disk's read) still to
+    /// fail (`fail-hold-unmark`).
     FailHoldUnmark,
     /// The test lever's wait in its next read of what takes its disk
     /// (`stall-disk-read`), in ms: a slow `du`.
@@ -620,6 +621,11 @@ pub struct ComputerCell {
     /// The same turn orders a start's let-go of its snapshot's hold and
     /// an awake save's let-go past its home (#1378).
     marking: futures_util::lock::Mutex<()>,
+    /// The awake save whose claim was let go past its home, as its `rm`
+    /// confirmed (start, save): only after it does its disk's read run
+    /// without a second let-go (FIN-1168). In memory only: a save runs in
+    /// one isolate's alarm, and one this isolate did not see is let go again.
+    claim_released: std::cell::Cell<Option<(u64, u64)>>,
     /// What the newest save left out (its held guest's patterns): the read
     /// of `/data` after an awake save (`read_disk`) leaves the same out of
     /// what a restore writes. In memory only: a read with none counts all.
@@ -719,6 +725,7 @@ impl DurableObject for ComputerCell {
             adopted: std::cell::Cell::new(false),
             taking_over: futures_util::lock::Mutex::new(()),
             marking: futures_util::lock::Mutex::new(()),
+            claim_released: std::cell::Cell::new(None),
             left_out: RefCell::default(),
             states: RefCell::default(),
             accounts: RefCell::default(),
@@ -1415,13 +1422,6 @@ impl ComputerCell {
         while let Some(event) = queue.pop() {
             let mut life = self.lifecycle()?;
             let was = phase_told(&life, self.now());
-            // Remember whether the claim hold was still up before `Event::Saved`
-            // (e.g. an idle sleep cancelled during `/data/work` backup where
-            // `HomeSaved` ran while still sleeping and left `unheld: false`).
-            // In that case, release `hold`/`held`/`unheld` before `read_disk`
-            // so waiting claims never wait up to `SIZES_READ_MS` (30 s) for `du`,
-            // while keeping `/run/computer/saving` up until `perform`'s final unmark.
-            let held_before_saved = matches!(event, Event::Saved { .. }) && matches!(life.saving(), Some(Saving::Save { unheld: false, .. }));
             let logged = json!(event);
             let applied = event.clone();
             let now = self.now();
@@ -1478,14 +1478,16 @@ impl ComputerCell {
             // its disk and what its /data restores to, once an awake save
             // worked: read before the save's final unmark removes
             // `/run/computer/saving`, so `du` over `/data` never trips the
-            // guest's load watcher either (FIN-1134). If the claim hold was
-            // still up (e.g. a cancelled idle sleep), remove `hold`/`held`/`unheld`
-            // first while keeping `/run/computer/saving` up across `du`.
-            // A release that failed skips the read (FIN-1168): the read is
-            // best-effort, and the final unmark just below, retried until it
-            // lands, lets go of the claim at once instead of after it.
+            // guest's load watcher either (FIN-1134). Read only once its
+            // claim is surely let go (FIN-1168): past its home, as its `rm`
+            // said, or now (`HOLD_UNMARK`, `/run/computer/saving` kept). One
+            // not surely let go skips the read, which is best-effort: the
+            // final unmark just below, retried until it lands, lets go of
+            // the claim at once, so a waiting turn never waits behind `du`.
             if let Some(generation) = reads_disk_after(&applied, &life) {
-                if !held_before_saved || self.unhold_claim(generation).await {
+                let Event::Saved { seq, .. } = &applied else { unreachable!("a disk is read after a save") };
+                let released = self.claim_released.take() == Some((generation, *seq)) || self.unhold_claim(generation).await;
+                if released {
                     self.read_disk(generation, true).await;
                 }
             }
@@ -3089,16 +3091,16 @@ impl ComputerCell {
     }
 
     /// Removes only the claim hold (`HOLD_UNMARK`, leaving `/run/computer/saving`
-    /// in place) before the post-save `du` read when a save ended with its claim
-    /// hold still up (e.g. a cancelled idle sleep), so waiting turns claim
-    /// immediately without waiting up to `SIZES_READ_MS` (FIN-1134). Whether
-    /// the read may go on: false only when its `rm` failed (FIN-1168), the
-    /// claim still held; with no hold of this start's to let go (a newer one
-    /// holds, or no container runs) there is nothing to wait behind the read.
+    /// in place) before the post-save `du` read when a save's claim was not
+    /// surely let go past its home (a cancelled idle sleep's, or a let-go
+    /// that failed), so waiting turns claim immediately without waiting up to
+    /// `SIZES_READ_MS` (FIN-1134). Whether its `rm` landed (FIN-1168): any
+    /// doubt (a failed `rm`, a lifecycle it can't read, a newer hold, no
+    /// container it can see) is no, and the read is skipped.
     async fn unhold_claim(&self, generation: u64) -> bool {
         let _marking = self.marking.lock().await;
         if !self.lifecycle().is_ok_and(|l| l.lets_go(generation)) || !self.container_running().await {
-            return true;
+            return false;
         }
         let g = JsValue::from_f64(generation as f64);
         let released = match self.lever_take(MetaKey::FailHoldUnmark) {
@@ -3153,16 +3155,23 @@ impl ComputerCell {
         // guest's load watcher ignores the backup's own CPU/network (FIN-1134).
         // Once the save ends (or was cancelled), remove `/run/computer/saving`
         // too and report `Event::Unmarked` (or `Event::UnmarkFailed` to retry).
-        let (cmd, final_unmark) = match life.saving() {
-            Some(Saving::Save { unheld: true, .. }) => (HOLD_UNMARK, false),
-            _ => (SAVE_UNMARK, true),
+        let (cmd, past_home) = match life.saving() {
+            Some(Saving::Save { unheld: true, seq, .. }) => (HOLD_UNMARK, Some(seq)),
+            _ => (SAVE_UNMARK, None),
         };
-        if final_unmark && self.lever_take(MetaKey::FailUnmark) {
-            return Some(Event::UnmarkFailed { generation });
-        }
-        if let Err(e) = self.mark(&g, cmd, UNMARK_EXEC_MS).await {
+        let final_unmark = past_home.is_none();
+        let marked = match (final_unmark && self.lever_take(MetaKey::FailUnmark)) || (!final_unmark && self.lever_take(MetaKey::FailHoldUnmark)) {
+            true => Err(CellError::host("the lever's fail-unmark or fail-hold-unmark")),
+            false => self.mark(&g, cmd, UNMARK_EXEC_MS).await,
+        };
+        if let Err(e) = marked {
             self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "unhold": "failed", "generation": generation, "error": e.code }), json!({ "message": e.message }));
             return final_unmark.then_some(Event::UnmarkFailed { generation });
+        }
+        // its claim surely let go past its home: its disk's read needs no
+        // second let-go (`drive_events`)
+        if let Some(seq) = past_home {
+            self.claim_released.set(Some((generation, seq)));
         }
         final_unmark.then_some(Event::Unmarked { generation })
     }

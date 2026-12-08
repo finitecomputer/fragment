@@ -84,9 +84,9 @@ with its default. What an image sets:
   post-save disk read run, so the load watcher ignores the backup's own
   CPU and network while new turns still claim normally (ignored
   `SAVING_MARKER_MAX_AGE_MS`, 15 minutes, after it was written, timed on
-  the bridge's own clock when its mtime is ahead of the wall clock, and at
-  once when its mtime can't be read, so a failed cleanup or cell rollback
-  never strands it).
+  the bridge's own clock when its mtime is ahead of the wall clock, which
+  a restart of the bridge starts again, and at once when its mtime can't
+  be read, so a failed cleanup or cell rollback never strands it).
   `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out. An image with
   more to quiet names another file and answers the platform itself.
 - `BRIDGE_RUNTIME`: `relay` (with `BRIDGE_RELAY_SECRET_FILE`, the secret

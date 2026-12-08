@@ -2422,8 +2422,11 @@ async fn cut_note(api: &Api, ts: &TurnStart, before: Option<&note::Before>) -> O
 /// long (FIN-1134). Its mtime says when it was written, counted against the
 /// wall clock only when that is sane: a mtime ahead of the clock (the
 /// guest's clock stepped back) counts from when the bridge first saw it,
-/// and one it cannot read is stale (FIN-1168). A new mtime (a newer save's
-/// touch) begins its time again.
+/// and one it cannot read is stale (FIN-1168). It is looked at on every
+/// poll, a hold or not. A new mtime (a newer save's touch) begins its time
+/// again. The bound is per bridge life: a restarted bridge sees a marker
+/// ahead of the clock anew, so such a marker can suppress for one bound
+/// more after each restart.
 #[derive(Default)]
 struct SavingMarker {
     /// The mtime last seen, and until when it is fresh.
@@ -2472,7 +2475,9 @@ async fn answer_holds(hold: PathBuf, held: PathBuf, saving: PathBuf, saving_max_
     // bounded by the bridge's life: one look per `HOLD_POLL_MS`, ended by `stop`
     loop {
         let holding = hold.exists();
-        let is_saving = holding || marker.fresh(&saving, saving_max_age);
+        // looked at under a hold too, so its time runs from when it was written
+        let fresh = marker.fresh(&saving, saving_max_age);
+        let is_saving = holding || fresh;
         // stored before the log is looked at (store.rs, `Gate`)
         gate.holding.store(holding, Ordering::SeqCst);
         runtimes_held.send_if_modified(|was| std::mem::replace(was, holding) != holding);

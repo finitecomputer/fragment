@@ -522,10 +522,15 @@ impl Lifecycle {
         self.unmark_owed
     }
 
-    /// When a pending final unmark (`/run/computer/saving` cleanup) will retry,
-    /// if one failed transiently and is armed on the alarm (FIN-1134).
+    /// When a pending final unmark (`/run/computer/saving` cleanup) will
+    /// retry: from the moment it is owed (FIN-1168), sooner after a failure.
     pub fn unmark_due_ms(&self) -> Option<i64> {
         self.unmark_due_ms
+    }
+
+    /// How many final unmarks have failed in a row on this awake start.
+    pub fn unmark_failures(&self) -> u32 {
+        self.unmark_failures
     }
 
     fn next_alarm(&self) -> Option<i64> {

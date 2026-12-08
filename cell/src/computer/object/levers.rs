@@ -160,8 +160,8 @@ impl ComputerCell {
                 // the next `times` starts fail with their container up, or
                 // the next takeovers' destroys leave it running, or the next
                 // final save unmarks fail before removing `/run/computer/saving`,
-                // or the next early releases of a claim before a save's disk
-                // read fail (0: none)
+                // or the next early releases of a claim (past a save's home,
+                // or before its disk's read) fail (0: none)
                 let key = match b.op.as_str() {
                     "fail-starts" => MetaKey::FailStarts,
                     "fail-unmark" => MetaKey::FailUnmark,
@@ -404,6 +404,7 @@ impl ComputerCell {
                 v["saveDue"] = json!(life.save_due_ms());
                 v["unmarkDue"] = json!(life.unmark_due_ms());
                 v["unmarkOwed"] = json!(life.unmark_owed());
+                v["unmarkFailures"] = json!(life.unmark_failures());
                 v["phase"] = json!(life.phase);
                 v["failures"] = json!(life.failures());
                 // a container runs for this object, whichever start's
