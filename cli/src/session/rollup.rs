@@ -538,6 +538,8 @@ fn run_with_options(
             let mut existing_by_key: BTreeMap<String, (String, Entry)> = BTreeMap::new();
             let mut inspected_storage: BTreeMap<String, (CodeStorage, Option<String>)> = BTreeMap::new();
             let mut needs_index_repair: BTreeSet<String> = BTreeSet::new();
+            let mut indexed_source_chunks: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+            let mut pending_update_growth: BTreeMap<(String, String), (u64, u64, usize)> = BTreeMap::new();
 
             for shard_name in owned_shard_names {
                 let is_priv = match placement_shard_privacy.get(&shard_name) {
@@ -562,20 +564,43 @@ fn run_with_options(
                 }
                 let chunks = shard_chunks(c, &shard_name)
                     .with_context(|| format!("reading search index status of archive {shard_name}"))?;
-                // Account for unmaterialized pending placements targeting this shard
-                // across sessions, bytes, chunks, and extra files so concurrent runs
-                // never over-commit past `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`,
-                // `split_at`/`CHUNKS_MAX`, or `FILES_MAX` before the first run writes.
+                // Account for pending placements targeting this shard across
+                // sessions, bytes, chunks, and extra files:
+                // - Unmaterialized new keys reserve a full session slot plus their
+                //   bytes, chunks, and extra files.
+                // - Pending in-place updates of already-committed keys reserve any
+                //   positive byte, chunk, and extra-file growth so concurrent runs
+                //   placing other chats cannot steal capacity needed for the update.
                 let mut reserved_sessions = 0usize;
                 let mut reserved_bytes = 0u64;
                 let mut reserved_chunks = 0u64;
                 let mut reserved_media_files = 0usize;
                 for (k, p) in &pending_placements {
-                    if p.shard == shard_name && !inspected.entries.contains_key(k.as_str()) {
+                    if p.shard != shard_name {
+                        continue;
+                    }
+                    let extra_files = usize::try_from(p.files).unwrap_or(usize::MAX).saturating_sub(1);
+                    if let Some(existing) = inspected.entries.get(k.as_str()) {
+                        let old_bytes = existing.bytes + existing.media;
+                        let bytes_growth = p.bytes.saturating_sub(old_bytes);
+                        let old_chunks = if p.chunks > 0 {
+                            let by_source = indexed_source_chunks
+                                .entry(shard_name.clone())
+                                .or_insert_with(|| shard_source_chunks(c, &shard_name).unwrap_or_default());
+                            by_source.get(&session::session_path(k)).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let chunks_growth = p.chunks.saturating_sub(old_chunks);
+                        let media_growth = extra_files;
+                        reserved_bytes = reserved_bytes.saturating_add(bytes_growth);
+                        reserved_chunks = reserved_chunks.saturating_add(chunks_growth);
+                        reserved_media_files = reserved_media_files.saturating_add(media_growth);
+                        pending_update_growth.insert((shard_name.clone(), k.clone()), (bytes_growth, chunks_growth, media_growth));
+                    } else {
                         reserved_sessions = reserved_sessions.saturating_add(1);
                         reserved_bytes = reserved_bytes.saturating_add(p.bytes);
                         reserved_chunks = reserved_chunks.saturating_add(p.chunks);
-                        let extra_files = usize::try_from(p.files).unwrap_or(usize::MAX).saturating_sub(1);
                         reserved_media_files = reserved_media_files.saturating_add(extra_files);
                     }
                 }
@@ -660,7 +685,6 @@ fn run_with_options(
             let mut new_shards_planned: Vec<(String, String, String)> = Vec::new();
             let mut simulated_open = open_for_new_shards.clone();
             let mut simulated_all: BTreeMap<String, ShardState> = all_private_shards.iter().map(|s| (s.name.clone(), s.clone())).collect();
-            let mut indexed_source_chunks: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
             let mut uncredited_replacements: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut wave_chats_considered = 0usize;
             let mut wave_chats_converted = 0usize;
@@ -765,6 +789,16 @@ fn run_with_options(
                         bytes: session::ARCHIVE_MAX_BYTES,
                         media_files: 0,
                     });
+                    // Subtract any positive growth already reserved for this same
+                    // conversation's pending update so replanning it never
+                    // double-counts its own bytes, chunks, or extra files.
+                    let (prev_bytes_growth, prev_chunks_growth, prev_media_growth) = pending_update_growth
+                        .get(&(orig_shard.clone(), key.clone()))
+                        .copied()
+                        .unwrap_or((0, 0, 0));
+                    cur_state.bytes = cur_state.bytes.saturating_sub(prev_bytes_growth);
+                    cur_state.chunks = cur_state.chunks.saturating_sub(prev_chunks_growth);
+                    cur_state.media_files = cur_state.media_files.saturating_sub(prev_media_growth);
                     let source_path = session::session_path(&key);
                     // If adding the full replacement estimate would exceed `CHUNKS_MAX` (or
                     // `/search/sources` was already loaded for this shard), subtract the
@@ -779,10 +813,10 @@ fn run_with_options(
                             let earlier_credit: u64 = earlier.iter().filter_map(|p| by_source.get(p).copied()).sum();
                             cur_state.chunks = cur_state.chunks.saturating_sub(earlier_credit);
                             if let Some(slot) = simulated_all.get_mut(orig_shard) {
-                                slot.chunks = cur_state.chunks;
+                                slot.chunks = slot.chunks.saturating_sub(earlier_credit);
                             }
                             if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *orig_shard) {
-                                st.chunks = cur_state.chunks;
+                                st.chunks = st.chunks.saturating_sub(earlier_credit);
                             }
                         }
                         by_source.get(&source_path).copied().unwrap_or(0)
@@ -801,14 +835,18 @@ fn run_with_options(
                         ));
                         continue;
                     }
+                    pending_update_growth.remove(&(orig_shard.clone(), key.clone()));
                     let next_bytes = cur_state.bytes.saturating_sub(old_bytes).saturating_add(sess_bytes);
+                    let next_media = cur_state.media_files.saturating_add(sess_media_files);
                     if let Some(slot) = simulated_all.get_mut(orig_shard) {
                         slot.chunks = next_chunks;
                         slot.bytes = next_bytes;
+                        slot.media_files = next_media;
                     }
                     if let Some(st) = simulated_open.iter_mut().find(|s| s.name == *orig_shard) {
                         st.chunks = next_chunks;
                         st.bytes = next_bytes;
+                        st.media_files = next_media;
                     }
                     (orig_shard.clone(), false, None)
                 } else if let Some(placed) = pending_placements.get(&key) {
@@ -2300,6 +2338,48 @@ mod tests {
         cs.external_commit(shard, "main", &[(session::index_path(&Kind::Chat).as_str(), Some(&idx_bytes))], "seed index");
     }
 
+    fn seed_indexed_sessions_preserving(cs: &FakeCs, shard: &str, count: usize, media_per_entry: u64) {
+        let idx_path = session::index_path(&Kind::Chat);
+        let mut entries: BTreeMap<String, Entry> = cs
+            .file_at(shard, "main", &idx_path)
+            .and_then(|b| serde_json::from_slice::<Index>(&b).ok())
+            .map(|ix| ix.sessions.into_iter().map(|e| (e.key.clone(), e)).collect())
+            .unwrap_or_default();
+        let dummy = b"{}";
+        let paths: Vec<String> = (0..count).map(|i| session::session_path(&format!("hermes-pad-{i:05}"))).collect();
+        let file_changes: Vec<(&str, Option<&[u8]>)> = paths.iter().map(|p| (p.as_str(), Some(&dummy[..]))).collect();
+        let commit_sha = cs.external_commit(shard, "main", &file_changes, "seed padding sessions");
+        let sha = fragment_core::blob::sha256_hex(dummy);
+        for i in 0..count {
+            let key = format!("hermes-pad-{i:05}");
+            entries.insert(
+                key.clone(),
+                Entry {
+                    key,
+                    id: format!("pad-{i:05}"),
+                    origin: "hermes".into(),
+                    reader: 20,
+                    kind: Kind::Chat,
+                    title: format!("Pad {i}"),
+                    agent: None,
+                    source: None,
+                    with: None,
+                    started_at: Some("2026-01-01T00:00:00.000Z".into()),
+                    ended_at: Some("2026-01-01T00:00:00.000Z".into()),
+                    messages: 1,
+                    preview: String::new(),
+                    sha256: sha.clone(),
+                    bytes: dummy.len() as u64,
+                    media: media_per_entry,
+                    last_seq: None,
+                    commit: Some(commit_sha.clone()),
+                },
+            );
+        }
+        let idx_bytes = Index::of(Kind::Chat, &entries).file();
+        cs.external_commit(shard, "main", &[(idx_path.as_str(), Some(&idx_bytes))], "seed padding index");
+    }
+
     /// Blocker 2: an archive holding `SESSIONS_MAX` (18,000) one-chunk
     /// conversations is below the 25,000-chunk split threshold, so roll-up
     /// must still account for `SESSIONS_MAX` and create a fresh shard cleanly.
@@ -3735,5 +3815,274 @@ mod tests {
         let st = host.state.lock().unwrap();
         assert_eq!(st.invites_calls, 0, "rollup must make ZERO calls to GET /invites");
         assert_eq!(st.write_tokens_minted, 0, "private rollup must never mint git:write storage tokens");
+    }
+
+    /// Pending update byte-growth regression:
+    /// Chat A is already archived in shard1 (small). Shard1 has room for either
+    /// a ~4 KB update to A OR a new ~4 KB chat B, not both.
+    /// Pause Run 1 after reserving placement for A's 4 KB update; Run 2 (owner's
+    /// agent) rolls up B -> must count A's positive pending byte growth and spill
+    /// B onto a fresh shard2, while replanning A itself counts A's reservation
+    /// only once so A updates in place on shard1 cleanly.
+    #[test]
+    fn concurrent_rollup_pending_update_byte_growth_spills_new_chat_and_preserves_update() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        host.add_archive(shard1, "Session Archive", 1);
+
+        let chat_a = "grow-update-a--4101";
+        let chat_b = "grow-update-b--4102";
+        host.set_chat(
+            chat_a,
+            "Growing A",
+            1_700_000_000_000,
+            vec![chat_rec(1, 1_700_000_000_000, "person", "short initial turn")],
+        );
+        // Archive chat A initially on shard1.
+        let init = run(&host.client(), 0, vec![chat_a.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+            .expect("initial archive of chat A succeeds");
+        assert_eq!(init.archive, shard1);
+        assert_eq!(init.added, 1);
+
+        // Now grow chat A by ~4 KB and introduce a new ~4 KB chat B.
+        let payload_a = "A".repeat(4_000);
+        let payload_b = "B".repeat(4_000);
+        host.set_chat(
+            chat_a,
+            "Growing A",
+            1_700_000_020_000,
+            vec![
+                chat_rec(1, 1_700_000_000_000, "person", "short initial turn"),
+                chat_rec(2, 1_700_000_020_000, "person", &payload_a),
+            ],
+        );
+        host.set_chat(
+            chat_b,
+            "New B",
+            1_700_000_030_000,
+            vec![chat_rec(1, 1_700_000_030_000, "person", &payload_b)],
+        );
+
+        // Compute exact byte growth of A and size of B, then pad shard1 so it
+        // has room for either A's growth OR B individually, NEVER both.
+        let key_a = session::key(chat_rollup::ORIGIN, chat_a).unwrap();
+        let path_a = session::session_path(&key_a);
+        let old_a_bytes = host.cs.file_at(shard1, "main", &path_a).unwrap().len() as u64;
+        let updated_a_sess = chat_rollup::chat_to_session(
+            chat_a,
+            Some("Growing A"),
+            &[
+                ChatRecord { seq: 1, at: 1_700_000_000_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": "short initial turn" }) },
+                ChatRecord { seq: 2, at: 1_700_000_020_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": payload_a }) },
+            ],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let new_a_bytes = updated_a_sess.filed().unwrap().0.bytes;
+        let delta_a = new_a_bytes.saturating_sub(old_a_bytes);
+        let sess_b = chat_rollup::chat_to_session(
+            chat_b,
+            Some("New B"),
+            &[ChatRecord { seq: 1, at: 1_700_000_030_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": payload_b }) }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let bytes_b = sess_b.filed().unwrap().0.bytes;
+        let room = delta_a.max(bytes_b) + 500;
+        assert!(room < delta_a + bytes_b, "room ({room}) must fit delta_a ({delta_a}) or bytes_b ({bytes_b}), not both");
+
+        // Pad shard1's existing index bytes with one dummy session so free bytes == `room`.
+        let pad_media = session::ARCHIVE_MAX_BYTES - old_a_bytes - room - (b"{}".len() as u64);
+        seed_indexed_sessions_preserving(&host.cs, shard1, 1, pad_media);
+
+        let owner_client = host.client();
+        let agent_client = host.agent_client();
+        let mut ran_overlapping = false;
+        let mut r_b: Option<RolledUp> = None;
+        let mut r_replan_a: Option<RolledUp> = None;
+
+        // Pause Run 1 (updating A) right after placement reserves A's 4 KB update.
+        let r_a = run_with_hooks(
+            &owner_client,
+            0,
+            vec![chat_a.into()],
+            chat_rollup::CHUNKS_SPLIT_DEFAULT,
+            false,
+            &mut || {},
+            &mut || {
+                if !ran_overlapping {
+                    ran_overlapping = true;
+                    // Replanning A itself while A's update is pending MUST NOT double-count
+                    // A's own growth (room < 2 * delta_a, so double-counting would reject A!).
+                    assert!(room < delta_a.saturating_mul(2), "room must catch double-counting of A");
+                    r_replan_a = Some(
+                        run(&owner_client, 0, vec![chat_a.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, true)
+                            .expect("dry-run replan of A succeeds without double-counting"),
+                    );
+                    // Agent rolling up new chat B MUST count A's positive pending byte growth
+                    // and spill B onto a fresh shard2 instead of filling shard1.
+                    r_b = Some(
+                        run(&agent_client, 0, vec![chat_b.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+                            .expect("agent roll-up of B succeeds by spilling to a new shard"),
+                    );
+                }
+            },
+        )
+        .expect("paused update of A finishes cleanly in place on shard1");
+
+        let replan_a = r_replan_a.expect("dry-run replan of A ran");
+        assert!(replan_a.problems.is_empty(), "replanning A must not double-count A's growth: {:?}", replan_a.problems);
+
+        let r_b = r_b.expect("agent roll-up of B ran while A was pending");
+        assert!(r_b.problems.is_empty(), "r_b problems: {:?}", r_b.problems);
+        assert!(r_b.made, "B must spill to a newly created shard2");
+        assert_ne!(r_b.archive, shard1);
+
+        assert!(r_a.problems.is_empty(), "r_a problems: {:?}", r_a.problems);
+        assert!(!r_a.made, "A must update in place on shard1");
+        assert_eq!(r_a.archive, shard1);
+        assert_eq!(r_a.updated, 1);
+
+        // Verify updated A (with 4 KB payload) lives ONLY on shard1 and B lives ONLY on shard2.
+        let shards = host.owned_session_shards();
+        assert_eq!(shards.len(), 2, "expected shard1 + shard2, got {:?}", shards);
+        let shard2 = &r_b.archive;
+        let path_b = session::session_path(&session::key(chat_rollup::ORIGIN, chat_b).unwrap());
+        let stored_a_bytes = host.cs.file_at(shard1, "main", &path_a).expect("A present on shard1");
+        let stored_a: Session = serde_json::from_slice(&stored_a_bytes).unwrap();
+        assert_eq!(stored_a.messages.len(), 2, "A on shard1 must hold the new 4 KB message");
+        assert!(host.cs.file_at(shard2, "main", &path_a).is_none(), "A must not duplicate onto shard2");
+        assert!(host.cs.file_at(shard1, "main", &path_b).is_none(), "B must not land on shard1");
+        assert!(host.cs.file_at(shard2, "main", &path_b).is_some(), "B must land on shard2");
+        assert!(host.state.lock().unwrap().placements.is_empty(), "all placements cleared");
+    }
+
+    /// Pending update chunk-growth regression:
+    /// Chat A is already indexed on shard1 (1 chunk). A grows to 4 chunks (+3
+    /// pending chunk growth). With `split_at = 6`, new chat B (2 chunks) must see
+    /// `1 + 3 + 2 = 6 >= split_at` and spill to shard2, while replanning A itself
+    /// near `CHUNKS_MAX` counts A's pending chunk growth only once.
+    #[test]
+    fn concurrent_rollup_pending_update_chunk_growth_spills_new_chat_without_double_counting_self() {
+        let host = MockHost::start();
+        let shard1 = "sessions--c101";
+        host.add_archive(shard1, "Session Archive", 0);
+
+        let chat_a = "chunk-grow-a--4201";
+        let chat_b = "chunk-grow-b--4202";
+        host.set_chat(
+            chat_a,
+            "Chunk A",
+            1_700_000_000_000,
+            vec![chat_rec(1, 1_700_000_000_000, "person", "short initial turn")],
+        );
+        let init = run(&host.client(), 0, vec![chat_a.into()], 6, false).expect("initial archive of A succeeds");
+        assert_eq!(init.archive, shard1);
+        // After initial run, search index has 1 chunk for chat A.
+        let live_a_chunks = host.cs.search_index(shard1, |ix| ix.sources.values().map(|h| h.sections.len() as u64).sum::<u64>()).unwrap();
+        assert_eq!(live_a_chunks, 1);
+
+        // Grow chat A with enough words across turns so `estimate_session_chunks` >= 4 (+3 growth).
+        let big_turn = "alpha ".repeat(1_200);
+        host.set_chat(
+            chat_a,
+            "Chunk A",
+            1_700_000_020_000,
+            vec![
+                chat_rec(1, 1_700_000_000_000, "person", "short initial turn"),
+                chat_rec(2, 1_700_000_020_000, "person", &big_turn),
+            ],
+        );
+        let med_turn = "beta ".repeat(500);
+        host.set_chat(
+            chat_b,
+            "Chunk B",
+            1_700_000_030_000,
+            vec![chat_rec(1, 1_700_000_030_000, "person", &med_turn)],
+        );
+
+        let est_a = chat_rollup::estimate_session_chunks(
+            &chat_rollup::chat_to_session(
+                chat_a,
+                Some("Chunk A"),
+                &[
+                    ChatRecord { seq: 1, at: 1_700_000_000_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": "short initial turn" }) },
+                    ChatRecord { seq: 2, at: 1_700_000_020_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": big_turn }) },
+                ],
+                &BTreeMap::new(),
+            )
+            .unwrap(),
+        );
+        let est_b = chat_rollup::estimate_session_chunks(
+            &chat_rollup::chat_to_session(
+                chat_b,
+                Some("Chunk B"),
+                &[ChatRecord { seq: 1, at: 1_700_000_030_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": med_turn }) }],
+                &BTreeMap::new(),
+            )
+            .unwrap(),
+        );
+        assert!(est_a >= 3 && est_b >= 2, "expected est_a ({est_a}) >= 3 and est_b ({est_b}) >= 2");
+        // Choose split_at so without A's pending growth (1 + est_b < split_at), B
+        // would stay on shard1, but WITH A's growth (est_a + est_b >= split_at), B spills.
+        let split_at = est_a + est_b;
+        assert!(1 + est_b < split_at, "1 + est_b must be below split_at ({split_at})");
+
+        let owner_client = host.client();
+        let agent_client = host.agent_client();
+        let mut ran_overlapping = false;
+        let mut r_b: Option<RolledUp> = None;
+        let mut r_replan_a_near_max: Option<RolledUp> = None;
+
+        let r_a = run_with_hooks(
+            &owner_client,
+            0,
+            vec![chat_a.into()],
+            split_at,
+            false,
+            &mut || {},
+            &mut || {
+                if !ran_overlapping {
+                    ran_overlapping = true;
+                    // First verify replanning A near CHUNKS_MAX fits when room exists for A's
+                    // growth ONCE (not twice).
+                    let growth = est_a - 1;
+                    host.state.lock().unwrap().search_chunks.insert(shard1.into(), chat_rollup::CHUNKS_MAX - growth);
+                    r_replan_a_near_max = Some(
+                        run(&owner_client, 0, vec![chat_a.into()], split_at, true)
+                            .expect("dry-run replan of A near CHUNKS_MAX succeeds without double-counting"),
+                    );
+                    host.state.lock().unwrap().search_chunks.insert(shard1.into(), 0);
+
+                    // Now run agent rolling up B at `split_at`: must see A's pending chunk
+                    // growth and spill B onto shard2.
+                    r_b = Some(
+                        run(&agent_client, 0, vec![chat_b.into()], split_at, false)
+                            .expect("agent roll-up of B spills to shard2"),
+                    );
+                }
+            },
+        )
+        .expect("paused update of A finishes cleanly on shard1");
+
+        let replan = r_replan_a_near_max.expect("near-max replan ran");
+        assert!(replan.problems.is_empty(), "replanning A must not double-count pending chunks: {:?}", replan.problems);
+
+        let r_b = r_b.expect("agent roll-up of B ran");
+        assert!(r_b.problems.is_empty(), "r_b problems: {:?}", r_b.problems);
+        assert!(r_b.made, "B must spill to shard2 because A reserved pending chunk growth");
+        assert_ne!(r_b.archive, shard1);
+
+        assert!(r_a.problems.is_empty(), "r_a problems: {:?}", r_a.problems);
+        assert!(!r_a.made);
+        assert_eq!(r_a.archive, shard1);
+        assert_eq!(r_a.updated, 1);
+
+        let path_a = session::session_path(&session::key(chat_rollup::ORIGIN, chat_a).unwrap());
+        let path_b = session::session_path(&session::key(chat_rollup::ORIGIN, chat_b).unwrap());
+        assert!(host.cs.file_at(shard1, "main", &path_a).is_some());
+        assert!(host.cs.file_at(&r_b.archive, "main", &path_a).is_none());
+        assert!(host.cs.file_at(shard1, "main", &path_b).is_none());
+        assert!(host.cs.file_at(&r_b.archive, "main", &path_b).is_some());
     }
 }
