@@ -99,19 +99,25 @@ struct SourcesPage {
 struct ListedSource {
     source: String,
     #[serde(default)]
+    revision: String,
+    #[serde(default)]
     chunks: u64,
 }
 
-fn shard_source_chunks(c: &Client, archive: &str) -> Result<BTreeMap<String, u64>> {
+fn shard_indexed_sources(c: &Client, archive: &str) -> Result<BTreeMap<String, (String, u64)>> {
     let mut out = BTreeMap::new();
     let mut after: Option<String> = None;
     let page_max = fragment_proto::search::SOURCES_PAGE_MAX;
     let pages_max = session::SESSIONS_MAX / page_max + 4;
     for _ in 0..pages_max {
         let from = after.as_deref().map(|a| format!("&after={}", encode_q(a))).unwrap_or_default();
-        let page: SourcesPage = c.call_as(c.get(&format!("/api/f/{archive}/search/sources?limit={page_max}{from}"))?)?;
+        let resp = c.get(&format!("/api/f/{archive}/search/sources?limit={page_max}{from}"))?;
+        if resp.status == 404 {
+            return Ok(out);
+        }
+        let page: SourcesPage = c.call_as(resp)?;
         for s in page.sources {
-            out.insert(s.source, s.chunks);
+            out.insert(s.source, (s.revision, s.chunks));
         }
         match page.next {
             Some(next) if after.as_deref() != Some(next.as_str()) => after = Some(next),
@@ -339,6 +345,7 @@ struct RollupHooks<'a> {
     max_batch_files: usize,
     max_batch_bytes: usize,
     before_batch: Option<&'a mut dyn FnMut(usize)>,
+    before_search_sync: Option<&'a mut dyn FnMut(&str)>,
 }
 
 pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_run: bool) -> Result<RolledUp> {
@@ -357,6 +364,7 @@ pub fn run(c: &Client, idle_days: u64, chats: Vec<String>, split_at: u64, dry_ru
             max_batch_files: limits::SESSION_COMMIT_FILES_MAX,
             max_batch_bytes: 1024 * 1024,
             before_batch: None,
+            before_search_sync: None,
         },
     )
 }
@@ -384,6 +392,7 @@ fn run_with_hook<F: FnMut()>(
             max_batch_files: limits::SESSION_COMMIT_FILES_MAX,
             max_batch_bytes: 1024 * 1024,
             before_batch: None,
+            before_search_sync: None,
         },
     )
 }
@@ -411,6 +420,7 @@ fn run_with_hooks<F: FnMut(), G: FnMut()>(
             max_batch_files: limits::SESSION_COMMIT_FILES_MAX,
             max_batch_bytes: 1024 * 1024,
             before_batch: None,
+            before_search_sync: None,
         },
     )
 }
@@ -546,6 +556,20 @@ fn run_with_options(
                     Some(&priv_flag) => priv_flag,
                     None => is_private_shard(c, &shard_name)?,
                 };
+                // Read search sources and total chunks BEFORE inspecting CodeStorage
+                // so a search revision is never newer than the archive head read
+                // afterward, and committed-but-unindexed growth is always counted
+                // (even after `EndSessionCommit` clears the pending placement or an
+                // earlier search sync was interrupted).
+                let pre_search = if is_priv {
+                    let sources = shard_indexed_sources(c, &shard_name)
+                        .with_context(|| format!("reading search sources of archive {shard_name}"))?;
+                    let chunks = shard_chunks(c, &shard_name)
+                        .with_context(|| format!("reading search index status of archive {shard_name}"))?;
+                    Some((sources, chunks))
+                } else {
+                    None
+                };
                 let inspected = inspect_shard(c, &shard_name)?;
                 for entry in inspected.entries.values() {
                     let replace = existing_by_key
@@ -555,22 +579,47 @@ fn run_with_options(
                         existing_by_key.insert(entry.key.clone(), (shard_name.clone(), entry.clone()));
                     }
                 }
-                if !is_priv {
+                let Some((indexed_sources, chunks)) = pre_search else {
                     if !reported_shared_shards.contains(&shard_name) {
                         wave_problems.push(format!("{shard_name}: skipped as roll-up destination (archive is shared)"));
                         wave_shared_reported.insert(shard_name.clone());
                     }
                     continue;
+                };
+                // Account for committed-but-unindexed conversations (either newly
+                // committed or updated to a newer sha256 not yet reflected in
+                // `/search/sources`) so chunk capacity stays reserved until the
+                // matching search revision lands.
+                let mut effective_source_chunks: BTreeMap<String, u64> = indexed_sources
+                    .iter()
+                    .map(|(src, (_, n))| (src.clone(), *n))
+                    .collect();
+                let mut unindexed_chunks = 0u64;
+                if let Some(head) = inspected.head.as_deref() {
+                    for (k, entry) in &inspected.entries {
+                        let source_path = session::session_path(k);
+                        let (indexed_rev, indexed_chunks) = indexed_sources
+                            .get(&source_path)
+                            .map(|(rev, n)| (Some(rev.as_str()), *n))
+                            .unwrap_or((None, 0));
+                        if indexed_rev != Some(entry.sha256.as_str()) {
+                            if let Ok(sess) = read_stored_session(c, &shard_name, &inspected.storage, head, k) {
+                                let committed_chunks = chat_rollup::estimate_session_chunks(&sess);
+                                let growth = committed_chunks.saturating_sub(indexed_chunks);
+                                unindexed_chunks = unindexed_chunks.saturating_add(growth);
+                                effective_source_chunks.insert(source_path, indexed_chunks.saturating_add(growth));
+                            }
+                        }
+                    }
                 }
-                let chunks = shard_chunks(c, &shard_name)
-                    .with_context(|| format!("reading search index status of archive {shard_name}"))?;
                 // Account for pending placements targeting this shard across
                 // sessions, bytes, chunks, and extra files:
                 // - Unmaterialized new keys reserve a full session slot plus their
                 //   bytes, chunks, and extra files.
                 // - Pending in-place updates of already-committed keys reserve any
-                //   positive byte, chunk, and extra-file growth so concurrent runs
-                //   placing other chats cannot steal capacity needed for the update.
+                //   positive byte, chunk (above `effective_source_chunks`), and
+                //   extra-file growth so concurrent runs placing other chats cannot
+                //   steal capacity needed for the update.
                 let mut reserved_sessions = 0usize;
                 let mut reserved_bytes = 0u64;
                 let mut reserved_chunks = 0u64;
@@ -583,14 +632,10 @@ fn run_with_options(
                     if let Some(existing) = inspected.entries.get(k.as_str()) {
                         let old_bytes = existing.bytes + existing.media;
                         let bytes_growth = p.bytes.saturating_sub(old_bytes);
-                        let old_chunks = if p.chunks > 0 {
-                            let by_source = indexed_source_chunks
-                                .entry(shard_name.clone())
-                                .or_insert_with(|| shard_source_chunks(c, &shard_name).unwrap_or_default());
-                            by_source.get(&session::session_path(k)).copied().unwrap_or(0)
-                        } else {
-                            0
-                        };
+                        let old_chunks = effective_source_chunks
+                            .get(&session::session_path(k))
+                            .copied()
+                            .unwrap_or(0);
                         let chunks_growth = p.chunks.saturating_sub(old_chunks);
                         let media_growth = extra_files;
                         reserved_bytes = reserved_bytes.saturating_add(bytes_growth);
@@ -604,10 +649,11 @@ fn run_with_options(
                         reserved_media_files = reserved_media_files.saturating_add(extra_files);
                     }
                 }
+                indexed_source_chunks.insert(shard_name.clone(), effective_source_chunks);
                 let committed_bytes: u64 = inspected.entries.values().map(|e| e.bytes + e.media).sum();
                 let state = ShardState {
                     name: shard_name.clone(),
-                    chunks: chunks.saturating_add(reserved_chunks),
+                    chunks: chunks.saturating_add(unindexed_chunks).saturating_add(reserved_chunks),
                     sessions: inspected.entries.len().saturating_add(reserved_sessions),
                     bytes: committed_bytes.saturating_add(reserved_bytes),
                     media_files: inspected.media_files.saturating_add(reserved_media_files),
@@ -806,9 +852,13 @@ fn run_with_options(
                     // shard (`0` when absent), so multi-replacement batches fit cleanly up
                     // to 50,000 while missing sources never overshoot.
                     let prev_indexed = if indexed_source_chunks.contains_key(orig_shard) || cur_state.chunks.saturating_add(est_chunks) > CHUNKS_MAX {
-                        let by_source = indexed_source_chunks
-                            .entry(orig_shard.clone())
-                            .or_insert_with(|| shard_source_chunks(c, orig_shard).unwrap_or_default());
+                        let by_source = indexed_source_chunks.entry(orig_shard.clone()).or_insert_with(|| {
+                            shard_indexed_sources(c, orig_shard)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(src, (_, n))| (src, n))
+                                .collect()
+                        });
                         if let Some(earlier) = uncredited_replacements.remove(orig_shard) {
                             let earlier_credit: u64 = earlier.iter().filter_map(|p| by_source.get(p).copied()).sum();
                             cur_state.chunks = cur_state.chunks.saturating_sub(earlier_credit);
@@ -1219,6 +1269,9 @@ fn run_with_options(
                 let after_bytes: u64 = written.entries.values().map(|e| e.bytes + e.media).sum();
                 // Re-verify privacy right before indexing, and enforce `?onlyYou=1`
                 // atomically on every search upsert as well.
+                if let Some(ref mut on_before_search) = hooks.before_search_sync {
+                    on_before_search(&archive);
+                }
                 if !is_private_shard(c, &archive)? {
                     rejected_shards.insert(archive.clone());
                     wave_problems.push(format!("{archive}: sharing changed before search sync; skipped indexing"));
@@ -3125,6 +3178,7 @@ mod tests {
                 max_batch_files: limits::SESSION_COMMIT_FILES_MAX,
                 max_batch_bytes: 1024 * 1024,
                 before_batch: None,
+                before_search_sync: None,
             },
         )
         .expect("wave-batched key rollup succeeds");
@@ -3475,6 +3529,7 @@ mod tests {
                 max_batch_files: 1,
                 max_batch_bytes: 1024 * 1024,
                 before_batch: Some(&mut on_batch),
+                before_search_sync: None,
             },
         )
         .expect("rollup aborts cleanly when shard is shared between batches");
@@ -4084,5 +4139,172 @@ mod tests {
         assert!(host.cs.file_at(&r_b.archive, "main", &path_a).is_none());
         assert!(host.cs.file_at(shard1, "main", &path_b).is_none());
         assert!(host.cs.file_at(&r_b.archive, "main", &path_b).is_some());
+    }
+
+    /// Committed-but-unindexed chunk growth regression:
+    /// Shard1 has `49,995` indexed chunks (`--split-at 50000`) including chat A
+    /// (1 indexed chunk). Chat A updates with +4 chunks (total 49,999 <= 50,000),
+    /// commits its file to `CodeStorage`, and clears its pending placement, then
+    /// pauses BEFORE `search::sync_private` runs (also modeling an interrupted
+    /// sync). While A's new revision is committed but unindexed, a second run
+    /// rolls up a new 2-chunk chat B (`49,999 + 2 = 50,001 > 50,000`). Run 2 must
+    /// count A's committed-but-unindexed +4 growth, spill B to shard2, and leave
+    /// BOTH A's updated revision (on shard1) and B (on shard2) searchable.
+    #[test]
+    fn concurrent_rollup_committed_unindexed_chunk_growth_spills_new_chat_and_both_searchable() {
+        let host = MockHost::start();
+        let shard1 = "sessions--u500";
+        host.add_archive(shard1, "Session Archive", 0);
+
+        let chat_a = "unindexed-grow-a--4301";
+        let chat_b = "unindexed-grow-b--4302";
+        host.set_chat(
+            chat_a,
+            "Unindexed Grow A",
+            1_700_000_000_000,
+            vec![chat_rec(1, 1_700_000_000_000, "person", "initial short message")],
+        );
+        let init = run(&host.client(), 0, vec![chat_a.into()], chat_rollup::CHUNKS_MAX, false)
+            .expect("initial archive + search index of chat A succeeds");
+        assert_eq!(init.archive, shard1);
+        let key_a = session::key(chat_rollup::ORIGIN, chat_a).unwrap();
+        let path_a = session::session_path(&key_a);
+        let old_a_rev = host
+            .cs
+            .search_index(shard1, |ix| ix.sources.get(&path_a).map(|h| h.revision.clone()))
+            .flatten()
+            .expect("chat A initially indexed");
+        let old_a_chunks = host
+            .cs
+            .search_index(shard1, |ix| ix.sources.get(&path_a).map(|h| h.sections.len() as u64))
+            .flatten()
+            .expect("chat A initial chunks");
+        assert_eq!(old_a_chunks, 1);
+
+        // Grow chat A so its committed revision needs +4 more chunks (5 total),
+        // and create new chat B needing 2 chunks.
+        let grow_turn = "delta ".repeat(1_600);
+        host.set_chat(
+            chat_a,
+            "Unindexed Grow A",
+            1_700_000_020_000,
+            vec![
+                chat_rec(1, 1_700_000_000_000, "person", "initial short message"),
+                chat_rec(2, 1_700_000_020_000, "person", &grow_turn),
+            ],
+        );
+        let b_turn = "epsilon ".repeat(600);
+        host.set_chat(
+            chat_b,
+            "Unindexed Grow B",
+            1_700_000_030_000,
+            vec![chat_rec(1, 1_700_000_030_000, "person", &b_turn)],
+        );
+
+        let updated_a_sess = chat_rollup::chat_to_session(
+            chat_a,
+            Some("Unindexed Grow A"),
+            &[
+                ChatRecord { seq: 1, at: 1_700_000_000_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": "initial short message" }) },
+                ChatRecord { seq: 2, at: 1_700_000_020_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": grow_turn }) },
+            ],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let est_a = chat_rollup::estimate_session_chunks(&updated_a_sess);
+        let growth_a = est_a.saturating_sub(old_a_chunks);
+        let sess_b = chat_rollup::chat_to_session(
+            chat_b,
+            Some("Unindexed Grow B"),
+            &[ChatRecord { seq: 1, at: 1_700_000_030_000, principal: OWNER.into(), author: Some("person".into()), body: json!({ "text": b_turn }) }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let est_b = chat_rollup::estimate_session_chunks(&sess_b);
+        assert!(growth_a >= 3 && est_b >= 2, "expected growth_a ({growth_a}) >= 3 and est_b ({est_b}) >= 2");
+
+        // Set shard1 indexed chunks to `CHUNKS_MAX - growth_a - 1` (e.g. 49,995 for +4 growth):
+        // - Without A's unindexed growth: `base + est_b <= CHUNKS_MAX` (B would wrongly fit shard1!).
+        // - With A's unindexed growth: `base + growth_a = CHUNKS_MAX - 1`, so `base + growth_a + est_b > CHUNKS_MAX` (B MUST spill!).
+        let base_indexed = chat_rollup::CHUNKS_MAX - growth_a - 1;
+        assert!(base_indexed + est_b < chat_rollup::CHUNKS_MAX, "base ({base_indexed}) + est_b ({est_b}) must look open without unindexed growth");
+        assert!(base_indexed + growth_a + est_b > chat_rollup::CHUNKS_MAX, "base + growth_a + est_b must exceed CHUNKS_MAX");
+        host.state.lock().unwrap().search_chunks.insert(shard1.into(), base_indexed);
+
+        let owner_client = host.client();
+        let agent_client = host.agent_client();
+        let mut ran_run2 = false;
+        let mut r_b: Option<RolledUp> = None;
+        let mut noop1 = || {};
+        let mut noop2 = || {};
+        let mut on_before_search = |archive: &str| {
+            if !ran_run2 && archive == shard1 {
+                ran_run2 = true;
+                // Confirm A's file commit landed AND its pending placement was already
+                // cleared, while SearchIndex still holds A's OLD revision!
+                assert!(host.state.lock().unwrap().placements.is_empty(), "pending placement already cleared after file commit");
+                let rev_now = host
+                    .cs
+                    .search_index(shard1, |ix| ix.sources.get(&path_a).map(|h| h.revision.clone()))
+                    .flatten();
+                assert_eq!(rev_now.as_deref(), Some(old_a_rev.as_str()), "SearchIndex still holds A's old revision before sync");
+
+                // Second run rolls up new chat B with `--split-at 50000` while A's new
+                // revision is committed on shard1 but not yet indexed in SearchIndex.
+                r_b = Some(
+                    run(&agent_client, 0, vec![chat_b.into()], chat_rollup::CHUNKS_MAX, false)
+                        .expect("second run rolls up B cleanly while A is unindexed"),
+                );
+            }
+        };
+
+        let r_a = run_with_options(
+            &owner_client,
+            0,
+            vec![chat_a.into()],
+            chat_rollup::CHUNKS_MAX,
+            false,
+            PlacementLimits::SERVER,
+            RollupHooks {
+                before_commit: &mut noop1,
+                after_commit: &mut noop2,
+                max_batch_files: limits::SESSION_COMMIT_FILES_MAX,
+                max_batch_bytes: 1024 * 1024,
+                before_batch: None,
+                before_search_sync: Some(&mut on_before_search),
+            },
+        )
+        .expect("paused run 1 finishes cleanly");
+
+        let r_b = r_b.expect("run 2 executed between file commit and search sync");
+        assert!(r_b.problems.is_empty(), "r_b problems: {:?}", r_b.problems);
+        assert!(r_a.problems.is_empty(), "r_a problems: {:?}", r_a.problems);
+        assert!(r_b.made, "B MUST spill to a fresh shard2 because A's committed-but-unindexed growth consumes shard1's remaining chunks");
+        assert_ne!(r_b.archive, shard1);
+        assert_eq!(r_a.archive, shard1);
+        assert_eq!(r_a.updated, 1);
+
+        // Verify BOTH conversations landed in separate shards and BOTH latest revisions
+        // are indexed and searchable in their respective SearchIndexes.
+        let key_b = session::key(chat_rollup::ORIGIN, chat_b).unwrap();
+        let path_b = session::session_path(&key_b);
+        let stored_a = host.cs.file_at(shard1, "main", &path_a).expect("A file on shard1");
+        let stored_b = host.cs.file_at(&r_b.archive, "main", &path_b).expect("B file on shard2");
+        assert!(host.cs.file_at(shard1, "main", &path_b).is_none(), "B must not be on shard1");
+        assert!(host.cs.file_at(&r_b.archive, "main", &path_a).is_none(), "A must not be on shard2");
+
+        let want_rev_a = fragment_core::blob::sha256_hex(&stored_a);
+        let want_rev_b = fragment_core::blob::sha256_hex(&stored_b);
+        assert_ne!(want_rev_a, old_a_rev, "A's revision must have advanced");
+        let got_rev_a = host
+            .cs
+            .search_index(shard1, |ix| ix.sources.get(&path_a).map(|h| h.revision.clone()))
+            .flatten();
+        let got_rev_b = host
+            .cs
+            .search_index(&r_b.archive, |ix| ix.sources.get(&path_b).map(|h| h.revision.clone()))
+            .flatten();
+        assert_eq!(got_rev_a.as_deref(), Some(want_rev_a.as_str()), "A's updated revision must be searchable on shard1");
+        assert_eq!(got_rev_b.as_deref(), Some(want_rev_b.as_str()), "B's revision must be searchable on shard2");
     }
 }
