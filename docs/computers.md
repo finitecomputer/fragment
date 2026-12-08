@@ -603,9 +603,8 @@ hold never waits behind it.
   copies it staged for the save only while it is held. The DO removes
   them when the save ends, fails or is cancelled, each let-go in one try
   that is never retried (FIN-1176): one that is lost ends with its
-  lifetime, so no lost removal keeps a guest from its turns, and a new
-  isolate's takeover lets go of a guest its lifecycle says nothing holds.
-  A newer hold writes its own over them. A start from a snapshot lets go
+  lifetime, so no lost removal keeps a guest from its turns. A newer hold
+  writes its own over them. A start from a snapshot lets go
   in one try too, its guest perhaps already running (its markers' time
   passed), so a failed let-go fails no start. A guest reads a marker with
   no lifetime (from a release before it was written) as before: `hold`

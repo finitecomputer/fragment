@@ -1584,12 +1584,6 @@ impl ComputerCell {
         let id = self.must(MetaKey::Id)?;
         let hosts = self.swap_hosts().await?;
         self.arm(generation, &id, hosts).await?;
-        // a let-go its last isolate went before making (a save's end
-        // stored, then the isolate gone), or one an older cell owed: a
-        // guest nothing holds is let go here, as the lifecycle says, not
-        // left to its markers' lifetime, nor held for good by an image that
-        // reads no lifetime (Codex on FIN-1176). One try, as every let-go.
-        self.unhold(generation, true, false).await;
         Ok(None)
     }
 
@@ -3071,7 +3065,7 @@ impl ComputerCell {
 
     /// Lets go of the guest's hold, within `UNMARK_EXEC_MS` (an `rm`), in
     /// one try: an awake save past its home, before the read of its disk,
-    /// or at its end; a new isolate's takeover; a start from a snapshot.
+    /// or at its end; a start from a snapshot.
     /// One that fails, or never runs, is not tried again: the markers it
     /// would remove end on their own (`hold_mark`). Whether its `rm` landed. A container
     /// that is gone has nothing to let go, and one a
