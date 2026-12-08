@@ -244,9 +244,11 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       fields.set(fieldKey(n), input);
     }
     input.disabled = pending.has(n.id);
-    // Enter is the action that takes it (Save)
+    // Enter is the action that takes it (Save, Replace) where that is the
+    // card's main one: beside Allow, a Replace is a press of its own
     input.onkeydown = (e) => {
-      const a = e.key === "Enter" ? (n.actions ?? []).find((x) => x.field) : null;
+      const main = (n.actions ?? [])[0];
+      const a = e.key === "Enter" && main?.field ? main : null;
       if (!a) return;
       e.preventDefault();
       act(n, a);
@@ -415,11 +417,12 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       failed.set(n.id, { said: refused ? e.message : "Couldn't do that. Try again.", refused, title: n.title, level: n.level });
     }
     // as a change told this page: only the cards whose rows it touched read again
-    // its main answer, taken, from the docked card: said there a moment, in
-    // the server's words (`done`), as the read after it takes the card away
+    // its main answer, or another with words of its own (Replace beside
+    // Allow), taken, from the docked card: said there a moment, in the
+    // server's words (`done`), as the read after it takes the card away
     // (kept across a brief frame resize while POST is out; the DONE_MS expiry
     // clock starts only if the confirmation is waiting for dock space)
-    if (fromDock && !failed.has(n.id) && a === (n.actions ?? [])[0]) {
+    if (fromDock && !failed.has(n.id) && (a === (n.actions ?? [])[0] || a.done)) {
       doneSaid = { id: n.id, frame: fromDock, said: a.done ?? "Done", deferredAt: null };
     }
     await load(true).catch(() => {});

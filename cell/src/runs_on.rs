@@ -726,7 +726,7 @@ impl FragmentCell {
                         // its join's notice, posted just now on its agent's tasks
                         let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()) };
                         if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
-                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.message }));
+                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
                         }
                     });
                 }

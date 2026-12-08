@@ -442,12 +442,13 @@ value they do not know; a closed object refuses a field it does not know.
 
 ### `AnswerAsk`
 
-in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a new secret, or `allow: true` to share or widen a secret they already keep.
+in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a new secret, `allow: true` to share or widen a secret they already keep, or `replace: true` with what they pasted to swap its value.
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `allow` | `boolean` | optional | True on an Allow card for an existing secret: keeps its sealed value and place, adds the asking agent, and unions any asked hosts. |
 | `held` | `string` | required | Which secret its card showed held under the ask's name (its revision, `"none"` for none), as the card's action carries it: the answer grants what the card said, or nothing (409). |
+| `replace` | `boolean` | optional | True for Replace on a card for an existing secret (FIN-1144), with `value`: swaps its sealed value and keeps its place, hosts and grants, adds the asking agent and unions any asked hosts, as Allow. |
 | `value` | `string` or `null` | optional | What the person pasted (required for a new secret; refused with `allow`). |
 
 ### `AppUse`
@@ -476,6 +477,7 @@ in, closed. `POST /api/vault/asks`: an agent asks its person for a secret. The p
 | --- | --- | --- | --- |
 | `hosts` | `array` of `string` | optional | The hosts it would go to (exact DNS names, at most 8); none, kept and sent nowhere until its person says where. |
 | `name` | `string` | required | The secret's name in its person's Vault (1 to 32 of `a-z0-9-`). |
+| `replace` | `boolean` | optional | A secret its person keeps already (its value refused, say): its card leads with a masked field and Replace, which swaps the sealed value and keeps the rest (FIN-1144). For a new name, no different. Written only when true, so an ask without it reads as before. |
 | `why` | `string` | required | Why, in the agent's words, shown on the card: 1 to 200 characters. |
 
 ### `AskState`

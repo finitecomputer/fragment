@@ -265,7 +265,7 @@ async fn mail_comp(env: &Env, cfg: &Config, comped: &Comped) -> bool {
     match crate::mail::send(env, cfg, &mail).await {
         Ok(_) => true,
         Err(e) => {
-            console_error!("{}", serde_json::json!({ "comp-mail": comped.seat.id, "failed": e.message }));
+            console_error!("{}", serde_json::json!({ "comp-mail": comped.seat.id, "failed": e.code }));
             false
         }
     }

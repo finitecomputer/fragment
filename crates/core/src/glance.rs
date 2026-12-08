@@ -8,8 +8,6 @@
 //! - a computer is awake when its lines say so (`"phase": {"phase":
 //!   "awake"}`): an awake computer's meter alarm runs at least every
 //!   `computer::METER_EVERY_MS`, and each event it applies writes a line;
-//! - a fragment ran when its Durable Object (the `Fragment` class) did
-//!   anything (`$workers.entrypoint`, `$workers.durableObjectId`);
 //! - a computer is in trouble when its lines in the last day say it was
 //!   failed (won't wake), that a save failed, or that its disk had less
 //!   than `computer::ROOM_TOLD_MAX` of room (`computer::room`);
@@ -85,9 +83,6 @@ pub enum Question {
     /// The computers awake in the last week, by computer: its count, and
     /// whether a new person's came up.
     AwakeWeek,
-    /// Distinct fragments' objects that ran in the last `NOW_MS`, and since the day's start.
-    FragmentsNow,
-    FragmentsToday,
     /// The computers whose lines in the last day said each trouble, by computer.
     WontWake,
     SavesFailing,
@@ -98,12 +93,10 @@ pub enum Question {
 }
 
 impl Question {
-    pub const ALL: [Question; 9] = [
+    pub const ALL: [Question; 7] = [
         Question::AwakeNow,
         Question::AwakeToday,
         Question::AwakeWeek,
-        Question::FragmentsNow,
-        Question::FragmentsToday,
         Question::WontWake,
         Question::SavesFailing,
         Question::DiskFilling,
@@ -126,7 +119,6 @@ impl Question {
             Lines,
         }
         const AWAKE: (&str, &str, &str, &str) = ("phase.phase", "eq", "string", "\"awake\"");
-        const FRAGMENT: (&str, &str, &str, &str) = ("$workers.entrypoint", "eq", "string", "\"Fragment\"");
         const SAVE_FAILED: (&str, &str, &str, &str) = ("event.event", "eq", "string", "\"save_failed\"");
         // told at ROOM_TOLD_MAX or less: lt one more (the query has no lte)
         let disk = (ROOM_TOLD_MAX + 1).to_string();
@@ -134,8 +126,6 @@ impl Question {
             Question::AwakeNow => (AWAKE, Asks::Uniq("computer"), now_ms - NOW_MS),
             Question::AwakeToday => (AWAKE, Asks::Uniq("computer"), day_start_ms),
             Question::AwakeWeek => (AWAKE, Asks::ByComputer, now_ms - WEEK_MS),
-            Question::FragmentsNow => (FRAGMENT, Asks::Uniq("$workers.durableObjectId"), now_ms - NOW_MS),
-            Question::FragmentsToday => (FRAGMENT, Asks::Uniq("$workers.durableObjectId"), day_start_ms),
             Question::WontWake => (("phase.phase", "eq", "string", "\"failed\""), Asks::ByComputer, now_ms - DAY_MS),
             Question::SavesFailing => (SAVE_FAILED, Asks::ByComputer, now_ms - DAY_MS),
             Question::DiskFilling => (("disk.room", "lt", "number", disk.as_str()), Asks::ByComputer, now_ms - DAY_MS),
@@ -289,6 +279,24 @@ pub fn why(raw: &str) -> String {
     out
 }
 
+/// A lifecycle line's event or phase (`{"event": …, "why": …}`, `{"phase":
+/// …, "why": …}`) as the Computer writes it always, its health (FIN-1108):
+/// a failed save's reason as the glance shows it (`why`, which
+/// `Question::SaveWhys` reads), any other reason only said to be (a guest's
+/// words may name a person's file, with no `/` to tell it by). The whole
+/// reason only while its owner lets Finite diagnose it.
+pub fn unpathed(mut v: Value) -> Value {
+    let save = v["event"] == "save_failed";
+    if let Some(said) = v.get_mut("why") {
+        *said = match said.as_str() {
+            Some(w) if save => Value::String(why(w)),
+            Some(_) => Value::Bool(true),
+            None => said.take(),
+        };
+    }
+    v
+}
+
 /// `why`'s words, before its bound.
 fn shown(text: &str) -> String {
     // the platform's: a backup of a saved directory past its bound
@@ -354,7 +362,7 @@ pub fn day_start(named: Option<i64>, now_ms: i64) -> Result<i64, String> {
     }
 }
 
-/// The questions asked at once, at most: all nine at once met the
+/// The questions asked at once, at most: all of them at once met the
 /// account's query limit (a 429) on their own.
 pub const QUERIES_AT_ONCE_MAX: usize = 3;
 /// How long a read of the logs' numbers stands before a load reads them
@@ -426,9 +434,6 @@ mod tests {
         let week = Question::AwakeWeek.body(SCRIPT, NOW, day);
         assert_eq!((week["timeframe"]["from"].as_i64(), &week["parameters"]["groupBys"]), (Some(NOW - WEEK_MS), &json!([{ "type": "string", "value": "computer" }])));
         assert_eq!(week["limit"], GROUPS_MAX);
-        let fragments = Question::FragmentsNow.body(SCRIPT, NOW, day);
-        assert_eq!(fragments["parameters"]["filters"][1]["value"], "Fragment");
-        assert_eq!(fragments["parameters"]["calculations"][0]["key"], "$workers.durableObjectId");
         assert_eq!(Question::WontWake.body(SCRIPT, NOW, day)["parameters"]["filters"][1]["value"], "failed");
         assert_eq!(Question::SavesFailing.body(SCRIPT, NOW, day)["parameters"]["filters"][1], json!({ "key": "event.event", "operation": "eq", "type": "string", "value": "save_failed" }));
         assert_eq!(Question::DiskFilling.body(SCRIPT, NOW, day)["parameters"]["filters"][1], json!({ "key": "disk.room", "operation": "lt", "type": "number", "value": ROOM_TOLD_MAX + 1 }));
@@ -676,5 +681,24 @@ mod tests {
         assert_eq!(kept(i64::MIN, NOW), Kept::Gone, "no overflow");
         assert_eq!(kept(i64::MAX, NOW), Kept::Gone);
         assert_eq!(kept(i64::MIN, i64::MAX), Kept::Gone);
+    }
+
+    /// Goal (FIN-1108): a lifecycle line written always holds no person's
+    /// path or file: a failed save's reason as the glance shows it (the same
+    /// read again), any other only said to be. Valid: a save's failure
+    /// naming a file, a won't-wake phase's, a restore's naming a file with
+    /// no `/`; a line with no reason, as it is.
+    #[test]
+    fn a_lifecycle_line_holds_no_persons_path() {
+        let event = json!({ "event": "save_failed", "generation": 4, "seq": 2, "why": "backup '/data': open /data/home/Tax Return.pdf: Permission denied (os error 13)" });
+        let shown = unpathed(event)["why"].as_str().unwrap_or_default().to_string();
+        assert_eq!(shown, "backup …: Permission denied (os error 13)");
+        assert_eq!(why(&shown), shown, "the glance reads it as written");
+        let phase = json!({ "phase": "failed", "why": "Permission denied: /data/home/Tax Return.pdf" });
+        assert_eq!(unpathed(phase)["why"], true, "said to be, no more");
+        let restore = json!({ "event": "restore_failed", "generation": 4, "why": "could not open Tax Return.pdf" });
+        assert_eq!(unpathed(restore)["why"], true);
+        let none = json!({ "phase": "awake", "generation": 4 });
+        assert_eq!(unpathed(none.clone()), none);
     }
 }

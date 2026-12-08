@@ -505,7 +505,7 @@ async fn disconnect(env: &Env, cfg: &Config, provider: &str, o: Option<&Connecti
         Some(revoke) => match revoke_grant(env, cfg, api, provider, user, account, revoke).await {
             Ok(r) => r,
             Err(e) => {
-                console_error!("{}", json!({ "connection-disconnect": provider, "not-revoked": e.message }));
+                console_error!("{}", json!({ "connection-disconnect": provider, "not-revoked": e.code }));
                 false
             }
         },
@@ -576,8 +576,9 @@ pub(crate) async fn wipe(env: &Env, cfg: &Config, person: &str, deadline: i64) -
         for id in ids {
             let ending = wiping::end_account(&mut vendor, &p.name, &id, revokes, kept(&p.name, &id)?, deadline, out.none_yet()).await?;
             match &ending {
-                Ending::Kept { why, tries } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "not-revoked": why, "tries": tries })),
-                Ending::Deleted { given_up: Some(why) } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "given-up": why })),
+                // the vendor's words, never: its code alone is ours
+                Ending::Kept { tries, .. } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "not-revoked": true, "tries": tries })),
+                Ending::Deleted { given_up: Some(_) } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "given-up": true })),
                 Ending::Deleted { given_up: None } | Ending::Cut => {}
             }
             let cut = ending == Ending::Cut;
@@ -673,7 +674,7 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
         Ok(_) => Ok(told.connections.unwrap_or_default()),
         Err(e) if e.code == ErrorCode::NotFound => Ok(told.connections.unwrap_or_default()),
         Err(e) => {
-            console_error!("{}", json!({ "connection-disconnect": provider, "computer-not-told": e.message }));
+            console_error!("{}", json!({ "connection-disconnect": provider, "computer-not-told": e.code }));
             Err(CellError::new(e.code, format!("{provider} is disconnected, but your computer could not be told yet: disconnect again ({})", e.message)))
         }
     }
@@ -684,7 +685,7 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
 /// failed.
 async fn own_changed(env: &Env, person: &str) {
     if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
-        console_error!("{{\"own-key\":\"changed\",\"told\":\"owner\",\"error\":{:?}}}", e.message);
+        console_error!("{}", json!({ "own-key": "changed", "told": "owner", "error": e.code }));
     }
 }
 
@@ -887,8 +888,9 @@ async fn finish(req: &Request, env: &Env, cfg: &Config, url: &Url, provider: &st
     let key = match own_signin::key_of(status, &answer) {
         Ok(k) => k,
         Err(own_signin::ExchangeError::Refused(..)) => return Ok(Err(Unfinished::CodeRefused)),
-        Err(own_signin::ExchangeError::Failed(why)) => {
-            console_error!("{}", json!({ "own-key-sign-in": provider, "no-key": why }));
+        Err(own_signin::ExchangeError::Failed(_)) => {
+            // the vendor's words, never (FIN-1108)
+            console_error!("{}", json!({ "own-key-sign-in": provider, "no-key": true }));
             return Ok(Err(Unfinished::NoKey));
         }
     };

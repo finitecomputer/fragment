@@ -33,7 +33,7 @@ const CHECKS: [&str; 4] = [
     "with public DNS answering, its agent writes a file, its model call is answered, and its sleep saves",
     "a fresh start with public DNS dropped from its first moments (FIN-1065's 16:02 wake): it restores its save, its first model call is answered and its sleep saves, the platform's names pinned at its start",
     "public DNS dropped while it is awake (FIN-1065's 03:00): its model call is answered and its sleep saves",
-    "public DNS gone while it is awake, its owner's open page tells them, with no reload (\"Your computer can't look up web addresses\"), not before, and no more once it sleeps; the platform's log of it names no computer",
+    "public DNS gone while it is awake, its owner's open page tells them, with no reload (\"Your computer can't look up web addresses\"), not before, and no more once it sleeps; the platform's log of it, a line of its health, names its computer and no agent (FIN-1108)",
 ];
 
 /// The notice its owner is told while public DNS fails.
@@ -187,7 +187,8 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
     let (saved, slept) = slept_saved(s, api, &owner, &id, &before);
     let asked = s.public_dns_asked(&dropping).unwrap_or(0);
     s.ok(CHECKS[2], up && !dropping.is_empty() && thought(&think) && saved, json!({ "think": think, "slept": slept, "sidecars": dropping, "asked": asked }));
-    // asleep, it is told no more, on the page too; and no line of its reach names it
+    // asleep, it is told no more, on the page too; and its reach's lines,
+    // its health, name its computer, never an agent (FIN-1108)
     let asleep = notice_ids(api, &owner)?;
     let gone = chrome.until(&page, &format!("!{}", shows(DNS_TITLE)), WAKE);
     let reach: Vec<Value> = super::vault::logs(s)
@@ -207,8 +208,8 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
             && taken.iter().all(|t| t.ends_with(" shown"))
             && !asleep.iter().any(|n| n == "unreached:dns")
             && gone
-            && reach.iter().any(|v| v["dns"] == "failing")
-            && reach.iter().all(|v| v.get("computer").is_none() && v.get("agent").is_none()),
+            && reach.iter().any(|v| v["dns"] == "failing" && v["computer"] == id.as_str())
+            && reach.iter().all(|v| v.get("agent").is_none()),
         json!({ "before": before_drop, "shownBefore": shown_before, "notices": notices["notices"], "live": live, "shots": taken, "asleep": asleep, "gone": gone, "reach": reach }),
     );
     // whatever failed above, it sleeps at the end

@@ -91,6 +91,12 @@ pub const SAVE_EVERY_MS: i64 = 15 * 60_000;
 /// The pause before a failed save is tried again, doubled for each failure
 /// in a row before it, up to `SAVE_EVERY_MS`.
 pub const SAVE_RETRY_MS: i64 = 60_000;
+/// The pause before a failed or interrupted final save unmark
+/// (`/run/computer/saving` cleanup after an awake save ends) is retried on
+/// the alarm, so a transient exec/probe failure or isolate restart never
+/// leaves the guest's load watcher suppressed indefinitely (FIN-1134).
+pub const UNMARK_RETRY_MS: i64 = 10_000;
+const _: () = assert!(UNMARK_RETRY_MS > 0 && UNMARK_RETRY_MS < METER_EVERY_MS && UNMARK_RETRY_MS < IDLE_MS, "unmark retry fires well before meter or idle");
 /// How long a computer stays awake for a sleep whose save keeps failing,
 /// by default (`Rules`, the deployment's `computer_unsaved_max_ms`): thirty
 /// minutes, Paul's (2026-10-08; docs/computers.md, Lifecycle).

@@ -157,7 +157,7 @@ impl DurableObject for LedgerCell {
             return Response::ok("");
         }
         if let Err(e) = self.swept().await {
-            console_error!("{}", json!({ "event": "ledger.sweep-failed", "message": e.message }));
+            console_error!("{}", json!({ "event": "ledger.sweep-failed", "error": e.code }));
             // tried again within the minute, never spinning
             let at = js::now_ms() + 60_000;
             self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(at as f64)))).await?;
@@ -1463,7 +1463,7 @@ async fn gated(env: &Env, person: &str, path: &'static str, body: String, wait_m
         futures_util::future::Either::Left((Ok(_), _)) => (Some(Ok(())), None),
         futures_util::future::Either::Left((Err(e), _)) if e.refused.is_some() => (e.refused.map(Err), Some(e)),
         futures_util::future::Either::Left((Err(e), _)) => {
-            console_error!("{}", json!({ "event": "ledger.gate-unknown", "path": path, "message": e.message }));
+            console_error!("{}", json!({ "event": "ledger.gate-unknown", "path": path, "error": e.code }));
             (None, None)
         }
         futures_util::future::Either::Right(_) => {
