@@ -897,6 +897,7 @@ impl Follows {
                 match list_follows(&api, &agent, missed.take(), &busy_names, &joins, discover_max, follows_max).await {
                     Ok(listed) => {
                         crate::ev!("discover", { "agent": agent.fragment, "follows": listed.follows.len(), "missed": listed.missed.len() });
+                        let full = listed.order.is_some();
                         if let Some(order) = listed.order {
                             priority = order;
                             deferred.lock().expect("deferred").remove(&agent.fragment);
@@ -916,6 +917,7 @@ impl Follows {
                             }
                         };
                         let mut any_deferred = false;
+                        let again;
                         // Hold `shared.busy` across admission, eviction, and marking
                         // `deferred` (same lock order as `act`: `busy` -> `deferred`)
                         // so a turn ending mid-decision can never miss waking a
@@ -988,9 +990,17 @@ impl Follows {
                             if any_deferred || (listed.bounded && !busy.is_empty()) {
                                 deferred.lock().expect("deferred").insert(agent.fragment.clone());
                             }
+                            // A busy chat read ahead of the cutoff whose turn
+                            // ended during the listing: its end found nothing
+                            // deferred to wake, so list again now, not at the
+                            // next periodic discovery (FIN-1133).
+                            again = full && listed.bounded && busy_names.iter().any(|f| !busy.contains(f.as_str()));
                         }
                         if any_deferred {
                             crate::ev!("follow.deferred", { "agent": agent.fragment, "max": follows_max });
+                        }
+                        if again {
+                            continue;
                         }
                         if listed.missed.is_empty() {
                             return;

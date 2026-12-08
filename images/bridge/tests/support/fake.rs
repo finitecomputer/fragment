@@ -152,6 +152,9 @@ pub struct World {
     /// Each post to a `chat` channel (a reply, among others) is answered
     /// this much later: a fragment's lane of posts held.
     pub chat_post_delay_ms: u64,
+    /// Each read of the channel list of a fragment named here (a
+    /// discovery's) is answered this much later: a long discovery.
+    pub channels_list_delay_of: BTreeMap<String, u64>,
     /// Every call is answered at least this much later: the platform's
     /// hop from a computer, which the fake on this host otherwise hides.
     pub hop_ms: u64,
@@ -275,6 +278,11 @@ impl World {
 
     pub fn live_sockets(&self) -> usize {
         self.live.len()
+    }
+
+    /// The live sockets open on `fragment`.
+    pub fn live_on(&self, fragment: &str) -> usize {
+        self.live.iter().filter(|s| s.fragment == fragment).count()
     }
 }
 
@@ -623,6 +631,7 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                 Method::POST if path.ends_with("/channels/work") => w.work_post_delay_ms,
                 Method::POST if path.ends_with("/channels/chat") => w.chat_post_delay_ms,
                 Method::GET if path.ends_with("/__people") => w.people_delay_ms,
+                Method::GET if path.ends_with("/channels") => w.channels_list_delay_of.iter().find(|(f, _)| path == format!("/api/f/{f}/channels")).map_or(0, |(_, ms)| *ms),
                 Method::GET if path.contains("/blobs/") => w.blob_get_delay_ms,
                 Method::GET if path.contains("/channels/") && query(&q, "limit") == [fragment_bridge::limits::RECAP_PAGE_RECORDS.to_string()] => w.recap_page_delay_ms,
                 _ => 0,

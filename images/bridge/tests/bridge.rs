@@ -3413,3 +3413,39 @@ async fn restart_restores_follower_for_recovered_unfinished_turn_before_ordinary
     });
     bridge.stop().await;
 }
+
+/// Goal (FIN-1133, restart): a recovered busy chat that took a place at the
+/// cap, whose turn ends while discovery still reads channels, gives the
+/// place back at once: the chat it kept out is followed and answers without
+/// waiting for the next periodic discovery, with `tasks` followed and the
+/// cap kept.
+#[tokio::test]
+async fn a_busy_turn_ending_mid_discovery_gives_its_place_back_at_once() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let busy = fake.chat("m-busy", &["juniper"]);
+    fake.add_member(&busy, &person("skyler"), "editor");
+    let dir = support::dir("busy-ends-mid-discovery");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.follows_max = 2;
+    let bridge = support::start(cfg.clone(), support::script());
+    following(&fake, 2).await;
+    fake.say(&busy, &person("paul"), json!({ "text": "approve this" }));
+    fake.until(WAIT, "the open card", |w| !w.bodies(&busy, "work", "turn.prompt").is_empty()).await;
+    let queued = turn_of("juniper", &busy, seq(&fake.say(&busy, &person("skyler"), json!({ "text": "hello there" }))));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fake.with(|w| assert!(!w.bodies(&busy, "work", "turn.start").iter().any(|s| s["turn"] == queued.as_str()), "queued behind the card"));
+    bridge.stop().await;
+    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+
+    // a chat that lists before the busy one, added while the bridge is down;
+    // the agent's own channel list (a discovery's first read) answers late,
+    // so the queued turn ends mid-discovery
+    let first = fake.chat("a-first", &["juniper"]);
+    fake.with(|w| w.channels_list_delay_of.insert("juniper--k3x9".into(), 2000));
+    let bridge = support::start(cfg, support::script());
+    fake.until(WAIT, "the queued turn ended on its own", |w| !ends_of(w, &busy, &queued).is_empty()).await;
+    fake.say(&first, &person("paul"), json!({ "text": "hello first" }));
+    fake.until(WAIT, "the kept-out chat answered", |w| replies(w, &first).len() == 1).await;
+    fake.until(WAIT, "the cap kept, tasks followed", |w| w.live_sockets() == 2 && w.live_on("juniper--k3x9") == 1 && w.live_on(&first) == 1).await;
+    bridge.stop().await;
+}
