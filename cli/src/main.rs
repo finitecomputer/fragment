@@ -1157,26 +1157,35 @@ enum VaultCmd {
         name: String,
     },
     /// As an agent on a computer: ask your person for a secret. They get a
-    /// card on their page (and a direct link you can share in chat) with a
-    /// masked field for a new secret or Allow/Decline for one they already
-    /// keep; you never see the value. Waits for their answer (at most 10
-    /// minutes) unless `--no-wait` is given, then prints the stand-in to
-    /// send in its place, toward the hosts it works with
+    /// card on their screen (a link only for Telegram, SimpleX) with a
+    /// masked field for a new secret, or for one they already keep Allow,
+    /// Replace (a new value) and Decline (ask by its name to add a host);
+    /// you never see the value. If a provider refused the one they keep,
+    /// ask again with `--replace`
+    /// Waits for their answer (at most 10 minutes) unless `--no-wait` is
+    /// given, then prints the stand-in to send in its place, toward the
+    /// hosts it works with
     Ask {
         #[arg(value_parser = vault_name)]
         name: String,
         /// Why you need it, in one line: the card shows it
         #[arg(long, required = true)]
         why: String,
-        /// A host it would go to (repeat for more): `api.example.com`, no
-        /// scheme, port, or path. None: kept, and sent nowhere
+        /// A host it would go to (repeat per host its API uses):
+        /// `api.example.com`, no scheme, port, or path. None: kept, and
+        /// sent nowhere
         #[arg(long = "to", value_name = "HOST")]
         hosts: Vec<String>,
         /// Return immediately after creating the ask, printing its id and
-        /// platform link so you can send the link in chat and wait later
-        /// with `fragment vault wait <id>`
+        /// link (for Telegram, SimpleX: never Finite's own chat, which
+        /// shows the card); wait later with `fragment vault wait <id>`
         #[arg(long)]
         no_wait: bool,
+        /// Ask them to replace the value they keep (its provider refused
+        /// it, say): the card leads with a field for the new one. For a
+        /// name they don't keep yet, the same as any ask
+        #[arg(long)]
+        replace: bool,
     },
     /// As an agent on a computer: wait for a Vault ask you created with
     /// `fragment vault ask --no-wait` until your person answers or it
@@ -1200,13 +1209,13 @@ fn vault_ask(c: &api::Client, j: bool, ask: fragment_proto::vault::AskSecret, no
     let at: SecretAsk = c.call_as(c.post_json("/api/vault/asks", &ask)?)?;
     if no_wait {
         json_exit(j, &json!({ "ask": at }));
-        println!("asked your person for {} (id: {})", at.name, at.id);
-        println!("open: {}", at.url);
+        println!("asked your person for {} (id: {}): its card is on their screen in Finite", at.name, at.id);
+        println!("only over Telegram or SimpleX, send them its link: {}", at.url);
         println!("wait for their answer with: fragment vault wait {}", at.id);
         return Ok(());
     }
     if !j {
-        eprintln!("asked your person for {}: waiting for their answer (at most 10 minutes)\nopen: {}", at.name, at.url);
+        eprintln!("asked your person for {}: its card is on their screen in Finite; waiting for their answer (at most 10 minutes)\nonly over Telegram or SimpleX, send them its link: {}", at.name, at.url);
     }
     finish_vault_ask(c, &me, j, at)
 }
@@ -1270,7 +1279,7 @@ fn finish_vault_ask(c: &api::Client, me: &str, j: bool, mut at: fragment_proto::
         (AskState::Saved, Some(g)) => println!("{name} saved: send {} in its place, toward {}. You never see the secret itself", g.placeholder, g.hosts.join(", ")),
         (AskState::Saved, None) => println!("{name} saved, and sent nowhere yet: ask your person to say where it goes"),
         (AskState::Declined, _) => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Forbidden, msg: format!("your person declined {name}") })),
-        _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: the ask expired, or you asked again since") })),
+        _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: nobody answered its card in 10 minutes, or a newer ask by the same name replaced it. Ask your person in chat before asking again, and ask by the same name") })),
     }
     Ok(())
 }
@@ -1284,7 +1293,14 @@ fn vault_ask_id(id: &str) -> Result<String, String> {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum ConnectionCmd {
+    /// List the connected accounts this agent may use for a multi-account
+    /// provider (email, nickname, default, access, scopes — never tokens).
+    Accounts {
+        /// The connection's name, as Settings' Connections lists it (e.g. google)
+        provider: String,
+    },
     /// Call the connected service's API: the service's placeholder is
     /// found in the environment and sent as a bearer token, which the
     /// computer swaps for a short-lived one on the way to that service's
@@ -1328,6 +1344,10 @@ enum ConnectionCmd {
         /// computer: any token of the service's)
         #[arg(long)]
         env: Option<String>,
+        /// Target a specific connected account by email, nickname, or id
+        /// when this agent has access to several accounts for `provider`
+        #[arg(long)]
+        account: Option<String>,
         /// Seconds the call may take (default 120; a large file takes more)
         #[arg(long)]
         timeout: Option<u64>,
@@ -1541,6 +1561,16 @@ fn agent_host(cli_host: &Option<String>, fragment_host: Option<String>, fragment
 fn platform_of(c: &api::Client, status: &FragmentStatus) -> String {
     let named = status.urls.platform.trim_end_matches('/');
     if named.is_empty() { c.host.clone() } else { named.to_string() }
+}
+
+/// Where an outside sender sends a fragment's webhooks: the origin the
+/// status names for them (a self-hosted box's public inbox, the one route
+/// it opens to the internet), else the platform's (`platform_of`).
+fn inbox_of(c: &api::Client, status: &FragmentStatus) -> String {
+    match status.urls.inbox.as_deref().map(|u| u.trim_end_matches('/')).filter(|u| !u.is_empty()) {
+        Some(named) => named.to_string(),
+        None => platform_of(c, status),
+    }
 }
 
 fn require_client(cli_host: &Option<String>, verbose: bool) -> Result<api::Client> {
@@ -1803,8 +1833,12 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         // a connected service's API, never the platform's: no host, no key
-        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, timeout } } => {
-            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, timeout }).map_err(|e| usage(format!("{e:#}")))?;
+        Cmd::Connection { sub: ConnectionCmd::Accounts { provider } } => {
+            let status = connected::run_accounts(&provider).map_err(|e| usage(format!("{e:#}")))?;
+            std::process::exit(status);
+        }
+        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, account, timeout } } => {
+            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, account, timeout }).map_err(|e| usage(format!("{e:#}")))?;
             std::process::exit(status);
         }
         Cmd::Operator { sub: OperatorCmd::Key { path } } => {
@@ -2331,7 +2365,7 @@ fn run(cli: Cli) -> Result<()> {
             if show_tokens {
                 let st: FragmentStatus = c.call_as(c.get(&format!("/api/f/{}/status", v.name))?)?;
                 println!("  share link:   {}", share_link(&v.canonical, &v.view_token));
-                println!("  webhook URL:  {}/api/f/{}/inbox?t={}", platform_of(&c, &st), v.name, v.inbox_token);
+                println!("  webhook URL:  {}/api/f/{}/inbox?t={}", inbox_of(&c, &st), v.name, v.inbox_token);
             } else {
                 println!("  its share link and webhook URL: fragment open {}", v.name);
             }
@@ -2697,7 +2731,7 @@ fn run(cli: Cli) -> Result<()> {
                 (Visibility::Link, Some(tok)) => Some(share_link(&canon, tok)),
                 _ => None,
             };
-            let webhook = st.inbox_token.as_ref().map(|tok| format!("{}/api/f/{}/inbox?t={tok}", platform_of(&c, &st), st.name));
+            let webhook = st.inbox_token.as_ref().map(|tok| format!("{}/api/f/{}/inbox?t={tok}", inbox_of(&c, &st), st.name));
             if j {
                 let mut data = json!({
                     "canonical": canon,
@@ -2864,7 +2898,7 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &v);
             let st: FragmentStatus = c.call_as(c.get(&format!("/api/f/{name}/status"))?)?;
             println!("rotated: {}", v.rotated.join(", "));
-            println!("New webhook URL: {}/api/f/{}/inbox?t={}", platform_of(&c, &st), st.name, v.inbox_token);
+            println!("New webhook URL: {}/api/f/{}/inbox?t={}", inbox_of(&c, &st), st.name, v.inbox_token);
             println!("New share link: {}", share_link(&st.urls.canonical, &v.view_token));
         }
         Cmd::Secret { sub } => match sub {
@@ -2924,7 +2958,7 @@ fn run(cli: Cli) -> Result<()> {
                 json_exit(j, &v);
                 println!("{}", if v.removed { format!("secret {name} removed") } else { format!("no secret {name}") });
             }
-            VaultCmd::Ask { name, why, hosts, no_wait } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts }, no_wait)?,
+            VaultCmd::Ask { name, why, hosts, no_wait, replace } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts, replace }, no_wait)?,
             VaultCmd::Wait { id } => vault_wait(&c, j, &id)?,
         },
         Cmd::Inbox { name, payload, source } => {
@@ -2956,7 +2990,7 @@ fn run(cli: Cli) -> Result<()> {
                 (Visibility::Link, Some(token)) => Some(format!("{canon}?view={token}")),
                 (Visibility::Link, None) | (Visibility::Members, _) => None,
             };
-            let webhook = format!("{}/api/f/{}/inbox?t={}", platform_of(&c, &v), v.name, v.inbox_token.as_deref().unwrap_or(""));
+            let webhook = format!("{}/api/f/{}/inbox?t={}", inbox_of(&c, &v), v.name, v.inbox_token.as_deref().unwrap_or(""));
             json_exit(j, &json!({ "canonical": canon, "shareLink": link, "webhookUrl": webhook }));
             println!("address:     {canon}   (opens it for the people in it)");
             match (&link, v.visibility) {
@@ -3003,7 +3037,8 @@ fn run(cli: Cli) -> Result<()> {
                             Shared::Invited(i) => {
                                 json_exit(j, &Shared::Invited(i.clone()));
                                 let expires_s = u64::try_from(i.expires_at / 1000).unwrap_or(0);
-                                println!("invited {email} as {} on {name}: they were mailed a link, and are in once they accept it, signed in as {email}", i.role.as_str());
+                                // mailed, unless the platform sends no mail (a self-hosted box)
+                                println!("invited {email} as {} on {name}: it waits for them, signed in as {email}, and they are in once they accept it", i.role.as_str());
                                 println!("  it waits until {}; `fragment invite revoke {name} {email}` takes it back", chrono_like(expires_s));
                                 if warns {
                                     println!("  {}", fragment_core::permit::asked_here("your agent"));
@@ -3552,18 +3587,29 @@ mod tests {
     /// status says, never the internal host a computer's CLI calls.
     #[test]
     fn links_for_people_name_the_platform() {
-        let status = |platform: &str| -> FragmentStatus {
+        let with = |platform: &str, inbox: Option<&str>| -> FragmentStatus {
+            let mut urls = json!({ "canonical": "https://g--k3x9.fragment.boats/", "platform": platform });
+            if let Some(i) = inbox {
+                urls["inbox"] = json!(i);
+            }
             serde_json::from_value(json!({
                 "name": "g--k3x9", "npub": "n", "owner": "npub1p", "role": "owner", "visibility": "link", "repo": "r",
                 "pins": { "main": null, "live": null }, "counts": { "files": 0, "events": 0, "members": 1 },
                 "code": { "sha": null, "operations": {}, "error": null }, "viewToken": null, "inboxToken": null,
-                "urls": { "canonical": "https://g--k3x9.fragment.boats/", "platform": platform },
+                "urls": urls,
             }))
             .expect("a status")
         };
+        let status = |platform: &str| with(platform, None);
         let agent = api::Client::new("http://api.fragment.internal", api::Signer::Agent(api::AgentMode { agent: "j--k3x9".into(), acting_for: None }));
         assert_eq!(platform_of(&agent, &status("https://fragment.club/")), "https://fragment.club");
         assert_eq!(platform_of(&agent, &status("")), "http://api.fragment.internal", "an older host names none");
+        // a webhook's sender: a box's public inbox where the status names
+        // one, else the platform, as before
+        assert_eq!(inbox_of(&agent, &with("https://chat.example.net", Some("https://inbox.tailnet.ts.net/"))), "https://inbox.tailnet.ts.net");
+        assert_eq!(inbox_of(&agent, &status("https://fragment.club/")), "https://fragment.club");
+        assert_eq!(inbox_of(&agent, &status("")), "http://api.fragment.internal");
+        assert_eq!(platform_of(&agent, &with("https://chat.example.net", Some("https://inbox.tailnet.ts.net"))), "https://chat.example.net", "a join link stays on the platform");
     }
 
     /// Goal: a deploy of a folder mints one storage token, reads main's
@@ -3777,6 +3823,8 @@ mod tests {
         assert!(parses(&["fragment", "vault", "list"]) && parses(&["fragment", "vault", "rm", "linear"]));
         assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com"]));
         assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com", "--no-wait"]));
+        assert!(parses(&["fragment", "vault", "ask", "cloudflare", "--replace", "--why", "the API refused the key you gave", "--to", "api.cloudflare.com"]));
+        assert!(!parses(&["fragment", "vault", "ask", "cloudflare", "--replace=yes", "--why", "x"]), "a flag, no value of its own");
         assert!(parses(&["fragment", "vault", "wait", "0123456789abcdef0123456789abcdef"]));
         assert!(!parses(&["fragment", "vault", "wait", "not-an-id"]), "vault wait requires 32 lower-case hex");
         assert!(parses(&["fragment", "inbox", "x--k3x9", "--payload", "{}"]));

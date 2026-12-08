@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::live::{LiveIn, LiveOut};
 use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageCopied, StageDone, StageOpened, StagePart, StageParts};
-use crate::notice::NoticeList;
+use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
     Archived, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, PostsHeld, PostsHeldAsk, Pinned, PostRecord, Posted, PutDraft, SearchAnswer, Seen,
@@ -242,16 +242,47 @@ pub const ROUTES: &[Route] = &[
         path: "/api/notices",
         summary: "What the signer is told now, the most pressing first: each owner's notices, in the server's words, with their actions.",
         auth: SIGNED,
-        params: &[Param {
-            name: "field",
-            at: ParamAt::Query,
-            required: false,
-            schema: shape::<String>,
-            doc: "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
-        }],
+        params: &[
+            Param {
+                name: "field",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
+            },
+            Param {
+                name: "inbox",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "`1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.",
+            },
+        ],
         request: None,
         answer: Answer::Json(ty::<NoticeList>()),
         errors: &[Unauthenticated, Forbidden],
+    },
+    Route {
+        operation: "notices.read",
+        method: Method::Post,
+        path: "/api/notices/read",
+        summary: "Mark one or more notice IDs as read for the signed-in person.",
+        auth: SIGNED,
+        params: &[],
+        request: Some(Body::Json(ty::<MarkNoticesRead>())),
+        answer: Answer::Json(ty::<Done>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest],
+    },
+    Route {
+        operation: "notices.dismiss",
+        method: Method::Post,
+        path: "/api/notices/dismiss",
+        summary: "Dismiss a dismissible notice for the signed-in person.",
+        auth: SIGNED,
+        params: &[],
+        request: Some(Body::Json(ty::<DismissNotice>())),
+        answer: Answer::Json(ty::<Done>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest],
     },
     Route {
         operation: "fragments.archive",

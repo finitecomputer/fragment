@@ -36,7 +36,7 @@ use fragment_proto::migrations::{
     PARTS_MAX, PART_MAX_BYTES, ROSTER_AGENTS_MAX, ROSTER_PEOPLE_MAX, SecretKind, STAGE_FORMAT, STAGE_MANIFEST, STAGE_ZIP, TEXT_MAX_BYTES,
 };
 use fragment_proto::notice::NoticeList;
-use fragment_proto::{limits, ErrorCode, IdentityKind, Reason};
+use fragment_proto::{limits, valid_fragment_name, ErrorCode, IdentityKind, Reason};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -45,7 +45,7 @@ use worker::*;
 
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::Routine;
+use crate::fragment::calls::{LifeOf, Routine, Whose};
 use crate::js;
 
 /// The one object's name.
@@ -266,7 +266,7 @@ async fn comp(env: &Env, person: &str, subject: &str) -> CellResult<()> {
         // a seat of theirs already (paid, or another kind): theirs, as it
         // is. Any other refusal is no seat: told nothing, the next visit
         // tries again
-        Err(e) if e.reason == Some(Reason::HoldsSeat) => console_log!("migrations.comp: {person} holds a seat: {}", e.message),
+        Err(e) if e.reason == Some(Reason::HoldsSeat) => console_log!("migrations.comp: {person} holds a seat: {:?}", e.code),
         r => {
             r?;
         }
@@ -327,10 +327,16 @@ fn offer_route<'a>(mut req: Request, env: &'a Env, cfg: &'a Config, url: &'a Url
             (Method::Get, "picture") => picture(cfg, text(ask(env, format!("picture/{old}"), who.id).await?)?).await,
             (Method::Post, "later" | "never" | "ask-again") => pass(env, format!("answer/{old}/{op}"), who.id).await,
             (Method::Post, "yes") => {
-                let OfferYes { agent } = crate::json_body(&bytes)?;
+                let OfferYes { agent, chat } = crate::json_body(&bytes)?;
+                // the chat its import is to run in, named by its routine: its
+                // name alone is checked, as the agent's owner may post such a
+                // routine on its `tasks` already (FIN-702)
+                if chat.as_deref().is_some_and(|c| !valid_fragment_name(c)) {
+                    return Err(CellError::invalid("a Yes names its chat by a fragment's full name"));
+                }
                 let agent = crate::ask_registry(env, &crate::registry::calls::Lookup { who: agent }).await?;
                 let owner = agent.owner.filter(|_| agent.kind == IdentityKind::Agent).unwrap_or_default();
-                pass(env, format!("answer/{old}/yes"), format!("{}\n{}\n{owner}", who.id, agent.id)).await
+                pass(env, format!("answer/{old}/yes"), format!("{}\n{}\n{owner}\n{}", who.id, agent.id, chat.unwrap_or_default())).await
             }
             _ => Err(crate::no_route(url.path())),
         }
@@ -620,7 +626,7 @@ fn simplex_on<'a>(env: &'a Env, person: &'a str) -> Waits<'a, ()> {
             // wiped (404) or being wiped (403, registry.rs `by`): no seat to
             // keep on, and failing would fail every complete of the stage
             Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::Forbidden) => {
-                console_log!("migrations.simplex: {person} holds no seat to keep on: {}", e.message);
+                console_log!("migrations.simplex: {person} holds no seat to keep on: {:?}", e.code);
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -798,7 +804,7 @@ impl DurableObject for MigrationsCell {
             // again with no other call: FIN-868)
             if self.schema.ready().is_ok() {
                 if let Err(e) = self.arm() {
-                    console_error!("migrations.arm-failed: {}", e.message);
+                    console_error!("migrations.arm-failed: {:?}", e.code);
                 }
             }
             return Ok(probed);
@@ -818,7 +824,7 @@ impl DurableObject for MigrationsCell {
             Err(e) => Err(e),
         };
         if let Err(e) = ran {
-            console_error!("migrations.alarm-failed: {}", e.message);
+            console_error!("migrations.alarm-failed: {:?}", e.code);
             // looked at again in a minute
             let _ = js::set_alarm(&self.raw, js::now_ms() + 60_000);
         }
@@ -876,7 +882,7 @@ impl MigrationsCell {
         people.dedup();
         for person in people.iter().take(TELLS_MAX) {
             if let Err(e) = crate::principal::ask(&self.env, person, &crate::principal::calls::Changed {}).await {
-                console_error!("migrations.tell-failed: {person}: {}", e.message);
+                console_error!("migrations.tell-failed: {person}: {:?}", e.code);
             }
         }
     }
@@ -994,12 +1000,14 @@ impl MigrationsCell {
             // router to bind them by their WorkOS user, the body's 2nd line)
             ("notices", []) => self.notices(&body),
             ("offers", []) => self.offers(&body),
-            // a person's answer (body: who; a Yes's agent and its owner after)
+            // a person's answer (body: who; a Yes's agent, its owner and
+            // the chat it names after, if any)
             ("answer", [old, op]) => {
                 let mut lines = body.lines();
                 let person = lines.next().unwrap_or_default();
                 let agent = lines.next().zip(lines.next());
-                let (state, _) = self.answer(old, Some(person), op, agent)?;
+                let chat = lines.next().filter(|c| !c.is_empty());
+                let (state, _) = self.answer(old, Some(person), op, agent, chat)?;
                 crate::json_answer(&MoveAt { state })
             }
             // where its picture is, for its person alone
@@ -1117,7 +1125,7 @@ impl MigrationsCell {
             match self.bind(subject, person) {
                 Ok(_) => {}
                 Err(e) if e.code == ErrorCode::Conflict => {
-                    console_error!("migrations.known: {person}: {}", e.message);
+                    console_error!("migrations.known: {person}: {:?}", e.code);
                     return Ok(None);
                 }
                 Err(e) => return Err(e),
@@ -1134,7 +1142,7 @@ impl MigrationsCell {
     fn offers(&self, body: &str) -> CellResult<Response> {
         let Some(person) = self.known(body)? else { return Ok(Response::ok("")?) };
         let rows = self.parts().rows(
-            "SELECT m.* FROM moves m JOIN people p ON p.workos_id = m.workos_id WHERE p.person = ? AND m.state <> 'withdrawn' ORDER BY m.since_ms, m.old",
+            "SELECT m.*, c.value AS named_chat FROM moves m JOIN people p ON p.workos_id = m.workos_id LEFT JOIN meta c ON c.key = 'chat:' || m.old WHERE p.person = ? AND m.state <> 'withdrawn' ORDER BY m.since_ms, m.old",
             vec![text_value(person)],
         )?;
         let offers = rows
@@ -1142,7 +1150,8 @@ impl MigrationsCell {
             .map(|r| {
                 let m = Move::read(r).map_err(CellError::host)?;
                 let o: OfferIn = crate::json_body(r["offer"].as_str().unwrap_or_default().as_bytes())?;
-                Ok(Offer { said: machine::said(&m, &o.name), image: o.picture_url.is_some().then(|| format!("/api/migrations/offers/{}/picture", m.old)), state: m.state, agent: m.agent, name: o.name, old: m.old })
+                let chat = r["named_chat"].as_str().map(str::to_string);
+                Ok(Offer { said: machine::said(&m, &o.name), image: o.picture_url.is_some().then(|| format!("/api/migrations/offers/{}/picture", m.old)), state: m.state, agent: m.agent, chat, name: o.name, old: m.old })
             })
             .collect::<CellResult<Vec<_>>>()?;
         crate::json_answer(&Offers { offers })
@@ -1166,8 +1175,9 @@ impl MigrationsCell {
     /// move theirs (404 otherwise); `None` is a lever's, for its person.
     /// A Yes binds an agent of the person's own alone (403): a new one, or
     /// one they had already, that no other move is bound to (409,
-    /// `machine::yes_into`). The move's state and attempt after.
-    fn answer(&self, old: &str, person: Option<&str>, op: &str, agent: Option<(&str, &str)>) -> CellResult<(MoveState, u32)> {
+    /// `machine::yes_into`), and keeps the chat it names (`chat_key`), or
+    /// none, with that binding. The move's state and attempt after.
+    fn answer(&self, old: &str, person: Option<&str>, op: &str, agent: Option<(&str, &str)>, chat: Option<&str>) -> CellResult<(MoveState, u32)> {
         let parts = self.parts();
         let m = match person {
             Some(p) => self.offer_of(old, p)?.0,
@@ -1187,6 +1197,16 @@ impl MigrationsCell {
         };
         match outcome.map_err(refused)? {
             None => Ok((m.state, m.attempt)),
+            Some(s) if op == "yes" => {
+                let at = (s.to.state, s.to.attempt);
+                let chat = chat.map(str::to_string);
+                js::transaction_sync(&self.raw, move || {
+                    parts.apply(&s, now)?;
+                    parts.name_chat(&s.to.old, chat.as_deref())?;
+                    parts.set_repair(&s.to.old, false)
+                })?;
+                Ok(at)
+            }
             Some(s) => {
                 let at = (s.to.state, s.to.attempt);
                 self.commit(vec![s], now)?;
@@ -1263,8 +1283,13 @@ impl MigrationsCell {
             "include" => machine::include(&m, parts.person_of(&m.workos_id)?.is_some(), now),
             other => return Err(CellError::invalid(format!("no act {other}"))),
         };
+        let repair = act == "retry" && m.awaits_retire();
         match (outcome.map_err(refused)?, found) {
             (Some(s), None) => parts.insert(&s.to, "{}"),
+            (Some(s), Some(_)) if repair => js::transaction_sync(&self.raw, move || {
+                parts.apply(&s, now)?;
+                parts.set_repair(&s.to.old, true)
+            }),
             (Some(s), Some(_)) => self.commit(vec![s], now),
             (None, _) => Ok(()),
         }
@@ -1377,11 +1402,11 @@ impl MigrationsCell {
             match self.routine(stage, r["agent"].as_str().unwrap_or_default()).await {
                 Ok(()) => parts.exec("DELETE FROM routines WHERE stage = ?", vec![text_value(stage)])?,
                 Err(e) if tries + 1 >= ROUTINE_TRIES => {
-                    console_error!("migrations.routine-dropped: {stage}: {}", e.message);
+                    console_error!("migrations.routine-dropped: {stage}: {:?}", e.code);
                     parts.exec("DELETE FROM routines WHERE stage = ?", vec![text_value(stage)])?;
                 }
                 Err(e) => {
-                    console_error!("migrations.routine-failed: {stage} (try {}): {}", tries + 1, e.message);
+                    console_error!("migrations.routine-failed: {stage} (try {}): {:?}", tries + 1, e.code);
                     let next = now + (ROUTINE_RETRY_MS << tries.clamp(0, 10));
                     parts.exec("UPDATE routines SET tries = ?, next_ms = ? WHERE stage = ?", vec![SqlStorageValue::Integer(tries + 1), SqlStorageValue::Integer(next), text_value(stage)])?;
                 }
@@ -1397,9 +1422,36 @@ impl MigrationsCell {
         if m.state != MoveState::Importing || m.stage().as_deref() != Some(stage) {
             return Ok(());
         }
+        // the chat its Yes named while it still holds the import: deleted,
+        // or the agent out of it, since, it is let go, and the routine runs
+        // in the agent's home, which `/move` then opens
+        let chat = match self.parts().meta(&chat_key(&m.old))? {
+            Some(chat) if self.holds(&chat, agent, &m.workos_id).await? => Some(chat),
+            Some(chat) => {
+                console_log!("migrations.chat-let-go: {stage}: {chat} holds its import no more");
+                self.parts().let_chat_go(&m.old, &chat)?;
+                None
+            }
+            None => None,
+        };
         let fragment = agent_fragment(&self.env, agent).await?;
         let key = m.routine_key().ok_or_else(|| CellError::host(format!("{stage} is no import's")))?;
-        crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage) }).await
+        let text = match self.parts().meta(&repair_key(&m.old))?.is_some() {
+            true => machine::repair_routine_text(stage),
+            false => machine::routine_text(stage),
+        };
+        crate::fragment::call(&self.env, &fragment, &Routine { key, text, chat }).await
+    }
+
+    /// Whether `chat` can hold a move's import: a life of it stands, its
+    /// person's (the WorkOS user's), with the move's `agent` in it.
+    async fn holds(&self, chat: &str, agent: &str, workos_id: &str) -> CellResult<bool> {
+        let Some(person) = self.parts().person_of(workos_id)? else { return Ok(false) };
+        if crate::fragment::call(&self.env, chat, &LifeOf {}).await?.is_none() {
+            return Ok(false);
+        }
+        let whose = crate::fragment::call(&self.env, chat, &Whose { principal: agent.to_string() }).await?;
+        Ok(whose.member && whose.owner == person)
     }
 
     fn cutoff_ms(&self) -> Option<i64> {
@@ -1445,9 +1497,27 @@ impl MigrationsCell {
         }
         let (Some("answer"), Some(answer)) = (v["op"].as_str(), v["answer"].as_str()) else { return Err(CellError::invalid(format!("no migrations lever {}", v["op"]))) };
         let agent = v["agent"].as_str().map(|a| (a, v["owner"].as_str().unwrap_or_default()));
-        let (state, attempt) = self.answer(v["old"].as_str().unwrap_or_default(), None, answer, agent)?;
+        let chat = v["chat"].as_str().filter(|c| valid_fragment_name(c));
+        let (state, attempt) = self.answer(v["old"].as_str().unwrap_or_default(), None, answer, agent, chat)?;
         crate::json_answer(&json!({ "state": state.as_str(), "attempt": attempt }))
     }
+}
+
+/// Where a move keeps the chat its Yes named for its import (FIN-702): a
+/// `meta` row, not a column of `moves`, as a schema step would have the
+/// object refuse the release before (docs/technical-debt-ledger.md, "A
+/// move's chat is a meta row"). Its routine names that chat, and `/move`
+/// opens it (the offer's `chat`). The release before reads no such row:
+/// its routines name no chat, and run in the agent's home.
+fn chat_key(old: &str) -> String {
+    format!("chat:{old}")
+}
+
+/// Whether `old`'s current retry started from a finished upgrade waiting on
+/// staff's retire (`Move::awaits_retire`, FIN-1136): a `meta` row, like
+/// `chat_key`, so production keeps its rollback (docs/technical-debt-ledger.md).
+fn repair_key(old: &str) -> String {
+    format!("repair:{old}")
 }
 
 fn text_value(s: &str) -> SqlStorageValue {
@@ -1483,6 +1553,31 @@ impl Parts {
 
     fn set_meta(&self, key: &str, value: &str) -> CellResult<()> {
         self.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", vec![text_value(key), text_value(value)])
+    }
+
+    /// The chat `old`'s Yes named for its import, kept or let go.
+    fn name_chat(&self, old: &str, chat: Option<&str>) -> CellResult<()> {
+        match chat {
+            Some(chat) => self.set_meta(&chat_key(old), chat),
+            None => self.exec("DELETE FROM meta WHERE key = ?", vec![text_value(&chat_key(old))]),
+        }
+    }
+
+    /// `chat` let go as `old`'s, while it still is: a Yes that named
+    /// another while a routine's look was out keeps its own.
+    fn let_chat_go(&self, old: &str, chat: &str) -> CellResult<()> {
+        self.exec("DELETE FROM meta WHERE key = ? AND value = ?", vec![text_value(&chat_key(old)), text_value(chat)])
+    }
+
+    /// Whether `old`'s current retry started from a finished upgrade waiting
+    /// for staff's retire (`repair_key`): kept across retries of a held
+    /// repair, cleared once the move finishes, retires, or restarts the old
+    /// agent.
+    fn set_repair(&self, old: &str, repair: bool) -> CellResult<()> {
+        match repair {
+            true => self.set_meta(&repair_key(old), "1"),
+            false => self.exec("DELETE FROM meta WHERE key = ?", vec![text_value(&repair_key(old))]),
+        }
     }
 
     fn person_of(&self, workos_id: &str) -> CellResult<Option<String>> {
@@ -1531,6 +1626,15 @@ impl Parts {
         let mut binds = Self::binds(&s.to);
         binds.push(text_value(&s.to.old));
         self.exec(UPDATE_MOVE, binds)?;
+        // its chat is its agent's binding's: let go with it (staff's
+        // `restart-old`)
+        if s.to.agent.is_none() {
+            self.name_chat(&s.to.old, None)?;
+        }
+        // repair applies only while that retry runs or is held for another try
+        if s.to.agent.is_none() || !matches!(s.to.state, MoveState::Asked | MoveState::Staging | MoveState::Importing | MoveState::Held) {
+            self.set_repair(&s.to.old, false)?;
+        }
         self.changed.borrow_mut().push(s.to.workos_id.clone());
         for e in &s.effects {
             match e {
@@ -1539,7 +1643,11 @@ impl Parts {
                     "INSERT INTO routines (stage, agent, tries, next_ms) VALUES (?, ?, 0, ?) ON CONFLICT (stage) DO UPDATE SET agent = excluded.agent, tries = 0, next_ms = excluded.next_ms",
                     vec![text_value(stage), text_value(agent), SqlStorageValue::Integer(now)],
                 )?,
-                Effect::Forget => self.exec("DELETE FROM moves WHERE old = ?", vec![text_value(&s.to.old)])?,
+                Effect::Forget => {
+                    self.exec("DELETE FROM moves WHERE old = ?", vec![text_value(&s.to.old)])?;
+                    self.name_chat(&s.to.old, None)?;
+                    self.set_repair(&s.to.old, false)?;
+                }
             }
         }
         Ok(())

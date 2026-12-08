@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 use crate::deploy::{pinned_ok, repository_ok, REGISTRY};
 
 pub(crate) mod disk;
+mod own_builds;
 pub(crate) mod preview;
 
 const USAGE: &str = "usage: cargo xtask image push <image> --repository <name> --tag <tag> [--summary <file>]\n       cargo xtask image copy <image> --from <reference> --repository <name> --tag <tag> [--summary <file>]\nthe registry's account in CLOUDFLARE_ACCOUNT_ID (wrangler's token in CLOUDFLARE_API_TOKEN); a copy's source's in FROM_CLOUDFLARE_ACCOUNT_ID and FROM_CLOUDFLARE_API_TOKEN; images: hermes, door";

@@ -21,7 +21,11 @@ impl ComputerCell {
     /// {on}` is its owner's plan changing (the plan itself does not reach a
     /// computer yet); `expire-sign-ins` puts every own-key sign-in under way
     /// past its time (its owner's Vault's, and any begun here before the
-    /// move); `vault-wipe-as-before` wipes its owner's Vault as a release
+    /// move); `expire-held {provider, ms?}` makes each access token its
+    /// owner's Vault holds at that connection due for a refresh at its next
+    /// use, its life ending `ms` from now (none: now), as its life running
+    /// out would (a deployment that keeps connections in
+    /// Vaults: vault/held.rs); `vault-wipe-as-before` wipes its owner's Vault as a release
     /// from before asks did, leaving its asks; `legacy-grants {agent, row?}` makes an agent's row from
     /// before the grants' move owed, as step 6 keeps one its fragment had not
     /// taken (`fragment_core::grants::Owed`), then reads what is owed;
@@ -144,10 +148,16 @@ impl ComputerCell {
                 console_log!("{}", json!({ "computer": id, "lever": b.op, "ms": ms }));
                 Ok(json!({ "computer": id, "slowTell": ms }))
             }
-            "fail-starts" | "fail-takeover-destroys" => {
+            "fail-starts" | "fail-takeover-destroys" | "fail-unmark" => {
                 // the next `times` starts fail with their container up, or
-                // the next takeovers' destroys leave it running (0: none)
-                let key = if b.op == "fail-starts" { MetaKey::FailStarts } else { MetaKey::FailTakeOverDestroys };
+                // the next takeovers' destroys leave it running, or the next
+                // final save unmarks fail before removing `/run/computer/saving`
+                // (0: none)
+                let key = match b.op.as_str() {
+                    "fail-starts" => MetaKey::FailStarts,
+                    "fail-unmark" => MetaKey::FailUnmark,
+                    _ => MetaKey::FailTakeOverDestroys,
+                };
                 let times = b.times.filter(|t| *t <= LEVER_FAILS_MAX).ok_or_else(|| CellError::invalid("it names its times, 0 to 10"))?;
                 self.set_meta(key, &times.to_string())?;
                 Ok(json!({ "computer": id }))
@@ -210,6 +220,11 @@ impl ComputerCell {
                 let here = self.rows("SELECT COUNT(*) AS n FROM own_signins", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
                 let vault = crate::vault::expire_sign_ins(&self.env, &self.must(MetaKey::Owner)?).await?;
                 Ok(json!({ "computer": id, "expiredSignIns": here + vault }))
+            }
+            "expire-held" => {
+                let provider = b.provider.as_deref().ok_or_else(|| CellError::invalid("expire-held names its provider"))?;
+                let expired = crate::vault::held::expire(&self.env, &self.must(MetaKey::Owner)?, provider, b.ms).await?;
+                Ok(json!({ "computer": id, "expired": expired }))
             }
             "vault-wipe-as-before" => {
                 // its owner's Vault wiped as a release from before asks
@@ -375,6 +390,8 @@ impl ComputerCell {
                 v["heard"] = json!(self.heard_ms.get());
                 v["heldUntil"] = json!(life.held_until_ms());
                 v["saveDue"] = json!(life.save_due_ms());
+                v["unmarkDue"] = json!(life.unmark_due_ms());
+                v["unmarkOwed"] = json!(life.unmark_owed());
                 v["phase"] = json!(life.phase);
                 v["failures"] = json!(life.failures());
                 // a container runs for this object, whichever start's

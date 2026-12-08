@@ -62,6 +62,27 @@ pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE iss
 /// Whether a person disconnected an account at a provider: (issuer,
 /// subject, provider, account).
 pub const DISCONNECTED: &str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Owner-chosen nickname for one of their connected accounts at a provider:
+/// (issuer, subject, provider, account, nickname, updated_at).
+pub const SET_ACCOUNT_NICKNAME: &str = "INSERT INTO connection_account_nicknames (issuer, subject, provider, account, nickname, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET nickname = excluded.nickname, updated_at = excluded.updated_at";
+/// Keeps at most 64 newest nicknames per (issuer, subject, provider).
+pub const TRIM_ACCOUNT_NICKNAMES: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account NOT IN (SELECT account FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY updated_at DESC LIMIT 64)";
+/// Removes one account's nickname: (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_NICKNAME: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Removes all nicknames at a provider (whole-provider disconnect): (issuer, subject, provider).
+pub const DELETE_PROVIDER_NICKNAMES: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ?";
+/// Reads a user's account nicknames: (issuer, subject) → (provider, account, nickname).
+pub const ACCOUNT_NICKNAMES: &str = "SELECT provider, account, nickname FROM connection_account_nicknames WHERE issuer = ? AND subject = ?";
+/// Owner-chosen default account for a multi-account provider:
+/// (issuer, subject, provider, account, updated_at).
+pub const SET_ACCOUNT_DEFAULT: &str = "INSERT INTO connection_account_defaults (issuer, subject, provider, account, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider) DO UPDATE SET account = excluded.account, updated_at = excluded.updated_at";
+/// Clears a provider's default when it matches a disconnected/cleared account:
+/// (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_DEFAULT: &str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Clears a provider's default whole: (issuer, subject, provider).
+pub const DELETE_PROVIDER_DEFAULT: &str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ?";
+/// Reads a user's chosen default accounts: (issuer, subject) → (provider, account).
+pub const ACCOUNT_DEFAULTS: &str = "SELECT provider, account FROM connection_account_defaults WHERE issuer = ? AND subject = ?";
 /// An import sent to Pipes (FIN-588), written in the turn it is sent,
 /// before it goes: (issuer, subject, until) → its id. `until` is
 /// `IMPORT_HELD_MS` from now, past which it may no longer land. Pipes'
@@ -95,6 +116,23 @@ const RESERVED: &[&str] = &["client_id", "redirect_uri", "response_type", "scope
 
 fn token(s: &str, max: usize) -> bool {
     (1..=max).contains(&s.len()) && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Whether `t` is a token a grant may hold (`tokens_of`'s rule):
+/// printable, no space, at most `TOKEN_MAX_BYTES`.
+pub fn token_ok(t: &str) -> bool {
+    token(t, TOKEN_MAX_BYTES)
+}
+
+/// A grant's `scope` as its provider joined it (`joined`, a space or a
+/// comma), held to what a grant may hold and spelled as its row spells
+/// them (`named`: `scopes_named`); none, an unbounded list.
+pub fn granted_scopes(scope: &str, joined: &str, named: &[String]) -> Option<Vec<String>> {
+    if scope.len() > SCOPES_MAX * (SCOPE_MAX_BYTES + 1) {
+        return None;
+    }
+    let split = if joined.is_empty() { " " } else { joined };
+    bounded(scope.split(split).filter(|s| !s.is_empty()).map(str::to_string).collect()).map(|s| spelled_as_asked(s, named))
 }
 
 pub fn check(o: &ConnectionOAuth) -> Result<(), String> {
@@ -420,6 +458,21 @@ impl Tokens {
     /// none, now, so Pipes refreshes it before its first use.
     pub fn expires_at(&self, now_ms: i64) -> String {
         crate::export::rfc3339(now_ms + i64::from(self.expires_in.unwrap_or(0)) * 1000)
+    }
+
+    /// These tokens as a Vault keeps them (a self-hosted box's custody:
+    /// `held_connections`), landed as `import`, labeled `label`, the
+    /// provider's account `identifier`.
+    pub fn held(&self, import: &crate::connection_accounts::Import, label: Option<&str>, identifier: Option<&str>) -> crate::held_connections::HeldImport {
+        crate::held_connections::HeldImport {
+            import: import.into(),
+            grant: crate::held_connections::Grant { access: self.access.clone(), refresh: self.refresh.clone() },
+            expires_in: self.expires_in,
+            scopes: self.scopes.clone(),
+            label: label.map(str::to_string),
+            identifier: identifier.map(str::to_string),
+            metadata: self.metadata.clone(),
+        }
     }
 
     /// WorkOS's documented connected-account import/update body. `account`

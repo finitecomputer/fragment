@@ -42,7 +42,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "After the Docker lane passes: publish the Hermes image (yes), or prove the secret scan stops an image with a planted fake secret, pushing nothing (planted)"
+        description: "After the Docker lane passes: publish the Hermes image (yes), or prove the secret scan warns on an image with a planted fake (unverified) secret and lets it go on, pushing nothing (planted)"
         type: choice
         options: ["no", "yes", "planted"]
         default: "no"
@@ -202,8 +202,10 @@ jobs:
   # The tests' container logs are kept on failure.
   #
   # The Docker lane is two jobs, side by side, each building only the image
-  # its tests run: the stub image's one test (`the_stub_image`), and the
-  # Hermes image's, every other. Built one after the other on one runner,
+  # its tests run: the stub image's (each named `the_stub_image…`, the
+  # filter both jobs use: a stub test named otherwise runs where no stub
+  # image is built, as on 2026-12-07), and the Hermes image's, every other.
+  # Built one after the other on one runner,
   # the stub's 4.6 minutes were the Hermes image's to wait out (the two
   # share no layer: their stages' cache mounts and copies differ), on the
   # merge queue's longest job (25 to 26.5 minutes, 2026-11-02). `docker
@@ -245,7 +247,7 @@ jobs:
         working-directory: .
         run: docker build --platform linux/${{ matrix.arch }} -f images/stub/Dockerfile -t fragment-stub:test .
       - name: the Docker lane, the stub image's
-        run: cargo test -p fragment-bridge --test docker --locked -- --ignored --exact the_stub_image --show-output
+        run: cargo test -p fragment-bridge --test docker --locked -- --ignored the_stub_image --show-output
         env:
           FRAGMENT_DOCKER_SKIP_BUILD: "1"
           RUST_BACKTRACE: "1"
@@ -324,15 +326,18 @@ jobs:
       # The secret scan (.github/secret-scan/scan.sh says how), on a run
       # that publishes, of the image the lane passed: the tests ran
       # containers from it and changed nothing in it. Here, before the image
-      # leaves the job, so an image it rejects is never uploaded (a public
-      # repository's artifacts are anyone's to download: Codex on #1675).
-      # This job's token reads the repository and nothing else, so the
-      # scanner (a third party's binary, pinned and its checksum checked)
-      # never runs beside a token that pushes. A run by hand with `publish:
-      # planted` adds an image carrying fakes (random values in a detector's
-      # format, made here and never printed): a GitHub token in a new file
-      # and in its env, and a "box" key in a file the list names for another
-      # value. The scan must fail on each, so nothing is uploaded or pushed.
+      # leaves the job, so an image it rejects (a verified secret: a live
+      # credential) is never uploaded (a public repository's artifacts are
+      # anyone's to download: Codex on #1675); anything else it finds is a
+      # warning, and the image goes on. This job's token reads the
+      # repository and nothing else, so the scanner (a third party's binary,
+      # pinned and its checksum checked) never runs beside a token that
+      # pushes. A run by hand with `publish: planted` adds an image carrying
+      # fakes (random values in a detector's format, made here and never
+      # printed): a GitHub token in a new file and in its env, and a "box"
+      # key in a file the list names for another value. None is live, so
+      # the scan warns on each and passes; a planted run uploads and pushes
+      # nothing.
       - if: ${{ github.event_name == 'push' || inputs.publish == 'yes' || inputs.publish == 'planted' }}
         name: the secret scan
         working-directory: ${{ runner.temp }}
@@ -350,6 +355,11 @@ jobs:
           echo "$sum  trufflehog.tar.gz" | sha256sum -c --strict -
           mkdir scanner scan && tar -xzf trufflehog.tar.gz -C scanner trufflehog
           scanner/trufflehog --version
+          # the own builds' guard first: their exemption holds only while
+          # their stages take no secret input (own_builds_guard.rs says how);
+          # a warning when it fails, as the exemption only quiets warnings
+          rustc --edition 2021 -O -o own-builds-guard "$SCAN/own_builds_guard.rs"
+          ./own-builds-guard "$GITHUB_WORKSPACE/images/hermes/Dockerfile" "$SCAN/own-builds.txt" | sed 's/^::error /::warning /' || true
           docker save fragment-hermes:test -o "scan/hermes-$ARCH.tar"
           if [ "$PLANTED" = true ]; then
             # digits 1-9, so trufflehog's false-positive word lists (whose

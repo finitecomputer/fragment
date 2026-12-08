@@ -996,8 +996,14 @@ impl Ledger {
         if self.org.is_some() {
             return vec![];
         }
-        let seat = matches!(self.money.plan, Plan::Seat | Plan::SeatAlwaysOn) && self.money.seat == SeatState::Active && self.money.seat_seq > 0;
-        said::standing(self.standing(now_ms), sold && seat).into_iter().chain(said::spending(spent_hour.0, spent_hour.1)).collect()
+        let money = self.money_at(now_ms);
+        let standing = money.standing();
+        let active_seat = matches!(money.plan, Plan::Seat | Plan::SeatAlwaysOn) && money.seat == SeatState::Active;
+        let may_buy = sold && active_seat && money.seat_seq > 0;
+        let low = (standing == Standing::Ok)
+            .then(|| said::low_credit(money.plan, active_seat, money.balance(), &money.month.label(), money.totals.purchased, may_buy))
+            .flatten();
+        said::standing(standing, may_buy).into_iter().chain(low).chain(said::spending(spent_hour.0, spent_hour.1)).collect()
     }
 
     /// What the ledger keeps of what it last told its person (`told` in its

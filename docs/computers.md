@@ -439,6 +439,7 @@ What every image may rely on, and must do.
 | `RESTORE_PENDING` | `1` when `/data` is being restored |
 | `FRAGMENT_DISK` | `fpac` when it mounts `/data` from its disk (below, "A disk") |
 | `FRAGMENT_DISK_FLUSH_MS` | on a disk, how long its boot waits for its final flush at its stop: past the platform's own wait (below, "A disk") |
+| `FRAGMENT_INTERNAL_PIN` | where its runtime takes the platform's names, an IPv4 address: the image pins them there at once (below, "The platform's names"); absent on celld |
 
 The guest holds no credential. Every request to those hosts, and to a
 provider's host (below, "Connections and operator keys"), goes through
@@ -485,6 +486,56 @@ signed by Cloudflare's containers CA, which the runtime puts at
 wherever its tools read trust (our Hermes image: the system bundle,
 Node's, and its Chromium's policy).
 
+### The platform's names
+
+A guest reaches the platform at names that are not in public DNS
+(`api.`, `model.`, `fpac.` and `codestorage.fragment.internal`, and the
+Sandbox SDK's `backups.sandbox.internal`). On Cloudflare a container's
+`resolv.conf` names public resolvers alone (1.1.1.1, 9.9.9.9,
+2606:4700:4700::1111), and its network sends them even a lookup of an
+intercepted name first, answering that name itself (`11.9.0.1`) only once
+they reply: a resolver that does not answer from its location fails the
+lookup (EAI_AGAIN), though the platform is up. On 2026-12-04 that stopped
+two production computers' model calls and saves for most of an hour
+(FIN-1065). Its intercepts match a request's Host, or its TLS server name,
+at any address: measured on preview that day, at the placeholder, at an
+address no one routes, and at 1.1.1.1 (local workerd's sidecar,
+proxy-everything, works the same way at `11.0.0.1`).
+
+So a start names that address (`FRAGMENT_INTERNAL_PIN`, from the
+deployment's `FRAGMENT_COMPUTER_PIN`), and the image's first program
+writes it for every one of those names in `/etc/hosts` at once, before
+anything looks one up (`fragment_bridge::hosts`: Hermes' pre-init, the
+stub's PID 1): no lookup of a platform name then asks anyone. Cloudflare
+mounts that file read-only (its PID 1 holds CAP_SYS_ADMIN): the pinned
+copy, `/run/fragment-hosts`, is bound over it. A hosts
+file that already names one of them (Docker's `--add-host`, an operator's)
+is left as it is. In the background the guest then asks the resolvers for
+the runtime's own answer, once one answers: one that differs is pinned
+instead, and said. celld's engine names none: it answers each name itself,
+at an address of its own that its egress takes the name from, and asks
+no one. What still asks public DNS: that background check, and every
+public name the guest reaches (the agent's own web, and a connection's or
+operator key's provider, whose credential the swap adds by the TLS server
+name).
+
+The check runs again every 5 minutes, all its life
+(`BRIDGE_DNS_CHECK_MS`; the stub's every 5 s). The guest tells its
+Computer what came of it on its next read of its view
+(`fragment_bridge::reach`): the pin; its check (`failing` from the round
+that went unanswered, until one answers); and its bridge's own calls to
+the platform that got no answer since its last read, from when. Its
+owner is told, not Finite (Paul, 2026-12-05; FIN-1108). The Computer keeps
+one row (`fragment_core::computer::reach`) and says it as a notice:
+- "Your computer can't look up web addresses" while public DNS fails and
+  it is awake;
+- "Your computer couldn't reach Finite" for a day after its calls went
+  unanswered 5 minutes or more.
+
+The route's line of it names no computer or agent: a count for the
+fleet's. On 2026-12-04 a guest that could not reach the platform said so
+only to itself.
+
 ### Its process
 
 - The entrypoint is PID 1 in a PID namespace of its own
@@ -515,18 +566,25 @@ Node's, and its Chromium's policy).
 ### The hold
 
 A handshake before every save. The DO removes `/run/computer/held`,
-touches `/run/computer/hold`, and waits up to `HOLD_WAIT_MS` (20 s) for
-the guest to touch `/run/computer/held`: its answer that it claims
-nothing now (no claim in flight, none new while the hold exists) and has
-copied what a hot copy would tear. Then the DO saves. An awake save lets
-go (it removes the files) once its home's record is taken, the rest of
-`/data` with the copies in it, and takes its work's while its guest
-works: the hold never made the work whole (what the guest already claimed
-writes to it during any save, and nothing in it is copied under the
-hold). A sleep keeps the hold until its container is gone. A guest that
-never answers is saved anyway, the save recorded as not `held`. What the
-guest already claimed may run on. A fresh container never has the files:
-the DO removes them from one started from a snapshot.
+touches `/run/computer/hold` and `/run/computer/saving`, and waits up to
+`HOLD_WAIT_MS` (20 s) for the guest to touch `/run/computer/held`: its
+answer that it claims nothing now (no claim in flight, none new while the
+hold exists) and has copied what a hot copy would tear. Then the DO
+saves. An awake save lets go of the hold (it removes `hold`, `held`, and
+`unheld`) once its home's record is taken, the rest of `/data` with the
+copies in it, and takes its work's while its guest works: the hold never
+made the work whole (what the guest already claimed writes to it during
+any save, and nothing in it is copied under the hold). `/run/computer/saving`
+stays in place until `/data/work` and the post-save disk read finish, so
+the guest's load watcher ignores the backup's own CPU and network without
+blocking new claims; the DO removes it when the save ends or fails, and
+retries via the lifecycle alarm if that cleanup fails transiently or an
+isolate restarts mid-cleanup (never touching a newer save's marker), while
+the bridge also ignores a marker older than 15 minutes (`SAVING_MARKER_MAX_AGE_MS`). A
+sleep keeps both until its container is gone. A guest that never answers
+is saved anyway, the save recorded as not `held`. What the guest already
+claimed may run on. A fresh container never has the files: the DO removes
+them from one started from a snapshot.
 
 - **What the save leaves out.** `held` may name, one per line, what the
   save of `/data` leaves out: gitignore patterns relative to `/data`, the
@@ -1171,6 +1229,17 @@ sleep answers within 14 minutes.
     `diskMountMs`, `diskMisses` and `diskRefetches` (each a number, any
     left out), what its mount did, which the start's line takes from its
     first read.
+  - `GET /api/computer` with:
+    - `pin` (`pinned`, `theirs` or `unpinned`) and `dns` (`ok`,
+      `repinned` or `failing`, with `dnsSince` in ms while failing), when
+      either changed;
+    - `failed`, `lookups` and `failedSince` (numbers) when its own calls
+      to the platform got no answer since its last read, a lookup's
+      failure among them.
+    
+    It's what it says of reaching what its agents need (above, "The
+    platform's names"). Its owner is told (its `unreached` notice). The
+    route logs one line of it naming no computer (`"guest": "reach"`).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
   sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
   computer on each new record from anyone but that computer's own agents.
@@ -1390,8 +1459,11 @@ provider's own hosts.
 - **Who may use what.** An agent may use every provider its owner has
   (decision 44); its owner may narrow it to a list, a specialization
   rather than a wall. Where a connection takes several accounts, each
-  agent uses the one its owner picked, else the oldest connected; its
-  placeholder is the same. Both are the agent fragment's (`meta`
+  agent may use every connected account by default or a subset its owner
+  allows (`account_sets`), with one provider-level placeholder for its
+  default account (its owner's per-agent pick, else the owner's chosen
+  default, else oldest connected) and an account-bound placeholder per
+  allowed connected account for explicit selection. Both are the agent fragment's (`meta`
   `grants`, `fragment_core::grants`), changed only by its owner in
   person through their computer's routes. The computer asks the agent's
   fragment for them at each request it swaps and each read of a view,
@@ -1567,7 +1639,12 @@ What our Hermes image guarantees beyond the contract:
   `browser_exec` share one regular Chromium and one saved profile per
   agent, which shows pages `navigator.webdriver` false, as a person's own
   browser does. It stays up as long as its desktop, whose idle stop closes
-  it first, as a person would, its cookies written. A link opened on the
+  it first, as a person would, its cookies written. A computer saved or
+  stopped with it up keeps Chromium's lock in that profile, naming a
+  browser of its last life, which kept every later browser from starting
+  (FIN-1054): each start, before anything can start a browser, removes
+  such a lock from every browser profile a save keeps
+  (`desktop::unlock_saved`). A link opened on the
   desktop (a terminal's sign-in, `xdg-open`) opens there too: it is the
   desktop's default web browser, so no dialog asks which (FIN-351).
 

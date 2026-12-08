@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use fragment_core::permit::Action;
 use fragment_core::facet::{self, Answer, Answered, Refusal};
 use fragment_core::npub;
-use fragment_proto::{canonical_json, limits, valid_op_id, ErrorCode, OpCall, OpDecl, OpKind, Role, Via};
+use fragment_proto::{canonical_json, kept_raw, limits, valid_op_id, ErrorCode, OpCall, OpDecl, OpKind, Role, Via};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -320,6 +320,10 @@ impl FragmentCell {
         if input_text.len() > limits::INPUT_MAX_BYTES {
             return Err(CellError::too_large("operation input", input_text.len(), limits::INPUT_MAX_BYTES));
         }
+        // the app is handed this text, and answers what it keeps of it as
+        // raw JSON: text serde_json will not keep so (fragment_proto::RESERVED_KEY)
+        // is refused before anything runs
+        kept_raw(&input_text).map_err(|why| CellError::invalid(format!("an operation's input: {why}")))?;
         if let Some(schema) = &inv.decl.input {
             fragment_core::schema::validate(schema, &inv.input).map_err(|e| CellError::invalid(format!("input {e}")))?;
         }
@@ -772,6 +776,13 @@ impl FragmentCell {
                 // (fragment_core::grants::answered)
                 self.del_meta(MetaKey::Grants)?;
                 json!({ "forgot": true })
+            }
+            Some("set-grants") => {
+                // write a stored Grants value directly (e.g. to simulate retained
+                // multi-account grants after a deployment lowers `accounts_max` to 1)
+                let grants = fragment_core::grants::Grants::read(&body["grants"].to_string()).map_err(|e| CellError::invalid(format!("grants: {e}")))?;
+                self.set_meta(MetaKey::Grants, &grants.stored())?;
+                json!({ "set": true })
             }
             Some("posted-kept") => {
                 // a channel people may post to keeps fewer records, trimmed

@@ -181,19 +181,23 @@ during a start.
   that, so its later computer sections on celld meet refusals; each runs
   alone within it. A box sizes the budget for the computers it keeps awake
   (a stub guest uses about 250 MB of its 6 GiB).
-- **Cleanup:** a node reaps its VMs when it stops and when it starts again
-  on its project; a run killed outright has devstack destroy its node's by
-  celld's naming, and celld's image builder when the celld that started it
-  is gone (`celld::Engine::remove`; docs/technical-debt-ledger.md).
+- **Cleanup:** a dev or e2e node reaps its VMs when it stops and when it
+  starts again on its project; a run killed outright has devstack destroy
+  its node's by celld's naming, and celld's image builder when the celld
+  that started it is gone (`celld::Engine::remove`;
+  docs/technical-debt-ledger.md). A box keeps them
+  (`CELLD_KEEP_CONTAINERS=1`, crates/box `KEEP_VAR`): each agent's
+  computer object takes its own back at the next start, and celld reaps
+  one no object claims within 45 minutes; `fragment-box run` removes only
+  an image build its node left (`Engine::remove_orphan_builder`).
 - **Skips on celld,** each a gap of celld's:
   - a turn's keepalive across a deploy: the e2e's reload of `celld dev`
     restarts its node, which reaps its VMs. A deploy to a running celld
     node swaps its generation and keeps them, so the fix is a `celld dev`
     reload that does the same;
-  - a takeover after a crash of the node: a celld node that starts again
-    reaps the VMs it left, so a box's restart restarts every computer from
-    its last save. The fix is a node that keeps them for the cells that
-    come back to it, and reaps the rest after a while;
+  - a takeover after a crash of the node: dev's celld node reaps the VMs
+    it left when it starts again. A box's keeps them (above), so its
+    takeover after a crash is proven on a real box instead;
   - an export across a crash of the node: celld resumes an R2 multipart
     upload only in the process that began it;
   - Telegram (below).
@@ -307,7 +311,9 @@ The cell is configured with:
 - `WORKOS_CLIENT` (a secret binding): a client id of the door's config;
 - `WORKOS_KEY` (a secret binding): that client's secret, kept in the node's
   secrets backend as before; the door's config holds its SHA-256 alone;
-- no connection rows in its catalog: WorkOS Pipes stay absent on self-host.
+- `FRAGMENT_CONNECTION_TOKENS=vault`: its people's connection tokens kept
+  and refreshed in their Vaults (docs/secrets.md, "Their connections, on a
+  box"), since WorkOS Pipes stay absent on self-host.
 
 ### What the cell assumes of WorkOS, and how the door answers
 
@@ -321,7 +327,7 @@ The cell is configured with:
 | `access_token`, read unverified: `sid` (the session sign-out ends at WorkOS) and `auth_time` (a switch answered from a held session) | `signin.rs` `claims_of`, `answered_from_held` | none: no `sid`, so sign-out ends the platform's session alone and never visits the door; no `auth_time`, so a switch finishes as a sign-in |
 | Sign-out goes to `{api}/user_management/sessions/logout?session_id&return_to` | `auth.rs` `workos_logout` | never reached (no `sid`); answers a redirect to a client's own origin, for a session from before that names one |
 | No JWKS, organization or impersonation of WorkOS's is read | | nothing to answer |
-| Pipes: `/data-integrations/*`, `/user_management/users/*/data_providers` and `connected_accounts` | `keys.rs`, `connections.rs`, `computer.rs`, `registry/connection_signin.rs` | 404. The cell asks only when its catalog has a connection row, and a self-hosted box's has none |
+| Pipes: `/data-integrations/*`, `/user_management/users/*/data_providers` and `connected_accounts` | `keys.rs`, through `custody.rs` | 404. The cell asks Pipes only where it keeps tokens there; a box keeps them in its people's Vaults (`FRAGMENT_CONNECTION_TOKENS=vault`), so never asks |
 | The finite.computer move binds a person by their WorkOS user | `cell/src/migrations.rs` | off on self-host (unconfigured) |
 
 ### The flow
@@ -409,7 +415,9 @@ Rolling back).
   Connect provider (the door's own `provider` block) and vouched domains,
   the engine's socket, the code store (`url`, `org`, `key_file`), the
   models (a deployment config's `models`) and the file of each key they
-  name, and the state directory. Secrets are files it names, owner-only.
+  name, the connections it offers (`connections`: each row's client id
+  and the file of its secret), and the state directory. Secrets are files
+  it names, owner-only.
   A config without a provider or a code store is refused: a box runs no
   stand-in for either.
 - **`fragment-box run`** runs what `cargo xtask dev --runtime celld
@@ -418,17 +426,24 @@ Rolling back).
   the release's cell with computers on the krun engine (seams 1 and 2),
   on the release's pinned image, or one the config names in its place. No fake: no Workers AI (a slot left
   on it fails, and the start says which), no mail (celld has no mailer),
-  no Stripe, no WorkOS Pipes rows. The cell's `FRAGMENT_EGRESS_LOCAL` is
+  no Stripe, no WorkOS Pipes: the connections its config names
+  (`connections`, each a row the release ships in `deploy/providers/` and
+  the org's own OAuth client, its secret a file of the operator's put into
+  OpenBao) keep their tokens in their people's Vaults
+  (`FRAGMENT_CONNECTION_TOKENS=vault`; docs/self-host/connections.md). The cell's `FRAGMENT_EGRESS_LOCAL` is
   never set, `FRAGMENT_DEPLOY_ID` is the release's version, and test
   levers are off. It exits non-zero when its node stops unasked, so its
   unit restarts it. It ignores SIGINT from before anything starts, so a
   stop during the first start's pull stops it (celld's own handler) and
-  leaves nothing on the engine.
+  leaves nothing on the engine. It waits up to a minute for the
+  engine to answer its health (`ENGINE_WAIT`), as a fresh box's first
+  start, or one after a reboot, can come before the engine is ready.
 - **Its data** lives in the state directory, never in a release:
   `secrets/` (host secret, operator key, the door's secret and client
   secret, each made at the first start), `openbao/`, `node/` (the cell's
   project as celld runs it: its configs, a link `cell` to the release's
-  cell, celld's state in `.celld/dev`) and `logs/`. Only `logs/` can be
+  cell, celld's state in `.celld/dev`), `logs/`, and between a stop and
+  the next start `asleep-at-stop.json` (below). Only `logs/` can be
   lost.
 - **`activate` and `rollback`** switch `<prefix>/current` between
   releases, each verified file by file first; a rollback to a release of
@@ -445,8 +460,10 @@ Rolling back).
   engine (`trusted_images` in its engine.json; sandcastle's trust.rs)
   builds that image's root disk on its host rather than in a build VM,
   which is nested on a Mac's box: about 29 minutes for Hermes.
-  `fragment-box check` warns when the engine isn't pointed at the list or
-  the list doesn't name the release's image.
+  `fragment-box check` refuses an engine.json that names no list or no
+  `front_door` (an engine upgrade done by sandcastle's own guide writes
+  one), and warns when the list is one the engine won't read or doesn't
+  name the release's image.
 - **Egress:** apps' jobs reach public addresses only, twice over. The
   cell refuses private and loopback literals and `.internal` and
   single-label names; and celld runs public-only egress
@@ -467,6 +484,27 @@ Rolling back).
   Cloudflare's 15 minutes), and a minute. celld's queue leases grow with
   it, and end only when they expire: a message in flight as celld stops
   comes back up to 91 minutes later.
+- **A stop saves first.** The unit's `ExecStop`, `fragment-box stop`,
+  runs before its SIGINT reaches celld, by the running release's own
+  binary (`/proc/$MAINPID/exe`: after `activate` or `rollback`, `current`
+  names another release, which may have no `stop`, or a cell without the
+  route). It asks the cell, signed with
+  the box's operator key, to put every running computer to sleep as its
+  owner would (`POST /api/admin/computers/sleep-running`,
+  cell/src/admin/running.rs), so what each did since its last save is
+  saved, and logs what became of each. It keeps whose computers it put
+  to sleep in `asleep-at-stop.json`, and the next `run`, once ready,
+  wakes them (`POST /api/admin/computers/wake`). Hosted Cloudflare needs
+  none of it: a deploy doesn't stop containers. A sleep, not a restart:
+  a restart owes its start at once, which began on the node being
+  stopped and was cut short with it. One that starts again anyway
+  (always on, or opened by its owner) while the others sleep is put to
+  sleep again once they have, so what a stop can still cut short is the
+  moment's work before celld stops; the next start goes back to its
+  save. The unit gives a stop 15 minutes
+  (`TimeoutStopSec`), and the sleeps 14 at most, one sleep's steps; a
+  computer past that is said to have timed out, and stops with the
+  rest.
 
 ## Running it
 
@@ -516,11 +554,13 @@ devices, and needs the browser on the tailnet.
   WorkOS. Dev on wrangler keeps the WorkOS fake.
 - **The e2e:** the `door` section (`crates/e2e/src/lanes/door.rs`, after
   `signin`) starts the node again shaped as a self-hosted box
-  (`Shape::Door`: the door's client and URL, no Pipes rows), with the
-  OpenID Connect fake
-  behind the door, strict and then shaped as tsidp, on either runtime. The
-  rest of the run signs people in through the WorkOS fake, whose levers
-  and Pipes the other sections drive.
+  (`Shape::Door`: the door's client and URL, its connections held in
+  Vaults), with the OpenID Connect fake behind the door, strict and then
+  shaped as tsidp, on either runtime. The `box-connections` section starts
+  it so too, and connects, swaps, refreshes and disconnects its people's
+  connections there, with no Pipes (FIN-883). The rest of the run signs
+  people in through the WorkOS fake, whose levers and Pipes the other
+  sections drive.
 - **The door's own tests** (`cargo test -p fragment-identity-door`):
   #1244's rules, the signature checks, the email rule, the sealed state,
   and the whole flow against the fake: valid, invalid, replay, restart.
@@ -692,11 +732,11 @@ connections' client secrets, the model keys, the operator keys).
 Master mails through Email Sending's binding (`EMAIL`), or in dev and the
 e2e through the fake. celld binds `EMAIL` with no mailer behind it: every
 send rejects, `E_NO_MAILER`, "this node has no mailer", and the cell takes
-it as any refused send (`upstream_failed`). An invite to someone new is
-refused (its invite is not kept), as before; a key's mail and an export's
-are logged as failed; an org's `mailed` says false. Whether a box with no
-mailer should still make invites is a product rule, for a PR of its own.
-celld's mailer (SMTP relaying) is a later change. Debt:
+it as any refused send (`upstream_failed`). A box names no `mail_from`,
+so the cell tries no mail where it can do without: an invite by email
+waits unmailed, among its person's notices (registry/invites.rs); a
+key's mail and an export's are logged as failed; an org's `mailed` says
+false. celld's mailer (SMTP relaying) is a later change. Debt:
 docs/technical-debt-ledger.md, "No mail without Email Sending".
 
 ## What celld does differently, still true
@@ -800,7 +840,7 @@ app's own trust and tailnet).
 | Text models | OpenRouter on Finite's key, or Finite Private | an OpenAI-compatible endpoint and key for every slot (`cheap`, `medium`, `fallback`, `vision`, Deep), each priced; a slot left out falls back to Workers AI, which celld lacks. A deployment's `base_url` is https on a host name, no port; dev's models file takes this machine's `http://127.0.0.1:<port>` (seam 3) |
 | Semantic search (embeddings) | Workers AI bge-m3 | an OpenAI-compatible `/embeddings` endpoint, such as TEI (`models.embeddings`) |
 | Agents' paid tools (X, Firecrawl, fal, Browser Use, Perplexity, Places, xAI, ElevenLabs) | Finite's operator keys | its own key per row, or the row dropped |
-| Google connections | Finite's WorkOS Pipes and OAuth clients | its own OAuth client per provider in its own Pipes; redirect `https://<platform>/api/connections/<provider>/callback`; for Google, an internal Workspace app |
+| Connections (Google, Salesforce, Slack, …) | Finite's WorkOS Pipes and OAuth clients | its own OAuth app per provider, named in the box's `connections`; redirect `https://<platform>/api/connections/<provider>/callback`; for Google, an internal Workspace app (docs/self-host/connections.md). No Pipes: tokens in its people's Vaults, refreshed by the box |
 | Usage and credit | every call charged; guests and zero balances refused | no Stripe; `default_plan` `seat` or `seat_always_on`; `operators` grant credit; own keys still priced by the book |
 | Apps calling internal or tailnet services | public addresses only | blocked: 10/8, 192.168/16, 100.64/10 (the tailnet's), `.internal`, single-label names; only `FRAGMENT_EGRESS_LOCAL=allow` lifts it, which is never for a shared fleet. **A decision for an intranet** |
 | CLI | defaults to finite.chat | `fragment login --host https://<platform>`, or `FRAGMENT_HOST` |
@@ -813,8 +853,8 @@ app's own trust and tailnet).
 
 | Feature | Inbound need | Alternative |
 |---|---|---|
-| A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | poll from a cron trigger, or expose that path alone through a tunnel (not checked) |
-| Slack connector | its events into the chat's inbox | **off on self-host**, as Telegram's is (below) |
+| A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | **the public inbox, opt in** (FIN-1068): the box's config names `public_inbox`, and `fragment-box` listens on `<state_dir>/public-inbox.sock` for Tailscale Funnel on a tailnet node of the box's own. Its proxy (crates/devstack/src/public_inbox.rs) forwards that route alone, every other path refused before the platform sees it; the `public-inbox` e2e section proves it on both runtimes |
+| Slack connector | its events into the chat's inbox | **with the public inbox alone** (FIN-1068): a box whose config names `public_inbox` keeps Slack in its connectors (`celld::connectors(true)`) and tells its cell the inbox's origin (`FRAGMENT_INBOX_URL`), which the live hello (`inbox`) gives the connector's page for the app's Request URL; without one, off, as Telegram's is (below) |
 | Telegram connector | its webhook into the chat's inbox | **off on self-host:** a self-hosted stack's connectors are SimpleX alone (`FRAGMENT_CONNECTORS`; devstack's `celld::connectors`), and its door is refused. `getUpdates` long-polling from the computer is not built. The shell offers Telegram by an agent's runtime, not by the deployment's policy: with computers on celld (seam 2) Settings still shows the row, and hiding it is a wire change, not made |
 | Public and "anyone with the link" sharing | visitors outside the tailnet | "public" means the tailnet |
 | Stripe | `/api/stripe/webhook` | left out |

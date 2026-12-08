@@ -335,9 +335,14 @@ export function seatOffer(helpers, mine, trial, top) {
 export async function billingSections(helpers, ledger, mine, back) {
   h = helpers;
   const { el, section, line, actionLine, usd } = h;
-  if (!mine) return [section("Billing", el("p", "muted", "Your seat could not be read."))];
+  if (!mine) {
+    const empty = section("Billing", el("p", "muted", "Your seat could not be read."));
+    empty.id = "settings-billing";
+    return [empty];
+  }
   const { offer } = mine;
   const billing = section("Billing");
+  billing.id = "settings-billing";
   if (back?.said) {
     // one sentence (the line lays its children out apart), and, where the
     // deployment names one, where to get help

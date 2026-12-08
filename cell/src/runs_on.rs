@@ -191,7 +191,14 @@ impl FragmentCell {
             (None, None) => None,
             (Some(Value::Null), _) => Some(Change::Connections(None)),
             (Some(Value::Array(list)), _) => Some(Change::Connections(Some(list.iter().map(|p| p.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().ok_or_else(invalid)?))),
-            (None, Some(provider)) => Some(Change::Account { provider: provider.to_string(), account: body["account"].as_str().map(str::to_string) }),
+            (None, Some(provider)) => {
+                let accounts = match body.get("accounts") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(list)) => Some(list.iter().map(|a| a.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().ok_or_else(invalid)?),
+                    Some(_) => return Err(invalid()),
+                };
+                Some(Change::Account { provider: provider.to_string(), account: body["account"].as_str().map(str::to_string), accounts })
+            }
             _ => return Err(invalid()),
         };
         let changed = change.is_some();
@@ -580,13 +587,18 @@ impl FragmentCell {
         Ok(Reach { kind: self.kind()?, reach: sharing.reach, beyond: sharing.beyond(), shared })
     }
 
-    /// The finite.computer move's routine (`Routine`), with no chat,
-    /// as a join's notice is; nothing when it declares no postable `tasks`.
+    /// The finite.computer move's routine (`Routine`), as a join's notice
+    /// is; nothing when it declares no postable `tasks`.
     pub(crate) async fn move_routine(&self, r: Routine) -> CellResult<()> {
         if self.declared_channel(TASKS)?.is_none_or(|d| d.post.is_none()) {
             return Ok(());
         }
-        let routine = json!({ "kind": "routine", "text": r.text });
+        // in the chat its Yes named, whatever its home; naming none, its
+        // computer runs it in its home as it fires
+        let routine = match r.chat {
+            Some(chat) => json!({ "kind": "routine", "text": r.text, "chat": chat }),
+            None => json!({ "kind": "routine", "text": r.text }),
+        };
         // its owner's ask: they said yes to the move's offer
         let owner = self.must(MetaKey::Owner)?;
         self.append_own(TASKS, &routine, &r.key, Some(&owner)).await?;
@@ -714,7 +726,7 @@ impl FragmentCell {
                         // its join's notice, posted just now on its agent's tasks
                         let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()) };
                         if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
-                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.message }));
+                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
                         }
                     });
                 }

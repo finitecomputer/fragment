@@ -220,14 +220,17 @@ The engine starts each agent's computer as a microVM. In the box, follow
 sandcastle's `docs/mac.md` (github.com/finitecomputer/sandcastle, branch
 `main`), steps 4 to 6:
 
-- build sandcastle from `main` at the commit Finite gives you, and
+- build sandcastle from `main` at the commit your Fragment release's
+  notes name ([Step 6](#step-6-fragment)), and
   libkrun and libkrunfw at its pins;
 - install them owned by root under `/opt/sandcastle`;
 - run the engine as the `sandcastle-engine` systemd service.
 
 Skip its step 7. Fragment talks to the engine's socket directly.
 
-Set these in `/etc/sandcastle/engine.json`:
+Set these in `/etc/sandcastle/engine.json`. Keep the file owned by root
+and readable by everyone (`0644`, as `docs/mac.md` writes it): it holds
+no secrets, and `fragment-box check` reads it as `fragment`.
 
 - `client_uid` and `client_gid`: the `fragment` user's ids in the box
   (`id -u`, `id -g`; Lima gives it the Mac user's, such as 501).
@@ -258,6 +261,11 @@ Set these in `/etc/sandcastle/engine.json`:
   file only while it is root's and writable by root alone, as Step 6
   makes it, and trusts nothing else by it.
 
+Leave out `kernel_args`. If your copy of `docs/mac.md` writes
+`"kernel_args": ["page_reporting.page_reporting_order=0"]`, remove that
+line. On a Mac it makes agents' computers many times slower, their web
+browsers most of all.
+
 The engine reads `engine.json` only when it starts. Write all four
 settings before `docs/mac.md` starts the engine; if it is already
 running (its step 6 starts it), restart it now: `sudo systemctl restart
@@ -269,7 +277,8 @@ sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
   /var/lib/sandcastle/engine.sock`, then `front door:
   chat.example.net, door.example.net, code.example.net, *.apps.example.net;
   443 to 127.0.0.1:8443`. An engine built without `front_door` says neither
-  this nor `no front door`: build it from the commit Finite gives you;
+  this nor `no front door`: build it from the commit the release's notes name;
+- `sudo grep -c page_reporting /etc/sandcastle/engine.json` prints `0`;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
 
@@ -285,16 +294,30 @@ version` names the celld the release carries.
 
 ## Step 6. Fragment
 
-Finite gives you each Fragment release as a file,
-`fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the same
-name ending `.sha256`. A release holds everything Fragment runs: Fragment
+Each Fragment release is on
+[github.com/finitecomputer/fragment-in-a-box/releases](https://github.com/finitecomputer/fragment-in-a-box/releases),
+named `box-` and its date (for example `box-2026.12.04`). Download its
+file, `fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the
+same name ending `.sha256`. Its notes name the sandcastle commit to build
+([Step 4](#step-4-the-sandcastle-engine)) and the macrofiche commit
+(below). A release holds everything Fragment runs: Fragment
 itself, celld, OpenBao (which keeps Fragment's own secrets) and the
 name of the agents' system image, which Finite builds for your box's
 architecture and the box downloads at its first start. It holds none of
 your data.
 
-In the box, copy both files into `~/fragment-box/`, then check and unpack
-the release under `/opt/fragment-box/releases/`, and make it current:
+In the box, download both files into `~/fragment-box/`, with the
+release's name (`<release>`, such as `box-2026.12.04`) and its file's
+version:
+
+```sh
+mkdir -p ~/fragment-box && cd ~/fragment-box \
+  && curl -fLO https://github.com/finitecomputer/fragment-in-a-box/releases/download/<release>/fragment-box-<version>-linux-aarch64.tar.gz \
+  && curl -fLO https://github.com/finitecomputer/fragment-in-a-box/releases/download/<release>/fragment-box-<version>-linux-aarch64.tar.gz.sha256
+```
+
+Then check and unpack the release under `/opt/fragment-box/releases/`,
+and make it current:
 
 ```sh
 cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256 \
@@ -330,7 +353,8 @@ the release's version, and the celld it carries.
 **The code store, macrofiche.** Every app's source and history is git,
 kept in the box by macrofiche. It runs as the `fragment` user, as a
 service of its own, so restarting Fragment never restarts it. In the
-box, build it and its own copy of git at the commit Finite gives you:
+box, build it and its own copy of git at the commit the release's notes
+name:
 
 ```sh
 sudo apt-get install -y zlib1g-dev
@@ -406,7 +430,8 @@ refuses to.
   service runs: `~/fragment-box/bin/macrofiche serve --config
   ~/fragment-box/macrofiche/macrofiche.json` exits with `macrofiche.lock
   is held`. If it starts serving instead, stop it (Ctrl-C): that
-  macrofiche is older than the commit Finite gives, so build that commit.
+  macrofiche is older than the commit the release's notes name, so build
+  that commit.
 
 ## Step 7. Names, DNS and the certificate
 
@@ -908,6 +933,9 @@ must be readable by the `fragment` user alone (mode 0600). Fragment
 refuses to start without a provider or a code store, and never stands in
 for either.
 
+To let people connect Google, Salesforce or Slack, add a `connections`
+block, now or any time later: [connections.md](connections.md).
+
 Check it, as `fragment`. This reads every file the settings name, checks
 the release's files, and asks the engine, changing nothing:
 
@@ -930,11 +958,16 @@ Wants=network-online.target sandcastle-engine.service macrofiche.service
 User=fragment
 Group=fragment
 ExecStart=/opt/fragment-box/current/bin/fragment-box run --config /etc/fragment-box/box.jsonc
-# A stop sends Ctrl-C (SIGINT) to all of Fragment's processes: it stops
-# celld and the agents' computers, then exits cleanly
+# A stop first saves every running agent's computer and puts it to sleep
+# (the next start wakes it again), by the release that is running, which
+# after an upgrade or a rollback isn't the current one yet. Then it sends
+# Ctrl-C (SIGINT) to all of Fragment's processes: it stops celld, then
+# exits cleanly
+ExecStop=/bin/sh -c 'exec /proc/$$MAINPID/exe stop --config /etc/fragment-box/box.jsonc'
 KillMode=control-group
 KillSignal=SIGINT
-TimeoutStopSec=90
+# A save takes seconds; the stop waits 14 minutes at most for them
+TimeoutStopSec=900
 # Fragment exits with an error when celld or OpenBao ends without a stop,
 # and systemd starts it again 10 seconds later
 Restart=on-failure
@@ -951,16 +984,119 @@ journalctl -fu fragment-box      # follow the first start
 
 The first start downloads the agents' system image the release names (a
 few GB), once, and the engine prepares it on the box: a few minutes.
-Nothing is built from source on the box. `fragment-box check` warns if
-the engine would prepare it in its own virtual machine instead (Step 4's
-`trusted_images`), which on a Mac takes about half an hour. Later starts, and the first
+Nothing is built from source on the box. `fragment-box check` stops if
+`engine.json` names no `trusted_images` or `front_door` (Step 4), and
+warns if the engine would still prepare the image in its own virtual
+machine, which on a Mac takes about half an hour. Later starts, and the first
 start of a release with the same image, take about a minute. Don't
 restart Fragment while it prepares: the log says `still starting after N
 min` each minute until then, and `ready` when Fragment answers.
 
 **On the Mac,** a LaunchDaemon starts the VM at boot, as `fragment`,
-before anyone logs in, and starts it again if it stops. Write it in your
-home folder first, as `chat.finite.fragment-box-vm.plist`:
+before anyone logs in, and starts it again if it stops. It runs Lima
+through a short script, which also ends Lima when the VM's own process
+dies. Lima keeps running then and still lists the VM as `Running`, so
+without the script the box would stay down. Write the script as
+`~/fragment-box/fragment-box-vm`:
+
+```sh
+#!/bin/sh
+# The box's VM, as its LaunchDaemon runs it: Lima in the foreground, ended
+# when the VM's own process has died, so launchd starts the VM again.
+#
+# The VM runs in Virtualization.framework's process
+# (com.apple.Virtualization.VirtualMachine), apart from Lima's host agent.
+# When that process dies (killed, or ended by macOS under memory pressure),
+# Lima's host agent outlives it: it answers each use of the VM with "Invalid
+# virtual machine state" and `limactl list` still says Running, so
+# `limactl start --foreground` never returns and launchd never starts it
+# again. This script watches that one process, and ends Lima when it's gone.
+#
+# Usage, as the LaunchDaemon's program: fragment-box-vm <instance>
+set -u
+INSTANCE=${1:-box}
+DIR=${LIMA_HOME:-$HOME/.lima}/$INSTANCE
+LOOK_S=5     # how often the VM's process is looked at
+EXIT_S=10    # how long Lima may take to end by itself once it's gone
+BOOT_S=300   # how long the VM's process may take to appear after a start
+HALT_S=15    # how long the VM's process may take to end after Lima did
+
+say() { echo "$(date '+%Y-%m-%d %H:%M:%S') fragment-box-vm: $*"; }
+nap() { sleep "$1" & wait $!; }
+# The VM's process: the one holding the VM's disk (<instance>/disk, as Lima
+# 2 names it) open. Lima's host agent doesn't; Virtualization.framework's
+# process does.
+vm_pid() { lsof -t "$DIR/disk" 2>/dev/null | head -n 1; }
+# Lima's host agent for this VM, running
+lima_runs() { p=$(cat "$DIR/ha.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+# A VM process that outlived its Lima holds the disk, so no start can
+# follow: it gets $1 seconds to end by itself, then it ends.
+end_left() {
+  left=$(vm_pid)
+  [ -n "$left" ] || return 0
+  i=0
+  while [ "$(vm_pid)" = "$left" ] && [ "$i" -lt "$1" ]; do nap 1; i=$((i + 1)); done
+  [ "$(vm_pid)" = "$left" ] || return 0
+  say "the VM's process $left outlived Lima: ending it"
+  kill -KILL "$left"
+  i=0
+  while [ -n "$(vm_pid)" ] && [ "$i" -lt 10 ]; do nap 1; i=$((i + 1)); done
+}
+
+lima= vm=
+# A stop asked for (launchd's SIGTERM): Lima stops the VM as it always did.
+stop_asked() {
+  say "asked to stop: stopping Lima"
+  if [ -n "$lima" ]; then
+    kill -TERM "$lima" 2>/dev/null
+    wait "$lima"
+    say "Lima ended ($?)"
+  fi
+  end_left "$HALT_S"
+  exit 0
+}
+trap stop_asked TERM INT
+
+lima_runs || end_left 0
+limactl start "$INSTANCE" --foreground --tty=false &
+lima=$!
+
+waited=0
+while kill -0 "$lima" 2>/dev/null; do
+  nap "$LOOK_S"
+  if [ -z "$vm" ]; then
+    vm=$(vm_pid)
+    if [ -n "$vm" ]; then
+      say "watching the VM's process $vm"
+      continue
+    fi
+    waited=$((waited + LOOK_S))
+    [ "$waited" -ge "$BOOT_S" ] || continue
+    say "no VM process $BOOT_S s after the start: stopping Lima, so launchd starts the VM again"
+  elif [ "$(vm_pid)" = "$vm" ]; then
+    continue
+  else
+    # a VM that stopped (shut down from inside) ends Lima by itself; one
+    # whose process died doesn't
+    i=0
+    while kill -0 "$lima" 2>/dev/null && [ "$i" -lt "$EXIT_S" ]; do nap 1; i=$((i + 1)); done
+    if ! kill -0 "$lima" 2>/dev/null; then
+      say "the VM stopped, and Lima with it"
+      wait "$lima"; exit $?
+    fi
+    say "the VM's process $vm died, and Lima still runs: stopping Lima, so launchd starts the VM again"
+  fi
+  kill -KILL "$lima"
+  wait "$lima"
+  end_left 0
+  exit 1
+done
+wait "$lima"
+```
+
+Make it executable: `chmod 0755 ~/fragment-box/fragment-box-vm`. Then
+write the LaunchDaemon in your home folder, as
+`chat.finite.fragment-box-vm.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -971,11 +1107,9 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
   <key>UserName</key><string>fragment</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/fragment/fragment-box/lima/bin/limactl</string>
-    <string>start</string>
+    <string>/bin/sh</string>
+    <string>/Users/fragment/fragment-box/fragment-box-vm</string>
     <string>box</string>
-    <string>--foreground</string>
-    <string>--tty=false</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -1017,6 +1151,8 @@ rm ~/chat.finite.fragment-box-vm.plist
 - on the Mac, `sudo launchctl print system/chat.finite.fragment-box-vm |
   grep 'state ='` prints `state = running`, and `limactl list` shows
   `box` as `Running`;
+- on the Mac, `grep fragment-box-vm: ~/fragment-box/vm.log | tail -1`
+  says `watching the VM's process` and a number;
 - in the box, `systemctl is-active sandcastle-engine macrofiche nginx
   tsidp fragment-box` prints `active` five times;
 - in the box, `journalctl -u fragment-box | grep -c SELF-FENCE` prints
@@ -1043,8 +1179,10 @@ watching:
 2. Make an agent. It answers, on your model.
 3. Ask it to run `uname -m` on its computer. It says `aarch64`.
 4. Ask it to write a file. Then, in the box, restart Fragment (`sudo
-   systemctl restart fragment-box`), which stops every computer. Ask the
-   agent again: the file is still there.
+   systemctl restart fragment-box`). Its log says the agent's computer
+   was saved (`saved (save N)`) before it stopped, and, once Fragment is
+   back, that it woke (`woke … awake`). Ask the agent again: the file is
+   still there.
 5. Ask it to publish an app. The app opens at
    `https://<name>.apps.example.net`. Then ask the agent to open
    `https://chat.example.net` and the app's share link in its own
@@ -1054,7 +1192,7 @@ watching:
 7. Install the Fragment CLI on the laptop, and sign in with it:
 
    ```sh
-   mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+   mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/download/v0.15.26/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
    ~/.local/bin/fragment login --host https://chat.example.net
    ```
 
@@ -1406,5 +1544,5 @@ doesn't come back, see
   Read one back to be sure it's whole.
 - Put the [daily health check](operate.md#the-daily-health-check) on a
   schedule.
-- Tell your people what a self-hosted Fragment doesn't do
-  ([README.md](README.md#what-a-self-hosted-fragment-doesnt-do)).
+- Tell your people what works differently on your own Macs
+  ([README.md](README.md#what-works-differently-on-your-own-macs)).

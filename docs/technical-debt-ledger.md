@@ -7,6 +7,50 @@ unfinished design, not debt. From 2026-12-02, a PR that adds or changes
 an entry for code kept for older releases, moves or rollbacks also names
 the date by which it goes (AGENTS.md, "Rules and approvals").
 
+## A move's chat is a meta row
+
+- **Shortcut:** two per-move hints are kept in the Migrations object's
+  `meta` rather than columns of `moves`: the chat a move's Yes named for
+  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`)
+  and whether staff's retry began from a finished upgrade waiting for
+  `retire` (FIN-1136, `repair:<old>`, `repair_key`). A Yes writes
+  `chat:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
+  `retiring` move sets `repair:<old>`; leaving the import/held cycle or
+  forgetting the move clears it; `routine` reads both.
+- **Why:** a Migrations step would have the object refuse the release
+  before, and production keeps its rollback (docs/MODEL.md, "Schemas").
+  A release before `chat:<old>` ignores it (its routines name no chat and
+  its `/move` opens the agent's own chat); the release before `repair:<old>`
+  already reads `chat:<old>` and ignores `repair:<old>` (its routines send
+  the plain import sentence while preserving chat routing).
+- **Risk:** a move forgotten under the release before (a rollback) leaves
+  its row behind: `chat:<old>` clears on the next Yes, and `repair:<old>`
+  clears on Yes or any exit out of `asked`/`staging`/`importing`/`held`.
+- **Delete when:** the next Migrations step that makes its release
+  forward only lands, and by 2027-03-31 with a step of its own if none
+  has. That step adds `moves.chat` and `moves.repair`, copies each meta
+  row into them and deletes them, and `chat_key` / `repair_key` go.
+
+## Two install lines name a CLI release by hand
+
+- **Shortcut:** `README.md` and `docs/self-host/install.md` fetch the CLI
+  from its exact release on GitHub, v0.15.26 (`PINNED_CLI` in
+  xtask/src/main.rs), not from a platform's `/cli/` as every other
+  install line does (`cli_download`, cell/src/lib.rs).
+- **Why:** both are read on GitHub as soon as they merge, before
+  finite.chat runs a release that serves `/cli/` (and while a rollback
+  could still go back to one that doesn't), and a box on a release packed
+  before `/cli/` has no such route.
+- **Risk:** their readers install v0.15.26 while a newer CLI is out. It
+  works: an older client reads every newer answer (`cargo xtask wire`),
+  and a released CLI tells its person when finite.chat names a newer one.
+  A box's people get no such notice.
+- **Delete when:** production has served `/cli/` for a week with no
+  rollback target before it, and a box release names its CLI
+  (`Manifest::cli`), by 2026-12-31: the README fetches from
+  `https://finite.chat/cli/`, the self-host guide from
+  `https://chat.example.net/cli/`, and `PINNED_CLI` goes.
+
 ## The root lock's ws is newer than miniflare asks for
 
 - **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
@@ -98,16 +142,16 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   mail fake (`FRAGMENT_MAIL_URL`). A self-hosted node has no mailer: celld
   binds `EMAIL` with workerd's class and every send rejects
   (`E_NO_MAILER`, "this node has no mailer"), which the cell takes as any
-  failed send (`upstream_failed`). An invite to someone new is refused and
-  not kept; a key's or an export's mail is logged as failed; an org's
-  `mailed` and a trial's send say it was not sent. Paul, 2026-10-22: not
-  solved in this pass.
-- **Risk:** on a self-hosted box, people new to it cannot be invited by
-  mail, and nothing mailed reaches anyone. Whether a box with no mailer
-  should still make invites is a product rule, its own PR.
+  failed send (`upstream_failed`). A deployment with no `mail_from` (a
+  box) keeps an invite by email unmailed, among its person's notices; a
+  key's or an export's mail is logged as failed; an org's `mailed` and a
+  trial's send say it was not sent. Paul, 2026-10-22: not solved in this
+  pass.
+- **Risk:** on a self-hosted box, nothing mailed reaches anyone: an
+  invitee learns of an invite only when they next sign in, and no one is
+  mailed when a key is added to their account.
 - **Delete when:** celld relays mail for its node (SMTP, or a company's
-  relay, behind the same binding: its `SendEmail`'s seam), or that product
-  rule lands.
+  relay, behind the same binding: its `SendEmail`'s seam; FIN-1076).
 
 ## A self-hosted box signs in through WorkOS's surface
 

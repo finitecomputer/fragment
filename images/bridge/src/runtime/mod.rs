@@ -188,11 +188,69 @@ pub struct Credential {
     /// its calls, the placeholder its key.
     #[serde(default, rename = "modelBase", skip_serializing_if = "Option::is_none")]
     pub model_base: Option<String>,
+    /// Multi-account connection metadata (FIN-184): present on credentials
+    /// for providers that allow several accounts.
+    #[serde(default, rename = "accountId", skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted: Vec<String>,
 }
 
 /// The most credentials one agent is given (the platform's catalog holds
-/// at most 64 providers).
-pub const CREDENTIALS_MAX: usize = 64;
+/// at most 64 providers, and multi-account connections may emit several
+/// credentials for one provider).
+pub const CREDENTIALS_MAX: usize = 256;
+
+/// Subdirectory inside a Claude Code agent's config directory where per-agent
+/// multi-account connection catalogs (`FRAGMENT_CONNECTIONS_FILE`) are stored,
+/// keeping them outside the agent's working repository.
+pub const CLAUDE_CONNECTIONS_DIR: &str = "fragment-connections";
+
+/// Serializes an agent's multi-account connection credentials into the JSON
+/// file `FRAGMENT_CONNECTIONS_FILE` points to, read by `fragment connection
+/// accounts`, `fragment connection call --account`, and `GOOGLE_ACCOUNT=... gws`.
+/// Holds placeholders only (never real credentials).
+pub fn connections_json(agent: &Agent) -> String {
+    let mut providers: std::collections::BTreeMap<String, Vec<serde_json::Value>> = std::collections::BTreeMap::new();
+    let placeholder_ok = |p: &str| {
+        (p.starts_with("fcx_") || p.starts_with("fck_"))
+            && p.len() <= 128
+            && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    };
+    for c in &agent.credentials {
+        if c.kind != "connection" || !placeholder_ok(&c.placeholder) {
+            continue;
+        }
+        let Some(id) = c.account_id.as_deref().filter(|s| !s.is_empty()) else { continue };
+        let mut entry = serde_json::json!({
+            "id": id,
+            "default": c.default,
+            "placeholder": c.placeholder,
+        });
+        if let Some(a) = &c.account {
+            entry["account"] = serde_json::Value::String(a.clone());
+        }
+        if let Some(n) = &c.nickname {
+            entry["nickname"] = serde_json::Value::String(n.clone());
+        }
+        if let Some(access) = &c.access {
+            entry["access"] = serde_json::Value::String(access.clone());
+        }
+        if !c.granted.is_empty() {
+            entry["granted"] = serde_json::json!(c.granted);
+        }
+        providers.entry(c.provider.clone()).or_default().push(entry);
+    }
+    serde_json::to_string_pretty(&serde_json::json!({ "providers": providers })).expect("json")
+}
 
 /// A file on the bridge's disk: an attachment, downloaded for the runtime
 /// or written by it.
@@ -662,5 +720,72 @@ mod tests {
         assert_eq!(with_files("ok", "paul", 1, &[]), "ok\n[paul also sent 1 file that could not be read]", "one unread, said so");
         let odd = with_files("", "pa\nul", 1, &[file("a]\n[b.png", "/tmp/x")]);
         assert_eq!(odd.lines().count(), 1, "{odd}");
+    }
+
+    #[test]
+    fn connections_json_lists_multi_account_credentials_only() {
+        let a = Agent {
+            fragment: "juniper--k3x9".into(),
+            identity: "npub1j".into(),
+            name: "juniper".into(),
+            owner: "npub1p".into(),
+            credentials: vec![
+                Credential {
+                    provider: "google".into(),
+                    kind: "connection".into(),
+                    env: vec!["GOOGLE_OAUTH_ACCESS_TOKEN".into()],
+                    placeholder: "fcx_google_0001".into(),
+                    hosts: vec!["www.googleapis.com".into()],
+                    model_base: None,
+                    account_id: Some("data_1".into()),
+                    account: Some("work@acme.com".into()),
+                    nickname: Some("Work".into()),
+                    default: true,
+                    access: Some("write".into()),
+                    granted: vec!["gmail".into()],
+                },
+                Credential {
+                    provider: "google".into(),
+                    kind: "connection".into(),
+                    env: vec![],
+                    placeholder: "fcx_google_0002".into(),
+                    hosts: vec!["www.googleapis.com".into()],
+                    model_base: None,
+                    account_id: Some("data_2".into()),
+                    account: Some("me@gmail.com".into()),
+                    nickname: Some("Personal".into()),
+                    default: false,
+                    access: Some("read".into()),
+                    granted: vec![],
+                },
+                Credential {
+                    provider: "perplexity".into(),
+                    kind: "operator".into(),
+                    env: vec!["PERPLEXITY_API_KEY".into()],
+                    placeholder: "fck_perplexity_0001".into(),
+                    hosts: vec!["api.perplexity.ai".into()],
+                    model_base: None,
+                    account_id: None,
+                    account: None,
+                    nickname: None,
+                    default: false,
+                    access: None,
+                    granted: vec![],
+                },
+            ],
+            key: None,
+            runtime: None,
+            claude: Default::default(),
+        };
+        let v: serde_json::Value = serde_json::from_str(&connections_json(&a)).unwrap();
+        let google = v["providers"]["google"].as_array().unwrap();
+        assert_eq!(google.len(), 2);
+        assert_eq!(google[0]["id"], "data_1");
+        assert_eq!(google[0]["nickname"], "Work");
+        assert_eq!(google[0]["default"], true);
+        assert_eq!(google[0]["placeholder"], "fcx_google_0001");
+        assert_eq!(google[1]["id"], "data_2");
+        assert_eq!(google[1]["default"], false);
+        assert!(v["providers"].get("perplexity").is_none());
     }
 }

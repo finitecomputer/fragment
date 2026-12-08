@@ -42,6 +42,12 @@
 //! whole: a multi-GB `state.db` is read in bounded memory. Each
 //! conversation goes to the import's spool as it is read.
 //!
+//! **Its files.** Read from a home (a move's stage, a zip, a folder with
+//! a layout), the files its messages name come with them, beside the
+//! conversation that names each, and the chat client's files no message
+//! names in a folder of their own (`files.rs`); a `MEDIA:` tag Hermes cut
+//! from what it showed is cut here too.
+//!
 //! **Not this computer's own.** On a platform computer (the CLI acting as
 //! an agent), a database under the computer's Hermes root (any of its
 //! agents', `$HERMES_HOME` or its `profiles/`) is refused: those
@@ -58,13 +64,15 @@ use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
+use super::files::HomeFiles;
 use super::Spool;
 
 /// The origin Hermes' conversations are keyed under.
 pub const ORIGIN: &str = "hermes";
 /// Which read this is (`Session::reader`): better than the export's (10),
-/// whose duplicated tails it never keeps.
-pub const READER: u32 = 20;
+/// whose duplicated tails it never keeps; 21 holds the files its messages
+/// name (FIN-790), so it replaces a conversation 20 read.
+pub const READER: u32 = 21;
 /// Sessions a database may hold to be read (each a few hundred bytes read
 /// before its chains are known): past it, refused whole.
 const SESSIONS_READ_MAX: usize = 200_000;
@@ -399,9 +407,10 @@ fn message(m: &MessageRow, text: Option<String>, summary: bool) -> Message {
         tool_calls: calls,
         reasoning: m.reasoning.clone(),
         summary,
-        // what a message held stays a mark in its text: v0.21.7 keeps no
-        // file's bytes in a row (`_durable_content`), and its caches go in a day
+        // v0.21.7 keeps no file's bytes in a row (`_durable_content`): the
+        // files a message names come from its home (`files.rs`)
         attachments: Vec::new(),
+        files_left: Vec::new(),
     }
 }
 
@@ -433,10 +442,12 @@ fn messages(rows: Vec<MessageRow>) -> Vec<Message> {
 }
 
 /// The conversations in the Hermes database at `path`, each into `spool`
-/// as it is read. What it could not read, each in a sentence (the rest is
-/// read); a database too large, or under `own` (this platform computer's
-/// Hermes home, when the CLI acts as its agent), is refused.
-pub fn read(path: &Path, spool: &mut Spool, own: Option<&Path>) -> Result<()> {
+/// as it is read, with the files of its home (`files`) its messages name;
+/// then the home's other chat files, a folder of their own. What it could
+/// not read, each in a sentence (the rest is read); a database too large,
+/// or under `own` (this platform computer's Hermes home, when the CLI acts
+/// as its agent), is refused.
+pub fn read(path: &Path, spool: &mut Spool, own: Option<&Path>, files: Option<&mut HomeFiles>) -> Result<()> {
     if let Some(home) = own {
         refuse_own(path, home)?;
     }
@@ -444,9 +455,14 @@ pub fn read(path: &Path, spool: &mut Spool, own: Option<&Path>) -> Result<()> {
         .with_context(|| format!("opening {} read-only", path.display()))?;
     // one read transaction: a Hermes writing meanwhile is read as of now
     db.execute_batch("BEGIN").with_context(|| format!("reading {}", path.display()))?;
-    let read = read_in(&db, spool).with_context(|| format!("reading {} (is it Hermes' state.db?)", path.display()));
+    let mut files = files;
+    let read = read_in(&db, spool, files.as_deref_mut()).with_context(|| format!("reading {} (is it Hermes' state.db?)", path.display()));
     let _ = db.execute_batch("COMMIT");
-    read
+    read?;
+    if let Some(files) = files {
+        files.folder(spool, ORIGIN, READER)?;
+    }
+    Ok(())
 }
 
 /// A platform computer's own Hermes databases are its agents'
@@ -650,7 +666,7 @@ fn metadata(raw: Option<String>) -> Option<Value> {
 
 const SESSION_COLUMNS: [&str; 13] = ["id", "source", "session_key", "display_name", "model", "model_config", "parent_session_id", "started_at", "ended_at", "end_reason", "title", "last_activity_at", "profile_name"];
 
-fn read_in(db: &Connection, spool: &mut Spool) -> Result<()> {
+fn read_in(db: &Connection, spool: &mut Spool, mut files: Option<&mut HomeFiles>) -> Result<()> {
     let session_cols = columns(db, "sessions")?;
     let m = columns(db, "messages")?;
     anyhow::ensure!(session_cols.contains("id") && m.contains("session_id"), "its sessions and messages tables are not Hermes'");
@@ -716,6 +732,10 @@ fn read_in(db: &Connection, spool: &mut Spool) -> Result<()> {
         bounded(&col(&m, "display_metadata"), CONFIG_READ_BYTES),
     ];
     let at: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
+    // the home's files' folder is named for it: its first conversation
+    if let (Some(files), Some(first)) = (files.as_deref_mut(), rows.first()) {
+        files.set_home(&first.id);
+    }
     let mut q = db.prepare(&format!("SELECT {} FROM messages WHERE session_id = ?1 ORDER BY id", message_select.join(", ")))?;
     for chain in chains(&rows) {
         let root = &rows[chain[0]];
@@ -792,12 +812,18 @@ fn read_in(db: &Connection, spool: &mut Spool) -> Result<()> {
         }
         found.sort_by_key(|m| m.id);
         let title = chain.iter().find_map(|&i| rows[i].title.clone().filter(|t| !t.trim().is_empty())).unwrap_or_default();
-        spool.add(Session {
+        let kind = kind(root, parent);
+        let mut messages = messages(found);
+        if let Some(files) = files.as_deref_mut() {
+            let keep = spool.wants(&kind);
+            files.file(&mut messages, spool, keep)?;
+        }
+        let filed = spool.add(Session {
             format: String::new(),
             id: root.id.clone(),
             origin: ORIGIN.to_string(),
             reader: READER,
-            kind: kind(root, parent),
+            kind,
             agent: root.profile.clone(),
             title,
             source: root.source.clone(),
@@ -806,8 +832,11 @@ fn read_in(db: &Connection, spool: &mut Spool) -> Result<()> {
             started_at: root.started_at.and_then(session::iso),
             ended_at: last.ended_at.or(last.last_activity_at).and_then(session::iso),
             parts: chain.iter().map(|&i| rows[i].id.clone()).collect(),
-            messages: messages(found),
+            messages,
         })?;
+        if let Some(files) = files.as_deref_mut() {
+            files.settle(filed);
+        }
     }
     Ok(())
 }
@@ -854,7 +883,7 @@ pub(crate) mod tests {
 
     fn read_path(path: &Path) -> (Spool, Vec<Session>) {
         let mut spool = Spool::new(BTreeSet::new()).unwrap();
-        read(path, &mut spool, None).unwrap();
+        read(path, &mut spool, None, None).unwrap();
         let sessions = spooled(&spool);
         (spool, sessions)
     }
@@ -1089,7 +1118,7 @@ and peas?',210,1,'hidden');
         let dir = super::super::tempdir();
         let path = dir.join("state.db");
         database(&path, &format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= {SESSIONS_READ_MAX}) INSERT INTO sessions (id, source, started_at) SELECT 's' || i, 'cli', i FROM n;"));
-        let e = read(&path, &mut Spool::new(BTreeSet::new()).unwrap(), None).unwrap_err();
+        let e = read(&path, &mut Spool::new(BTreeSet::new()).unwrap(), None, None).unwrap_err();
         assert!(format!("{e:#}").contains("past the 200000 an import reads"), "{e:#}");
     }
 
@@ -1115,11 +1144,11 @@ and peas?',210,1,'hidden');
         let other = dir.join("other.db");
         Connection::open(&other).unwrap().execute_batch("CREATE TABLE t (x)").unwrap();
         let mut spool = Spool::new(BTreeSet::new()).unwrap();
-        let e = read(&other, &mut spool, None).unwrap_err();
+        let e = read(&other, &mut spool, None, None).unwrap_err();
         assert!(format!("{e:#}").contains("is it Hermes' state.db?"), "{e:#}");
         let text = dir.join("notes.txt");
         std::fs::write(&text, "not a database").unwrap();
-        assert!(read(&text, &mut spool, None).is_err());
+        assert!(read(&text, &mut spool, None, None).is_err());
     }
 
     /// Goal: a read changes nothing: the database is opened read-only.
@@ -1154,7 +1183,7 @@ and peas?',210,1,'hidden');
         let (_, all) = read_path(&mine.join("state.db"));
         assert!(all.is_empty(), "a person's own Hermes reads, refused by nothing");
         let mut spool = Spool::new(BTreeSet::new()).unwrap();
-        assert!(read(&mine.join("state.db"), &mut spool, Some(&mine)).is_err());
+        assert!(read(&mine.join("state.db"), &mut spool, Some(&mine), None).is_err());
     }
 
     /// Goal: what a conversation keeps is read, not what Hermes stored:

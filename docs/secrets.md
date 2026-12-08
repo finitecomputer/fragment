@@ -16,7 +16,7 @@ its home; everything that uses it reads it from there.
 | A person's secret for their agents and apps (a token, a bot's, a Nostr key) | their Vault, a Durable Object of theirs, sealed (below) | the person alone, never an agent: `PUT /api/vault/{secret}` (docs/api.md, "A person's Vault"); or the platform's own code for them (`vault::put`: FIN-463's hand-off) |
 | A sign-in under way (its PKCE verifier) | sealed in the person's Vault (an own key's; one begun before the move, in their computer) or the registry (a connection's), until used or ten minutes pass | no one |
 | A fragment's nostr key (an agent's too) and its push key | made and sealed in the fragment's Durable Object, opened only to sign | no one |
-| A person's connections (Google, …) | WorkOS Pipes, which holds and refreshes them; a computer's swap asks it for a short-lived token on each call (decision 22) | the person (docs/pipes-browser-binding.md) |
+| A person's connections (Google, …) | WorkOS Pipes, which holds and refreshes them; a computer's swap asks it for a short-lived token on each call (decision 22). On a self-hosted box (`FRAGMENT_CONNECTION_TOKENS=vault`), their Vault, sealed, refreshed by the platform as a swap asks (below, "Their connections, on a box") | the person (docs/pipes-browser-binding.md) |
 | Browser sessions | the registry, as SHA-256 hashes; the tokens only in HttpOnly cookies | no one |
 | The DNS token, a preview's test secret, the Stripe key xtask uses | files on the deploying machine, named by path in the config (Files, below) | Paul |
 | An operator key (a wipe's) | a file on the operator's machine (below) | its operator |
@@ -86,6 +86,17 @@ their Vault and never move, and an app's own stay with the app).
 
 - **A value goes in and never comes out.** No answer, list, log, event or
   wipe report names one; the person who set it cannot read it back.
+- **A value is what was pasted, its ends trimmed** (FIN-1144): the spaces
+  and line ends at either end are dropped; the rest is plain ASCII's
+  printing characters, with a space inside only where its place carries
+  one as it is (a header, or a half of basic auth; never a query
+  parameter). Anything else a paste brings (an invisible character a
+  message app added, a space that isn't plain, a control character, a
+  curly quote) is refused, never dropped, in words that name its kind and
+  after which character it is, never the value: Settings → Secrets, the
+  ask's card and `fragment vault set` show those words. A release from
+  before places no value with a space, so Vault step 5 makes this one
+  forward only (docs/MODEL.md, "Calls between releases").
 - **Only its person says where a value goes** (`fragment_core::vault::check`):
   its hosts, place and agents, with its value or, set again with none,
   keeping the one held. A kept value keeps its kind: a Nostr key stays a
@@ -201,19 +212,71 @@ their Vault and never move, and an app's own stay with the app).
   (`vault-lend`, frame-messages.js): Settings lends only the bot it
   offered that frame, to that connector, and the Vault keeps it.
 
+### Their connections, on a box
+
+FIN-883 (Paul, 2026-12-01: hosted keeps WorkOS Pipes; a self-hosted
+deployment stores and refreshes its people's tokens itself, one connection
+shape). A deployment that sets `FRAGMENT_CONNECTION_TOKENS=vault` (a
+self-hosted box, whose sign-in is its identity door and which has no
+Pipes) keeps each person's connections in their Vault
+(cell/src/vault/held.rs; `fragment_core::held_connections`). Unset, or
+`pipes`, is hosted's Pipes, and a Vault refuses every call of these.
+
+- **Kept as own keys are**: each account's access and refresh tokens
+  sealed for its person's Vault; its label, scopes and state, which
+  settings shows, beside them. All of a provider's accounts are one key of
+  the Vault's key-value storage (`held:<provider>`), as its asks are, so
+  its schema has no step for them.
+- **The same sign-in, the same swap**: the callback lands its grant in the
+  Vault as it would at Pipes (the first account, another one, or one
+  connected before; `held_connections::land`), and the computer's swap asks
+  the Vault for a token where it would ask Pipes. Each answers in Pipes'
+  shape, so the registry's fences, settings and the swap are the same code.
+- **Refreshed as it is used**: an access token with five minutes left or
+  less is refreshed at its row's token endpoint (RFC 6749 §6), its client
+  authenticating as at the code's exchange, before the swap gets it. One
+  refresh an account at a time: a swap that finds one under way waits for
+  it. The new tokens are sealed and kept before one is answered, a rotated
+  refresh token (Slack's) with them, and only onto the account as the
+  refresh read it, so a reconnect or disconnect meanwhile stands. A
+  provider that names no life (Salesforce's) is taken at 15 minutes.
+- **Its failures**: `invalid_grant`, or Slack's words for a refresh token
+  it will never take again, marks the account `needs_reauthorization`,
+  which settings shows and the swap refuses, until its person connects it
+  again. Any other failure marks nothing: a token still alive is used, and
+  one past its life is refused, saying to try again. Nothing of a
+  provider's answer is logged but its error's word.
+- **A disconnect** revokes the grant with its refresh token where the row
+  names `revoke` (a refresh token's revocation ends the grant), then
+  deletes the account whatever the provider said.
+- **A wipe** sets them aside in the Vault's own wipe (the ledger's step:
+  `wiped-held:<provider>`, which no use reads), and its `connections` step
+  ends each as hosted's ends one at Pipes (`wipe_connections::end_account`):
+  its grant revoked with its refresh token where the row names `revoke`,
+  then deleted; a failed revoke kept and tried again, given up after five
+  calls over a day; one already refused by its provider deleted unrevoked.
+- **Not yet**: a box that stops between a provider's answer to a refresh
+  and its keeping loses a rotated refresh token: that account is
+  connected again.
+
 ### An agent asks
 
 An agent that needs a secret asks its person for it (`fragment vault ask
-<name> --why "…" [--to <host>]`; docs/api.md, "A person's Vault"), the
-way T3 Code's secret prompt does: the agent never sees what they give.
+<name> --why "…" [--to <host>] [--replace]`; docs/api.md, "A person's
+Vault"), the way T3 Code's secret prompt does: the agent never sees what
+they give.
 
 - **The card is the platform's.** The ask waits in the person's Vault and
   shows as one of their notices (`vault/notices`), in the band the shell
   draws above their chat, and at its own link on the platform
   (`SecretAsk.url`, `/vault/ask/{id}`): an agent chatting through Telegram
   or SimpleX asks with `--no-wait`, sends the link, and waits with
-  `fragment vault wait <id>`. A client that draws no field (iOS today)
-  is sent that link (Open) in place of the field and the grant, so
+  `fragment vault wait <id>`. In Finite's own chat it sends no link: the
+  card is already on the person's screen, and the link would only open
+  the page they are on (FIN-1057). An agent asks once for every host the
+  secret's API uses, and for another host later asks again by the same
+  name, which is an Allow, never a second paste. A client that draws no
+  field (iOS today) is sent that link (Open) in place of the field and the grant, so
   nothing is granted from a card that may hide what it grants. A chat, an
   app or a fork of either draws no part of the card, so no app code ever
   has the field.
@@ -225,18 +288,27 @@ way T3 Code's secret prompt does: the agent never sees what they give.
 - **Only the person asked answers**, from their own session; an agent,
   theirs or another's, is refused, and anyone else finds no ask.
 - **A new secret, or one already kept.** For a new name (`held: "none"`)
-  the card has the masked field, Save and Decline: Save makes the secret
-  toward the hosts asked, for the asking agent alone. For a name the
-  person keeps, it has Allow and Decline and no field, and says what an
-  Allow adds (this agent, new hosts, and that its other agents could send
-  there too): Allow keeps the sealed value and its place. Either answer
-  carries the secret's revision as the card showed it (`held`); one that
-  changed since is refused (409), checked again after a seal. An ask is
+  the card has the masked field, Save to Vault and Decline: Save to
+  Vault makes the secret toward the hosts asked, for the asking agent
+  alone. For a name the
+  person keeps, it has the masked field, Allow, Replace and Decline, and
+  says what an Allow adds (this agent, new hosts, and that its other
+  agents could send there too): Allow keeps the sealed value and its
+  place, and Replace (FIN-1144) does the same with the value pasted in
+  place of the sealed one, so a person who saved a wrong key fixes it
+  from the card, never only from Settings. An agent whose call its key's
+  provider refused asks with `--replace`: its card leads with the field
+  and Replace, beside Decline, and says that its other agents and apps get
+  the new value too. A Replace is checked as a value's put is (the rule
+  above); the agent hears it as a Save (`saved`), and its stand-in is the
+  same. Each answer carries the secret's revision as the card showed it
+  (`held`); one that changed since is refused (409), checked again after
+  a seal. An ask is
   checked as its answer's write will be, and refused as the agent asks,
   in the same words, with no card drawn, when that write would be: a new
-  secret in a Vault that keeps 64, an Allow past a secret's own 8 hosts or
-  16 agents, or either taking the Vault past its 8 hosts (above: every
-  distinct one, the catalog's too). No one is asked to answer what the
+  secret in a Vault that keeps 64, an Allow or a Replace past a secret's
+  own 8 hosts or 16 agents, or either taking the Vault past its 8 hosts
+  (above: every distinct one, the catalog's too). No one is asked to answer what the
   write would refuse. So a refusal can tell an agent its person's Vault is
   full, or that it keeps a name: an ask reaches only the asking agent's
   own person's Vault, and their agents may see everything they have
@@ -259,7 +331,8 @@ way T3 Code's secret prompt does: the agent never sees what they give.
   and their Vault keeps at most 64, ended ones an hour.
 - **Kept beside the Vault's tables, not in them**: each ask is a key of the
   Vault's own key-value storage (`ask:<id>`), so its schema has no step
-  for asks. A release from before them never reads those keys and, rolled
+  for asks. Whether it asks to replace is kept beside the ask, not in it,
+  so a release from before reads it as an ask of its own (an Allow card). A release from before them never reads those keys and, rolled
   back to, serves the Vault as it was. A wipe deletes them with the rest;
   one by such a release leaves them, and the Vault, wiped, deletes them
   before anything reads it again.

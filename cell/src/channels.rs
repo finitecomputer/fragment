@@ -61,8 +61,8 @@ use fragment_core::effects::{self, Effect};
 use fragment_core::mandate::{self, Mandate};
 use fragment_core::{door, npub};
 use fragment_proto::{
-    limits, valid_channel_name, valid_op_id, Author, ChannelDecl, ChannelNewest, ChannelPage, ChannelRecord, ErrorCode, IdentityKind, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutDraft, Role,
-    BUILTIN_CHANNELS, POST_KIND,
+    limits, unkept_raw, valid_channel_name, valid_op_id, Author, ChannelDecl, ChannelNewest, ChannelPage, ChannelRecord, ErrorCode, IdentityKind, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutDraft,
+    Role, BUILTIN_CHANNELS, POST_KIND,
 };
 use futures_util::lock::{Mutex, OwnedMutexGuard};
 use serde::Deserialize;
@@ -279,7 +279,9 @@ impl FragmentCell {
             Some((id, i)) => (SqlStorageValue::from(id), SqlStorageValue::Integer(i)),
             None => (SqlStorageValue::Null, SqlStorageValue::Null),
         };
-        let raw = serde_json::value::to_raw_value(body).expect("a JSON value serializes");
+        // a body serde_json will not keep as raw JSON (fragment_proto::RESERVED_KEY)
+        // is refused, whoever wrote it, before anything is written
+        let raw = serde_json::value::to_raw_value(body).map_err(|e| CellError::invalid(format!("a record's body: {}", unkept_raw(&e))))?;
         // retention: the built-in channels keep their newest records; those
         // people may post to, their newest by count and by bytes (a post's
         // key goes with its record). Its declaration is read once, here, in
