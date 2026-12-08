@@ -166,6 +166,7 @@ bound Secret.revision default null
 bound Secret.setAt range i64
 bound SecretAsk.expiresAt range i64
 bound Seen.unread range u32
+bound SessionArchiveShard.private default false
 bound SessionCommitAnswer.unchanged default false
 bound SessionCommitRequest.expectedHead default null
 bound SessionCommitRequest.lease default null
@@ -594,6 +595,7 @@ field Seen.name required string
 field Seen.unread required integer
 field SessionArchiveShard.active required boolean
 field SessionArchiveShard.name required string
+field SessionArchiveShard.private required boolean
 field SessionCommitAnswer.commit required string
 field SessionCommitAnswer.unchanged required boolean
 field SessionCommitFile.base64 required string

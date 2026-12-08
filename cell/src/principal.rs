@@ -442,6 +442,16 @@ impl PrincipalCell {
                 assert!(!now.iter().any(|c| c == "searched"), "the list is one from before the column");
                 Ok(json!({ "columns": now }))
             }
+            "reset-placement-gate" => {
+                // Simulates a Principal DO restart or expiry of the in-memory
+                // placement/commit guards while keeping durable SQLite rows intact.
+                let mut gate = self.placement_gate.borrow_mut();
+                let committing = gate.committing.len();
+                let had_in_flight = gate.in_flight.is_some();
+                gate.committing.clear();
+                gate.in_flight = None;
+                Ok(json!({ "clearedCommitting": committing, "clearedInFlight": had_in_flight }))
+            }
             other => Err(CellError::new(ErrorCode::NotFound, format!("no list lever {other}"))),
         }
     }
@@ -795,7 +805,14 @@ impl PrincipalCell {
         let now = crate::js::now_ms();
         let version = self.placement_version()?;
         let owned = self.owned_session_shards(now)?;
-        let shards: Vec<SessionArchiveShard> = owned.iter().map(|(name, &active)| SessionArchiveShard { name: name.clone(), active }).collect();
+        let shards: Vec<SessionArchiveShard> = owned
+            .iter()
+            .map(|(name, &active)| SessionArchiveShard {
+                name: name.clone(),
+                active,
+                private: false,
+            })
+            .collect();
         let placements: BTreeMap<String, PendingSessionPlacement> = self
             .stored_session_placements()?
             .into_iter()
@@ -943,7 +960,9 @@ impl PrincipalCell {
             }
         }
 
-        if req.create_items.is_empty() {
+        let has_moves = req.existing.iter().any(|e| e.replace_from.is_some())
+            || req.create_items.iter().any(|c| c.replace_from.is_some());
+        if req.create_items.is_empty() && !has_moves {
             let lease = req.token;
             for e in &req.existing {
                 self.upsert_session_placement(&e.key, &e.shard, &lease, e.bytes, e.chunks, e.files, now)?;
@@ -952,11 +971,28 @@ impl PrincipalCell {
             return Ok(ClaimSessionPlacementAnswer::Committed { version, lease });
         }
 
+        // For any `replace_from` move, atomically revoke the old lease on the
+        // source shard in SQLite BEFORE releasing control so NO new writer can
+        // pass `BeginSessionCommit` for that key on `from` while the router
+        // fences `from`'s `main` ref in `CodeStorage` (survives Principal DO
+        // restarts and expiry of the in-memory `committing` map).
+        for (key, from) in req
+            .existing
+            .iter()
+            .filter_map(|e| e.replace_from.as_deref().map(|f| (e.key.as_str(), f)))
+            .chain(req.create_items.iter().filter_map(|c| c.replace_from.as_deref().map(|f| (c.key.as_str(), f))))
+        {
+            self.rows(
+                "UPDATE session_placements SET lease = '' WHERE key = ? AND shard = ?",
+                vec![key.into(), from.into()],
+            )?;
+        }
+
         self.placement_gate.borrow_mut().in_flight = Some(InFlightPlacement {
             token: req.token,
             expires_at: now + PLACEMENT_CLAIM_TTL_MS,
         });
-        Ok(ClaimSessionPlacementAnswer::CreateReserved)
+        Ok(ClaimSessionPlacementAnswer::Reserved)
     }
 
     fn commit_session_placement(&self, req: CommitSessionPlacement) -> CellResult<i64> {
@@ -1018,7 +1054,15 @@ impl PrincipalCell {
                 }
             }
         }
-        if !req.created.is_empty() {
+        let mut cleared = 0u64;
+        for (key, shard) in &req.materialized {
+            let gone = self.rows(
+                "DELETE FROM session_placements WHERE key = ? AND shard = ? RETURNING key",
+                vec![key.as_str().into(), shard.as_str().into()],
+            )?;
+            cleared += gone.len() as u64;
+        }
+        if !req.created.is_empty() || cleared > 0 {
             let _ = self.bump_placement_version()?;
         }
         Ok(())

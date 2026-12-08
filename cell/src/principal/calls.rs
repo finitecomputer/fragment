@@ -194,9 +194,12 @@ impl Call for GetSessionPlacement {
 
 /// Atomically validates `if_version`, shard ownership/active eligibility, and
 /// per-key placement consistency on the owner's `Principal` DO. When
-/// `create_keys` is empty, commits `existing` and bumps the placement version
-/// immediately; otherwise holds a short-lived exclusive creation gate until
-/// `CommitSessionPlacement` or `AbortSessionPlacement`.
+/// `create_items` is empty and no item has `replace_from`, commits `existing`
+/// and bumps the placement version immediately; otherwise atomically revokes
+/// the old lease on any `replace_from` keys in SQLite and holds a short-lived
+/// exclusive gate until `CommitSessionPlacement` or `AbortSessionPlacement`
+/// (giving the router a safe window to fence old shards in `CodeStorage` and
+/// create any new shards).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ClaimSessionPlacement {
     pub if_version: i64,
@@ -208,7 +211,7 @@ pub(crate) struct ClaimSessionPlacement {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ClaimSessionPlacementAnswer {
     Committed { version: i64, lease: String },
-    CreateReserved,
+    Reserved,
 }
 
 impl Call for ClaimSessionPlacement {
@@ -216,9 +219,10 @@ impl Call for ClaimSessionPlacement {
     type Answer = ClaimSessionPlacementAnswer;
 }
 
-/// Finishes a `CreateReserved` placement claim after the router creates the
-/// new `sessions` shard(s), recording all existing and newly created
-/// `(key -> shard)` placements atomically and bumping the placement version.
+/// Finishes a `Reserved` placement claim after the router fences any
+/// `replace_from` source shards in `CodeStorage` and creates any new `sessions`
+/// shard(s), recording all existing and newly created `(key -> shard)`
+/// placements atomically and bumping the placement version.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CommitSessionPlacement {
     pub token: String,
@@ -231,12 +235,16 @@ impl Call for CommitSessionPlacement {
     type Answer = i64;
 }
 
-/// Releases a `CreateReserved` placement gate after a shard creation error,
-/// recording any partially created shards so retries discover them.
+/// Releases a `Reserved` placement gate after a fence refusal or shard
+/// creation error, recording any partially created shards so retries discover
+/// them and clearing any `(key, shard)` pairs discovered already materialized
+/// on their source shard in `CodeStorage`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AbortSessionPlacement {
     pub token: String,
     pub created: Vec<String>,
+    #[serde(default)]
+    pub materialized: Vec<(String, String)>,
 }
 
 impl Call for AbortSessionPlacement {

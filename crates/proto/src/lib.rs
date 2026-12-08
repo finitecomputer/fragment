@@ -2847,14 +2847,21 @@ fn write_canonical(v: &Value, out: &mut String) {
     }
 }
 
-/// One owned Session Archive (`kind = "sessions"`) shard and whether the owner
-/// considers it active (`!archived`) for receiving brand-new rolled-up chats.
+/// One owned Session Archive (`kind = "sessions"`) shard, whether the owner
+/// considers it active (`!archived`) for receiving brand-new rolled-up chats,
+/// and whether it is currently strictly private (`Sharing::only_you()`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionArchiveShard {
     pub name: String,
     pub active: bool,
+    /// Whether this shard is strictly private (`Sharing::only_you()`: `members`
+    /// visibility, no non-owner members, and no unexpired pending invites),
+    /// verified live on the shard's `Fragment` DO without exposing invite or
+    /// member details.
+    #[serde(default)]
+    pub private: bool,
 }
 
 /// One pending session archive placement reserved in the owner's `Principal` DO.
@@ -2884,7 +2891,8 @@ pub struct PendingSessionPlacement {
 pub struct SessionPlacementState {
     /// Monotonic placement version for optimistic concurrency on `POST /api/sessions/placement`.
     pub version: i64,
-    /// Owned `kind = "sessions"` shards and whether each is active (not archived).
+    /// Owned `kind = "sessions"` shards with their active (`!archived`) and
+    /// live `private` (`Sharing::only_you()`) eligibility flags.
     pub shards: Vec<SessionArchiveShard>,
     /// Agreed pending `(session_key -> pending reservation)` destinations for in-flight roll-ups.
     pub placements: std::collections::BTreeMap<String, PendingSessionPlacement>,

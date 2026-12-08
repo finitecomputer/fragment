@@ -621,11 +621,196 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         }),
     );
 
+    // ---- Final Blocking #1 (real Principal DO + Fragment DO + CodeStorage):
+    // Storage-outcome mutual exclusion between an admitted `session_commit` and
+    // a `replaceFrom` move — BOTH orderings:
+    //   (A) Writer 1 passes `BeginSessionCommit`, pauses BEFORE `CodeStorage::commit`,
+    //       Principal's in-memory `committing` guard is cleared (restart / >60s expiry),
+    //       Writer 2 moves the key via `replaceFrom` (revoking old lease + fencing
+    //       `shard2`'s `main` ref via `.rollup-fence.json` CAS) onto `shard3_name`
+    //       and commits there; Writer 1 resumes -> `CodeStorage` CAS rejects it
+    //       (`409 head_moved`), leaving ZERO copies on `shard2` and ONE copy on `shard3_name`.
+    //   (B) Writer 1's `CodeStorage::commit` lands on `shard2` BEFORE `replaceFrom`,
+    //       but `EndSessionCommit` is lost (`drop-session-end` lever), leaving the
+    //       stale pending row in Principal; Writer 2 tries `replaceFrom: shard2 -> shard3_name`
+    //       -> `FenceSessionMove` detects `sessions/<key>.json` already on `shard2`,
+    //       refuses `replaceFrom` (`409 placement_stale`), clears the stale row, and
+    //       lands ZERO copies on `shard3_name`.
+    let place_pre_fence = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
+    let v_pre_fence = place_pre_fence.body["version"].as_i64().unwrap_or(-1);
+    let k_fence_race = "fragment-fence-race--r101";
+    let k_fence_race_path = format!("sessions/{k_fence_race}.json");
+    let race_place_old = api.signed(
+        &cli,
+        "POST",
+        "/api/sessions/placement",
+        Some(&json!({
+            "ifVersion": v_pre_fence,
+            "existing": [{ "key": k_fence_race, "shard": shard2, "isNew": true, "bytes": 1024, "chunks": 1, "files": 1 }],
+            "create": []
+        })),
+    )?;
+    let lease_race_old = race_place_old.body["lease"].as_str().unwrap_or("").to_string();
+    let v_race_old = race_place_old.body["version"].as_i64().unwrap_or(-1);
+    // Ensure shard2's repo and main pin are materialized so we capture its exact pre-fence head.
+    let _ = api.signed(&cli, "GET", &format!("/api/f/{shard2}/storage-token?access=read"), None)?;
+    let _ = api.signed(&cli, "POST", &format!("/api/f/{shard2}/refresh"), Some(&json!({})))?;
+    let shard2_pre_fence_head = api.signed(&cli, "GET", &format!("/api/f/{shard2}/status"), None)?.body["pins"]["main"]
+        .as_str()
+        .map(str::to_string);
+
+    let arm_hold = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": shard2, "op": "hold-session-commit", "on": true })))?;
+    anyhow::ensure!(arm_hold.status == 200, "arming hold-session-commit: {arm_hold}");
+
+    let (race_w1_reply, race_move_ok, race_w2_commit, race_reset_gate) = std::thread::scope(|scope| -> Result<_> {
+        let w1_handle = scope.spawn(|| {
+            api.signed(
+                &cli,
+                "POST",
+                &format!("/api/f/{shard2}/sessions/commit"),
+                Some(&json!({
+                    "expectedHead": shard2_pre_fence_head,
+                    "lease": lease_race_old,
+                    "message": "paused admitted writer 1",
+                    "files": [{ "path": k_fence_race_path, "base64": b64(br#"{"format":"session-archive/1","origin":"fragment","id":"fence-race--r101","kind":"chat","messages":[{"role":"user","text":"stale writer 1"}]}"#) }]
+                })),
+            )
+        });
+        // Wait until Writer 1 is proven paused AFTER `BeginSessionCommit` and BEFORE `CodeStorage::commit`.
+        let entered = s.eventually(Duration::from_secs(10), || {
+            api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": shard2, "op": "hold-session-commit" })))
+                .is_ok_and(|r| r.body["waiting"] == true)
+        });
+        anyhow::ensure!(entered, "writer 1 did not reach post-BeginSessionCommit hold");
+
+        // Simulate Principal DO restart / >60s expiry clearing the in-memory `committing` guard!
+        let reset_gate = api.unsigned("POST", "/api/test/list", Some(&json!({ "identity": cli_id, "op": "reset-placement-gate" })))?;
+        anyhow::ensure!(reset_gate.status == 200, "reset-placement-gate: {reset_gate}");
+
+        // Writer 2 moves `k_fence_race` from `shard2` -> `shard3_name` via `replaceFrom`!
+        let move_ok = api.signed(
+            &cli_agent,
+            "POST",
+            &format!("/api/sessions/placement?for={cli_id}"),
+            Some(&json!({
+                "ifVersion": v_race_old,
+                "existing": [{ "key": k_fence_race, "shard": shard3_name, "isNew": true, "bytes": 2048, "chunks": 2, "files": 1, "replaceFrom": shard2 }],
+                "create": []
+            })),
+        )?;
+        let lease_race_new = move_ok.body["lease"].as_str().unwrap_or("").to_string();
+        let shard3_head_now = moved_commit.body["commit"].as_str().map(str::to_string);
+        let w2_commit = api.signed(
+            &cli_agent,
+            "POST",
+            &format!("/api/f/{shard3_name}/sessions/commit?for={cli_id}"),
+            Some(&json!({
+                "expectedHead": shard3_head_now,
+                "lease": lease_race_new,
+                "message": "moved writer 2 after storage fence",
+                "files": [{ "path": k_fence_race_path, "base64": b64(br#"{"format":"session-archive/1","origin":"fragment","id":"fence-race--r101","kind":"chat","messages":[{"role":"user","text":"moved writer 2"}]}"#) }]
+            })),
+        )?;
+
+        // Release Writer 1's paused commit and observe atomic CodeStorage CAS rejection (`409 head_moved`)!
+        let _ = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": shard2, "op": "hold-session-commit", "on": false })))?;
+        let w1_reply = w1_handle.join().expect("writer 1 thread panicked")?;
+        Ok((w1_reply, move_ok, w2_commit, reset_gate))
+    })?;
+    let race_shard2_file = api.signed(&cli, "GET", &format!("/api/f/{shard2}/file?path={k_fence_race_path}"), None)?;
+    let race_shard3_file = api.signed(&cli, "GET", &format!("/api/f/{shard3_name}/file?path={k_fence_race_path}"), None)?;
+
+    // Ordering B: Writer 1 lands on `shard2`, `EndSessionCommit` is dropped (`drop-session-end`),
+    // then Writer 2 attempts `replaceFrom: shard2 -> shard3_name` -> MUST be refused (`409 placement_stale`)!
+    let place_pre_lost = api.signed(&cli, "GET", "/api/sessions/placement", None)?;
+    let v_pre_lost = place_pre_lost.body["version"].as_i64().unwrap_or(-1);
+    let k_fence_lost = "fragment-fence-lost--r102";
+    let k_fence_lost_path = format!("sessions/{k_fence_lost}.json");
+    let lost_place = api.signed(
+        &cli,
+        "POST",
+        "/api/sessions/placement",
+        Some(&json!({
+            "ifVersion": v_pre_lost,
+            "existing": [{ "key": k_fence_lost, "shard": shard2, "isNew": true, "bytes": 1024, "chunks": 1, "files": 1 }],
+            "create": []
+        })),
+    )?;
+    let lease_lost = lost_place.body["lease"].as_str().unwrap_or("").to_string();
+    let v_lost = lost_place.body["version"].as_i64().unwrap_or(-1);
+    let _ = api.signed(&cli, "POST", &format!("/api/f/{shard2}/refresh"), Some(&json!({})))?;
+    let shard2_head_lost = api.signed(&cli, "GET", &format!("/api/f/{shard2}/status"), None)?.body["pins"]["main"]
+        .as_str()
+        .map(str::to_string);
+    let arm_drop = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": shard2, "op": "drop-session-end", "on": true })))?;
+    anyhow::ensure!(arm_drop.status == 200, "arming drop-session-end: {arm_drop}");
+    let lost_w1_commit = api.signed(
+        &cli,
+        "POST",
+        &format!("/api/f/{shard2}/sessions/commit"),
+        Some(&json!({
+            "expectedHead": shard2_head_lost,
+            "lease": lease_lost,
+            "message": "writer 1 with lost EndSessionCommit",
+            "files": [{ "path": k_fence_lost_path, "base64": b64(br#"{"format":"session-archive/1","origin":"fragment","id":"fence-lost--r102","kind":"chat","messages":[{"role":"user","text":"landed before lost response"}]}"#) }]
+        })),
+    )?;
+    // Reset in-memory committing guard too (as after expiry or restart), verifying the stale pending row remains.
+    let _ = api.unsigned("POST", "/api/test/list", Some(&json!({ "identity": cli_id, "op": "reset-placement-gate" })))?;
+    let place_stale_present = api.signed(&cli, "GET", "/api/sessions/placement", None)?;
+    let lost_move_refused = api.signed(
+        &cli_agent,
+        "POST",
+        &format!("/api/sessions/placement?for={cli_id}"),
+        Some(&json!({
+            "ifVersion": v_lost,
+            "existing": [{ "key": k_fence_lost, "shard": shard3_name, "isNew": true, "bytes": 2048, "chunks": 2, "files": 1, "replaceFrom": shard2 }],
+            "create": []
+        })),
+    )?;
+    let place_after_lost_refusal = api.signed(&cli, "GET", "/api/sessions/placement", None)?;
+    let lost_shard2_file = api.signed(&cli, "GET", &format!("/api/f/{shard2}/file?path={k_fence_lost_path}"), None)?;
+    let lost_shard3_file = api.signed(&cli, "GET", &format!("/api/f/{shard3_name}/file?path={k_fence_lost_path}"), None)?;
+
+    s.ok(
+        "storage-outcome Git-ref CAS fence makes admitted writes and replaceFrom moves mutually exclusive across Principal restart/expiry (paused writer rejected 409 head_moved) and lost EndSessionCommit (replaceFrom refused 409 placement_stale)",
+        race_place_old.status == 200
+            && race_reset_gate.body["clearedCommitting"].as_u64().unwrap_or(0) >= 1
+            && race_move_ok.status == 200
+            && race_w2_commit.status == 200
+            && race_w1_reply.status == 409
+            && race_w1_reply.body["reason"] == "head_moved"
+            && race_shard2_file.status == 404
+            && race_shard3_file.status == 200
+            && lost_place.status == 200
+            && lost_w1_commit.status == 200
+            && place_stale_present.body["placements"].get(k_fence_lost).is_some()
+            && lost_move_refused.status == 409
+            && lost_move_refused.body["reason"] == "placement_stale"
+            && place_after_lost_refusal.body["placements"].get(k_fence_lost).is_none()
+            && lost_shard2_file.status == 200
+            && lost_shard3_file.status == 404,
+        json!({
+            "resetGate": race_reset_gate.body,
+            "raceMove": race_move_ok.body,
+            "raceW2": race_w2_commit.body,
+            "raceW1": race_w1_reply.body,
+            "raceShard2": race_shard2_file.status,
+            "raceShard3": race_shard3_file.status,
+            "lostW1": lost_w1_commit.body,
+            "lostStalePresent": place_stale_present.body["placements"].get(k_fence_lost),
+            "lostMoveRefused": lost_move_refused.body,
+            "lostAfterRefusal": place_after_lost_refusal.body["placements"].get(k_fence_lost),
+            "lostShard2": lost_shard2_file.status,
+            "lostShard3": lost_shard3_file.status,
+        }),
+    );
+
     // ---- Blocking #2 (real Fragment DO): enforce `only_you` atomically across
     // multi-batch commits, index commits, and `?onlyYou=1` search upserts so
     // adding a member, creating an invite, or widening visibility immediately
     // blocks later batches with `403 Forbidden` (`reason: "not_private"`).
-    let v_priv = place_after_confirm.body["version"].as_i64().unwrap_or(-1);
+    let v_priv = place_after_lost_refusal.body["version"].as_i64().unwrap_or(-1);
     let priv_key1 = "fragment-priv-batch1--1111";
     let priv_key2 = "fragment-priv-batch2--2222";
     let priv_path1 = format!("sessions/{priv_key1}.json");
@@ -644,7 +829,7 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         })),
     )?;
     let lease_priv = priv_place.body["lease"].as_str().unwrap_or("").to_string();
-    let shard3_head_b1 = moved_commit.body["commit"].as_str().map(str::to_string);
+    let shard3_head_b1 = race_w2_commit.body["commit"].as_str().map(str::to_string);
     let batch1_ok = api.signed(
         &cli,
         "POST",
@@ -748,6 +933,162 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
             "searchBlocked": search_only_you_blocked.body,
             "inviteBlocked": batch2_invite_blocked.body,
             "linkBlocked": batch2_link_blocked.body,
+        }),
+    );
+
+    // ---- Final Blocking #2 (real editor-held agent + real `fragment` CLI):
+    // Hold `cli_agent` at `Role::Editor` via `PUT /api/identities/{agent}/held`.
+    // 1. `GET /api/f/{shard2}/invites?for={cli_id}` returns `403 Forbidden` (`permit::agent_may_ask`).
+    // 2. `GET /api/sessions/placement?for={cli_id}` returns `200` with live `private`
+    //    booleans (`shard2: true`, shared `shard3_name: false`) and ZERO invite details.
+    // 3. The real `fragment session rollup` CLI binary running as the editor-held
+    //    agent (`FRAGMENT_AS_AGENT` + `FRAGMENT_FOR`) completes roll-up both into
+    //    the owner's existing private shard (`shard2`) and into a newly created
+    //    private shard (`--split-at 1`) with ZERO calls to `/invites`.
+    // 4. Adding a pending invite on `shard2` flips `shard2.private` to `false`
+    //    (still exposing no invite details) and causes atomic `403 not_private`
+    //    rejection on `POST /api/f/{shard2}/sessions/commit?for={cli_id}`.
+    let cli_agent_id = api.identity(&cli_agent)?;
+    let held_set = api.signed(&cli, "PUT", &format!("/api/identities/{cli_agent_id}/held"), Some(&json!({ "held": "editor" })))?;
+    anyhow::ensure!(held_set.status == 200, "holding cli_agent at editor: {held_set}");
+
+    let held_invites_403 = api.signed(&cli_agent, "GET", &format!("/api/f/{shard2}/invites?for={cli_id}"), None)?;
+    let held_place_check = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
+    let shard_private = |body: &Value, name: &str| -> Option<bool> {
+        body["shards"].as_array()?.iter().find(|sh| sh["name"] == name)?.get("private")?.as_bool()
+    };
+    let held_place_has_no_invites = !held_place_check.body.to_string().contains("invites");
+
+    let held_chat1 = s.named(api, &cli, "held-rollup-one")?;
+    let held_chat2 = s.named(api, &cli, "held-rollup-two")?;
+    let mk_hc1 = api.create_with(&cli, json!({ "name": held_chat1, "template": "chat", "title": "Editor Held Rollup 1" }))?;
+    let mk_hc2 = api.create_with(&cli, json!({ "name": held_chat2, "template": "chat", "title": "Editor Held Rollup 2" }))?;
+    anyhow::ensure!(mk_hc1.status == 200 && mk_hc2.status == 200, "creating held-agent chats failed");
+    s.owned(&mk_hc1.body, &cli);
+    s.owned(&mk_hc2.body, &cli);
+    let post_hc1 = api.signed(&cli, "POST", &format!("/api/f/{held_chat1}/channels/chat"), Some(&json!({ "id": "hc1", "body": { "text": "Editor held existing shard sentinel orchid42" } })))?;
+    let post_hc2 = api.signed(&cli, "POST", &format!("/api/f/{held_chat2}/channels/chat"), Some(&json!({ "id": "hc2", "body": { "text": "Editor held fresh shard sentinel sapphire88" } })))?;
+    anyhow::ensure!(post_hc1.status == 200 && post_hc2.status == 200, "posting held-agent chat messages failed");
+
+    // Local NIP-98 egress-style signing proxy so the real compiled `fragment` CLI
+    // runs in agent mode (`FRAGMENT_AS_AGENT` + `FRAGMENT_FOR`) against `wrangler dev`.
+    let proxy_invites = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let proxy_invites_c = std::sync::Arc::clone(&proxy_invites);
+    let proxy_base = api.base.clone();
+    let proxy_secret = cli_agent.secret_hex();
+    let proxy_http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).build()?;
+    let agent_proxy = fragment_fakes::http::Server::start(
+        0,
+        std::sync::Arc::new(move |req: &fragment_fakes::http::Request| {
+            if req.path.ends_with("/invites") {
+                proxy_invites_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let target_url = format!("{proxy_base}{}", req.target);
+            let keys = fragment_nip98::Keys::from_secret_hex(&proxy_secret).expect("valid agent key");
+            let now_s = crate::api::now_ms() / 1000;
+            let auth = keys.header(&req.method, &target_url, &req.body, now_s);
+            let method = reqwest::Method::from_bytes(req.method.as_bytes()).expect("valid method");
+            let mut b = proxy_http.request(method, &target_url).header("authorization", auth);
+            if let Some(ct) = req.header("content-type") {
+                b = b.header("content-type", ct);
+            }
+            if !req.body.is_empty() {
+                b = b.body(req.body.clone());
+            }
+            let resp = b.send().expect("proxy forward to wrangler dev");
+            let status = resp.status().as_u16();
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let body = resp.bytes().expect("proxy read response").to_vec();
+            fragment_fakes::http::Response {
+                status,
+                headers: vec![("content-type".into(), ct)],
+                body,
+                unanswered: false,
+                upgrade: None,
+            }
+        }),
+    )?;
+
+    let agent_home = s.dir("search-across-editor-agent");
+    let run_agent_cli = |args: &[&str]| -> Result<Value> {
+        let mut cmd = s.bare_cli();
+        cmd.args(args)
+            .env("HOME", &agent_home)
+            .env("FRAGMENT_HOST", &agent_proxy.url)
+            .env("FRAGMENT_AS_AGENT", "editor-agent--k3x9")
+            .env("FRAGMENT_FOR", &cli_id)
+            .env_remove("FRAGMENT_OUTPUT");
+        let out = cmd.output().context("run fragment CLI as editor-held agent")?;
+        crate::cli_data(args, &out)
+    };
+
+    // Roll up held_chat1 into existing private shard2 as editor-held agent.
+    let held_r1 = run_agent_cli(&["session", "rollup", "--chat", &held_chat1, "--json"])?;
+    // Roll up held_chat2 with --split-at 1 so editor-held agent creates a brand-new private shard!
+    let held_r2 = run_agent_cli(&["session", "rollup", "--chat", &held_chat2, "--split-at", "1", "--json"])?;
+    let held_new_shard = held_r2["archive"].as_str().unwrap_or("").to_string();
+    if !held_new_shard.is_empty() {
+        s.owned(&json!({ "name": held_new_shard }), &cli);
+    }
+    let held_search1 = api.signed(&cli_agent, "POST", &format!("/api/search?for={cli_id}"), Some(&json!({ "q": "orchid42", "in": [&shard2], "mode": "lexical" })))?;
+    let held_search2 = api.signed(&cli_agent, "POST", &format!("/api/search?for={cli_id}"), Some(&json!({ "q": "sapphire88", "in": [&held_new_shard], "mode": "lexical" })))?;
+
+    // Now add a pending invite on shard2 -> editor-held agent sees `private: false`
+    // without any invite email/details AND atomic commit still rejects `403 not_private`!
+    let secret_invite = "secret-held-invite@example.test";
+    let shard2_inv = api.signed(&cli, "POST", &format!("/api/f/{shard2}/invites"), Some(&json!({ "email": secret_invite, "role": "viewer" })))?;
+    let held_place_after_inv = api.signed(&cli_agent, "GET", &format!("/api/sessions/placement?for={cli_id}"), None)?;
+    let held_inv_leaked = held_place_after_inv.body.to_string().contains(secret_invite);
+    let held_commit_blocked = api.signed(
+        &cli_agent,
+        "POST",
+        &format!("/api/f/{shard2}/sessions/commit?for={cli_id}"),
+        Some(&json!({
+            "message": "editor-held commit to newly invited shard",
+            "files": [{ "path": "index/chat.json", "base64": b64(br#"{"format":"session-archive/1","kind":"chat","sessions":[]}"#) }]
+        })),
+    )?;
+    let _ = api.signed(&cli, "DELETE", &format!("/api/f/{shard2}/invites/{secret_invite}"), None)?;
+
+    s.ok(
+        "real editor-held agent (blocked 403 on GET /invites) completes owner roll-up via live private flag in /api/sessions/placement (both existing and newly created shards, 0 /invites calls, zero invite leakage) while keeping atomic 403 not_private commit check",
+        held_invites_403.status == 403
+            && held_place_check.status == 200
+            && held_place_has_no_invites
+            && shard_private(&held_place_check.body, &shard2) == Some(true)
+            && shard_private(&held_place_check.body, &shard3_name) == Some(false)
+            && held_r1["added"] == 1
+            && held_r1["archive"] == shard2
+            && held_r2["made"] == true
+            && held_r2["added"] == 1
+            && !held_new_shard.is_empty()
+            && held_new_shard != shard2
+            && held_search1.status == 200
+            && from(&held_search1.body).contains(&shard2)
+            && held_search2.status == 200
+            && from(&held_search2.body).contains(&held_new_shard)
+            && proxy_invites.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && shard2_inv.status == 200
+            && held_place_after_inv.status == 200
+            && shard_private(&held_place_after_inv.body, &shard2) == Some(false)
+            && !held_inv_leaked
+            && held_commit_blocked.status == 403
+            && held_commit_blocked.body["reason"] == "not_private",
+        json!({
+            "invites403": held_invites_403.status,
+            "placeBefore": held_place_check.body,
+            "r1": held_r1,
+            "r2": held_r2,
+            "search1": held_search1.body,
+            "search2": held_search2.body,
+            "proxyInvites": proxy_invites.load(std::sync::atomic::Ordering::SeqCst),
+            "placeAfterInv": held_place_after_inv.body,
+            "commitBlocked": held_commit_blocked.body,
         }),
     );
     Ok(())

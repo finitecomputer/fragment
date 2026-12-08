@@ -11,6 +11,7 @@
 //! carries that write's depth, so file triggers count toward the hop budget.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 use base64::Engine as _;
 use fragment_core::codestorage::{self as core_cs, commit_pack, FileChange};
@@ -21,11 +22,24 @@ use serde_json::{json, Value};
 use worker::*;
 
 use crate::error::{CellError, CellResult};
+use crate::fragment::calls::{FenceSessionMove, FenceSessionMoveAnswer, SessionArchivePrivacy};
 use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
 use crate::js;
 
 /// Commits tried against a `main` that keeps moving.
 const WRITE_ATTEMPTS: usize = 5;
+/// CAS fence commits tried on a source shard during `replaceFrom`.
+const FENCE_ATTEMPTS: usize = 8;
+/// Tiny non-conversation file written on `main` when fencing a `replaceFrom`
+/// move off an archive shard, ignored by `session::key_of_path`,
+/// `session::kind_of_index_path`, `media/`, and the Session Archive UI.
+const SESSION_FENCE_PATH: &str = ".rollup-fence.json";
+/// Git null object ID sent as `expected_target_sha` when expecting `main` not
+/// to exist yet so `CodeStorage` still enforces CAS strictly.
+const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+/// Bounded test-hook wait for `hold-session-commit`.
+const TEST_HOLD_SESSION_MAX_MS: u64 = 15_000;
+const TEST_HOLD_SESSION_POLL_MS: u64 = 25;
 /// Write keys (a commit or a push happens once per key) and own commits
 /// are remembered this long; a pending mutation's last try comes well
 /// inside it (channels.rs).
@@ -259,6 +273,107 @@ impl FragmentCell {
         }
     }
 
+    /// Authoritative live `Sharing::only_you()` check for an owned `sessions`
+    /// archive shard (`calls::SessionArchivePrivacy`), exposing only a boolean
+    /// without leaking invite emails, invite counts, or member lists.
+    pub(crate) fn session_archive_privacy(&self, req: SessionArchivePrivacy) -> CellResult<bool> {
+        if self.meta(MetaKey::CreatedAt)?.is_none() {
+            return Ok(false);
+        }
+        if self.kind()? != FragmentKind::Sessions {
+            return Ok(false);
+        }
+        if self.meta(MetaKey::Owner)?.as_deref() != Some(req.owner.as_str()) {
+            return Ok(false);
+        }
+        Ok(self.sharing_counts()?.only_you())
+    }
+
+    /// Fences a `replaceFrom` move off this `sessions` archive shard directly
+    /// in `CodeStorage` (`calls::FenceSessionMove`), establishing strict
+    /// storage-outcome mutual exclusion with any already-admitted
+    /// `session_commit` even if that writer paused past expiry or across a
+    /// `Principal` DO restart, or if its `EndSessionCommit` response was lost.
+    ///
+    /// Runs without acquiring `self.sharing` or `self.plane` (no private
+    /// conversation data is written, and the source shard may already be
+    /// shared or have a stalled commit waiting on `plane`/`CodeStorage`).
+    pub(crate) async fn fence_session_move(&self, req: FenceSessionMove) -> CellResult<FenceSessionMoveAnswer> {
+        if self.meta(MetaKey::CreatedAt)?.is_none()
+            || self.kind()? != FragmentKind::Sessions
+            || self.meta(MetaKey::Owner)?.as_deref() != Some(req.owner.as_str())
+        {
+            return Err(CellError::new(
+                ErrorCode::Conflict,
+                "source session archive shard is no longer owned; reload and retry",
+            )
+            .because(Reason::PlacementStale));
+        }
+        // `session_commit` always completes `repo_ready()` (persisting
+        // `MetaKey::Repo`) BEFORE calling `BeginSessionCommit`. If this shard
+        // has no repo yet, no writer can have been admitted past
+        // `BeginSessionCommit`, and Phase 1 already revoked the old lease in
+        // `Principal` SQLite.
+        let Some(repo) = self.meta(MetaKey::Repo)? else {
+            return Ok(FenceSessionMoveAnswer::Fenced);
+        };
+        let cs = self.cs()?;
+        for _ in 0..FENCE_ATTEMPTS {
+            let head = cs.branch_head(&repo, "main").await?;
+            if let Some(h) = head.as_deref() {
+                let mut present = Vec::new();
+                for key in &req.keys {
+                    if cs.head(&repo, h, &session::session_path(key)).await?.is_some() {
+                        present.push(key.clone());
+                    }
+                }
+                if !present.is_empty() {
+                    return Ok(FenceSessionMoveAnswer::AlreadyPresent { keys: present });
+                }
+            }
+            let nonce = js::random_hex::<16>();
+            let fence_bytes = format!("{{\"fence\":\"{nonce}\"}}\n").into_bytes();
+            let expected = head.as_deref().unwrap_or(ZERO_SHA);
+            let changes = [FileChange::Upsert { path: SESSION_FENCE_PATH, bytes: &fence_bytes }];
+            let pack = commit_pack("main", Some(expected), "session placement move fence", ("fragment", "fragment@fragment.internal"), &changes);
+            match cs.commit(&repo, pack).await? {
+                crate::cs::Packed::Landed(tip) => {
+                    let now = SqlStorageValue::Integer(js::now_ms());
+                    self.exec(
+                        "INSERT OR IGNORE INTO own_commits (sha, depth, at) VALUES (?, ?, ?)",
+                        vec![tip.as_str().into(), SqlStorageValue::Integer(0), now],
+                    )?;
+                    return Ok(FenceSessionMoveAnswer::Fenced);
+                }
+                crate::cs::Packed::Moved | crate::cs::Packed::Unchanged => {
+                    // Another writer moved `main` between our `branch_head`
+                    // read and the fence commit: loop to re-check whether any
+                    // moving `sessions/<key>.json` landed on `main`!
+                    continue;
+                }
+            }
+        }
+        Err(CellError::new(
+            ErrorCode::Conflict,
+            "source session archive main kept moving while fencing placement move; reload and retry",
+        )
+        .because(Reason::PlacementStale))
+    }
+
+    async fn held_session_commit(&self) {
+        if !self.cfg.test_hooks {
+            return;
+        }
+        for _ in 0..TEST_HOLD_SESSION_MAX_MS / TEST_HOLD_SESSION_POLL_MS {
+            if !self.test_hold_session_commit.get().0 {
+                break;
+            }
+            self.test_hold_session_commit.set((true, true));
+            Delay::from(Duration::from_millis(TEST_HOLD_SESSION_POLL_MS)).await;
+        }
+        self.test_hold_session_commit.set((self.test_hold_session_commit.get().0, false));
+    }
+
     /// `POST /api/f/{name}/sessions/commit`: atomically commits a batch of
     /// private Session Archive files (`sessions/<key>.json`, `files/...`,
     /// `index/<kind>.json`) to `main` while enforcing:
@@ -268,9 +383,10 @@ impl FragmentCell {
     ///    member/invite/visibility changes cannot interleave with the write.
     /// 3. Whenever any `sessions/<key>.json` conversation file is written, `lease`
     ///    is verified and locked against the owner's `Principal` DO across the
-    ///    `CodeStorage` commit (`BeginSessionCommit` / `EndSessionCommit`), so a
-    ///    moved or superseded reservation is rejected before touching `CodeStorage`
-    ///    and an in-flight commit blocks concurrent `replaceFrom` moves.
+    ///    `CodeStorage` commit (`BeginSessionCommit` / `EndSessionCommit`), AND
+    ///    `CodeStorage::commit` is strictly CAS-guarded by `cas_head` captured
+    ///    before `BeginSessionCommit`, so a `replaceFrom` move's Git-ref fence
+    ///    atomically rejects any writer paused past expiry or across a DO restart.
     pub(crate) async fn session_commit(&self, caller: &Caller, body: SessionCommitRequest) -> CellResult<Response> {
         self.require(caller, false, Role::Editor)?;
         if self.kind()? != FragmentKind::Sessions {
@@ -363,6 +479,15 @@ impl FragmentCell {
         let _sharing = self.sharing.lock().await;
         self.same_life(life, "while waiting for sharing gate")?;
         self.require_only_you()?;
+        // Capture the exact CAS target BEFORE `BeginSessionCommit` so even a
+        // caller that passed `expectedHead: null` (e.g., before a `SeedsLater`
+        // shard materialized its template commit) is strictly CAS-guarded in
+        // `CodeStorage` against any subsequent `replaceFrom` fence commit.
+        let cs = self.cs()?;
+        let cas_head: String = match body.expected_head.as_deref() {
+            Some(h) => h.to_string(),
+            None => cs.branch_head(&repo, "main").await?.unwrap_or_else(|| ZERO_SHA.to_string()),
+        };
         if !keys.is_empty() {
             crate::principal::ask(
                 &self.env,
@@ -375,19 +500,19 @@ impl FragmentCell {
                 },
             )
             .await?;
+            self.held_session_commit().await;
         }
 
         let outcome: CellResult<(String, bool)> = async {
             self.same_life(life, "while verifying placement lease")?;
             self.require_only_you()?;
             self.stamp_others(&who, asker.as_deref())?;
-            let cs = self.cs()?;
             let (author_name, author_email) = author(&who);
             let changes: Vec<FileChange<'_>> = decoded
                 .iter()
                 .map(|(path, bytes)| FileChange::Upsert { path: path.as_str(), bytes })
                 .collect();
-            let pack = commit_pack("main", body.expected_head.as_deref(), &body.message, (&author_name, &author_email), &changes);
+            let pack = commit_pack("main", Some(&cas_head), &body.message, (&author_name, &author_email), &changes);
             let held = self.plane.lock().await;
             let now = SqlStorageValue::Integer(js::now_ms());
             let landed = match cs.commit(&repo, pack).await? {
@@ -420,18 +545,21 @@ impl FragmentCell {
 
         if !keys.is_empty() {
             let committed = outcome.is_ok();
-            let _ = crate::principal::ask(
-                &self.env,
-                &owner,
-                &crate::principal::calls::EndSessionCommit {
-                    shard,
-                    lease,
-                    keys,
-                    commit_id,
-                    committed,
-                },
-            )
-            .await;
+            let drop_end = self.cfg.test_hooks && committed && self.test_drop_session_end.replace(false);
+            if !drop_end {
+                let _ = crate::principal::ask(
+                    &self.env,
+                    &owner,
+                    &crate::principal::calls::EndSessionCommit {
+                        shard,
+                        lease,
+                        keys,
+                        commit_id,
+                        committed,
+                    },
+                )
+                .await;
+            }
         }
         drop(_sharing);
 

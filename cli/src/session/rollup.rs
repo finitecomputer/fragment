@@ -17,9 +17,9 @@ use anyhow::{Context, Result};
 use fragment_core::chat_rollup::{self, ChatRecord, ShardChoice, ShardState, Speaker, CHUNKS_MAX};
 use fragment_core::session::{self, Entry, Kind, Session};
 use fragment_proto::{
-    limits, Author, ChannelPage, ConfirmedSessionPlacement, ErrorBody, ErrorCode, FragmentKind, FragmentList, FragmentStatus, IdentityKind, InviteList, ListedFragment, MemberList,
+    limits, Author, ChannelPage, ConfirmedSessionPlacement, ErrorBody, ErrorCode, FragmentKind, FragmentList, IdentityKind, MemberList,
     PendingSessionPlacement, Role, SessionCreatePlacement, SessionCreateShard, SessionExistingPlacement, SessionPlacementApplied, SessionPlacementConfirm, SessionPlacementRequest,
-    SessionPlacementState, Visibility,
+    SessionPlacementState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -131,39 +131,18 @@ fn shard_chunks(c: &Client, archive: &str) -> Result<u64> {
     Ok(status.chunks)
 }
 
-/// Verifies authoritatively that `f` is a private ("Only you") Session Archive
-/// owned by the caller (or their owner when acting as an agent).
-/// Returns `Ok(true)` if strictly private, `Ok(false)` if shared, and `Err`
-/// if inspection failed so the caller fails closed instead of treating a
-/// transiently unreachable shard as absent.
-fn is_private_archive_by_name(c: &Client, archive: &str) -> Result<bool> {
-    let status: FragmentStatus = c
-        .call_as(c.get(&format!("/api/f/{archive}/status"))?)
-        .with_context(|| format!("reading status of archive {archive}"))?;
-    if status.visibility != Visibility::Members {
-        return Ok(false);
-    }
-    let members: MemberList = c
-        .call_as(c.get(&format!("/api/f/{archive}/members"))?)
-        .with_context(|| format!("reading members of archive {archive}"))?;
-    let owner_only = members
-        .members
-        .iter()
-        .all(|m| m.principal == status.owner || (m.kind == Some(IdentityKind::Agent) && m.owner.as_deref() == Some(status.owner.as_str())));
-    if !owner_only {
-        return Ok(false);
-    }
-    let invites: InviteList = c
-        .call_as(c.get(&format!("/api/f/{archive}/invites"))?)
-        .with_context(|| format!("reading invites of archive {archive}"))?;
-    Ok(invites.invites.is_empty())
-}
-
-fn is_private_archive(c: &Client, f: &ListedFragment) -> Result<bool> {
-    if f.sharing.is_some() && !f.only_you {
-        return Ok(false);
-    }
-    is_private_archive_by_name(c, &f.name)
+/// Checks authoritatively whether `archive` is an owned, strictly private
+/// ("Only you") Session Archive shard via `GET /api/sessions/placement`, which
+/// computes `Sharing::only_you()` live on the shard's `Fragment` DO without
+/// calling sharing routes (`/invites`) or exposing invite/member details.
+/// Works for both the owner and an editor-held agent acting `for=<owner>`.
+/// Returns `Ok(true)` if strictly private, `Ok(false)` if shared or absent,
+/// and `Err` on transport/server failure so callers fail closed.
+fn is_private_shard(c: &Client, archive: &str) -> Result<bool> {
+    let state: SessionPlacementState = c
+        .call_as(c.get("/api/sessions/placement")?)
+        .with_context(|| format!("checking privacy of archive {archive}"))?;
+    Ok(state.shards.iter().any(|s| s.name == archive && s.private))
 }
 
 struct InspectedShard {
@@ -496,6 +475,11 @@ fn run_with_options(
                 .filter(|s| s.active)
                 .map(|s| s.name.clone())
                 .collect();
+            let placement_shard_privacy: BTreeMap<String, bool> = placement_state
+                .shards
+                .iter()
+                .map(|s| (s.name.clone(), s.private))
+                .collect();
             let pending_placements = placement_state.placements;
             let mut wave_problems = Vec::new();
             let mut wave_shared_reported: BTreeSet<String> = BTreeSet::new();
@@ -538,13 +522,12 @@ fn run_with_options(
             // - Only strictly private (`only_you`) shards can receive writes; archived
             //   private shards accept in-place updates (and already-placed pending keys)
             //   only, never brand-new chats (O18).
-            let mut listed_owned_by_name: BTreeMap<String, ListedFragment> = list
+            let mut owned_shard_names: BTreeSet<String> = list
                 .fragments
                 .iter()
                 .filter(|f| f.kind == FragmentKind::Sessions && (f.role == Role::Owner || f.owned))
-                .map(|f| (f.name.clone(), f.clone()))
+                .map(|f| f.name.clone())
                 .collect();
-            let mut owned_shard_names: BTreeSet<String> = listed_owned_by_name.keys().cloned().collect();
             for s in &placement_state.shards {
                 owned_shard_names.insert(s.name.clone());
             }
@@ -557,10 +540,9 @@ fn run_with_options(
             let mut needs_index_repair: BTreeSet<String> = BTreeSet::new();
 
             for shard_name in owned_shard_names {
-                let row = listed_owned_by_name.remove(&shard_name);
-                let is_priv = match &row {
-                    Some(r) => is_private_archive(c, r)?,
-                    None => is_private_archive_by_name(c, &shard_name)?,
+                let is_priv = match placement_shard_privacy.get(&shard_name) {
+                    Some(&priv_flag) => priv_flag,
+                    None => is_private_shard(c, &shard_name)?,
                 };
                 let inspected = inspect_shard(c, &shard_name)?;
                 for entry in inspected.entries.values() {
@@ -1105,9 +1087,10 @@ fn run_with_options(
                 let shard_chat_count = items.len();
                 let key_to_chat: BTreeMap<String, String> = items.iter().map(|it| (it.key.clone(), it.chat_name.clone())).collect();
                 let all_shard_chats: Vec<String> = items.iter().map(|it| it.chat_name.clone()).collect();
-                // Fast pre-write privacy check; the server also enforces strict
-                // `only_you` atomically across every commit batch in `FragmentCell`.
-                if !is_private_archive_by_name(c, &archive)? {
+                // Fast pre-write privacy check via `/api/sessions/placement`;
+                // the server also enforces strict `only_you` atomically across
+                // every commit batch in `FragmentCell`.
+                if !is_private_shard(c, &archive)? {
                     rejected_shards.insert(archive.clone());
                     handled_chats.extend(all_shard_chats);
                     total_chats_considered += shard_chat_count;
@@ -1198,7 +1181,7 @@ fn run_with_options(
                 let after_bytes: u64 = written.entries.values().map(|e| e.bytes + e.media).sum();
                 // Re-verify privacy right before indexing, and enforce `?onlyYou=1`
                 // atomically on every search upsert as well.
-                if !is_private_archive_by_name(c, &archive)? {
+                if !is_private_shard(c, &archive)? {
                     rejected_shards.insert(archive.clone());
                     wave_problems.push(format!("{archive}: sharing changed before search sync; skipped indexing"));
                     continue;
@@ -1250,7 +1233,7 @@ fn run_with_options(
     if !repair_shards.is_empty() {
         let empty_spool = Spool::new(kinds.clone())?;
         for archive in repair_shards {
-            if !is_private_archive_by_name(c, &archive)? {
+            if !is_private_shard(c, &archive)? {
                 rejected_shards.insert(archive.clone());
                 total_problems.push(format!("{archive}: sharing changed before index repair; skipped"));
                 continue;
@@ -1280,7 +1263,7 @@ fn run_with_options(
     if !existing_to_sync.is_empty() {
         let empty_spool = Spool::new(kinds)?;
         for archive in existing_to_sync {
-            if !is_private_archive_by_name(c, &archive)? {
+            if !is_private_shard(c, &archive)? {
                 total_problems.push(format!("{archive}: sharing changed before search sync; skipped"));
                 continue;
             }
@@ -1377,6 +1360,8 @@ mod tests {
     const OWNER: &str = "npub1owner";
     const AGENT: &str = "agent--a1b2";
 
+    type PauseHook = Arc<dyn Fn(&str, &[String]) + Send + Sync>;
+
     struct HostState {
         cs: Arc<FakeCs>,
         fragments: Vec<Value>,
@@ -1392,13 +1377,28 @@ mod tests {
         placement_posts: Vec<(usize, usize)>,
         in_flight_placement: bool,
         create_delay_ms: u64,
-        /// When set for a shard name, shares that shard right AFTER its N-th
-        /// `GET /api/f/{name}/members` response is built (so the client sees
-        /// owner-only members and then empty invites, racing the pre-check).
-        share_after_members_call: BTreeMap<String, usize>,
-        members_calls: BTreeMap<String, usize>,
+        /// When set for a shard name, shares that shard right AFTER the N-th
+        /// `GET /api/sessions/placement` response is built (so the client sees
+        /// `private: true` right before calling `POST .../sessions/commit`).
+        share_after_placement_get: BTreeMap<String, usize>,
+        placement_get_calls: usize,
+        /// When true, `GET /api/f/{name}/invites` returns 403 Forbidden,
+        /// mirroring `permit::agent_may_ask` for an editor-held agent.
+        held_editor_agent: bool,
+        invites_calls: usize,
+        /// Optional hook invoked right AFTER `BeginSessionCommit` and BEFORE
+        /// `CodeStorage::commit` (outside the `HostState` mutex) so a test can
+        /// pause an admitted writer, expire/reset Principal's in-memory guard,
+        /// and run a concurrent `replaceFrom` move.
+        pause_after_begin_commit: Option<PauseHook>,
+        /// One-shot lever: skips clearing `placements` after `CodeStorage::commit`
+        /// succeeds, simulating a lost `EndSessionCommit` / crash.
+        drop_end_commit_once: bool,
+        fence_seq: u64,
         write_tokens_minted: usize,
         stale_lease_rejections: usize,
+        head_moved_commit_rejections: usize,
+        fence_already_present_rejections: usize,
         not_private_commit_rejections: usize,
     }
 
@@ -1434,10 +1434,17 @@ mod tests {
                 placement_posts: Vec::new(),
                 in_flight_placement: false,
                 create_delay_ms: 0,
-                share_after_members_call: BTreeMap::new(),
-                members_calls: BTreeMap::new(),
+                share_after_placement_get: BTreeMap::new(),
+                placement_get_calls: 0,
+                held_editor_agent: false,
+                invites_calls: 0,
+                pause_after_begin_commit: None,
+                drop_end_commit_once: false,
+                fence_seq: 0,
                 write_tokens_minted: 0,
                 stale_lease_rejections: 0,
+                head_moved_commit_rejections: 0,
+                fence_already_present_rejections: 0,
                 not_private_commit_rejections: 0,
             }));
             let st = Arc::clone(&state);
@@ -1507,9 +1514,34 @@ mod tests {
             }
         }
 
-        fn share_after_members_call(&self, name: &str, call_number: usize) {
+        fn share_after_placement_get(&self, name: &str, call_number: usize) {
             let mut s = self.state.lock().unwrap();
-            s.share_after_members_call.insert(name.to_string(), call_number);
+            s.share_after_placement_get.insert(name.to_string(), call_number);
+        }
+
+        fn reset_principal_gate(&self) {
+            let mut s = self.state.lock().unwrap();
+            s.committing.clear();
+            s.in_flight_placement = false;
+        }
+
+        fn set_held_editor_agent(&self, on: bool) {
+            self.state.lock().unwrap().held_editor_agent = on;
+        }
+
+        fn set_pause_after_begin_commit<F>(&self, hook: F)
+        where
+            F: Fn(&str, &[String]) + Send + Sync + 'static,
+        {
+            self.state.lock().unwrap().pause_after_begin_commit = Some(Arc::new(hook));
+        }
+
+        fn clear_pause_after_begin_commit(&self) {
+            self.state.lock().unwrap().pause_after_begin_commit = None;
+        }
+
+        fn drop_next_end_commit(&self) {
+            self.state.lock().unwrap().drop_end_commit_once = true;
         }
 
         fn set_chat(&self, name: &str, title: &str, preview_at: i64, records: Vec<Value>) {
@@ -1599,20 +1631,24 @@ mod tests {
             return Response::json(200, &json!({ "fragments": fragments }));
         }
         if req.method == "GET" && req.path == "/api/sessions/placement" {
-            let s = state.lock().unwrap();
+            let mut s = state.lock().unwrap();
+            s.placement_get_calls += 1;
+            let call_n = s.placement_get_calls;
             let mut shards: Vec<Value> = s
                 .fragments
                 .iter()
                 .filter(|f| f["kind"] == "sessions" && f["role"] == "owner")
                 .map(|f| {
+                    let name = f["name"].as_str().unwrap_or("");
                     json!({
-                        "name": f["name"],
+                        "name": name,
                         "active": !f["archived"].as_bool().unwrap_or(false),
+                        "private": !s.shared_shards.contains(name),
                     })
                 })
                 .collect();
             shards.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-            return Response::json(
+            let resp = Response::json(
                 200,
                 &json!({
                     "version": s.placement_version,
@@ -1620,6 +1656,24 @@ mod tests {
                     "placements": s.placements,
                 }),
             );
+            // Simulate a shard becoming shared RIGHT AFTER this `GET /api/sessions/placement`
+            // snapshot is built and BEFORE the client's `POST .../sessions/commit`.
+            let to_share: Vec<String> = s
+                .share_after_placement_get
+                .iter()
+                .filter(|&(_, &n)| n == call_n)
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in to_share {
+                s.shared_shards.insert(name.clone());
+                for f in &mut s.fragments {
+                    if f["name"] == name {
+                        f["onlyYou"] = json!(false);
+                        f["sharing"] = json!({ "visibility": "members", "members": 2, "guests": 0 });
+                    }
+                }
+            }
+            return resp;
         }
         if req.method == "POST" && req.path == "/api/sessions/placement" {
             let ask: SessionPlacementRequest = match serde_json::from_slice(&req.body) {
@@ -1642,7 +1696,9 @@ mod tests {
                     &json!({ "error": "invalid_request", "message": format!("placement request must name between 1 and {} conversation keys", limits::SESSION_PLACEMENT_BATCH_MAX) }),
                 );
             }
-            let delay_ms = {
+            let has_moves = ask.existing.iter().any(|e| e.replace_from.is_some())
+                || ask.create.iter().any(|c| c.keys.iter().any(|k| k.replace_from.is_some()));
+            let (delay_ms, cs_url, moves_by_shard) = {
                 let mut s = state.lock().unwrap();
                 if s.in_flight_placement {
                     return Response::json(
@@ -1707,7 +1763,7 @@ mod tests {
                         }
                     }
                 }
-                if ask.create.is_empty() {
+                if ask.create.is_empty() && !has_moves {
                     s.lease_seq += 1;
                     let lease = format!("lease-{}", s.lease_seq);
                     for e in &ask.existing {
@@ -1729,9 +1785,96 @@ mod tests {
                         &json!({ "version": s.placement_version, "lease": lease, "created": [] }),
                     );
                 }
+                // Phase 1: revoke old lease on moving keys before releasing control.
+                let mut moves: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for e in &ask.existing {
+                    if let Some(from) = &e.replace_from {
+                        s.placement_leases.insert(e.key.clone(), String::new());
+                        moves.entry(from.clone()).or_default().push(e.key.clone());
+                    }
+                }
+                for c in &ask.create {
+                    for item in &c.keys {
+                        if let Some(from) = &item.replace_from {
+                            s.placement_leases.insert(item.key.clone(), String::new());
+                            moves.entry(from.clone()).or_default().push(item.key.clone());
+                        }
+                    }
+                }
                 s.in_flight_placement = true;
-                s.create_delay_ms
+                (s.create_delay_ms, s.cs.url.clone(), moves)
             };
+            // Phase 2a: fence every `replaceFrom` source shard directly in CodeStorage!
+            for (from_shard, keys) in moves_by_shard {
+                let mut fenced = false;
+                for _ in 0..8 {
+                    let (head, present, nonce) = {
+                        let mut s = state.lock().unwrap();
+                        let head = s.cs.branch(&from_shard, "main");
+                        let present: Vec<String> = keys
+                            .iter()
+                            .filter(|k| s.cs.file_at(&from_shard, "main", &session::session_path(k)).is_some())
+                            .cloned()
+                            .collect();
+                        s.fence_seq += 1;
+                        (head, present, s.fence_seq)
+                    };
+                    if !present.is_empty() {
+                        let mut s = state.lock().unwrap();
+                        s.fence_already_present_rejections += 1;
+                        for k in &present {
+                            if s.placements.get(k).is_some_and(|p| p.shard == from_shard) {
+                                s.placements.remove(k);
+                                s.placement_leases.remove(k);
+                            }
+                        }
+                        s.placement_version += 1;
+                        s.in_flight_placement = false;
+                        return Response::json(
+                            409,
+                            &json!({
+                                "error": "conflict",
+                                "reason": "placement_stale",
+                                "message": "conversation already committed on source archive shard; reload and retry"
+                            }),
+                        );
+                    }
+                    let fence_bytes = format!("{{\"fence\":\"{nonce}\"}}\n").into_bytes();
+                    let expected = head.as_deref().unwrap_or("0000000000000000000000000000000000000000");
+                    let changes = [fragment_core::codestorage::FileChange::Upsert { path: ".rollup-fence.json", bytes: &fence_bytes }];
+                    let pack = fragment_core::codestorage::commit_pack(
+                        "main",
+                        Some(expected),
+                        "session placement move fence",
+                        ("fragment", "fragment@fragment.internal"),
+                        &changes,
+                    );
+                    let resp = http
+                        .post(format!("{cs_url}/api/repos/{from_shard}/commit-pack"))
+                        .header("content-type", "application/x-ndjson")
+                        .body(pack)
+                        .send()
+                        .expect("fence commit-pack to fake code.storage");
+                    match resp.status().as_u16() {
+                        200 | 201 => {
+                            fenced = true;
+                            break;
+                        }
+                        409 | 412 => continue,
+                        other => {
+                            state.lock().unwrap().in_flight_placement = false;
+                            return Response::json(502, &json!({ "error": "upstream_failed", "message": format!("fence {other}") }));
+                        }
+                    }
+                }
+                if !fenced {
+                    state.lock().unwrap().in_flight_placement = false;
+                    return Response::json(
+                        409,
+                        &json!({ "error": "conflict", "reason": "placement_stale", "message": "source archive main kept moving while fencing" }),
+                    );
+                }
+            }
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
@@ -1842,25 +1985,8 @@ mod tests {
                     );
                 }
                 if req.method == "GET" && tail == "members" {
-                    let mut s = state.lock().unwrap();
-                    let call_n = {
-                        let e = s.members_calls.entry(name.to_string()).or_insert(0);
-                        *e += 1;
-                        *e
-                    };
+                    let s = state.lock().unwrap();
                     let is_shared = s.shared_shards.contains(name);
-                    // Simulate a member being added RIGHT AFTER the members
-                    // response is constructed and BEFORE the subsequent empty
-                    // invites response (Blocker 2 race).
-                    if s.share_after_members_call.get(name).copied() == Some(call_n) {
-                        s.shared_shards.insert(name.to_string());
-                        for f in &mut s.fragments {
-                            if f["name"] == name {
-                                f["onlyYou"] = json!(false);
-                                f["sharing"] = json!({ "visibility": "members", "members": 2, "guests": 0 });
-                            }
-                        }
-                    }
                     let mut members = vec![json!({
                         "principal": OWNER,
                         "role": "owner",
@@ -1882,6 +2008,14 @@ mod tests {
                     return Response::json(200, &json!({ "members": members }));
                 }
                 if req.method == "GET" && tail == "invites" {
+                    let mut s = state.lock().unwrap();
+                    s.invites_calls += 1;
+                    if s.held_editor_agent {
+                        return Response::json(
+                            403,
+                            &json!({ "error": "forbidden", "message": "an agent its owner holds below them shares nothing" }),
+                        );
+                    }
                     return Response::json(200, &json!({ "invites": [] }));
                 }
                 if req.method == "POST" && tail == "sessions/commit" {
@@ -1902,7 +2036,7 @@ mod tests {
                         }
                         decoded.push((f.path.clone(), bytes));
                     }
-                    let cs_url = {
+                    let (cs_url, cas_head, pause_hook) = {
                         let mut s = state.lock().unwrap();
                         if s.shared_shards.contains(name) {
                             s.not_private_commit_rejections += 1;
@@ -1915,6 +2049,11 @@ mod tests {
                                 }),
                             );
                         }
+                        let cas_head = ask
+                            .expected_head
+                            .clone()
+                            .or_else(|| s.cs.branch(name, "main"))
+                            .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_string());
                         if !keys.is_empty() {
                             let lease = ask.lease.as_deref().unwrap_or("");
                             let valid = !lease.is_empty()
@@ -1938,15 +2077,19 @@ mod tests {
                                 s.committing.insert(k.clone());
                             }
                         }
-                        s.cs.url.clone()
+                        let hook = if !keys.is_empty() { s.pause_after_begin_commit.clone() } else { None };
+                        (s.cs.url.clone(), cas_head, hook)
                     };
+                    if let Some(hook) = pause_hook {
+                        hook(name, &keys);
+                    }
                     let changes: Vec<fragment_core::codestorage::FileChange<'_>> = decoded
                         .iter()
                         .map(|(p, b)| fragment_core::codestorage::FileChange::Upsert { path: p.as_str(), bytes: b })
                         .collect();
                     let pack = fragment_core::codestorage::commit_pack(
                         "main",
-                        ask.expected_head.as_deref(),
+                        Some(cas_head.as_str()),
                         &ask.message,
                         (OWNER, "owner@fragment.invalid"),
                         &changes,
@@ -1973,23 +2116,27 @@ mod tests {
                             let head = s.cs.branch(name, "main").unwrap_or_default();
                             (true, Response::json(200, &json!({ "commit": head, "unchanged": true })))
                         }
-                        409 => (
-                            false,
-                            Response::json(
-                                409,
-                                &json!({
-                                    "error": "conflict",
-                                    "reason": "head_moved",
-                                    "message": "archive main moved before this batch committed; rebase and retry"
-                                }),
-                            ),
-                        ),
+                        409 => {
+                            s.head_moved_commit_rejections += 1;
+                            (
+                                false,
+                                Response::json(
+                                    409,
+                                    &json!({
+                                        "error": "conflict",
+                                        "reason": "head_moved",
+                                        "message": "archive main moved before this batch committed; rebase and retry"
+                                    }),
+                                ),
+                            )
+                        }
                         _ => (
                             false,
                             Response::json(502, &json!({ "error": "upstream_failed", "message": format!("code.storage {status}") })),
                         ),
                     };
-                    if answer.0 && !keys.is_empty() {
+                    let drop_end = answer.0 && !keys.is_empty() && std::mem::replace(&mut s.drop_end_commit_once, false);
+                    if answer.0 && !keys.is_empty() && !drop_end {
                         let lease = ask.lease.as_deref().unwrap_or("");
                         let mut cleared = 0usize;
                         for k in &keys {
@@ -3102,14 +3249,15 @@ mod tests {
         assert_eq!(stored.messages.len(), 2, "surviving copy must be writer 2's full 2-message snapshot");
     }
 
-    /// Blocking #2a regression: adding a member right AFTER `GET /members`
-    /// returns and BEFORE `GET /invites` returns (racing `is_private_archive_by_name`)
-    /// must still fail atomically at commit time with ZERO private files landing,
-    /// for BOTH an existing destination shard and a newly created destination shard.
+    /// Blocking #2a regression: adding a member right AFTER `GET /api/sessions/placement`
+    /// returns `private: true` (racing the pre-write privacy check) must still
+    /// fail atomically at commit time with ZERO private files landing, for BOTH
+    /// an existing destination shard and a newly created destination shard.
     #[test]
     fn membership_added_mid_privacy_check_lands_zero_files_on_existing_and_new_shards() {
-        // Case 1: Existing shard gains a member during its pre-write privacy check
-        // (1st `/members` is discovery, 2nd `/members` is the pre-write check).
+        // Case 1: Existing shard gains a member right after its pre-write
+        // `GET /api/sessions/placement` check (1st GET is discovery, 2nd GET is
+        // the pre-write privacy re-check right before `write_private`).
         {
             let host = MockHost::start();
             let shard1 = "sessions--a1b2";
@@ -3121,8 +3269,8 @@ mod tests {
                 1_700_000_000_000,
                 vec![chat_rec(1, 1_700_000_000_000, "person", "Never leak to shared existing shard")],
             );
-            // Share shard1 right after its 2nd GET /members response (before empty GET /invites).
-            host.share_after_members_call(shard1, 2);
+            // Share shard1 right after the 2nd GET /api/sessions/placement (pre-write check).
+            host.share_after_placement_get(shard1, 2);
 
             let key = session::key(chat_rollup::ORIGIN, chat).unwrap();
             let path = session::session_path(&key);
@@ -3149,10 +3297,11 @@ mod tests {
                 "server-side sessions/commit must have enforced only_you after raced pre-check"
             );
             assert_eq!(st.write_tokens_minted, 0);
+            assert_eq!(st.invites_calls, 0, "rollup must never call GET /invites");
         }
 
-        // Case 2: Newly created shard gains a member during its pre-write privacy check
-        // (1st `/members` on the new shard is the pre-write check).
+        // Case 2: Newly created shard gains a member right after its pre-write
+        // `GET /api/sessions/placement` check (2nd GET overall).
         {
             let host = MockHost::start();
             let chat = "secret-new--1002";
@@ -3177,8 +3326,9 @@ mod tests {
                     let shards = host.owned_session_shards();
                     assert_eq!(shards.len(), 1);
                     created_shard = shards[0].clone();
-                    // Race its very first GET /members call (the pre-write check).
-                    host.share_after_members_call(&created_shard, 1);
+                    // Race the very next GET /api/sessions/placement (pre-write check).
+                    let next_get = host.state.lock().unwrap().placement_get_calls + 1;
+                    host.share_after_placement_get(&created_shard, next_get);
                 },
             )
             .expect("rollup finishes cleanly when commit rejects shared new shard");
@@ -3199,6 +3349,7 @@ mod tests {
                 "server-side sessions/commit must reject the newly created shard"
             );
             assert_eq!(st.write_tokens_minted, 0);
+            assert_eq!(st.invites_calls, 0, "rollup must never call GET /invites");
         }
     }
 
@@ -3262,5 +3413,327 @@ mod tests {
             "index commit must NOT run after shard became shared"
         );
         assert!(host.state.lock().unwrap().not_private_commit_rejections >= 1);
+    }
+
+    /// Final Blocking #1a regression: an admitted writer paused *after*
+    /// `BeginSessionCommit` and *before* `CodeStorage::commit` whose in-memory
+    /// Principal guard expires (or whose Principal DO restarts) MUST still be
+    /// mutually exclusive with a `replaceFrom` move through the CodeStorage
+    /// Git-ref CAS fence.
+    ///
+    /// Exact repro:
+    /// 1. Writer 1 reserves `chat -> shard1` and enters `sessions/commit`,
+    ///    passing `BeginSessionCommit`, then pauses BEFORE `CodeStorage::commit`.
+    /// 2. Principal's in-memory `committing` guard expires / Principal restarts
+    ///    (`reset_principal_gate`).
+    /// 3. The chat grows past `shard1`'s remaining capacity; Writer 2 runs
+    ///    end-to-end, moving the reservation off `shard1` via `replaceFrom`
+    ///    (which revokes `shard1`'s lease and advances `shard1`'s `main` ref
+    ///    via `.rollup-fence.json` CAS) onto a fresh shard `S_new` and writing
+    ///    the full 2-message snapshot there.
+    /// 4. Writer 1 resumes its paused `CodeStorage::commit` against `shard1` ->
+    ///    `CodeStorage` atomically rejects it (`409 head_moved`), Writer 1's
+    ///    retry hits `409 placement_stale`, reloads, discovers the chat on
+    ///    `S_new`, and finishes with EXACTLY ONE shard holding the conversation!
+    #[test]
+    fn admitted_writer_paused_after_begin_commit_past_expiry_and_principal_restart_is_fenced_by_storage_cas() {
+        let host = Arc::new(MockHost::start());
+        let shard1 = "sessions--a1b2";
+        let chat = "growing-after-begin--7778";
+        host.add_archive(shard1, "Session Archive", 10);
+
+        let short_records = vec![chat_rec(1, 1_700_000_000_000, "person", "Short opening note")];
+        let short_sess = chat_rollup::chat_to_session(
+            chat,
+            Some("Growing after begin"),
+            &[ChatRecord {
+                seq: 1,
+                at: 1_700_000_000_000,
+                principal: OWNER.into(),
+                author: Some("person".into()),
+                body: json!({ "text": "Short opening note" }),
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let (short_entry, _) = short_sess.filed().unwrap();
+        let room = short_entry.bytes + 256;
+        let dummy_len = b"{}".len() as u64;
+        seed_indexed_sessions(&host.cs, shard1, 1, session::ARCHIVE_MAX_BYTES - room - dummy_len);
+
+        host.set_chat(chat, "Growing after begin", 1_700_000_000_000, short_records);
+
+        let key = session::key(chat_rollup::ORIGIN, chat).unwrap();
+        let path = session::session_path(&key);
+
+        let paused_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r2_result: Arc<Mutex<Option<RolledUp>>> = Arc::new(Mutex::new(None));
+        let host_hook = Arc::clone(&host);
+        let paused_flag = Arc::clone(&paused_once);
+        let r2_slot = Arc::clone(&r2_result);
+        let chat_owned = chat.to_string();
+        host.set_pause_after_begin_commit(move |shard, _keys| {
+            if shard == shard1 && !paused_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // Writer 1 is now ADMITTED past `BeginSessionCommit`, paused
+                // right before `CodeStorage::commit`!
+                // Simulate 60s expiry / Principal DO restart clearing `committing`.
+                host_hook.reset_principal_gate();
+
+                // Grow the chat so it no longer fits `shard1`.
+                let big_text = "y".repeat(4096);
+                host_hook.set_chat(
+                    &chat_owned,
+                    "Growing after begin",
+                    1_700_000_050_000,
+                    vec![
+                        chat_rec(1, 1_700_000_000_000, "person", "Short opening note"),
+                        chat_rec(2, 1_700_000_050_000, "agent", &big_text),
+                    ],
+                );
+                // Run Writer 2 end-to-end while Writer 1 is still paused!
+                let r2 = run(
+                    &host_hook.client(),
+                    0,
+                    vec![chat_owned.clone()],
+                    chat_rollup::CHUNKS_SPLIT_DEFAULT,
+                    false,
+                )
+                .expect("writer 2 fences shard1, moves growing chat to fresh shard, and writes it");
+                *r2_slot.lock().unwrap() = Some(r2);
+            }
+        });
+
+        let r1 = run(&host.client(), 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+            .expect("paused writer 1 recovers cleanly after storage CAS fence");
+        host.clear_pause_after_begin_commit();
+
+        let r2 = r2_result.lock().unwrap().take().expect("writer 2 ran while writer 1 was paused after BeginSessionCommit");
+        assert!(r2.made, "writer 2 must create a fresh shard");
+        assert_eq!(r2.added, 1);
+        assert_ne!(r2.archive, shard1);
+        assert!(r2.problems.is_empty(), "{:?}", r2.problems);
+        assert!(r1.problems.is_empty(), "{:?}", r1.problems);
+        assert_eq!(r1.added, 0, "writer 1 must not add after storage CAS fence rejected it");
+
+        let st = host.state.lock().unwrap();
+        assert!(
+            st.head_moved_commit_rejections >= 1,
+            "writer 1's paused CodeStorage commit must be rejected by Git-ref CAS fence (409 head_moved)"
+        );
+        assert!(
+            st.stale_lease_rejections >= 1,
+            "writer 1's retry after head_moved must be rejected with 409 placement_stale"
+        );
+        assert!(st.placements.is_empty(), "all pending placements cleared");
+        drop(st);
+
+        // Exactly ONE shard holds the conversation: r2.archive, NOT shard1!
+        let shards_holding: Vec<String> = host
+            .owned_session_shards()
+            .into_iter()
+            .filter(|s| host.cs.file_at(s, "main", &path).is_some())
+            .collect();
+        assert_eq!(
+            shards_holding,
+            vec![r2.archive.clone()],
+            "exactly one shard ({}) must hold {path}; shard1 must have zero copies",
+            r2.archive
+        );
+        let stored: Session = serde_json::from_slice(&host.cs.file_at(&r2.archive, "main", &path).unwrap()).unwrap();
+        assert_eq!(stored.messages.len(), 2, "surviving copy must be writer 2's full 2-message snapshot");
+    }
+
+    /// Final Blocking #1b regression (reverse ordering / lost response):
+    /// if Writer 1's `CodeStorage::commit` lands on `shard1` BEFORE Writer 2's
+    /// fence commit, but Writer 1's `EndSessionCommit` is lost (leaving the
+    /// pending row in `Principal`), Writer 2's `replaceFrom` move MUST detect
+    /// `sessions/<key>.json` already present on `shard1`, refuse `replaceFrom`
+    /// (`409 placement_stale`), clear the stale pending row, and NEVER duplicate
+    /// the conversation onto a second shard.
+    #[test]
+    fn replace_from_refused_when_writer_landed_with_lost_end_commit_response() {
+        let host = MockHost::start();
+        let shard1 = "sessions--a1b2";
+        let chat = "lost-end-commit--7779";
+        host.add_archive(shard1, "Session Archive", 10);
+
+        let short_records = vec![chat_rec(1, 1_700_000_000_000, "person", "Landed before lost response")];
+        let short_sess = chat_rollup::chat_to_session(
+            chat,
+            Some("Lost end commit"),
+            &[ChatRecord {
+                seq: 1,
+                at: 1_700_000_000_000,
+                principal: OWNER.into(),
+                author: Some("person".into()),
+                body: json!({ "text": "Landed before lost response" }),
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let (short_entry, _) = short_sess.filed().unwrap();
+        let room = short_entry.bytes + 256;
+        let dummy_len = b"{}".len() as u64;
+        seed_indexed_sessions(&host.cs, shard1, 1, session::ARCHIVE_MAX_BYTES - room - dummy_len);
+
+        host.set_chat(chat, "Lost end commit", 1_700_000_000_000, short_records);
+        let key = session::key(chat_rollup::ORIGIN, chat).unwrap();
+        let path = session::session_path(&key);
+
+        // Writer 1 commits `chat` to `shard1`, but its `EndSessionCommit` is dropped,
+        // and we also simulate Writer 2 having inspected `shard1` *before* Writer 1's
+        // commit landed by running Writer 1 inside Writer 2's `before_commit` hook!
+        let mut fired = false;
+        let r2 = run_with_hook(
+            &host.client(),
+            0,
+            vec![chat.into()],
+            chat_rollup::CHUNKS_SPLIT_DEFAULT,
+            false,
+            &mut || {
+                if !fired {
+                    fired = true;
+                    // Writer 1 lands `chat` on `shard1` with dropped `EndSessionCommit`!
+                    host.drop_next_end_commit();
+                    // Note: confirm_placement would clear the row unless we also simulate
+                    // the client crashing right after commit; seed the stale pending row
+                    // directly after Writer 1 commits to `shard1` (exact crash-before-confirm state).
+                    let r1 = run(&host.client(), 0, vec![chat.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+                        .expect("writer 1 commits to shard1");
+                    assert_eq!(r1.added, 1);
+                    // Simulate lost EndSessionCommit + lost confirm: stale pending row still points to shard1.
+                    {
+                        let mut s = host.state.lock().unwrap();
+                        s.placements.insert(
+                            key.clone(),
+                            PendingSessionPlacement {
+                                shard: shard1.to_string(),
+                                bytes: short_entry.bytes,
+                                chunks: 1,
+                                files: 1,
+                            },
+                        );
+                        s.placement_leases.insert(key.clone(), "lost-lease".to_string());
+                        s.placement_version += 1;
+                    }
+                    // Now grow the chat so Writer 2's retry would want `replaceFrom: shard1` if it hadn't seen the file!
+                    let big_text = "z".repeat(4096);
+                    host.set_chat(
+                        chat,
+                        "Lost end commit",
+                        1_700_000_050_000,
+                        vec![
+                            chat_rec(1, 1_700_000_000_000, "person", "Landed before lost response"),
+                            chat_rec(2, 1_700_000_050_000, "agent", &big_text),
+                        ],
+                    );
+                }
+            },
+        )
+        .expect("writer 2 recovers cleanly");
+
+        // Now explicitly send a direct `POST /api/sessions/placement` with `replaceFrom: shard1`
+        // while the stale pending row is still present -> MUST be refused by the storage fence!
+        let v_now = host.state.lock().unwrap().placement_version;
+        let move_req = SessionPlacementRequest {
+            if_version: v_now,
+            existing: vec![],
+            create: vec![SessionCreateShard {
+                label: "sessions-2".into(),
+                title: "Session Archive 2".into(),
+                keys: vec![SessionCreatePlacement {
+                    key: key.clone(),
+                    bytes: 4096,
+                    chunks: 2,
+                    files: 1,
+                    replace_from: Some(shard1.into()),
+                }],
+            }],
+        };
+        let resp = host.client().post_json("/api/sessions/placement", &move_req).unwrap();
+        assert_eq!(resp.status, 409, "replaceFrom MUST be refused when sessions/<key>.json already landed on shard1");
+        let err: ErrorBody = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(err.reason, Some(fragment_proto::Reason::PlacementStale));
+        let st = host.state.lock().unwrap();
+        assert!(st.fence_already_present_rejections >= 1);
+        assert!(!st.placements.contains_key(&key), "fence refusal must clear the stale pending placement");
+        drop(st);
+
+        // Exactly ONE shard exists and holds the conversation: shard1, NEVER a duplicate!
+        assert!(!r2.made);
+        let shards_holding: Vec<String> = host
+            .owned_session_shards()
+            .into_iter()
+            .filter(|s| host.cs.file_at(s, "main", &path).is_some())
+            .collect();
+        assert_eq!(shards_holding, vec![shard1.to_string()]);
+    }
+
+    /// Final Blocking #2 regression: an agent held at `Role::Editor` acting
+    /// `for=<owner>` cannot call `GET /api/f/{archive}/invites` (`403 Forbidden`),
+    /// yet MUST complete owner roll-up cleanly using `GET /api/sessions/placement`'s
+    /// `private` flag while keeping the atomic server-side `only_you` commit gate.
+    #[test]
+    fn editor_held_agent_completes_owner_rollup_without_calling_invites() {
+        let host = MockHost::start();
+        host.set_held_editor_agent(true);
+
+        let private_shard = "sessions--p001";
+        let shared_shard = "sessions--s002";
+        host.add_archive(private_shard, "Session Archive", 5);
+        host.add_archive(shared_shard, "Shared Archive", 1);
+        host.share_archive(shared_shard);
+
+        let chat1 = "editor-held-one--3001";
+        let chat2 = "editor-held-two--3002";
+        host.set_chat(
+            chat1,
+            "Editor held chat 1",
+            1_700_000_000_000,
+            vec![chat_rec(1, 1_700_000_000_000, "person", "Rolled up by editor-held agent into existing private shard")],
+        );
+        host.set_chat(
+            chat2,
+            "Editor held chat 2",
+            1_700_000_010_000,
+            vec![chat_rec(1, 1_700_000_010_000, "person", "Rolled up by editor-held agent into fresh private shard")],
+        );
+
+        let agent = host.agent_client();
+        // Verify `/invites` really returns 403 for this editor-held agent.
+        let invites_resp = agent.get(&format!("/api/f/{private_shard}/invites")).unwrap();
+        assert_eq!(invites_resp.status, 403, "editor-held agent must be forbidden from GET /invites");
+        host.state.lock().unwrap().invites_calls = 0;
+
+        // 1. Roll up chat1 into the owner's existing private shard (skipping shared_shard cleanly).
+        let r1 = run(&agent, 0, vec![chat1.into()], chat_rollup::CHUNKS_SPLIT_DEFAULT, false)
+            .expect("editor-held agent must complete roll-up to existing private shard");
+        assert!(!r1.made);
+        assert_eq!(r1.archive, private_shard);
+        assert_eq!(r1.added, 1);
+        assert!(
+            r1.problems.iter().any(|p| p.contains(shared_shard) && p.contains("archive is shared")),
+            "expected shared shard skip notice, got {:?}",
+            r1.problems
+        );
+
+        // 2. Roll up chat2 with `--split-at 1` so editor-held agent creates a fresh private shard.
+        let r2 = run(&agent, 0, vec![chat2.into()], 1, false)
+            .expect("editor-held agent must complete roll-up creating a fresh private shard");
+        assert!(r2.made);
+        assert_eq!(r2.added, 1);
+        assert_ne!(r2.archive, private_shard);
+        assert_ne!(r2.archive, shared_shard);
+
+        let key1 = session::key(chat_rollup::ORIGIN, chat1).unwrap();
+        let key2 = session::key(chat_rollup::ORIGIN, chat2).unwrap();
+        assert!(host.cs.file_at(private_shard, "main", &session::session_path(&key1)).is_some());
+        assert!(host.cs.file_at(&r2.archive, "main", &session::session_path(&key2)).is_some());
+        assert!(host.cs.file_at(shared_shard, "main", &session::session_path(&key1)).is_none());
+        assert!(host.cs.file_at(shared_shard, "main", &session::session_path(&key2)).is_none());
+
+        let st = host.state.lock().unwrap();
+        assert_eq!(st.invites_calls, 0, "rollup must make ZERO calls to GET /invites");
+        assert_eq!(st.write_tokens_minted, 0, "private rollup must never mint git:write storage tokens");
     }
 }

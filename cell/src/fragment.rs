@@ -157,6 +157,14 @@ pub struct FragmentCell {
     /// waits where it chooses its card's shot (`on_alarm`), and whether one
     /// is waiting now. In memory, as `test_hold_install`.
     pub(crate) test_hold_card: Cell<(bool, bool)>,
+    /// A test fleet's `hold-session-commit` lever (ops.rs): whether
+    /// `files.rs::session_commit` pauses AFTER `BeginSessionCommit` and
+    /// BEFORE `CodeStorage::commit`, and whether one is waiting now.
+    pub(crate) test_hold_session_commit: Cell<(bool, bool)>,
+    /// A test fleet's `drop-session-end` lever (ops.rs): when true, the next
+    /// `files.rs::session_commit` skips `EndSessionCommit` after `CodeStorage`
+    /// succeeds, simulating a crash or lost response.
+    pub(crate) test_drop_session_end: Cell<bool>,
     /// A launch is under way (`launch_queued`): one at a time, without an
     /// await before its `createBatch`; another finding one leaves its runs
     /// queued for the alarm's next pass.
@@ -202,6 +210,8 @@ impl DurableObject for FragmentCell {
             test_hold_install: Cell::new((false, false)),
             test_hold_launch: Cell::new((false, false)),
             test_hold_card: Cell::new((false, false)),
+            test_hold_session_commit: Cell::new((false, false)),
+            test_drop_session_end: Cell::new(false),
             launching: Cell::new(false),
             dw_noted: RefCell::new(None),
             schema,
@@ -1207,6 +1217,8 @@ impl FragmentCell {
             search::Upsert::PATH => self.app_upsert(decode(body)?).await,
             search::Delete::PATH => self.search_remove(decode(body)?).await,
             search::Query::PATH => self.app_query(decode(body)?).await,
+            calls::SessionArchivePrivacy::PATH => reply::<calls::SessionArchivePrivacy>(self.session_archive_privacy(decode(body)?)),
+            calls::FenceSessionMove::PATH => reply::<calls::FenceSessionMove>(self.fence_session_move(decode(body)?).await),
             SearchStatus::PATH => self.search_state().await,
             _ => Err(CellError::new(ErrorCode::NotFound, format!("no call {path}"))),
         }

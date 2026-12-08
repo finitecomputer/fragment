@@ -533,6 +533,26 @@ impl FragmentCell {
             let (on, waiting) = self.test_hold_launch.get();
             return Ok(json!({ "on": on, "waiting": waiting }));
         }
+        if body["op"] == "hold-session-commit" {
+            // `files.rs::session_commit` pauses while on AFTER
+            // `BeginSessionCommit` and BEFORE `CodeStorage::commit`, so a
+            // test can expire/reset Principal's in-memory committing guard
+            // and race a `replaceFrom` move directly against CodeStorage CAS.
+            if let Some(on) = body["on"].as_bool() {
+                self.test_hold_session_commit.set((on, self.test_hold_session_commit.get().1));
+            }
+            let (on, waiting) = self.test_hold_session_commit.get();
+            return Ok(json!({ "on": on, "waiting": waiting }));
+        }
+        if body["op"] == "drop-session-end" {
+            // One-shot lever: the next `files.rs::session_commit` skips
+            // `EndSessionCommit` after `CodeStorage::commit` succeeds,
+            // simulating a crash or lost response leaving a stale pending row.
+            if let Some(on) = body["on"].as_bool() {
+                self.test_drop_session_end.set(on);
+            }
+            return Ok(json!({ "on": self.test_drop_session_end.get() }));
+        }
         if body["op"] == "hold-install" {
             // a pending install (plane.rs `install_pending`) waits while on,
             // its release's reads and writes to come: set before a create,

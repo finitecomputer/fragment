@@ -3553,18 +3553,24 @@
         "x-fragment-direction": "out"
       },
       "SessionArchiveShard": {
-        "description": "One owned Session Archive (`kind = \"sessions\"`) shard and whether the owner\nconsiders it active (`!archived`) for receiving brand-new rolled-up chats.",
+        "description": "One owned Session Archive (`kind = \"sessions\"`) shard, whether the owner\nconsiders it active (`!archived`) for receiving brand-new rolled-up chats,\nand whether it is currently strictly private (`Sharing::only_you()`).",
         "properties": {
           "active": {
             "type": "boolean"
           },
           "name": {
             "type": "string"
+          },
+          "private": {
+            "default": false,
+            "description": "Whether this shard is strictly private (`Sharing::only_you()`: `members`\nvisibility, no non-owner members, and no unexpired pending invites),\nverified live on the shard's `Fragment` DO without exposing invite or\nmember details.",
+            "type": "boolean"
           }
         },
         "required": [
           "name",
-          "active"
+          "active",
+          "private"
         ],
         "type": "object",
         "x-fragment-direction": "out"
@@ -3865,7 +3871,7 @@
             "type": "object"
           },
           "shards": {
-            "description": "Owned `kind = \"sessions\"` shards and whether each is active (not archived).",
+            "description": "Owned `kind = \"sessions\"` shards with their active (`!archived`) and\nlive `private` (`Sharing::only_you()`) eligibility flags.",
             "items": {
               "$ref": "#/components/schemas/SessionArchiveShard"
             },

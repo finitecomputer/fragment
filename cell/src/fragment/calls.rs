@@ -594,6 +594,46 @@ impl Call for SearchStatus {
     type Answer = worker::Response;
 }
 
+/// Authoritative live privacy check (`Sharing::only_you()`) for an owned
+/// `kind = "sessions"` archive shard, used by `GET /api/sessions/placement`
+/// so editor-held agents can inspect destination eligibility without calling
+/// sharing routes (`/invites`) or seeing invite/member details.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SessionArchivePrivacy {
+    pub owner: String,
+}
+
+impl Call for SessionArchivePrivacy {
+    const PATH: &'static str = "/call/sessions/privacy";
+    type Answer = bool;
+}
+
+/// Fences a `replaceFrom` move off this `sessions` archive shard directly in
+/// `CodeStorage` before a new shard placement is committed:
+/// - If any `sessions/<key>.json` already exists at `main`, refuses the move
+///   (`AlreadyPresent`) so the caller clears stale pending rows and reconciles
+///   in place without duplicating.
+/// - Otherwise commits a tiny fence commit (`.rollup-fence.json`) with CAS on
+///   `main` so any already-admitted `session_commit` paused past expiry or
+///   across a `Principal` DO restart is atomically rejected by `CodeStorage`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FenceSessionMove {
+    pub owner: String,
+    pub keys: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum FenceSessionMoveAnswer {
+    Fenced,
+    AlreadyPresent { keys: Vec<String> },
+}
+
+impl Call for FenceSessionMove {
+    const PATH: &'static str = "/call/sessions/fence-move";
+    type Answer = FenceSessionMoveAnswer;
+}
+
 /// The capabilities' calls: each is one of the app facet's subrequests
 /// (ops.rs `facet_calls_lever`).
 pub(crate) const CAPABILITIES: [&str; 7] =

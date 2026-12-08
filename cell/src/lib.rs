@@ -772,6 +772,23 @@ fn session_placement_owner(principal: &Signed, mutating: bool) -> CellResult<Str
     }
 }
 
+async fn sessions_placement_get(env: &Env, owner: &str) -> CellResult<fragment_proto::SessionPlacementState> {
+    let mut state = principal::ask(env, owner, &principal::calls::GetSessionPlacement {}).await?;
+    let checks = futures_util::future::join_all(state.shards.iter().map(|sh| {
+        let req = fragment::calls::SessionArchivePrivacy { owner: owner.to_string() };
+        async move { fragment::call(env, &sh.name, &req).await }
+    }))
+    .await;
+    for (sh, result) in state.shards.iter_mut().zip(checks) {
+        match result {
+            Ok(is_private) => sh.private = is_private,
+            Err(e) if e.code == ErrorCode::NotFound => sh.private = false,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(state)
+}
+
 async fn sessions_placement_commit(
     env: &Env,
     cfg: &Config,
@@ -861,7 +878,63 @@ async fn sessions_placement_commit(
         principal::calls::ClaimSessionPlacementAnswer::Committed { version, lease } => {
             json_answer(&fragment_proto::SessionPlacementApplied { version, lease, created: vec![] })
         }
-        principal::calls::ClaimSessionPlacementAnswer::CreateReserved => {
+        principal::calls::ClaimSessionPlacementAnswer::Reserved => {
+            // Phase 2a (BEFORE creating any new shards or issuing the new lease):
+            // fence every `replace_from` source shard directly in `CodeStorage`
+            // so any already-admitted writer paused past expiry or across a
+            // `Principal` DO restart is atomically rejected by Git-ref CAS, and
+            // any conversation that ALREADY landed on the source shard (e.g.
+            // lost `EndSessionCommit` response) refuses the move instead of
+            // duplicating onto a second shard.
+            let mut moves_by_shard: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+            for e in &ask.existing {
+                if let Some(from) = &e.replace_from {
+                    moves_by_shard.entry(from.clone()).or_default().push(e.key.clone());
+                }
+            }
+            for c in &ask.create {
+                for item in &c.keys {
+                    if let Some(from) = &item.replace_from {
+                        moves_by_shard.entry(from.clone()).or_default().push(item.key.clone());
+                    }
+                }
+            }
+            for (from_shard, keys) in moves_by_shard {
+                let fenced = fragment::call(
+                    env,
+                    &from_shard,
+                    &fragment::calls::FenceSessionMove { owner: owner.clone(), keys },
+                )
+                .await;
+                match fenced {
+                    Ok(fragment::calls::FenceSessionMoveAnswer::Fenced) => {}
+                    Ok(fragment::calls::FenceSessionMoveAnswer::AlreadyPresent { keys: present }) => {
+                        let materialized = present.into_iter().map(|k| (k, from_shard.clone())).collect();
+                        let _ = principal::ask(
+                            env,
+                            &owner,
+                            &principal::calls::AbortSessionPlacement { token, created: vec![], materialized },
+                        )
+                        .await;
+                        return Err(CellError::new(
+                            ErrorCode::Conflict,
+                            "conversation already committed on source archive shard; reload and retry",
+                        )
+                        .because(fragment_proto::Reason::PlacementStale));
+                    }
+                    Err(err) => {
+                        let _ = principal::ask(
+                            env,
+                            &owner,
+                            &principal::calls::AbortSessionPlacement { token, created: vec![], materialized: vec![] },
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                }
+            }
+
+            // Phase 2b: create any requested new shards.
             let mut created_pairs: Vec<(String, Vec<fragment_proto::SessionCreatePlacement>)> = Vec::with_capacity(ask.create.len());
             let mut created_summary: Vec<fragment_proto::CreatedSessionShard> = Vec::with_capacity(ask.create.len());
             let made: CellResult<()> = async {
@@ -893,7 +966,7 @@ async fn sessions_placement_commit(
                 let _ = principal::ask(
                     env,
                     &owner,
-                    &principal::calls::AbortSessionPlacement { token, created: created_names },
+                    &principal::calls::AbortSessionPlacement { token, created: created_names, materialized: vec![] },
                 )
                 .await;
                 return Err(err);
@@ -1713,7 +1786,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         (Method::Get, ["api", "sessions", "placement"]) => {
             let principal = signer_for(env, &req, &url, &[]).await?;
             let owner = session_placement_owner(&principal, false)?;
-            json_answer(&principal::ask(env, &owner, &principal::calls::GetSessionPlacement {}).await?)
+            json_answer(&sessions_placement_get(env, &owner).await?)
         }
         (Method::Post, ["api", "sessions", "placement"]) => {
             let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
