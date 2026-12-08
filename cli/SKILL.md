@@ -68,7 +68,6 @@ fragment events my-app --tail 30                 # what happened there: believe 
 fragment call my-app add --input '{"text":"hi"}' # one of its operations
 fragment visibility my-app link                  # public | link (anyone with the share link) | members
 fragment members add my-app bea@example.com --role editor   # by email; viewer | editor
-fragment grant add my-chute--a1b2 my-brain--c3d4 ingest   # let an owned private (only_you) app job.invoke one op on a target (full names; owner in person)
 fragment list                                    # your person's fragments
 fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc
 fragment write <name> site/index.html --from index.html     # one text file to main
@@ -130,9 +129,7 @@ shadows.
 - **Triggers**: a cron, a record on a channel, a change to files.
 - **Job steps**: `job.fetch` (a secret `{{NAME}}` in a header is filled
   outside your code, toward the hosts it names: `fragment secret set
-  <name> NAME --to api.example.com`), `job.invoke` (call one granted
-  operation on another fragment from a private `only_you` app),
-  `job.sleep`, `job.files`, `job.push`, and AI,
+  <name> NAME --to api.example.com`), `job.sleep`, `job.files`, `job.push`, and AI,
   which the fragment's owner pays for: `job.ai.text` (text on the
   platform's model tiers, `cheap` or `medium`; with OpenAI's `tools` the
   model asks for calls your job runs, a tool loop with no computer, and

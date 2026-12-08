@@ -1,7 +1,9 @@
 # Brain Chutes + Gardener Skill Evaluation (`brain-finite`)
 
 Targeted behavioral regression evaluation of the update to
-`templates/skills/skills/research/brain-finite/SKILL.md` (and `cli/SKILL.md`)
+`templates/skills/skills/research/brain-finite/SKILL.md` (with `cli/SKILL.md`
+kept unchanged from `t3/fin-1121-brain-ingest` to stay within `hermes-boot`'s
+21,504-byte `PLATFORM_MAX_BYTES` cap — `21,469 / 21,504` bytes)
 teaching Finite agents the **Chutes + a Gardener** automated brain-ingest stack
 across the 6 stacked Draft PRs:
 
@@ -217,7 +219,7 @@ across the 6 stacked Draft PRs:
 ## Real Skill Bugs Caught & Fixed Across Eval + Codex Reviews
 
 1. **Codex R1 review (`gpt-6.2-sol`) against all 6 stack branches:**
-   - Full `<label>--<suffix>` names required by `fragment grant add` and `fragment connection lend` (`cli/SKILL.md`, `brain-finite/SKILL.md`).
+   - Full `<label>--<suffix>` names required by `fragment grant add` and `fragment connection lend` (`brain-finite/SKILL.md`; `cli/SKILL.md` was subsequently restored to `t3/fin-1121-brain-ingest` on the base refresh because `t3/fin-1121-brain-ingest` already sits at `21,469 / 21,504` bytes under `hermes-boot`'s `PLATFORM_MAX_BYTES` cap).
    - `--account <id>` required for multi-account providers (`google`, even with one account connected) and omitted for single-account providers (`slack-user`, `linear`).
    - Exact `fragment email` flags (`disable` takes no `--wiki`, `forwarding disable` takes no `--alias`, `--allow` replaces rather than appends) and attachment limits (`12 MiB` email, `64 KiB` inline text, `8` files / `5 MiB` each / `10 MiB` total binaries).
    - Best-effort Gardener auto-enablement on the granting person's primary agent, preserving explicit `off`, and `--quiet` vs. preserving existing `--digest-chat`.
