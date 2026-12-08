@@ -605,6 +605,13 @@ fn build_info() -> ! {
     }
     std::fs::write(hermes::CHROMIUM, hermes::chromium_script(&full)).unwrap_or_else(|e| fail(&format!("{}: {e}", hermes::CHROMIUM)));
     std::fs::set_permissions(hermes::CHROMIUM, std::fs::Permissions::from_mode(0o755)).unwrap_or_else(|e| fail(&format!("{}: {e}", hermes::CHROMIUM)));
+    // every distro Chromium's headless throwaway profile in /tmp, however started
+    let launcher = std::fs::read_to_string(&full).unwrap_or_else(|e| fail(&format!("{full:?}: {e}")));
+    if !hermes::launcher_sources_hooks(&launcher) {
+        fail(&format!("{full:?} no longer sources /etc/chromium.d: {} would not run", hermes::CHROMIUM_HOOK));
+    }
+    std::fs::write(hermes::CHROMIUM_HOOK, hermes::chromium_hook()).unwrap_or_else(|e| fail(&format!("{}: {e}", hermes::CHROMIUM_HOOK)));
+    std::fs::set_permissions(hermes::CHROMIUM_HOOK, std::fs::Permissions::from_mode(0o644)).unwrap_or_else(|e| fail(&format!("{}: {e}", hermes::CHROMIUM_HOOK)));
     let cli = Command::new(FRAGMENT_CLI).arg("skill").output().unwrap_or_else(|e| fail(&format!("{FRAGMENT_CLI} skill: {e}")));
     if !cli.status.success() {
         fail(&format!("{FRAGMENT_CLI} skill: {}", String::from_utf8_lossy(&cli.stderr)));
@@ -1711,6 +1718,19 @@ async fn boot_main() {
             Ok(lock) => ev!("boot.browser_unlocked", { "profile": profile, "lock": lock }),
             Err(e) => ev!("boot.browser_unlock_failed", { "profile": profile, "error": e }),
         }
+    }
+    // and the throwaway browser profiles the lives before left, which no
+    // save keeps and no hold copies (held.rs, `THROWAWAY`), go too
+    let t = Instant::now();
+    let mut removed = 0;
+    for (dir, gone) in desktop::remove_throwaway(Path::new(held::DATA), &held::THROWAWAY) {
+        match gone {
+            Ok(n) => removed += n,
+            Err(e) => ev!("boot.throwaway_failed", { "dir": dir, "error": e }),
+        }
+    }
+    if removed > 0 {
+        ev!("boot.throwaway_removed", { "profiles": removed, "ms": t.elapsed().as_millis() as u64 });
     }
     // the agents' Python environment, made or mended beside the start
     tokio::task::spawn_blocking(move || python_env(ids));

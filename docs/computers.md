@@ -1612,10 +1612,16 @@ What our Hermes image guarantees beyond the contract:
   online backup, and names exactly those as left out; a database it
   cannot copy (made after the copy, or held locked) is saved hot. Its
   `computer-check` puts the copies back and checks each. It also names
-  the caches a save leaves out (`held::caches`: package managers'
+  what a save leaves out whole, which it never copies nor checks: the
+  throwaway browser profiles (`held::THROWAWAY`: headless Chromium's
+  `scoped_dir*` and Hermes' launcher's own, each one browser's for its
+  life alone), then the caches (`held::caches`: package managers'
   downloads under Hermes' home and each agent's, a browser profile's
-  caches, never a person's own folder) and Claude Code's versions but the
-  one it runs, as many as fit beside its copies.
+  caches, never a person's own folder), then Claude Code's versions but
+  the one it runs, as many as fit beside its copies. Each start removes
+  the throwaway profiles the lives before left (`desktop::remove_throwaway`),
+  and a headless Chromium keeps its own in `/tmp` however it is started
+  (`hermes::CHROMIUM_HOOK`).
 - **What changes under the hold.** Hermes' gateway still writes on its
   own timers while held, each file replaced whole or appended, so a save
   holds a whole version of it; nothing else under `/data` changes (the
