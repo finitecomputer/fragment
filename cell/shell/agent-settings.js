@@ -2,7 +2,6 @@ import { avatar } from "./agent-identity.js";
 import { icon } from "./icons.js";
 import { providerLabel } from "./connections.js";
 
-export const DEFAULT_AGENT_TIER = "cheap";
 // The runtimes a new agent may be made on (Settings' New agent), each as its
 // Runs on names it; one alone, Add asks nothing. Claude Code is left out for now
 // (Paul, 2026-11-03): its install and self-update grew a computer's /data
@@ -293,9 +292,8 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
   const agentJson = (agent, signal) => api("GET", `/api/f/${seg(agent)}/file?path=agent.json`, undefined, undefined, signal);
   const UNREAD_SETTINGS = "Couldn't read this agent's settings, so nothing was changed. Try again.";
   // One write of an agent's agent.json at a time, each on what the one before
-  // wrote: `change` sets its pick on what agent.json holds now (its tier
-  // kept; a Claude agent's has none, the platform's tiers being Hermes'), and
-  // says what changed.
+  // wrote: `change` sets its pick on what agent.json holds now (its route
+  // kept, or none: the deployment's default), and says what changed.
   const agentJsonWrites = new Map();
   function writeAgentJson(agent, change) {
     const written = (agentJsonWrites.get(agent) ?? Promise.resolve()).catch(() => {}).then(async () => {
@@ -303,7 +301,7 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
         if (e.status === 404) return {};
         throw new Error(UNREAD_SETTINGS);
       });
-      const next = now.runtime === "claude" ? { ...now } : { ...now, tier: now.tier ?? DEFAULT_AGENT_TIER };
+      const next = { ...now };
       const message = change(next);
       // (none: as it is already, so nothing written)
       if (message === null) return;
@@ -588,9 +586,9 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     });
     const write = (change) => tenancy.whileLive(box, writeAgentJson(a.fragment, change));
     // the model pick: when there may be a choice, a route the deployment
-    // names (Private, Standard) or a model of a provider the person
-    // connected; whether there is one, with a single route, is the agent's
-    // own tier's to say (once agent.json is read)
+    // lists or a model of a provider the person connected; whether there is
+    // one, with a single route, is the agent's own route's to say (once
+    // agent.json is read)
     const name = nameField(a, said), picture = pictureField(a, said);
     const picks = [picture, name, roleField(a, said), ...homePicker(a, said), ...modelPickers(a, modeled, read, write, said), ...claudePickers(a, read, write, said)];
     const fields = el("div", "agent-fields");
@@ -705,29 +703,33 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
   }
 
   // ---- an agent's model: its agent.json's `model` ({provider, id}), a model
-  // of a provider the person connected, or none: its `tier`'s (`medium`, else
-  // the default: `high` is off, decision 23), as their computer's view names
-  // it (the deployment's `models`). A tier the deployment labels is a route
+  // of a provider the person connected, or none: its route's, the one its
+  // `tier` names of the deployment's routes as their computer's view lists
+  // them (`models.choices`, in the config's order; FIN-1185), else the
+  // view's default (`models.default`). A route the deployment labels is one
   // a person picks (Paul, 2026-10-24: "Private (recommended)", "Standard"):
-  // each labelled tier is offered by its label and its model's id, and
-  // picked, it is the agent's `tier`, its own model gone. None labelled, the
-  // agent's own tier is shown by its name and its model's id, as before.
-  // Vision and voice notes stay on the platform's own models.
-  const TIER = { cheap: "Cheap", medium: "Medium" };
-  const tierOf = (tier) => (tier === "medium" ? "medium" : DEFAULT_AGENT_TIER);
-  const routesOffered = () => {
-    const routes = computer()?.models?.routes;
-    return routes ? ["cheap", "medium"].filter((t) => routes[t]?.label) : [];
+  // each labelled route is offered by its label and its model's id, and
+  // picked, its name is the agent's `tier`, its own model gone. No route's
+  // name means anything here (Paul, 2026-11-17: "we don't want to hardcode
+  // what they all mean"). The agent's own route, unlabelled, is shown by its
+  // name and its model's id; one the view no longer lists is shown as
+  // picked, saying the default it runs on (the agent is not told). Vision
+  // and voice notes stay on the platform's own models.
+  const routes = () => computer()?.models?.choices ?? [];
+  const listed = (name) => routes().find((r) => r.name === name);
+  const routeOf = (tier) => listed(tier) ?? listed(computer()?.models?.default);
+  const routesOffered = () => routes().filter((r) => r.label);
+  const routeName = (tier) => {
+    const r = routeOf(tier);
+    if (!r) return tier ?? "Default";
+    const runs = r.label ? `${r.label} · ${r.id}` : `${r.name} (${r.id})`;
+    return tier && r.name !== tier ? `${tier}: no longer offered, runs on ${runs}` : runs;
   };
-  const tierName = (tier) => {
-    const t = tierOf(tier);
-    const id = computer()?.models?.[t];
-    const label = computer()?.models?.routes?.[t]?.label;
-    if (label) return id ? `${label} · ${id}` : label;
-    return id ? `${TIER[t]} (${id})` : TIER[t];
-  };
+  // the route an agent naming `tier` is shown on: its own, even one the view
+  // no longer lists (`routeName` says what it runs on); none, the default's
+  const shownRoute = (tier) => tier ?? routeOf(tier)?.name;
   // a route's value: no provider's name has a colon (a model's is `provider id`)
-  const routeValue = (tier) => `route:${tierOf(tier)}`;
+  const routeValue = (name) => `route:${name}`;
   const modelValue = (provider, id) => `${provider} ${id}`;
   // BYO keeps the legacy model + reasoning as Fast. Deep is an optional
   // nested choice, ignored by old images; without one it inherits Fast.
@@ -779,15 +781,15 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     named(deep, a.fragment, (t) => `${t}'s Deep model`, "aria-label");
     const fill = (pick, choice, tier, routes) => {
       pick.replaceChildren();
-      if (routes) pick.append(...(offered.length ? offered.map((t) => modelOption(routeValue(t), tierName(t))) : [modelOption("", tierName(tier))]));
+      if (routes) pick.append(...(offered.length ? offered.map((r) => modelOption(routeValue(r.name), routeName(r.name))) : [modelOption("", routeName(tier))]));
       for (const p of modeled) {
         const group = el("optgroup");
         group.label = `${providerLabel(p)} (your account)`;
         for (const m of p.models) group.append(modelOption(modelValue(p.provider, m.id), m.name));
         pick.append(group);
       }
-      const value = choice ? modelValue(choice.provider, choice.id) : routes && offered.length ? routeValue(tier) : "";
-      if (value && ![...pick.options].some((o) => o.value === value)) pick.append(modelOption(value, choice ? choice.id : tierName(tier)));
+      const value = choice ? modelValue(choice.provider, choice.id) : routes && offered.length ? routeValue(shownRoute(tier)) : "";
+      if (value && ![...pick.options].some((o) => o.value === value)) pick.append(modelOption(value, choice ? choice.id : routeName(tier)));
       pick.value = pick.dataset.was = value;
     };
     const show = (j) => {
@@ -822,9 +824,10 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     };
     fast.onchange = () => choose(fast, (next, value) => {
       if (!value || value.startsWith("route:")) {
-        if (value) next.tier = tierOf(value.slice(6));
+        if (value) next.tier = value.slice(6);
         delete next.model;
-        return `its route: ${computer()?.models?.routes?.[next.tier]?.label ?? next.tier}`;
+        const r = routeOf(next.tier);
+        return `its route: ${r?.label ?? r?.name ?? next.tier ?? "the default"}`;
       }
       const [provider, id] = value.split(" ");
       const choice = ownChoice({ provider, id });
