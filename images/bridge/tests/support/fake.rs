@@ -65,6 +65,10 @@ pub struct Frag {
     pub blobs: HashMap<String, (String, Bytes)>,
     pub files: BTreeMap<String, Bytes>,
     pub commits: Vec<Value>,
+    /// Read by anyone signed in, as a public chat is: a non-member's reads
+    /// answer, anything else it asks (a wake subscription among them) is
+    /// refused 403, and its listing names it not.
+    pub public: bool,
 }
 
 struct LiveSock {
@@ -106,6 +110,9 @@ pub struct World {
     /// Each listing of an agent's fragments (`GET /api/fragments`) is
     /// answered this much later: a slow platform.
     pub list_delay_ms: u64,
+    /// Each look at a fragment's channels (`GET …/channels`) is answered
+    /// this much later: a slow platform.
+    pub channels_delay_ms: u64,
     /// `__live` sockets asked for (a bridge before notices).
     pub live_opens: u32,
     /// Every request, as `METHOD path`.
@@ -668,6 +675,7 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                 Method::GET if path.contains("/blobs/") => w.blob_get_delay_ms,
                 Method::GET if path.contains("/channels/") && query(&q, "limit") == [fragment_bridge::limits::RECAP_PAGE_RECORDS.to_string()] => w.recap_page_delay_ms,
                 Method::GET if path == "/api/fragments" => w.list_delay_ms,
+                Method::GET if path.ends_with("/channels") => w.channels_delay_ms,
                 _ => 0,
             }
     };
@@ -954,7 +962,7 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
         }
     }
     let Some(f) = w.fragments.get(&fragment) else { return refuse(StatusCode::NOT_FOUND, "no such fragment") };
-    let Some(role) = World::role_in(f, &me, acting_for.as_deref()) else { return refuse(StatusCode::FORBIDDEN, "not a member") };
+    let Some(role) = World::role_in(f, &me, acting_for.as_deref()).or_else(|| (f.public && method == Method::GET).then(|| "public".to_string())) else { return refuse(StatusCode::FORBIDDEN, "not a member") };
     match (method, &p[3..]) {
         // what a status says of it that the image reads: its title (an
         // agent's name: hermes-boot's Bot Mode identity)

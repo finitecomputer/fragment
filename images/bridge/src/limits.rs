@@ -37,6 +37,14 @@ pub const RUNTIMES_MAX: usize = 4;
 /// `tasks` first, then the newest, this many at a time.
 pub const SWEEP_READS_AT_ONCE: usize = 8;
 
+/// First looks at a channel under way at once, across agents: whether its
+/// fragment has a chat the agent may post in, and its wake subscription
+/// made (a start's every chat, a listing's new ones and those it no longer
+/// names, a join's). Apart from `SWEEP_READS_AT_ONCE`, so that looks at
+/// many fragments (an agent in hundreds of apps, looked at each listing)
+/// never hold up a read of a chat followed.
+pub const LOOKS_AT_ONCE: usize = 4;
+
 /// While the platform refuses the notices socket (a release before it: a
 /// rolled-back cell), every chat followed is read this often instead
 /// (docs/technical-debt-ledger.md).

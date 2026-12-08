@@ -337,6 +337,69 @@ async fn a_chat_its_agent_left_is_found_gone_at_the_next_listing() {
     bridge.stop().await;
 }
 
+/// Goal (FIN-1133 review): a public chat its agent left, read by anyone,
+/// is looked at again at the next listing, never read with the members
+/// from before: no message there starts a turn of the agent's. Method: a
+/// public chat the agent is removed from, its wake subscription gone with
+/// it, then a message mentioning it; listings every 500 ms. A reader that
+/// only read again would feed that message as the agent's to answer.
+#[tokio::test]
+async fn a_public_chat_its_agent_left_starts_no_turn_there() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    fake.chat("talk", &["juniper"]);
+    let grove = fake.chat("grove", &["juniper"]);
+    fake.with(|w| w.fragments.get_mut(&grove).expect("a chat").public = true);
+    let dir = support::dir("notices-left-public");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.list_every = Duration::from_millis(500);
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 3).await;
+    let before = fake.with(|w| {
+        let f = w.fragments.get_mut(&grove).expect("a chat");
+        f.members.retain(|m| m.principal != "npub1juniper");
+        f.subscriptions.clear();
+        listings(w)
+    });
+    fake.say(&grove, &person("paul"), json!({ "text": "@juniper are you still here?" }));
+    fake.until(WAIT, "two listings since", |w| listings(w) >= before + 2).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    fake.with(|w| {
+        let claimed = format!("POST /api/f/{grove}/channels/work");
+        assert!(!w.calls.contains(&claimed), "no turn claimed in a chat it left: {:?}", w.calls.iter().filter(|c| c.contains(&grove)).collect::<Vec<_>>());
+        assert!(replies(w, &grove).is_empty(), "no reply there");
+        // why: looked at again, its wake subscription refused a non-member
+        assert!(w.calls.contains(&format!("POST /api/f/{grove}/subscriptions")), "grove looked at again");
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1133 review): a listing's first looks at many chats hold up
+/// no read of a chat followed: they wait on a pool of their own. Method: an
+/// agent followed in one chat; 120 chats it joins, found at the next
+/// listing, each look at them answered 400 ms late; a message in the chat
+/// followed while they are looked at. Sharing the reads' 8 permits, it
+/// would wait about 6 s behind them.
+#[tokio::test]
+async fn first_looks_at_many_chats_hold_up_no_read() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let talk = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("notices-looks-apart");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.list_every = Duration::from_millis(500);
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 2).await;
+    fake.with(|w| w.channels_delay_ms = 400);
+    let new: Vec<String> = (0..120).map(|i| fake.chat(&format!("n-{i:03}"), &["juniper"])).collect();
+    let looked = |w: &World| new.iter().filter(|c| w.calls.contains(&format!("GET /api/f/{c}/channels"))).count();
+    fake.until(WAIT, "the new chats looked at", |w| looked(w) >= 8).await;
+    let t = Instant::now();
+    fake.say(&talk, &person("paul"), json!({ "text": "hello while it looks" }));
+    fake.until(WAIT, "its reply", |w| replies(w, &talk).len() == 1).await;
+    assert!(t.elapsed() < Duration::from_secs(2), "not held behind the looks: {:?}", t.elapsed());
+    fake.with(|w| assert!(looked(w) < new.len(), "still looking as it answered"));
+    bridge.stop().await;
+}
+
 /// Goal (FIN-1133 review): a fragment with no chat the agent may post in
 /// is looked at again at each listing, so one that gains a chat is
 /// followed: its wake subscription made, its messages answered. Method:

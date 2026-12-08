@@ -66,7 +66,8 @@ owner's skills' `…/files?for=` and `…/file?for=`.
 
 Each agent follows its own `tasks` and the `chat` of every other
 fragment it is in and may post in: a wake subscription made at first
-sight, and the channel read from the engine's cursor. The notices socket
+sight (`LOOKS_AT_ONCE` such looks at a time, apart from reads), and the
+channel read from the engine's cursor. The notices socket
 (docs/computers.md) says which chat has news for which agent, and the
 bridge reads that chat; each time the socket opens (a start, or again
 after a deploy cut it), it reads every chat once, each agent's `tasks`
@@ -74,8 +75,9 @@ first, then the latest, `SWEEP_READS_AT_ONCE` at a time. A `joined` on
 `tasks` names the chat to follow, and makes every view of that chat
 stale before its next record. An agent's fragments are listed at a start
 and every `DISCOVER_EVERY_MS`, one listing at a time: a chat never seen
-is read, and one no longer listed is read once more, where the bridge
-finds its agent gone and lets its turns there go. A fragment with no
+is read, and one no longer listed is looked at again, where the bridge
+finds its agent gone (a public chat still reads, but refuses a
+non-member's subscription) and lets its turns there go. A fragment with no
 chat the agent may post in is looked at again at each listing. Nothing
 caps the chats followed but the listing's own answer: one idle costs a
 subscription and a task that waits. A platform that refuses the socket

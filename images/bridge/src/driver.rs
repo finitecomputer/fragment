@@ -376,7 +376,7 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     tokio::spawn(crate::load::watch(inbox_tx.clone(), Msg::Input, Duration::from_millis(limits::LOAD_SLICE_MS), saving_rx, stop.clone()));
     // what follows the agents' chats: one task, told by one channel (`Router`)
     let (follow_tx, follow_rx) = mpsc::channel::<Follow>(limits::INBOX_MAX);
-    let readers = Readers { api: api.clone(), inbox: inbox_tx.clone(), router: follow_tx.clone(), shared: shared.clone(), stop: stop.clone(), reads: Arc::new(tokio::sync::Semaphore::new(limits::SWEEP_READS_AT_ONCE)) };
+    let readers = Readers { api: api.clone(), inbox: inbox_tx.clone(), router: follow_tx.clone(), shared: shared.clone(), stop: stop.clone(), reads: Arc::new(tokio::sync::Semaphore::new(limits::SWEEP_READS_AT_ONCE)), looks: Arc::new(tokio::sync::Semaphore::new(limits::LOOKS_AT_ONCE)) };
     tokio::spawn(Router::new(readers, cfg.list_every).run(follow_rx));
     // the router never waits on what tells it, so it is full only past a
     // burst no platform sends; what is lost then is found again by the
@@ -780,6 +780,10 @@ struct Readers {
     /// Reads under way at once (`SWEEP_READS_AT_ONCE`), granted in the
     /// order asked: a sweep reads in the order it pokes.
     reads: Arc<tokio::sync::Semaphore>,
+    /// First looks under way at once (`LOOKS_AT_ONCE`): apart from
+    /// `reads`, so a listing's looks at many fragments never hold up a
+    /// read of a chat followed.
+    looks: Arc<tokio::sync::Semaphore>,
 }
 
 /// A channel known, and its reader's slot while one runs.
@@ -790,9 +794,10 @@ struct Known {
     /// When it was last poked (`Router::pokes`): a sweep reads the latest
     /// first.
     poked: u64,
-    /// Changed as an agent of this computer joins its fragment: its
-    /// reader's view is stale from then (`Reader::joined_since`).
-    members: watch::Sender<u64>,
+    /// Changed when the agent's standing in its fragment may have changed:
+    /// an agent of this computer joined it, or the agent's listing no
+    /// longer names it. Its reader looks again (`Reader::look_again`).
+    again: watch::Sender<u64>,
 }
 
 /// The one task that follows the agents' chats (FIN-1133). It
@@ -887,12 +892,12 @@ impl Router {
                     Some(f) => {
                         // its members changed: every view of it read before
                         // is stale, so each of its readers reads its view
-                        // again before its next record, and sees the chat
-                        // again at its next read; none is let go, so no read
-                        // owed is lost (and the new member is followed)
+                        // again before its next record, and looks at the
+                        // chat again at its next read; none is let go, so no
+                        // read owed is lost (and the new member is followed)
                         for (key, known) in &self.known {
                             if key.1 == f {
-                                known.members.send_modify(|n| *n += 1);
+                                known.again.send_modify(|n| *n += 1);
                             }
                         }
                         if followed(&a, &f, records::CHAT) {
@@ -912,10 +917,14 @@ impl Router {
                         (a.fragment.clone(), name, channel.to_string())
                     })
                     .collect();
-                // one known and no longer listed is read once more: its
+                // one known and no longer listed is looked at again: its
                 // reader finds its agent gone from it (the engine lets its
-                // turns there go), and it is forgotten
-                let unlisted: Vec<FollowKey> = self.known.keys().filter(|k| k.0 == a.fragment && k.1 != a.fragment && !listed.contains(*k)).cloned().collect();
+                // turns there go; a public chat still reads, but takes no
+                // wake subscription from a non-member), and it is forgotten
+                let unlisted: Vec<FollowKey> = self.known.iter().filter(|(k, _)| k.0 == a.fragment && k.1 != a.fragment && !listed.contains(*k)).map(|(k, known)| {
+                    known.again.send_modify(|n| *n += 1);
+                    k.clone()
+                }).collect();
                 // one new is read; one known is read at its notices
                 let new: Vec<FollowKey> = listed.into_iter().filter(|k| !self.known.contains_key(k)).collect();
                 for key in new.into_iter().chain(unlisted) {
@@ -941,7 +950,7 @@ impl Router {
     /// already (it reads again once its read ends), or one is started.
     fn poke(&mut self, key: FollowKey) {
         self.pokes += 1;
-        let known = self.known.entry(key.clone()).or_insert_with(|| Known { slot: None, poked: 0, members: watch::channel(0).0 });
+        let known = self.known.entry(key.clone()).or_insert_with(|| Known { slot: None, poked: 0, again: watch::channel(0).0 });
         known.poked = self.pokes;
         if let Some(slot) = &known.slot {
             match slot.try_send(()) {
@@ -953,9 +962,9 @@ impl Router {
         let (slot, pokes) = mpsc::channel(1);
         slot.try_send(()).expect("a new slot is empty");
         known.slot = Some(slot);
-        let members = known.members.subscribe();
+        let again = known.again.subscribe();
         let (_, fragment, channel) = key;
-        tokio::spawn(read_chat(self.cx.clone(), agent, fragment, channel, pokes, members));
+        tokio::spawn(read_chat(self.cx.clone(), agent, fragment, channel, pokes, again));
     }
 
     /// Lists the agent's fragments in a task of its own (a slow listing
@@ -1096,15 +1105,19 @@ struct ViewCache {
     view: ChatView,
     since: i64,
     read_at: Option<Instant>,
+    /// Made stale by a join (`Reader::look_again`): until read again, a
+    /// failed read of it ends the read, which starts again from the cursor,
+    /// so no record is fed with the members from before.
+    told: bool,
 }
 
 impl ViewCache {
     fn new() -> ViewCache {
-        ViewCache { view: ChatView::default(), since: 0, read_at: None }
+        ViewCache { view: ChatView::default(), since: 0, read_at: None, told: false }
     }
 
     /// Read within its life (a join of an agent of this computer to the
-    /// chat makes it stale: `Reader::joined_since`).
+    /// chat makes it stale: `Reader::look_again`).
     fn fresh(&self) -> bool {
         self.read_at.is_some_and(|t| t.elapsed() < Duration::from_millis(limits::VIEW_TTL_MS))
     }
@@ -1148,6 +1161,7 @@ impl ViewCache {
             self.view.names.entry(id).or_insert_with(|| "someone".into());
         }
         self.read_at = Some(Instant::now());
+        self.told = false;
         Ok(())
     }
 }
@@ -1184,16 +1198,15 @@ enum Read {
 /// One channel one agent follows, as its reader holds it between reads.
 struct Reader {
     view: ViewCache,
-    /// Seen as followed, its wake subscription made: once a reader's life,
-    /// and again after a join to its fragment.
+    /// Seen as followed, its wake subscription made (`Reader::look`): once
+    /// a reader's life, and again when told to look again.
     seen: bool,
     /// The last record fed this reader's life: the engine's cursor lags
     /// what its inbox holds, so a read starts past both. Forgotten when a
     /// read ends short, which starts the next from the cursor.
     last: Option<u64>,
-    /// Changed as an agent of this computer joins its fragment
-    /// (`Known::members`).
-    members: watch::Receiver<u64>,
+    /// Told to look again (`Known::again`).
+    again: watch::Receiver<u64>,
 }
 
 /// Reads one channel an agent follows each time the router pokes it (its
@@ -1203,8 +1216,8 @@ struct Reader {
 /// jittered backoff. Ends as the router drops its slot (its agent is no
 /// longer the computer's), the agent leaves the fragment (the engine told),
 /// it has no chat the agent may post in, or the bridge stops.
-async fn read_chat(cx: Readers, agent: Agent, fragment: String, channel: String, mut pokes: mpsc::Receiver<()>, members: watch::Receiver<u64>) {
-    let mut reader = Reader { view: ViewCache::new(), seen: false, last: None, members };
+async fn read_chat(cx: Readers, agent: Agent, fragment: String, channel: String, mut pokes: mpsc::Receiver<()>, again: watch::Receiver<u64>) {
+    let mut reader = Reader { view: ViewCache::new(), seen: false, last: None, again };
     let mut backoff = Backoff::default();
     let mut stop = cx.stop.clone();
     // bounded by its slot, or `stop`: one poke a pass
@@ -1219,12 +1232,20 @@ async fn read_chat(cx: Readers, agent: Agent, fragment: String, channel: String,
             if pokes.is_closed() {
                 return;
             }
-            let read = {
-                let _turn = tokio::select! {
-                    t = cx.reads.acquire() => match t { Ok(t) => t, Err(_) => return },
-                    _ = crate::net::stopped(&mut stop) => return,
-                };
-                reader.read(&cx, &agent, &fragment, &channel).await
+            // a first look (or one again), then the read, each under its own permits
+            reader.look_again();
+            let looked = if reader.seen {
+                None
+            } else {
+                let Some(_look) = permit(&cx.looks, &mut stop).await else { return };
+                reader.look(&cx, &agent, &fragment, &channel).await
+            };
+            let read = match looked {
+                Some(ended) => ended,
+                None => {
+                    let Some(_turn) = permit(&cx.reads, &mut stop).await else { return };
+                    reader.read(&cx, &agent, &fragment, &channel).await
+                }
             };
             match read {
                 Read::Done { more } => {
@@ -1256,44 +1277,55 @@ async fn read_chat(cx: Readers, agent: Agent, fragment: String, channel: String,
     }
 }
 
+/// A permit of `pool`, or None once the bridge stops.
+async fn permit<'a>(pool: &'a tokio::sync::Semaphore, stop: &mut watch::Receiver<bool>) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    tokio::select! {
+        p = pool.acquire() => p.ok(),
+        _ = crate::net::stopped(stop) => None,
+    }
+}
+
 impl Reader {
-    /// Whether an agent of this computer joined its fragment since it last
-    /// looked: its view is stale from then (read again before its next
-    /// record), and its chat seen again at its next read (the joined
-    /// agent's wake subscription made).
-    fn joined_since(&mut self) -> bool {
-        if !self.members.has_changed().unwrap_or(false) {
+    /// Whether it was told to look again since it last looked: its view is
+    /// stale from then (read again before its next record, and a failed
+    /// read of it is read again, never passed over), and its channel looked
+    /// at again before its next read.
+    fn look_again(&mut self) -> bool {
+        if !self.again.has_changed().unwrap_or(false) {
             return false;
         }
-        self.members.mark_unchanged();
+        self.again.mark_unchanged();
         self.view.read_at = None;
+        self.view.told = true;
         self.seen = false;
         true
     }
 
-    async fn read(&mut self, cx: &Readers, agent: &Agent, fragment: &str, channel: &str) -> Read {
-        let tasks = channel == records::TASKS;
-        self.joined_since();
-        if !self.seen {
-            // a chat it may post in (its own `tasks` always is followed)
-            if !tasks {
-                match cx.api.channels(&agent.fragment, fragment).await {
-                    Ok(c) if c.iter().any(|c| c.name == records::CHAT && c.post.is_some()) => {}
-                    Ok(_) => return Read::Passed,
-                    Err(e) if e.gone() => return Read::Ended(Ended::Gone),
-                    Err(e) if e.retryable() => return Read::Ended(Ended::Again(e.to_string())),
-                    Err(e) => {
-                        crate::ev!("follow.unread", { "agent": agent.fragment, "fragment": fragment, "error": e.to_string() });
-                        return Read::Passed;
-                    }
+    /// A first look at its channel: a chat the agent may post in (its own
+    /// `tasks` always is followed), its wake subscription made from now on.
+    /// None: followed, to be read.
+    async fn look(&mut self, cx: &Readers, agent: &Agent, fragment: &str, channel: &str) -> Option<Read> {
+        if channel != records::TASKS {
+            match cx.api.channels(&agent.fragment, fragment).await {
+                Ok(c) if c.iter().any(|c| c.name == records::CHAT && c.post.is_some()) => {}
+                Ok(_) => return Some(Read::Passed),
+                Err(e) if e.gone() => return Some(Read::Ended(Ended::Gone)),
+                Err(e) if e.retryable() => return Some(Read::Ended(Ended::Again(e.to_string()))),
+                Err(e) => {
+                    crate::ev!("follow.unread", { "agent": agent.fragment, "fragment": fragment, "error": e.to_string() });
+                    return Some(Read::Passed);
                 }
             }
-            // a record on it wakes this computer from now on
-            if let Err(e) = ensure_wake(&cx.api, agent, fragment, channel).await {
-                return Read::Ended(ended_by(e));
-            }
-            self.seen = true;
         }
+        if let Err(e) = ensure_wake(&cx.api, agent, fragment, channel).await {
+            return Some(Read::Ended(ended_by(e)));
+        }
+        self.seen = true;
+        None
+    }
+
+    async fn read(&mut self, cx: &Readers, agent: &Agent, fragment: &str, channel: &str) -> Read {
+        let tasks = channel == records::TASKS;
         if !tasks && !self.view.fresh() {
             if let Err(e) = self.view.read(&cx.api, agent, fragment, None).await {
                 return Read::Ended(ended_by(e));
@@ -1310,8 +1342,8 @@ impl Reader {
             for r in page.records {
                 last = last.max(r.seq);
                 self.last = Some(last);
-                // as master's views were: a join seen before each record
-                self.joined_since();
+                // a join seen before each record, as views were before
+                self.look_again();
                 if let Some(ended) = feed(&cx.api, agent, fragment, r, &cx.inbox, &cx.shared, &mut self.view, tasks).await {
                     return Read::Ended(ended);
                 }
@@ -1377,6 +1409,7 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
             match view.read(api, agent, fragment, Some(&record.principal)).await {
                 Ok(()) => {}
                 Err(e) if door && e.retryable() => return Some(Ended::Again(format!("its members did not read for its door (seq {}): {e}", record.seq))),
+                Err(e) if view.told && e.retryable() => return Some(Ended::Again(format!("its members did not read after a join (seq {}): {e}", record.seq))),
                 Err(e) => crate::ev!("view.unread", { "fragment": fragment, "error": e.to_string() }),
             }
         }
