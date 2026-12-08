@@ -64,6 +64,7 @@ Ten are Fragment platform contracts:
 | chat-attachments-finite | A file sent in a Fragment chat as an attachment (`MEDIA:` in a reply), not by email or a path |
 | slides-finite | The slides template: a deck's build, its notes and presenting live |
 | disk-space-finite | Room on a computer's 20 GB disk: caches cleared, big files moved to storage (`fragment offload`) and back |
+| pdf-ocr-finite | 100% private local scanned-PDF OCR via `pymupdf` + on-demand `tesseract-ocr` (`0 MB` in base image, `$0`) |
 | team-rooms | A door's shared rooms (a Slack channel or DM): everyone reads the reply, and the asker may not be the owner (what a room's turn is told: docs/chat-records.md) |
 
 A connection's skill (Linear, Salesforce, Google) is not listed here: the
