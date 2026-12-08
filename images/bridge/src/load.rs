@@ -42,7 +42,8 @@ pub fn net_bytes(dev: &str) -> Option<u64> {
     Some(total)
 }
 
-fn read() -> Option<(u64, u64)> {
+/// This computer's counters: its cgroup's CPU time and its network bytes.
+pub fn counters() -> Option<(u64, u64)> {
     let cpu = cgroup_cpu(&std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").ok()?)?;
     Some((cpu, net_bytes(&std::fs::read_to_string("/proc/net/dev").ok()?)?))
 }
@@ -99,18 +100,21 @@ fn edge(saving: &Path, read: impl FnOnce() -> Option<(u64, u64)>) -> Option<Edge
     Some(Edge { counters, at, since: std::time::Instant::now(), marked })
 }
 
-/// Reads the counters every `every` for the bridge's life, and gives the
-/// engine each slice (`wrap` puts it in `inbox`). A slice a platform save
-/// overlapped says nothing: else a save would hold the computer it saves,
-/// and its end save it again (FIN-1134). One did when the hold (`held`)
-/// was up at any moment of it, or the save's marker (`saving`,
-/// `save_marked`) was believed at either of its edges: the platform writes
+/// Reads the counters (`read`: `counters`) every `every` for the bridge's
+/// life, and gives the engine each slice (`wrap` puts it in `inbox`). A
+/// slice a platform save overlapped says nothing: else a save would hold
+/// the computer it saves, and its end save it again (FIN-1134). One did
+/// when the hold (`held`) was up at any moment of it, or the save's marker
+/// (`saving`, `save_marked`) was believed at either of its edges. Each edge
+/// reads the marker, then the counters, then the hold: the platform writes
 /// the marker with the hold and it stands until the save is over (its
-/// `/data/work` and the disk read after it, the hold let go), so a save
-/// begun in a slice held it, and one under way at either edge of it is
-/// marked there. With no counters to read, it says so once and gives none.
-pub async fn watch<M>(inbox: mpsc::Sender<M>, wrap: fn(Input) -> M, every: Duration, mut held: watch::Receiver<bool>, saving: PathBuf, mut stop: watch::Receiver<bool>) {
-    let mut last = edge(&saving, read);
+/// `/data/work` and the disk read after it, the hold let go), and the guest
+/// is held (`held` up) before a save's first work. So a save begun in a
+/// slice held it by the time its work was read, and one under way at
+/// either edge of it is marked there. With no counters to read, it says so
+/// once and gives none.
+pub async fn watch<M, R: Fn() -> Option<(u64, u64)>>(inbox: mpsc::Sender<M>, wrap: fn(Input) -> M, every: Duration, mut held: watch::Receiver<bool>, saving: PathBuf, read: R, mut stop: watch::Receiver<bool>) {
+    let mut last = edge(&saving, &read);
     crate::ev!("load.counters", { "read": last.is_some() });
     let mut every = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     // bounded by the bridge's life: one read per slice, ended by `stop`
@@ -119,9 +123,10 @@ pub async fn watch<M>(inbox: mpsc::Sender<M>, wrap: fn(Input) -> M, every: Durat
             _ = every.tick() => {}
             _ = crate::net::stopped(&mut stop) => return,
         }
-        // held now, or at any moment since the last look (a change)
+        let Some(now) = edge(&saving, &read) else { continue };
+        // held now, or at any moment since the last look (a change), looked
+        // at after the counters: a save whose work they read held it by then
         let holding = held.has_changed().unwrap_or(false) | *held.borrow_and_update();
-        let Some(now) = edge(&saving, read) else { continue };
         last = Some(now);
         let ms = now.since.duration_since(was.since).as_millis() as u64;
         let saved = holding || was.marked || now.marked;
@@ -231,6 +236,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Goal (Codex's second look at FIN-1176's bridge PR): an edge looks at
+    /// the hold after its counters, so a save's first work, its guest held
+    /// as they were read, says nothing: the guest is held before a save's
+    /// first work (`answer_holds` says so before it answers the hold).
+    #[tokio::test]
+    async fn a_hold_is_looked_at_after_the_counters() {
+        let dir = scratch("held-after");
+        let (tx, mut rx) = mpsc::channel(4);
+        let (held_tx, held_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let reads = std::sync::atomic::AtomicU64::new(0);
+        // the watch's first read, then its first slice's end: the guest held
+        // as it was read, and a save's first gigabyte sent
+        let read = move || {
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 1 {
+                held_tx.send_replace(true);
+            }
+            Some((0, n * 1_000_000_000))
+        };
+        tokio::spawn(watch(tx, |i| i, Duration::from_millis(50), held_rx, dir.join("saving"), read, stop_rx));
+        match rx.recv().await {
+            Some(Input::Slice { over, .. }) => assert_eq!(over, None, "held as its counters were read"),
+            other => panic!("a slice: {other:?}"),
+        }
+        stop_tx.send_replace(true);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Goal (Codex on #1349, FIN-1134): a save's own work says nothing of
     /// the computer's. Valid: this machine's counters, a thread spinning,
     /// give slices over the floor. Invalid: a slice the platform's hold
@@ -253,7 +287,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         let (held_tx, held_rx) = watch::channel(false);
         let (stop_tx, stop_rx) = watch::channel(false);
-        tokio::spawn(watch(tx, |i| i, Duration::from_millis(200), held_rx, marker.clone(), stop_rx));
+        tokio::spawn(watch(tx, |i| i, Duration::from_millis(200), held_rx, marker.clone(), counters, stop_rx));
         let over = |i: Option<Input>| match i {
             Some(Input::Slice { over, .. }) => over,
             other => panic!("a slice: {other:?}"),

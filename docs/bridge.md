@@ -500,7 +500,9 @@ own work. An idle server, an idle runtime and its desktop never do
   its end save it again (FIN-1134). One did when the hold was up at any
   moment of it, or the save's marker (`BRIDGE_SAVING`) was believed at
   its start or its end: the marker is written with the hold and stands
-  until the save is over, so one look at each slice's ends sees it. It
+  until the save is over, and the guest is held before a save's first
+  work, so one look at each slice's ends sees it (the marker, then the
+  counters, then the hold). It
   is believed until the end the platform wrote in it, at most
   `SAVING_AHEAD_MAX_MS` (30 minutes) ahead, its one expiry: a marker the
   platform failed to remove says nothing past it (FIN-1176). Until no
