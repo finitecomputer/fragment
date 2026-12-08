@@ -227,10 +227,11 @@ impl FragmentCell {
                         out.insert(c.hash.clone(), index::held_b64(&held));
                     }
                 }
-                Embedding::Refused { status, text, retry_after_ms } => {
+                Embedding::Refused { status, retry_after_ms, .. } => {
                     let code = if status == 429 { ErrorCode::RateLimited } else { ErrorCode::UpstreamFailed };
-                    // the provider's words are the logs' alone
-                    crate::error::vendor_said("embeddings", "embed", status, &text);
+                    // its status, never the provider's words, which may
+                    // echo what was embedded (FIN-1108)
+                    crate::error::vendor_said("embeddings", "embed", status, "");
                     let refused = CellError::new(code, format!("the embeddings model refused ({status})"));
                     // its rate limit: the writer waits this long, then writes again
                     return Err(match retry_after_ms {
@@ -498,8 +499,9 @@ impl FragmentCell {
         let question = self.cfg.models.embeddings.question(q);
         match embedded(&self.env, &[question], payer, who.agent.as_deref(), Some(&fragment), &self.state, Some(laps)).await? {
             Embedding::Vectors { vectors, .. } => Ok(vectors.into_iter().next().map(|v| rules::vector_b64(&v))),
-            Embedding::Refused { status, text, .. } => {
-                console_warn!("{}", json!({ "event": "search.query-unembedded", "status": status, "why": text }));
+            // its status, never the vendor's words, which may echo the query
+            Embedding::Refused { status, .. } => {
+                console_warn!("{}", json!({ "event": "search.query-unembedded", "status": status }));
                 Ok(None)
             }
         }
@@ -546,7 +548,7 @@ impl FragmentCell {
         match self.search_scope() {
             Ok(scope) => self.search_drain(&scope).await,
             Err(e) => {
-                console_error!("{}", json!({ "event": "search.forget-unsent", "error": e.message }));
+                console_error!("{}", json!({ "event": "search.forget-unsent", "error": e.code }));
                 self.search_forget_later();
             }
         }
@@ -561,7 +563,7 @@ impl FragmentCell {
     fn search_forget_later(&self) {
         let now = crate::js::now_ms();
         if let Err(e) = self.exec("UPDATE search_forget SET next_at = ? WHERE next_at <= ?", vec![SqlStorageValue::Integer(now + FORGET_RETRY_MS), SqlStorageValue::Integer(now)]) {
-            console_error!("{}", json!({ "event": "search.forget-unwritten", "error": e.message }));
+            console_error!("{}", json!({ "event": "search.forget-unwritten", "error": e.code }));
         }
     }
 
@@ -572,7 +574,7 @@ impl FragmentCell {
         let now = SqlStorageValue::Integer(crate::js::now_ms());
         let due: Vec<Forget> = match self.typed("SELECT source FROM search_forget WHERE next_at <= ? ORDER BY next_at LIMIT ?", vec![now, SqlStorageValue::Integer(FORGETS_PER_PASS)]) {
             Ok(d) => d,
-            Err(e) => return console_error!("{}", json!({ "event": "search.forget-unread", "error": e.message })),
+            Err(e) => return console_error!("{}", json!({ "event": "search.forget-unread", "error": e.code })),
         };
         for f in due {
             // held, so a write of it waits; held already, it is a write's,
@@ -581,16 +583,16 @@ impl FragmentCell {
             match self.rows("SELECT 1 FROM search_forget WHERE source = ?", vec![f.source.as_str().into()]) {
                 Ok(rows) if rows.is_empty() => continue,
                 Ok(_) => {}
-                Err(e) => return console_error!("{}", json!({ "event": "search.forget-unread", "error": e.message })),
+                Err(e) => return console_error!("{}", json!({ "event": "search.forget-unread", "error": e.code })),
             }
             match self.search_index::<Deleted>(scope, "delete", &json!({ "source": f.source })).await {
                 Ok(_) => {
                     if let Err(e) = self.exec("DELETE FROM search_forget WHERE source = ?", vec![f.source.as_str().into()]) {
-                        console_error!("{}", json!({ "event": "search.forget-unwritten", "error": e.message }));
+                        console_error!("{}", json!({ "event": "search.forget-unwritten", "error": e.code }));
                     }
                 }
                 Err(e) => {
-                    console_warn!("{}", json!({ "event": "search.forget-failed", "code": e.code, "error": e.message }));
+                    console_warn!("{}", json!({ "event": "search.forget-failed", "code": e.code }));
                     return self.search_forget_later();
                 }
             }

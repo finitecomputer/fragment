@@ -409,6 +409,8 @@ impl RegistryCell {
         self.exec("DELETE FROM connection_fences WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
         self.exec("DELETE FROM connection_account_fences WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
         self.exec("DELETE FROM connection_disconnects WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
+        self.exec("DELETE FROM connection_account_nicknames WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
+        self.exec("DELETE FROM connection_account_defaults WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
         // none may still land (`wipe_settled`): what is left is past
         self.exec("DELETE FROM connection_imports WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
         self.exec("DELETE FROM wipe_revokes WHERE identity = ?", vec![identity.into()])?;

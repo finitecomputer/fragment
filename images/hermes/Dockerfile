@@ -198,12 +198,78 @@ RUN tar -C /usr/local/bin -xzf /tmp/cua-driver.tgz cua-driver && rm /tmp/cua-dri
 # which the computer's egress swaps for the real token on Google's hosts
 # (`downloads`).
 COPY --from=downloads /gws.tgz /tmp/gws.tgz
-RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.tgz \
- && printf '%s\n' '#!/bin/sh' '# gws with the agent'"'"'s Google connection (images/hermes/Dockerfile).' \
-      '[ -n "$GOOGLE_WORKSPACE_CLI_TOKEN" ] || [ -z "$GOOGLE_OAUTH_ACCESS_TOKEN" ] || export GOOGLE_WORKSPACE_CLI_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"' \
-      'exec /opt/gws/gws "$@"' > /usr/local/bin/gws \
- && chmod 0755 /usr/local/bin/gws \
- && /usr/local/bin/gws --version | grep -q '0\.22\.5'
+RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.tgz
+COPY --chmod=0755 <<'EOF' /usr/local/bin/gws
+#!/bin/sh
+# gws with the agent's Google connection (images/hermes/Dockerfile).
+# Set GOOGLE_ACCOUNT=<email|nickname|id> to target a specific account when
+# the agent has several connected Google accounts (`FRAGMENT_CONNECTIONS_FILE`).
+if [ -n "${GOOGLE_ACCOUNT+x}" ]; then
+  if [ -n "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ]; then
+    echo "cannot set both GOOGLE_ACCOUNT and GOOGLE_WORKSPACE_CLI_TOKEN; unset one" >&2
+    exit 2
+  fi
+  token="$(python3 -c '
+import json, os, sys
+sel = os.environ.get("GOOGLE_ACCOUNT", "").strip()
+if not sel:
+    print("GOOGLE_ACCOUNT is set but empty; unset it to use the default account", file=sys.stderr)
+    sys.exit(2)
+ready_path = os.environ.get("FRAGMENT_READY_FILE", "").strip()
+agent_id = os.environ.get("FRAGMENT_AS_AGENT", "").strip()
+if ready_path:
+    try:
+        with open(ready_path, "r", encoding="utf-8") as rf:
+            ready_data = json.load(rf)
+        runtimes = ready_data.get("runtimes")
+        if not isinstance(runtimes, dict) or not agent_id or not runtimes.get(agent_id):
+            raise ValueError("not ready")
+    except Exception:
+        print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: connections catalog is refreshing", file=sys.stderr)
+        sys.exit(2)
+path = os.environ.get("FRAGMENT_CONNECTIONS_FILE", "")
+if not path or not os.path.isfile(path):
+    print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: FRAGMENT_CONNECTIONS_FILE is not available", file=sys.stderr)
+    sys.exit(2)
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: FRAGMENT_CONNECTIONS_FILE is unreadable", file=sys.stderr)
+    sys.exit(2)
+accts = (data.get("providers") or {}).get("google") or []
+low = sel.lower()
+def label(a):
+    n, e, i = a.get("nickname"), a.get("account"), a.get("id")
+    if n and e: return f"{n} ({e})"
+    return n or e or i or "?"
+exact = [a for a in accts if (a.get("id") or "").strip().lower() == low]
+if not exact:
+    exact = [a for a in accts if (a.get("account") or "").strip().lower() == low]
+if not exact:
+    exact = [a for a in accts if (a.get("nickname") or "").strip().lower() == low]
+if len(exact) == 1:
+    p = exact[0].get("placeholder") or ""
+    if not p:
+        print(f"GOOGLE_ACCOUNT={sel!r} has no placeholder", file=sys.stderr)
+        sys.exit(2)
+    print(p)
+elif len(exact) > 1:
+    names = ", ".join(label(a) for a in exact)
+    print(f"GOOGLE_ACCOUNT={sel!r} is ambiguous (matches: {names}); use the email address or account id", file=sys.stderr)
+    sys.exit(2)
+else:
+    avail = ", ".join(label(a) for a in accts) if accts else "none"
+    print(f"GOOGLE_ACCOUNT={sel!r} matched no allowed Google account (available: {avail})", file=sys.stderr)
+    sys.exit(2)
+')" || exit 2
+  export GOOGLE_WORKSPACE_CLI_TOKEN="$token"
+elif [ -z "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ] && [ -n "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]; then
+  export GOOGLE_WORKSPACE_CLI_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"
+fi
+exec /opt/gws/gws "$@"
+EOF
+RUN /usr/local/bin/gws --version | grep -q '0\.22\.5'
 
 # Root for the session (Paul, 2026-10-05: "hermes needs to be able to
 # install binaries (not persisted)"). Hermes stays its unprivileged user, as

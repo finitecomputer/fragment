@@ -33,6 +33,9 @@
   // deploy/example.jsonc's `models` once the key is in its store.
   "ai_gateway": "fragment-dev",
   "default_plan": "seat",
+  // Cloudflare's own record of each request, kept on a preview: hosted runs
+  // are debugged with them (deploy/example.jsonc's `request_logs`).
+  "request_logs": true,
   // The operators (npubs): they grant credit, set plans, release
   // usernames, and wipe a person (docs/api.md, Operators). The hosted e2e's
   // `wipe` section wipes the people it signs in as the operator whose key

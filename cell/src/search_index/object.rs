@@ -155,7 +155,7 @@ impl DurableObject for SearchIndexCell {
         let parts = self.parts();
         let folded = parts.exec("INSERT INTO chunk_words (chunk_words) VALUES ('optimize')", vec![]).and_then(|()| parts.exec("DELETE FROM meta WHERE key = 'removed'", vec![]));
         if let Err(e) = folded {
-            console_error!("{}", json!({ "event": "search.fold-failed", "error": e.message }));
+            console_error!("{}", json!({ "event": "search.fold-failed", "error": e.code }));
             let at = js::now_ms() + FOLD_AFTER_MS;
             self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(at as f64)))).await?;
         }

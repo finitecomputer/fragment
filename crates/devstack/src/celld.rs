@@ -174,9 +174,9 @@ impl Engine {
     /// chance to, and the engine keeps a VM until it is told. Only this
     /// project's node's containers are touched (`container_prefix`): the
     /// engine serves every stack and person on the machine. So is celld's
-    /// image builder when the celld that started it is gone (`orphan_builder`):
-    /// a run killed while its node built images left it holding the
-    /// engine's memory.
+    /// image builder when the celld that started it is gone
+    /// (`remove_orphan_builder`). Dev and the e2e's, whose computers are
+    /// disposable; a box keeps its own (crates/box `run`).
     pub fn remove(&self, project: &Path) -> Result<u32> {
         let Engine::Krun(socket) = self else { return Ok(0) };
         let prefix = container_prefix(&dev_node(project)?);
@@ -190,6 +190,40 @@ impl Engine {
             anyhow::ensure!(status == 200 || status == 404, "the krun engine's destroy of {name}: {status} {}", String::from_utf8_lossy(&body));
             removed += 1;
         }
+        Ok(removed + self.remove_orphan_builder()?)
+    }
+
+    /// The containers a `celld dev` node on `project` runs on the krun
+    /// engine, each as the engine lists it (its `name`, `image`, `labels`,
+    /// `startedAtMs`): the e2e's look at a computer's container.
+    pub fn containers_of(&self, project: &Path) -> Result<Vec<serde_json::Value>> {
+        let Engine::Krun(socket) = self else { return Ok(vec![]) };
+        let prefix = container_prefix(&dev_node(project)?);
+        let (status, body) = engine_call(socket, "GET", "/v1/containers")?;
+        anyhow::ensure!(status == 200, "the krun engine's containers: {status} {}", String::from_utf8_lossy(&body));
+        let listed: serde_json::Value = serde_json::from_slice(&body).context("the krun engine's containers are JSON")?;
+        Ok(listed.as_array().into_iter().flatten().filter(|c| c["name"].as_str().is_some_and(|n| n.starts_with(&prefix))).cloned().collect())
+    }
+
+    /// Starts a container by `name`, one of the node on `project`'s, on the
+    /// krun engine as celld starts one (`POST /v1/containers/<name>/start`,
+    /// `launch` its body): the e2e's stand-in for one a crash of the node
+    /// left running in a computer's name.
+    pub fn start_named(&self, project: &Path, name: &str, launch: &serde_json::Value) -> Result<()> {
+        let Engine::Krun(socket) = self else { bail!("no krun engine to start {name} on") };
+        anyhow::ensure!(name.starts_with(&container_prefix(&dev_node(project)?)), "{name} is no container of the node on {}", project.display());
+        let (status, body) = engine_call_with(socket, "POST", &format!("/v1/containers/{name}/start?wait=ready"), &serde_json::to_vec(launch)?)?;
+        anyhow::ensure!((200..300).contains(&status), "the krun engine's start of {name}: {status} {}", String::from_utf8_lossy(&body));
+        Ok(())
+    }
+
+    /// Destroys celld's image builder on the krun engine when the celld
+    /// that started it is gone (`orphan_builder`), and answers how many (0
+    /// or 1): a run killed while its node built images left it holding the
+    /// engine's memory. It touches nothing else.
+    pub fn remove_orphan_builder(&self) -> Result<u32> {
+        let Engine::Krun(socket) = self else { return Ok(0) };
+        let mut removed = 0;
         // On the builder's lock: a session holding it runs, and reaps a
         // builder left before it itself; one that starts after this waits.
         if let Some(_turn) = builder_turn(socket)? {
@@ -295,11 +329,16 @@ const ENGINE_ANSWER_BYTES_MAX: u64 = 1 << 20;
 /// One call to the krun engine's API on its unix socket (a body-less
 /// request; a POST sends `{}`), within 30 s: its status and body.
 fn engine_call(socket: &Path, method: &str, path: &str) -> Result<(u16, Vec<u8>)> {
+    engine_call_with(socket, method, path, if method == "POST" { b"{}" } else { b"" })
+}
+
+/// One call to the krun engine's API on its unix socket with `body` (JSON),
+/// within 30 s: its status and body.
+fn engine_call_with(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
     use std::io::{Read as _, Write as _};
     let mut c = std::os::unix::net::UnixStream::connect(socket).with_context(|| format!("connect {}", socket.display()))?;
     c.set_read_timeout(Some(Duration::from_secs(30)))?;
     c.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let body: &[u8] = if method == "POST" { b"{}" } else { b"" };
     write!(c, "{method} {path} HTTP/1.1\r\nhost: engine\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len())?;
     c.write_all(body)?;
     let mut answer = vec![];

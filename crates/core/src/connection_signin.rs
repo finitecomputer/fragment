@@ -66,6 +66,30 @@ pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE iss
 pub const DISCONNECTED_AT: &str = "SELECT \
     (SELECT MAX(at) FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account = ?4) AS account_at, \
     (SELECT CASE WHEN COUNT(*) >= 64 THEN MIN(at) ELSE NULL END FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3) AS trimmed_before";
+/// Whether a person disconnected an account at a provider: (issuer,
+/// subject, provider, account).
+pub const DISCONNECTED: &str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Owner-chosen nickname for one of their connected accounts at a provider:
+/// (issuer, subject, provider, account, nickname, updated_at).
+pub const SET_ACCOUNT_NICKNAME: &str = "INSERT INTO connection_account_nicknames (issuer, subject, provider, account, nickname, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET nickname = excluded.nickname, updated_at = excluded.updated_at";
+/// Keeps at most 64 newest nicknames per (issuer, subject, provider).
+pub const TRIM_ACCOUNT_NICKNAMES: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account NOT IN (SELECT account FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY updated_at DESC LIMIT 64)";
+/// Removes one account's nickname: (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_NICKNAME: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Removes all nicknames at a provider (whole-provider disconnect): (issuer, subject, provider).
+pub const DELETE_PROVIDER_NICKNAMES: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ?";
+/// Reads a user's account nicknames: (issuer, subject) → (provider, account, nickname).
+pub const ACCOUNT_NICKNAMES: &str = "SELECT provider, account, nickname FROM connection_account_nicknames WHERE issuer = ? AND subject = ?";
+/// Owner-chosen default account for a multi-account provider:
+/// (issuer, subject, provider, account, updated_at).
+pub const SET_ACCOUNT_DEFAULT: &str = "INSERT INTO connection_account_defaults (issuer, subject, provider, account, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider) DO UPDATE SET account = excluded.account, updated_at = excluded.updated_at";
+/// Clears a provider's default when it matches a disconnected/cleared account:
+/// (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_DEFAULT: &str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Clears a provider's default whole: (issuer, subject, provider).
+pub const DELETE_PROVIDER_DEFAULT: &str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ?";
+/// Reads a user's chosen default accounts: (issuer, subject) → (provider, account).
+pub const ACCOUNT_DEFAULTS: &str = "SELECT provider, account FROM connection_account_defaults WHERE issuer = ? AND subject = ?";
 /// An import sent to Pipes (FIN-588), written in the turn it is sent,
 /// before it goes: (issuer, subject, until) → its id. `until` is
 /// `IMPORT_HELD_MS` from now, past which it may no longer land. Pipes'

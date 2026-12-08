@@ -21,6 +21,7 @@ mod checkout;
 mod box_connections;
 mod computers;
 mod disks;
+pub(crate) mod dns;
 mod control;
 mod credentials;
 mod connections;
@@ -216,13 +217,14 @@ const LANES: &[Lane] = &[
     moves::move_ui,
     moves::move_comp,
     restart::restart,
+    dns::dns,
 ];
 
 /// The suite split for CI (`--shard k/n`): each shard runs on a runner of
 /// its own, with its own build and node, the sections it lists in the
 /// lanes' order. Every section is in exactly one shard (a test below), so
-/// the shards together run what one whole run does. `hermes` runs only by
-/// name, and `agent-smoke`, `agent-ask`, `agent-app`, `agent-restart` and `checkout` only
+/// the shards together run what one whole run does. `hermes` and
+/// `computer-dns` run only by name, and `agent-smoke`, `agent-ask`, `agent-app`, `agent-restart` and `checkout` only
 /// on a preview, so their shard reports each as the whole run does: one
 /// skip.
 ///
@@ -241,7 +243,7 @@ const LANES: &[Lane] = &[
 /// fragment's deploy (after `effects`) up to it, so its first cron minute
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
-    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench"],
+    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
     &["shell-ui", "export", "computer-room", "computer-damage", "faces", "disks", "box-connections"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",

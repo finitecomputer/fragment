@@ -277,7 +277,7 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
     match crate::mail::send(env, cfg, &mail).await {
         Ok(_) => true,
         Err(e) => {
-            console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.message }));
+            console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.code }));
             false
         }
     }
@@ -291,6 +291,6 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
 #[cfg(feature = "computer")]
 pub(crate) async fn computer_made(env: &Env, person: &str) -> CellResult<()> {
     ask_registry(env, &SyncSeat { person: person.to_string() }).await.inspect_err(|e| {
-        console_error!("{}", serde_json::json!({ "seat-sync": person, "failed": e.message }));
+        console_error!("{}", serde_json::json!({ "seat-sync": person, "failed": e.code }));
     })
 }

@@ -288,8 +288,9 @@ impl Facet {
     /// (`failed`), or one the platform code caught and answered (a job's).
     pub fn stop_at_limit(&self, message: &str) {
         if facet::at_limit(message) {
-            if let Err(e) = call(&self.facets, "abort", &[self.name.as_str().into(), js_sys::Error::new(message).into()]) {
-                worker::console_error!("{}", serde_json::json!({ "event": "app.facet-unstopped", "error": js_message(&e) }));
+            // the runtime's words, never (FIN-1108)
+            if call(&self.facets, "abort", &[self.name.as_str().into(), js_sys::Error::new(message).into()]).is_err() {
+                worker::console_error!("{}", serde_json::json!({ "event": "app.facet-unstopped" }));
             }
         }
     }

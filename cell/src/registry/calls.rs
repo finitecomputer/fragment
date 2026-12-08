@@ -781,12 +781,16 @@ pub(crate) struct ConnectionFences {
     pub subject: String,
 }
 
-/// The providers fenced whole, and each account fenced alone, at most
-/// `connection_signin::ACCOUNT_FENCES_MAX` a provider.
+/// The providers fenced whole, each account fenced alone, and owner-chosen
+/// account preferences (nicknames and per-provider defaults).
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct FencedProviders {
     pub providers: Vec<String>,
     pub accounts: Vec<FencedAccount>,
+    #[serde(default)]
+    pub nicknames: Vec<AccountNickname>,
+    #[serde(default)]
+    pub defaults: Vec<ProviderDefault>,
 }
 
 /// One account a disconnect fenced: its provider, and its identifier.
@@ -794,6 +798,52 @@ pub(crate) struct FencedProviders {
 pub(crate) struct FencedAccount {
     pub provider: String,
     pub identifier: String,
+}
+
+/// An owner-chosen nickname for one of their connected accounts.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct AccountNickname {
+    pub provider: String,
+    pub account: String,
+    pub nickname: String,
+}
+
+/// An owner-chosen default account id for a multi-account provider.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ProviderDefault {
+    pub provider: String,
+    pub account: String,
+}
+
+/// How an account's nickname changes on `SetConnectionAccountPref`.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", content = "value", rename_all = "snake_case")]
+pub(crate) enum NicknameOp {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// `POST /connection/account-pref`: set or clear an owner-chosen nickname
+/// and/or default account for one of their connected accounts at `provider`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SetConnectionAccountPref {
+    pub issuer: String,
+    pub subject: String,
+    pub provider: String,
+    pub account: String,
+    pub nickname: NicknameOp,
+    pub default: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OkAnswer {
+    pub ok: bool,
+}
+
+impl Call for SetConnectionAccountPref {
+    const PATH: &'static str = "/connection/account-pref";
+    type Answer = OkAnswer;
 }
 
 impl Call for ConnectionFences {

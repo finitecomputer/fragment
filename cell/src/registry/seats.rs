@@ -556,7 +556,7 @@ impl RegistryCell {
                 Ok(true)
             }
             Err(e) => {
-                console_error!("{}", json!({ "quantity-sync": r.org, "tries": r.tries + 1, "failed": e.message }));
+                console_error!("{}", json!({ "quantity-sync": r.org, "tries": r.tries + 1, "failed": e.code }));
                 let wait = SYNC_RETRY_MS.saturating_mul(1 << r.tries.clamp(0, 6));
                 self.exec(
                     "UPDATE quantity_syncs SET tries = tries + 1, due = ? WHERE org = ? AND since = ?",
@@ -768,7 +768,7 @@ impl RegistryCell {
                 }
                 Err(e) => {
                     left = true;
-                    console_error!("{}", json!({ "stripe-cancel": r.subscription, "org": r.org, "tries": r.tries + 1, "failed": e.message }));
+                    console_error!("{}", json!({ "stripe-cancel": r.subscription, "org": r.org, "tries": r.tries + 1, "failed": e.code }));
                     let wait = SYNC_RETRY_MS.saturating_mul(1 << r.tries.clamp(0, 6));
                     self.exec(
                         "UPDATE stripe_cancels SET tries = tries + 1, due = ? WHERE subscription = ? AND since = ?",
