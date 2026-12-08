@@ -3449,3 +3449,34 @@ async fn a_busy_turn_ending_mid_discovery_gives_its_place_back_at_once() {
     fake.until(WAIT, "the cap kept, tasks followed", |w| w.live_sockets() == 2 && w.live_on("juniper--k3x9") == 1 && w.live_on(&first) == 1).await;
     bridge.stop().await;
 }
+
+/// Goal (FIN-1133, a review's case): a busy turn that ends while a join's
+/// listing is in flight gives its place to the joined chat at once, with
+/// the waiting chat and `tasks` still followed and the cap kept.
+#[tokio::test]
+async fn a_turn_ending_during_a_joins_listing_admits_the_joined_chat_at_once() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let running_chat = fake.chat("a-running", &["juniper"]);
+    let waiting_chat = fake.chat("b-waiting", &["juniper"]);
+    let dir = support::dir("turn-ends-during-join-listing");
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.follows_max = 3;
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 3).await;
+    let running_turn = turn_of("juniper", &running_chat, seq(&fake.say(&running_chat, &person("paul"), json!({ "text": "steer-me please" }))));
+    fake.until(WAIT, "the running turn", |w| w.drafts.iter().any(|d| d.2 == running_turn && d.3.as_deref() == Some("waiting to be steered…"))).await;
+    fake.say(&waiting_chat, &person("paul"), json!({ "text": "approve this" }));
+    fake.until(WAIT, "the open card", |w| !w.bodies(&waiting_chat, "work", "turn.prompt").is_empty()).await;
+
+    // the join's listing answers late; the running turn stops while it is in flight
+    fake.with(|w| w.fragments_list_delay_ms = 1500);
+    let joined = fake.chat("zz-joined", &[]);
+    fake.join(&joined, "juniper");
+    fake.say(&joined, &person("paul"), json!({ "text": "hello joined" }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fake.say(&running_chat, &person("paul"), json!({ "kind": "stop", "turn": running_turn }));
+    fake.until(WAIT, "the running turn stopped", |w| ends_of(w, &running_chat, &running_turn).iter().any(|e| e["outcome"] == "stopped")).await;
+    fake.until(WAIT, "the joined chat answered", |w| replies(w, &joined).len() == 1).await;
+    fake.until(WAIT, "tasks, the waiting chat and the joined chat followed, the cap kept", |w| w.live_sockets() == 3 && w.live_on("juniper--k3x9") == 1 && w.live_on(&waiting_chat) == 1 && w.live_on(&joined) == 1).await;
+    bridge.stop().await;
+}

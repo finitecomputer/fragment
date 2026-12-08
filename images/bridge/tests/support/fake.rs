@@ -155,6 +155,9 @@ pub struct World {
     /// Each read of the channel list of a fragment named here (a
     /// discovery's) is answered this much later: a long discovery.
     pub channels_list_delay_of: BTreeMap<String, u64>,
+    /// Each listing of fragments (`GET /api/fragments`, a discovery's) is
+    /// answered this much later.
+    pub fragments_list_delay_ms: u64,
     /// Every call is answered at least this much later: the platform's
     /// hop from a computer, which the fake on this host otherwise hides.
     pub hop_ms: u64,
@@ -631,6 +634,7 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                 Method::POST if path.ends_with("/channels/work") => w.work_post_delay_ms,
                 Method::POST if path.ends_with("/channels/chat") => w.chat_post_delay_ms,
                 Method::GET if path.ends_with("/__people") => w.people_delay_ms,
+                Method::GET if path == "/api/fragments" => w.fragments_list_delay_ms,
                 Method::GET if path.ends_with("/channels") => w.channels_list_delay_of.iter().find(|(f, _)| path == format!("/api/f/{f}/channels")).map_or(0, |(_, ms)| *ms),
                 Method::GET if path.contains("/blobs/") => w.blob_get_delay_ms,
                 Method::GET if path.contains("/channels/") && query(&q, "limit") == [fragment_bridge::limits::RECAP_PAGE_RECORDS.to_string()] => w.recap_page_delay_ms,
