@@ -1027,6 +1027,16 @@ impl ComputerCell {
     /// One fact about its saves, applied to them as stored. `f` is not
     /// async, so nothing runs between the read and the write: a handler
     /// beside this one applies its own fact before or after, never between.
+    /// A read of its disk, kept when newer than the one kept (`measured`);
+    /// its guest reads it then (a disk filling is told to its agents).
+    fn disk_measured(&self, d: fragment_core::computer::ComputerDisk) -> CellResult<bool> {
+        let kept = self.update_saves(|s| s.measured(d))?;
+        if kept {
+            self.view_changed();
+        }
+        Ok(kept)
+    }
+
     fn update_saves<T>(&self, f: impl FnOnce(&mut Saves) -> T) -> CellResult<T> {
         let mut saves = self.saves()?;
         let out = f(&mut saves);
@@ -2584,7 +2594,7 @@ impl ComputerCell {
             Err(e) => (String::new(), Value::Null, Some(format!("{:?}", e.code))),
         };
         let disk = if on_disk { fragment_core::computer::disk_of_df_on_disk(&out, at, generation) } else if sizes { disk_of_sizes(&out, at, generation) } else { disk_of_df(&out, at, generation) };
-        let kept = disk.map(|d| self.update_saves(|s| s.measured(d)));
+        let kept = disk.map(|d| self.disk_measured(d));
         // what takes its disk, its owner's Storage: a cache of its own (paths
         // of a person's files: kept, never logged)
         if let Some(found) = sizes.then(|| fragment_core::computer::sizes_of(&out, at)).flatten() {
@@ -2622,7 +2632,7 @@ impl ComputerCell {
             Err(e) => (String::new(), Value::Null, Some(format!("{:?}", e.code))),
         };
         let disk = fragment_core::computer::disk_of_df_on_disk(&out, at, generation);
-        match disk.map(|d| (d, self.update_saves(|s| s.measured(d)))) {
+        match disk.map(|d| (d, self.disk_measured(d))) {
             Some((d, Ok(_))) => {
                 let room = self.saves().ok().and_then(|s| s.disk()).map(|k| fragment_core::computer::room(&k));
                 console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "disk": { "total": d.total, "free": d.free, "data": d.data, "room": room }, "generation": generation }))
@@ -4070,10 +4080,18 @@ impl ComputerCell {
                 if self.lifecycle()?.always_on() != b.on {
                     self.drive(Event::AlwaysOn { on: b.on }).await?;
                     // its owner's open pages read it again (Settings' SimpleX
-                    // says what always on means for it)
+                    // says what always on means for it), and its guest (its
+                    // SimpleX runs only while it is)
                     self.tell_owner().await;
+                    self.view_changed();
                 }
                 reply::<calls::AlwaysOn>(self.view().await)
+            }
+            calls::ViewChanged::PATH => {
+                decode::<calls::ViewChanged>(&body)?;
+                self.must(MetaKey::Id)?;
+                self.view_changed();
+                reply::<calls::ViewChanged>(Ok(calls::Done {}))
             }
             // an operator's pin (orgs.rs); its owner's is `PUT …/image`
             // the operators' SimpleX move of one of its agents (admin.rs
@@ -4102,9 +4120,15 @@ impl ComputerCell {
                 self.must(MetaKey::Id)?;
                 // the owner just read their connections: believed as fresh
                 if let Some(states) = b.connections {
+                    let accounts = b.accounts.unwrap_or_default();
+                    // its guest reads its agents' connections again when they changed
+                    let changed = self.states.borrow().as_ref().is_none_or(|(held, _)| *held != states) || *self.accounts.borrow() != accounts;
                     *self.states.borrow_mut() = Some((states, self.now() + STATES_TTL_MS));
-                    *self.accounts.borrow_mut() = b.accounts.unwrap_or_default();
+                    *self.accounts.borrow_mut() = accounts;
                     self.states_told.set(self.states_told.get() + 1);
+                    if changed {
+                        self.view_changed();
+                    }
                 }
                 // the own keys it kept before the move go to the Vault first;
                 // those still owed are its owner's set ones too (the router
@@ -4428,6 +4452,7 @@ impl ComputerCell {
                     "INSERT INTO agents (fragment, identity, owner, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (fragment) DO UPDATE SET identity = excluded.identity",
                     vec![(*fragment).into(), identity.into(), who.as_str().into(), self.now().into()],
                 )?;
+                self.view_changed();
                 let view = self.view().await?;
                 // it comes in where its person is (decision 64), once both the
                 // fragment and the computer hold it, so its computer hears each
@@ -4473,8 +4498,9 @@ impl ComputerCell {
                 let set = self.grants_of(fragment, &identity, Some((&who, json!({ "connections": connections })))).await?;
                 assert_eq!(set.connections, connections, "its fragment holds the providers as its owner named them");
                 // its owner's other pages read it again (the agent's page:
-                // which model it runs)
+                // which model it runs), and its guest
                 self.tell_owner().await;
+                self.view_changed();
                 json_response(&self.view().await?)
             }
             (Method::Put, ["agents", fragment, "accounts", provider]) => {
@@ -4532,8 +4558,9 @@ impl ComputerCell {
                 let set = self.grants_of(fragment, &identity, Some((&who, change))).await?;
                 assert_eq!(set.account(provider), account.as_deref(), "its fragment holds the account as its owner picked it");
                 assert_eq!(set.account_set(provider), accounts.as_deref(), "its fragment holds the account set as its owner narrowed it");
-                // its owner's other pages read it again
+                // its owner's other pages read it again, and its guest
                 self.tell_owner().await;
+                self.view_changed();
                 json_response(&self.view().await?)
             }
             (Method::Post, ["ports", port, "ticket"]) => {
@@ -4683,6 +4710,7 @@ impl ComputerCell {
         if !gone.is_empty() {
             // a row still owed has no one to take it now
             self.forget_owed(fragment)?;
+            self.view_changed();
         }
         let view = self.view().await?;
         if !gone.is_empty() {
@@ -5068,14 +5096,31 @@ impl ComputerCell {
     /// the wake's failure: the guest reads every chat as it opens its
     /// socket again.
     fn send_notice(&self, frame: &str) {
-        let open = self.state.get_websockets_with_tag("notices");
-        if open.is_empty() {
+        if self.state.get_websockets_with_tag("notices").is_empty() {
             return;
         }
         let Some(agent) = crate::json_text::<Value>(frame).ok().and_then(|v| v["agent"].as_str().map(str::to_string)) else { return };
         // bounded: at most AGENTS_MAX rows
         let Ok(rows) = self.rows("SELECT identity FROM agents", vec![]) else { return };
         if !rows.iter().any(|r| r["identity"].as_str().is_some_and(|i| fragment_core::npub::display(i) == agent)) {
+            return;
+        }
+        self.to_guest(frame);
+    }
+
+    /// What its guest reads of it (`GET /api/computer`) changed: its guest
+    /// is told to read it again (`{"type":"computer"}`), as it reads it at
+    /// no other time but its start and each opening of its notices socket.
+    /// One not sent is passed over: a guest that missed it opens its socket
+    /// again, and reads its view then.
+    fn view_changed(&self) {
+        self.to_guest(r#"{"type":"computer"}"#);
+    }
+
+    /// `frame` sent on each notices socket of the running start.
+    fn to_guest(&self, frame: &str) {
+        let open = self.state.get_websockets_with_tag("notices");
+        if open.is_empty() {
             return;
         }
         let Ok(life) = self.lifecycle() else { return };
@@ -5100,9 +5145,12 @@ impl ComputerCell {
 
     fn set_simplex_moves(&self, moves: &serde_json::Map<String, Value>) -> CellResult<()> {
         match moves.is_empty() {
-            true => self.exec("DELETE FROM meta WHERE key = ?", vec![MetaKey::SimplexMoves.key().into()]),
-            false => self.set_meta(MetaKey::SimplexMoves, &Value::Object(moves.clone()).to_string()),
+            true => self.exec("DELETE FROM meta WHERE key = ?", vec![MetaKey::SimplexMoves.key().into()])?,
+            false => self.set_meta(MetaKey::SimplexMoves, &Value::Object(moves.clone()).to_string())?,
         }
+        // its guest's view names the agents whose SimpleX moved
+        self.view_changed();
+        Ok(())
     }
 
     /// A call to its bridge's SimpleX routes (images/bridge simplex/http.rs,

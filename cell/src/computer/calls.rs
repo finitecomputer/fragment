@@ -191,6 +191,17 @@ impl Call for Worked {
     type Answer = Done;
 }
 
+/// What its guest reads of it changed where it is not kept (an agent's
+/// `agent.json`, its owner's Vault): its guest is told to read its view
+/// again (`ComputerCell::view_changed`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ViewChanged {}
+
+impl Call for ViewChanged {
+    const PATH: &'static str = "/computer/view-changed";
+    type Answer = Done;
+}
+
 /// Its owner's seat, as the registry pushes it (registry/orgs.rs).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

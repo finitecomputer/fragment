@@ -40,7 +40,10 @@ Their shapes are docs/api.md's; `api.rs` has one method per route. Each
 acts as one of the computer's agents (`x-fragment-agent`), but the
 computer's own:
 
-- the computer's: `GET /api/computer` (`?simplex=1` from an image that
+- the computer's: `GET /api/computer`, read at its start, at each
+  `computer` notice and each opening of the notices socket
+  (docs/computers.md), when its reach has news, and again on a backoff
+  when a read fails (`?simplex=1` from an image that
   names a SimpleX core; on a disk, what its mount did, until a read has
   said it: `disk.rs`), `POST /api/computer/door`, and the WebSockets
   `GET /api/computer/keepalive`, `GET /api/computer/notices` and

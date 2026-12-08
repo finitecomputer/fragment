@@ -271,10 +271,6 @@ async fn main() {
                     0 => fail("BRIDGE_KEEPALIVE_PING_MS is more than 0"),
                     ms => ms,
                 }),
-                computer_every: Duration::from_millis(match parse_ms("BRIDGE_COMPUTER_EVERY_MS", limits::COMPUTER_EVERY_MS) {
-                    0 => fail("BRIDGE_COMPUTER_EVERY_MS is more than 0"),
-                    ms => ms,
-                }),
                 list_every: Duration::from_millis(match parse_ms("BRIDGE_LIST_EVERY_MS", limits::DISCOVER_EVERY_MS) {
                     0 => fail("BRIDGE_LIST_EVERY_MS is more than 0"),
                     ms => ms,

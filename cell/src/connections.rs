@@ -681,12 +681,13 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
 }
 
 /// Their own keys changed (M16: their Vault's): their open pages read
-/// their computer again, whose agents' models may change. Logged, never
-/// failed.
+/// their computer again, whose agents' models may change, and so does its
+/// guest. Logged, never failed.
 async fn own_changed(env: &Env, person: &str) {
     if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
         console_error!("{}", json!({ "own-key": "changed", "told": "owner", "error": e.code }));
     }
+    crate::computer::view_changed(env, &fragment_core::computer::default_computer_of(person), "own-key").await;
 }
 
 /// A sign-in to `provider`'s own key, begun: the person's Vault keeps

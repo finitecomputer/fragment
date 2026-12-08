@@ -148,8 +148,8 @@ async fn each_agent_runs_on_the_runtime_its_agent_json_names() {
     use fragment_bridge::runtime::{Runtimes, DEFAULT};
     let fake = Fake::start("127.0.0.1:0", &["juniper", "rowan", "sage"]).await;
     fake.with(|w| {
-        w.fragments.get_mut("rowan--k3x9").expect("rowan's fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","runtime":"heard"}"#));
-        w.fragments.get_mut("sage--k3x9").expect("sage's fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"runtime":"claude"}"#));
+        w.put_file("rowan--k3x9", "agent.json", bytes::Bytes::from(r#"{"tier":"cheap","runtime":"heard"}"#));
+        w.put_file("sage--k3x9", "agent.json", bytes::Bytes::from(r#"{"runtime":"claude"}"#));
     });
     let (j, r, s) = (fake.chat("j-talk", &["juniper"]), fake.chat("r-talk", &["rowan"]), fake.chat("s-talk", &["sage"]));
     let dir = support::dir("runtimes");
@@ -1031,8 +1031,13 @@ async fn an_agent_that_left_is_not_followed_by_its_listing() {
     fake.with(|w| w.fail_lists = 1_000);
     let bridge = support::start(cfg, support::script());
     fake.until(WAIT, "both agents' listings asked", |w| listings(w) >= 2).await;
+    let computer_reads = |w: &World| w.calls.iter().filter(|c| *c == "GET /api/computer").count();
+    // the start's read, and the one at its notices socket's opening
+    fake.until(WAIT, "the computer read as its notices socket opened", |w| w.notices_opens == 1 && computer_reads(w) >= 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let read = fake.with(|w| computer_reads(w));
     write_ready(&file, &["juniper--k3x9"]);
-    fake.until(WAIT, "the computer read again for the ready file", |w| w.calls.iter().filter(|c| *c == "GET /api/computer").count() >= 2).await;
+    fake.until(WAIT, "the computer read again for the ready file", |w| computer_reads(w) > read).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     fake.with(|w| w.fail_lists = 0);
     fake.until(WAIT, "juniper's chat followed", |w| w.reads_of("talk--k3x9", "chat") > 0).await;
@@ -1223,7 +1228,7 @@ async fn a_routine_with_no_chat_runs_at_home() {
     fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", home("water the plants")));
     fake.until(WAIT, "the routine in its own chat", |w| said(w, &own).len() == 1).await;
     // its home its SimpleX chat: the one its link names
-    fake.with(|w| w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#)));
+    fake.with(|w| w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#)));
     fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1paul", home("call mom")));
     fake.until(WAIT, "the routine in its SimpleX chat", |w| said(w, &simplex).len() == 1).await;
     // its home unread at first: read again, and run once
@@ -1285,7 +1290,7 @@ async fn a_routine_with_no_chat_runs_in_its_simplex_doors_chat() {
     let config = || support::config(&fake.url(), &dir, support::settings());
     fake.with(|w| {
         for agent in ["juniper--k3x9", "maple--k3x9"] {
-            w.fragments.get_mut(agent).expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#));
+            w.put_file(agent, "agent.json", bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#));
         }
     });
     let bridge = support::start(config(), support::script());
@@ -1404,7 +1409,7 @@ async fn a_moves_routine_runs_in_the_chat_it_names_whatever_its_home() {
         carried: vec![],
     };
     run::store(&dir.join("simplex").join("juniper--k3x9"), &saved).expect("its link's file");
-    fake.with(|w| w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#)));
+    fake.with(|w| w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#)));
     let mut cfg = support::config(&fake.url(), &dir, support::settings());
     cfg.simplex = Some(run::Config { bin: dir.join("no-core"), dir: dir.join("simplex"), smp: None, xftp: None });
     let bridge = support::start(cfg, support::script());
@@ -1444,7 +1449,7 @@ async fn a_routine_waits_for_its_simplex_chat() {
     run::store(&dir.join("simplex").join("juniper--k3x9"), &saved).expect("its link's file");
     fake.with(|w| {
         w.refuse_makes = true;
-        w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#));
+        w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#));
     });
     let config = || {
         let mut cfg = support::config(&fake.url(), &dir, support::settings());

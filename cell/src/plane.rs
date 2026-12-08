@@ -1004,6 +1004,10 @@ impl FragmentCell {
                 if let Err(e) = self.card_content_moved() {
                     self.event("card.want-failed", &e.message, json!({ "code": e.code }));
                 }
+                // an agent's settings moved: its computer's guest reads them again
+                if moved.paths.iter().any(|p| p == crate::runs_on::AGENT_JSON) {
+                    self.agent_json_moved();
+                }
             }
         }
         self.schedule().await?;

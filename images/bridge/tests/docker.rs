@@ -1148,7 +1148,7 @@ async fn hermes_running_with_modes(tier: Option<&str>) -> (Fake, Model, String, 
                 models["routes"][tier]["reasoning"] = json!("high");
                 models["routes"][tier]["deep"] = json!({ "id": deep, "reasoning": "max", "fallback": fallback });
             }
-            w.fragments.get_mut("juniper--k3x9").unwrap().files.insert("agent.json".into(), bytes::Bytes::from(json!({ "tier": tier, "reasoning": "low" }).to_string()));
+            w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(json!({ "tier": tier, "reasoning": "low" }).to_string()));
         });
     }
     let model = Model::start("0.0.0.0:0").await;
@@ -1355,7 +1355,7 @@ async fn a_claude_agent_waits_for_its_files() {
     assert!(!c.exec(&["test", "-f", "/data/work/juniper--k3x9/SOUL.md"]), "a Hermes agent's soul is in its profile");
     fake.with(|w| {
         w.fail_files.insert("juniper--k3x9".into(), 6);
-        w.fragments.get_mut("juniper--k3x9").unwrap().files.insert("agent.json".into(), bytes::Bytes::from_static(br#"{"tier":"cheap","runtime":"claude"}"#));
+        w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from_static(br#"{"tier":"cheap","runtime":"claude"}"#));
     });
     // the boot and the bridge each read it as Claude's (the boot's change of
     // the ready file has the bridge read the computer again at once)
@@ -1424,7 +1424,7 @@ async fn an_agent_of_another_runtime_gets_no_hermes_profile() {
     assert!(c.exec(&["/command/s6-setuidgid", "hermes", "sh", "-c", "echo kept > /data/hermes/profiles/maple--k3x9/fragment-test-marker"]));
 
     // juniper switched to Claude: its screen goes at once, its profile at the next start
-    fake.with(|w| w.fragments.get_mut("juniper--k3x9").unwrap().files.insert("agent.json".into(), bytes::Bytes::from_static(br#"{"tier":"cheap","runtime":"claude"}"#)));
+    fake.with(|w| w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from_static(br#"{"tier":"cheap","runtime":"claude"}"#)));
     let t = Instant::now();
     while screens(&c).contains("juniper--k3x9") {
         assert!(t.elapsed() < Duration::from_secs(40), "juniper's screen stayed: {}", screens(&c));
@@ -1453,7 +1453,7 @@ async fn an_agent_of_another_runtime_gets_no_hermes_profile() {
     // too (within its minute), it answers as Hermes
     let before = read_as(&c, "hermes");
     assert_eq!(before, 2, "the boot and the bridge read it as Hermes' once, in the first life");
-    fake.with(|w| w.fragments.get_mut("juniper--k3x9").unwrap().files.insert("agent.json".into(), bytes::Bytes::from_static(br#"{"tier":"cheap"}"#)));
+    fake.with(|w| w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from_static(br#"{"tier":"cheap"}"#)));
     let t = Instant::now();
     while !(profile(&c, "juniper") && screens(&c).contains("juniper--k3x9") && read_as(&c, "hermes") == before + 2) {
         assert!(t.elapsed() < Duration::from_secs(90), "juniper never came back to Hermes: {} {}", screens(&c), read_as(&c, "hermes"));
@@ -5950,7 +5950,7 @@ async fn an_agent_runs_on_its_owners_model() {
     let high = efforts(&calls, "hello on the route");
     assert!(!high.is_empty() && high.iter().all(|e| e == "high"), "it thinks hard by default: {high:?}");
     fake.with(|w| {
-        w.fragments.get_mut("juniper--k3x9").unwrap().files.insert("agent.json".into(), bytes::Bytes::from_static(br#"{"tier":"cheap","reasoning":"low"}"#));
+        w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from_static(br#"{"tier":"cheap","reasoning":"low"}"#));
     });
     let before = model.calls.lock().unwrap().len();
     asked(&fake, &chat, &c, "hello thinking less", replied).await;
@@ -5965,7 +5965,7 @@ async fn an_agent_runs_on_its_owners_model() {
     fake.with(|w| {
         w.computer["agents"][0]["credentials"] = json!([{ "provider": "openrouter", "kind": "own", "env": ["OPENROUTER_API_KEY"], "placeholder": placeholder, "hosts": ["openrouter.ai"], "modelBase": base }]);
         let agent_json = json!({"tier":"cheap","model":{"provider":"openrouter","id":id,"deep":{"provider":"openrouter","id":deep_id,"reasoning":"max"}},"reasoning":"low","color":"blue"}).to_string();
-        w.fragments.get_mut("juniper--k3x9").unwrap().files.insert("agent.json".into(), bytes::Bytes::from(agent_json));
+        w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(agent_json));
     });
     let t = Instant::now();
     while !config().contains(&format!("  default: \"{id}\"\n")) {
@@ -6169,7 +6169,7 @@ async fn simplex_on_the_hermes_image() {
     fake.say(&chat, "npub1paul", json!({ "text": "typed on the web" }));
     received(&mut person, Duration::from_secs(180), |got| got.iter().any(|t| t.starts_with("scripted:") && t.contains("typed on the web"))).await;
     // its home that chat (agent.json, as Settings writes it): a routine with no chat answered on the phone, the agent told so
-    fake.with(|w| w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#)));
+    fake.with(|w| w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#)));
     let told = |m: &support::model::Call| m.body["messages"].to_string().contains("Your owner's home is their SimpleX, your chat juniper-simplex");
     let t0 = Instant::now();
     // (its prompt rewritten from agent.json within its 10 s read, then a fire)

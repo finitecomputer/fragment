@@ -104,6 +104,8 @@ pub struct World {
     /// Each notice sent: the agent's identity, the fragment, the channel,
     /// the seq.
     pub notices_sent: Vec<(String, String, String, u64)>,
+    /// `{"type":"computer"}` frames sent (`view_changed`).
+    pub views_told: u32,
     /// The next this many catch-up reads of each fragment named here
     /// answer 503.
     pub fail_reads_of: BTreeMap<String, u32>,
@@ -297,6 +299,27 @@ impl World {
             self.notices_sent.push((agent, fragment.to_string(), channel.to_string(), seq));
         }
         record
+    }
+
+    /// The computer's view changed (an agent assigned or unassigned, its
+    /// seat, an agent's `agent.json`): each notices socket open is told so,
+    /// as the cell's Computer tells its guest (`view_changed`); counted.
+    pub fn view_changed(&mut self) {
+        for (_, tx) in &self.notices {
+            let _ = tx.send(Message::text(json!({ "type": "computer" }).to_string()));
+        }
+        self.views_told += 1;
+    }
+
+    /// Writes `path` of `fragment`, as a commit lands: an `agent.json` of
+    /// an agent the computer runs changes its view (`view_changed`), as the
+    /// cell's agent fragment tells its computer.
+    pub fn put_file(&mut self, fragment: &str, path: &str, bytes: Bytes) {
+        self.fragments.get_mut(fragment).expect("a fragment").files.insert(path.to_string(), bytes);
+        let runs = self.computer["agents"].as_array().is_some_and(|l| l.iter().any(|a| a["fragment"] == fragment));
+        if path == "agent.json" && runs {
+            self.view_changed();
+        }
     }
 
     pub fn records(&self, fragment: &str, channel: &str) -> Vec<Value> {
@@ -505,6 +528,7 @@ impl Fake {
             let (fragment, identity) = (format!("{label}--k3x9"), format!("npub1{label}"));
             w.fragments.insert(fragment, agent_fragment(&identity));
             w.computer["agents"].as_array_mut().expect("the computer's agents").push(agent_view(label));
+            w.view_changed();
         });
     }
 
@@ -517,13 +541,17 @@ impl Fake {
             f.files.insert("agent.json".into(), bytes::Bytes::from(agent_json.to_string()));
             w.fragments.insert(fragment, f);
             w.computer["agents"].as_array_mut().expect("the computer's agents").push(agent_view(label));
+            w.view_changed();
         });
     }
 
     /// Unassigns the agent `label` from the computer.
     pub fn remove_agent(&self, label: &str) {
         let fragment = format!("{label}--k3x9");
-        self.with(|w| w.computer["agents"].as_array_mut().expect("the computer's agents").retain(|a| a["fragment"] != fragment.as_str()));
+        self.with(|w| {
+            w.computer["agents"].as_array_mut().expect("the computer's agents").retain(|a| a["fragment"] != fragment.as_str());
+            w.view_changed();
+        });
     }
 
     /// Adds the agent `label` to `fragment` as an editor, and posts `joined`

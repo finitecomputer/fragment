@@ -113,6 +113,18 @@ pub(crate) fn tell<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std
     bytes(env, id, call).map(|answered| answered.map(drop))
 }
 
+/// Tells `computer` what its guest reads changed where it is not kept
+/// (`calls::ViewChanged`): `from` says where, in its line. Logged, never
+/// failed: a computer not made has no guest, and a guest that missed it
+/// reads its view at its next start or socket opening.
+pub(crate) async fn view_changed(env: &Env, computer: &str, from: &str) {
+    match tell(env, computer, &calls::ViewChanged {}).await {
+        Ok(()) => {}
+        Err(e) if e.code == ErrorCode::NotFound => {}
+        Err(e) => console_log!("{}", serde_json::json!({ "view-changed": from, "computer": computer, "error": e.code })),
+    }
+}
+
 /// `call`'s answer as its bytes, unread (`routed::call_bytes`): a view
 /// passed on to its guest as the computer wrote it, a lever's answer passed
 /// on to its test.

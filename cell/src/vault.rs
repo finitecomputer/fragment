@@ -404,8 +404,9 @@ pub(crate) async fn route(env: &Env, url: &Url, signed: &Signed, method: Method,
         }
         (m, _) => return Err(CellError::new(ErrorCode::NotFound, format!("no route {} /api/vault/{}", m.as_ref(), rest.join("/")))),
     };
-    // set or removed: a waiting ask's card may change with it (Save, or Decline alone)
-    tell(env, person).await;
+    // set or removed: a waiting ask's card may change with it (Save, or
+    // Decline alone), and what its agents may use
+    changed(env, person).await;
     json_bytes(answer)
 }
 
@@ -443,6 +444,14 @@ async fn asker(env: &Env, signed: &Signed, named: bool) -> CellResult<(String, S
     let label = fragment.split("--").next().unwrap_or(&fragment).to_string();
     let title = p.as_ref().and_then(|p| p.title.clone().or_else(|| p.name.clone())).unwrap_or(label);
     Ok((owner, fragment, title, p.and_then(|p| p.picture)))
+}
+
+/// What `person`'s agents may use changed (a secret set, removed, lent or
+/// granted): their open pages are told (`tell`), and their computer's
+/// guest, whose view lists each agent's secrets (`computer::view_changed`).
+async fn changed(env: &Env, person: &str) {
+    tell(env, person).await;
+    crate::computer::view_changed(env, &fragment_core::computer::default_computer_of(person), "vault").await;
 }
 
 /// Tells `person`'s open pages that what they are told changed (an ask
@@ -487,7 +496,7 @@ async fn asks(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &
                 }
                 false => ask(env, person, &format!("vault/decline/{id}"), None).await?,
             };
-            tell(env, person).await;
+            changed(env, person).await;
             ended
         }
         (m, _) => return Err(CellError::new(ErrorCode::NotFound, format!("no route {} /api/vault/asks/{}", m.as_ref(), rest.join("/")))),

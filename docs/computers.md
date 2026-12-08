@@ -1096,8 +1096,8 @@ by its id alone, and is at most 512 bytes:
 It is written once, as the start ends: `failed`; `replaced` (a later start
 began before its end was heard); or `ready`, once its guest opens its first
 keepalive (a turn), `TURN_WAIT_MS` (a minute) passes after it came up (it
-is written at the next event or view read: the guest reads its view each
-minute), or its life ends, whichever is first.
+is written at the next event or view read after), or its life ends,
+whichever is first.
 
 - `failed`: `start` (its own steps), `snapshot` (the snapshot would not
   start), `dead` (its guest never read its view within its wait: a
@@ -1236,6 +1236,15 @@ sleep answers within 14 minutes.
     reads every channel it follows once each time it opens the socket,
     and pings it as it pings the keepalive. A platform before it answers
     the route 401 (it names no agent).
+    It also says `{"type":"computer"}` when what the guest reads of its
+    view (`GET /api/computer`) changed: an agent assigned or unassigned,
+    an agent's grants or accounts, its seat (always on), a SimpleX move,
+    a read of its disk, its owner's connections as their page reads them;
+    and, told by where they are kept (`ViewChanged`), an agent's
+    `agent.json` and its owner's Vault. The guest reads its view at its
+    start, at each `computer`, each time it opens the socket (a deploy
+    cuts it, and its configuration may have changed), and when it has
+    its reach to say (docs/bridge.md), at no other time.
   - `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
     redeemed with its door's public key (docs/api.md, "An agent's
     doors").

@@ -97,9 +97,6 @@ pub struct Config {
     /// socket ping; one silent twice that is opened again
     /// (`limits::KEEPALIVE_PING_MS`).
     pub keepalive_ping: Duration,
-    /// `BRIDGE_COMPUTER_EVERY_MS`: how often the computer's view is read
-    /// again while awake (`limits::COMPUTER_EVERY_MS`).
-    pub computer_every: Duration,
     /// `BRIDGE_LIST_EVERY_MS`: how often each agent's fragments are listed
     /// again while awake, finding a chat whose join was missed, one it left
     /// or one that gained a chat (`limits::DISCOVER_EVERY_MS`).
@@ -496,15 +493,22 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     act(&engine, s)?;
     // the agents' chats, read once the notices socket opens (or fails first)
     tell(Follow::Agents(computer.agents.clone()));
-    tokio::spawn(notices(api.clone(), follow_tx.clone(), cfg.keepalive_ping, stop.clone()));
+    // what the platform says of the computer's view: read again as it changes
+    let view_told = Arc::new(Notify::new());
+    tokio::spawn(notices(api.clone(), follow_tx.clone(), view_told.clone(), cfg.keepalive_ping, stop.clone()));
 
     let mut tick = tokio::time::interval(Duration::from_millis(1000));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut computer_read = Instant::now();
     // one read of the computer at a time, and one asked for while it runs
     // starts once it ends (`OneRead`)
     let one_read = OneRead::default();
     let mut read_due = false;
+    let begin_read = |read_due: &mut bool| {
+        if let Some(reading) = read_due.then(|| one_read.begin()).flatten() {
+            *read_due = false;
+            reread(&api, cfg.simplex.is_some(), &runtime_names, &inbox_tx, reading, stop.clone());
+        }
+    };
     let mut stop_rx = stop.clone();
     // the hold as the runtimes see it: as it comes, the state's log is
     // written into its snapshot, which its answer waits for
@@ -584,17 +588,17 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                 if let Err(e) = store.lock().expect("store").settle() {
                     break Err(e);
                 }
-                // The computer's agents are read again this often: one assigned
-                // to it while it is awake is followed from then. A ready file
-                // that changed is read at once: an agent the image just made
-                // ready is followed within a tick.
+                // The computer's view is read when the platform says it
+                // changed (`view_told`), when the guest has its reach to say
+                // (`reach::due`), and when a ready file changed: an agent the
+                // image just made ready is followed within a tick.
                 let ready_changed = ready.as_mut().is_some_and(Ready::refresh);
-                read_due |= ready_changed || computer_read.elapsed() >= cfg.computer_every;
-                if let Some(reading) = read_due.then(|| one_read.begin()).flatten() {
-                    read_due = false;
-                    computer_read = Instant::now();
-                    reread(&api, cfg.simplex.is_some(), &runtime_names, &inbox_tx, reading);
-                }
+                read_due |= ready_changed || crate::reach::due();
+                begin_read(&mut read_due);
+            }
+            _ = view_told.notified() => {
+                read_due = true;
+                begin_read(&mut read_due);
             }
             ((name, r), _, _) = &mut runtime_ended => break runtime_result(r, name),
         }
@@ -613,13 +617,22 @@ fn runtime_result(r: Result<Result<(), crate::runtime::RuntimeError>, tokio::tas
 
 /// Reads `GET /api/computer` in a task of its own (a slow platform never
 /// holds the engine), into the inbox, `reading` held until its view is in
-/// the inbox.
-fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<Msg>, reading: Reading) {
+/// the inbox. A read that fails is asked again on a backoff: nothing else
+/// asks it again until the view changes once more.
+fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<Msg>, reading: Reading, stop: watch::Receiver<bool>) {
     let (api, names, inbox) = (api.clone(), names.clone(), inbox.clone());
     tokio::spawn(async move {
-        if let Some(mut c) = ask_once(&api, simplex).await {
-            (c.agents, _) = with_runtimes(&api, c.agents, &names, true).await;
-            let _ = inbox.send(Msg::Computer(c)).await;
+        let mut backoff = Backoff::default();
+        // bounded by the platform's answer, or `stop`
+        loop {
+            if let Some(mut c) = ask_once(&api, simplex).await {
+                (c.agents, _) = with_runtimes(&api, c.agents, &names, true).await;
+                let _ = inbox.send(Msg::Computer(c)).await;
+                break;
+            }
+            if !backoff.wait(stop.clone()).await {
+                break;
+            }
         }
         drop(reading);
     });
@@ -627,7 +640,7 @@ fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<M
 
 /// The computer's reads (`reread`), one at a time: a read can take seconds
 /// (each agent's `agent.json` read again), so with reads seconds apart (the
-/// stub's `BRIDGE_COMPUTER_EVERY_MS`) two overlapped, and the older, its
+/// stub's view read every few seconds) two overlapped, and the older, its
 /// roster from before an agent was assigned, could land last and drop that
 /// agent's turn. A read begins only once the one before it is in the inbox.
 #[derive(Debug, Default)]
@@ -1007,12 +1020,13 @@ impl Router {
 /// Holds `GET /api/computer/notices` for the bridge's life: the router is
 /// told each `posted`, and to sweep each time it opens (a notice may have
 /// been missed while it was not) and at its first failure (a start's
-/// chats are not left waiting for it). It pings every `every`, as the
+/// chats are not left waiting for it); `view` each `computer` (its view
+/// changed), and each time it opens. It pings every `every`, as the
 /// keepalive does, and is opened again after twice that with nothing
 /// heard. A platform that refuses it (one before it: a rolled-back cell)
-/// has every chat read every `NOTICES_REFUSED_SWEEP_MS` instead
-/// (docs/technical-debt-ledger.md).
-async fn notices(api: Api, router: mpsc::Sender<Follow>, every: Duration, stop: watch::Receiver<bool>) {
+/// has every chat and its view read every `NOTICES_REFUSED_SWEEP_MS`
+/// instead (docs/technical-debt-ledger.md).
+async fn notices(api: Api, router: mpsc::Sender<Follow>, view: Arc<Notify>, every: Duration, stop: watch::Receiver<bool>) {
     assert!(!every.is_zero(), "the notices socket pings at an interval");
     let mut backoff = Backoff::default();
     let mut swept = false;
@@ -1026,6 +1040,7 @@ async fn notices(api: Api, router: mpsc::Sender<Follow>, every: Duration, stop: 
             Err(crate::net::WsError::Refused { status, .. }) => {
                 crate::ev!("notices.refused", { "status": status });
                 swept = true;
+                view.notify_one();
                 if router.send(Follow::Sweep).await.is_err() {
                     return;
                 }
@@ -1052,6 +1067,7 @@ async fn notices(api: Api, router: mpsc::Sender<Follow>, every: Duration, stop: 
         };
         crate::ev!("notices.open");
         swept = true;
+        view.notify_one();
         if router.send(Follow::Sweep).await.is_err() {
             return;
         }
@@ -1081,6 +1097,10 @@ async fn notices(api: Api, router: mpsc::Sender<Follow>, every: Duration, stop: 
                         heard = Instant::now();
                         backoff.reset();
                         let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                        if v["type"] == "computer" {
+                            view.notify_one();
+                            continue;
+                        }
                         let (Some("posted"), Some(identity), Some(fragment), Some(channel)) = (v["type"].as_str(), v["agent"].as_str(), v["fragment"].as_str(), v["channel"].as_str()) else { continue };
                         let notice = Follow::Notice { identity: identity.to_string(), fragment: fragment.to_string(), channel: channel.to_string() };
                         if router.send(notice).await.is_err() {
