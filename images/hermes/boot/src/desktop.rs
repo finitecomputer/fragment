@@ -201,6 +201,80 @@ pub fn unlock_saved(data: &Path, patterns: &[String], proc: &Path) -> Vec<(Strin
     done
 }
 
+/// The most entries one directory of throwaway browser profiles is looked
+/// through for in one start: a leaky computer's weeks (33 on 2026-12-08),
+/// far fewer; any past it go at the next start.
+const THROWAWAY_ENTRIES_MAX: usize = 10_000;
+
+/// Removes the throwaway browser profiles `patterns` (`held::THROWAWAY`)
+/// name under `data`: each pattern's last name a prefix and `*`, the names
+/// before it plain or `*` (any one). Answers, by each directory it found
+/// them in (relative to `data`), how many went, or why it could not.
+///
+/// Each is a directory a browser of a past life made for its life alone
+/// (Chromium's headless `scoped_dir*`, which only its clean exit removes;
+/// Hermes' launcher's, whose reaper keeps another PID namespace's, so every
+/// container's stayed). Called at a start, before the gateway and the
+/// bridge, as `unlock_saved` is: no browser of this life runs then. Each
+/// directory is reached from `/` one name at a time, never through a link,
+/// and only directories of their own go, each by its name in that opened
+/// directory (an agent can make links: the boot, as root, never acts
+/// through one).
+pub fn remove_throwaway(data: &Path, patterns: &[&str]) -> Vec<(String, Result<usize, String>)> {
+    let root = match open_no_links(data) {
+        Ok(root) => root,
+        Err(e) => return vec![(data.display().to_string(), Err(e.to_string()))],
+    };
+    let mut done = vec![];
+    for pattern in patterns {
+        let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
+        let glob = |p: &str| p.contains(['*', '?', '[']);
+        let shaped = parts.split_last().and_then(|(last, before)| {
+            let prefix = last.strip_suffix('*').filter(|p| !glob(p))?;
+            before.iter().all(|p| *p == "*" || !glob(p)).then_some((prefix, before))
+        });
+        let Some((prefix, before)) = shaped else {
+            done.push((pattern.to_string(), Err("not a pattern of plain names, `*`s, and a prefix and `*` last".into())));
+            continue;
+        };
+        let mut dirs = vec![];
+        profiles_at(&root, String::new(), before, &mut dirs);
+        for (rel, dir) in dirs {
+            match dir.and_then(|d| remove_entries(&d, prefix).map_err(|e| e.to_string())) {
+                Ok(0) => {}
+                removed => done.push((rel, removed)),
+            }
+        }
+    }
+    done
+}
+
+/// Removes each directory of its own in `dir` (opened as itself) whose
+/// name begins with `prefix`, by its name there, never following a link
+/// (std's `remove_dir_all` neither follows one it finds nor one it is
+/// given): how many went.
+fn remove_entries(dir: &std::fs::File, prefix: &str) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    // the very directory `dir` is, by its descriptor
+    let at = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let mut removed = 0;
+    for entry in std::fs::read_dir(&at)?.take(THROWAWAY_ENTRIES_MAX) {
+        let entry = entry?;
+        let name = entry.file_name();
+        // file_type is the entry's own (lstat's): a link is never a directory
+        if !name.as_bytes().starts_with(prefix.as_bytes()) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        match std::fs::remove_dir_all(at.join(&name)) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(removed)
+}
+
 /// The directories under `at` (at `rel`) that `parts` names, `*` any one
 /// name, each opened without following a link; one missing, or not a
 /// directory of its own, is none.
@@ -650,6 +724,75 @@ mod tests {
         let linked = root.join("linked-data");
         std::os::unix::fs::symlink(&data, &linked).unwrap();
         assert!(matches!(unlock_saved(&linked, &saved, &fake).as_slice(), [(_, Err(_))]), "a link for /data itself");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Goal (a teammate's computer, 2026-12-08: 33 headless Chromium
+    /// profiles and 9 of Hermes' own left by past lives, and every hold
+    /// failed): a start removes every throwaway browser profile
+    /// `held::THROWAWAY` names, in Hermes' home, each Hermes profile's and
+    /// each agent's home. Invalid: a directory beside them that is no
+    /// throwaway profile (another name, a file, Hermes' records), and
+    /// anything reached through a link (one for the profile itself, or for
+    /// a directory above it), stay. Replay: nothing left, nothing done.
+    #[test]
+    fn a_start_removes_the_throwaway_browser_profiles_past_lives_left() {
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("throwaway-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        let profile = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("Default")).unwrap();
+            std::fs::write(dir.join("Default/heavy_ad_intervention_opt_out.db"), b"SQLite format 3\0").unwrap();
+            std::os::unix::fs::symlink("box-412", dir.join("SingletonLock")).unwrap();
+        };
+        let headless = data.join("hermes/.config/chromium-headless");
+        for i in 0..33 {
+            profile(&headless.join(format!("scoped_dir{i:06}")));
+        }
+        profile(&data.join("hermes/.cache/chromium-headless/scoped_dirQ1w2E3"));
+        let hermes = data.join("hermes/profiles/maple--k3x9/cache/browser/chromium");
+        for i in 0..9 {
+            profile(&hermes.join(format!("0a1b2c3d4e5f6a7{i}-41-90210-n0123456789ab")));
+        }
+        profile(&data.join("hermes/cache/browser/chromium/1b2c3d4e5f6a7b8c-7-123456-nba9876543210"));
+        profile(&data.join("work/juniper--k3x9/home/.config/chromium-headless/scoped_dirZz9"));
+        // beside them, what stays
+        let kept = [headless.join("mine/Default"), data.join("hermes/profiles/maple--k3x9/cache/browser/chromium-records"), data.join("hermes/.config/chromium/Default"), data.join("hermes/projects/scoped_dir1")];
+        for k in &kept {
+            std::fs::create_dir_all(k).unwrap();
+        }
+        std::fs::write(headless.join("scoped_dir-a-file"), b"x").unwrap();
+        // what a link reaches: the profile's own, and an agent's home's above it
+        let elsewhere = root.join("elsewhere");
+        profile(&elsewhere.join("scoped_dirLink"));
+        profile(&elsewhere.join(".config/chromium-headless/scoped_dirAbove"));
+        std::os::unix::fs::symlink(elsewhere.join("scoped_dirLink"), headless.join("scoped_dirLinked")).unwrap();
+        std::fs::create_dir_all(data.join("work/ash--k3x9")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.join("work/ash--k3x9/home")).unwrap();
+
+        let mut done = remove_throwaway(&data, &crate::held::THROWAWAY);
+        done.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            done,
+            [
+                ("/hermes/.cache/chromium-headless", 1),
+                ("/hermes/.config/chromium-headless", 33),
+                ("/hermes/cache/browser/chromium", 1),
+                ("/hermes/profiles/maple--k3x9/cache/browser/chromium", 9),
+                ("/work/juniper--k3x9/home/.config/chromium-headless", 1),
+            ]
+            .map(|(d, n)| (d.to_string(), Ok(n)))
+        );
+        let left = |dir: &Path| std::fs::read_dir(dir).map(|e| e.filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned())).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+        assert_eq!(left(&headless), ["mine", "scoped_dir-a-file", "scoped_dirLinked"].map(String::from).into(), "another name, a file and a link stay");
+        assert!(left(&hermes).is_empty());
+        for k in &kept {
+            assert!(k.is_dir(), "{}", k.display());
+        }
+        assert!(elsewhere.join("scoped_dirLink/Default").is_dir() && elsewhere.join(".config/chromium-headless/scoped_dirAbove/Default").is_dir(), "nothing through a link");
+        assert_eq!(remove_throwaway(&data, &crate::held::THROWAWAY), vec![], "replay: nothing left");
+        // a pattern of another shape is refused, never guessed at
+        assert!(matches!(remove_throwaway(&data, &["/hermes/.config/chromium-headless/*/Default/"]).as_slice(), [(_, Err(_))]));
         let _ = std::fs::remove_dir_all(&root);
     }
 

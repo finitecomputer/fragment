@@ -895,12 +895,13 @@ pub const SYSTEM_CHROMIUM: &str = "/usr/bin/chromium";
 /// The script at `CHROMIUM`, written at image build: regular distro
 /// Chromium, `full` (no headless shell: the full one runs
 /// headed on a desktop and headless with none, as its caller asks), its
-/// scratch the container's `/tmp` (`CHROMIUM_TMP`).
+/// scratch the container's `/tmp` (`CHROMIUM_TMP`). `full` is Debian's
+/// launcher, which sources `CHROMIUM_HOOK`.
 pub fn chromium_script(full: &Path) -> String {
     let s = full.display().to_string();
     assert!(full.is_absolute() && !s.contains('\''), "a browser's path, absolute, quotable: {s}");
     let flags = CHROMIUM_FLAGS.join(" ");
-    format!("#!/bin/sh\n# Regular Chromium from the pinned desktop image, with its container flags.\n# --test-type suppresses the unsupported --no-sandbox infobar, as Hermes' dock does.\nexport TMPDIR={CHROMIUM_TMP}\n# Distro Chromium 154 puts a headless throwaway profile under XDG_CONFIG_HOME,\n# unlike the testing build's TMPDIR. Keep it out of every saved home too.\nfor arg in \"$@\"; do\n  case \"$arg\" in --headless|--headless=*) export XDG_CONFIG_HOME=\"/tmp/fragment-chromium-$(id -u)\" ;; esac\ndone\nexec '{s}' {flags} --test-type {CHROMIUM_REGULAR} \"$@\"\n")
+    format!("#!/bin/sh\n# Regular Chromium from the pinned desktop image, with its container flags.\n# --test-type suppresses the unsupported --no-sandbox infobar, as Hermes' dock does.\n# A headless one's throwaway profile goes to /tmp by {CHROMIUM_HOOK}.\nexport TMPDIR={CHROMIUM_TMP}\nexec '{s}' {flags} --test-type {CHROMIUM_REGULAR} \"$@\"\n")
 }
 
 /// Chromium's scratch: the container's own `/tmp`, which no save keeps.
@@ -908,13 +909,45 @@ pub fn chromium_script(full: &Path) -> String {
 /// profile's scratch (its work's `tmp_dir`, through a link), Hermes' browser
 /// tool at the gateway's own (`/data/hermes/cache/scratch`).
 /// Chromium keeps there the shared memory `--disable-dev-shm-usage` moves
-/// out of `/dev/shm`; a headless call also gets an XDG_CONFIG_HOME under
-/// /tmp, where distro Chromium 154 puts its throwaway profile when no
-/// user-data directory is named (the testing build 145 used TMPDIR).
-/// This is throwaway state any save would carry, and under the
-/// gateway's scratch a hold while one runs would find its databases under
-/// Hermes' home, locked.
+/// out of `/dev/shm`, and a headless one its throwaway profile and cache
+/// (`CHROMIUM_HOOK`). This is throwaway state any save would carry, and
+/// under the gateway's scratch a hold while one runs would find its
+/// databases under Hermes' home, locked.
 pub const CHROMIUM_TMP: &str = "/tmp";
+
+/// A file Debian's Chromium launcher (`SYSTEM_CHROMIUM`, a shell script)
+/// sources before it starts the browser, as it does every file in
+/// `/etc/chromium.d`, its arguments those the browser gets: so it reaches
+/// every distro Chromium the image starts, however started (the image's
+/// own `CHROMIUM`, which runs it; Playwright's, through that; and
+/// `chromium` from any `PATH`, which `CHROMIUM` is on none of).
+pub const CHROMIUM_HOOK: &str = "/etc/chromium.d/fragment-headless";
+
+/// The hook at `CHROMIUM_HOOK`: a headless call (`--headless`,
+/// `--headless=<mode>`) gets its `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in
+/// `CHROMIUM_TMP`. Distro Chromium (154 on) started headless with no
+/// profile named makes its throwaway profile in
+/// `$XDG_CONFIG_HOME/chromium-headless/scoped_dir*` and its cache in
+/// `$XDG_CACHE_HOME/chromium-headless/scoped_dir*` (by default the caller's
+/// `~/.config` and `~/.cache`), and removes the profile only when it exits
+/// cleanly, the cache never. Killed, it left both in Hermes' home, and the
+/// profile's three SQLite databases among what a hold copies: a teammate's
+/// computer had 33, and every hold failed past its bound
+/// (held.rs, `THROWAWAY`). Before, `CHROMIUM` moved only the profile, and
+/// only for a caller that ran it. A browser that names its profile
+/// (Hermes', Playwright's) writes neither.
+pub fn chromium_hook() -> String {
+    format!(
+        "# Fragment (images/hermes/boot/src/hermes.rs, CHROMIUM_HOOK): a headless\n# Chromium's throwaway profile and cache go to {CHROMIUM_TMP}, never a saved\n# home. Sourced by /usr/bin/chromium with the browser's arguments.\nfor fragment_arg in \"$@\"; do\n  case \"$fragment_arg\" in\n    --headless|--headless=*)\n      export XDG_CONFIG_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/config\" XDG_CACHE_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/cache\"\n      break ;;\n  esac\ndone\nunset fragment_arg\n"
+    )
+}
+
+/// Whether `launcher` (Debian's `SYSTEM_CHROMIUM`, its text) sources the
+/// files of `CHROMIUM_HOOK`'s directory: checked at image build, so a base
+/// whose launcher stops doing so fails it rather than leaking again.
+pub fn launcher_sources_hooks(launcher: &str) -> bool {
+    launcher.lines().map(str::trim).any(|l| l == "for file in /etc/chromium.d/*; do") && launcher.contains(". $file")
+}
 
 /// Where `SYSTEM_CHROMIUM` takes the interception CA: Debian Chromium's
 /// managed policy directory, rather than Chrome for Testing's. The CA
@@ -2097,6 +2130,43 @@ mod tests {
         let started = "full --no-sandbox --disable-dev-shm-usage --test-type --disable-blink-features=AutomationControlled --user-data-dir=/p https://example.com tmp=/tmp\n";
         assert_eq!(run(Some(":20")), started, "on a desktop");
         assert_eq!(run(None), started, "with none: its caller asks for headless");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Goal (a teammate's computer, 2026-12-08: 33 headless Chromium
+    /// profiles left in Hermes' home, and every hold failed): a headless
+    /// call of distro Chromium, however started, gets its config and cache
+    /// homes in `/tmp`, where its throwaway profile and cache go; any other
+    /// call keeps its own. Run here by `sh`, sourced as Debian's launcher
+    /// sources it (a launcher of its shape), whose own check is below.
+    #[test]
+    fn a_headless_chromium_keeps_its_throwaway_profile_in_tmp() {
+        let dir = std::env::temp_dir().join(format!("hermes-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chromium.d")).unwrap();
+        std::fs::write(dir.join("chromium.d/fragment-headless"), chromium_hook()).unwrap();
+        let launcher = format!(
+            "#!/bin/sh\nfor file in {}/chromium.d/*; do\n  . $file\ndone\necho \"config=${{XDG_CONFIG_HOME-unset}} cache=${{XDG_CACHE_HOME-unset}} left=${{fragment_arg-unset}} args=$*\"\n",
+            dir.display()
+        );
+        std::fs::write(dir.join("chromium"), launcher).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("sh").arg(dir.join("chromium")).args(args).env_remove("XDG_CONFIG_HOME").env_remove("XDG_CACHE_HOME").env("HOME", "/data/hermes").output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap().trim().to_string();
+        let moved = format!("config=/tmp/fragment-chromium-{uid}/config cache=/tmp/fragment-chromium-{uid}/cache left=unset");
+        for headless in [&["--headless", "--dump-dom", "about:blank"][..], &["--no-sandbox", "--headless=new", "--print-to-pdf=/tmp/r.pdf", "file:///tmp/r.html"], &["--headless=old", "--headless"]] {
+            assert_eq!(run(headless), format!("{moved} args={}\n", headless.join(" ")), "{headless:?}");
+        }
+        for headed in [&["--user-data-dir=/p", "https://example.com"][..], &["https://example.com/--headless"], &["--headless-mode", "about:blank"], &[]] {
+            assert_eq!(run(headed), format!("config=unset cache=unset left=unset args={}\n", headed.join(" ")), "{headed:?}");
+        }
+        // Debian's launcher's own lines (trixie's chromium 154 to 156), and one without them
+        let debian = "# Source additional settings\nfor file in /etc/chromium.d/*; do\n  test $file = /etc/chromium.d/README || expr $file : .*\\.dpkg > /dev/null || . $file\ndone\n";
+        assert!(launcher_sources_hooks(debian));
+        assert!(!launcher_sources_hooks("#!/bin/sh\nexec /usr/lib/chromium/chromium \"$@\"\n"));
+        assert_eq!(Path::new(CHROMIUM_HOOK).parent(), Some(Path::new("/etc/chromium.d")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

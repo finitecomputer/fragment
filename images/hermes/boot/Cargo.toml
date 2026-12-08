@@ -14,6 +14,10 @@ base64.workspace = true
 bytes.workspace = true
 fragment-bridge = { path = "../../bridge" }
 futures-util.workspace = true
+# What a hold's answer leaves out whole, as the platform's save reads it
+# (gitignore): the walk for databases to copy never enters it (held.rs).
+# Already linked through fragment-bridge (its move reads the answer).
+ignore.workspace = true
 libc = "0.2"
 # SQLite's online backup and quick_check (held.rs): Hermes' databases are
 # copied whole under the hold. SQLite built in (bundled): the image's
@@ -27,6 +31,5 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
-ignore.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
