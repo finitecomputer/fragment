@@ -990,8 +990,9 @@ async fn read_face(api: &Api, a: &Agent) -> Result<fragment_bridge::api::Face, (
 /// for is said, and the config last written stays, its model with it:
 /// never one the agent did not choose, but for a profile with no config
 /// yet; a title unread keeps it the same way, and so does a view that
-/// lists no routes (a cell older than the list: said, and a profile with
-/// no config yet waits for one that does). A route picked that the view
+/// lists no routes (a cell older than the list, only after a rollback past
+/// it: said, and a profile with no config yet gets none, so it has no model
+/// until a view lists them). A route picked that the view
 /// does not list runs on its default, said to the operator
 /// (`profile.route_unknown`) and never to the agent. Answers the model it
 /// names, or none if it was left as it was.

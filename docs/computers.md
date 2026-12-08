@@ -1609,8 +1609,9 @@ What our Hermes image guarantees beyond the contract:
   route again. Every call names its agent (`x-fragment-agent`, or the key
   `agent:<agent fragment>` where a client takes no header) and a route
   agent's route (`x-fragment-tier`). A view that lists no routes (a cell
-  older than the list) leaves each profile as it was last written, and a
-  new one unwritten, said as `profile.routes_unlisted`.
+  older than the list, only after a rollback past it) leaves each profile
+  as it was last written, and a new one with no model until a view lists
+  them, said as `profile.routes_unlisted`.
 - **Its work** is `/data/work/<profile>`: its terminal's working
   directory, its `~`, its temp files and its browser's profile are all
   there, so what its tools write is never Hermes' home. Its Chromium
