@@ -78,12 +78,17 @@ with its default. What an image sets:
   (our Hermes image's) leaves it unset.
 - `BRIDGE_HOLD`, `BRIDGE_HELD`, and `BRIDGE_SAVING`, the platform's hold
   and save markers (docs/computers.md, "The hold"). The bridge claims no
-  turn while the hold exists, and answers it only while no claim is in
+  turn while the hold stands, and answers it only while no claim is in
   flight, so a save never misses a claim that lands after it.
-  `BRIDGE_SAVING` holds the save's end and stays past the hold while
-  `/data/work` and the disk read after it run: the load watcher alone
-  reads it, believed until that end (`load::save_marked`), while new
-  turns claim as ever (below, "Work left running").
+  `BRIDGE_SAVING` stays past the hold while `/data/work` and the disk
+  read after it run: the load watcher alone reads it, while new turns
+  claim as ever (below, "Work left running"). Each marker holds its
+  hold's end, and is believed until then, at most `MARKER_AHEAD_MAX_MS`
+  (30 minutes) ahead, its one expiry (`marker.rs`): one the platform
+  failed to remove holds and says nothing past it (FIN-1176). A marker
+  with no end, from a platform before the end was written, is read as
+  before: the hold while it exists, the save's for 15 minutes from its
+  mtime (the debt ledger).
   `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out. An image with
   more to quiet names another file and answers the platform itself.
 - `BRIDGE_RUNTIME`: `relay` (with `BRIDGE_RELAY_SECRET_FILE`, the secret
@@ -502,13 +507,9 @@ own work. An idle server, an idle runtime and its desktop never do
   its start or its end: the marker is written with the hold and stands
   until the save is over, and the guest is held before a save's first
   work, so one look at each slice's ends sees it (the marker, then the
-  counters, then the hold). It
-  is believed until the end the platform wrote in it, at most
-  `SAVING_AHEAD_MAX_MS` (30 minutes) ahead, its one expiry: a marker the
-  platform failed to remove says nothing past it (FIN-1176). Until no
-  platform that only touches the marker can run, it is also believed for
-  15 minutes from its mtime (the debt ledger). A hold stays
-  as it was through a save, so a long one never ends it while work runs.
+  counters, then the hold), each believed to its end (above). A hold
+  stays as it was through a save, so a long one never ends it while
+  work runs.
   Disk writes are no measure: idle
   write-back alone passes any useful floor. The measurements behind the
   floors are beside them.

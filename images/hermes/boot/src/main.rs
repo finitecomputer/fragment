@@ -318,7 +318,9 @@ async fn answer_holds(quiet: std::sync::Arc<Quiet>, ids: Option<(u32, u32)>) {
     // bounded by the boot's life: one look per HOLD_POLL_MS
     loop {
         tokio::time::sleep(Duration::from_millis(HOLD_POLL_MS)).await;
-        if !Path::new(held::HOLD).exists() {
+        // to its end, as the bridge reads it: one whose removal was lost
+        // holds no longer
+        if !fragment_bridge::marker::held(Path::new(held::HOLD)) {
             if since.take().is_some() {
                 quiet.paused.store(false, std::sync::atomic::Ordering::SeqCst);
                 failed_at = None;

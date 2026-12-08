@@ -2586,6 +2586,36 @@ async fn held_it_claims_nothing() {
     bridge.stop().await;
 }
 
+/// Goal (FIN-1176; the finding of #1801): a hold whose removal the
+/// platform lost holds no longer than the end it carries. A message is
+/// kept, unclaimed and unrun, while the hold stands (answered), and is
+/// claimed and run once its end passes, the file still there, its answer
+/// taken back. Before, the bridge held while the file existed: the message
+/// waited for good, and its agent answered nothing.
+#[tokio::test]
+async fn a_hold_past_its_end_holds_no_more() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("held-past-its-end");
+    let runs = support::Runs::default();
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::counting(support::script(), &runs));
+    following(&fake, 2).await;
+    let end = fragment_bridge::log::now_ms() + 4_000;
+    std::fs::write(support::hold_path(&dir), format!("{end}\n")).expect("the hold, its end in it");
+    let one = fake.say(&chat, &person("paul"), json!({ "text": "one" }));
+    let t = turn_of("juniper", &chat, seq(&one));
+    fake.until(WAIT, "the bridge holding the computer awake for it", |w| keepalive_opens(w) == 1).await;
+    support::until(WAIT, "its answer to the hold", || support::held(&dir)).await;
+    tokio::time::sleep(Duration::from_millis(end.saturating_sub(fragment_bridge::log::now_ms()).saturating_sub(500))).await;
+    assert_eq!(runs.of(&t), 0, "held to its end: not run");
+    fake.with(|w| assert_eq!(work_posts(w, &chat), 0, "held to its end: nothing claimed"));
+    fake.until(WAIT, "its end once the hold's end passed", |w| !ends_of(w, &chat, &t).is_empty()).await;
+    assert!(fragment_bridge::log::now_ms() >= end, "not before its end");
+    assert_eq!(runs.all(), vec![t.clone()], "run once, past the hold's end");
+    assert!(support::hold_path(&dir).exists() && !support::held(&dir), "its file still there, its answer taken back");
+    bridge.stop().await;
+}
+
 /// Goal (FIN-1134): while `/run/computer/saving` remains up after
 /// `/run/computer/hold` is released (backing up `/data/work`), the bridge
 /// still claims and answers new messages immediately (P9 preserved): the

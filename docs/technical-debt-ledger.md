@@ -171,28 +171,31 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   provider and tells the provider a switch (Core 1.0's `prompt=login`),
   proven on preview as the self-host rule asks of a cell change.
 
-## The bridge believes a save marker by its mtime too
+## The bridge reads a marker with no end as before
 
-- **Shortcut:** the platform writes its save's end into
-  `/run/computer/saving` (FIN-1176), and the bridge believes the marker
-  until then. It also believes any marker for `SAVING_MARKER_MAX_AGE_MS`
-  (15 minutes) from its mtime (images/bridge load.rs `save_marked`), as
-  it believed every marker before.
+- **Shortcut:** the platform writes its hold's end into
+  `/run/computer/hold` and `/run/computer/saving` (FIN-1176), and the
+  bridge believes each until then. One with no end it reads as it read
+  every marker before (images/bridge marker.rs): the hold while it
+  exists, the save's for `SAVING_MARKER_MAX_AGE_MS` (15 minutes) from its
+  mtime.
 - **Why:** a cell from before FIN-1176 (FIN-1134's, #1773) only touches
-  the file, which keeps what it held: empty, or after a rollback an end a
-  newer cell left there, long past. Images and cells ship apart: an image
-  is pinned per computer, and a cell rolled back keeps the newer image on
-  the computers already running it. Without this, those computers' work
-  backups would count as their agents' work again, and each save would
-  ask for the next (FIN-1134).
-- **Risk:** none beyond the release before's: a marker is believed for
-  that release's bound at most, as it always was. A cell that writes the
-  end writes it 15 minutes past its touch, so its end and this bound
-  coincide.
+  the files. Images and cells ship apart: an image is pinned per
+  computer, and a cell rolled back keeps the newer image on the
+  computers already running it. Without this, those computers would
+  never be held for a save, and their work backups would count as their
+  agents' work again, each save asking for the next (FIN-1134).
+- **Risk:** none beyond the release before's: that cell retries its
+  removals, and its markers are read as they always were. One more: that
+  cell's touch keeps what the file held, so a marker a newer cell failed
+  to remove, its end long past, stays over though touched again; that
+  save is then not held (as a guest that never answers) and its work
+  counts as work. It takes a lost removal and a rollback on one
+  container.
 - **Delete when:** production's cell writes the end, and so does the
   release its rollback would go to (one production deploy after the
-  first that writes it), by 2027-01-31. Then `save_marked` believes the
-  end alone, and `SAVING_MARKER_MAX_AGE_MS` goes.
+  first that writes it), by 2027-01-31. Then a marker with no end is
+  none, and `SAVING_MARKER_MAX_AGE_MS` goes.
 
 ## A computer's lifecycle reads its old flags
 

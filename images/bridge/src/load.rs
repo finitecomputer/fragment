@@ -3,14 +3,14 @@
 //! bytes, read every `LOAD_SLICE_MS`, whatever started the work. Each
 //! slice goes to the engine, over a floor or not (`Input::Slice`).
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
 use crate::engine::Input;
-use crate::limits::{LOAD_CPU_FLOOR_PERMILLE, LOAD_NET_FLOOR_BYTES_PER_S, SAVING_AHEAD_MAX_MS, SAVING_MARKER_MAX_AGE_MS, SAVING_MARKER_MAX_BYTES};
+use crate::limits::{LOAD_CPU_FLOOR_PERMILLE, LOAD_NET_FLOOR_BYTES_PER_S};
+use crate::marker::save_marked;
 #[cfg(test)]
 use crate::limits::LOAD_SLICE_MS;
 
@@ -46,37 +46,6 @@ pub fn net_bytes(dev: &str) -> Option<u64> {
 pub fn counters() -> Option<(u64, u64)> {
     let cpu = cgroup_cpu(&std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").ok()?)?;
     Some((cpu, net_bytes(&std::fs::read_to_string("/proc/net/dev").ok()?)?))
-}
-
-/// Whether the platform's save marker (`BRIDGE_SAVING`; docs/computers.md,
-/// "The hold") says a save runs at `now_ms`, on this clock: the file holds
-/// the save's end, one decimal line, and is believed until then, its one
-/// expiry. An end more than `SAVING_AHEAD_MAX_MS` ahead is no save's (a
-/// clock that far off, or a file the platform did not write). No file, or
-/// one that is no file, past `SAVING_MARKER_MAX_BYTES`, or no time: no
-/// end. A platform from before the end was written only touches the file,
-/// keeping whatever it held (a newer one's end, long past, after a
-/// rollback): so a marker is believed `SAVING_MARKER_MAX_AGE_MS` from its
-/// mtime too, that platform's bound, as this bridge read every marker
-/// before (the debt ledger).
-pub fn save_marked(path: &Path, now_ms: u64) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
-    if !meta.is_file() {
-        return false;
-    }
-    let touched = match meta.modified().and_then(|m| m.elapsed().map_err(std::io::Error::other)) {
-        Ok(age) => age < Duration::from_millis(SAVING_MARKER_MAX_AGE_MS),
-        // dated ahead of this clock (skew), or no mtime: a save under way
-        Err(_) => true,
-    };
-    touched || its_end(path).is_some_and(|until| now_ms < until && until <= now_ms.saturating_add(SAVING_AHEAD_MAX_MS))
-}
-
-/// The end a marker holds: one decimal line within its bytes, or none.
-fn its_end(path: &Path) -> Option<u64> {
-    let mut text = String::new();
-    std::fs::File::open(path).and_then(|f| f.take(SAVING_MARKER_MAX_BYTES as u64 + 1).read_to_string(&mut text)).ok()?;
-    (text.len() <= SAVING_MARKER_MAX_BYTES).then(|| text.trim().parse().ok()).flatten()
 }
 
 /// A slice's edge: its counters, its time as the engine's clock reads it
@@ -164,59 +133,6 @@ mod tests {
         dir
     }
 
-    /// Written, and dated past the release before's bound, so only the end
-    /// it holds counts.
-    fn written(marker: &Path, text: &[u8]) {
-        std::fs::write(marker, text).unwrap();
-        let old = std::time::SystemTime::now() - Duration::from_millis(SAVING_MARKER_MAX_AGE_MS + 1_000);
-        std::fs::File::options().write(true).open(marker).unwrap().set_modified(old).unwrap();
-    }
-
-    /// Goal (FIN-1176): the save's marker is believed until the end it
-    /// carries, and never after. Valid: an end ahead, as the platform writes
-    /// it (one line). Invalid: no file, a directory, no time, a time past
-    /// its bound ahead, a file past its bytes. Replay: a newer hold's end
-    /// written over it is believed again. Restart: a marker the platform
-    /// never removed (its one try failed, or a snapshot kept it), read by a
-    /// bridge that starts after its end, is over. A marker the release
-    /// before touched (empty, or holding an end a newer release left, long
-    /// past, after a rollback) is believed by its mtime for that release's
-    /// bound (the debt ledger).
-    #[test]
-    fn a_save_is_marked_until_its_end() {
-        let dir = scratch("marked");
-        let marker = dir.join("saving");
-        let now: u64 = 1_765_000_000_000;
-        assert!(!save_marked(&marker, now), "none");
-        written(&marker, format!("{}\n", now + 15 * 60_000).as_bytes());
-        assert!(save_marked(&marker, now), "ahead");
-        assert!(save_marked(&marker, now + 15 * 60_000 - 1), "to its end");
-        assert!(!save_marked(&marker, now + 15 * 60_000), "at its end, over");
-        assert!(!save_marked(&marker, now + 60 * 60_000), "a bridge started after it");
-        written(&marker, format!("{}\n", now + 30 * 60_000).as_bytes());
-        assert!(save_marked(&marker, now + 15 * 60_000), "a newer hold's end, written over it");
-        written(&marker, format!("{}", now + SAVING_AHEAD_MAX_MS).as_bytes());
-        assert!(save_marked(&marker, now), "at its bound ahead, without a newline");
-        for bad in [format!("{}", now + SAVING_AHEAD_MAX_MS + 1), "soon".into(), "-1".into(), "1.5e12".into(), format!("{now} {now}"), format!("{}{}", "0".repeat(SAVING_MARKER_MAX_BYTES), now + 1), String::new()] {
-            written(&marker, bad.as_bytes());
-            assert!(!save_marked(&marker, now), "{bad:?}");
-        }
-        written(&marker, &[0xff, 0xfe]);
-        assert!(!save_marked(&marker, now), "no text");
-        std::fs::remove_file(&marker).unwrap();
-        std::fs::create_dir(&marker).unwrap();
-        assert!(!save_marked(&marker, now), "a directory");
-        std::fs::remove_dir(&marker).unwrap();
-        // the release before's touch: its mtime, whatever the file holds
-        std::fs::File::create(&marker).unwrap();
-        assert!(save_marked(&marker, 0) && save_marked(&marker, u64::MAX), "fresh, empty");
-        written(&marker, format!("{}\n", now - 60_000).as_bytes());
-        assert!(!save_marked(&marker, now), "an end long past");
-        std::fs::File::options().write(true).open(&marker).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
-        assert!(save_marked(&marker, now), "that end touched by the release before's hold (a rollback's)");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     /// Goal (Codex on FIN-1176's bridge PR): an edge looks at the marker
     /// before its counters, so a save that ends as they are read (its
     /// marker removed then) was marked there; at the next edge it is not.
@@ -225,7 +141,7 @@ mod tests {
     fn an_edge_looks_at_the_marker_first() {
         let dir = scratch("edge");
         let marker = dir.join("saving");
-        written(&marker, format!("{}\n", crate::log::now_ms() + 60_000).as_bytes());
+        std::fs::write(&marker, format!("{}\n", crate::log::now_ms() + 60_000)).unwrap();
         let ending = edge(&marker, || {
             std::fs::remove_file(&marker).unwrap();
             Some((1, 2))
@@ -300,7 +216,7 @@ mod tests {
         assert_eq!(over(rx.recv().await), None, "nor in the slice the hold ended in");
         assert_eq!(over(rx.recv().await), Some(true), "and after it, work again");
         // the hold let go, its marker standing while its work is copied
-        let end = |ms: u64| written(&marker, format!("{}\n", crate::log::now_ms() + ms).as_bytes());
+        let end = |ms: u64| std::fs::write(&marker, format!("{}\n", crate::log::now_ms() + ms)).unwrap();
         end(60_000);
         rx.recv().await;
         assert_eq!(over(rx.recv().await), None, "marked, it says nothing");
