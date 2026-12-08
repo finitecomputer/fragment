@@ -640,6 +640,10 @@ pub(crate) enum SigninsHook {
     /// Every connect import whose outcome was unknown is let go, as its
     /// while running out (`connection_accounts::Deciding`).
     ForgetUncertainImports,
+    /// This fragment's site sessions, redemptions and yeses name no life,
+    /// as rows from before lives were kept do (docs/technical-debt-ledger.md,
+    /// "Sign-in rows from before lives were kept").
+    AsBeforeLives(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -650,6 +654,8 @@ pub(crate) struct SigninCounts {
     /// CLI codes waiting to be typed, and the people with wrong ones counted.
     pub cli_codes: u64,
     pub cli_misses: u64,
+    /// Site sessions, redemptions and yeses that name no life yet.
+    pub unbound: u64,
 }
 
 impl Call for TestHook {

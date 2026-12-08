@@ -378,7 +378,9 @@ impl RegistryCell {
         self.row::<SigninCounts>(
             "SELECT (SELECT COUNT(*) FROM logins) AS logins, (SELECT COUNT(*) FROM redemptions) AS redemptions,
                     (SELECT COUNT(*) FROM sessions) AS sessions, (SELECT COUNT(*) FROM cli_codes) AS cli_codes,
-                    (SELECT COUNT(*) FROM cli_misses) AS cli_misses",
+                    (SELECT COUNT(*) FROM cli_misses) AS cli_misses,
+                    (SELECT COUNT(*) FROM sessions WHERE fragment IS NOT NULL AND life IS NULL) + (SELECT COUNT(*) FROM redemptions WHERE life IS NULL)
+                    + (SELECT COUNT(*) FROM consents WHERE life IS NULL) AS unbound",
             vec![],
         )?
         .ok_or_else(|| CellError::host("COUNT answered no row"))
@@ -405,6 +407,11 @@ impl RegistryCell {
                 self.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", vec![SqlStorageValue::Integer(js::now_ms() + ms.clamp(0, 600_000)), sha(&state).into()])?;
             }
             SigninsHook::ForgetUncertainImports => self.deciding.borrow_mut().forget_uncertain(),
+            SigninsHook::AsBeforeLives(fragment) => {
+                for table in ["sessions", "redemptions", "consents"] {
+                    self.exec(&format!("UPDATE {table} SET life = NULL WHERE fragment = ?"), vec![fragment.as_str().into()])?;
+                }
+            }
             SigninsHook::UnfenceConnection { email, provider } => {
                 for table in ["connection_fences", "connection_account_fences"] {
                     self.exec(
