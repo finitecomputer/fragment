@@ -442,9 +442,11 @@ Rolling back).
   `secrets/` (host secret, operator key, the door's secret and client
   secret, each made at the first start), `openbao/`, `node/` (the cell's
   project as celld runs it: its configs, a link `cell` to the release's
-  cell, celld's state in `.celld/dev`), `logs/`, and between a stop and
-  the next start `asleep-at-stop.json` (below). Only `logs/` can be
-  lost.
+  cell, celld's state in `.celld/dev`) and `logs/`. Only `logs/` can be
+  lost. A box that ran an earlier release may also hold
+  `asleep-at-stop.json` and `asleep-at-stop.lock`, the list an older
+  stop left of computers to wake: delete them, or a rollback to such a
+  release wakes those computers once.
 - **`activate` and `rollback`** switch `<prefix>/current` between
   releases, each verified file by file first; a rollback to a release of
   another schema is refused, as production's rollout refuses one
@@ -484,27 +486,22 @@ Rolling back).
   Cloudflare's 15 minutes), and a minute. celld's queue leases grow with
   it, and end only when they expire: a message in flight as celld stops
   comes back up to 91 minutes later.
-- **A stop saves first.** The unit's `ExecStop`, `fragment-box stop`,
-  runs before its SIGINT reaches celld, by the running release's own
-  binary (`/proc/$MAINPID/exe`: after `activate` or `rollback`, `current`
-  names another release, which may have no `stop`, or a cell without the
-  route). It asks the cell, signed with
-  the box's operator key, to put every running computer to sleep as its
-  owner would (`POST /api/admin/computers/sleep-running`,
-  cell/src/admin/running.rs), so what each did since its last save is
-  saved, and logs what became of each. It keeps whose computers it put
-  to sleep in `asleep-at-stop.json`, and the next `run`, once ready,
-  wakes them (`POST /api/admin/computers/wake`). Hosted Cloudflare needs
-  none of it: a deploy doesn't stop containers. A sleep, not a restart:
-  a restart owes its start at once, which began on the node being
-  stopped and was cut short with it. One that starts again anyway
-  (always on, or opened by its owner) while the others sleep is put to
-  sleep again once they have, so what a stop can still cut short is the
-  moment's work before celld stops; the next start goes back to its
-  save. The unit gives a stop 15 minutes
-  (`TimeoutStopSec`), and the sleeps 14 at most, one sleep's steps; a
-  computer past that is said to have timed out, and stops with the
-  rest.
+- **A stop leaves the computers running.** The unit's stop is its
+  SIGINT to Fragment's processes. celld keeps its containers
+  (`CELLD_KEEP_CONTAINERS`, seam 2's Cleanup), so each agent's computer
+  runs on through a restart of Fragment, saved or not, and its own
+  computer object takes it back at the next start, as after a crash.
+  Nothing asks every computer anything as the box stops: a computer is
+  its agent's, and only its own object starts, saves or stops it. Hosted
+  Cloudflare is the same: a deploy doesn't stop containers. A stop of
+  the engine or of the box's VM (an engine upgrade, a reboot, a power
+  cut) ends the computers with it. At the next start each computer
+  object finds its container gone and goes on from its last save: one
+  whose work had ended lost nothing, and counts as having slept; one at
+  work starts again at once, without what it did since its last save. An
+  awake computer saves once its work ends and every 15 minutes while it
+  works (`SAVE_EVERY_MS`, docs/computers.md, Lifecycle), so that is 15
+  minutes of work at most.
 
 ## Running it
 

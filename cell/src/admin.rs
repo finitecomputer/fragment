@@ -30,7 +30,6 @@ use crate::registry::trials::{TrialChange, TrialGet, TrialList, TrialNew};
 use crate::{ask_registry, json_answer, read_body};
 
 pub(crate) mod reads;
-mod running;
 
 /// The cell's binding to the admin Worker (cell/wrangler.jsonc `services`).
 const BINDING: &str = "ADMIN";
@@ -100,10 +99,6 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         // the finite.computer move's moves, and staff's acts on one
         (m, ["migrations", rest @ ..]) => crate::migrations::admin(env, cfg, &by, m, rest, url, &bytes).await,
         (Method::Post, ["objects", class, "wake"]) => json_answer(&crate::routed::wake(env, class, body(&bytes)?).await?),
-        // a deployment's stop, and its start again: running computers put
-        // to sleep, then woken, each as its owner would (admin/running.rs)
-        (Method::Post, ["computers", "sleep-running"]) => json_answer(&running::sleep_running(env, &by).await?),
-        (Method::Post, ["computers", "wake"]) => json_answer(&running::wake(env, &by, &bytes).await?),
         (Method::Get, ["log"]) => {
             let before = param(url, "before").map(|b| b.parse::<u64>().map_err(|_| CellError::invalid("`before` is an entry's number"))).transpose()?;
             json_answer(&reads::log(env, before).await?)

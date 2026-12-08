@@ -310,20 +310,23 @@ stops one unsaved:
 - the engine restarting (below);
 - its saves failing for 30 minutes, the longest a computer runs unsaved.
 
-The work lost is what the computer did since its last save. See what the
-last stop said of it, in the box:
-
-```sh
-journalctl -u fragment-box -o cat | grep 'fragment-box stop'
-```
-
-`not saved`, `failed` or `timed out` beside that computer says why its
-save didn't finish.
+The work lost is what the computer did since its last save: an agent's
+computer saves once its work ends and every 15 minutes while it works.
 
 **Fix:** none for the work already lost. A UPS keeps a power cut from
 reaching the box ([prepare.md](prepare.md)). For saves that fail, send
-Finite the stop's lines and the end of Fragment's log (`journalctl -u
-fragment-box -n 200`).
+Finite the end of Fragment's log (`journalctl -u fragment-box -n 200`).
+
+### Each stop of Fragment ends `failed`, with `usage: fragment-box run`
+
+**Cause:** Fragment's unit still has the `ExecStop` line of an earlier
+release, which asked every computer to sleep at each stop. Releases
+since leave the computers running, and have no `stop` to run.
+
+**Fix:** in `/etc/systemd/system/fragment-box.service`, delete the
+`ExecStop=` line and its comment, and set `TimeoutStopSec=90`, as
+[Step 11](install.md#step-11-the-stack-as-a-service) shows. Then run
+`sudo systemctl daemon-reload`.
 
 ### Every awake agent stopped at once
 
