@@ -615,8 +615,9 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # `<image>=sha256:…` pairs (preview-image, above)
           PREVIEW_IMAGES: ${{ needs.preview-image.outputs.images }}
-          # Empty after a failed lookup/build: deploy still proceeds, with
-          # no update header. Only a verified published release is named.
+          # Empty on master and after a failed lookup/build: deploy still
+          # proceeds, naming the CLI release finite.chat names now. Only a
+          # verified published release is named.
           FRAGMENT_RELEASED_CLI_VERSION: ${{ needs.cli-release.result == 'success' && needs.cli-release.outputs.version || (needs.cli-version.result == 'success' && needs.cli-version.outputs.version) || '' }}
 
   # A master push whose deploy did not end green: this run's summary names
@@ -659,7 +660,8 @@ jobs:
 
   # Release new CLI inputs after green tests and before production deploys.
   # Unchanged inputs reuse their published release. A failed lookup/build
-  # never blocks deploy, which then advertises no available CLI version.
+  # never blocks deploy, which then names the CLI release finite.chat
+  # names as it deploys: the one before (xtask/src/deploy.rs).
   cli-version:
     needs: [proven, check, e2e]
     if: >-

@@ -370,7 +370,7 @@ pub(crate) async fn profiles(env: &Env, mut ids: Vec<String>) -> BTreeMap<String
     for answer in join_all(asked).await {
         match answer {
             Ok(a) => all.extend(a.profiles),
-            Err(e) => console_error!("sharing's profiles: {:?} {}", e.code, e.message),
+            Err(e) => console_error!("sharing's profiles: {:?}", e.code),
         }
     }
     name_agents(env, &mut all).await;
@@ -1121,7 +1121,7 @@ pub(crate) async fn access(env: &Env, url: &Url, who: &Signed) -> CellResult<Acc
                 }
                 // deleted since its row was read, or not answering now:
                 // its row keeps its counts
-                Err(e) => console_error!("the access view did not read {name} ({:?}): {}", e.code, e.message),
+                Err(e) => console_error!("the access view did not read {name} ({:?})", e.code),
             }
         }
     }

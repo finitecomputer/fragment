@@ -632,10 +632,13 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
 
     // a hash changed; then a move whose isolate goes as it runs, its
     // leftovers deleted first, gone on with at its stop's next look
+    // its owner lets Finite diagnose it (FIN-1108): its failed line says
+    // what its check found (`said`, its job's words, which name a file)
     let (owner, id, talker) = saves_computer(s, api)?;
+    let diagnosed = api.signed(&owner, "PUT", &format!("/api/computers/{id}/diagnose"), Some(&json!({ "on": true })))?;
     let (ok, seen) = failed_move(s, api, &owner, &id, &talker, "mismatch")?;
-    let found = lines(s, &id).into_iter().any(|l| l["move"] == "failed" && l["why"].as_str().is_some_and(|w| w.contains("found")));
-    s.ok(MOVE_CHECKS[6], ok && (!local || found), json!({ "seen": seen, "lineSaysFound": found }));
+    let found = lines(s, &id).into_iter().any(|l| l["move"] == "failed" && l["why"] == "its check failed" && l["said"].as_str().is_some_and(|w| w.contains("found")));
+    s.ok(MOVE_CHECKS[6], diagnosed.status == 200 && ok && (!local || found), json!({ "diagnosed": diagnosed.status, "seen": seen, "lineSaysFound": found }));
     let leftovers = moved_state(api, &id)["move"]["leftovers"] == true;
     let armed = lever_with(api, &id, json!({ "op": "fpac-move-fail", "step": "cut" }))?;
     let slept = moving_sleep(s, api, &owner, &id);
@@ -915,12 +918,13 @@ fn first_lives(s: &mut Suite, api: &Api) -> Result<Option<u64>> {
             Some(n) => n > 0,
             None => false,
         };
-        // the node's lines say why it fell back: its device blank (nothing
-        // shipped), or its filesystem unmountable (a format cut short)
+        // the node's lines say what it found as it fell back: its device
+        // blank (nothing shipped), or its filesystem unmountable (a format
+        // cut short)
         let told = !local || {
             let fallen = unusable_of(s, &id);
-            let why = if shipped == Some(0) { "blank" } else { "would not mount" };
-            let said = fallen.iter().all(|u| u["fellBackTo"] == "none (a new disk)" && u["why"].as_str().is_some_and(|w| w.contains(why)));
+            let why = if shipped == Some(0) { "blank" } else { "unmountable" };
+            let said = fallen.iter().all(|u| u["fellBackTo"] == "none (a new disk)" && u["found"] == why);
             life["fellBack"] = json!(fallen);
             said && fallen.len() == usize::from(fell)
         };

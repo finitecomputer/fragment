@@ -154,14 +154,24 @@ pub async fn connect_ws(base: &Base, path: &str, headers: &[(&str, String)]) -> 
         req.headers_mut().insert(name, value.parse().map_err(|_| "a header value that is not text".to_string())?);
     }
     let open = async {
-        let tcp = TcpStream::connect((base.host.as_str(), base.port)).await.map_err(|e| format!("{url}: {e}"))?;
+        let tcp = TcpStream::connect((base.host.as_str(), base.port)).await.map_err(|e| {
+            // the platform unreached: counted for its next read of the view
+            let why = format!("{url}: {e}");
+            crate::reach::failed(&why);
+            why
+        })?;
         let _ = tcp.set_nodelay(true);
         let (ws, _) = tokio_tungstenite::client_async_with_config(req, tcp, Some(ws_config())).await.map_err(|e| format!("{url}: {e}"))?;
         Ok::<_, String>(ws)
     };
     match tokio::time::timeout(Duration::from_millis(limits::WS_OPEN_TIMEOUT_MS), open).await {
         Ok(r) => r,
-        Err(_) => Err(format!("{url}: no answer in {} ms", limits::WS_OPEN_TIMEOUT_MS)),
+        Err(_) => {
+            // the platform unreached: counted for its next read of the view
+            let why = format!("{url}: no answer in {} ms", limits::WS_OPEN_TIMEOUT_MS);
+            crate::reach::failed(&why);
+            Err(why)
+        }
     }
 }
 

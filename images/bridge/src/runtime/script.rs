@@ -109,9 +109,9 @@
 //!   linked`, `door said <seq>`, `door bound`, `door poked <what>` (and
 //!   `, its share link shown` when the answer holds it), or `door
 //!   refused: <why>`;
-//! - `vault-ask <name> <host|-> <why>`: its person asked for a secret
-//!   with the fragment CLI, `fragment vault ask <name> --to <host> --why
-//!   <why>` (`-`: no host), as the agent,
+//! - `vault-ask [--replace] <name> <host|-> <why>`: its person asked for a
+//!   secret with the fragment CLI, `fragment vault ask <name> --to <host>
+//!   --why <why> [--replace]` (`-`: no host), as the agent,
 //!   the turn waiting on their card: the reply is `vault-asked <state>
 //!   <placeholder, or none>`, or `vault-ask refused: <why>`;
 //! - `ask <agent> <words>`: another agent of its computer asked `<words>`
@@ -684,16 +684,24 @@ async fn ask_another(agent: &crate::runtime::Agent, chat: &str, turn: &str, rest
 /// CLI a minute past: this a little more.
 const VAULT_ASK_WAIT: Duration = Duration::from_secs(12 * 60);
 
-/// `vault-ask <name> <host|-> <why>`: the CLI's ask, as the agent
-/// (`vault-ask-nowait`: `--no-wait`, answered with the ask's id and link).
+/// `vault-ask [--replace] <name> <host|-> <why>`: the CLI's ask, as the
+/// agent (`vault-ask-nowait`: `--no-wait`, answered with the ask's id and
+/// link; `--replace`: a secret its person keeps, asked to be replaced).
 async fn vault_ask(agent: &crate::runtime::Agent, rest: &str, no_wait: bool) -> String {
+    let (replace, rest) = match rest.trim().strip_prefix("--replace ") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
     let mut words = rest.trim().splitn(3, char::is_whitespace);
     let (Some(name), Some(host), Some(why)) = (words.next(), words.next(), words.next()) else {
-        return "say `vault-ask <name> <host|-> <why>`".into();
+        return "say `vault-ask [--replace] <name> <host|-> <why>`".into();
     };
     let mut args = vec!["--json", "vault", "ask", name, "--why", why.trim()];
     if host != "-" {
         args.extend(["--to", host]);
+    }
+    if replace {
+        args.push("--replace");
     }
     if no_wait {
         args.push("--no-wait");

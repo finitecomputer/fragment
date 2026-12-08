@@ -146,7 +146,7 @@ async fn sleep_one(env: &Env, person: &str, deadline: i64, again: bool) -> Optio
         }
         None => out["outcome"] = json!("timed_out"),
     }
-    worker::console_log!("{}", json!({ "sleep_running": out }));
+    worker::console_log!("{}", json!({ "sleep_running": unworded(&out) }));
     Some(out)
 }
 
@@ -190,7 +190,7 @@ async fn wake_one(env: &Env, person: &str, deadline: i64) -> Value {
         }
         None => out["outcome"] = json!("timed_out"),
     }
-    worker::console_log!("{}", json!({ "wake": out }));
+    worker::console_log!("{}", json!({ "wake": unworded(&out) }));
     out
 }
 
@@ -247,4 +247,15 @@ async fn decode(mut res: worker::Response) -> CellResult<View> {
         return Err(if status == 404 { CellError::new(ErrorCode::NotFound, why) } else { CellError::host(why) });
     }
     serde_json::from_slice(&bytes).map_err(|e| CellError::host(format!("a computer's view: {e}")))
+}
+
+/// What an operator's sleep or wake logs: its outcome, never its `why`
+/// (a computer's or an error's words: FIN-1108); the operator's answer
+/// holds it.
+fn unworded(out: &Value) -> Value {
+    let mut logged = out.clone();
+    if let Some(o) = logged.as_object_mut() {
+        o.remove("why");
+    }
+    logged
 }

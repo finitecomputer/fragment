@@ -635,6 +635,38 @@ test("an empty field posts nothing and says so; Decline sends no value", async (
   assert.deepEqual([p.calls[0].path, p.calls[0].body], [`${ASK}/decline`, {}], "Decline takes no field");
 });
 
+test("a Save the Vault refuses (its paste breaks a rule): the card stays, and the server's words are a failure under its field, not a line like its own", async (t) => {
+  const p = page(t, [asked({ detail: "Only api.github.com would receive it." })]);
+  fieldIn(p).value = "two words";
+  p.tap(asked().id, "Save");
+  const said = "a secret's value: 1 to 4096 printable characters, with no space";
+  p.calls[0].fail(Object.assign(new Error(said), { status: 400 }));
+  await settle();
+  p.calls[1].ok({ notices: [asked({ detail: "Only api.github.com would receive it." })] });
+  await settle();
+  const row = p.box.children[0];
+  const order = walk(row).filter((n) => n.tag === "p" || n.tag === "input");
+  const line = order.find((n) => n.textContent === said);
+  assert.ok(line, `the server's words are drawn: ${JSON.stringify(p.shown())}`);
+  assert.match(line.className, /\bnotice-failed\b/, "drawn as a failure, not as the card's own words");
+  assert.equal(order.at(-1), line, "under its field, where the person pasted: the last of its words");
+  assert.equal(order.at(-2), fieldIn(p), "its field still drawn, just above it");
+  assert.equal(fieldIn(p).value, "two words", "what they pasted kept, to correct and Save again");
+  assert.deepEqual(p.shown()[0].actions, [{ label: "Save", enabled: true }, { label: "Decline", enabled: true }], "its answers back, to try again");
+});
+
+test("a notice with no field, refused: the server's words are a failure under its words", async (t) => {
+  const q = page(t, [paused({ detail: "Your shared key's hourly cap" })]);
+  q.tap("key_paused:elevenlabs", "Allow up to $20 an hour");
+  q.calls[0].fail(Object.assign(new Error("That key isn't paused any more."), { status: 409 }));
+  await settle();
+  q.calls[1].ok({ notices: [paused({ detail: "Your shared key's hourly cap" })] });
+  await settle();
+  const words = walk(q.box.children[0]).filter((n) => n.tag === "p");
+  assert.equal(words.at(-1).textContent, "That key isn't paused any more.");
+  assert.match(words.at(-1).className, /\bnotice-failed\b/);
+});
+
 test("what the person pasted survives a redraw of the band, goes with its notice, and is discarded if the held grant changes", (t) => {
   const p = page(t, [asked()]);
   const input = fieldIn(p);
@@ -723,4 +755,30 @@ test("a focused Vault ask deep link highlights and auto-focuses the card, then c
   focusId = "vault_ask:ffffffffffffffffffffffffffffffff";
   ui.renderComputer();
   assert.deepEqual(cleared, [true, false], "cleared as missing");
+});
+
+test("quiet notices stay out of the top banner while banner notices keep showing", (t) => {
+  const p = page(t, [
+    { id: "update:0123456789ab", kind: "update", level: "info", title: "An update is ready for your computer", quiet: false, actions: [] },
+    { id: "announce:1", kind: "release", level: "info", title: "What's new in Finite", quiet: true, actions: [] },
+    { id: "credit_low:2026-12", kind: "credit_low", level: "warn", title: "Running low on credit", quiet: true, actions: [] },
+  ]);
+  assert.deepEqual(p.shown().map((r) => r.id), ["update:0123456789ab"], "only non-quiet notices render in the top banner");
+});
+
+test("dismissible banner notice shows Dismiss button and posts /api/notices/dismiss", async (t) => {
+  const p = page(t, [
+    { id: "announce:banner1", kind: "announcement", level: "info", title: "Scheduled maintenance", text: "Brief restart tonight.", quiet: false, dismissible: true, actions: [] },
+  ]);
+  assert.deepEqual(p.shown()[0].actions, [{ label: "Dismiss", enabled: true }], "dismissible banner row renders a Dismiss button");
+  p.tap("announce:banner1", "Dismiss");
+  assert.equal(p.calls.length, 1);
+  assert.equal(p.calls[0].method, "POST");
+  assert.equal(p.calls[0].path, "/api/notices/dismiss");
+  assert.deepEqual(p.calls[0].body, { id: "announce:banner1" });
+  p.calls[0].ok({ ok: true });
+  await settle();
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  assert.deepEqual(p.shown(), [], "banner clears once dismissed");
 });

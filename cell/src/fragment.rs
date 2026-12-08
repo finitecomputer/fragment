@@ -1096,7 +1096,7 @@ impl FragmentCell {
     fn ready(&self) -> CellResult<()> {
         self.schema.ready()?;
         if let Err(e) = self.reach_told() {
-            worker::console_error!("its owner's row was not told its reach: {}", e.message);
+            worker::console_error!("its owner's row was not told its reach: {:?}", e.code);
         }
         Ok(())
     }
@@ -1784,7 +1784,7 @@ impl FragmentCell {
             return;
         }
         if let Err(e) = crate::vault::ended(&self.env, owner, name, life).await {
-            console_error!("{name}: its ended life's Vault grants were not marked ({:?}): {}", e.code, e.message);
+            console_error!("{name}: its ended life's Vault grants were not marked ({:?})", e.code);
         }
     }
 
@@ -1799,7 +1799,7 @@ impl FragmentCell {
         let Some(life) = life else { return };
         let forget = crate::registry::calls::ForgetSite { fragment: name.to_string(), ended: Some(life) };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {
-            console_error!("{name}: its ended life's sign-ins were not forgotten by the registry ({:?}): {}", e.code, e.message);
+            console_error!("{name}: its ended life's sign-ins were not forgotten by the registry ({:?})", e.code);
         }
     }
 
@@ -1999,7 +1999,7 @@ impl FragmentCell {
         let searched = self.search_woke.replace(false);
         if searched {
             if let Err(e) = self.schedule().await {
-                console_error!("{}", json!({ "event": "search.arm-failed", "code": e.code, "message": e.message }));
+                console_error!("{}", json!({ "event": "search.arm-failed", "code": e.code }));
             }
         }
         laps.lap("search");
@@ -2010,7 +2010,7 @@ impl FragmentCell {
         if listed {
             self.flush_index().await;
             if let Err(e) = self.schedule().await {
-                console_error!("{}", json!({ "event": "listed.arm-failed", "code": e.code, "message": e.message }));
+                console_error!("{}", json!({ "event": "listed.arm-failed", "code": e.code }));
             }
         }
         laps.lap("listed");

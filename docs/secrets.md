@@ -86,6 +86,17 @@ their Vault and never move, and an app's own stay with the app).
 
 - **A value goes in and never comes out.** No answer, list, log, event or
   wipe report names one; the person who set it cannot read it back.
+- **A value is what was pasted, its ends trimmed** (FIN-1144): the spaces
+  and line ends at either end are dropped; the rest is plain ASCII's
+  printing characters, with a space inside only where its place carries
+  one as it is (a header, or a half of basic auth; never a query
+  parameter). Anything else a paste brings (an invisible character a
+  message app added, a space that isn't plain, a control character, a
+  curly quote) is refused, never dropped, in words that name its kind and
+  after which character it is, never the value: Settings → Secrets, the
+  ask's card and `fragment vault set` show those words. A release from
+  before places no value with a space, so Vault step 5 makes this one
+  forward only (docs/MODEL.md, "Calls between releases").
 - **Only its person says where a value goes** (`fragment_core::vault::check`):
   its hosts, place and agents, with its value or, set again with none,
   keeping the one held. A kept value keeps its kind: a Nostr key stays a
@@ -251,8 +262,9 @@ Pipes) keeps each person's connections in their Vault
 ### An agent asks
 
 An agent that needs a secret asks its person for it (`fragment vault ask
-<name> --why "…" [--to <host>]`; docs/api.md, "A person's Vault"), the
-way T3 Code's secret prompt does: the agent never sees what they give.
+<name> --why "…" [--to <host>] [--replace]`; docs/api.md, "A person's
+Vault"), the way T3 Code's secret prompt does: the agent never sees what
+they give.
 
 - **The card is the platform's.** The ask waits in the person's Vault and
   shows as one of their notices (`vault/notices`), in the band the shell
@@ -279,16 +291,24 @@ way T3 Code's secret prompt does: the agent never sees what they give.
   the card has the masked field, Save to Vault and Decline: Save to
   Vault makes the secret toward the hosts asked, for the asking agent
   alone. For a name the
-  person keeps, it has Allow and Decline and no field, and says what an
-  Allow adds (this agent, new hosts, and that its other agents could send
-  there too): Allow keeps the sealed value and its place. Either answer
-  carries the secret's revision as the card showed it (`held`); one that
-  changed since is refused (409), checked again after a seal. An ask is
+  person keeps, it has the masked field, Allow, Replace and Decline, and
+  says what an Allow adds (this agent, new hosts, and that its other
+  agents could send there too): Allow keeps the sealed value and its
+  place, and Replace (FIN-1144) does the same with the value pasted in
+  place of the sealed one, so a person who saved a wrong key fixes it
+  from the card, never only from Settings. An agent whose call its key's
+  provider refused asks with `--replace`: its card leads with the field
+  and Replace, beside Decline, and says that its other agents and apps get
+  the new value too. A Replace is checked as a value's put is (the rule
+  above); the agent hears it as a Save (`saved`), and its stand-in is the
+  same. Each answer carries the secret's revision as the card showed it
+  (`held`); one that changed since is refused (409), checked again after
+  a seal. An ask is
   checked as its answer's write will be, and refused as the agent asks,
   in the same words, with no card drawn, when that write would be: a new
-  secret in a Vault that keeps 64, an Allow past a secret's own 8 hosts or
-  16 agents, or either taking the Vault past its 8 hosts (above: every
-  distinct one, the catalog's too). No one is asked to answer what the
+  secret in a Vault that keeps 64, an Allow or a Replace past a secret's
+  own 8 hosts or 16 agents, or either taking the Vault past its 8 hosts
+  (above: every distinct one, the catalog's too). No one is asked to answer what the
   write would refuse. So a refusal can tell an agent its person's Vault is
   full, or that it keeps a name: an ask reaches only the asking agent's
   own person's Vault, and their agents may see everything they have
@@ -311,7 +331,8 @@ way T3 Code's secret prompt does: the agent never sees what they give.
   and their Vault keeps at most 64, ended ones an hour.
 - **Kept beside the Vault's tables, not in them**: each ask is a key of the
   Vault's own key-value storage (`ask:<id>`), so its schema has no step
-  for asks. A release from before them never reads those keys and, rolled
+  for asks. Whether it asks to replace is kept beside the ask, not in it,
+  so a release from before reads it as an ask of its own (an Allow card). A release from before them never reads those keys and, rolled
   back to, serves the Vault as it was. A wipe deletes them with the rest;
   one by such a release leaves them, and the Vault, wiped, deletes them
   before anything reads it again.

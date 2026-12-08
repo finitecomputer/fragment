@@ -119,7 +119,7 @@ impl State {
         match f.try_lock() {
             Ok(()) => Ok(f),
             Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
-                "another fragment-box runs on {} (it holds {}): two would share its data, and this one's cleanup would remove the other's computers. Stop, start and restart Fragment with systemctl",
+                "another fragment-box runs on {} (it holds {}): two would share its data and its computers. Stop, start and restart Fragment with systemctl",
                 self.root.display(),
                 path.display()
             ),
@@ -344,6 +344,8 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         observability: None,
         platform_url: config.platform_url.clone(),
         deploy_id: Some(release.manifest.version.clone()),
+        // the CLI release it was packed with: its `/cli/` install's
+        cli_version: release.manifest.cli.clone(),
         operators: Some(operators.join(",")),
         migrations: None,
         signins_pending_max: None,
@@ -356,6 +358,10 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         doors: false,
         computer_internet: true,
         door_internet: true,
+        // the krun engine answers each intercepted name itself, at an
+        // address of its own: nothing to pin (docs/computers.md, "The
+        // platform's names")
+        computer_pin: None,
         computer_unsaved_max_ms: None,
         computer_disks: None,
         // the connections its config names, their tokens in their people's
@@ -434,17 +440,28 @@ pub fn celld_tools(config: &Config, release: &Release) -> Result<devstack::celld
     engine.check()?;
     let celld = release.bin("celld");
     let settings = celld_settings(config)?;
-    takes_egress_services(&celld, &settings)?;
+    takes_box_settings(&celld, &settings)?;
     Ok(devstack::celld::CelldTools { celld, esbuild: release.bin("esbuild"), engine, settings })
 }
 
-/// What the box sets for its node's celld: its egress (`egress_settings`)
-/// and its handlers' budget (`HANDLER_BUDGET_S`).
+/// What the box sets for its node's celld: its egress (`egress_settings`),
+/// its handlers' budget (`HANDLER_BUDGET_S`), and that its computers
+/// outlive the node's process (`KEEP_VAR`).
 pub fn celld_settings(config: &Config) -> Result<Vec<(String, String)>> {
     let mut settings = egress_settings(config)?;
     settings.push((HANDLER_BUDGET_VAR.into(), HANDLER_BUDGET_S.to_string()));
+    settings.push((KEEP_VAR.into(), "1".into()));
     Ok(settings)
 }
+
+/// celld's setting that keeps a node's containers across its processes
+/// (FIN-1077): a start keeps what the last process left and each agent's
+/// computer object takes its own back as it next runs, a stop or a crash
+/// leaves them running, and one no object claims within 45 minutes is
+/// destroyed. So a restart of Fragment, planned or not, loses no work a
+/// computer has not saved yet; without it, celld destroys every computer
+/// at each start and stop, as dev's node does.
+pub const KEEP_VAR: &str = "CELLD_KEEP_CONTAINERS";
 
 /// celld's bound on one JavaScript handler, in seconds: past it, celld
 /// cuts the handler. Its default is 300.
@@ -511,26 +528,35 @@ fn base_urls(models: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// Whether `celld` takes `settings` (its settings are checked before it
-/// does anything, `--version` included), and knows the services setting at
-/// all: a celld from before it would ignore it, and its public-only egress
-/// would then refuse the door and the code store, so every sign-in would
-/// fail. Such a celld is refused here, saying so: a box never runs with its
-/// egress open.
-pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Result<()> {
+/// does anything, `--version` included), and knows each setting the box
+/// relies on, refusing a celld from before one, saying so:
+/// - the services setting: such a celld would ignore it, and its
+///   public-only egress would then refuse the door and the code store, so
+///   every sign-in would fail. A box never runs with its egress open;
+/// - the setting that keeps the computers (`KEEP_VAR`): such a celld would
+///   destroy every agent's computer at each start and stop of Fragment,
+///   with what it had not saved yet.
+pub fn takes_box_settings(celld: &Path, settings: &[(String, String)]) -> Result<()> {
     let run = |env: &[(String, String)]| -> Result<std::process::Output> {
         let mut cmd = std::process::Command::new(celld);
-        cmd.arg("--version").env_remove(PUBLIC_ONLY_VAR).env_remove(SERVICES_VAR);
+        cmd.arg("--version").env_remove(PUBLIC_ONLY_VAR).env_remove(SERVICES_VAR).env_remove(KEEP_VAR);
         for (k, v) in env {
             cmd.env(k, v);
         }
         cmd.output().with_context(|| format!("run {} --version", celld.display()))
     };
     let taken = run(settings)?;
-    anyhow::ensure!(taken.status.success(), "{} refuses the box's egress: {}", celld.display(), String::from_utf8_lossy(&taken.stderr).trim());
+    anyhow::ensure!(taken.status.success(), "{} refuses the box's settings: {}", celld.display(), String::from_utf8_lossy(&taken.stderr).trim());
     let probe = run(&[(PUBLIC_ONLY_VAR.into(), "1".into()), (SERVICES_VAR.into(), "not-a-service".into())])?;
     anyhow::ensure!(
         !probe.status.success() && String::from_utf8_lossy(&probe.stderr).contains(SERVICES_VAR),
         "{} predates {SERVICES_VAR}: its public-only egress would refuse the box's own door and code store. Use a release whose celld opens them",
+        celld.display()
+    );
+    let probe = run(&[(KEEP_VAR.into(), "not-a-flag".into())])?;
+    anyhow::ensure!(
+        !probe.status.success() && String::from_utf8_lossy(&probe.stderr).contains(KEEP_VAR),
+        "{} predates {KEEP_VAR}: it would destroy every agent's computer at each start and stop of Fragment, with what it had not saved. Use a release whose celld keeps them",
         celld.display()
     );
     Ok(())
@@ -553,23 +579,23 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
     }
     // From here on a stop (systemd's SIGINT to the unit's group) reaches the
-    // node, which stops its computers, its image builds and itself, while
-    // this process outlives it to remove what it left on the engine; a stop
-    // during the first start's image build ends the build, never leaves it.
-    // Any other termination kills what this process started, then removes
-    // the same. Before anything starts, so nothing is left unwatched.
+    // node, which stops its image builds and itself, while this process
+    // outlives it to remove a build it left; a stop during the first
+    // start's image build ends the build, never leaves it. Any other
+    // termination kills what this process started, then removes the same.
+    // Before anything starts, so nothing is left unwatched. The agents'
+    // computers are never removed here: the node keeps them (`KEEP_VAR`)
+    // for its next start, where each agent's takes its own back.
     let interrupt = devstack::signals::outlive_interrupt()?;
     let engine = tools.engine.clone();
-    let project = state.node();
     devstack::signals::on_termination(move |signal| {
-        println!("fragment-box: signal {signal}: stopped the node; removing the computers it left");
+        println!("fragment-box: signal {signal}: stopped the node; its computers stay on the engine for its next start");
         // a stop asked for (an operator's SIGTERM), as the unit's SIGINT
-        // is: it ends clean, as `xtask dev` does, unless what the node left
-        // stays on the engine
-        let code = match engine.remove(&project) {
+        // is: it ends clean, unless an image build the node left stays
+        let code = match engine.remove_orphan_builder() {
             Ok(_) => 0,
             Err(e) => {
-                println!("fragment-box: could not remove the node's computers: {e:#}");
+                println!("fragment-box: could not remove the image build the node left: {e:#}");
                 1
             }
         };
@@ -583,10 +609,10 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         Ok(started) => started,
         Err(e) => {
             devstack::signals::wait_if_terminating();
-            let removed = tools.engine.remove(&state.node());
+            let removed = tools.engine.remove_orphan_builder();
             match &removed {
-                Ok(removed) => println!("fragment-box: stopped before its node was ready; removed {removed} computers left on the engine"),
-                Err(r) => println!("fragment-box: could not remove the node's computers: {r:#}"),
+                Ok(_) => println!("fragment-box: stopped before its node was ready; its computers stay on the engine for its next start"),
+                Err(r) => println!("fragment-box: could not remove the image build the node left: {r:#}"),
             }
             if interrupt.settle()? {
                 removed?;
@@ -634,8 +660,8 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     // until a stop is asked for, or the node or OpenBao ends by itself,
     // which fails the run, whatever its status (devstack's watch.rs)
     let end = devstack::watch::until_end(node, Some(&mut bao), interrupt)?;
-    let removed = tools.engine.remove(&state.node())?;
-    println!("fragment-box: {}; removed {removed} computers it left", end.line());
+    tools.engine.remove_orphan_builder()?;
+    println!("fragment-box: {}; its computers left running stay on the engine for its next start", end.line());
     drop(bao);
     drop(inbox);
     end.result()
@@ -1085,7 +1111,7 @@ mod tests {
         fs::copy(repo.join(devstack::ADMIN_CONFIG), cell.join(devstack::ADMIN_CONFIG)).unwrap();
         fs::write(cell.join("entry.mjs"), "").unwrap();
         fs::write(cell.join("build/admin/index.js"), "").unwrap();
-        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], files: Default::default() };
+        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], cli: Some("0.15.26".into()), files: Default::default() };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
     }
@@ -1131,7 +1157,7 @@ mod tests {
         for absent in ["FRAGMENT_EGRESS_LOCAL", "FRAGMENT_AI_URL", "FRAGMENT_MAIL_URL", "STRIPE", "FRAGMENT_TEST_SECRET", "FRAGMENT_PROVIDERS", "s3cret"] {
             assert!(!vars.contains(absent), "{absent} in {vars}");
         }
-        for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300"] {
+        for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_CLI_VERSION=0.15.26", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300"] {
             assert!(vars.contains(present), "{present} not in {vars}");
         }
         // apps' jobs: the box's own services are refused before a fetch
@@ -1259,6 +1285,8 @@ mod tests {
         assert_eq!(budget, 5_460, "six drives of 15 minutes, and a minute");
         assert!(budget * 1_000 > (1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64 && budget > 300);
         assert_eq!(settings[..2], egress_settings(&config).unwrap()[..], "the egress beside it");
+        // FIN-1077: its computers outlive the node's process, for its next start
+        assert!(settings.contains(&(KEEP_VAR.to_string(), "1".to_string())), "the node keeps its computers: {settings:?}");
         fs::remove_dir_all(&root).unwrap();
     }
 

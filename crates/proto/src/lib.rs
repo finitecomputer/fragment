@@ -2963,6 +2963,29 @@ pub fn canonical_json(v: &Value) -> String {
     out
 }
 
+/// The object key serde_json keeps for itself. Since 1.0.157 (the fix for
+/// RUSTSEC-2026-0649) it refuses to keep JSON as raw JSON when an object
+/// in it has this key first, and the platform keeps an operation's input,
+/// a record's body and an app's answer as raw JSON, written with each
+/// object's keys sorted (`canonical_json`; serde_json's own map sorts them
+/// too). So JSON with an object whose least key is this one is refused
+/// where it comes in (`kept_raw`), before anything is written.
+pub const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+/// Why serde_json would not keep some JSON as raw JSON (its error, `e`),
+/// in words.
+pub fn unkept_raw(e: &serde_json::Error) -> String {
+    format!("an object in it has {RESERVED_KEY:?} as its first key (keys sorted), which serde_json keeps for itself ({e})")
+}
+
+/// `json`, as `canonical_json` writes it, kept as serde_json keeps raw
+/// JSON, or why it would not be (`unkept_raw`). Only for JSON the
+/// platform wrote: any other refusal (whitespace, a syntax error) would be
+/// named wrongly.
+pub fn kept_raw(json: &str) -> Result<&RawValue, String> {
+    serde_json::from_str(json).map_err(|e| unkept_raw(&e))
+}
+
 fn write_canonical(v: &Value, out: &mut String) {
     match v {
         Value::Object(map) => {
@@ -3305,6 +3328,31 @@ mod tests {
         let b: Value = serde_json::from_str(r#"{"a":{"c":3,"d":2},"b":1}"#).unwrap();
         assert_eq!(canonical_json(&a), canonical_json(&b));
         assert_eq!(canonical_json(&a), r#"{"a":{"c":3,"d":2},"b":1}"#);
+    }
+
+    /// JSON as a client may send it: the reserved key after another, which
+    /// the parser keeps as an ordinary key (an object naming it first is
+    /// serde_json's own form, refused or unwrapped as it is parsed).
+    fn naming_it(before: &str) -> Value {
+        serde_json::from_str(&format!(r#"{{"text":"hi","x":[1,{{"{before}":1,"{RESERVED_KEY}":2}}]}}"#)).unwrap()
+    }
+
+    /// `kept_raw` refuses what serde_json refuses: an object whose least
+    /// key is `RESERVED_KEY` (`b` sorts after it, so it is written first),
+    /// as `to_raw_value` does on the same value (the append's path). With a
+    /// key that sorts before it (`!`), or none, both keep it. If serde_json
+    /// renames its key or changes its rule, this fails.
+    #[test]
+    fn kept_raw_refuses_what_serde_json_refuses() {
+        let named = naming_it("b");
+        let why = kept_raw(&canonical_json(&named)).unwrap_err();
+        assert!(why.contains(RESERVED_KEY), "{why}");
+        assert!(serde_json::value::to_raw_value(&named).is_err());
+        for kept in [naming_it("!"), serde_json::json!({ "text": "hi", "n": [1, { "m": 2 }] }), serde_json::json!({ "a": RESERVED_KEY })] {
+            let text = canonical_json(&kept);
+            assert_eq!(kept_raw(&text).map(RawValue::get), Ok(text.as_str()));
+            assert!(serde_json::value::to_raw_value(&kept).is_ok());
+        }
     }
 
     /// A delivery is its documented shape: `type` beside the record, whose
