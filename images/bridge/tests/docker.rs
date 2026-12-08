@@ -3275,7 +3275,10 @@ async fn throwaway_browser_profiles_never_fail_a_hold() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let held_save = dir.join("held.tar");
-    save_data(&c, &left_out, &held_save);
+    // tar's --exclude never matches a pattern ending in `/` (gitignore's
+    // "a directory"): these name directories alone, so without it
+    let whole: Vec<String> = left_out.iter().map(|l| l.trim_end_matches('/').to_string()).collect();
+    save_data(&c, &whole, &held_save);
     let listed = Command::new("tar").arg("-tf").arg(&held_save).output().expect("tar runs");
     let listed = String::from_utf8_lossy(&listed.stdout);
     assert!(listed.lines().any(|l| l.contains("hermes/state.db")) && !listed.lines().any(|l| l.contains("chromium-headless/scoped_dir") || l.contains("cache/browser/chromium/0a1b")), "the save has Hermes' state and none of them");

@@ -520,16 +520,19 @@ pub fn caches() -> Vec<String> {
 ///   never. The image keeps both in `/tmp` (hermes.rs, `CHROMIUM_HOOK`);
 ///   these are what a Chromium killed before it did left.
 /// - Hermes' own (`browser_exec`'s launcher), each in its home's
-///   `cache/browser/chromium` (Hermes' default home and each profile's),
-///   whose reaper removes only its own PID namespace's: every container
-///   is a namespace of its own, so each life's stayed for good.
-pub const THROWAWAY: [&str; 6] = [
+///   `cache/browser/chromium` (Hermes' default home, each profile's, and
+///   each retired profile's, `main.rs`'s `profiles`), which Hermes keeps
+///   for throwaway profiles alone (its `_ephemeral_root`) and whose reaper
+///   removes only its own PID namespace's: every container is a namespace
+///   of its own, so each life's stayed for good.
+pub const THROWAWAY: [&str; 7] = [
     "/hermes/.config/chromium-headless/scoped_dir*/",
     "/hermes/.cache/chromium-headless/scoped_dir*/",
     "/work/*/home/.config/chromium-headless/scoped_dir*/",
     "/work/*/home/.cache/chromium-headless/scoped_dir*/",
     "/hermes/cache/browser/chromium/*/",
     "/hermes/profiles/*/cache/browser/chromium/*/",
+    "/hermes-retired/*/cache/browser/chromium/*/",
 ];
 
 /// What a save leaves out whole, so nothing in it is copied: the
@@ -638,6 +641,7 @@ mod tests {
             "hermes/.cache/chromium-headless/scoped_dirQ1w2E3/Cache/Cache_Data/index",
             "hermes/profiles/maple--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default/heavy_ad_intervention_opt_out.db",
             "hermes/cache/browser/chromium/1b2c3d4e5f6a7b8c-7-123456-nba9876543210/Local State",
+            "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default/x.db",
             "work/juniper--k3x9/home/.config/chromium-headless/scoped_dirZz9/Default/x",
             "work/juniper--k3x9/home/.cache/chromium-headless/scoped_dirZz9/x",
             "work/juniper--k3x9/browser-profile/GPUPersistentCache/GPUCache/H/cache.db",
@@ -679,6 +683,8 @@ mod tests {
             "hermes/.config/chromium-headless/mine/Default/Cookies",
             "hermes/projects/scoped_dir1/notes.db",
             "hermes/profiles/maple--k3x9/cache/browser/chromium-records/x.json",
+            "hermes-retired/maple--k3x9-1765000000000/state.db",
+            "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium-records/x.json",
             "hermes/profiles/maple--k3x9/bot-desktop/browser-profile/Default/Cookies",
             "work/juniper--k3x9/project/.config/chromium-headless/scoped_dir1/x",
         ] {
@@ -778,7 +784,8 @@ mod tests {
     /// database a person keeps beside them is. Method: /data as that
     /// computer had it (headless Chromium's leaked `scoped_dir*` profiles,
     /// three databases each, Hermes' own throwaway profiles of past lives,
-    /// a saved browser profile's `GPUPersistentCache`), past the bound
+    /// a retired agent's, a saved browser profile's `GPUPersistentCache`),
+    /// past the bound
     /// with them, well within it without.
     #[test]
     fn throwaway_browser_profiles_and_caches_are_never_copied() {
@@ -796,6 +803,10 @@ mod tests {
             std::fs::create_dir_all(profile.join("Default")).unwrap();
             db(&profile.join("Default/heavy_ad_intervention_opt_out.db"), 0);
         }
+        // a retired agent's profile, its throwaway one of its last life with it
+        let retired = root.join("hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default");
+        std::fs::create_dir_all(&retired).unwrap();
+        db(&retired.join("heavy_ad_intervention_opt_out.db"), 0);
         let cache = root.join("hermes/.cache/chromium-headless/scoped_dirQ1w2E3/Default");
         std::fs::create_dir_all(&cache).unwrap();
         db(&cache.join("x.db"), 0);
@@ -807,6 +818,7 @@ mod tests {
         let kept = [
             root.join("hermes/state.db"),
             root.join("hermes/profiles/maple--k3x9/state.db"),
+            root.join("hermes-retired/maple--k3x9-1765000000000/state.db"),
             root.join("hermes/.config/chromium/Default/declarative_performance_observer.db"),
             root.join("hermes/.config/chromium-headless/mine/notes.db"),
             root.join("hermes/projects/scoped_dir1/notes.db"),
@@ -827,7 +839,7 @@ mod tests {
         let manifest = copy_all(&want, &staging).unwrap();
         assert_eq!(manifest.copies.len(), kept.len());
         let said: Vec<String> = answer_with_caches(&root, &manifest.copies).lines().map(str::to_string).collect();
-        for gone in ["hermes/.config/chromium-headless/scoped_dir000007/Default/heavy_ad_intervention_opt_out.db", "hermes/profiles/maple--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a73-41-90210-n0123456789ab/Default/x", "hermes/.config/chromium/GPUPersistentCache/GPUCache/H4SH/cache.db"] {
+        for gone in ["hermes/.config/chromium-headless/scoped_dir000007/Default/heavy_ad_intervention_opt_out.db", "hermes/profiles/maple--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a73-41-90210-n0123456789ab/Default/x", "hermes/.config/chromium/GPUPersistentCache/GPUCache/H4SH/cache.db", "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default/heavy_ad_intervention_opt_out.db"] {
             assert!(left_out_by(&said, gone), "{gone}");
         }
         let _ = std::fs::remove_dir_all(&root);

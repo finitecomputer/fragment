@@ -730,8 +730,8 @@ mod tests {
     /// Goal (a teammate's computer, 2026-12-08: 33 headless Chromium
     /// profiles and 9 of Hermes' own left by past lives, and every hold
     /// failed): a start removes every throwaway browser profile
-    /// `held::THROWAWAY` names, in Hermes' home, each Hermes profile's and
-    /// each agent's home. Invalid: a directory beside them that is no
+    /// `held::THROWAWAY` names, in Hermes' home, each Hermes profile's (a
+    /// retired one's too) and each agent's home. Invalid: a directory beside them that is no
     /// throwaway profile (another name, a file, Hermes' records), and
     /// anything reached through a link (one for the profile itself, or for
     /// a directory above it), stay. Replay: nothing left, nothing done.
@@ -756,8 +756,15 @@ mod tests {
         }
         profile(&data.join("hermes/cache/browser/chromium/1b2c3d4e5f6a7b8c-7-123456-nba9876543210"));
         profile(&data.join("work/juniper--k3x9/home/.config/chromium-headless/scoped_dirZz9"));
+        profile(&data.join("hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab"));
         // beside them, what stays
-        let kept = [headless.join("mine/Default"), data.join("hermes/profiles/maple--k3x9/cache/browser/chromium-records"), data.join("hermes/.config/chromium/Default"), data.join("hermes/projects/scoped_dir1")];
+        let kept = [
+            headless.join("mine/Default"),
+            data.join("hermes/profiles/maple--k3x9/cache/browser/chromium-records"),
+            data.join("hermes/.config/chromium/Default"),
+            data.join("hermes/projects/scoped_dir1"),
+            data.join("hermes-retired/maple--k3x9-1765000000000/sessions"),
+        ];
         for k in &kept {
             std::fs::create_dir_all(k).unwrap();
         }
@@ -775,6 +782,7 @@ mod tests {
         assert_eq!(
             done,
             [
+                ("/hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium", 1),
                 ("/hermes/.cache/chromium-headless", 1),
                 ("/hermes/.config/chromium-headless", 33),
                 ("/hermes/cache/browser/chromium", 1),

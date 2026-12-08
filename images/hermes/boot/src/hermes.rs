@@ -924,8 +924,9 @@ pub const CHROMIUM_TMP: &str = "/tmp";
 pub const CHROMIUM_HOOK: &str = "/etc/chromium.d/fragment-headless";
 
 /// The hook at `CHROMIUM_HOOK`: a headless call (`--headless`,
-/// `--headless=<mode>`) gets its `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in
-/// `CHROMIUM_TMP`. Distro Chromium (154 on) started headless with no
+/// `--headless=<mode>`, or either with Chromium's other switch prefix `-`;
+/// never an argument after `--`, which Chromium reads as no switch) gets
+/// its `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in `CHROMIUM_TMP`. Distro Chromium (154 on) started headless with no
 /// profile named makes its throwaway profile in
 /// `$XDG_CONFIG_HOME/chromium-headless/scoped_dir*` and its cache in
 /// `$XDG_CACHE_HOME/chromium-headless/scoped_dir*` (by default the caller's
@@ -938,7 +939,7 @@ pub const CHROMIUM_HOOK: &str = "/etc/chromium.d/fragment-headless";
 /// (Hermes', Playwright's) writes neither.
 pub fn chromium_hook() -> String {
     format!(
-        "# Fragment (images/hermes/boot/src/hermes.rs, CHROMIUM_HOOK): a headless\n# Chromium's throwaway profile and cache go to {CHROMIUM_TMP}, never a saved\n# home. Sourced by /usr/bin/chromium with the browser's arguments.\nfor fragment_arg in \"$@\"; do\n  case \"$fragment_arg\" in\n    --headless|--headless=*)\n      export XDG_CONFIG_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/config\" XDG_CACHE_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/cache\"\n      break ;;\n  esac\ndone\nunset fragment_arg\n"
+        "# Fragment (images/hermes/boot/src/hermes.rs, CHROMIUM_HOOK): a headless\n# Chromium's throwaway profile and cache go to {CHROMIUM_TMP}, never a saved\n# home. Sourced by /usr/bin/chromium with the browser's arguments.\nfor fragment_arg in \"$@\"; do\n  case \"$fragment_arg\" in\n    --) break ;;\n    --headless|--headless=*|-headless|-headless=*)\n      export XDG_CONFIG_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/config\" XDG_CACHE_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/cache\"\n      break ;;\n  esac\ndone\nunset fragment_arg\n"
     )
 }
 
@@ -2156,10 +2157,10 @@ mod tests {
         };
         let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap().trim().to_string();
         let moved = format!("config=/tmp/fragment-chromium-{uid}/config cache=/tmp/fragment-chromium-{uid}/cache left=unset");
-        for headless in [&["--headless", "--dump-dom", "about:blank"][..], &["--no-sandbox", "--headless=new", "--print-to-pdf=/tmp/r.pdf", "file:///tmp/r.html"], &["--headless=old", "--headless"]] {
+        for headless in [&["--headless", "--dump-dom", "about:blank"][..], &["--no-sandbox", "--headless=new", "--print-to-pdf=/tmp/r.pdf", "file:///tmp/r.html"], &["--headless=old", "--headless"], &["-headless", "about:blank"], &["--headless", "--", "report.html"]] {
             assert_eq!(run(headless), format!("{moved} args={}\n", headless.join(" ")), "{headless:?}");
         }
-        for headed in [&["--user-data-dir=/p", "https://example.com"][..], &["https://example.com/--headless"], &["--headless-mode", "about:blank"], &[]] {
+        for headed in [&["--user-data-dir=/p", "https://example.com"][..], &["https://example.com/--headless"], &["--headless-mode", "about:blank"], &["report.html", "--", "--headless"], &[]] {
             assert_eq!(run(headed), format!("config=unset cache=unset left=unset args={}\n", headed.join(" ")), "{headed:?}");
         }
         // Debian's launcher's own lines (trixie's chromium 154 to 156), and one without them
