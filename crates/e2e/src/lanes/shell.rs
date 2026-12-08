@@ -5838,7 +5838,8 @@ fn one_route_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str, shots:
         [format!("route:{}", crate::THIRD_ROUTE), format!("{} · {third}", crate::THIRD_LABEL)],
     ]);
     // an agent naming no route: on the default, every labelled route offered
-    let wrote = write_json(&json!({}))?;
+    // (a setting of its own beside it, which a pick keeps)
+    let wrote = write_json(&json!({ "kept": "this" }))?;
     b.reload(&probe)?;
     b.until(&probe, ready, wait);
     let fresh = shown(b, &probe, &lead)?;
@@ -5855,13 +5856,23 @@ fn one_route_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str, shots:
     b.eval(&probe, &format!("([...document.querySelectorAll('.agent-setting[data-agent={lead:?}] button.row')].find((b) => b.textContent === 'Open')?.click(), true)"))?;
     let named = s.eventually(wait, || b.eval_in_frame(&probe, &its_page, "document.getElementById('tier')?.textContent ?? null").ok() == Some(json!(third)));
     s.ok(
-        "a third route picked in Settings is its agent.json's route, by its name, and its page names that route's model by its id",
-        took && stored == json!({ "tier": crate::THIRD_ROUTE }) && named,
+        "a third route picked in Settings is its agent.json's route, by its name, its other settings kept, and its page names that route's model by its id",
+        took && stored == json!({ "kept": "this", "tier": crate::THIRD_ROUTE }) && named,
         json!({ "took": took, "stored": stored, "page": b.eval_in_frame(&probe, &its_page, "document.getElementById('tier')?.textContent ?? null").ok() }),
     );
     b.close(probe)?;
-    // a route no longer listed: shown as picked, saying the default it runs on
+    // a route no longer listed: shown as picked, saying the default it runs
+    // on; a tier that is no name at all (a list), shown as none, on the default
     let probe = open_with_fewer_labels(b, api, &[])?;
+    let odd = write_json(&json!({ "tier": ["medium"] }))?;
+    b.reload(&probe)?;
+    b.until(&probe, ready, wait);
+    let listed_tier = shown(b, &probe, &lead)?;
+    s.ok(
+        "an agent whose tier is no route's name in form (a list) is shown on the default, as its computer runs it",
+        odd == 200 && listed_tier == json!({ "value": "route:cheap", "options": every }),
+        &listed_tier,
+    );
     let gone = write_tier("retired")?;
     b.reload(&probe)?;
     b.until(&probe, ready, wait);

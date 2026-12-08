@@ -800,8 +800,11 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
         return;
       }
       const modes = ownModes(j);
-      fill(fast, modes?.fast, j?.tier, true);
-      fill(deep, modes?.deep, j?.tier, false);
+      // a tier that is no route's name in form names none, as its computer
+      // reads it (images/hermes/boot, `Picked::of`): the default
+      const tier = typeof j?.tier === "string" ? j.tier : undefined;
+      fill(fast, modes?.fast, tier, true);
+      fill(deep, modes?.deep, tier, false);
       fastEffort.value = fastEffort.dataset.was = modes?.fast.reasoning ?? "high";
       deepEffort.value = deepEffort.dataset.was = modes?.deep.reasoning ?? "high";
       fastEffort.hidden = deepRow.hidden = !modes;
