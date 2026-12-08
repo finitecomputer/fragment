@@ -191,7 +191,14 @@ impl FragmentCell {
             (None, None) => None,
             (Some(Value::Null), _) => Some(Change::Connections(None)),
             (Some(Value::Array(list)), _) => Some(Change::Connections(Some(list.iter().map(|p| p.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().ok_or_else(invalid)?))),
-            (None, Some(provider)) => Some(Change::Account { provider: provider.to_string(), account: body["account"].as_str().map(str::to_string) }),
+            (None, Some(provider)) => {
+                let accounts = match body.get("accounts") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(list)) => Some(list.iter().map(|a| a.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().ok_or_else(invalid)?),
+                    Some(_) => return Err(invalid()),
+                };
+                Some(Change::Account { provider: provider.to_string(), account: body["account"].as_str().map(str::to_string), accounts })
+            }
             _ => return Err(invalid()),
         };
         let changed = change.is_some();
@@ -736,7 +743,7 @@ impl FragmentCell {
                         // its join's notice, posted just now on its agent's tasks
                         let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()) };
                         if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
-                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.message }));
+                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
                         }
                     });
                 }

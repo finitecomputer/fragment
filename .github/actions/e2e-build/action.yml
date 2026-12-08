@@ -122,8 +122,13 @@ runs:
     # fetched in seconds, not compiled (about 100 s alone, 250 beside the
     # Rust); its CLI stage likewise until the CLI or a crate it builds from
     # changes. Saved when asked, every stage's layers (mode=max).
+    # A Wasm over its budget is a warning on the run's page here, and the
+    # build goes on, so a size overage never holds a fix back from preview
+    # or production; a developer's build refuses it (xtask/src/build.rs,
+    # `OverBudget`). This is the only CI build of the release's Wasm.
     - shell: bash
       env:
+        FRAGMENT_WASM_BUDGET: warn
         BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
         FRAGMENT_IMAGE_CACHE: type=gha,scope=e2e-stub
         FRAGMENT_IMAGE_CACHE_SAVE: ${{ inputs.save }}

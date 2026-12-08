@@ -91,10 +91,21 @@ pub const SAVE_EVERY_MS: i64 = 15 * 60_000;
 /// The pause before a failed save is tried again, doubled for each failure
 /// in a row before it, up to `SAVE_EVERY_MS`.
 pub const SAVE_RETRY_MS: i64 = 60_000;
+/// The pause before a failed or interrupted final save unmark
+/// (`/run/computer/saving` cleanup after an awake save ends) is retried on
+/// the alarm, so a transient exec/probe failure or isolate restart never
+/// leaves the guest's load watcher suppressed indefinitely (FIN-1134).
+pub const UNMARK_RETRY_MS: i64 = 10_000;
+const _: () = assert!(UNMARK_RETRY_MS > 0 && UNMARK_RETRY_MS < METER_EVERY_MS && UNMARK_RETRY_MS < IDLE_MS, "unmark retry fires well before meter or idle");
 /// How long a computer stays awake for a sleep whose save keeps failing,
 /// by default (`Rules`, the deployment's `computer_unsaved_max_ms`): thirty
 /// minutes, Paul's (2026-10-08; docs/computers.md, Lifecycle).
 pub const UNSAVED_MAX_MS_DEFAULT: i64 = 30 * 60_000;
+
+/// How long its owner lets Finite diagnose it once they switch it on
+/// (`PUT /api/computers/{id}/diagnose`): a day, Paul's (FIN-1108,
+/// 2026-12-05). It ends by itself; they may end it sooner.
+pub const DIAGNOSE_MS: i64 = 24 * 60 * 60_000;
 /// Awake saves that fail in a row before its owner is told (`notices`): one
 /// that fails is tried again a minute later, and a blip need not alarm
 /// anyone. A sleep's that fails is told at once: the bound runs from it.

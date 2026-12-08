@@ -29,6 +29,25 @@ again ([operate.md](operate.md#start-stop-and-restart)). If pf's rules
 are missing, load them again:
 `sudo launchctl kickstart -k system/chat.finite.fragment-box-pf`.
 
+### The site stopped answering, and `limactl list` says `Running`
+
+**Cause:** the VM's own process on the Mac ended (macOS ended it under
+memory pressure, or it crashed), and Lima kept running. The
+LaunchDaemon's script ends Lima then, and launchd starts the VM again,
+in about a minute: `~/fragment-box/vm.log` says `the VM's process … died`.
+A LaunchDaemon written before that script runs `limactl` itself, and the
+box stays down.
+
+**Fix:** start the VM again: `sudo launchctl kickstart -k
+system/chat.finite.fragment-box-vm`. If the LaunchDaemon runs `limactl`
+itself, stop Fragment in the box (`sudo systemctl stop fragment-box`),
+then write the script and the LaunchDaemon as
+[Step 11](install.md#step-11-the-stack-as-a-service) says, and load it
+again (`sudo launchctl bootout system/chat.finite.fragment-box-vm`,
+then Step 11's `install` and `bootstrap` lines). If it happens again,
+the Mac may be short of memory
+([below](#macos-slows-down-and-computers-time-out-while-starting)).
+
 ### The site answers `502 Bad Gateway`
 
 **Cause:** nginx runs, but Fragment doesn't: it is still starting, or it
@@ -281,24 +300,30 @@ nginx server ([Step 8](install.md#step-8-the-front-door)). Then set
 The agent's chat says its computer restarted, and that changes made
 before it stopped weren't kept.
 
-**Cause:** Fragment stopped without saving that computer first. See what
-the stop said, in the box:
+**Cause:** the computer stopped before it was saved. Fragment restarting
+or crashing doesn't do that by itself: a computer running then keeps
+running, and its agent takes it back when Fragment starts again. What
+stops one unsaved:
+
+- the box or its Mac restarting or losing power
+  ([operate.md](operate.md#after-a-mac-restarts));
+- the engine restarting (below);
+- its saves failing for 30 minutes, the longest a computer runs unsaved.
+
+The work lost is what the computer did since its last save. See what the
+last stop said of it, in the box:
 
 ```sh
 journalctl -u fragment-box -o cat | grep 'fragment-box stop'
 ```
 
-- Nothing: the unit has no `ExecStop` line (it was installed before it
-  had one), or the box stopped without stopping Fragment first, as in a
-  power cut ([operate.md](operate.md#after-a-mac-restarts)).
-- `not saved`, `failed` or `timed out` beside that computer, with why:
-  its save didn't finish before the stop went on.
+`not saved`, `failed` or `timed out` beside that computer says why its
+save didn't finish.
 
-**Fix:** for a unit without it, add Step 11's `ExecStop` line and
-`TimeoutStopSec=900` to `/etc/systemd/system/fragment-box.service`
-([Step 11](install.md#step-11-the-stack-as-a-service)), then run `sudo
-systemctl daemon-reload`. For a save that didn't finish, send Finite
-the stop's lines.
+**Fix:** none for the work already lost. A UPS keeps a power cut from
+reaching the box ([prepare.md](prepare.md)). For saves that fail, send
+Finite the stop's lines and the end of Fragment's log (`journalctl -u
+fragment-box -n 200`).
 
 ### Every awake agent stopped at once
 

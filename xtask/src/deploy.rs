@@ -85,6 +85,12 @@ struct Deployment {
     /// glance shows the registry's numbers and says the logs' are not
     /// configured.
     observability_read: Option<String>,
+    /// Whether the Workers keep Cloudflare's own record of each request
+    /// (its invocation log: the URL, the headers, a container's id) beside
+    /// our own lines. Off unless asked: a preview asks, to debug its hosted
+    /// runs; production keeps no record of what each person did.
+    #[serde(default)]
+    request_logs: bool,
     /// Who may grant credit, set plans, and wipe a
     /// person (npubs, or identities). The hosted e2e's `wipe` signs with an
     /// operator key among them, its file named on its command line
@@ -217,6 +223,15 @@ struct Doors {
 
 /// The SimpleX door's container class in cell/wrangler.jsonc.
 const DOOR_CLASS: &str = "SimplexDoor";
+/// The address Cloudflare's container network answers every intercepted
+/// name with (measured on preview, 2026-12-04: `11.9.0.1`; AAAA
+/// `fd00::119:1`), where its intercepts take a request by its Host or TLS
+/// server name, at that address or any other: a computer's guest pins the
+/// platform's names to it (`FRAGMENT_COMPUTER_PIN`; docs/computers.md,
+/// "The platform's names"), so none of their lookups asks public DNS,
+/// which that network asks first (FIN-1065). Each guest checks it against
+/// the network's own answer, and pins that one instead if it differs.
+const CLOUDFLARE_PIN: &str = "11.9.0.1";
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -619,6 +634,18 @@ fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
             if let Some(zone) = &d.zone {
                 bail!("zone ({zone}) is a branch deployment's: a deployment of its own is on its hosts' zones, platform_host's and fragment_suffix's. Remove it");
             }
+            // each host a zone's own name: its route is in that zone. A
+            // wildcard never matches its apex, so the suffix's own name
+            // (which the cell redirects to the platform) is routed apart,
+            // unless it is the platform's too.
+            let mut routes = vec![Route { pattern: format!("{platform}/*"), zone: platform.clone() }];
+            let mut dns = vec![crate::dns::Wanted { zone: platform.clone(), name: platform.clone() }];
+            if suffix != platform {
+                routes.push(Route { pattern: format!("{suffix}/*"), zone: suffix.clone() });
+                dns.push(crate::dns::Wanted { zone: suffix.clone(), name: suffix.clone() });
+            }
+            routes.push(Route { pattern: format!("*.{suffix}/*"), zone: suffix.clone() });
+            dns.push(crate::dns::Wanted { zone: suffix.clone(), name: format!("*.{suffix}") });
             Ok(Names {
                 cell: "fragment".into(),
                 admin: admin_of("fragment"),
@@ -631,12 +658,8 @@ fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
                 platform_host: platform.clone(),
                 suffix: suffix.clone(),
                 label_suffix: None,
-                // each host a zone's own name: its route is in that zone
-                routes: vec![Route { pattern: format!("{platform}/*"), zone: platform.clone() }, Route { pattern: format!("*.{suffix}/*"), zone: suffix.clone() }],
-                dns: vec![
-                    crate::dns::Wanted { zone: platform.clone(), name: platform.clone() },
-                    crate::dns::Wanted { zone: suffix.clone(), name: format!("*.{suffix}") },
-                ],
+                routes,
+                dns,
                 repo_prefix: None,
             })
         }
@@ -1203,10 +1226,15 @@ fn tee(mut from: impl Read, mut to: impl Write) -> std::io::Result<Vec<u8>> {
     }
 }
 
+/// The waits before asking finite.chat again for the CLI release it
+/// names, after a failed ask (`cli_release::shipped`, 15 s each at most).
+const CLI_LOOKUP_AGAIN_AFTER_S: [u64; 2] = [5, 20];
+
 /// The release a deploy makes: its id and when it was made.
 struct Release {
-    /// A verified published CLI for these inputs, supplied by CI. Missing
-    /// after a failed release, so production promises no download yet.
+    /// The published CLI release it names (`FRAGMENT_CLI_VERSION`): the one
+    /// CI verified for these inputs, else the one finite.chat names as it
+    /// deploys (`cli_release::shipped`), else none.
     cli_version: Option<String>,
     /// `FRAGMENT_DEPLOY_ID`: its commit, which is also its release, the one
     /// id every call between its Worker and its objects carries
@@ -1373,7 +1401,29 @@ pub fn deploy(rest: &[String]) -> Result<()> {
         crate::build()?;
     }
     // before the config is rendered and anything remote changes
-    let release = shipped.release(&root, &build)?;
+    let mut release = shipped.release(&root, &build)?;
+    // CI released no CLI for these inputs: the one finite.chat ships now,
+    // so this deployment's `/cli/` install still fetches an exact published
+    // release (a production deploy whose release failed keeps the one
+    // before). Asked again after a failure, as none named holds until the
+    // next deploy: then that install answers 404, which the run says.
+    if release.cli_version.is_none() {
+        let mut named = crate::cli_release::shipped();
+        for wait_s in CLI_LOOKUP_AGAIN_AFTER_S {
+            if named.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(wait_s));
+            named = crate::cli_release::shipped();
+        }
+        match named {
+            Ok(v) => {
+                println!("deploy: CLI {v}, the release finite.chat names (CI released none for these inputs)");
+                release.cli_version = Some(v);
+            }
+            Err(e) => println!("::warning title=No CLI release named::this deployment names no CLI release, so its /cli/ install answers 404 until the next deploy: {e:#}"),
+        }
+    }
     let deploy_id = &release.id;
     let dir = devstack::repo_root().join("target/deploy").join(&n.cell);
     fs::create_dir_all(&dir)?;
@@ -1529,8 +1579,10 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     // (Cloudflare's spans and attributes), and a job's fetch carries a
     // secret filled into its URL (docs/secrets.md). Pinned off, so a
     // compatibility date that turns tracing on with `enabled` (Cloudflare's
-    // stated plan) cannot start keeping them (#814).
-    c.insert("observability".into(), json!({ "enabled": true, "traces": { "enabled": false } }));
+    // stated plan) cannot start keeping them (#814). Cloudflare's own
+    // record of each request only where the deployment asks for it
+    // (`request_logs`); our own lines always.
+    c.insert("observability".into(), json!({ "enabled": true, "logs": { "enabled": true, "invocation_logs": d.request_logs }, "traces": { "enabled": false } }));
     c.insert("routes".into(), json!(n.routes.iter().map(|r| json!({ "pattern": r.pattern, "zone_name": r.zone })).collect::<Vec<_>>()));
     c.insert("workflows".into(), json!([{ "name": n.jobs, "binding": "JOBS", "class_name": "Job" }]));
     let mut buckets = vec![json!({ "binding": "BLOBS", "bucket_name": n.bucket })];
@@ -1688,6 +1740,7 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     }
     if let Some(computers) = &d.computers {
         v.insert("FRAGMENT_COMPUTER_IMAGE".into(), json!(computers.default_image));
+        v.insert("FRAGMENT_COMPUTER_PIN".into(), json!(CLOUDFLARE_PIN));
         if let Some(ms) = computers.unsaved_max_ms {
             v.insert("FRAGMENT_COMPUTER_UNSAVED_MAX_MS".into(), json!(ms.to_string()));
         }
@@ -2072,6 +2125,7 @@ mod tests {
             workos: WorkOs { client_id: "fragment-workos-client-id".into(), api_key: "fragment-workos-api-key".into() },
             stripe: None,
             observability_read: None,
+            request_logs: false,
             operators: vec![],
             migrations: None,
             ai_gateway: None,
@@ -2282,7 +2336,7 @@ mod tests {
             assert_eq!(admin["vars"]["FRAGMENT_DEPLOY_ID"], "abc123");
             assert_eq!(admin["compatibility_date"], cell["compatibility_date"]);
             assert_eq!((&admin["workers_dev"], &admin["preview_urls"]), (&json!(false), &json!(false)));
-            assert_eq!(admin["observability"], cell["observability"], "logs, never traces, as the cell's");
+            assert_eq!(admin["observability"], cell["observability"], "our logs, no request's record, never traces, as the cell's");
             for absent in ["routes", "migrations", "secrets_store_secrets", "services", "containers", "queues", "workflows", "ai", "images", "browser"] {
                 assert!(admin.get(absent).is_none(), "the admin has no {absent}");
             }
@@ -2373,28 +2427,39 @@ mod tests {
     }
 
     /// A deployment of its own is on two zones: the platform's route and
-    /// record in the platform's, the fragments' in the suffix's. It names
-    /// no zone of its own, takes no branch, and names both hosts.
+    /// record in the platform's, the fragments' in the suffix's, with the
+    /// suffix's own name (a wildcard never matches its apex) routed and
+    /// proxied too, so its redirect to the platform answers. It names no
+    /// zone of its own, takes no branch, and names both hosts.
     #[test]
     fn a_deployment_of_its_own_routes_each_host_in_its_zone() {
         let d = deployment(Some("finite.chat"), Some("finite.place"));
         let n = names(&d, None).unwrap();
         assert_eq!((n.platform_host.as_str(), n.suffix.as_str()), ("finite.chat", "finite.place"));
         let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
-        assert_eq!(cell["routes"], json!([{ "pattern": "finite.chat/*", "zone_name": "finite.chat" }, { "pattern": "*.finite.place/*", "zone_name": "finite.place" }]));
+        assert_eq!(
+            cell["routes"],
+            json!([
+                { "pattern": "finite.chat/*", "zone_name": "finite.chat" },
+                { "pattern": "finite.place/*", "zone_name": "finite.place" },
+                { "pattern": "*.finite.place/*", "zone_name": "finite.place" },
+            ])
+        );
         assert_eq!((cell["vars"]["FRAGMENT_PLATFORM_URL"].as_str(), cell["vars"]["FRAGMENT_HOST_SUFFIX"].as_str()), (Some("https://finite.chat"), Some("finite.place")));
         assert!(cell["vars"].get("FRAGMENT_HOST_LABEL_SUFFIX").is_none() && cell["vars"].get("CODESTORAGE_REPO_PREFIX").is_none());
         assert_eq!(
             n.dns,
             [
                 crate::dns::Wanted { zone: "finite.chat".into(), name: "finite.chat".into() },
+                crate::dns::Wanted { zone: "finite.place".into(), name: "finite.place".into() },
                 crate::dns::Wanted { zone: "finite.place".into(), name: "*.finite.place".into() },
             ]
         );
         assert_eq!((n.label_suffix, n.repo_prefix), (None, None));
-        // one zone for both: each route in it
+        // one zone for both: its apex is the platform's, routed once
         let one = deployment(Some("example.dev"), Some("example.dev"));
         let n = names(&one, None).unwrap();
+        assert_eq!(n.dns, [crate::dns::Wanted { zone: "example.dev".into(), name: "example.dev".into() }, crate::dns::Wanted { zone: "example.dev".into(), name: "*.example.dev".into() }]);
         assert_eq!(n.routes, [Route { pattern: "example.dev/*".into(), zone: "example.dev".into() }, Route { pattern: "*.example.dev/*".into(), zone: "example.dev".into() }]);
         // a zone beside its hosts is a branch config's: refused, never ignored
         let mut zoned = deployment(Some("finite.chat"), Some("finite.place"));
@@ -2729,8 +2794,36 @@ mod tests {
             let v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
             let d = load(&config_file("traces", &v)).unwrap();
             let cell = worker_config(&d, &names(&d, Some("p5")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
-            assert_eq!(cell["observability"], json!({ "enabled": true, "traces": { "enabled": false } }), "{file}");
+            assert_eq!((&cell["observability"]["enabled"], &cell["observability"]["traces"]), (&json!(true), &json!({ "enabled": false })), "{file}");
         }
+    }
+
+    /// Goal (2026-12-07): Cloudflare's own record of each request (its
+    /// invocation log: the URL, the headers, a container's id) is kept
+    /// only by a deployment that asks for it (`request_logs`: a preview's,
+    /// whose hosted runs are debugged with them); our own lines are kept
+    /// either way, and the admin Worker keeps what the cell does.
+    /// Method: the example config rendered without the field, and with it
+    /// false and true.
+    #[test]
+    fn a_deploy_keeps_request_logs_only_when_asked() {
+        let text = fs::read_to_string(devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        let mut v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
+        let root = devstack::repo_root();
+        for (asked, kept) in [(None, false), (Some(false), false), (Some(true), true)] {
+            match asked {
+                Some(a) => v["request_logs"] = json!(a),
+                None => assert!(v.get("request_logs").is_none(), "the example asks for none"),
+            }
+            let d = load(&config_file("request-logs", &v)).unwrap();
+            let n = names(&d, Some("p5")).unwrap();
+            let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &root).unwrap();
+            assert_eq!(cell["observability"], json!({ "enabled": true, "logs": { "enabled": true, "invocation_logs": kept }, "traces": { "enabled": false } }), "{asked:?}");
+            let admin = admin_config(&d, &cell, &n, "0f0e0d0c", &root).unwrap();
+            assert_eq!(admin["observability"], cell["observability"], "{asked:?}");
+        }
+        v["request_logs"] = json!("yes");
+        assert!(load(&config_file("request-logs", &v)).is_err(), "a boolean or nothing");
     }
 
     #[test]
@@ -2936,6 +3029,7 @@ mod tests {
         assert_eq!(images["next"]["dockerfile"], json!(devstack::repo_root().join("images/hermes/Dockerfile")));
         assert_eq!(images["next"]["build_context"], json!(devstack::repo_root().join(".")));
         assert_eq!(cell["vars"]["FRAGMENT_COMPUTER_IMAGE"], "hermes", "new computers start on stable");
+        assert_eq!(cell["vars"]["FRAGMENT_COMPUTER_PIN"], "11.9.0.1", "its computers pin the platform's names to Cloudflare's address for them");
         assert!(cell["vars"].get("FRAGMENT_COMPUTER_DISKS").is_none(), "no disks unless named");
         // new computers of an image named go on disks; a name not among
         // its images is refused
