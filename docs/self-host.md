@@ -445,8 +445,9 @@ Rolling back).
   cell, celld's state in `.celld/dev`) and `logs/`. Only `logs/` can be
   lost. A box that ran an earlier release may also hold
   `asleep-at-stop.json` and `asleep-at-stop.lock`, the list an older
-  stop left of computers to wake: delete them, or a rollback to such a
-  release wakes those computers once.
+  stop left of computers to wake: the unit's fix deletes them
+  (self-host/troubleshoot.md), or a rollback to such a release wakes
+  those computers once.
 - **`activate` and `rollback`** switch `<prefix>/current` between
   releases, each verified file by file first; a rollback to a release of
   another schema is refused, as production's rollout refuses one
@@ -500,8 +501,8 @@ Rolling back).
   whose work had ended lost nothing, and counts as having slept; one at
   work starts again at once, without what it did since its last save. An
   awake computer saves once its work ends and every 15 minutes while it
-  works (`SAVE_EVERY_MS`, docs/computers.md, Lifecycle), so that is 15
-  minutes of work at most.
+  works (`SAVE_EVERY_MS`, docs/computers.md, Lifecycle): about 15
+  minutes of work, more by a save's own time when one was under way.
 
 ## Running it
 

@@ -131,8 +131,9 @@ authrestart`. Afterwards, check that
 Either way, the VM's stop ends the agents' computers. Each comes back
 from its last save. An agent's computer saves once its work ends and
 every 15 minutes while it works, so one that was at work loses what it
-did since its last save, 15 minutes of work at most. Reboot when agents
-are quiet, if you can.
+did since its last save: about 15 minutes of work, a little more if a
+save was still under way. A backup holds those same saves. Reboot when
+agents are quiet, if you can.
 
 A restart without these steps, such as a power cut, a crash, or Restart
 in the Apple menu, ends the box as a power cut would.
@@ -530,7 +531,10 @@ github.com/finitecomputer/fragment-in-a-box. `activate` and `rollback` also
 write the release's agents' system image to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
-1. Take a backup.
+1. Take a backup. Then, if `/etc/systemd/system/fragment-box.service`
+   still has an `ExecStop=` line, from an earlier install, apply
+   [its fix](troubleshoot.md#each-stop-of-fragment-ends-failed-with-usage-fragment-box-run)
+   now, before anything stops Fragment for this upgrade.
 2. In the box, download both files into `~/fragment-box/`, as
    [install.md Step 6](install.md#step-6-fragment) does, then check, unpack
    and make the release current:

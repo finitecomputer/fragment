@@ -326,7 +326,14 @@ since leave the computers running, and have no `stop` to run.
 **Fix:** in `/etc/systemd/system/fragment-box.service`, delete the
 `ExecStop=` line and its comment, and set `TimeoutStopSec=90`, as
 [Step 11](install.md#step-11-the-stack-as-a-service) shows. Then run
-`sudo systemctl daemon-reload`.
+`sudo systemctl daemon-reload`, and delete the list that line's stop
+kept, so a rollback doesn't wake those computers:
+
+```sh
+sudo rm -f /var/lib/fragment-box/asleep-at-stop.json /var/lib/fragment-box/asleep-at-stop.lock
+```
+
+The next stop takes the new unit, even with Fragment running.
 
 ### Every awake agent stopped at once
 
