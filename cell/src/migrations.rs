@@ -266,7 +266,7 @@ async fn comp(env: &Env, person: &str, subject: &str) -> CellResult<()> {
         // a seat of theirs already (paid, or another kind): theirs, as it
         // is. Any other refusal is no seat: told nothing, the next visit
         // tries again
-        Err(e) if e.reason == Some(Reason::HoldsSeat) => console_log!("migrations.comp: {person} holds a seat: {}", e.message),
+        Err(e) if e.reason == Some(Reason::HoldsSeat) => console_log!("migrations.comp: {person} holds a seat: {:?}", e.code),
         r => {
             r?;
         }
@@ -626,7 +626,7 @@ fn simplex_on<'a>(env: &'a Env, person: &'a str) -> Waits<'a, ()> {
             // wiped (404) or being wiped (403, registry.rs `by`): no seat to
             // keep on, and failing would fail every complete of the stage
             Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::Forbidden) => {
-                console_log!("migrations.simplex: {person} holds no seat to keep on: {}", e.message);
+                console_log!("migrations.simplex: {person} holds no seat to keep on: {:?}", e.code);
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -804,7 +804,7 @@ impl DurableObject for MigrationsCell {
             // again with no other call: FIN-868)
             if self.schema.ready().is_ok() {
                 if let Err(e) = self.arm() {
-                    console_error!("migrations.arm-failed: {}", e.message);
+                    console_error!("migrations.arm-failed: {:?}", e.code);
                 }
             }
             return Ok(probed);
@@ -824,7 +824,7 @@ impl DurableObject for MigrationsCell {
             Err(e) => Err(e),
         };
         if let Err(e) = ran {
-            console_error!("migrations.alarm-failed: {}", e.message);
+            console_error!("migrations.alarm-failed: {:?}", e.code);
             // looked at again in a minute
             let _ = js::set_alarm(&self.raw, js::now_ms() + 60_000);
         }
@@ -882,7 +882,7 @@ impl MigrationsCell {
         people.dedup();
         for person in people.iter().take(TELLS_MAX) {
             if let Err(e) = crate::principal::ask(&self.env, person, &crate::principal::calls::Changed {}).await {
-                console_error!("migrations.tell-failed: {person}: {}", e.message);
+                console_error!("migrations.tell-failed: {person}: {:?}", e.code);
             }
         }
     }
@@ -1125,7 +1125,7 @@ impl MigrationsCell {
             match self.bind(subject, person) {
                 Ok(_) => {}
                 Err(e) if e.code == ErrorCode::Conflict => {
-                    console_error!("migrations.known: {person}: {}", e.message);
+                    console_error!("migrations.known: {person}: {:?}", e.code);
                     return Ok(None);
                 }
                 Err(e) => return Err(e),
@@ -1396,11 +1396,11 @@ impl MigrationsCell {
             match self.routine(stage, r["agent"].as_str().unwrap_or_default()).await {
                 Ok(()) => parts.exec("DELETE FROM routines WHERE stage = ?", vec![text_value(stage)])?,
                 Err(e) if tries + 1 >= ROUTINE_TRIES => {
-                    console_error!("migrations.routine-dropped: {stage}: {}", e.message);
+                    console_error!("migrations.routine-dropped: {stage}: {:?}", e.code);
                     parts.exec("DELETE FROM routines WHERE stage = ?", vec![text_value(stage)])?;
                 }
                 Err(e) => {
-                    console_error!("migrations.routine-failed: {stage} (try {}): {}", tries + 1, e.message);
+                    console_error!("migrations.routine-failed: {stage} (try {}): {:?}", tries + 1, e.code);
                     let next = now + (ROUTINE_RETRY_MS << tries.clamp(0, 10));
                     parts.exec("UPDATE routines SET tries = ?, next_ms = ? WHERE stage = ?", vec![SqlStorageValue::Integer(tries + 1), SqlStorageValue::Integer(next), text_value(stage)])?;
                 }
