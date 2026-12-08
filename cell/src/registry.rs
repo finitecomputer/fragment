@@ -59,7 +59,6 @@ pub(crate) mod trials;
 mod signin;
 mod connection_signin;
 pub(crate) mod wipe;
-mod vaults;
 use calls::{
     Active, AddKey, AgentForgotten, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, ForgetSite, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
     ProfilesAnswer, Redeem, RegisterAgent, Resolve, RevokeKey, Session, SetPicture, SubjectOf, TestHook, View, WipeBegin, WipeBilling, WipeLook, WipeStep,
@@ -170,9 +169,8 @@ impl DurableObject for RegistryCell {
     }
 
     /// Sign-in's sweep of expired rows (signin.rs), off every request, the
-    /// seat holders' plans pushed (orgs.rs), the invite claims a sign-in
-    /// could not make tried again (invites.rs), and every person's Vault
-    /// asked to bind its grants from before lives (vaults.rs). A failed run of any
+    /// seat holders' plans pushed (orgs.rs), and the invite claims a
+    /// sign-in could not make tried again (invites.rs). A failed run of any
     /// is logged and arms its next itself; failing that too, the alarm
     /// fails and the node retries it.
     async fn alarm(&self) -> Result<Response> {
@@ -207,9 +205,6 @@ impl DurableObject for RegistryCell {
         if let Err(e) = self.claims_alarm().await {
             console_error!("the registry's kept invite claims failed ({:?})", e.code);
             self.claims_later().await.map_err(|e| Error::RustError(e.message))?;
-        }
-        if let Err(e) = self.vaults_alarm().await {
-            console_error!("the registry's binding of Vault grants from before lives failed ({:?})", e.code);
         }
         Response::ok("")
     }
@@ -807,13 +802,6 @@ impl RegistryCell {
             TestHook::CompEnds(email) => {
                 let ends = self.rows::<Value>("SELECT until_ms FROM org_members WHERE email = ? AND comped = 1 ORDER BY added_at, id", vec![signin::email_of(&email).unwrap_or_default().into()])?;
                 Ok(json!({ "ends": ends.iter().map(|r| r["until_ms"].clone()).collect::<Vec<_>>() }))
-            }
-            TestHook::VaultBinds(after) => {
-                if let Some(after) = after {
-                    self.exec("INSERT INTO vault_binds (one, after) VALUES (1, ?) ON CONFLICT (one) DO UPDATE SET after = excluded.after", vec![after.into()])?;
-                    self.state.storage().set_alarm(signin::alarm_at(js::now_ms())).await?;
-                }
-                Ok(json!({ "sweeping": self.count("SELECT COUNT(*) AS n FROM vault_binds", vec![])? == 1 }))
             }
         }
     }

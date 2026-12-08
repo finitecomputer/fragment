@@ -22,14 +22,12 @@ export function parseHosts(raw) {
 
 // Whether `sec` grants `fragment` as its agent is now (FIN-678): named in
 // its agents, and granted the life that agent acts as now (`identity`, the
-// computer's view says), or no life recorded (a grant from before lives,
-// bound by its first use). An agent made again since holds another life,
-// so it has no access until its person turns it on again (`renew`).
+// computer's view says). An agent made again since holds another life, so
+// it has no access until its person turns it on again (`renew`).
 export function grantsNow(sec, fragment, identity) {
   if (!(sec.agents ?? []).includes(fragment)) return false;
   const life = sec.lives?.agents?.[fragment];
-  if (life === undefined) return true;
-  return life !== null && life === identity;
+  return typeof life === "string" && life === identity;
 }
 
 // Whether `fragment`, an agent `sec` names, is one made again since it was
