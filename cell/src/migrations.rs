@@ -1113,7 +1113,7 @@ impl MigrationsCell {
                 Ok(machine::offer(r["old"].as_str().unwrap_or_default(), &o.name, o.picture_url.is_some(), &page))
             })
             .collect::<CellResult<Vec<_>>>()?;
-        crate::json_answer(&NoticeList { notices })
+        crate::json_answer(&NoticeList { notices, changelog: None })
     }
 
     /// Who a person's read is for (`body`: who, then the WorkOS user to bind

@@ -19,6 +19,7 @@
 
 use serde_json::Value;
 
+use crate::computer::held::HOLD_KEEP;
 use crate::computer::limits::STOP_LOOK_MS;
 
 /// Tries a computer gets: past them it stays on its saves, and operators
@@ -105,9 +106,12 @@ pub fn start_script(step: Step, ms: i64) -> String {
 /// process lives (not a zombie: a job its parent never reaped has ended).
 /// Whether it lives is read first: a job found ended has said all it says,
 /// where one that ends between the two reads would seem to say nothing.
+/// Each read keeps its sleep's hold up first (`HOLD_KEEP`): a move outlasts
+/// the lifetime its markers carry, and its steps read the copies its image
+/// staged for the save, which it keeps only while it is held (FIN-1176).
 pub fn status_script(step: Step) -> String {
     let w = step.word();
-    format!("p=$(cat {JOBS}/{w}.pid 2>/dev/null); s=$(awk '{{print $3}}' /proc/$p/stat 2>/dev/null); cat {JOBS}/{w}.out 2>/dev/null; if [ -n \"$p\" ] && [ -n \"$s\" ] && [ \"$s\" != Z ]; then echo {RUNNING}; fi; true")
+    format!("{HOLD_KEEP}; p=$(cat {JOBS}/{w}.pid 2>/dev/null); s=$(awk '{{print $3}}' /proc/$p/stat 2>/dev/null); cat {JOBS}/{w}.out 2>/dev/null; if [ -n \"$p\" ] && [ -n \"$s\" ] && [ \"$s\" != Z ]; then echo {RUNNING}; fi; true")
 }
 
 /// `sh -c` that kills `step`'s job and every process of its group, and
@@ -262,7 +266,7 @@ mod tests {
         std::fs::write(&step_bin, "#!/bin/sh\nsleep 60 &\necho $! > \"$(dirname \"$0\")/child.pid\"\nsleep $(($3 / 1000))\necho '{\"move\":\"copied\",\"files\":1}'\n").unwrap();
         Command::new("chmod").arg("+x").arg(&step_bin).status().unwrap();
         let run = |script: String| {
-            let script = script.replace(JOBS, &jobs).replace(MOVE, &step_bin.display().to_string());
+            let script = script.replace(JOBS, &jobs).replace(MOVE, &step_bin.display().to_string()).replace("/run/computer", &dir.join("run").display().to_string());
             let out = Command::new("sh").arg("-c").arg(&script).output().unwrap();
             (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
         };
@@ -293,6 +297,43 @@ mod tests {
         };
         assert!(matches!(&said, Said::Done(v) if v["files"] == 1), "its answer: {said:?}");
         let _ = run(kill_script(Step::Copy));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Goal (Codex on FIN-1176): each look at a move's job keeps its
+    /// sleep's hold up, so a move that runs past the lifetime its markers
+    /// carry (`MARKED_MS` from their write; a move runs up to an hour)
+    /// still finds its guest held, and the copies its image staged for the
+    /// save still there. Its status reads as before. Invalid: a look where
+    /// the hold is gone makes none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_at_a_move_keeps_its_hold_up() {
+        use std::process::Command;
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!("fragment-move-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (run, jobs) = (dir.join("run"), dir.join("jobs"));
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&jobs).unwrap();
+        let look = || {
+            let script = status_script(Step::Copy).replace("/run/computer", &run.display().to_string()).replace(JOBS, &jobs.display().to_string());
+            let out = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let age = |m: &str| std::fs::metadata(run.join(m)).unwrap().modified().unwrap().elapsed().unwrap_or_default();
+        for m in ["hold", "saving"] {
+            std::fs::write(run.join(m), "1230000\n").unwrap();
+            std::fs::File::options().write(true).open(run.join(m)).unwrap().set_modified(SystemTime::now() - Duration::from_secs(19 * 60)).unwrap();
+        }
+        std::fs::write(jobs.join("copy.out"), "{\"move\":\"copied\",\"files\":1}\n").unwrap();
+        let (ok, out) = look();
+        assert!(ok && matches!(answer(&out, "copied"), Said::Done(v) if v["files"] == 1), "its status as before: {out:?}");
+        assert!(age("hold") < Duration::from_secs(60) && age("saving") < Duration::from_secs(60), "kept up from the look");
+        assert_eq!(std::fs::read_to_string(run.join("hold")).unwrap(), "1230000\n", "its lifetime as it was");
+        std::fs::remove_file(run.join("hold")).unwrap();
+        std::fs::remove_file(run.join("saving")).unwrap();
+        assert!(look().0 && !run.join("hold").exists() && !run.join("saving").exists(), "none made");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

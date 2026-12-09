@@ -50,7 +50,12 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// 1.90 MB on 2026-12-08, once its lines went through `diagnose` (FIN-1108,
 /// #1793) and serde_json became 1.0.157 (#1783): each fit alone, together
 /// 1,977 bytes past 1.9 MB.
-pub const COMPUTER_WASM_MAX_BYTES: u64 = 1_950_000;
+/// 2.5 MB on 2026-12-09: master's module reached 1,951,106 bytes, and an
+/// awake hold (FIN-1198) adds about 23 KB more. Its size is negligible next
+/// to a computer's other startup costs (the image pull, the container's
+/// boot), so the budget leaves room for a long while, and no clarity is
+/// traded for its bytes.
+pub const COMPUTER_WASM_MAX_BYTES: u64 = 2_500_000;
 
 /// The variable that says what a release build does with a Wasm over its
 /// budget (`OverBudget`).

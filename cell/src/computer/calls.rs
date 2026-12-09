@@ -168,6 +168,12 @@ pub(crate) struct WakeUp {
     /// When the record (or the join's notice) that brings it was posted.
     #[serde(default)]
     pub at: Option<i64>,
+    /// A record's: the frame its guest's notices socket is sent (`GET
+    /// /api/computer/notices`), `{"type":"posted", agent, fragment,
+    /// channel, seq}` as the fragment wrote it (deliveries.rs `wake`),
+    /// passed on as it is. None from a release before it.
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 impl Call for WakeUp {
@@ -182,6 +188,22 @@ pub(crate) struct Worked {}
 
 impl Call for Worked {
     const PATH: &'static str = "/computer/worked";
+    type Answer = Done;
+}
+
+/// What its guest reads of it changed where it is not kept (an agent's
+/// `agent.json`, its owner's Vault or connections): its guest is told to
+/// read its view again (`ComputerCell::view_changed`). With `connections`,
+/// the states it kept of its owner's connections are forgotten first, and
+/// read again from where they are kept as its guest reads.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ViewChanged {
+    #[serde(default)]
+    pub connections: bool,
+}
+
+impl Call for ViewChanged {
+    const PATH: &'static str = "/computer/view-changed";
     type Answer = Done;
 }
 

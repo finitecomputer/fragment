@@ -103,12 +103,6 @@ pub const SAVE_EVERY_MS: i64 = 15 * 60_000;
 /// The pause before a failed save is tried again, doubled for each failure
 /// in a row before it, up to `SAVE_EVERY_MS`.
 pub const SAVE_RETRY_MS: i64 = 60_000;
-/// The pause before a failed or interrupted final save unmark
-/// (`/run/computer/saving` cleanup after an awake save ends) is retried on
-/// the alarm, so a transient exec/probe failure or isolate restart never
-/// leaves the guest's load watcher suppressed indefinitely (FIN-1134).
-pub const UNMARK_RETRY_MS: i64 = 10_000;
-const _: () = assert!(UNMARK_RETRY_MS > 0 && UNMARK_RETRY_MS < METER_EVERY_MS && UNMARK_RETRY_MS < IDLE_MS, "unmark retry fires well before meter or idle");
 /// How long a computer stays awake for a sleep whose save keeps failing,
 /// by default (`Rules`, the deployment's `computer_unsaved_max_ms`): thirty
 /// minutes, Paul's (2026-10-08; docs/computers.md, Lifecycle).
@@ -161,6 +155,22 @@ const _: () = assert!(DISK_EXIT_WAIT_MS < SLEEP_DEADLINE_MS, "a disk's stop fits
 /// Object's alarm leaves them, so a full disk's save fits): this catches a
 /// report its isolate lost.
 pub const SAVE_DEADLINE_MS: i64 = 13 * 60_000;
+/// How long a hold's markers (`hold_mark`: `hold` and `saving`) stand from
+/// their write: the lifetime each carries, which its guest believes from
+/// the file's mtime, on its own clock, no longer. The longest the
+/// lifecycle holds a guest from one touch: a sleep's hold, save and stop,
+/// each to its deadline (an awake save's hold, save and the disk read
+/// after it end sooner; a hold asked again touches again; a move onto a
+/// disk keeps it up, `HOLD_KEEP`). So a marker whose removal was lost ends
+/// on its own, never retried, and none ends while the hold that wrote it
+/// is under way (FIN-1176).
+pub const MARKED_MS: i64 = HOLD_DEADLINE_MS + SAVE_DEADLINE_MS + SLEEP_DEADLINE_MS;
+/// An image believes no marker whose end is further ahead than this, on
+/// its own clock (docs/computers.md, "The hold"; images/bridge limits.rs
+/// `MARKER_AHEAD_MAX_MS`): a file the platform did not write, or one dated
+/// that far ahead (its clock set back after the write).
+const MARKED_AHEAD_MAX_MS: i64 = 30 * 60_000;
+const _: () = assert!(MARKED_MS + 5 * 60_000 <= MARKED_AHEAD_MAX_MS, "a marker is believed by a guest whose clock was set back minutes after its write");
 /// Saves of `/data` kept: a wake restores the newest that restores, and
 /// falls back to the one before it (docs/computers.md, "Saves and what a
 /// wake restores"). Beside these, the save its running life came up from

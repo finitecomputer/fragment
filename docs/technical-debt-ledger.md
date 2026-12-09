@@ -7,6 +7,29 @@ unfinished design, not debt. From 2026-12-02, a PR that adds or changes
 an entry for code kept for older releases, moves or rollbacks also names
 the date by which it goes (AGENTS.md, "Rules and approvals").
 
+## A bridge reads every chat and its view every 30 s while notices are refused
+
+- **Shortcut:** a bridge that the platform refuses
+  `GET /api/computer/notices` (a 4xx: a cell before that route) reads
+  every chat it follows, and its computer's view, every
+  `NOTICES_REFUSED_SWEEP_MS` (30 s), saying `notices.refused` each time.
+  One whose socket opens without saying `{"type":"computer"}` (a cell
+  with the route, before it told the view's changes) reads its view at
+  that beat while the socket is open (images/bridge/src/driver.rs,
+  `notices`).
+- **Why:** a computer's image is pinned apart from the cell's release, so
+  a cell rolled back past the route, or past the view's notices, can meet
+  a bridge that follows chats and its view by their notices alone;
+  without this it would hear nothing until it starts again.
+- **Risk:** while refused, a message waits up to 30 s for its turn, and
+  each awake computer reads every chat it follows every 30 s (200 chats:
+  about seven reads a second), and its view. Its view alone, read every
+  30 s against an older cell, is twice what the poll it replaced read.
+- **Delete when:** production has served the route and the view's
+  notices for a week with no rollback target before them, by 2027-01-31:
+  a refused socket is asked again on the backoff, as a failed one is,
+  the view is read only when told, and `NOTICES_REFUSED_SWEEP_MS` goes.
+
 ## A move's chat is a meta row
 
 - **Shortcut:** two per-move hints are kept in the Migrations object's
@@ -229,6 +252,34 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** a product change words the cell's sign-in by its
   provider and tells the provider a switch (Core 1.0's `prompt=login`),
   proven on preview as the self-host rule asks of a cell change.
+
+## The bridge reads a marker with no lifetime as before
+
+- **Shortcut:** the platform writes how long its hold lasts into
+  `/run/computer/hold` and `/run/computer/saving` (FIN-1176), and the
+  bridge believes each that long from its write. One with none it reads as it read
+  every marker before (images/bridge marker.rs): the hold while it
+  exists, the save's for `SAVING_MARKER_MAX_AGE_MS` (15 minutes) from its
+  mtime.
+- **Why:** a cell from before FIN-1176 (FIN-1134's, #1773) only touches
+  the files. Images and cells ship apart: an image is pinned per
+  computer, and a cell rolled back keeps the newer image on the
+  computers already running it. Without this, those computers would
+  never be held for a save, and their work backups would count as their
+  agents' work again, each save asking for the next (FIN-1134).
+- **Risk:** none beyond the release before's: that cell retries its
+  removals, and its markers are read as they always were. One more: that
+  cell's touch keeps what the file held, so a marker a newer cell failed
+  to remove is read with its lifetime from that touch, 20.5 minutes,
+  where that cell's own marker would hold while it exists. Its save and
+  its sleep fit in that; a move onto a disk longer than that, in that
+  cell's sleep, would not (its guest let go, the move fails, one try
+  spent). It takes a lost removal, a rollback and a long move on one
+  container.
+- **Delete when:** production's cell writes the lifetime, and so does
+  the release its rollback would go to (one production deploy after the
+  first that writes it), by 2027-01-31. Then a marker with no lifetime
+  is none, and `SAVING_MARKER_MAX_AGE_MS` goes.
 
 ## A computer's lifecycle reads its old flags
 
@@ -681,6 +732,23 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `hermes_tool_workers_start_clean`'s first assertion then fails, saying
   so.
 
+## Hermes' steps are timed by their names
+
+- **Shortcut:** Hermes logs nothing of how long its gateway's start and
+  a turn's steps take, which is most of a wake's wait (FIN-1203). The
+  image's `start_timing.py` (installed at preload) wraps a few of its
+  functions by name, private ones among them (`GatewayRunner`'s start
+  steps, `RelayAdapter.connect`, `AIAgent.__init__`,
+  `_build_system_prompt`), and writes one `hermes.step` line per call,
+  for each step's first three calls in a start.
+- **Risk:** an upstream rename leaves a step untimed; the start says so
+  once (`hermes.timing_missing`), and `a_cold_wake_by_its_steps` fails on
+  it. The wrappers only time: each calls the function it wraps with what
+  it was given.
+- **Delete when:** Hermes logs its own start and turn steps on stderr, or
+  FIN-1203's gateway-start and first-turn wins are settled and nothing
+  reads these lines.
+
 ## Hermes keeps its providers' variable names from its terminal
 
 - **Shortcut:** Hermes withholds its providers' key names
@@ -847,9 +915,10 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   posted as the agent into its `<label>-simplex` chat), and the
   connector's (templates/simplex on the platform's door, cell/door.mjs:
   no key, records the platform checks through `job.door`). Settings
-  makes the connector for every seat (D3) but where an always-on
-  computer that does SimpleX keeps an agent's own: its links there, and
-  a chat moved from finite.computer to keep (FIN-463).
+  makes the connector for every new link, on every seat (D3, FIN-947);
+  an always-on computer that does SimpleX keeps only the links made there
+  before, and a chat moved from finite.computer, staged there to keep
+  (FIN-463), until each moves.
 - **Risk:** two paths to keep proven for one messenger. Files too: the
   door's runner shares the bridge's file rules (its bounds, notes and
   kinds, `simplex::run`) but keeps its own receiving and sending state

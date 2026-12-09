@@ -22,6 +22,8 @@ step Fragment 15 askers 14b4892acdccbe6a
 step Fragment 16 carried_asks fb079586722eb2c1
 step Fragment 17 asks 7081acc901c95835
 step Fragment 18 owner_ask ce03b0eb0765b1cb
+step Fragment 19 call_grants 5b7fc33bf052d70d
+step Fragment 20 schedule_when e383620e09a5729d
 step Registry 1 baseline fd5a79e5c834a15d
 step Registry 2 connection_signins e9d1f862c2e3e4ed
 step Registry 3 trial_hold_attempts 07e123e05a049abe
@@ -43,6 +45,7 @@ step Registry 18 access_asks c9c3db9d29bef9b9
 step Registry 19 connection_account_prefs 6c5ec4b30f387730
 step Registry 20 site_signin_lives eb7b1c7d2b1f1457
 step Registry 21 vault_binds 5e5547e1d44a894a
+step Registry 22 announcements 5e484e1ce87b70e5
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -81,6 +84,7 @@ Fragment table asks: CREATE TABLE asks ( agent TEXT NOT NULL, channel TEXT NOT N
 Fragment index asks_turn: CREATE INDEX asks_turn ON asks (agent, turn) WHERE turn IS NOT NULL
 Fragment table asks_told: CREATE TABLE asks_told ( agent TEXT PRIMARY KEY, fragment TEXT, handed INTEGER NOT NULL, version INTEGER NOT NULL, gate INTEGER NOT NULL, told INTEGER NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)
 Fragment table blobs: CREATE TABLE blobs ( sha TEXT PRIMARY KEY, size INTEGER NOT NULL, uploaded_at INTEGER NOT NULL, seen_at INTEGER NOT NULL, mime TEXT)
+Fragment table call_grants: CREATE TABLE call_grants ( target TEXT NOT NULL, op TEXT NOT NULL, target_life TEXT NOT NULL, granted_by TEXT NOT NULL, granted_at INTEGER NOT NULL, PRIMARY KEY (target, op) )
 Fragment table charges: CREATE TABLE charges ( ref TEXT PRIMARY KEY, run INTEGER NOT NULL, micros INTEGER NOT NULL, held INTEGER NOT NULL, at INTEGER NOT NULL)
 Fragment index charges_run: CREATE INDEX charges_run ON charges (run)
 Fragment table code: CREATE TABLE code ( id INTEGER PRIMARY KEY CHECK (id = 1), sha TEXT NOT NULL, loader_id TEXT NOT NULL, source TEXT NOT NULL, cpu_ms INTEGER NOT NULL, installed_at INTEGER NOT NULL, modules TEXT NOT NULL DEFAULT '{}')
@@ -128,7 +132,7 @@ Fragment table pending: CREATE TABLE pending ( seq INTEGER PRIMARY KEY AUTOINCRE
 Fragment index pending_due: CREATE INDEX pending_due ON pending (next_at)
 Fragment table pointers: CREATE TABLE pointers ( ref TEXT NOT NULL, path TEXT NOT NULL, sha TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (ref, path))
 Fragment table push_subs: CREATE TABLE push_subs ( id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL, who TEXT NOT NULL, principal TEXT NOT NULL, created_at INTEGER NOT NULL)
-Fragment table record_schedules: CREATE TABLE record_schedules ( id INTEGER PRIMARY KEY AUTOINCREMENT, cron TEXT NOT NULL, channel TEXT NOT NULL, body TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, next_at INTEGER, last_at INTEGER, asker TEXT)
+Fragment table record_schedules: CREATE TABLE record_schedules ( id INTEGER PRIMARY KEY AUTOINCREMENT, cron TEXT NOT NULL, channel TEXT NOT NULL, body TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, next_at INTEGER, last_at INTEGER, asker TEXT, when_spec TEXT, when_life TEXT)
 Fragment index record_schedules_due: CREATE INDEX record_schedules_due ON record_schedules (next_at) WHERE next_at IS NOT NULL
 Fragment table records: CREATE TABLE records ( channel TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, principal TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, op TEXT, idx INTEGER, outboxed INTEGER NOT NULL DEFAULT 1, author TEXT, asker TEXT, carried TEXT, PRIMARY KEY (channel, seq))
 Fragment index records_effect: CREATE UNIQUE INDEX records_effect ON records (op, idx) WHERE op IS NOT NULL
@@ -157,6 +161,8 @@ Registry index access_asks_owner: CREATE INDEX access_asks_owner ON access_asks 
 Registry index access_asks_requester: CREATE INDEX access_asks_requester ON access_asks (requester)
 Registry table admin_log: CREATE TABLE admin_log ( n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, operator TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL)
 Registry table agent_fragments: CREATE TABLE agent_fragments ( identity TEXT PRIMARY KEY, fragment TEXT NOT NULL)
+Registry table announcements: CREATE TABLE announcements ( id TEXT PRIMARY KEY, kind TEXT NOT NULL, audience TEXT NOT NULL, level TEXT NOT NULL, quiet INTEGER NOT NULL DEFAULT 1, title TEXT NOT NULL, text TEXT, action_label TEXT, action_open TEXT, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, expires_at INTEGER, retracted_at INTEGER )
+Registry index announcements_active: CREATE INDEX announcements_active ON announcements (created_at DESC) WHERE retracted_at IS NULL
 Registry table checkouts: CREATE TABLE checkouts ( session TEXT PRIMARY KEY, org TEXT NOT NULL, person TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL)
 Registry table cli_codes: CREATE TABLE cli_codes ( code TEXT PRIMARY KEY, key TEXT NOT NULL, created_at INTEGER NOT NULL, asked_place TEXT, asked_agent TEXT)
 Registry index cli_codes_created: CREATE INDEX cli_codes_created ON cli_codes (created_at)
