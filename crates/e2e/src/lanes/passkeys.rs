@@ -93,7 +93,7 @@ pub(super) fn said(b: &mut Lease, page: &Page) -> (String, bool) {
 /// The person signs in to the platform in the browser, through the door,
 /// with the passkey on whichever device the browser has: the session the
 /// platform then set, if any.
-fn sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str) -> Result<Option<String>> {
+pub(super) fn sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str) -> Result<Option<String>> {
     // signed out of the platform first, so this session is this sign-in's
     b.clear_cookies()?;
     b.navigate(page,&format!("{}/auth/login?return=/x&login_hint={}", api.base, url_enc(email)))?;

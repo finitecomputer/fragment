@@ -10,7 +10,8 @@
 //! other pages), and a fragment's answer in the shell's frames names it
 //! too. The person signs in in the frame by their passkey, the sign-in
 //! they make anywhere, its session's cookie kept in the embedder's
-//! partition alone: the home's own page stays signed out. That cookie
+//! partition alone: the home's own page stays signed out, and signs in
+//! top-level with a cookie of its own, as before. The frame's cookie
 //! rides on every request the embedder's own page makes to the home, so
 //! the home refuses each write from it by its Origin and Fetch Metadata
 //! (`shell_session`, `auth::same_origin`), never by SameSite. Signing out
@@ -29,7 +30,7 @@ use fragment_fakes::http::{Response, Server};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
-use super::passkeys::{ask, door_on, ready, said, WAIT};
+use super::passkeys::{ask, door_on, ready, said, sign_in, WAIT};
 use crate::api::{url_enc, Api, Call};
 use crate::browser::{Lease, Page, Watched};
 use crate::{Need, Suite, DOOR_CLIENT};
@@ -212,5 +213,14 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     let out = until_in_frame(&mut b, &page, &base, &format!("{SIGNED_IN}.then((s) => s === 401)"));
     let left: Vec<Value> = b.cookies()?.into_iter().filter(session).collect();
     s.ok("signing out in the frame ends the session, and its cookie leaves the embedder's partition", out && left.is_empty(), json!({ "signed out": out, "cookies": left }));
+
+    // top-level, the same platform signs in as it always did: its own cookie
+    let top = sign_in(&mut b, &page, api, &door, ada)?;
+    let own: Vec<Value> = b.cookies()?.into_iter().filter(session).collect();
+    s.ok(
+        "signed in top-level on the same platform, the session's cookie is the platform's own (no partition), as without an embedder",
+        top.is_some() && own.len() == 1 && own[0]["partitionKey"].is_null(),
+        json!(own),
+    );
     Ok(())
 }

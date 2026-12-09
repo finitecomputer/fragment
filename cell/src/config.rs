@@ -152,12 +152,12 @@ pub struct Config {
     /// it opens to the internet (crates/devstack/src/public_inbox.rs).
     /// Absent, senders use the platform's.
     pub inbox_url: Option<String>,
-    /// `FRAGMENT_EMBEDDED_BY` (optional): the one other platform's origin
-    /// whose page may frame this platform's own (a private home's, framed
-    /// by finite.chat: docs/api.md, "Embedded"): the shell's page names it
-    /// in `frame-ancestors`, as do the frames inside it, and a frame there
-    /// signs in through a window of this origin's (`/auth/embed`). Absent,
-    /// no page frames the platform's, and `/auth/embed` is no route.
+    /// `FRAGMENT_EMBEDDED_BY` (optional): the one other site's origin whose
+    /// page may frame this platform's own (a private home's, framed by
+    /// finite.chat: docs/api.md, "Embedded"): the shell's page names it in
+    /// `frame-ancestors`, as do the frames inside it (`shown`), and a
+    /// sign-in in its frame keeps its cookies in its partition
+    /// (`auth::Jar`). Absent, no other site's page frames the platform's.
     pub embedded_by: Option<String>,
     /// `FRAGMENT_DEFAULT_PLAN`: a new person's plan (docs/ledger.md):
     /// `guest`, the default and production's, or `seat` or
