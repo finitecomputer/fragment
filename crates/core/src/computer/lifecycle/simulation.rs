@@ -129,7 +129,10 @@ fn simulated_interleavings_keep_the_invariants() {
                     18 => {
                         let agent = ["juniper--k3x9", "fred--k3x9"][(rng(&mut seed) % 2) as usize].to_string();
                         if rng(&mut seed).is_multiple_of(3) {
-                            Event::AwakeEnded { agent }
+                            // its own end, or its owner's Stop of a hold it
+                            // holds or held (a notice seen before)
+                            let since = l.awake.iter().find(|h| h.agent == agent).map(|h| h.since_ms - (rng(&mut seed) % 2) as i64).filter(|_| rng(&mut seed).is_multiple_of(2));
+                            Event::AwakeEnded { agent, since }
                         } else {
                             Event::AwakeAsked { agent, reason: "sim".into(), for_ms: AWAKE_FOR_MIN_MS + (rng(&mut seed) % (2 * 3_600_000)) as i64 }
                         }

@@ -180,11 +180,11 @@ fn an_awake_ask_again_moves_its_end_later_never_earlier() {
     ask(&mut l, FRED, HOUR, T + 2 * HOUR + 1_000);
     assert_eq!(l.awake.len(), 2);
     // an end of none, and one asked twice: nothing
-    let s = l.apply(Event::AwakeEnded { agent: "nobody--k3x9".into() }, T + 2 * HOUR + 2_000);
+    let s = l.apply(Event::AwakeEnded { agent: "nobody--k3x9".into(), since: None }, T + 2 * HOUR + 2_000);
     assert!(s.actions.is_empty() && s.refused.is_none() && l.awake.len() == 2, "{s:?}");
-    l.apply(Event::AwakeEnded { agent: FRED.into() }, T + 2 * HOUR + 3_000);
+    l.apply(Event::AwakeEnded { agent: FRED.into(), since: None }, T + 2 * HOUR + 3_000);
     let once = l.clone();
-    l.apply(Event::AwakeEnded { agent: FRED.into() }, T + 2 * HOUR + 3_000);
+    l.apply(Event::AwakeEnded { agent: FRED.into(), since: None }, T + 2 * HOUR + 3_000);
     assert_eq!(l, once, "an end asked twice is the first");
     assert_eq!(l.awake.iter().map(|h| h.agent.as_str()).collect::<Vec<_>>(), vec![JUNIPER]);
     // stored and read again: the same, holds and all
@@ -201,14 +201,16 @@ fn an_awake_ask_again_moves_its_end_later_never_earlier() {
 /// Goal: the end of an agent's hold (its own `fragment awake --end`, or its
 /// owner's Stop) lets it sleep as it would have with none: at once when
 /// nothing else holds it, once what does runs out otherwise, what its job
-/// wrote saved first. Method: each end, and the alarms after it.
+/// wrote saved first, after a save under way. Invalid: a Stop of an older
+/// hold's notice ends none asked since. Method: each end, and the alarms
+/// after it.
 #[test]
 fn an_end_or_its_owners_stop_lets_it_sleep_as_it_would_have() {
     // nothing else holds it: it sleeps at the next alarm, a sleep's save
     let mut l = Lifecycle::new();
     let g = started(&mut l, T);
     asked_in_turn(&mut l, JUNIPER, AWAKE_FOR_MAX_MS, T + 10_000);
-    let s = l.apply(Event::AwakeEnded { agent: JUNIPER.into() }, T + HOUR);
+    let s = l.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: None }, T + HOUR);
     assert_eq!(s.alarm_ms, Some(T + 12_000 + IDLE_MS), "its turn's hold long past: due at once");
     assert!(told(&l).is_empty(), "its owner is told it no more");
     assert_eq!(l.apply(Event::Alarm, T + HOUR + 1).actions.last(), Some(&Action::Sleep { generation: g }));
@@ -218,7 +220,7 @@ fn an_end_or_its_owners_stop_lets_it_sleep_as_it_would_have() {
     started(&mut l, T);
     asked_in_turn(&mut l, JUNIPER, AWAKE_FOR_MAX_MS, T + 10_000);
     l.apply(Event::Wake { why: Wake::Record }, T + HOUR);
-    l.apply(Event::AwakeEnded { agent: JUNIPER.into() }, T + HOUR + 1_000);
+    l.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: None }, T + HOUR + 1_000);
     assert_eq!(l.save_due_ms(), Some(T + HOUR + 1_000 + SAVE_SETTLE_MS), "its job's end is saved as a turn's end is");
     let (saves, slept_at, _, _) = alarms(&mut l, T + 3 * HOUR);
     assert_eq!((saves.first().copied(), slept_at), (Some(T + HOUR + 1_000 + SAVE_SETTLE_MS), Some(T + HOUR + IDLE_MS)));
@@ -231,6 +233,32 @@ fn an_end_or_its_owners_stop_lets_it_sleep_as_it_would_have() {
     assert!(l.next_alarm().is_some_and(|at| at <= end), "its alarm comes by its end, whatever else holds it");
     alarms(&mut l, end);
     assert!(l.awake.is_empty() && told(&l).is_empty() && l.save_due_ms() == Some(end + SAVE_SETTLE_MS), "gone at its end, its job saved once it settles: {l:?}");
+    // its end while an awake save is under way: that save may have copied
+    // before its job's last writes, so another follows it once it settles,
+    // as one follows a turn that ends during a save
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    asked_in_turn(&mut l, JUNIPER, AWAKE_FOR_MAX_MS, T + 10_000);
+    let due = T + 12_000 + SAVE_SETTLE_MS;
+    assert_eq!(l.apply(Event::Alarm, due).actions.last(), Some(&Action::Hold { generation: g }));
+    let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, due + 100));
+    l.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: None }, due + 200);
+    l.apply(Event::Saved { generation: g, seq }, due + 300);
+    assert_eq!(l.save_due_ms(), Some(due + 200 + SAVE_SETTLE_MS), "its job's end saved after the save under way: {l:?}");
+    let (saves, slept_at, _, _) = alarms(&mut l, T + 3 * HOUR);
+    assert_eq!(saves.first().copied(), Some(due + 200 + SAVE_SETTLE_MS), "saved before it sleeps ({slept_at:?})");
+    // its owner's Stop of an older hold's notice: a hold its agent asked
+    // since goes on; its own notice's Stop ends it
+    let mut l = Lifecycle::new();
+    started(&mut l, T);
+    asked_in_turn(&mut l, JUNIPER, HOUR, T + 10_000);
+    l.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: None }, T + 20_000);
+    asked_in_turn(&mut l, JUNIPER, HOUR, T + 30_000);
+    let s = l.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: Some(T + 11_000) }, T + 40_000);
+    assert!(s.actions.is_empty() && l.awake.len() == 1 && l.awake[0].since_ms == T + 31_000, "the newer hold goes on: {l:?}");
+    assert_eq!(told(&l).len(), 1, "and its owner is told of it still");
+    l.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: Some(T + 31_000) }, T + 50_000);
+    assert!(l.awake.is_empty() && told(&l).is_empty(), "{l:?}");
 }
 
 /// Goal (restart): a hold never outlives its start. Its owner's restart or
@@ -271,7 +299,7 @@ fn an_awake_hold_never_outlives_its_start() {
     let mut l = Lifecycle::new();
     let g = started(&mut l, T);
     asked_in_turn(&mut l, JUNIPER, HOUR, T + 10_000);
-    l.apply(Event::AwakeEnded { agent: JUNIPER.into() }, T + 20_000);
+    l.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: None }, T + 20_000);
     alarms(&mut l, T + 20_000 + SAVE_SETTLE_MS);
     assert_eq!(l.apply(Event::Exited { generation: g }, T + 60_000).ended.map(|e| (e.by, e.quiet)), Some((LifeEnd::Sleep, true)));
     // a hold of another start: nothing kept, nothing told, gone at the next event
@@ -298,14 +326,15 @@ fn its_owner_is_told_of_a_hold_with_stop() {
     let until = said.until.expect("its countdown");
     assert_eq!((until.at, until.said.as_str()), (T + HOUR, "It can sleep again"));
     let stop = &said.actions[0];
-    assert_eq!((stop.label.as_str(), stop.post.as_deref(), stop.body.clone(), stop.done.as_deref()), ("Stop", Some("/api/computers/computer:aa/awake/stop"), Some(json!({ "agent": JUNIPER })), Some("Your computer can sleep now")));
+    assert_eq!((stop.label.as_str(), stop.post.as_deref(), stop.body.clone(), stop.done.as_deref()), ("Stop", Some("/api/computers/computer:aa/awake/stop"), Some(json!({ "agent": JUNIPER, "since": T })), Some("Your computer can sleep now")));
     assert!(!said.must_answer && !said.dismissible && !said.quiet && said.actions.len() == 1);
 }
 
 /// Goal (FIN-1198, approved on 2026-12-09: one reminder a hold): its agent
 /// is reminded of its hold's end `AWAKE_REMIND_MS` before it, once, as a
-/// routine on its own `tasks` keyed by its hold and its end, which says its
-/// reason and how to ask again or end; replayed, the same key. Asked again
+/// routine on its own `tasks` keyed by its hold and its end, which says how
+/// to ask again or end in the platform's words, never the hold's reason
+/// (its agent's, asked as its owner); replayed, the same key. Asked again
 /// later, the new end is reminded of again; asked with no more than
 /// `AWAKE_REMIND_MS` left, or again so, nothing (the asking turn knows).
 /// A hold stored before reminders is reminded once. Method: each event at
@@ -322,9 +351,21 @@ fn its_agent_is_reminded_once_before_its_end() {
     assert!(reminds(&l.apply(Event::Alarm, due - 1)).is_empty(), "not a ms before");
     let at_due = reminds(&l.apply(Event::Alarm, due));
     let key = format!("awake:{}:{until}", T + 11_000);
-    assert_eq!(at_due, vec![Action::Remind { agent: JUNIPER.into(), key: key.clone(), text: awake_reminder("an overnight crawl") }]);
+    assert_eq!(at_due, vec![Action::Remind { agent: JUNIPER.into(), key: key.clone(), text: awake_reminder() }]);
     let Action::Remind { text, .. } = &at_due[0] else { unreachable!() };
-    assert!(text.contains("30 more minutes") && text.contains("\"an overnight crawl\"") && text.contains("fragment awake --end") && text.contains("--for <time>"), "{text}");
+    assert!(text.contains("30 more minutes") && text.contains("fragment awake --end") && text.contains("--for <time>"), "{text}");
+    assert!(!text.contains("crawl"), "the platform's words, never its agent's reason, in a routine asked as its owner: {text}");
+    assert_eq!(key, l.awake[0].reminder_key());
+    // as its DO posts it: of a hold held still, never one ended or moved
+    // meanwhile (an owner's Stop heard while a save before it was under way)
+    assert!(l.awake_reminds_of(JUNIPER, &key) && !l.awake_reminds_of(FRED, &key));
+    let mut stopped = l.clone();
+    stopped.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: Some(T + 11_000) }, due + 10);
+    assert!(!stopped.awake_reminds_of(JUNIPER, &key), "stopped meanwhile: posted never");
+    let mut moved = l.clone();
+    moved.apply(Event::Opened { socket: Socket::Keepalive }, due + 10);
+    ask(&mut moved, JUNIPER, 2 * HOUR, due + 20);
+    assert!(!moved.awake_reminds_of(JUNIPER, &key), "a later end asked meanwhile: its own reminder, not this one");
     assert!(reminds(&l.apply(Event::Alarm, due + 1)).is_empty() && reminds(&l.apply(Event::Alarm, due + 60_000)).is_empty(), "once");
     // stored, read again: reminded still, never again
     let text = serde_json::to_string(&l).unwrap();
@@ -340,7 +381,7 @@ fn its_agent_is_reminded_once_before_its_end() {
     let s = ask(&mut l, JUNIPER, 2 * HOUR, due + 240_000);
     l.apply(Event::Closed { socket: Socket::Keepalive }, due + 250_000);
     assert!(reminds(&s).is_empty() && l.awake[0].until_ms == later && !l.awake[0].reminded, "{l:?}");
-    assert_eq!(reminds(&l.apply(Event::Alarm, later - AWAKE_REMIND_MS)), vec![Action::Remind { agent: JUNIPER.into(), key: format!("awake:{}:{later}", T + 11_000), text: awake_reminder("an overnight crawl") }]);
+    assert_eq!(reminds(&l.apply(Event::Alarm, later - AWAKE_REMIND_MS)), vec![Action::Remind { agent: JUNIPER.into(), key: format!("awake:{}:{later}", T + 11_000), text: awake_reminder() }]);
     // a hold asked with no more than AWAKE_REMIND_MS left: never reminded
     let mut l = Lifecycle::new();
     started(&mut l, T);

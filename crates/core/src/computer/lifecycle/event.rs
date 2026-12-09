@@ -179,9 +179,14 @@ pub enum Event {
     /// computer keeps nothing: it stays awake anyway.
     AwakeAsked { agent: String, reason: String, for_ms: i64 },
     /// An agent's awake hold ends: its own end (`fragment awake --end`), or
-    /// its owner's Stop. One it has none of is nothing. It sleeps as it
+    /// its owner's Stop, naming the hold its notice told of (`since`): one
+    /// asked since goes on. One it has none of is nothing. It sleeps as it
     /// would have with none, no idle wait after it.
-    AwakeEnded { agent: String },
+    AwakeEnded {
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

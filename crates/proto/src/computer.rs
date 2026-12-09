@@ -891,11 +891,13 @@ pub struct AwakeHeld {
 }
 
 /// `POST /api/computers/{id}/awake/stop`: its owner stops the awake hold
-/// of its agent `agent` (an `awake` notice's Stop).
+/// of its agent `agent` asked at `since` (an `awake` notice's Stop). A Stop
+/// on an older hold's notice ends none asked since.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwakeStop {
     pub agent: String,
+    pub since: i64,
 }
 
 /// `PUT /api/computers/{id}/diagnose`: its owner lets Finite diagnose it

@@ -309,7 +309,7 @@ steps; its "no reply yet" waits until it is up):
   back to, and that the newer files are kept and can still be exported.
 - `awake`: one of its agents keeps it awake (below, "Awake holds"): its
   agent, in that agent's chat, the agent's own words, the time it can sleep
-  again, and Stop (`POST /api/computers/{id}/awake/stop {agent}`).
+  again, and Stop (`POST /api/computers/{id}/awake/stop {agent, since}`, that hold's).
 - `update`: it is awake, with no keepalive open, on another version than
   its next start runs, until its owner puts that version off. While its
   save may not restore beside the new image, it says to make room first,
@@ -1225,9 +1225,12 @@ the debt ledger's ("Awake holds") until long jobs run elsewhere.
   job settles after its end.
 - **Its agent is reminded**, once, 30 minutes before its end (approved
   on 2026-12-09): a routine on its own `tasks`, as its owner's ask, in
-  their home (docs/chat-records.md, `tasks`), saying its reason and how to
-  ask again or end. A hold asked with no more than that left gets none
-  (its turn knows), and a later end asked again gets its own.
+  their home (docs/chat-records.md, `tasks`), saying how to ask again or
+  end. Its words are the platform's alone, never the hold's reason: that
+  is its agent's, which a turn of another's may have put there, and the
+  routine is asked as its owner. A hold asked with no more than that left
+  gets none (its turn knows), and a later end asked again gets its own.
+  One whose hold ended, or moved, before it is posted is not.
 - **Its owner is told** (`awake`, above): one notice a hold, docked in
   its agent's chat, with Stop.
 
