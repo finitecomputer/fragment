@@ -767,6 +767,25 @@ the deployment does not put on disks.
   only when its config says `computers.disk_cleaner: "delete"`
   (`FRAGMENT_DISK_CLEANER`); otherwise the cleaner plans alone and logs
   what it would delete (Paul, 2026-12-01: plan-only until he flips it).
+- **Compaction** (FIN-783): a disk that rewrites its files keeps
+  segments mostly dead, which no delete pass can take while a kept
+  checkpoint names what lives in them. After a pass, in the same turn and
+  only where the cleaner deletes, the DO mints a life of the platform's
+  own (`Lifecycle::mint`: the next start's number, so any later wake's is
+  higher), marks it the one compacting, and makes it never charged for
+  its writes (`Written::platform`). The cleaner Worker runs FPAC's own
+  `clean::compact` as that life (`fragment_core::computer::compact`),
+  taken in rounds of reads from the bucket: it writes the live extents of
+  the segments under half live, the emptiest first, `compact::PASS_BYTES`
+  a pass, into new objects under its own epoch (put only where none is),
+  and a checkpoint naming them. Before its head is answered, every extent
+  it moved is read back from the bucket through the new head and checked
+  against the bytes the old head named; any other answer posts nothing.
+  The DO takes that head by the head's one rule (`take_head`,
+  `fpac::poster`): while no life runs and no start came since its epoch,
+  so a wake meanwhile wins and the compaction's head is refused. Taken,
+  its head's `back` is the one before, which a start falls back to; not
+  taken, what it put is named by no head and goes with a later pass.
 - **A wipe** deletes its disk's objects with its saves', and is done only
   with a list begun `WIPE_SETTLE_MS` (2 minutes) after its container was
   gone: a put its route took before then, landing after an earlier list,

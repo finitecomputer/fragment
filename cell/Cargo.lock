@@ -497,6 +497,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fpac-remote"
+version = "0.1.3"
+source = "git+https://github.com/finitecomputer/fpac?rev=61c454c529a4963183401384f757150b7c7b5486#61c454c529a4963183401384f757150b7c7b5486"
+dependencies = [
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "fpac-store"
+version = "0.1.3"
+source = "git+https://github.com/finitecomputer/fpac?rev=61c454c529a4963183401384f757150b7c7b5486#61c454c529a4963183401384f757150b7c7b5486"
+dependencies = [
+ "fpac-format",
+ "fpac-remote",
+ "thiserror",
+]
+
+[[package]]
 name = "fragment-cell"
 version = "0.1.0"
 dependencies = [
@@ -526,6 +545,8 @@ dependencies = [
  "base64 0.22.1",
  "bech32",
  "fpac-format",
+ "fpac-remote",
+ "fpac-store",
  "fragment-proto",
  "futures-util",
  "hex",

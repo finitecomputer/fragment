@@ -50,6 +50,8 @@ impl ComputerCell {
     /// whose last head will not open leaves it;
     /// `clean-age {ms?}` keeps its disk's cleaner off objects younger than
     /// `ms` alone (none: a day); `clean` makes its cleaner's pass now;
+    /// `compact {ms?}` its disk's compaction now (`compact_ask`), its head
+    /// posted `ms` after the cleaner's answer (a wake meanwhile wins);
     /// `stored {ms?, on?}` reads its count of what it keeps in the bucket as
     /// it stands; `ms` puts its last count that much earlier (a day passing)
     /// and, as `on: true`, has its alarm count and send at once (its pause
@@ -436,6 +438,27 @@ impl ComputerCell {
                 let _ends = Ends(self.counting.clone());
                 let done = crate::cleaner::ask(&self.env, &ask).await?;
                 Ok(json!({ "computer": id, "cleaned": done, "delete": ask.delete }))
+            }
+            "compact" => {
+                // its disk's compaction now, as its alarm asks it after a
+                // cleaner's pass: none when one may not run; `ms`, its head
+                // posted that long after its answer, on its clock (a wake
+                // meanwhile wins)
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count or a cleaner's pass is under way: ask again"));
+                }
+                let Some(ask) = self.compact_ask(&id)? else { return Ok(json!({ "computer": id, "compacted": null })) };
+                self.counting.set(true);
+                let _ends = Ends(self.counting.clone());
+                let done = crate::cleaner::ask_compact(&self.env, &ask).await?;
+                if let Some(ms) = b.ms.filter(|ms| *ms > 0) {
+                    self.wait_clock(i64::from(ms)).await;
+                }
+                let head = match &done.head {
+                    Some(line) => self.disk_head(ask.epoch, line)?,
+                    None => Value::Null,
+                };
+                Ok(json!({ "computer": id, "epoch": ask.epoch, "compacted": done, "head": head }))
             }
             "stored" => {
                 let stored = match (b.on, b.ms) {

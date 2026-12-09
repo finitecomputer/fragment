@@ -770,6 +770,21 @@ pub async fn blob_listed(env: &Env, bucket: &str, prefix: &str, pages: usize) ->
     Ok((out, false))
 }
 
+/// Puts `bytes` at `key` in `bucket` (a binding's name) only if nothing is
+/// there (`if-none-match: *`, as a disk's route puts, cell/fpac.mjs), R2
+/// checking them against their SHA-256 as it stores them: whether it was
+/// put. A compaction's new objects (cleaner.rs).
+pub async fn blob_put_new(env: &Env, bucket: &str, key: &str, bytes: &[u8], sha256: &[u8; 32]) -> CellResult<bool> {
+    let bucket = env.bucket(bucket)?;
+    let only = worker::web_sys::Headers::new().map_err(|e| CellError::host(format!("headers: {}", js_message(&e))))?;
+    only.set("if-none-match", "*").map_err(|e| CellError::host(format!("headers: {}", js_message(&e))))?;
+    let options = Object::new();
+    set(&options, "onlyIf", only);
+    set(&options, "sha256", js_sys::Uint8Array::from(&sha256[..]).buffer());
+    let put = await_js(call(bucket.as_ref(), "put", &[key.into(), js_sys::Uint8Array::from(bytes).into(), options.into()]), "put").await?;
+    Ok(!put.is_null())
+}
+
 /// The whole object `key` in `bucket`, at most `max` bytes, and the SHA-256
 /// R2 recorded of it as it was put (none recorded: none); none when absent
 /// or past `max`.

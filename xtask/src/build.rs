@@ -118,9 +118,12 @@ pub const COMPUTER_BUILD: &str = "build/computer";
 
 /// The most the disks' cleaner Worker's Wasm may be, raw: the crate's build
 /// with its `cleaner` feature alone (cell/src/cleaner.rs), which reaches R2, FPAC's
-/// checkpoint format and the plan, and none of the cell's objects (FIN-783):
-/// 0.36 MB when it came (2026-12-01).
-pub const CLEANER_WASM_MAX_BYTES: u64 = 500_000;
+/// format and own store (its deletes' plan, and its compaction run in
+/// rounds) and none of the cell's objects (FIN-783): 0.36 MB when it came
+/// (2026-12-01), 0.5 MB once it compacted (2026-12-02, FPAC's store about
+/// 125 KB of it). Raised for compaction with the coordinator's word: its own
+/// Worker, run at most once a day per sleeping disk, so paid only when used.
+pub const CLEANER_WASM_MAX_BYTES: u64 = 650_000;
 
 /// The cleaner Worker's build, in the cell's `build/`, as the admin's.
 pub const CLEANER_BUILD: &str = "build/cleaner";

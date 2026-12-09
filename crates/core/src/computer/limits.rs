@@ -61,6 +61,10 @@ const _: () = assert!(STORED_LIST_MS < STORED_PASS_MS && STORED_PASS_MS < STORED
 /// by then is the next day's (what it deleted is gone; the rest is planned
 /// again).
 pub const STORED_CLEAN_MS: i64 = 60_000;
+/// Its disk's compaction (`computer::compact`), asked with its cleaner's
+/// pass, after it, is waited on this long: one not answered by then posts
+/// nothing (what it put is named by no head, and goes with a later pass).
+pub const STORED_COMPACT_MS: i64 = 60_000;
 /// A running computer is heard from at least every `METER_EVERY_MS` (its
 /// alarm), or each step of a save (`SAVE_DEADLINE_MS`), behind whose run
 /// that alarm can wait (`ALARM_WALL_MS`). An event that comes
