@@ -466,7 +466,7 @@ const STALE_PACK_FILL_MIB: u32 = 1280;
 /// How long its daemon has to take that checkpoint and land everything.
 const STALE_PACK_SETTLE: Duration = Duration::from_secs(300);
 
-const MOVE_CHECKS: [&str; 11] = [
+const MOVE_CHECKS: [&str; 12] = [
     "a computer with saves (made as one before its deployment put computers on disks) moves onto a disk at a sleep whose save worked: one switch, a disk of 20,000 MiB, its head that life's and clean, came up, its move's state gone, its saves set aside and kept",
     "its next wake mounts the disk and finds the file it wrote on its saves; its sleep after is a disk's (that life's clean head, no save taken)",
     "an operator's start from a save it had before its move takes it back off its disk: its next wake restores that save, the file there, and its sleeps never move it again; on its disk, a start from any other save is refused",
@@ -478,6 +478,7 @@ const MOVE_CHECKS: [&str; 11] = [
     "a move after failed tries deletes what they left under its disk's prefix first, then moves it: its next wake is a disk's, the file there",
     "its owner's Restart of a computer with saves moves it, after a move that gave way: the start after is a disk's, the file there",
     "a wake asked as it moves ends that sleep's move, no try spent, its stop looked at once (not at its next minute): it wakes on its saves, the file there, what the move put kept for the next try to delete",
+    "a computer with saves whose container's disk has too little room for a move's (crowded, as a big restored /data leaves it) waits at its sleep, no try spent, its line saying it waits for room, and its owner is told its computer is almost full; a later sleep with room moves it (FIN-1204)",
 ];
 
 /// A computer with saves on a node whose new computers go on disks: made,
@@ -557,7 +558,8 @@ fn failed_move(s: &Suite, api: &Api, owner: &crate::Keys, id: &str, talker: &Tal
 /// a Restart's; with `FRAGMENT_E2E_MOVE_FILL_MIB`, a big one. Invalid:
 /// each step failed (the copy killed, the flush refused, the check
 /// refused, a hash changed), each leaving it on its saves; its tries
-/// spent; a wake as it moves, which it gives way to. Restart: its isolate
+/// spent; a wake as it moves, which it gives way to; too little room, which
+/// it waits for, its owner told. Restart: its isolate
 /// gone as it moves, gone on with at its stop's next look. Replay: a move
 /// after failed tries, their leftovers deleted first. The way back: an
 /// operator's start from an old save.
@@ -692,8 +694,33 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "restart": r.status, "view": view["restored"], "row": row, "read": read }),
     );
     let _ = moving_sleep(s, api, &owner, &id);
+
+    // too little room on its container's disk (FIN-1204): its move waits,
+    // its owner told, until a sleep with room moves it (its next start's
+    // container is fresh, the crowd gone with the one before)
+    let (owner, id, talker) = saves_computer(s, api)?;
+    let crowded = talker.said(s, api, &owner, &format!("crowd {CROWD_FREE_MIB}"))?;
+    let slept = moving_sleep(s, api, &owner, &id);
+    let row = moved_state(api, &id);
+    let notices = api.signed(&owner, "GET", "/api/notices", None)?.body["notices"].clone();
+    let told = notices.as_array().is_some_and(|n| n.iter().any(|v| v["kind"] == "disk_filling"));
+    let waited = lines(s, &id).into_iter().any(|l| l["move"] == "not now" && l["why"] == "its copy waits for room");
+    let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    let moved = moving_sleep(s, api, &owner, &id);
+    let after = moved_state(api, &id);
+    s.ok(
+        MOVE_CHECKS[11],
+        first_line(&crowded).starts_with("crowded ") && slept && row["disk"] == false && row["move"]["tries"] == 0 && row["move"]["life"].is_null() && told && (!local || waited) && read == "read disk/moved.txt: one" && restored["from"] != "disk" && moved && after["disk"] == true,
+        json!({ "crowded": crowded, "row": row, "notices": notices, "lineSaysWaits": waited, "read": read, "restored": restored, "after": after }),
+    );
+    let _ = moving_sleep(s, api, &owner, &id);
     big_move(s, api)
 }
+
+/// What `crowd` leaves free on a container's disk: under the 3 GiB a
+/// move's copy needs (images/bridge/src/moving.rs, `COPY_ROOM_BYTES`), at
+/// most the room its owner is told at, and room enough for its sleep's save.
+const CROWD_FREE_MIB: u32 = 2048;
 
 /// A big move, asked for by `FRAGMENT_E2E_MOVE_FILL_MIB` (MiB of `/data`,
 /// written 256 MiB a message): too slow for every run, and on a node

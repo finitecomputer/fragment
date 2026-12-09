@@ -3318,6 +3318,138 @@ async fn a_disk_computer_that_browsed_exits_at_its_signal() {
     assert!(c.exec(&["test", "-d", "/data/hermes/profiles/juniper--k3x9/bot-desktop/browser-profile/Default"]), "its browser's profile came back on its disk");
 }
 
+/// A move's run (`move_on_its_disk`): each step's line, how long it took,
+/// and the room its container's disk had before it and at its least.
+struct MoveRun {
+    free: u64,
+    copy: serde_json::Value,
+    copy_ms: u128,
+    copy_least: u64,
+    check: serde_json::Value,
+    check_ms: u128,
+    check_least: u64,
+    /// Its copy's daemon's word at its open (its unshipped budget).
+    opened: serde_json::Value,
+}
+
+/// A container of the Hermes image that runs nothing of its own, its
+/// disk's route carried by `forwarder`: privileged, as FPAC needs (FUSE, a
+/// loop device), so it can also mount a disk of its own (`move_on_its_disk`).
+fn mover(forwarder: &support::fpac::Forwarder) -> Container {
+    let route = format!("fpac.fragment.internal:{}", forwarder.ip);
+    let out = Command::new(docker()).args(["run", "-d", "--platform", support::platform(), "--privileged", "--add-host", &route, "--entrypoint", "sleep", &hermes_tag(), "infinity"]).output().expect("docker runs");
+    assert!(out.status.success(), "docker run: {}", String::from_utf8_lossy(&out.stderr));
+    Container { id: String::from_utf8_lossy(&out.stdout).trim().to_string() }
+}
+
+/// A move as the platform runs it at a sleep (docs/computers.md, "A move
+/// onto a disk"): `computer-move copy`, then, once it copied, `check` as
+/// the life after it, each as root, `remote` its disk's route. The
+/// container's disk is an ext4 of `disk` bytes, a loop device under
+/// `/data`, the move's caches (`/var/lib/fpac-move`) and its state
+/// (`/run/fpac-move`), holding a `/data` of `data` bytes that do not
+/// compress and, with `free`, a file beside it that leaves that much free
+/// (what its image takes): a restored `/data` on a computer's 20 GB disk,
+/// made smaller. Its disk's room is read every 200 ms as each step runs.
+fn move_on_its_disk(c: &Container, remote: &support::fpac::Remote, disk: u64, data: u64, free: Option<u64>) -> MoveRun {
+    let made = format!(
+        "set -e; truncate -s {disk} /c.img; mkfs.ext4 -q -F -m 0 /c.img; mkdir -p /c; mount -o loop /c.img /c; \
+         mkdir -p /c/data /c/caches /c/run /data /var/lib/fpac-move /run/fpac-move /run/computer; \
+         mount --bind /c/data /data; mount --bind /c/caches /var/lib/fpac-move; mount --bind /c/run /run/fpac-move; : > /run/computer/held; \
+         mkdir -p /data/hermes /data/work/agent/repo /data/work/big; printf 'model: x\\n' > /data/hermes/config.yaml; \
+         for n in $(seq 1 200); do printf 'file %s\\n' $n > /data/work/agent/repo/f$n.txt; done; \
+         left={data}; i=0; while [ $left -gt 0 ]; do n=$left; [ $n -gt 268435456 ] && n=268435456; head -c $n /dev/urandom > /data/work/big/$i; left=$((left - n)); i=$((i + 1)); done; sync"
+    );
+    let (code, said) = c.exec_code(&["sh", "-c", &made]);
+    assert_eq!(code, 0, "its disk and its /data: {said}");
+    let avail = || c.exec_out(&["sh", "-c", "df -B1 --output=avail /c | tail -1"]).trim().parse::<u64>().expect("df's room");
+    if let Some(free) = free {
+        let crowd = avail().checked_sub(free).unwrap_or_else(|| panic!("a disk of {disk} bytes holds {data} with {free} free"));
+        assert!(c.exec(&["fallocate", "-l", &crowd.to_string(), "/c/image"]), "the image's share");
+    }
+    let free = avail();
+    assert!(c.exec(&["sh", "-c", "(while :; do df -B1 --output=avail /c | tail -1 >> /run/move-free; sleep 0.2; done) > /dev/null 2>&1 &"]), "its room read as it runs");
+    let step = |name: &str| {
+        assert!(c.exec(&["sh", "-c", ": > /run/move-free"]));
+        let t0 = Instant::now();
+        let out = c.exec_out(&["/usr/local/bin/computer-move", name, "--ms", "3600000"]);
+        let took = t0.elapsed().as_millis();
+        let line = out.lines().rev().find(|l| l.starts_with('{')).unwrap_or_default();
+        let said: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("its {name}'s line: {e}: {out}"));
+        let least = c.exec_out(&["cat", "/run/move-free"]).lines().filter_map(|l| l.trim().parse::<u64>().ok()).min().unwrap_or(free);
+        (said, took, least)
+    };
+    let (copy, copy_ms, copy_least) = step("copy");
+    let opened = c.exec_out(&["sh", "-c", "grep '\"fpac\":\"opened\"' /run/fpac-move/copy-log || true"]);
+    let opened = serde_json::from_str(opened.trim()).unwrap_or(serde_json::Value::Null);
+    let (check, check_ms, check_least) = if copy["move"] == "copied" {
+        remote.life(2);
+        step("check")
+    } else {
+        (serde_json::Value::Null, 0, free)
+    };
+    MoveRun { free, copy, copy_ms, copy_least, check, check_ms, check_least, opened }
+}
+
+/// Goal (FIN-1204; the audit of FIN-1203, 2026-12-09): a computer whose
+/// restored `/data` was past about 10 GB moves onto a disk. Its move's
+/// copy mounted the new disk with FPAC's own unshipped budget (4 GiB), so
+/// it asked its container's disk for 6.75 GiB free, which such a computer
+/// never had: it waited at every sleep, no try spent, and restored its
+/// whole save at every wake for good. With one cut's budget
+/// (`--unshipped-max`, FPAC v0.1.4) it asks 3 GiB, its writes waiting for
+/// shipping past it. Method: the real image, FPAC and `computer-move`,
+/// privileged (FUSE, a loop device), on a container's disk made smaller
+/// with the room a 12.9 GB `/data` leaves under Hermes' image (4.5 GiB of
+/// 17.4 GB), its route the folder standing in for the bucket. Valid: it
+/// copies, its daemon's budget one cut, and its check reads every file
+/// back. `FRAGMENT_MOVE_BENCH=1,10,15` (GB of `/data`) measures instead,
+/// on a disk with room for either budget and the bucket's link at 50 MB/s
+/// out and 64 MB/s in, as a container's is: each move's time, and the
+/// most room it took.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker (privileged: FUSE, loop devices): cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_data_past_ten_gb_moves_onto_a_disk() {
+    if support::platform() != "linux/amd64" {
+        eprintln!("move: skipped on {}: the image's FPAC has no arm64 build (images/hermes/Dockerfile)", support::platform());
+        return;
+    }
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let gib = 1u64 << 30;
+    let bench: Vec<u64> = std::env::var("FRAGMENT_MOVE_BENCH").unwrap_or_default().split(',').filter_map(|g| g.trim().parse::<u64>().ok()).map(|g| g * 1_000_000_000).collect();
+    // (its disk, its /data, the room left beside them)
+    let runs: Vec<(u64, u64, Option<u64>)> = match bench.is_empty() {
+        true => vec![(7 * gib, gib, Some(9 * gib / 2))],
+        false => bench.iter().map(|data| (data + 12 * gib, *data, None)).collect(),
+    };
+    for (disk, data, room) in runs {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fpac-move-remote");
+        let remote = support::fpac::Remote::start(&root).await;
+        if room.is_none() {
+            remote.pace(50_000_000, 64_000_000);
+        }
+        let forwarder = support::fpac::Forwarder::start(&docker(), &hermes_tag(), &remote);
+        let c = mover(&forwarder);
+        let m = move_on_its_disk(&c, &remote, disk, data, room);
+        let line = json!({
+            "data": data, "free": m.free, "unshippedMax": m.opened["unshipped_max_bytes"],
+            "copy": { "said": m.copy["move"], "ms": m.copy_ms, "copyMs": m.copy["copyMs"], "flushMs": m.copy["flushMs"], "took": m.free.saturating_sub(m.copy_least), "why": m.copy["why"] },
+            "check": { "said": m.check["move"], "ms": m.check_ms, "took": m.free.saturating_sub(m.check_least) },
+        });
+        eprintln!("move: {line}");
+        assert_eq!(m.copy["move"], "copied", "it copies: {line}");
+        assert_eq!(m.check["move"], "checked", "its check reads it all back: {line}");
+        assert!(m.copy["bytes"].as_u64().is_some_and(|b| b >= data), "every byte of its /data: {}", m.copy);
+        if room.is_some() {
+            assert_eq!(m.opened["unshipped_max_bytes"], 256u64 << 20, "its daemon's budget, one cut: {}", m.opened);
+            assert!(m.copy_least > gib, "it never filled the room it found: {line}");
+        }
+        drop(c);
+        drop(forwarder);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// Starts distro Chromium in `c` as the hermes user with Hermes' home,
 /// headless, no profile named, by `how` (`chromium`, from `PATH`; or the
 /// browser itself, past Debian's launcher), waits for its three databases

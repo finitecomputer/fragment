@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -41,6 +41,18 @@ struct State {
     root: PathBuf,
     epoch: u64,
     head: Option<String>,
+    /// Its puts' and gets' rates, as Cloudflare's carry a container's
+    /// (`pace`): none, as fast as this host's disk.
+    paced: Option<Paced>,
+}
+
+/// A link's rate each way, bytes a second, and when each is next free:
+/// a body takes its bytes' share of it, after any before it.
+struct Paced {
+    put_bytes_per_s: u64,
+    get_bytes_per_s: u64,
+    put_free: tokio::time::Instant,
+    get_free: tokio::time::Instant,
 }
 
 pub struct Remote {
@@ -54,7 +66,7 @@ impl Remote {
     pub async fn start(root: &Path) -> Remote {
         let _ = std::fs::remove_dir_all(root);
         std::fs::create_dir_all(root).expect("the remote's folder");
-        let state = Arc::new(Mutex::new(State { root: root.to_path_buf(), epoch: 1, head: None }));
+        let state = Arc::new(Mutex::new(State { root: root.to_path_buf(), epoch: 1, head: None, paced: None }));
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.expect("the remote listens");
         let addr = listener.local_addr().expect("an address");
         let (stop, stop_rx) = watch::channel(false);
@@ -74,6 +86,29 @@ impl Remote {
     pub fn head(&self) -> Option<String> {
         self.state.lock().unwrap().head.clone()
     }
+
+    /// Its objects' bodies carried at these rates from now (bytes a
+    /// second), as a container's link to the bucket is, not this host's
+    /// disk: what a move's copy waits on (FIN-1204).
+    #[allow(dead_code)]
+    pub fn pace(&self, put_bytes_per_s: u64, get_bytes_per_s: u64) {
+        let now = tokio::time::Instant::now();
+        self.state.lock().unwrap().paced = Some(Paced { put_bytes_per_s, get_bytes_per_s, put_free: now, get_free: now });
+    }
+}
+
+/// Waits for a body of `bytes` its share of the link, if paced: from when
+/// the link is next free, its bytes' time.
+async fn paced(state: &Arc<Mutex<State>>, put: bool, bytes: usize) {
+    let until = {
+        let mut s = state.lock().unwrap();
+        let Some(p) = s.paced.as_mut() else { return };
+        let (rate, free) = if put { (p.put_bytes_per_s, &mut p.put_free) } else { (p.get_bytes_per_s, &mut p.get_free) };
+        let took = std::time::Duration::from_secs_f64(bytes as f64 / rate.max(1) as f64);
+        *free = (*free).max(tokio::time::Instant::now()) + took;
+        *free
+    };
+    tokio::time::sleep_until(until).await;
 }
 
 fn refuse(status: StatusCode, why: &str) -> Response<Body> {
@@ -131,13 +166,19 @@ async fn answer(state: Arc<Mutex<State>>, req: Request<Incoming>) -> Response<Bo
             let Some(epoch) = name_epoch(name) else { return refuse(StatusCode::BAD_REQUEST, "a name outside the grammar") };
             let file = state.lock().unwrap().root.join(name);
             match *method {
-                Method::GET => get(&file, header("range").as_deref()),
+                Method::GET => {
+                    let got = get(&file, header("range").as_deref());
+                    paced(&state, false, got.body().size_hint().exact().unwrap_or(0) as usize).await;
+                    got
+                }
                 Method::PUT => {
                     if epoch != state.lock().unwrap().epoch {
                         return refuse(StatusCode::FORBIDDEN, "another life's epoch");
                     }
                     let Ok(collected) = Limited::new(body, OBJECT_BYTES_MAX).collect().await else { return refuse(StatusCode::PAYLOAD_TOO_LARGE, "past an object's bound") };
-                    put(&file, &collected.to_bytes(), header("x-fpac-sha256").as_deref())
+                    let bytes = collected.to_bytes();
+                    paced(&state, true, bytes.len()).await;
+                    put(&file, &bytes, header("x-fpac-sha256").as_deref())
                 }
                 _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "get or put"),
             }
