@@ -95,6 +95,17 @@ mod tests {
         }
     }
 
+    /// Goal: our Hermes image's computer page names them as the platform
+    /// keeps them too (images/ has no `fragment_core` to read them from).
+    #[test]
+    fn the_hermes_page_names_the_bound_and_the_reminder_the_platform_keeps() {
+        let page = include_str!("../../images/hermes/boot/src/computer.md").split_whitespace().collect::<Vec<_>>().join(" ");
+        let (hours, minutes) = (AWAKE_FOR_MAX_MS / 3_600_000, AWAKE_REMIND_MS / 60_000);
+        for said in [format!("{hours} hours at most an ask"), format!("you are reminded {minutes} minutes before it")] {
+            assert!(page.contains(&said), "computer.md says {said}");
+        }
+    }
+
     /// Goal: an ask names its reason and time, or ends with `--end`
     /// alone; both at once is no ask. Method: the command lines clap takes.
     #[test]
