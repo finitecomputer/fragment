@@ -253,7 +253,9 @@ const f = document.createElement('iframe'); f.id = 'e2e-app'; f.src = `/auth/fra
     // and opens no window that could not finish it
     b.eval_in_frame(&page, &base, "location.assign('/settings')")?;
     let offered = until_in_frame(&mut b, &page, &base, "!!document.querySelector('#settings-connections [data-action=connect]')");
-    let pressed = "(() => { const go = document.querySelector('#settings-connections [data-action=connect]'); go.click(); \
+    // as a person does: the provider's card opens its sheet, then Connect in it
+    let pressed = "(() => { const go = document.querySelector('#settings-connections [data-action=connect]'); \
+if (!go.closest('dialog')?.open) go.closest('[data-provider]').querySelector('[data-action=open]').click(); go.click(); \
 const said = go.closest('[data-provider]').querySelector('.provider-said'); const a = said?.querySelector('a[target=_blank]'); return [!!said?.textContent.includes(\"this home's own tab\"), a?.href ?? null]; })()";
     let said = if offered { b.eval_in_frame(&page, &base, pressed)? } else { Value::Null };
     s.ok(
@@ -264,13 +266,13 @@ const said = go.closest('[data-provider]').querySelector('.provider-said'); cons
     for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
         b.viewport(&page, width, height, mobile)?;
         std::thread::sleep(Duration::from_millis(800));
-        // a resize draws Settings again, without what Connect said: press it again
+        // at each width the sheet open and its answer shown (pressed again)
         let _ = b.eval_in_frame(&page, &base, pressed);
-        let _ = b.eval_in_frame(&page, &base, "document.querySelector('#settings-connections [data-action=connect]')?.closest('[data-provider]')?.scrollIntoView({ block: 'center' })");
         std::thread::sleep(Duration::from_millis(300));
         let _ = b.screenshot(&page, &shots.join(format!("connect-{width}.png")));
     }
     b.viewport(&page, 1280, 800, false)?;
+    let _ = b.eval_in_frame(&page, &base, "document.querySelector('dialog.provider-sheet[open]')?.close()");
 
     // the embedder's own page writes nothing as the person: its requests
     // carry the frame's cookie, and the home refuses them by their origin
