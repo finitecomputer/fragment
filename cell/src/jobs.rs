@@ -1624,7 +1624,7 @@ impl FragmentCell {
             return Err(CellError::invalid(format!("at most {} cross-fragment grants per fragment", limits::CALL_GRANTS_MAX)));
         }
         let life = self.life()?;
-        let check = crate::fragment::calls::TargetCheck { principal: me.id.clone(), op: body.op.clone() };
+        let check = crate::fragment::calls::TargetCheck { principal: me.id.clone(), op: body.op.clone(), query_only: false, identity: None, acting_for: None };
         let target_life = crate::fragment::call(&self.env, &body.target, &check)
             .await?
             .ok_or_else(|| CellError::new(ErrorCode::Forbidden, format!("cannot grant call to {}/{}: target fragment not found or you lack access to that operation", body.target, body.op)))?;
@@ -1681,13 +1681,19 @@ impl FragmentCell {
         let Ok(url) = Url::parse(&format!("{}/api/f/{}/ops/{}", self.cfg.platform(), facts.name, req.op)) else {
             return Ok(None);
         };
-        let identity = Identity { id: req.principal, kind: IdentityKind::Person, owner: None, held: None };
-        let caller = Caller { signed: Some(crate::routed::Signed::new(identity, None)), unresolved: None, url, site: false };
+        let identity = req.identity.unwrap_or(Identity { id: req.principal, kind: IdentityKind::Person, owner: None, held: None });
+        let mut signed = crate::routed::Signed::new(identity, None);
+        signed.acting_for = req.acting_for;
+        let Ok(signed) = self.as_whom(Some(signed)) else { return Ok(None) };
+        let caller = Caller { signed, unresolved: None, url, site: false };
         let Ok(standing) = self.standing(&caller, false) else { return Ok(None) };
         if crate::fragment::decide(facts.visibility, standing, permit::Action::Read(Role::Public)).is_err() {
             return Ok(None);
         }
         let Ok(decl) = self.declared(&req.op) else { return Ok(None) };
+        if req.query_only && decl.kind != OpKind::Query {
+            return Ok(None);
+        }
         let action = if decl.kind == OpKind::Query { permit::Action::Read(decl.role) } else { permit::Action::Act(decl.role) };
         if crate::fragment::decide(facts.visibility, standing, action).is_err() {
             return Ok(None);

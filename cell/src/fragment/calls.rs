@@ -19,7 +19,7 @@
 use fragment_core::ledger::Metered;
 use fragment_core::wipe::LifeLeft;
 use fragment_proto::search;
-use fragment_proto::{FragmentKind, IdentityKind, Role, Visibility};
+use fragment_proto::{FragmentKind, Identity, IdentityKind, Role, Visibility};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -97,15 +97,23 @@ impl Call for LifeOf {
     type Answer = Option<String>;
 }
 
-/// Checks whether `principal` (a person acting in person) can currently invoke
-/// `op` on this fragment, and if so returns this fragment's current life
-/// (`npub`). Answers `None` if the fragment does not exist, `principal` lacks
-/// access, or `op` is undeclared — uniform across all failures so granting
-/// never acts as an existence oracle for private fragments.
+/// Checks whether `principal` (or `identity`, when provided) can currently
+/// invoke `op` on this fragment (strictly a `query` when `query_only` is true),
+/// and if so returns this fragment's current life (`npub`). Answers `None` if
+/// the fragment does not exist, `principal` lacks access, or `op` is undeclared
+/// (or not a query when `query_only`) — uniform across all failures so granting
+/// or adding a schedule guard never acts as an existence oracle for private
+/// fragments.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct TargetCheck {
     pub principal: String,
     pub op: String,
+    #[serde(default)]
+    pub query_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acting_for: Option<String>,
 }
 
 impl Call for TargetCheck {
