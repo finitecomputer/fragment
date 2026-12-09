@@ -3462,6 +3462,7 @@ mod tests {
             restored: restored.map(|(generation, rollback)| api::Restored { generation, rollback }),
             disk: None,
             simplex_moved: vec![],
+            partial: false,
         }
     }
 

@@ -27,15 +27,18 @@
 //! are `fragment_core::schedule`.
 
 use fragment_core::cron::Cron;
-use fragment_core::{npub, schedule};
+use fragment_core::{npub, permit, schedule};
 use fragment_proto::ledger::Why;
-use fragment_proto::{limits, AddSchedule, ErrorCode, Role, Schedule, ScheduleAdded, ScheduleList, SetSchedule, BUILTIN_CHANNELS};
+use fragment_proto::{
+    limits, AddSchedule, ErrorCode, FireSchedule, OpCall, OpKind, Role, Schedule, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, ScheduleUpdated, ScheduleWhen, SetSchedule,
+    BUILTIN_CHANNELS,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::*;
 
 use crate::error::{CellError, CellResult};
-use crate::fragment::{json_response, Caller, FragmentCell};
+use crate::fragment::{decide, json_response, Caller, FragmentCell, MetaKey};
 use crate::js;
 
 /// A `record_schedules` row, as the cell wrote it.
@@ -55,9 +58,13 @@ struct Row {
     /// (FIN-720). `None` on one made before (Fragment step 15): its maker's
     /// (`Row::asker`).
     asker: Option<String>,
+    /// Optional canonical JSON of `ScheduleWhen` pre-fire guard (Fragment step 20).
+    when_spec: Option<String>,
+    /// Target fragment's `npub` when `when_spec` names another fragment (Fragment step 20).
+    when_life: Option<String>,
 }
 
-const COLUMNS: &str = "id, cron, channel, body, created_by, created_at, next_at, last_at, asker";
+const COLUMNS: &str = "id, cron, channel, body, created_by, created_at, next_at, last_at, asker, when_spec, when_life";
 
 impl Row {
     /// Whose ask it is, always: its asker, or, on one made before askers,
@@ -77,10 +84,19 @@ impl Row {
         crate::json_text(&self.body).unwrap_or_else(|e| panic!("record_schedules.body is the JSON the cell wrote: {e}"))
     }
 
+    /// Optional pre-fire guard, decoded from the canonical JSON the cell wrote.
+    fn when(&self) -> Option<ScheduleWhen> {
+        self.when_spec.as_deref().map(|s| {
+            crate::json_text(s).unwrap_or_else(|e| panic!("record_schedules.when_spec is the JSON the cell wrote: {e}"))
+        })
+    }
+
     fn view(self) -> Schedule {
+        let when = self.when();
         Schedule {
             said: schedule::said(&self.cron),
             record: self.record(),
+            when,
             id: self.id,
             cron: self.cron,
             channel: self.channel,
@@ -91,6 +107,12 @@ impl Row {
             last_at: self.last_at,
         }
     }
+}
+
+enum WhenOutcome {
+    Fire,
+    Skip(String),
+    Refused(String),
 }
 
 fn schedule_id(id: &str) -> CellResult<i64> {
@@ -109,15 +131,111 @@ impl FragmentCell {
         rows.into_iter().next().ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")))
     }
 
-    /// The schedule the same as `c` asked by `asker`, or one kept before
-    /// askers made by `maker` (none: ""), if one is kept
-    /// (`schedule::SAME_SCHEDULE`).
-    fn same_schedule(&self, c: &schedule::Checked, asker: &str, maker: &str) -> CellResult<Option<Row>> {
+    /// The schedule the same as `c` (and bound target life `when_life`) asked
+    /// by `asker`, or one kept before askers made by `maker` (none: ""), if
+    /// one is kept (`schedule::SAME_SCHEDULE`).
+    fn same_schedule(&self, c: &schedule::Checked, when_life: Option<&str>, asker: &str, maker: &str) -> CellResult<Option<Row>> {
+        let when = c.when_json.as_deref().unwrap_or("");
+        let life = when_life.unwrap_or("");
         let rows: Vec<Row> = self.typed(
             &format!("SELECT {COLUMNS} FROM record_schedules WHERE {} ORDER BY id LIMIT 1", schedule::SAME_SCHEDULE),
-            vec![c.expr.as_str().into(), c.channel.as_str().into(), c.body.as_str().into(), asker.into(), maker.into()],
+            vec![c.expr.as_str().into(), c.channel.as_str().into(), c.body.as_str().into(), when.into(), life.into(), asker.into(), maker.into()],
         )?;
         Ok(rows.into_iter().next())
+    }
+
+    /// Resolves the live `Signed` principal under which a schedule's `when`
+    /// guard evaluates on its target fragment. On an agent fragment whose
+    /// owner is `asker`, evaluates as that agent acting for `asker` (matching
+    /// the agent's real execution standing, including live holds and
+    /// owner/agent membership); otherwise evaluates directly as `asker`.
+    async fn guard_signed(&self, asker: &str) -> CellResult<crate::routed::Signed> {
+        if let Some(agent_id) = self.meta(MetaKey::AgentIdentity)? {
+            if let Ok(agent) = crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: agent_id }).await {
+                if agent.kind == fragment_proto::IdentityKind::Agent
+                    && agent.owner.as_deref().map(npub::display) == Some(npub::display(asker))
+                {
+                    let mut signed = crate::routed::Signed::new(agent, None);
+                    signed.acting_for = Some(asker.to_string());
+                    return Ok(signed);
+                }
+            }
+        }
+        let identity = crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: asker.to_string() }).await?;
+        Ok(crate::routed::Signed::new(identity, None))
+    }
+
+    /// Evaluates a schedule's optional pre-fire `when` guard live via read-only
+    /// query (`reads: true`). Always enforces live membership, agent hold, and
+    /// target life binding (`EXPECTED_LIFE_HEADER`); when `force` is true, a
+    /// `200` answer bypasses `when.field` truthiness while access failures
+    /// still refuse.
+    async fn evaluate_when(&self, when: &ScheduleWhen, when_life: Option<&str>, asker: &str, force: bool, call_id: &str) -> WhenOutcome {
+        let self_name = match self.name() {
+            Ok(n) => n,
+            Err(e) => return WhenOutcome::Refused(e.public_message()),
+        };
+        let signed = match self.guard_signed(asker).await {
+            Ok(s) => s,
+            Err(e) => return WhenOutcome::Refused(format!("schedule asker unavailable: {}", e.public_message())),
+        };
+        let input = when.input.clone().unwrap_or_else(|| json!({}));
+        let (status, text) = match when.fragment.as_deref().filter(|f| *f != self_name.as_str()) {
+            Some(target) => {
+                let Ok(url) = Url::parse(&format!("{}/api/f/{target}/reads/{}", self.cfg.platform(), when.op)) else {
+                    return WhenOutcome::Refused(format!("invalid target fragment {target:?}"));
+                };
+                let routed = crate::routed::Routed { name: target.to_string(), url, signed: Some(signed), credential: None };
+                let body = json!({ "id": call_id, "input": input }).to_string();
+                let resp = match when_life {
+                    Some(life) => routed.ask_with(&self.env, Method::Post, &format!("/api/reads/{}", when.op), Some(&body), None, &[(crate::jobs::EXPECTED_LIFE_HEADER, life)]).await,
+                    None => routed.ask(&self.env, Method::Post, &format!("/api/reads/{}", when.op), Some(&body), None).await,
+                };
+                let mut resp = match resp {
+                    Ok(r) => r,
+                    Err(e) => return WhenOutcome::Refused(format!("{target}/{}: {}", when.op, e.public_message())),
+                };
+                let status = resp.status_code();
+                let text = match resp.text().await {
+                    Ok(t) => t,
+                    Err(e) => return WhenOutcome::Refused(format!("{target}/{}: {e}", when.op)),
+                };
+                (status, text)
+            }
+            None => {
+                let Ok(url) = Url::parse(&format!("{}/api/f/{self_name}/reads/{}", self.cfg.platform(), when.op)) else {
+                    return WhenOutcome::Refused("invalid local guard url".into());
+                };
+                let signed = match self.as_whom(Some(signed)) {
+                    Ok(s) => s,
+                    Err(e) => return WhenOutcome::Refused(e.public_message()),
+                };
+                let caller = Caller { signed, unresolved: None, url, site: false };
+                let op_call = OpCall { id: call_id.to_string(), input };
+                let mut resp = match self.api_op(&caller, &when.op, op_call, true, 0, false).await {
+                    Ok(r) => r,
+                    Err(e) => return WhenOutcome::Refused(format!("{}: {}", when.op, e.public_message())),
+                };
+                let status = resp.status_code();
+                let text = match resp.text().await {
+                    Ok(t) => t,
+                    Err(e) => return WhenOutcome::Refused(format!("{}: {e}", when.op)),
+                };
+                (status, text)
+            }
+        };
+        let answer: Value = crate::json_text(&text).unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            let msg = answer["message"].as_str().unwrap_or("guard query refused");
+            let target = when.fragment.as_deref().unwrap_or(self_name.as_str());
+            return WhenOutcome::Refused(format!("{target}/{}: {msg} ({status})", when.op));
+        }
+        if force || schedule::when_matches(&answer["result"], &when.field) {
+            WhenOutcome::Fire
+        } else {
+            let target = when.fragment.as_deref().unwrap_or(self_name.as_str());
+            WhenOutcome::Skip(format!("{target}/{} returned falsy {}", when.op, when.field))
+        }
     }
 
     /// Its scheduled records, for its page (`__schedules`) and the API:
@@ -149,22 +267,76 @@ impl FragmentCell {
     /// `POST /api/f/<name>/schedules` (editor, and a write: past the owner's
     /// overdraft it is refused): a schedule added, or the same one found
     /// (added again, it is that one). Its channel must take posts from
-    /// whoever holds its post role, a role the caller holds.
+    /// whoever holds its post role, a role the caller holds. When a `when`
+    /// guard is set, verifies that `asker` can currently read the target query
+    /// and binds cross-fragment guards to the target's current life (`npub`).
     pub(crate) async fn add_schedule(&self, caller: &Caller, body: AddSchedule) -> CellResult<Response> {
         let role = self.require(caller, false, Role::Editor)?;
         let by = self.caller_id(caller)?.to_string();
         // whose ask it is: whom an agent acts for, else its maker
         let asker = caller.signed.as_ref().and_then(|s| s.acting_for.clone()).unwrap_or_else(|| by.clone());
         self.writable().await?;
-        // after the standing's wait, everything to the insert is one turn
         let checked = schedule::check(&body)?;
         let builtin = BUILTIN_CHANNELS.contains(&checked.channel.as_str());
         let decl = if builtin { None } else { self.declared_channel(&checked.channel)? };
         schedule::admit_channel(&checked.channel, decl.as_ref(), builtin, role)?;
+
+        // Validate any `when` guard target and bind cross-fragment life (`npub`).
+        let self_name = self.name()?;
+        let life = self.life()?;
+        let when_life = match &checked.when {
+            None => None,
+            Some(when) => {
+                let signed = self.guard_signed(&asker).await?;
+                match when.fragment.as_deref().filter(|f| *f != self_name.as_str()) {
+                    Some(target) => {
+                        let check = crate::fragment::calls::TargetCheck {
+                            principal: asker.clone(),
+                            op: when.op.clone(),
+                            query_only: true,
+                            identity: Some(signed.identity.clone()),
+                            acting_for: signed.acting_for.clone(),
+                        };
+                        let target_life = crate::fragment::call(&self.env, target, &check).await?.ok_or_else(|| {
+                            CellError::new(
+                                ErrorCode::Forbidden,
+                                format!("cannot guard schedule with {target}/{}: target fragment not found, operation is not a query, or you lack access", when.op),
+                            )
+                        })?;
+                        // Re-check incarnation, channel, and membership after the await.
+                        self.same_life(life, "while checking the schedule guard")?;
+                        let role_now = self.require(caller, false, Role::Editor)?;
+                        let decl_now = if builtin { None } else { self.declared_channel(&checked.channel)? };
+                        schedule::admit_channel(&checked.channel, decl_now.as_ref(), builtin, role_now)?;
+                        Some(target_life)
+                    }
+                    None => {
+                        self.same_life(life, "while checking the schedule guard")?;
+                        let facts = self.facts()?;
+                        let url = Url::parse(&format!("{}/api/f/{self_name}/reads/{}", self.cfg.platform(), when.op))
+                            .map_err(|e| CellError::invalid(e.to_string()))?;
+                        let local_signed = self.as_whom(Some(signed))?;
+                        let local_caller = Caller { signed: local_signed, unresolved: None, url, site: false };
+                        let standing = self.standing(&local_caller, false)?;
+                        let op_decl = self.declared(&when.op).map_err(|_| {
+                            CellError::new(ErrorCode::Forbidden, format!("cannot guard schedule with {}: operation is not a declared query or you lack access", when.op))
+                        })?;
+                        if op_decl.kind != OpKind::Query || decide(facts.visibility, standing, permit::Action::Read(op_decl.role)).is_err() {
+                            return Err(CellError::new(
+                                ErrorCode::Forbidden,
+                                format!("cannot guard schedule with {}: operation is not a declared query or you lack access", when.op),
+                            ));
+                        }
+                        None
+                    }
+                }
+            }
+        };
+
         // one kept before askers is its maker's: found by its maker as
         // themselves or for their owner, never on someone else's ask
         let maker = if caller.signed.as_ref().is_some_and(|s| s.other_asker().is_some()) { "" } else { by.as_str() };
-        if let Some(same) = self.same_schedule(&checked, &asker, maker)? {
+        if let Some(same) = self.same_schedule(&checked, when_life.as_deref(), &asker, maker)? {
             return json_response(&ScheduleAdded { schedule: same.view(), replayed: true });
         }
         let kept = self.count_of("SELECT COUNT(*) AS n FROM record_schedules", vec![])?;
@@ -173,8 +345,10 @@ impl FragmentCell {
         }
         let now = js::now_ms();
         let next = checked.cron.next_fire(now, now).ok_or_else(|| CellError::invalid("this schedule never fires again"))?;
+        let when_spec_val = checked.when_json.as_deref().map_or(SqlStorageValue::Null, Into::into);
+        let when_life_val = when_life.as_deref().map_or(SqlStorageValue::Null, Into::into);
         let rows: Vec<Row> = self.typed(
-            &format!("INSERT INTO record_schedules (cron, channel, body, created_by, created_at, next_at, asker) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING {COLUMNS}"),
+            &format!("INSERT INTO record_schedules (cron, channel, body, created_by, created_at, next_at, asker, when_spec, when_life) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING {COLUMNS}"),
             vec![
                 checked.expr.as_str().into(),
                 checked.channel.as_str().into(),
@@ -183,6 +357,8 @@ impl FragmentCell {
                 SqlStorageValue::Integer(now),
                 SqlStorageValue::Integer(next),
                 asker.as_str().into(),
+                when_spec_val,
+                when_life_val,
             ],
         )?;
         let row = rows.into_iter().next().ok_or_else(|| CellError::host("a schedule's insert returned no row"))?;
@@ -221,15 +397,18 @@ impl FragmentCell {
         }
         let target_paused = body.paused.unwrap_or(row.next_at.is_none());
         if !editing_content && row.next_at.is_none() == target_paused {
-            return json_response(&json!({ "schedule": row.view() }));
+            return json_response(&ScheduleUpdated { schedule: row.view() });
         }
         let now = js::now_ms();
         let row = if editing_content {
             let asker = caller.signed.as_ref().and_then(|s| s.acting_for.clone()).unwrap_or_else(|| by.clone());
+            // an edit leaves its `when` guard as it is: its columns are not
+            // written, and the guard is asked as whoever asks for it next
             let merged = AddSchedule {
                 cron: body.cron.unwrap_or_else(|| row.cron.clone()),
                 channel: body.channel.unwrap_or_else(|| row.channel.clone()),
                 record: body.record.unwrap_or_else(|| row.record()),
+                when: None,
             };
             let checked = schedule::check(&merged)?;
             let builtin = BUILTIN_CHANNELS.contains(&checked.channel.as_str());
@@ -274,7 +453,81 @@ impl FragmentCell {
             row
         };
         self.schedule().await?;
-        json_response(&json!({ "schedule": row.view() }))
+        json_response(&ScheduleUpdated { schedule: row.view() })
+    }
+
+    /// `POST /api/f/<name>/schedules/<id>/fire` `{force?}` (editor, and only
+    /// the schedule's asker): triggers a scheduled record immediately between
+    /// cron ticks. Evaluates any `when` guard live as the schedule's asker;
+    /// `force: true` bypasses `when.field` truthiness while still enforcing
+    /// live membership and target access.
+    pub(crate) async fn fire_schedule(&self, caller: &Caller, id: &str, body: FireSchedule) -> CellResult<Response> {
+        let role = self.require(caller, false, Role::Editor)?;
+        let by = self.caller_id(caller)?.to_string();
+        let id = schedule_id(id)?;
+        self.writable().await?;
+        let row = self.schedule_row(id)?;
+        if !self.schedule_shown(role, &row.channel)? {
+            return Err(CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")));
+        }
+        // A fire appends the record as its asker's, with their authority and
+        // at their cost, so it fires early only on their word: in person or
+        // through their own agent, as `add_schedule` names the asker. Another
+        // editor could otherwise run someone's routine (and its guard) at will.
+        let caller_asker = caller.signed.as_ref().and_then(|s| s.acting_for.as_deref()).unwrap_or(by.as_str());
+        if npub::display(caller_asker) != npub::display(row.asker()) {
+            return Err(CellError::new(ErrorCode::Forbidden, format!("schedule #{id} fires early only for whoever asked for it")));
+        }
+        let builtin = BUILTIN_CHANNELS.contains(&row.channel.as_str());
+        let decl = if builtin { None } else { self.declared_channel(&row.channel)? };
+        let record = row.record();
+        self.member_role(row.asker())?
+            .ok_or(schedule::Refusal::AskerGone)
+            .and_then(|r| schedule::admit_channel(&row.channel, decl.as_ref(), builtin, r))
+            .and_then(|()| schedule::fires(&record))
+            .map_err(|why| CellError::new(why.code(), why.to_string()))?;
+
+        let life = self.life()?;
+        let now = js::now_ms();
+        let nonce = u64::from_le_bytes(js::random_bytes::<8>());
+        if let Some(when) = row.when() {
+            let call_id = format!("when:{}:manual:{now}:{nonce:08x}", row.id);
+            let outcome = self.evaluate_when(&when, row.when_life.as_deref(), row.asker(), body.force, &call_id).await;
+            if let WhenOutcome::Refused(reason) = outcome {
+                return Err(CellError::new(ErrorCode::Forbidden, reason));
+            }
+            // Re-verify incarnation, triggering caller's permission, and fresh
+            // schedule visibility after the await (for both Fire and Skip).
+            self.same_life(life, "while evaluating the schedule guard")?;
+            let role_now = self.require(caller, false, Role::Editor)?;
+            let fresh = self.schedule_row(id)?;
+            if !self.schedule_shown(role_now, &fresh.channel)? {
+                return Err(CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")));
+            }
+            if let WhenOutcome::Skip(reason) = outcome {
+                return json_response(&ScheduleFired { fired: false, skipped: true, reason: Some(reason), record: None, schedule: fresh.view() });
+            }
+            let decl_now = if builtin { None } else { self.declared_channel(&fresh.channel)? };
+            self.member_role(fresh.asker())?
+                .ok_or(schedule::Refusal::AskerGone)
+                .and_then(|r| schedule::admit_channel(&fresh.channel, decl_now.as_ref(), builtin, r))
+                .and_then(|()| schedule::fires(&fresh.record()))
+                .map_err(|why| CellError::new(why.code(), why.to_string()))?;
+        }
+
+        let fire_key = schedule::manual_fire_key(row.id, now, nonce);
+        let (appended, _) = self.append_own(&row.channel, &record, &fire_key, Some(row.asker())).await?;
+        let updated: Vec<Row> = self.typed(
+            &format!("UPDATE record_schedules SET last_at = MAX(COALESCE(last_at, 0), ?) WHERE id = ? RETURNING {COLUMNS}"),
+            vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(id)],
+        )?;
+        let schedule_out = updated.into_iter().next().unwrap_or(row).view();
+        self.event(
+            "schedule.fired",
+            &format!("schedule #{id} triggered manually by {}", npub::display(&by)),
+            json!({ "schedule": id, "by": npub::display(&by), "force": body.force }),
+        );
+        json_response(&ScheduleFired { fired: true, skipped: false, reason: None, record: Some(appended), schedule: schedule_out })
     }
 
     /// `DELETE /api/f/<name>/schedules/<id>` (editor): it fires no more.
@@ -287,7 +540,7 @@ impl FragmentCell {
             return Err(CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")));
         }
         self.event("schedule.removed", &format!("schedule #{id} by {}", npub::display(&by)), json!({ "schedule": id, "by": npub::display(&by) }));
-        json_response(&json!({ "ok": true, "removed": id }))
+        json_response(&ScheduleRemoved { ok: true, removed: id })
     }
 
     /// `fire_cron`'s second half (jobs.rs): the scheduled records due at
@@ -296,8 +549,9 @@ impl FragmentCell {
     /// (`read_only`, read once for the pass) none appends: each moves on,
     /// and one event says why. One whose channel no longer takes the
     /// fragment's records (redeclared since), whose asker may no longer
-    /// post there (checked as if they asked now: FIN-720), or whose record
-    /// relays someone (`schedule::fires`), moves on, saying so. What fires
+    /// post there (checked as if they asked now: FIN-720), whose record
+    /// relays someone (`schedule::fires`), or whose optional `when` guard
+    /// does not match or refuses, moves on without appending. What fires
     /// is written for its asker, whose ask the record names.
     pub(crate) async fn fire_records(&self, read_only: Option<Why>, now: i64) -> CellResult<()> {
         // bounded: a fragment's scheduled records
@@ -317,6 +571,7 @@ impl FragmentCell {
             self.event("schedules.blocked", &format!("{} scheduled record(s) did not fire: {said}", due.len()), json!({ "schedules": ids }));
             return Ok(());
         }
+        let life = self.life()?;
         for snapshot in &due {
             let at = snapshot.next_at.expect("a due schedule names its minute");
             // Re-read immediately before admission/append so an edit, pause, or
@@ -340,8 +595,53 @@ impl FragmentCell {
             let admitted = self.member_role(r.asker())?.ok_or(schedule::Refusal::AskerGone).and_then(|role| schedule::admit_channel(&r.channel, decl.as_ref(), builtin, role));
             let fired = match admitted.and_then(|()| schedule::fires(&record)) {
                 Ok(()) => {
-                    self.append_own(&r.channel, &record, &schedule::fire_key(r.id, at), Some(r.asker())).await?;
-                    true
+                    let proceed = match r.when() {
+                        None => true,
+                        Some(when) => {
+                            let call_id = format!("when:{}:{at}", r.id);
+                            match self.evaluate_when(&when, r.when_life.as_deref(), r.asker(), false, &call_id).await {
+                                WhenOutcome::Fire => {
+                                    // Re-verify incarnation, schedule row, and asker role after awaiting `when`.
+                                    if self.same_life(life, "while evaluating schedule guard").is_err() {
+                                        return Ok(());
+                                    }
+                                    let still_due = !self
+                                        .rows(
+                                            "SELECT 1 FROM record_schedules WHERE id = ? AND next_at = ?",
+                                            vec![SqlStorageValue::Integer(r.id), SqlStorageValue::Integer(at)],
+                                        )?
+                                        .is_empty();
+                                    let decl_now = if builtin { None } else { self.declared_channel(&r.channel)? };
+                                    let still_admitted = self
+                                        .member_role(r.asker())?
+                                        .ok_or(schedule::Refusal::AskerGone)
+                                        .and_then(|role| schedule::admit_channel(&r.channel, decl_now.as_ref(), builtin, role))
+                                        .is_ok();
+                                    still_due && still_admitted
+                                }
+                                WhenOutcome::Skip(reason) => {
+                                    if self.same_life(life, "while evaluating schedule guard").is_err() {
+                                        return Ok(());
+                                    }
+                                    self.event("schedule.skipped", &format!("schedule #{}: {reason}", r.id), json!({ "schedule": r.id }));
+                                    false
+                                }
+                                WhenOutcome::Refused(reason) => {
+                                    if self.same_life(life, "while evaluating schedule guard").is_err() {
+                                        return Ok(());
+                                    }
+                                    self.event("schedule.unfired", &format!("schedule #{}: {reason}", r.id), json!({ "schedule": r.id }));
+                                    false
+                                }
+                            }
+                        }
+                    };
+                    if proceed {
+                        self.append_own(&r.channel, &record, &schedule::fire_key(r.id, at), Some(r.asker())).await?;
+                        true
+                    } else {
+                        false
+                    }
                 }
                 Err(why) => {
                     self.event("schedule.unfired", &format!("schedule #{}: {why}", r.id), json!({ "schedule": r.id }));
@@ -355,14 +655,19 @@ impl FragmentCell {
 
     /// A due schedule's next minute after now (`Cron::next_fire`); one that
     /// never fires again goes, saying so. Paused, resumed or removed
-    /// meanwhile (its minute changed), it is left as that made it.
+    /// meanwhile (its minute changed), it is left as that made it. A skipped
+    /// tick leaves `last_at` untouched so a concurrent manual fire's timestamp
+    /// is never erased, and a fired tick advances `last_at` monotonically.
     fn record_moves_on(&self, r: &Row, now: i64, fired: bool) -> CellResult<()> {
         let at = r.next_at.expect("a due schedule names its minute");
-        let last = if fired { SqlStorageValue::Integer(now) } else { r.last_at.map_or(SqlStorageValue::Null, SqlStorageValue::Integer) };
         match r.cron().next_fire(at, now) {
+            Some(next) if fired => self.exec(
+                "UPDATE record_schedules SET next_at = ?, last_at = MAX(COALESCE(last_at, 0), ?) WHERE id = ? AND next_at = ?",
+                vec![SqlStorageValue::Integer(next), SqlStorageValue::Integer(now), SqlStorageValue::Integer(r.id), SqlStorageValue::Integer(at)],
+            ),
             Some(next) => self.exec(
-                "UPDATE record_schedules SET next_at = ?, last_at = ? WHERE id = ? AND next_at = ?",
-                vec![SqlStorageValue::Integer(next), last, SqlStorageValue::Integer(r.id), SqlStorageValue::Integer(at)],
+                "UPDATE record_schedules SET next_at = ? WHERE id = ? AND next_at = ?",
+                vec![SqlStorageValue::Integer(next), SqlStorageValue::Integer(r.id), SqlStorageValue::Integer(at)],
             ),
             None => {
                 self.exec("DELETE FROM record_schedules WHERE id = ? AND next_at = ?", vec![SqlStorageValue::Integer(r.id), SqlStorageValue::Integer(at)])?;
