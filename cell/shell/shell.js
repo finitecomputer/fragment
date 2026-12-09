@@ -2771,7 +2771,7 @@ const onboarding = createOnboarding({
   fragments: { allFragments: () => state.fragments, chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg },
   // the first run is put off while their agents could not be read: their
   // computer's, or an operator's on the platform (`readPlatformAgents`)
-  computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed || platform.unread, agents: () => state.agents, computerOf, computerIs },
+  computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
   navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME },
   reads: () => reads, load, skillsFragment, rosterChanged, platformHosted: (fragment, identity) => platformHosted(fragment, identity),
 });
@@ -2795,34 +2795,40 @@ async function shellRead(path) {
 // A person's agents: their computer's, and, for an operator, those on the
 // platform (docs/cloudflare-v1.md, decision 15), which no computer lists.
 // Each agent fragment of theirs no computer runs is asked once a page
-// whether it runs there (`GET /api/platform/agents/{name}`); one made
-// there is told so as it is (`platformHosted`). One whose fragment is gone
-// from their list (Remove) goes with it; one taken off the platform another
-// way is listed until the page is read again. A lookup that failed leaves
-// them unread (`unread`) until the next read answers it.
-const platform = { agents: new Map(), asked: new Set(), unread: false };
+// whether it runs there (`GET /api/platform/agents/{name}`, its answer
+// kept in `answered`; one made there is answered as it is, `platformHosted`).
+// One whose fragment is gone from their list (Remove) goes with it; one
+// taken off the platform another way is listed until the page is read
+// again. Until each is answered, their agents are unread (`platformUnread`).
+const platform = { agents: new Map(), answered: new Set(), reading: new Set() };
+const unhosted = () => {
+  const onComputer = new Set((state.computer?.agents ?? []).map((a) => a.fragment));
+  return state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name));
+};
+const platformUnread = () => !!state.me?.platformAgents && unhosted().some((f) => !platform.answered.has(f.name));
 async function readPlatformAgents() {
   if (!state.me?.platformAgents) return;
+  const listed = (name) => state.fragments.some((f) => f.name === name);
   for (const [id, a] of platform.agents) {
-    if (!state.fragments.some((f) => f.name === a.fragment)) platform.agents.delete(id);
+    if (!listed(a.fragment)) platform.agents.delete(id);
   }
-  const onComputer = new Set((state.computer?.agents ?? []).map((a) => a.fragment));
-  const unasked = state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name) && !platform.asked.has(f.name));
-  let unread = false;
+  const unasked = unhosted().filter((f) => !platform.answered.has(f.name) && !platform.reading.has(f.name));
   await Promise.all(unasked.map(async (f) => {
-    platform.asked.add(f.name);
-    const hosted = await api("GET", `/api/platform/agents/${seg(f.name)}`).catch(() => {
+    platform.reading.add(f.name);
+    try {
+      const hosted = await api("GET", `/api/platform/agents/${seg(f.name)}`);
+      // one removed while it was asked is not put back
+      if (hosted?.identity && listed(f.name)) platformHosted(f.name, hosted.identity);
+      else platform.answered.add(f.name);
+    } catch {
       // asked again by the next read
-      platform.asked.delete(f.name);
-      unread = true;
-      return null;
-    });
-    if (hosted?.identity) platformHosted(f.name, hosted.identity);
+    } finally {
+      platform.reading.delete(f.name);
+    }
   }));
-  platform.unread = unread;
 }
 function platformHosted(fragment, identity) {
-  platform.asked.add(fragment);
+  platform.answered.add(fragment);
   platform.agents.set(identity, { fragment, identity, label: labelOf(fragment), owner: state.me?.id });
 }
 const agentsNow = () => new Map([...(state.computer?.agents ?? []).map((a) => [a.identity, a]), ...platform.agents]);
