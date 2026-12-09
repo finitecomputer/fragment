@@ -1,0 +1,216 @@
+//! A platform another site's page embeds (`FRAGMENT_EMBEDDED_BY`;
+//! docs/api.md, Embedded), the `embed` section, after `passkeys`: a
+//! private home's shell shows in finite.chat's page, and its person signs
+//! in there, in the frame, through the home's passkey door. The node is
+//! started again as a box bound to that door and embedded by a page of
+//! another site (`http://embedder.localhost:<port>`), and plain after.
+//!
+//! Goal: without an embedder no page frames the platform's; with one, its
+//! page alone frames the shell and the door's sign-in (never the door's
+//! other pages), and a fragment's answer in the shell's frames names it
+//! too. The person signs in in the frame by their passkey, the sign-in
+//! they make anywhere, its session's cookie kept in the embedder's
+//! partition alone: the home's own page stays signed out. That cookie
+//! rides on every request the embedder's own page makes to the home, so
+//! the home refuses each write from it by its Origin and Fetch Metadata
+//! (`shell_session`, `auth::same_origin`), never by SameSite. Signing out
+//! in the frame ends the session and its cookie.
+//! Method: Chrome, its virtual authenticator as the person's device: the
+//! invite's passkey made at the door's page top-level, then the
+//! embedder's page, its frame driven through the shell's own Sign In; the
+//! embedder page's requests watched (DevTools sees the status of a
+//! `no-cors` answer, and the cookies a request carried).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use fragment_fakes::http::{Response, Server};
+use fragment_nip98::Keys;
+use serde_json::{json, Value};
+
+use super::passkeys::{ask, door_on, ready, said, WAIT};
+use crate::api::{url_enc, Api, Call};
+use crate::browser::{Lease, Page, Watched};
+use crate::{Need, Suite, DOOR_CLIENT};
+
+/// The shell's own question, in a frame: who is signed in here.
+const SIGNED_IN: &str = "fetch('/api/identities/me', { headers: { 'x-fragment-shell': '1' } }).then((r) => r.status)";
+
+pub(super) fn embed(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section("embed", &[Need::Node, Need::Chrome]) {
+        return Ok(());
+    }
+    // the plain node first: no page of another site frames the platform's
+    let plain = api.external(&format!("{}/", api.base))?;
+    s.ok(
+        "without an embedder no page frames the shell's: frame-ancestors 'none', X-Frame-Options DENY",
+        plain.status == 200 && plain.header("content-security-policy").ends_with("frame-ancestors 'none'") && plain.header("x-frame-options") == "DENY",
+        format!("{} / {}", plain.header("content-security-policy"), plain.header("x-frame-options")),
+    );
+    // the embedder's page: the home's shell in a frame, as finite.chat's
+    // is (PR 9), passkeys let into it
+    let shell = format!("{}/", api.base);
+    let page = Arc::new(move |_: &fragment_fakes::http::Request| Response::bytes(200, "text/html; charset=utf-8", embedder_page(&shell).into_bytes()));
+    let server = Server::start(0, page)?;
+    let embedder = format!("http://embedder.localhost:{}", server.port);
+    let inviter = Keys::generate();
+    let state = s.dir("embed-door");
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let port = crate::devstack::free_port()?;
+    let door = door_on(port, &state, &inviter, &format!("{}/auth/callback", api.base), Some(&embedder))?;
+    s.stop()?;
+    let node = s.start_embedded(&format!("http://localhost:{port}"), &embedder)?;
+    let checked = cases(s, &node, port, &inviter, &embedder);
+    drop((door, server));
+    // the node as the sections after expect it, whatever the cases did
+    s.stop()?;
+    s.start(false)?;
+    checked
+}
+
+fn embedder_page(shell: &str) -> String {
+    format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>An embedder</title>\
+<style>html,body{{margin:0;height:100%}}iframe{{display:block;width:100%;height:100%;border:0}}</style>\
+<iframe id=\"home\" src=\"{shell}\" allow=\"publickey-credentials-get *\"></iframe>"
+    )
+}
+
+/// Polls `expr` in the frame whose URL holds `part` until it is true (or
+/// a promise of true, or of 200).
+fn until_in_frame(b: &mut Lease, page: &Page, part: &str, expr: &str) -> bool {
+    let end = Instant::now() + WAIT;
+    while Instant::now() < end {
+        match b.eval_in_frame(page, part, expr) {
+            Ok(Value::Bool(true)) => return true,
+            Ok(v) if v == json!(200) => return true,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+    false
+}
+
+/// The status of the embedder page's POST to `url`, and whether it
+/// carried the home's session cookie (none of its cookies blocked).
+fn posted(w: &Watched, url: &str) -> Option<(u64, bool)> {
+    let sent = |e: &&Value| e["method"] == "Network.requestWillBeSent" && e["params"]["request"]["url"] == url && e["params"]["request"]["method"] == "POST";
+    let id = w.events.iter().find(sent)?["params"]["requestId"].clone();
+    let status = w.events.iter().find(|e| e["method"] == "Network.responseReceived" && e["params"]["requestId"] == id)?["params"]["response"]["status"].as_u64()?;
+    let carried = w.events.iter().any(|e| {
+        e["method"] == "Network.requestWillBeSentExtraInfo"
+            && e["params"]["requestId"] == id
+            && e["params"]["associatedCookies"].as_array().is_some_and(|cs| cs.iter().any(|c| c["cookie"]["name"] == "fragment_session" && c["blockedReasons"].as_array().is_some_and(Vec::is_empty)))
+    });
+    Some((status, carried))
+}
+
+fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) -> Result<()> {
+    let base = api.base.clone();
+    let door = format!("http://localhost:{port}");
+
+    // who may frame what: the embedder's page, and only where it shows the home
+    let shell = api.external(&format!("{base}/"))?;
+    let csp = shell.header("content-security-policy");
+    s.ok(
+        "with an embedder, its page alone frames the shell's (no X-Frame-Options, which cannot name it)",
+        shell.status == 200 && csp.ends_with(&format!("frame-ancestors {embedder}")) && shell.header("x-frame-options").is_empty(),
+        format!("{csp} / {}", shell.header("x-frame-options")),
+    );
+    let callback = url_enc(&format!("{base}/auth/callback"));
+    let signin = api.external(&format!("http://127.0.0.1:{port}/user_management/authorize?client_id={DOOR_CLIENT}&redirect_uri={callback}&response_type=code&state=e2e"))?;
+    let manage = api.external(&format!("http://127.0.0.1:{port}/passkeys"))?;
+    s.ok(
+        "the door's sign-in shows in the embedder's page too, and its passkey page (adding one, recovery) in none",
+        signin.status == 200
+            && signin.header("content-security-policy").ends_with(&format!("frame-ancestors {embedder}"))
+            && signin.header("x-frame-options").is_empty()
+            && manage.header("content-security-policy").ends_with("frame-ancestors 'none'")
+            && manage.header("x-frame-options") == "DENY",
+        format!("{} / {}", signin.header("content-security-policy"), manage.header("content-security-policy")),
+    );
+    let framed = api.call(Call {
+        method: "GET",
+        url: api.site_url("e2e-embed-none", "/"),
+        extra: vec![("sec-fetch-dest", "iframe".into()), ("sec-fetch-mode", "navigate".into()), ("sec-fetch-site", "cross-site".into())],
+        ..Call::default()
+    })?;
+    let fragment_csp = framed.header("content-security-policy");
+    s.ok(
+        "a fragment's answer to a frame names the embedder beside the platform: a frame in the shell has the embedder's page above it too",
+        fragment_csp.contains(&format!("frame-ancestors 'self' {base} {embedder}")),
+        &fragment_csp,
+    );
+
+    let Some(mut b) = s.browser()? else {
+        s.ok("Chrome is installed for the embedder's page (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let page = b.open_watched("about:blank")?;
+    let phone = b.authenticator(&page)?;
+    let ada = "ada@home.e2e.test";
+    let (asked, _, _) = ask(api, port, inviter, ada, "embed")?;
+    let invite = asked.body["invite"].as_str().unwrap_or("").to_string();
+    b.navigate(&page, &invite)?;
+    anyhow::ensure!(ready(&mut b, &page), "the invite's page is ready");
+    b.eval(&page, "document.querySelector('#enroll button').click()")?;
+    let made = b.until(&page, "!document.getElementById('codes').hidden", WAIT) && b.passkeys_on(&page, &phone)? == 1;
+    anyhow::ensure!(made, "the invite made the person's passkey: {:?}", said(&mut b, &page));
+
+    // the embedder's page: the home's shell in its frame, signed out
+    b.navigate(&page, &format!("{embedder}/"))?;
+    let first_run = until_in_frame(&mut b, &page, &base, "document.querySelector('a.splash-secondary') !== null");
+    s.ok("the embedder's page shows the home's shell in its frame, signed out: its first run, with Sign In", first_run, &base);
+    anyhow::ensure!(first_run, "the shell showed in the embedder's frame");
+
+    // Sign In, all in the frame: the platform's sign-in, the door's page,
+    // the passkey, the platform's callback
+    b.eval_in_frame(&page, &base, "document.querySelector('a.splash-secondary').click()")?;
+    anyhow::ensure!(until_in_frame(&mut b, &page, &door, "document.querySelector('main')?.dataset.ready === '1'"), "the frame reached the door's sign-in");
+    let fill = format!("(() => {{ const f = document.getElementById('signin'); f.email.value = {}; f.requestSubmit(); }})()", json!(ada));
+    b.eval_in_frame(&page, &door, &fill)?;
+    let signed_in = until_in_frame(&mut b, &page, &base, SIGNED_IN);
+    let me = b.eval_in_frame(&page, &base, "fetch('/api/identities/me', { headers: { 'x-fragment-shell': '1' } }).then((r) => r.json()).then((j) => j.email)").unwrap_or(Value::Null);
+    let session = |c: &Value| c["name"] == "fragment_session" && c["value"].as_str().is_some_and(|v| !v.is_empty());
+    let jar: Vec<Value> = b.cookies()?.into_iter().filter(session).collect();
+    let partitioned = !jar.is_empty() && jar.iter().all(|c| c["partitionKey"]["topLevelSite"] == "http://embedder.localhost");
+    let own = b.open(&format!("{base}/"))?;
+    let at_home = b.eval(&own, SIGNED_IN)?;
+    b.close(own)?;
+    s.ok(
+        "the person signs in in the frame by their passkey, as anywhere; the session's cookie lives in the embedder's partition alone, and the home's own page stays signed out (401)",
+        signed_in && me == ada && partitioned && at_home == json!(401),
+        json!({ "signed in": signed_in, "email": me, "cookies": jar, "home's own page": at_home }),
+    );
+    let shots = s.dir("embed");
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(&page, width, height, mobile)?;
+        std::thread::sleep(Duration::from_millis(800));
+        let _ = b.screenshot(&page, &shots.join(format!("embedded-{width}.png")));
+    }
+    b.viewport(&page, 1280, 800, false)?;
+
+    // the embedder's own page writes nothing as the person: its requests
+    // carry the frame's cookie, and the home refuses them by their origin
+    let posts = format!(
+        "Promise.all([['/auth/logout', ''], ['/auth/switch', ''], ['/api/fragments', JSON.stringify({{ label: 'from the embedder' }})]].map(([p, body]) => fetch({} + p, {{ method: 'POST', mode: 'no-cors', credentials: 'include', body }}).then(() => 'sent', (e) => String(e)))).then((r) => r.join())",
+        json!(base)
+    );
+    let sent = b.eval(&page, &posts)?;
+    std::thread::sleep(Duration::from_millis(500));
+    let w = b.watched(&page)?;
+    let answers: Vec<Option<(u64, bool)>> = ["/auth/logout", "/auth/switch", "/api/fragments"].iter().map(|p| posted(&w, &format!("{base}{p}"))).collect();
+    let still = until_in_frame(&mut b, &page, &base, SIGNED_IN);
+    s.ok(
+        "the embedder's top-level page POSTs to the home with the frame's cookie (sign-out, switch, a new fragment), and the home refuses each by its origin (403, 403, 401): the frame stays signed in",
+        answers == [Some((403, true)), Some((403, true)), Some((401, true))] && still,
+        json!({ "sent": sent, "answers": answers, "still signed in": still }),
+    );
+
+    // signing out in the frame (the shell's form) ends it
+    b.eval_in_frame(&page, &base, "(() => { const f = document.createElement('form'); f.method = 'post'; f.action = '/auth/logout'; document.body.append(f); f.submit(); })()")?;
+    let out = until_in_frame(&mut b, &page, &base, &format!("{SIGNED_IN}.then((s) => s === 401)"));
+    let left: Vec<Value> = b.cookies()?.into_iter().filter(session).collect();
+    s.ok("signing out in the frame ends the session, and its cookie leaves the embedder's partition", out && left.is_empty(), json!({ "signed out": out, "cookies": left }));
+    Ok(())
+}
