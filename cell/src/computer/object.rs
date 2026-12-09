@@ -4067,7 +4067,7 @@ impl ComputerCell {
             calls::AwakeEnd::PATH => {
                 let b: calls::AwakeEnd = decode(&body)?;
                 self.runs(&b.agent)?;
-                self.awake_ended(&b.agent).await?;
+                self.awake_ended(&b.agent, None).await?;
                 reply::<calls::AwakeEnd>(Ok(AwakeHeld { since: None, until: None, always_on: self.lifecycle()?.always_on() }))
             }
             // its owner's seat, as the registry pushes it (registry/orgs.rs)
@@ -4403,7 +4403,7 @@ impl ComputerCell {
                 // its owner's Stop of an agent's awake hold (FIN-1198): it
                 // sleeps as it would have with none, held or not
                 let b: AwakeStop = body_json(&mut req).await?;
-                self.awake_ended(&b.agent).await?;
+                self.awake_ended(&b.agent, Some(b.since)).await?;
                 json_response(&self.view().await?)
             }
             (Method::Post, ["notices", "later"]) => {
@@ -4697,7 +4697,7 @@ impl ComputerCell {
         if !gone.is_empty() {
             // a row still owed has no one to take it now, nor a hold its job
             self.forget_owed(fragment)?;
-            self.awake_ended(fragment).await?;
+            self.awake_ended(fragment, None).await?;
         }
         let view = self.view().await?;
         if !gone.is_empty() {
@@ -4741,12 +4741,12 @@ impl ComputerCell {
         }
     }
 
-    /// An agent's awake hold ended (its own end, its owner's Stop, its
-    /// agent gone from here): it sleeps as it would have with none. Nothing
-    /// when it holds none.
-    async fn awake_ended(&self, agent: &str) -> CellResult<()> {
-        if self.lifecycle()?.awake_holds().any(|h| h.agent == agent) {
-            self.drive(Event::AwakeEnded { agent: agent.to_string() }).await?;
+    /// An agent's awake hold ended (its own end, its owner's Stop of the
+    /// hold asked at `since`, its agent gone from here): it sleeps as it
+    /// would have with none. Nothing when it holds none (or none asked then).
+    async fn awake_ended(&self, agent: &str, since: Option<i64>) -> CellResult<()> {
+        if self.lifecycle()?.awake_holds().any(|h| h.agent == agent && since.is_none_or(|s| s == h.since_ms)) {
+            self.drive(Event::AwakeEnded { agent: agent.to_string(), since }).await?;
             self.say(json!({ "computer": self.meta(MetaKey::Id)?, "awake": "ended" }), json!({ "agent": agent }));
         }
         Ok(())

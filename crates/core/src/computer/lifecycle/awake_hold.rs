@@ -142,9 +142,10 @@ impl Lifecycle {
                     None => self.awake.push(AwakeHold { agent, reason, generation, since_ms: now_ms, until_ms, reminded: reminded(until_ms) }),
                 }
             }
-            Event::AwakeEnded { agent } => {
-                let held = self.awake_holds().any(|h| h.agent == agent);
-                self.awake.retain(|h| h.agent != agent);
+            Event::AwakeEnded { agent, since } => {
+                let ends = |h: &AwakeHold| h.agent == agent && since.is_none_or(|s| s == h.since_ms);
+                let held = self.awake_holds().any(ends);
+                self.awake.retain(|h| !ends(h));
                 if held {
                     self.awake_settles(now_ms);
                 }
@@ -172,9 +173,10 @@ impl Lifecycle {
 
     /// An awake hold ended, awake: what its job wrote is saved once it
     /// settles, as a turn's end is (`SAVE_SETTLE_MS`), unless a keepalive is
-    /// open (its close saves) or a save is under way already.
+    /// open (its close saves). A save under way may have copied its files
+    /// before the job's last writes: this one follows it, as a turn's does.
     fn awake_settles(&mut self, now_ms: i64) {
-        if matches!(self.phase, Phase::Awake { .. }) && self.keepalives == 0 && self.saving.is_none() {
+        if matches!(self.phase, Phase::Awake { .. }) && self.keepalives == 0 {
             self.save_due_ms = Some(now_ms + SAVE_SETTLE_MS);
         }
     }
