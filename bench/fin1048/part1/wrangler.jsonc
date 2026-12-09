@@ -1,0 +1,55 @@
+{
+ "name": "fin1048-warmth",
+ "main": "worker.js",
+ "compatibility_date": "2026-01-01",
+ "compatibility_flags": [
+  "containers_pid_namespace"
+ ],
+ "workers_dev": true,
+ "assets": {
+  "directory": "./assets",
+  "binding": "ASSETS",
+  "run_worker_first": true
+ },
+ "containers": [
+  {
+   "class_name": "WarmProbe",
+   "scheduling_policy": "durable_object",
+   "images": {
+    "a": {
+     "dockerfile": "./img-a/Dockerfile",
+     "build_context": "./img-a",
+     "build_vars": {
+      "ROUND": "105"
+     }
+    },
+    "b": {
+     "dockerfile": "./img-b/Dockerfile",
+     "build_context": "./img-b",
+     "build_vars": {
+      "ROUND": "105"
+     }
+    }
+   }
+  }
+ ],
+ "durable_objects": {
+  "bindings": [
+   {
+    "name": "WARM",
+    "class_name": "WarmProbe"
+   }
+  ]
+ },
+ "migrations": [
+  {
+   "tag": "v1",
+   "new_sqlite_classes": [
+    "WarmProbe"
+   ]
+  }
+ ],
+ "observability": {
+  "enabled": true
+ }
+}
