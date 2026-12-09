@@ -97,7 +97,7 @@ Every change is checked against this table.
 | A fragment's search index | what its app writes (`…/search/upsert`), held in a `SearchIndex` object of the life's own (docs/api.md, A fragment's search) | a projection its app writes again whole when asked (a new embeddings space empties it); the supervisor holds who reads it, the forgets still to send, and whether the life wrote one (`MetaKey::Search`) |
 | The wire's shapes: what each route a client calls takes and answers, and its socket frames | `crates/proto`'s types and `src/routes.rs` | `docs/wire` (OpenAPI 3.1 and its reference) and `crates/proto/wire.lock`, which `cargo xtask wire` writes and `cargo xtask check` holds to proto and to master's facts; docs/api.md says what they mean |
 | A platform object's schema | its class's steps, `crates/core/migrations/<class>/` (Schemas, below) | each object's `_schema`, which refuses code whose steps differ; `schema.lock`, which `cargo xtask check` holds the tree to |
-| The release a call between objects was made by | the caller's `FRAGMENT_DEPLOY_ID` (Calls between releases, below) | stamped on each call and checked first by the object; never stored. Its deploy time (`FRAGMENT_DEPLOYED_AT`) is stamped too, read by no release (the debt ledger) |
+| The release a call between objects was made by | the caller's `FRAGMENT_DEPLOY_ID` (Calls between releases, below) | stamped on each call and checked first by the object; never stored |
 | The release a platform page runs | the page as answered (its `fragment-release` meta), and each answer's `x-fragment-deploy` | the page reloads once they differ, at a safe moment, never in a loop (docs/api.md, The shell, "A new release") |
 | A chat's unsent words | the chat's page | its origin's `localStorage` (`fragment.chat.draft.v1`), for the principal it was typed as alone; emptied as sent, and when its person signs out |
 | Identities and keys, a person's own key (sealed), sign-ins and verified emails, agents' owners, sessions | the registry (decisions 45 to 50) | an npub never changes; an email names at most one person; no session or cache outlives a revocation (a key's site sessions, through `sessions.device_key`, its own); a fragment's site sessions, their redemptions and its yeses each name the life they are its (its npub), and act for it alone (`fragment_core::site_signin`); cookies hold tokens, the registry their hashes |
@@ -178,9 +178,7 @@ later steps' columns.
 A deploy does not move the Worker and its objects at one instant, so
 every call into a platform object carries its caller's release
 (`FRAGMENT_DEPLOY_ID`, the deploy's commit), and the object admits only
-its own (`fragment_core::release`). Each call also carries when its
-release was deployed (`release::DEPLOYED`), which no release reads now
-(the debt ledger).
+its own (`fragment_core::release`).
 
 - **The caller** calls an object only through `routed::send` and
   `send_again`, the JavaScript through `InternalRoute.request` (xtask's
