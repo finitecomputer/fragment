@@ -10,7 +10,9 @@ name: pr-body
 
 on:
   pull_request:
-    types: [opened, edited, reopened, ready_for_review]
+    # synchronize: GitHub runs no pull_request workflow while a PR conflicts,
+    # so the push that resolves the conflict must check the body.
+    types: [opened, edited, reopened, synchronize, ready_for_review]
 
 permissions:
   pull-requests: write
