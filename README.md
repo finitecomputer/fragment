@@ -47,7 +47,7 @@ Or install the CLI yourself (macOS or Linux, no sudo; put `~/.local/bin`
 on your PATH if it is not), then pair it with you:
 
 ```
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/download/v0.15.26/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 fragment login --host https://finite.chat
 ```
 
@@ -77,8 +77,12 @@ cargo xtask deploy --config ~/fragment.jsonc
 
 `deploy` refuses, before building anything, when a secret the config
 names is missing, and says which. A step-by-step guide for a fresh
-account is coming. Finite's own preview and production deploy the same
+account is coming; [docs/self-host-cloudflare.md](docs/self-host-cloudflare.md)
+is its outline. Finite's own preview and production deploy the same
 way, from CI ([AGENTS.md](AGENTS.md)).
+
+To run Fragment on Macs of your own instead, for people on a Tailscale
+tailnet, start at [docs/self-host/](docs/self-host/README.md).
 
 ## Try it locally
 

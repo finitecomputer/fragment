@@ -137,12 +137,15 @@ fn is_sqlite(path: &Path) -> bool {
 
 /// Every SQLite database the answer leaves out: each regular file named
 /// `*.db` under `root`, outside `skip` (the staging, and what the save
-/// keeps whole), that begins with SQLite's header. Whatever else is so
+/// keeps whole) and outside what the save leaves out whole
+/// (`left_out_whole`: throwaway browser profiles and caches, never copied,
+/// never checked), that begins with SQLite's header. Whatever else is so
 /// named (a directory, which is walked; a link, which is not followed; a
 /// file of another format, such as the agent's desktop's Mesa shader
 /// cache) is no database to copy: the answer names it not, so the save
 /// keeps it as it is.
 pub fn databases(root: &Path, skip: &[&Path]) -> Result<Vec<PathBuf>, HeldError> {
+    let gone = whole_matcher(root)?;
     let mut found = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let mut seen = 0usize;
@@ -167,7 +170,10 @@ pub fn databases(root: &Path, skip: &[&Path]) -> Result<Vec<PathBuf>, HeldError>
             let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
             let file_type = meta.file_type();
             if file_type.is_dir() {
-                stack.push(path);
+                // the save leaves it out whole: nothing in it is copied
+                if !gone.matched(&path, true).is_ignore() {
+                    stack.push(path);
+                }
             } else if file_type.is_file() && named_db(&path) && is_sqlite(&path) {
                 found.push(path);
             }
@@ -365,6 +371,31 @@ pub fn put_back(data: &Path, staging: &Path) -> Result<Vec<PathBuf>, HeldError> 
     Ok(put)
 }
 
+/// What a move onto a disk puts where `put_back` would (docs/computers.md,
+/// "A move onto a disk"): each copy the staging's manifest names, at its
+/// live path under `data`, its live file's sidecars never moved (the save
+/// left them out, as it did the live file); and the staging, which never
+/// moves. Refused while a database a restore's check reads (`databases`,
+/// as `check-restore` finds them) has no copy this hold: kept live, as its
+/// owner held it locked, it could be torn, and a move has no check that
+/// falls back past it (Codex on FIN-851); a later sleep's hold copies it.
+pub fn move_puts(data: &Path, staging: &Path) -> Result<(Vec<fragment_bridge::moving::Put>, Vec<String>), HeldError> {
+    let skip = staging.strip_prefix(data).ok().and_then(Path::to_str).map(str::to_string).into_iter().collect();
+    let manifest = read_manifest(data, staging)?.unwrap_or(Manifest { copies: vec![] });
+    for db in databases(data, &[staging, &data.join("work"), &data.join("simplex")])? {
+        if !manifest.copies.iter().any(|c| Path::new(&c.path) == db) {
+            return Err(HeldError::Copy { path: db, why: "kept live by this hold (no copy of it): a move waits for a hold that copies it".into() });
+        }
+    }
+    let mut puts = Vec::with_capacity(manifest.copies.len());
+    for c in &manifest.copies {
+        let to = Path::new(&c.path).strip_prefix(data).ok().and_then(Path::to_str).ok_or_else(|| HeldError::Manifest(format!("{} is not under {}", c.path, data.display())))?.to_string();
+        let replaces = SIDECARS.iter().map(|s| format!("{to}{s}")).collect();
+        puts.push(fragment_bridge::moving::Put { from: staging.join(&c.file), to, replaces, uid: c.uid, gid: c.gid, mode: c.mode });
+    }
+    Ok((puts, skip))
+}
+
 /// `PRAGMA quick_check` on each of `dbs`: the first that fails, and why. A
 /// database that will not open fails it too. The caller is the user who
 /// owns them (opening one creates its `-wal` and `-shm` as the opener's).
@@ -462,8 +493,9 @@ pub const HOME_CACHES: [&str; 13] = [
 /// in its work: boot/src/main.rs, `work_dirs`).
 pub const BROWSERS: [&str; 5] = ["/hermes/.config/chromium/", "/hermes/.config/google-chrome/", "/work/*/browser-profile/", "/work/*/home/.config/chromium/", "/work/*/home/.config/google-chrome/"];
 /// What in one is a cache: a profile's (`Default`, `Profile 1`: one name
-/// down), or the whole directory's.
-pub const BROWSER_CACHES: [&str; 10] = ["*/Cache/", "*/Code?Cache/", "*/GPUCache/", "*/DawnGraphiteCache/", "*/DawnWebGPUCache/", "*/Service?Worker/CacheStorage/", "GrShaderCache/", "ShaderCache/", "GraphiteDawnCache/", "component_crx_cache/"];
+/// down), or the whole directory's (`GPUPersistentCache` holds a SQLite
+/// `cache.db` since Chromium 154).
+pub const BROWSER_CACHES: [&str; 11] = ["*/Cache/", "*/Code?Cache/", "*/GPUCache/", "*/DawnGraphiteCache/", "*/DawnWebGPUCache/", "*/Service?Worker/CacheStorage/", "GrShaderCache/", "ShaderCache/", "GraphiteDawnCache/", "GPUPersistentCache/", "component_crx_cache/"];
 
 /// Every cache pattern a save leaves out: each home's tools', then each
 /// browser profile's.
@@ -471,6 +503,52 @@ pub fn caches() -> Vec<String> {
     let homes = HOMES.iter().flat_map(|h| HOME_CACHES.iter().map(move |c| format!("{h}{c}")));
     let browsers = BROWSERS.iter().flat_map(|b| BROWSER_CACHES.iter().map(move |c| format!("{b}{c}")));
     homes.chain(browsers).collect()
+}
+
+/// Throwaway browser profiles: each one browser's for its life alone,
+/// of no use once it is gone, never a person's. A save leaves them out
+/// whole, a hold copies nothing in them (four lines of the answer a
+/// database: a teammate's computer's 33 leaked profiles and Hermes' 9 made
+/// 104 of the 128 databases a hold copies at most, and from 2026-12-08
+/// every hold failed), and each start removes those of the lives before
+/// (desktop.rs, `remove_throwaway`), before anything can start a browser.
+///
+/// - Distro Chromium started headless with no profile named: its profile
+///   in `chromium-headless/scoped_dir*` under the caller's config home,
+///   its cache beside it under its cache home (each home `HOMES` names),
+///   the profile removed only when Chromium exits cleanly, the cache
+///   never. The image keeps both in `/tmp` (hermes.rs, `CHROMIUM_HOOK`);
+///   these are what a Chromium killed before it did left.
+/// - Hermes' own (`browser_exec`'s launcher), each in its home's
+///   `cache/browser/chromium` (Hermes' default home, each profile's, and
+///   each retired profile's, `main.rs`'s `profiles`), which Hermes keeps
+///   for throwaway profiles alone (its `_ephemeral_root`) and whose reaper
+///   removes only its own PID namespace's: every container is a namespace
+///   of its own, so each life's stayed for good.
+pub const THROWAWAY: [&str; 7] = [
+    "/hermes/.config/chromium-headless/scoped_dir*/",
+    "/hermes/.cache/chromium-headless/scoped_dir*/",
+    "/work/*/home/.config/chromium-headless/scoped_dir*/",
+    "/work/*/home/.cache/chromium-headless/scoped_dir*/",
+    "/hermes/cache/browser/chromium/*/",
+    "/hermes/profiles/*/cache/browser/chromium/*/",
+    "/hermes-retired/*/cache/browser/chromium/*/",
+];
+
+/// What a save leaves out whole, so nothing in it is copied: the
+/// throwaway browser profiles, then the caches.
+pub fn left_out_whole() -> Vec<String> {
+    THROWAWAY.iter().map(|t| t.to_string()).chain(caches()).collect()
+}
+
+/// `left_out_whole` as gitignore reads it, anchored at `root` (`/data`), as
+/// the platform's save reads the answer.
+fn whole_matcher(root: &Path) -> Result<ignore::gitignore::Gitignore, HeldError> {
+    let mut g = ignore::gitignore::GitignoreBuilder::new(root);
+    for p in left_out_whole() {
+        g.add_line(None, &p).map_err(|e| HeldError::Walk { path: root.to_path_buf(), why: format!("{p}: {e}") })?;
+    }
+    g.build().map_err(|e| HeldError::Walk { path: root.to_path_buf(), why: e.to_string() })
 }
 
 /// Claude Code's installs under Hermes' home (docs/computers.md, "Claude
@@ -497,14 +575,15 @@ pub fn old_claude_versions(data: &Path) -> Vec<String> {
 }
 
 /// The whole answer to a hold: what was copied (`answer`), then what a
-/// save leaves out beside it (`caches`, `old_claude_versions`), as many as
-/// fit in `ANSWER_LINES_MAX`: the copies' lines always, which the restore
-/// needs whole.
+/// save leaves out beside it (`left_out_whole`: the throwaway browser
+/// profiles, then the caches; then `old_claude_versions`), as many as fit
+/// in `ANSWER_LINES_MAX`: the copies' lines always, which the restore
+/// needs whole. One cut is saved hot, never copied nor checked.
 pub fn answer_with_caches(data: &Path, copies: &[Copied]) -> String {
     let mut out = answer(data, copies);
     let lines = out.lines().count();
     assert!(lines <= ANSWER_LINES_MAX, "the copies' lines fit: {lines}");
-    for p in caches().into_iter().chain(old_claude_versions(data)).take(ANSWER_LINES_MAX - lines) {
+    for p in left_out_whole().into_iter().chain(old_claude_versions(data)).take(ANSWER_LINES_MAX - lines) {
         out.push_str(&p);
         out.push('\n');
     }
@@ -546,15 +625,26 @@ mod tests {
 
     /// Goal (Codex on #1010: a pattern under a whole home left out a
     /// person's project folder named `Cache`): the caches a save leaves out
-    /// are only known caches in exact places. When in doubt a save keeps it.
+    /// are only known caches in exact places, and the throwaway browser
+    /// profiles only Chromium's and Hermes' own. When in doubt a save keeps it.
     /// Valid (each kind of cache, in each home and browser profile, goes)
     /// and invalid (a person's own `Cache` or `Code Cache` anywhere, an
     /// app's state under `.config`, a token in `.cache`, a browser's cookies
     /// and databases, the work's own folders stay), matched as gitignore does.
     #[test]
     fn a_save_leaves_out_known_caches_and_nothing_of_a_persons() {
-        let patterns = caches();
+        let patterns = left_out_whole();
         for gone in [
+            // throwaway browser profiles (THROWAWAY), as a teammate's computer had them
+            "hermes/.config/chromium-headless/scoped_dirAb3xYz/Default/declarative_performance_observer.db",
+            "hermes/.config/chromium-headless/scoped_dirAb3xYz/GPUPersistentCache/GPUCache/H4SH/cache.db-wal",
+            "hermes/.cache/chromium-headless/scoped_dirQ1w2E3/Cache/Cache_Data/index",
+            "hermes/profiles/maple--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default/heavy_ad_intervention_opt_out.db",
+            "hermes/cache/browser/chromium/1b2c3d4e5f6a7b8c-7-123456-nba9876543210/Local State",
+            "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default/x.db",
+            "work/juniper--k3x9/home/.config/chromium-headless/scoped_dirZz9/Default/x",
+            "work/juniper--k3x9/home/.cache/chromium-headless/scoped_dirZz9/x",
+            "work/juniper--k3x9/browser-profile/GPUPersistentCache/GPUCache/H/cache.db",
             "hermes/.cache/pip/http/a",
             "hermes/.cache/huggingface/hub/models--x/blob",
             "hermes/.npm/_cacache/content-v2/x",
@@ -588,6 +678,15 @@ mod tests {
             "work/juniper--k3x9/home/projects/Cache/x",
             "work/juniper--k3x9/browser-profile/Default/Cookies",
             "work/juniper--k3x9/tmp/scratch.bin",
+            // a browser profile a person names, and Hermes' records beside its throwaway profiles
+            "hermes/.config/chromium-headless/Default/Cookies",
+            "hermes/.config/chromium-headless/mine/Default/Cookies",
+            "hermes/projects/scoped_dir1/notes.db",
+            "hermes/profiles/maple--k3x9/cache/browser/chromium-records/x.json",
+            "hermes-retired/maple--k3x9-1765000000000/state.db",
+            "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium-records/x.json",
+            "hermes/profiles/maple--k3x9/bot-desktop/browser-profile/Default/Cookies",
+            "work/juniper--k3x9/project/.config/chromium-headless/scoped_dir1/x",
         ] {
             assert!(!left_out_by(&patterns, kept), "a person's, or state, kept: {kept}");
         }
@@ -616,9 +715,11 @@ mod tests {
         assert_eq!(lines[..4], ["/hermes/state.db", "/hermes/state.db-wal", "/hermes/state.db-shm", "/hermes/state.db-journal"]);
         let caches = caches();
         assert_eq!(caches.len(), HOMES.len() * HOME_CACHES.len() + BROWSERS.len() * BROWSER_CACHES.len());
-        assert!(caches.iter().all(|c| !c.contains("**")), "no pattern reaches any depth");
-        assert_eq!(lines[4..4 + caches.len()], caches);
-        assert_eq!(lines[4 + caches.len()..], [format!("/{CLAUDE_VERSIONS}/2.0.29"), format!("/{CLAUDE_VERSIONS}/2.0.30")]);
+        let whole = left_out_whole();
+        assert!(whole.iter().all(|c| !c.contains("**")), "no pattern reaches any depth");
+        assert_eq!(whole[..THROWAWAY.len()], THROWAWAY, "the throwaway profiles first, then the caches");
+        assert_eq!(lines[4..4 + whole.len()], whole);
+        assert_eq!(lines[4 + whole.len()..], [format!("/{CLAUDE_VERSIONS}/2.0.29"), format!("/{CLAUDE_VERSIONS}/2.0.30")]);
         assert!(!said.contains("2.0.31"), "never the version it runs");
         for l in &lines {
             assert!(l.len() <= 256 && l.starts_with('/') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/*?[]".contains(&b)), "a pattern the platform takes: {l}");
@@ -675,6 +776,115 @@ mod tests {
         let found = databases(&root, &[&root.join("work")]).unwrap();
         assert_eq!(found, vec![root.join("hermes/odd.db/inner.db"), root.join("hermes/profiles/a/state.db"), root.join("hermes/state.db")]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Goal (a teammate's computer, 2026-12-08: every hold failed, "more than
+    /// 128 databases", each save then unheld): throwaway browser profiles
+    /// and browser caches never fail a hold, nor are copied or checked; a
+    /// database a person keeps beside them is. Method: /data as that
+    /// computer had it (headless Chromium's leaked `scoped_dir*` profiles,
+    /// three databases each, Hermes' own throwaway profiles of past lives,
+    /// a retired agent's, a saved browser profile's `GPUPersistentCache`),
+    /// past the bound
+    /// with them, well within it without.
+    #[test]
+    fn throwaway_browser_profiles_and_caches_are_never_copied() {
+        let root = dir("throwaway");
+        let headless = root.join("hermes/.config/chromium-headless");
+        for i in 0..40 {
+            let profile = headless.join(format!("scoped_dir{i:06}"));
+            for db_at in ["Default/declarative_performance_observer.db", "Default/heavy_ad_intervention_opt_out.db", "GPUPersistentCache/GPUCache/H4SH/cache.db"] {
+                std::fs::create_dir_all(profile.join(db_at).parent().unwrap()).unwrap();
+                db(&profile.join(db_at), 0);
+            }
+        }
+        for i in 0..9 {
+            let profile = root.join(format!("hermes/profiles/maple--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a7{i}-41-90210-n0123456789ab"));
+            std::fs::create_dir_all(profile.join("Default")).unwrap();
+            db(&profile.join("Default/heavy_ad_intervention_opt_out.db"), 0);
+        }
+        // a retired agent's profile, its throwaway one of its last life with it
+        let retired = root.join("hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default");
+        std::fs::create_dir_all(&retired).unwrap();
+        db(&retired.join("heavy_ad_intervention_opt_out.db"), 0);
+        let cache = root.join("hermes/.cache/chromium-headless/scoped_dirQ1w2E3/Default");
+        std::fs::create_dir_all(&cache).unwrap();
+        db(&cache.join("x.db"), 0);
+        let saved = root.join("hermes/.config/chromium");
+        std::fs::create_dir_all(saved.join("Default")).unwrap();
+        std::fs::create_dir_all(saved.join("GPUPersistentCache/GPUCache/H4SH")).unwrap();
+        db(&saved.join("GPUPersistentCache/GPUCache/H4SH/cache.db"), 0);
+        // what a person keeps, beside them
+        let kept = [
+            root.join("hermes/state.db"),
+            root.join("hermes/profiles/maple--k3x9/state.db"),
+            root.join("hermes-retired/maple--k3x9-1765000000000/state.db"),
+            root.join("hermes/.config/chromium/Default/declarative_performance_observer.db"),
+            root.join("hermes/.config/chromium-headless/mine/notes.db"),
+            root.join("hermes/projects/scoped_dir1/notes.db"),
+        ];
+        for k in &kept {
+            std::fs::create_dir_all(k.parent().unwrap()).unwrap();
+            db(k, 1);
+        }
+        let mut want = kept.to_vec();
+        want.sort();
+        assert_eq!(databases(&root, &[]).unwrap(), want, "only what a person keeps");
+        // the walk stays within the bound: the throwaway ones alone are past it
+        let all = sqlite_files(&root).unwrap().into_iter().filter(|p| named_db(p)).count();
+        assert!(all > DATABASES_MAX, "{all} databases in all");
+        // and the answer leaves each throwaway profile out, as the save reads it
+        let staging = root.join("held-copies");
+        make_staging(&staging, None).unwrap();
+        let manifest = copy_all(&want, &staging).unwrap();
+        assert_eq!(manifest.copies.len(), kept.len());
+        let said: Vec<String> = answer_with_caches(&root, &manifest.copies).lines().map(str::to_string).collect();
+        for gone in ["hermes/.config/chromium-headless/scoped_dir000007/Default/heavy_ad_intervention_opt_out.db", "hermes/profiles/maple--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a73-41-90210-n0123456789ab/Default/x", "hermes/.config/chromium/GPUPersistentCache/GPUCache/H4SH/cache.db", "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default/heavy_ad_intervention_opt_out.db"] {
+            assert!(left_out_by(&said, gone), "{gone}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Goal (FIN-851): a move onto a disk puts each held copy where a
+    /// restore's check puts it back: the disk's database is the copy (the
+    /// rows it had, not the live file's since), the staging never moved;
+    /// the move's own check reads it all back, and the database passes
+    /// its check there.
+    #[test]
+    fn a_move_puts_the_held_copies_where_a_restore_would() {
+        use std::time::{Duration, Instant};
+        let root = dir("move");
+        let (data, disk) = (root.join("data"), root.join("disk"));
+        let staging = data.join("held-copies");
+        std::fs::create_dir_all(data.join("hermes")).unwrap();
+        std::fs::create_dir_all(&disk).unwrap();
+        db(&data.join("hermes/state.db"), 5);
+        make_staging(&staging, None).unwrap();
+        let manifest = copy_all(&[data.join("hermes/state.db")], &staging).unwrap();
+        // the live database moves on after its hold's copy
+        db(&data.join("hermes/state.db"), 3);
+        let (puts, skip) = move_puts(&data, &staging).unwrap();
+        assert_eq!((puts.len(), skip.as_slice()), (1, ["held-copies".to_string()].as_slice()));
+        let out = fragment_bridge::moving::left_out(&data, &answer(&data, &manifest.copies)).unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+        let mut listed = vec![];
+        let (copied, put) = fragment_bridge::moving::copy_tree(&data, &disk, &out, &skip, &puts, &mut listed, far).unwrap();
+        assert_eq!(copied.puts, 1);
+        assert!(!disk.join("held-copies").exists(), "the staging never moves");
+        fragment_bridge::moving::check_tree(&disk, &mut &listed[..], &put, far).unwrap();
+        assert_eq!(count(&disk.join("hermes/state.db")), 5, "the hold's copy, not the live file");
+        quick_check(&[disk.join("hermes/state.db")]).unwrap();
+        // a database its hold did not copy (kept live, its copy locked, or
+        // made after it): no move until a hold copies it
+        let e = move_puts(&data, &data.join("no-staging")).unwrap_err().to_string();
+        assert!(e.contains("state.db") && e.contains("kept live"), "{e}");
+        db(&data.join("hermes/later.db"), 1);
+        assert!(move_puts(&data, &staging).unwrap_err().to_string().contains("later.db"));
+        // none to copy, none put
+        let empty = dir("move-empty");
+        assert_eq!(move_puts(&empty, &empty.join("held-copies")).unwrap().0, vec![]);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     /// Valid: a SimpleX core's databases are passed over as the hold's copy

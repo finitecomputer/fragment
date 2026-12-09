@@ -76,9 +76,11 @@ pub struct FileHead {
     pub last_commit_sha: String,
 }
 
+/// code.storage's refusal: its status for whoever asked, its body for
+/// the logs alone (`error::vendor_said`).
 fn upstream(what: &str, status: u16, body: &[u8]) -> CellError {
-    let detail: String = String::from_utf8_lossy(body).chars().take(300).collect();
-    CellError::new(ErrorCode::UpstreamFailed, format!("code.storage {what}: {status} {detail}"))
+    crate::error::vendor_said("code.storage", what, status, &String::from_utf8_lossy(body));
+    CellError::new(ErrorCode::UpstreamFailed, format!("code.storage {what}: {status}"))
 }
 
 fn encode_q(s: &str) -> String {
@@ -338,8 +340,9 @@ impl<'a> Cs<'a> {
             let page = core_cs::tree_page(&v).map_err(|e| upstream("tree", status, e.as_bytes()))?;
             // a path the cell never writes, committed past it with a storage
             // token: nothing indexes, serves, or triggers on it
-            for refused in &page.refused {
-                console_warn!("{}", json!({ "event": "tree.refused", "repo": repo, "at": sha, "message": refused.to_string() }));
+            // how many, never their paths: a person's files (FIN-1108)
+            if !page.refused.is_empty() {
+                console_warn!("{}", json!({ "event": "tree.refused", "repo": repo, "at": sha, "paths": page.refused.len() }));
             }
             out.extend(page.entries);
             match page.next {

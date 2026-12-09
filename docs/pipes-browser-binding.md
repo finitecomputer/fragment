@@ -41,6 +41,22 @@ back to WorkOS's own authorize URL. The routes are docs/api.md's
   unverified email dropped, and shown to its person, never used for
   access.
 
+## Install first
+
+Some providers authorize no one in an account their app is not
+installed in, and their authorization cannot install it. monday.com is
+one: for an app in no marketplace, shared by its install link, its
+`force_install_if_needed` screen offered no install (preview,
+2026-12-02), and its staff say install and authorization are two
+steps whose install link takes no return address. Such a row names
+its install page (`connection_oauth.install`; monday's
+`https://auth.monday.com/oauth2/authorize?response_type=install`), to
+which the platform adds the client's id (`connection_signin::install_url`).
+Settings links to it beside Connect, in a window of its own: an admin
+installs the app there once, and anyone in that account then connects
+in one press. Nothing comes back from it, so it starts no attempt and
+binds nothing.
+
 ## Pipes' own binding
 
 WorkOS Pipes binds an authorization to its session too, when asked
@@ -141,8 +157,10 @@ the same (docs/computers.md, "An account's own host").
 ## Several accounts
 
 Where a row's `accounts_max` is above 1, a person connects several
-accounts at one provider, and each agent uses one: the person's pick in
-Settings, else the oldest connected. Fragment tells accounts apart by
+accounts at one provider, may nickname them and choose one as the
+default (else oldest connected), and each agent may use all of them by
+default or a subset the owner allows in Settings, with an optional
+per-agent default. Fragment tells accounts apart by
 the ID token's `sub`: a grant of an account already listed reauthorizes
 it, never adds a second. One callback at a time decides at a person's
 accounts at a provider. The lasting fence is the account's own; one

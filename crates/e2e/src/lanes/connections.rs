@@ -15,7 +15,7 @@ fn begin(api: &Api, session: &str, provider: &str) -> Result<Reply> {
 }
 
 /// A connect begun with `body` (the access picked, and what else it asks).
-fn begin_as(api: &Api, session: &str, provider: &str, body: serde_json::Value) -> Result<Reply> {
+pub(super) fn begin_as(api: &Api, session: &str, provider: &str, body: serde_json::Value) -> Result<Reply> {
     shell_with(api, session, "POST", &format!("/api/connections/{provider}/authorize"), Some(&body))
 }
 
@@ -25,14 +25,14 @@ fn shell(api: &Api, session: &str, method: &'static str, path: &str) -> Result<R
 }
 
 /// `shell`'s, with a JSON body.
-fn shell_with(api: &Api, session: &str, method: &'static str, path: &str, body: Option<&serde_json::Value>) -> Result<Reply> {
+pub(super) fn shell_with(api: &Api, session: &str, method: &'static str, path: &str, body: Option<&serde_json::Value>) -> Result<Reply> {
     api.call(Call { method, url: format!("{}{path}", api.base), cookie: Some(format!("fragment_session={session}")),
         body: body.map(|b| b.to_string().into_bytes()), content_type: body.map(|_| "application/json"),
         extra: vec![("x-fragment-shell", "1".into()), ("sec-fetch-site", "same-origin".into()), ("origin", api.base.clone())], ..Call::default() })
 }
 
 /// `provider`'s row in the person's `GET /api/connections`.
-fn row(api: &Api, session: &str, provider: &str) -> Result<serde_json::Value> {
+pub(super) fn row(api: &Api, session: &str, provider: &str) -> Result<serde_json::Value> {
     let r = shell(api, session, "GET", "/api/connections")?;
     anyhow::ensure!(r.status == 200, "list connections: {r}");
     Ok(r.body["providers"].as_array().and_then(|l| l.iter().find(|p| p["provider"] == provider)).cloned().unwrap_or_default())
@@ -59,7 +59,7 @@ fn granting_as(api: &Api, session: &str, account: &str, grant: Option<&str>, acc
 }
 
 /// `granting_as`'s, at `provider`.
-fn granting_at(api: &Api, session: &str, provider: &str, account: &str, grant: Option<&str>, access: &str) -> Result<(String, String, String)> {
+pub(super) fn granting_at(api: &Api, session: &str, provider: &str, account: &str, grant: Option<&str>, access: &str) -> Result<(String, String, String)> {
     let r = begin_as(api, session, provider, json!({ "access": access }))?;
     anyhow::ensure!(r.status == 200, "begin connection: {r}");
     let cookie = r.cookies().into_iter().find(|c| c.starts_with("fragment_connection=")).context("connection cookie")?;
@@ -74,7 +74,7 @@ fn granting_at(api: &Api, session: &str, provider: &str, account: &str, grant: O
     Ok((consent.header("location"), cookie, state))
 }
 
-fn back(api: &Api, url: &str, session: Option<&str>, cookie: Option<&str>) -> Result<Reply> {
+pub(super) fn back(api: &Api, url: &str, session: Option<&str>, cookie: Option<&str>) -> Result<Reply> {
     let mut cookies = vec![];
     if let Some(s) = session { cookies.push(format!("fragment_session={s}")); }
     if let Some(c) = cookie { cookies.push(c.to_string()); }
@@ -151,6 +151,48 @@ fn basic_client(s: &mut Suite, api: &Api) -> Result<()> {
         off.status == 200 && off.body["revoked"] == true && off.body["state"] == "not_connected" && !minted.is_empty()
             && s.workos.revoked().len() == revoked + 1 && s.workos.revoked().last() == Some(&minted)
             && s.workos.deleted().len() == deleted + 1 && !s.workos.holds(email, provider),
+        &off);
+    Ok(())
+}
+
+/// A row whose provider asks for its person's scopes and answers their
+/// grant as Slack does for a user token (`format`: `user_scope`,
+/// comma-joined; the grant under `authed_user`, beside its app and team),
+/// offering read only alone, through the stand-in provider's Slack-shaped
+/// client (`fragment_fakes::workos::SLACK_CLIENT`: it refuses a `scope`,
+/// its bot's, and answers its refusals 200, `ok: false`). Valid: read only
+/// connects, imported with the read scopes it granted and no label (no ID
+/// token); a disconnect deletes the account at Pipes and revokes nothing
+/// (the row names no revocation). Invalid: read and write is refused (400)
+/// before asking the provider, and a code Slack refuses (`ok: false`, HTTP
+/// 200) imports nothing.
+fn slack_shaped(s: &mut Suite, api: &Api) -> Result<()> {
+    let provider = crate::SLACK_SHAPED;
+    let email = "connection-slack@e2e.test";
+    let session = api.sign_in(email)?;
+    let counts = s.workos.connection_counts();
+    let refused_write = begin_as(api, &session, provider, json!({ "access": "write" }))?;
+    let listed = row(api, &session, provider)?;
+    s.ok("a read-only connection refuses read and write (400) before asking the provider, and lists read alone",
+        refused_write.status == 400 && listed["accesses"] == json!(["read"]) && s.workos.connection_counts() == counts,
+        format!("write {refused_write}; listed {listed}"));
+    let (url, cookie, _) = granting_at(api, &session, provider, "slack-a", None, "read")?;
+    let spoiled = url.replacen("code=", "code=x", 1);
+    let r = back(api, &spoiled, Some(&session), Some(&cookie))?;
+    s.ok("a code Slack refuses (its 200, `ok: false`) imports nothing, and says the provider gave nothing back",
+        refused(&r, "no-key") && s.workos.connection_counts() == (counts.0 + 1, counts.1, counts.2) && !s.workos.holds(email, provider), &r);
+    let (url, cookie, _) = granting_at(api, &session, provider, "slack-a", None, "read")?;
+    let r = back(api, &url, Some(&session), Some(&cookie))?;
+    let listed = row(api, &session, provider)?;
+    s.ok("a connection whose provider asks and answers as Slack's user token connects read only: its scopes asked as `user_scope`, its grant read from `authed_user`",
+        r.status == 200 && listed["state"] == "connected" && listed["access"] == "read" && listed["accesses"] == json!(["read"]) && listed["account"].is_null()
+            && s.workos.connection_counts() == (counts.0 + 2, counts.1 + 1, counts.2) && s.workos.scopes(email, provider) == fragment_fakes::workos::CONNECTION_SCOPES,
+        format!("callback {r}; listed {listed}"));
+    let (revoked, deleted) = (s.workos.revoked().len(), s.workos.deleted().len());
+    let off = shell(api, &session, "DELETE", &format!("/api/connections/{provider}"))?;
+    s.ok("its disconnect deletes the account at Pipes and revokes nothing at the provider, whose row names no revocation",
+        off.status == 200 && off.body["revoked"] == false && off.body["state"] == "not_connected"
+            && s.workos.revoked().len() == revoked && s.workos.deleted().len() == deleted + 1 && !s.workos.holds(email, provider),
         &off);
     Ok(())
 }
@@ -443,5 +485,6 @@ pub fn connections(s: &mut Suite, api: &Api) -> Result<()> {
     let statuses: Vec<u16> = (0..=fragment_core::connection_signin::PENDING_PER_SESSION_MAX).map(|_| begin(&api, &capped, PROVIDER).map(|r| r.status)).collect::<Result<_>>()?;
     s.ok("pending attempts are bounded without exchanging or importing", statuses[..8] == [200; 8] && statuses[8] == 429 && s.workos.connection_counts() == counts, format!("{statuses:?}"));
     basic_client(s, &api)?;
+    slack_shaped(s, &api)?;
     several::several(s, &api)
 }

@@ -2,6 +2,7 @@ import { cardsFor } from "./agent-settings.js";
 import { billingSections, returnSaid, returning } from "./billing.js";
 import { dataSection } from "./exports.js";
 import { icon } from "./icons.js";
+import { finiteRow } from "./phone.js";
 
 export function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -48,16 +49,17 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   const { person, setPerson, isGuest, setGuest, setSeat, support, seatIs, switchForm, noSeatSaid } = account;
   const { at, path: SETTINGS, isOpen, enter, entered } = navigation;
   const { hideNotice, noticeCurrent, notice } = notices;
-  const { computerSection, connectionsSection, simplexSection, telegramSection, readConnectors } = sections;
+  const { computerSection, connectionsSection, secretsSection, secretsChanged, simplexSection, telegramSection, slackSection, readConnectors } = sections;
   const { getComputer, getAgents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes } = agents;
   // ---- settings: the person's account, credit, computer and agents ----
   const usd = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style: "currency", currency: "USD" });
-  // The CLI's one-line install, for macOS and Linux (cli/SKILL.md's: `cargo
-  // xtask check` holds the two to each other and to the release's assets),
-  // and a coding agent's skill, in Claude Code's folder: behind settings'
+  // The CLI's one-line install, for macOS and Linux, from the exact release
+  // this platform names (its `/cli/`; cli/SKILL.md's line: `cargo xtask
+  // check` holds the two to each other and to the release's assets), and a
+  // coding agent's skill, in Claude Code's folder: behind settings'
   // "Install it yourself", for whoever wants them (a coding agent given the
   // prompt reads /llms.txt and installs it itself).
-  const INSTALL = "mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin";
+  const install = (origin) => `mkdir -p ~/.local/bin && curl -fsSL ${origin}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin`;
   const SKILL = "mkdir -p ~/.claude/skills/fragment && fragment skill > ~/.claude/skills/fragment/SKILL.md";
   // Finite's privacy policy and terms (`/privacy`, `/terms`), small and
   // muted, each in a tab of its own, at the end of Settings' Account (the
@@ -247,9 +249,10 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       read("/api/seat"),
       read("/api/connections"),
       read("/api/ledger/uses"),
+      read("/api/vault"),
     ]), readConnectors()]);
     if (lost()) return;
-    const [ledger, mySeat, linked, uses] = reads.map((r) => r.value ?? null);
+    const [ledger, mySeat, linked, uses, vault] = reads.map((r) => r.value ?? null);
     // what failed on its way is read again by itself once these render
     const settle = () => readAgain(ticket, reads.filter((r) => r.error));
     if (mySeat) setGuest(mySeat.guest);
@@ -337,7 +340,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       open.onclick = () => location.assign("/move");
       account.append(actionLine("Agent upgrades", open));
     }
-    account.append(...themeLine(), legalLinks());
+    account.append(...themeLine(), ...finiteRow(actionLine), legalLinks());
     if (lost()) return;
     // a guest has no agents to stop, nor a computer, skills or connections
     // for them, nor apps to publish: a seat to get comes first, then who they
@@ -355,11 +358,12 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const drawn = agentsDrawn(linked);
     const agents = section("Agents", ...drawn.out);
     const connections = connectionsSection(linked, uses);
+    const secrets = secretsSection ? secretsSection(vault) : null;
     const skills = skillsSection();
     if (lost()) return;
     drawnAgents = { section: agents, linked, roster: rosterOf(), cards: drawn.cards };
     returnSaid(back);
-    renderSettingsPage(page, [account, ...billing, computer, agents, skills, connections, simplexSection(), telegramSection(), buildSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
+    renderSettingsPage(page, [account, ...billing, computer, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
     renderAgentFaces();
     // a home read that answered while these were built shown now they are in
     paintHomes();
@@ -420,6 +424,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   // is under them moves, as that is a change, while a card's own reads
   // never move anything.
   function agentsChanged() {
+    secretsChanged?.();
     const d = drawnAgents;
     if (!isOpen() || !d?.section.isConnected) return;
     const roster = rosterOf();
@@ -531,7 +536,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     yourself.append(
       fold,
       say("On macOS or Linux (on Windows, in WSL), then pair it with you:"),
-      command(`${INSTALL}\nfragment login --host ${location.origin}`),
+      command(`${install(location.origin)}\nfragment login --host ${location.origin}`),
       say("To give Claude Code its skill:"),
       command(SKILL),
     );

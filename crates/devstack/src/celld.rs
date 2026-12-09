@@ -100,11 +100,15 @@ pub fn write_secrets_file(project: &Path, config: &serde_json::Value) -> Result<
 }
 
 /// A self-hosted deployment's connectors (`FRAGMENT_CONNECTORS`): the
-/// cell's default, less Telegram, whose webhook needs the platform reachable
-/// from the internet, which a box on a tailnet is not (docs/self-host.md).
-pub fn connectors() -> String {
+/// cell's default, less Telegram and Slack, whose webhooks need a way in
+/// from the internet, which a box on a tailnet has none of
+/// (docs/self-host.md). With its public inbox (`public_inbox`, the one
+/// route it opens: public_inbox.rs) Slack's events reach its connector's
+/// inbox, so Slack is kept. Telegram stays out: it would work the same
+/// way, but has no proof on a box yet.
+pub fn connectors(public_inbox: bool) -> String {
     let all = fragment_core::connectors::Policy::default();
-    let rows: Vec<&fragment_core::connectors::Connector> = all.entries().iter().filter(|c| c.id != "telegram").collect();
+    let rows: Vec<&fragment_core::connectors::Connector> = all.entries().iter().filter(|c| c.id != "telegram" && (public_inbox || c.id != "slack")).collect();
     serde_json::to_string(&rows).expect("connectors serialize")
 }
 
@@ -156,7 +160,7 @@ impl Engine {
     /// Checks that the engine answers its health (`GET /v1/health`), so a
     /// stopped engine or a socket this user may not open stops the run at
     /// once, naming it, and not at a computer's first start.
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         let Engine::Krun(socket) = self else { return Ok(()) };
         match engine_call(socket, "GET", "/v1/health") {
             Ok((200, _)) => Ok(()),
@@ -172,9 +176,9 @@ impl Engine {
     /// chance to, and the engine keeps a VM until it is told. Only this
     /// project's node's containers are touched (`container_prefix`): the
     /// engine serves every stack and person on the machine. So is celld's
-    /// image builder when the celld that started it is gone (`orphan_builder`):
-    /// a run killed while its node built images left it holding the
-    /// engine's memory.
+    /// image builder when the celld that started it is gone
+    /// (`remove_orphan_builder`). Dev and the e2e's, whose computers are
+    /// disposable; a box keeps its own (crates/box `run`).
     pub fn remove(&self, project: &Path) -> Result<u32> {
         let Engine::Krun(socket) = self else { return Ok(0) };
         let prefix = container_prefix(&dev_node(project)?);
@@ -188,6 +192,40 @@ impl Engine {
             anyhow::ensure!(status == 200 || status == 404, "the krun engine's destroy of {name}: {status} {}", String::from_utf8_lossy(&body));
             removed += 1;
         }
+        Ok(removed + self.remove_orphan_builder()?)
+    }
+
+    /// The containers a `celld dev` node on `project` runs on the krun
+    /// engine, each as the engine lists it (its `name`, `image`, `labels`,
+    /// `startedAtMs`): the e2e's look at a computer's container.
+    pub fn containers_of(&self, project: &Path) -> Result<Vec<serde_json::Value>> {
+        let Engine::Krun(socket) = self else { return Ok(vec![]) };
+        let prefix = container_prefix(&dev_node(project)?);
+        let (status, body) = engine_call(socket, "GET", "/v1/containers")?;
+        anyhow::ensure!(status == 200, "the krun engine's containers: {status} {}", String::from_utf8_lossy(&body));
+        let listed: serde_json::Value = serde_json::from_slice(&body).context("the krun engine's containers are JSON")?;
+        Ok(listed.as_array().into_iter().flatten().filter(|c| c["name"].as_str().is_some_and(|n| n.starts_with(&prefix))).cloned().collect())
+    }
+
+    /// Starts a container by `name`, one of the node on `project`'s, on the
+    /// krun engine as celld starts one (`POST /v1/containers/<name>/start`,
+    /// `launch` its body): the e2e's stand-in for one a crash of the node
+    /// left running in a computer's name.
+    pub fn start_named(&self, project: &Path, name: &str, launch: &serde_json::Value) -> Result<()> {
+        let Engine::Krun(socket) = self else { bail!("no krun engine to start {name} on") };
+        anyhow::ensure!(name.starts_with(&container_prefix(&dev_node(project)?)), "{name} is no container of the node on {}", project.display());
+        let (status, body) = engine_call_with(socket, "POST", &format!("/v1/containers/{name}/start?wait=ready"), &serde_json::to_vec(launch)?)?;
+        anyhow::ensure!((200..300).contains(&status), "the krun engine's start of {name}: {status} {}", String::from_utf8_lossy(&body));
+        Ok(())
+    }
+
+    /// Destroys celld's image builder on the krun engine when the celld
+    /// that started it is gone (`orphan_builder`), and answers how many (0
+    /// or 1): a run killed while its node built images left it holding the
+    /// engine's memory. It touches nothing else.
+    pub fn remove_orphan_builder(&self) -> Result<u32> {
+        let Engine::Krun(socket) = self else { return Ok(0) };
+        let mut removed = 0;
         // On the builder's lock: a session holding it runs, and reaps a
         // builder left before it itself; one that starts after this waits.
         if let Some(_turn) = builder_turn(socket)? {
@@ -293,11 +331,16 @@ const ENGINE_ANSWER_BYTES_MAX: u64 = 1 << 20;
 /// One call to the krun engine's API on its unix socket (a body-less
 /// request; a POST sends `{}`), within 30 s: its status and body.
 fn engine_call(socket: &Path, method: &str, path: &str) -> Result<(u16, Vec<u8>)> {
+    engine_call_with(socket, method, path, if method == "POST" { b"{}" } else { b"" })
+}
+
+/// One call to the krun engine's API on its unix socket with `body` (JSON),
+/// within 30 s: its status and body.
+fn engine_call_with(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
     use std::io::{Read as _, Write as _};
     let mut c = std::os::unix::net::UnixStream::connect(socket).with_context(|| format!("connect {}", socket.display()))?;
     c.set_read_timeout(Some(Duration::from_secs(30)))?;
     c.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let body: &[u8] = if method == "POST" { b"{}" } else { b"" };
     write!(c, "{method} {path} HTTP/1.1\r\nhost: engine\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len())?;
     c.write_all(body)?;
     let mut answer = vec![];
@@ -337,6 +380,11 @@ pub struct CelldTools {
     pub celld: PathBuf,
     pub esbuild: PathBuf,
     pub engine: Engine,
+    /// celld's own settings beside the ones `start` sets, each a variable
+    /// and its value: none for dev and the e2e (their fakes are on
+    /// loopback, so their egress stays open); a self-hosted box's
+    /// public-only egress and the services it opens (crates/box).
+    pub settings: Vec<(String, String)>,
 }
 
 impl CelldTools {
@@ -349,15 +397,22 @@ impl CelldTools {
         if !celld.is_file() {
             bail!("no celld at {} (CELLD_BIN)", celld.display());
         }
-        let esbuild = match std::env::var_os("CELLD_ESBUILD") {
-            Some(e) => PathBuf::from(e),
-            None => worker_build_esbuild()?,
-        };
-        if !esbuild.is_file() {
-            bail!("no esbuild at {} (CELLD_ESBUILD)", esbuild.display());
-        }
-        Ok(CelldTools { celld, esbuild, engine })
+        Ok(CelldTools { celld, esbuild: esbuild()?, engine, settings: vec![] })
     }
+}
+
+/// The esbuild celld bundles the cell's entry with: `CELLD_ESBUILD`, else
+/// the newest in worker-build's cache. A box's release carries the one its
+/// pack found here (xtask/src/box_pack.rs).
+pub fn esbuild() -> Result<PathBuf> {
+    let esbuild = match std::env::var_os("CELLD_ESBUILD") {
+        Some(e) => PathBuf::from(e),
+        None => worker_build_esbuild()?,
+    };
+    if !esbuild.is_file() {
+        bail!("no esbuild at {} (CELLD_ESBUILD)", esbuild.display());
+    }
+    Ok(esbuild)
 }
 
 /// The newest esbuild in worker-build's cache (`~/.cache/worker-build`),
@@ -389,6 +444,23 @@ const FACET_MAX_BYTES: u64 = 20 << 20;
 const CELL_REQUESTS_MAX: usize = 512;
 const _: () = assert!(CELL_REQUESTS_MAX as u64 >= 2 * fragment_proto::limits::TRIGGERED_RUNS_PER_HOUR, "an object holds its triggered runs and as many clients");
 
+/// `cmd`'s process takes SIGINT's default disposition, not one inherited.
+fn default_interrupt(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: signal() is async-signal-safe, the one call between fork and exec
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// How often a node that is not ready yet says it is still starting.
+const STARTING_SAID_EVERY: Duration = Duration::from_secs(60);
+
 /// What `celld dev` says once it serves (`  ready  http://127.0.0.1:<port>`,
 /// with NO_COLOR).
 fn ready_line(port: u16) -> String {
@@ -401,7 +473,17 @@ fn ready_line(port: u16) -> String {
 /// it says so. It stops on SIGINT, as Ctrl-C stops it; `Node`'s stop and
 /// crash serve it as they serve wrangler's.
 pub fn start(tools: &CelldTools, opts: &NodeOptions) -> Result<(Node, Duration)> {
-    let (config, beside) = celld_config(&opts.project)?;
+    start_within(tools, opts, READY_TIMEOUT, &mut || Ok(()))
+}
+
+/// `start`, ready within `ready_within`, while `beside` holds: a
+/// self-hosted box's first start pulls its computer image (crates/box),
+/// which a slow line takes past `READY_TIMEOUT` for, and what the box runs
+/// beside its node (OpenBao) must not end unseen meanwhile. `beside` is
+/// asked at each look at the node; its error ends the start at once, the
+/// node stopped.
+pub fn start_within(tools: &CelldTools, opts: &NodeOptions, ready_within: Duration, beside: &mut dyn FnMut() -> Result<()>) -> Result<(Node, Duration)> {
+    let (config, workers) = celld_config(&opts.project)?;
     let secrets = secrets_file(&opts.project);
     anyhow::ensure!(secrets.is_file(), "no secrets file for the celld node at {} (Fleet::configure writes it, with Secrets::Vars or Secrets::OpenBao)", secrets.display());
     let port = opts.port();
@@ -416,7 +498,7 @@ pub fn start(tools: &CelldTools, opts: &NodeOptions) -> Result<(Node, Duration)>
     let path = std::env::join_paths(std::iter::once(esbuild_dir.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())))?;
     let mut cmd = Command::new(&tools.celld);
     cmd.arg("dev").arg(&config);
-    for worker in &beside {
+    for worker in &workers {
         cmd.arg("--with").arg(worker);
     }
     cmd.args(["--host", "127.0.0.1", "--port", &runtime.to_string(), "--logs", "--no-watch"]);
@@ -430,25 +512,42 @@ pub fn start(tools: &CelldTools, opts: &NodeOptions) -> Result<(Node, Duration)>
         // engine (seam 2): with none, its deploy builds no image
         .env("CELLD_SECRETS_FILE", &secrets)
         .env(Engine::VAR, tools.engine.value())
+        .envs(tools.settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .env("NO_COLOR", "1");
     cmd.current_dir(&opts.project);
     // its state is the run's, in RAM for the e2e (`shm`): gone with it
     crate::dies_with_this_process(&mut cmd);
+    // Ctrl-C stops it, as its own handler stops it, even when this process
+    // ignores Ctrl-C to outlive it (`signals::outlive_interrupt`, which a
+    // self-hosted box calls before its node starts: crates/box)
+    default_interrupt(&mut cmd);
     let t0 = Instant::now();
     let child = spawn_node(cmd, opts, out, heard.clone())?;
     let mut node = Node { child, own_group: opts.own_group, what: "celld dev", base: format!("http://127.0.0.1:{port}"), port, log: log.clone(), reaped: false, _front: front };
     let ready = ready_line(runtime);
+    // a minute's line while it starts: a first start builds the computer
+    // images in the engine, minutes of a log that says nothing otherwise
+    let mut said = Duration::ZERO;
     loop {
         let text = fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         if text.contains(&ready) {
             break;
         }
+        if t0.elapsed() >= said + STARTING_SAID_EVERY {
+            said += STARTING_SAID_EVERY;
+            println!("celld dev: still starting after {} min (a first start builds the computer images in the engine; its log: {})", said.as_secs() / 60, log.display());
+        }
         if crate::exited_unreaped(node.child.id(), false)? {
+            crate::signals::wait_if_terminating();
             let status = node.reap()?;
             bail!("celld dev exited ({status}) before it was ready:\n{text}");
         }
-        if t0.elapsed() > READY_TIMEOUT {
-            bail!("celld dev on :{runtime} was not ready after {READY_TIMEOUT:?}:\n{text}");
+        if let Err(e) = beside() {
+            crate::signals::wait_if_terminating();
+            return Err(e);
+        }
+        if t0.elapsed() > ready_within {
+            bail!("celld dev on :{runtime} was not ready after {ready_within:?}:\n{text}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -523,13 +622,18 @@ mod tests {
     }
 
     /// Goal: a self-hosted stack's connectors are the default's but
-    /// Telegram, and the cell takes them as it takes a deployment's.
+    /// Telegram and Slack, and with a public inbox, Slack as well; the cell
+    /// takes them as it takes a deployment's.
     #[test]
-    fn a_self_hosted_stack_links_no_telegram() {
-        let policy = fragment_core::connectors::Policy::parse(&connectors()).unwrap();
-        let ids: Vec<&str> = policy.entries().iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["simplex"]);
-        assert_eq!(policy.entries()[0], fragment_core::connectors::Policy::default().entries()[0], "SimpleX as the default names it");
+    fn a_self_hosted_stack_links_slack_only_with_its_public_inbox() {
+        let ids = |public_inbox| -> Vec<String> { fragment_core::connectors::Policy::parse(&connectors(public_inbox)).unwrap().entries().iter().map(|c| c.id.clone()).collect() };
+        assert_eq!(ids(false), ["simplex"]);
+        assert_eq!(ids(true), ["simplex", "slack"]);
+        let policy = fragment_core::connectors::Policy::parse(&connectors(true)).unwrap();
+        let default = fragment_core::connectors::Policy::default();
+        assert_eq!(policy.entries()[0], default.entries()[0], "SimpleX as the default names it");
+        assert_eq!(policy.entries()[1], default.entries()[2], "Slack as the default names it");
+        assert!(policy.authorize("npub1owner", "agent--k3x9", "telegram", fragment_core::connectors::Action::Link).is_err(), "never Telegram");
     }
 
     /// Goal: celld runs the local configs a wrangler node runs, its secrets
@@ -643,6 +747,47 @@ mod tests {
             assert_eq!(bound, classes, "every one of the cell's classes");
             assert!(a["durable_objects"]["bindings"].as_array().unwrap().iter().all(|b| b["script_name"] == v["name"]), "each by the cell's script: {a}");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Goal: a start ends as soon as what runs beside the node ends (a
+    /// self-hosted box's OpenBao), not at its readiness bound, and the
+    /// node it started is stopped. Method: a celld that never says it is
+    /// ready, a bound of an hour, and a `beside` that fails on its third
+    /// look once the node runs. Valid: the start fails within seconds with
+    /// `beside`'s error, and the node's process is gone.
+    #[test]
+    fn a_start_ends_when_what_runs_beside_it_ends() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("celld-beside-{}", crate::random_hex(6)));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let pid_file = dir.join("node.pid");
+        let celld = dir.join("bin/celld");
+        fs::write(&celld, format!("#!/bin/sh\necho $$ > {}\nexec sleep 3600\n", pid_file.display())).unwrap();
+        fs::set_permissions(&celld, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("bin/esbuild"), "").unwrap();
+        for config in [crate::local_config(&dir), crate::admin_local_config(&dir), crate::cleaner_local_config(&dir)] {
+            fs::write(config, "{}").unwrap();
+        }
+        write_secrets_file(&dir, &serde_json::json!({ "backend": "vars", "values": {} })).unwrap();
+        let tools = CelldTools { celld, esbuild: dir.join("bin/esbuild"), engine: Engine::None, settings: vec![] };
+        let opts = NodeOptions { project: dir.clone(), listener: crate::hold_port(0).unwrap(), log_dir: dir.join("logs"), own_group: false };
+        let mut looks = 0;
+        let t0 = Instant::now();
+        let mut beside = || {
+            if pid_file.exists() {
+                looks += 1;
+            }
+            anyhow::ensure!(looks < 3, "OpenBao exited");
+            Ok(())
+        };
+        let Err(e) = start_within(&tools, &opts, Duration::from_secs(3600), &mut beside) else { panic!("a celld that never says so was taken as ready") };
+        assert!(t0.elapsed() < Duration::from_secs(10), "ended at once, not at its bound: {:?}", t0.elapsed());
+        assert_eq!(e.to_string(), "OpenBao exited");
+        let pid: libc::pid_t = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        // SAFETY: signal 0 only asks whether the process is there
+        let there = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!there, "the node it started is stopped");
         fs::remove_dir_all(&dir).unwrap();
     }
 

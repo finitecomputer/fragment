@@ -85,7 +85,7 @@ fn ledger_fail(e: LedgerError) -> StepFail {
 }
 
 fn retry(e: CellError) -> StepFail {
-    StepFail::Retry(e.message)
+    StepFail::Retry(e.public_message())
 }
 
 /// A paid step's place on its payer's ledger.
@@ -200,7 +200,7 @@ impl FragmentCell {
         // the outbox goes at the alarm's next pass
         if charged {
             if let Err(e) = self.schedule().await {
-                console_error!("{}", json!({ "event": "meter.arm-failed", "message": e.message }));
+                console_error!("{}", json!({ "event": "meter.arm-failed", "error": e.code }));
             }
         }
         Ok(())

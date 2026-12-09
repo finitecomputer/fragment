@@ -57,6 +57,9 @@ ws.addEventListener("message",keep);ws.addEventListener("close",drop);window.__f
       </div>
       <div class="helpers" id="helpers" hidden></div>
       <div class="here" id="here" hidden></div>
+      <!-- the room the shell's card keeps above the composer (a Vault
+           ask's, FIN-1056): drawn by the shell over this frame, never in it -->
+      <div class="dock-room" id="dock" aria-hidden="true"></div>
       <form class="composer" id="say">
         <div class="mentions" id="mentions" role="listbox" aria-label="Agents" hidden></div>
         <div class="mentions commands" id="commands" role="listbox" aria-label="Commands" hidden></div>

@@ -211,7 +211,8 @@ pub fn shell_platform(s: &mut Suite, api: &Api) -> Result<()> {
             && row(crate::SWAP_ROUTER)["state"] == "not_set"
             && row(crate::SWAP_ROUTER)["signIn"]["manage"].is_string()
             && row(crate::SWAP_ROUTER)["models"].as_array().is_some_and(|m| !m.is_empty())
-            && rows.len() == crate::SWAP_KEYS.len() + 7,
+            && row(crate::SLACK_SHAPED)["kind"] == "connection"
+            && rows.len() == crate::SWAP_KEYS.len() + 8,
         &r,
     );
     let r = shell(api, &session, "POST", "/api/connections/perplexity/authorize", Some(&json!({})), &[])?;
@@ -1645,7 +1646,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && shown["line"] == true
             && shown["folded"] == true
             && shown["install"].as_str().is_some_and(|i| {
-                i.contains("releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz") && i.contains(&format!("fragment login --host {}", api.base))
+                i.contains(&format!("curl -fsSL {}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin", api.base)) && i.contains(&format!("fragment login --host {}", api.base))
             }),
         &shown,
     );
@@ -1705,9 +1706,11 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     add_skills_ui(s, api, &mut b, &page, &session)?;
     skills_ui(s, api, &mut b, &page, &session)?;
     connections_ui(s, api, &mut b, &page, &session, &email, &chat)?;
+    secrets_ui(s, api, &mut b, &page, &session)?;
     settings_race_ui(s, api, &mut b, &page, &session)?;
     settings_read_again_ui(s, &mut b, &page)?;
     notice_ui(s, &mut b, &page, &chat, &shots)?;
+    vault_dock_ui(s, api, &mut b, &page, &session, &chat, &shots)?;
     reasoning_ui(s, api, &mut b, &page, &session, &shots)?;
     home_ui(s, api, &mut b, &page, &me, &shots)?;
     one_route_ui(s, api, &mut b, &session)?;
@@ -1816,6 +1819,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // and a third agent, which none of the checks above counts
     add_agent_ui(s, api, &mut b, &page, &session, &shots)?;
     screens_row_ui(s, &mut b, &page, &shots)?;
+    diagnose_ui(s, api, &mut b, &page, &session, &shots)?;
     remove_agent_ui(s, api, &mut b, &page, &session, &shots)?;
     b.close(page)?;
     first_chat_release_ui(s, api, &mut b)?;
@@ -2449,7 +2453,7 @@ fn older_release_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str) ->
     let page = b.open_with_script(
         &format!("{}/", api.base),
         r#"{ const fetch = window.fetch.bind(window);
-             window.fetch = (url, options) => String(url).endsWith('/api/notices')
+             window.fetch = (url, options) => String(url).includes('/api/notices')
                ? Promise.resolve(new Response(JSON.stringify({ error: 'not_found', message: 'no route GET /api/notices' }), { status: 404, headers: { 'content-type': 'application/json' } }))
                : fetch(url, options); }"#,
     )?;
@@ -3777,6 +3781,34 @@ fn storage_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &
         made && posted.iter().all(|st| *st == 200) && read && sized.status == 200 && desk && phone && fits["right"] == true && fits["wide"] == true && room_said,
         json!({ "said": said, "posted": posted, "sizes": sizes, "fits": fits, "room": room, "left": left }),
     );
+    // what it keeps in the bucket (its daily count, FIN-783): its Storage's
+    // line, as its owner sees it, at 1280 and 390 px, light and dark; then
+    // less again. No notice, however much (Paul, 2026-12-02)
+    let kept_set = super::computers::lever_with(api, &id, json!({ "op": "stored-disk", "data": 45_200_000_000u64 }))?;
+    let kept_text = view()["kept"]["text"].as_str().unwrap_or("").to_string();
+    let kept_line = format!("{block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_text}")));
+    let mut kept_shown = vec![];
+    for (w, h, mobile) in [(1280, 900, false), (390, 844, true)] {
+        b.viewport(page, w, h, mobile)?;
+        b.reload(page)?;
+        kept_shown.push(b.until(page, &kept_line, wait));
+        for scheme in ["dark", "light"] {
+            b.color_scheme(page, scheme)?;
+            b.eval(page, &format!("({block}?.querySelector('.storage-kept')?.scrollIntoView({{ block: 'center' }}), true)"))?;
+            let _ = b.screenshot(page, &shots.join(format!("computer-storage-kept-{w}-{scheme}.png")));
+        }
+    }
+    let kept_reset = super::computers::lever_with(api, &id, json!({ "op": "stored-disk", "data": 0 }))?;
+    // keeping less: its line as its view says it now ("nothing yet" when
+    // nothing is kept)
+    let kept_after = view()["kept"]["text"].as_str().unwrap_or("").to_string();
+    b.reload(page)?;
+    let quiet = b.until(page, &format!("{block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_after}"))), wait);
+    s.ok(
+        "Storage says what its computer keeps in the bucket and a month of it, on a desktop and a phone, light and dark; keeping less, it says so",
+        kept_set.status == 200 && kept_text.ends_with(" a month") && kept_shown.iter().all(|k| *k) && kept_reset.status == 200 && quiet,
+        json!({ "kept": kept_text, "shown": kept_shown, "reset": kept_reset.status, "after": kept_after, "quiet": quiet }),
+    );
     // no room left (free below a restore's floor): Full, in red; room again after
     let full = super::computers::lever_with(api, &id, json!({ "op": "disk", "total": 20_000_002_048u64, "free": 200_000_000u64 }))?;
     b.reload(page)?;
@@ -4613,6 +4645,103 @@ fn stale_read_after_a_press_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: 
 }
 
 /// The Connections page in settings (decisions 22, 37 and 44): every
+/// Settings → Secrets: add a Vault secret via masked input, edit its hosts
+/// without changing its value, replace its value, and remove it via two-step
+/// confirmation — never exposing any secret value in the page or API.
+fn secrets_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let ready = b.until(page, "!!document.querySelector('#settings-secrets [data-action=add-secret]')", wait);
+    // Add a new secret through the modal form
+    b.click(page, "#settings-secrets [data-action=add-secret]")?;
+    let opened = b.until(page, "!!document.querySelector('#settings-secrets dialog[data-add-secret][open]')", wait);
+    b.eval(
+        page,
+        r#"(() => {
+            const d = document.querySelector('#settings-secrets dialog[data-add-secret][open]');
+            d.querySelector('[data-field=name]').value = 'e2e-ui-secret';
+            d.querySelector('[data-field=value]').value = 'tok_ui_secret_111';
+            d.querySelector('[data-field=hosts]').value = 'api.ui.test';
+            d.querySelector('form').requestSubmit();
+            return true;
+        })()"#,
+    )?;
+    let card_shown = b.until(page, "!!document.querySelector('#settings-secrets [data-secret=\"e2e-ui-secret\"]')", wait);
+    let leaked_add = b.eval(page, "document.getElementById('settings-secrets').innerText.includes('tok_ui_secret_111')")?;
+    let after_add = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let added = after_add.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == "e2e-ui-secret").cloned()).unwrap_or_default();
+    let set_at_1 = added["setAt"].as_i64();
+    s.ok(
+        "Settings → Secrets adds a Vault secret via masked input and shows its card without ever showing its value",
+        ready && opened && card_shown && leaked_add == false && added["hosts"] == json!(["api.ui.test"]) && !after_add.text.contains("tok_ui_secret_111"),
+        json!({ "ready": ready, "opened": opened, "card": card_shown, "leaked": leaked_add, "added": added }),
+    );
+
+    // Open its detail sheet, widen hosts (keeping sealed value), and replace its value
+    sheet_of(b, page, "#settings-secrets [data-secret=\"e2e-ui-secret\"]")?;
+    b.eval(
+        page,
+        r#"(() => {
+            const d = document.querySelector('#settings-secrets dialog[data-secret-sheet="e2e-ui-secret"][open]');
+            d.querySelector('.secret-hosts-form input').value = 'api.ui.test, uploads.ui.test';
+            d.querySelector('.secret-hosts-form').requestSubmit();
+            return true;
+        })()"#,
+    )?;
+    let hosts_updated = b.until(
+        page,
+        "document.querySelector('#settings-secrets [data-secret=\"e2e-ui-secret\"] .provider-sub')?.textContent?.includes('uploads.ui.test') ?? false",
+        wait,
+    );
+    let after_hosts = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let kept = after_hosts.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == "e2e-ui-secret").cloned()).unwrap_or_default();
+
+    // Wait for detail sheet to re-open after reload, then replace value
+    let sheet_back = b.until(page, "!!document.querySelector('#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open]')", wait);
+    b.eval(
+        page,
+        r#"(() => {
+            const d = document.querySelector('#settings-secrets dialog[data-secret-sheet="e2e-ui-secret"][open]');
+            d.querySelector('.secret-replace-form input').value = 'tok_ui_secret_222';
+            d.querySelector('.secret-replace-form').requestSubmit();
+            return true;
+        })()"#,
+    )?;
+    let replaced_ok = b.until(
+        page,
+        "document.querySelector('#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"] .secret-replace-form input')?.value === ''",
+        wait,
+    );
+    let sheet_again = b.until(page, "!!document.querySelector('#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open]')", wait);
+    let after_replace = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let rotated = after_replace.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == "e2e-ui-secret").cloned()).unwrap_or_default();
+    let leaked_rot = b.eval(page, "document.getElementById('settings-secrets').innerText.includes('tok_ui_secret_222')")?;
+    s.ok(
+        "Settings → Secrets edits allowed hosts without changing the value, and replaces a value through a masked input that clears",
+        hosts_updated
+            && kept["hosts"] == json!(["api.ui.test", "uploads.ui.test"])
+            && kept["setAt"].as_i64() == set_at_1
+            && sheet_back
+            && replaced_ok
+            && sheet_again
+            && rotated["setAt"].as_i64().zip(set_at_1).is_some_and(|(a, b)| a >= b)
+            && leaked_rot == false,
+        json!({ "hosts": hosts_updated, "kept": kept, "rotated": rotated, "sheetBack": sheet_back, "sheetAgain": sheet_again }),
+    );
+
+    // Two-step remove
+    b.click(page, "#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open] [data-action=remove-secret]")?;
+    let confirm_shown = b.until(page, "!!document.querySelector('#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open] [data-action=confirm-remove-secret]')", wait);
+    b.click(page, "#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open] [data-action=confirm-remove-secret]")?;
+    let removed = b.until(page, "!document.querySelector('#settings-secrets [data-secret=\"e2e-ui-secret\"]')", wait);
+    let after_rm = shell(api, session, "GET", "/api/vault", None, &[])?;
+    s.ok(
+        "Settings → Secrets removes a secret after two-step confirmation",
+        confirm_shown && removed && !after_rm.text.contains("e2e-ui-secret"),
+        json!({ "confirm": confirm_shown, "removed": removed, "vault": after_rm.body }),
+    );
+    Ok(())
+}
+
 /// provider the deployment offers, one row each, with its kind, the
 /// person's state there, which agents may use it (and a press that narrows
 /// one), and this month's calls by agent with an operator key's cost. The
@@ -4653,7 +4782,7 @@ fn connections_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
             .filter(|r| r["principal"] == lead_id.as_str() && r["body"]["text"].as_str().is_some_and(|t| t.starts_with("fetched")))
             .count()
     };
-    let calls = [format!("fetch http://{}/gmail/v1/users/me/profile with ${}", crate::SWAP_CONNECTION_HOST, crate::SWAP_CONNECTION_ENV), "fetch http://api.perplexity.ai/search with $PERPLEXITY_API_KEY".to_string()];
+    let calls = [format!("fetch https://{}/gmail/v1/users/me/profile with ${}", crate::SWAP_CONNECTION_HOST, crate::SWAP_CONNECTION_ENV), "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY".to_string()];
     for (n, text) in calls.iter().enumerate() {
         shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": format!("conn-{n}"), "body": { "text": text } })), &[])?;
         s.eventually(std::time::Duration::from_secs(60), || replies() > n);
@@ -4666,7 +4795,7 @@ fn connections_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     // each row: its provider, kind, state, agents allowed, and uses
     let rows = "[...document.querySelectorAll('#settings-connections [data-provider]')].map((r) => [r.dataset.provider, r.dataset.kind, r.dataset.state, \
                 r.querySelectorAll('[data-agent][aria-pressed=true]').length, [...r.querySelectorAll('[data-use]')].map((u) => [u.dataset.use, Number(u.dataset.calls), Number(u.dataset.micros)])])";
-    let shown = b.until(page, &format!("document.querySelectorAll('#settings-connections [data-provider]').length === {} && !!document.querySelector('{} [data-use]')", crate::SWAP_KEYS.len() + 7, row("perplexity")), wait);
+    let shown = b.until(page, &format!("document.querySelectorAll('#settings-connections [data-provider]').length === {} && !!document.querySelector('{} [data-use]')", crate::SWAP_KEYS.len() + 8, row("perplexity")), wait);
     let got = b.eval(page, rows)?;
     let of = |p: &str| got.as_array().and_then(|l| l.iter().find(|r| r[0] == p)).cloned().unwrap_or(Value::Null);
     let perplexity_charge = 7_500; // $0.005 a call at list, and the margin
@@ -4735,7 +4864,7 @@ fn connections_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     let narrowed = b.until(page, &format!("document.querySelector('{} [data-agent={lead:?}]')?.getAttribute('aria-pressed') === 'false'", row("perplexity")), wait);
     let view = shell(api, session, "GET", &format!("/api/computers/{id}"), None, &[])?;
     let list = view.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == lead.as_str())).map(|a| a["connections"].clone()).unwrap_or(Value::Null);
-    let others: Vec<&str> = std::iter::once(crate::SWAP_CONNECTION).chain(crate::SWAP_KEYS.iter().map(|(k, _, _)| *k).filter(|k| *k != "perplexity")).chain([crate::SWAP_OWN, crate::SWAP_ROUTER, "e2e-oauth", crate::SEVERAL, crate::ORG_CONNECTION, crate::BASIC_CONNECTION]).collect();
+    let others: Vec<&str> = std::iter::once(crate::SWAP_CONNECTION).chain(crate::SWAP_KEYS.iter().map(|(k, _, _)| *k).filter(|k| *k != "perplexity")).chain([crate::SWAP_OWN, crate::SWAP_ROUTER, "e2e-oauth", crate::SEVERAL, crate::ORG_CONNECTION, crate::BASIC_CONNECTION, crate::SLACK_SHAPED]).collect();
     s.ok(
         "pressing an agent takes that provider from it (a narrowing of the rest), and the page says so",
         narrowed && list.as_array().is_some_and(|l| l.len() == others.len() && others.iter().all(|p| l.iter().any(|x| x == p))),
@@ -4845,6 +4974,12 @@ fn access_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let wait = std::time::Duration::from_secs(30);
     let row = format!("#settings-connections [data-provider={provider:?}]");
     let said = b.eval(page, &format!("[document.querySelector('{row} .provider-access')?.textContent ?? null, document.querySelector('{row} [data-action=allow-changes]')?.textContent ?? null, document.querySelector('{row} .provider-access-how')?.textContent ?? null]"))?;
+    // a provider whose app an admin installs first (its row's `install`):
+    // its install page, beside a connect alone, each as [its row, its words
+    // are "Install in <its name>", where it goes, opened apart]
+    const INSTALLS: &str = "[...document.querySelectorAll('#settings-connections [data-action=install]')].map((a) => { const r = a.closest('[data-provider]'); \
+         return [r.dataset.provider, a.textContent === `Install in ${r.querySelector('.provider-name').textContent}`, a.getAttribute('href'), a.target, a.rel]; })";
+    let installs_connected = b.eval(page, INSTALLS)?;
     sheet_of(b, page, &row)?;
     let (came_back, connected) = connected_in_window(s, b, page, &format!("{row} [data-action=allow-changes]"), provider)?;
     b.reload(page)?;
@@ -4866,6 +5001,40 @@ fn access_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         offered && buttons == json!([["read", "Connect read only"], ["write", "Connect read and write"]]),
         &buttons,
     );
+    let installs = b.eval(page, INSTALLS)?;
+    let page_at = format!("{}{}?response_type=install&client_id=mock-connection-client", s.workos.url, fragment_fakes::workos::INSTALL_PATH);
+    s.ok(
+        "a connection whose row names an install page links to it beside its connect, in a window of its own, with the client's id; connected, it shows none, and no other row shows one",
+        installs_connected == json!([]) && installs == json!([[provider, true, page_at, "_blank", "noopener"]]),
+        json!({ "connected": installs_connected, "notConnected": installs }),
+    );
+    // its sheet, the install page beside its connects, at 1280 and 390 px
+    sheet_of(b, page, &row)?;
+    let _ = b.screenshot(page, &s.scratch.join("shell-ui/desktop-connection-install.png"));
+    close_sheets(b, page)?;
+    b.viewport(page, 390, 844, true)?;
+    b.eval(page, &format!("(document.querySelector('{row}').scrollIntoView(), true)"))?;
+    sheet_of(b, page, &row)?;
+    let _ = b.screenshot(page, &s.scratch.join("shell-ui/phone-390-connection-install.png"));
+    close_sheets(b, page)?;
+    b.viewport(page, 1280, 800, false)?;
+    // a read-only-only connection: one Connect button (read), and connected it says Read only with no Allow changes
+    let ro = format!("#settings-connections [data-provider={:?}]", crate::SLACK_SHAPED);
+    let ro_buttons = b.eval(page, &format!("[...document.querySelectorAll('{ro} [data-action=connect]')].map((b) => [b.dataset.access, b.textContent])"))?;
+    sheet_of(b, page, &ro)?;
+    let (ro_back, ro_connected) = connected_in_window(s, b, page, &format!("{ro} [data-action=connect]"), crate::SLACK_SHAPED)?;
+    b.reload(page)?;
+    let ro_done = b.until(page, &format!("document.querySelector('{ro}')?.dataset.state === 'connected'"), wait);
+    let ro_said = b.eval(page, &format!("[document.querySelector('{ro} .provider-access')?.textContent ?? null, document.querySelector('{ro} [data-action=allow-changes]')?.textContent ?? null, document.querySelector('{ro} .provider-access-how')?.textContent ?? null]"))?;
+    s.ok(
+        "a read-only connection offers one Connect button (read), and connected says Read only with no Allow changes",
+        ro_buttons == json!([["read", "Connect"]]) && ro_back && ro_connected && ro_done && ro_said == json!(["Read only", null, null]),
+        json!({ "buttons": ro_buttons, "cameBack": ro_back, "connected": ro_connected, "done": ro_done, "said": ro_said }),
+    );
+    let off = shell(api, session, "DELETE", &format!("/api/connections/{}", crate::SLACK_SHAPED), None, &[])?;
+    anyhow::ensure!(off.status == 200, "disconnect {} after its checks: {off}", crate::SLACK_SHAPED);
+    b.reload(page)?;
+    anyhow::ensure!(b.until(page, &format!("document.querySelector('{ro}')?.dataset.state === 'not_connected'"), wait), "disconnected read-only row");
     Ok(())
 }
 
@@ -4933,10 +5102,87 @@ fn several_accounts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, s
     let choice = b.eval(page, &format!("((p) => [p?.getAttribute('aria-label') ?? null, p?.value ?? null, [...(p?.options ?? [])].map((o) => o.value)])(document.querySelector('{pick}'))"))?;
     s.ok(
         "Add another goes through the provider's page and adds an account; with two, each agent allowed is asked which it uses, Default (the oldest connected) chosen and first, then each account",
-        came_back && connected && two && held.len() == 2 && choice[0].as_str().is_some_and(|l| l.ends_with("'s E2e Several account")) && choice[1] == "" && choice[2] == json!(["", ids[0], ids[1]]),
+        came_back && connected && two && held.len() == 2 && choice[0].as_str().is_some_and(|l| l.ends_with("'s default E2e Several account")) && choice[1] == "" && choice[2] == json!(["", ids[0], ids[1]]),
         json!({ "choice": choice, "held": ids }),
     );
     anyhow::ensure!(ids.len() == 2, "{several} holds two accounts for the checks after: {ids:?}");
+    // FIN-184 UI checks: nicknames, Make default, per-agent account toggle chips
+    // (and allowlist-bounded default dropdown), plus 1280/390 light/dark shots.
+    sheet_of(b, page, &row)?;
+    let set_nick = |b: &mut Browser, page: &Page, id: &str, value: &str| -> Result<bool> {
+        let item = format!("{row} [data-account-id={id:?}]");
+        b.click(page, &format!("{item} [data-action=nickname]"))?;
+        anyhow::ensure!(b.until(page, &format!("!document.querySelector('{item} .provider-nickname-form')?.hidden"), wait), "nickname form opened for {id}");
+        b.eval(
+            page,
+            &format!(
+                "(() => {{ const f = document.querySelector('{item} .provider-nickname-form'); const i = f.querySelector('input'); i.value = {value:?}; f.requestSubmit(); return true; }})()"
+            ),
+        )?;
+        Ok(b.until(page, &format!("document.querySelector('{item} .provider-account-nickname')?.textContent === {value:?}"), wait))
+    };
+    let nick_0 = set_nick(b, page, &ids[0], "Work")?;
+    let nick_1 = set_nick(b, page, &ids[1], "Personal")?;
+    b.click(page, &format!("{row} [data-account-id={:?}] [data-action=set-default]", ids[1]))?;
+    let made_default = b.until(
+        page,
+        &format!("!!document.querySelector('{row} [data-account-id={:?}] [data-default=true]') && !!document.querySelector('{row} [data-account-id={:?}] [data-action=set-default]')", ids[1], ids[0]),
+        wait,
+    );
+    s.ok(
+        "an owner can nickname accounts and pick a default in Settings, and both persist across reload",
+        nick_0 && nick_1 && made_default,
+        json!({ "nick0": nick_0, "nick1": nick_1, "madeDefault": made_default }),
+    );
+    // Capture real 1280px and 390px light/dark screenshots of the multi-account sheet
+    let shots = s.scratch.join("shell-ui");
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(page, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let _ = b.screenshot(page, &shots.join(format!("multi-accounts-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    // Per-agent account toggle chips: narrow to Work only, verify accountSets & hidden single-account dropdown, then restore
+    let agent_sets = || -> Value {
+        shell(api, session, "GET", &format!("/api/computers/{computer}"), None, &[])
+            .ok()
+            .and_then(|v| v.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == lead)).map(|a| a["accountSets"][several].clone()))
+            .unwrap_or(Value::Null)
+    };
+    let chip_1 = format!("{row} button.provider-account-chip[data-agent={lead:?}][data-account-id={:?}]", ids[1]);
+    b.click(page, &chip_1)?;
+    let narrowed_ui = b.until(
+        page,
+        &format!("document.querySelector('{chip_1}')?.getAttribute('aria-pressed') === 'false'"),
+        wait,
+    );
+    let pick_hidden = b.eval(page, &format!("!document.querySelector('{pick}')"))?;
+    let last_chip_disabled = b.eval(page, &format!("!!document.querySelector('{row} button.provider-account-chip[data-agent={lead:?}][data-account-id={:?}]')?.disabled", ids[0]))?;
+    let narrowed_stored = s.eventually(wait, || agent_sets() == json!([ids[0]]));
+    let _ = b.screenshot(page, &shots.join("multi-accounts-narrowed-1280-light.png"));
+    b.click(page, &chip_1)?;
+    let restored_ui = b.until(
+        page,
+        &format!("document.querySelector('{chip_1}')?.getAttribute('aria-pressed') === 'true' && !!document.querySelector('{pick}')"),
+        wait,
+    );
+    let restored_stored = s.eventually(wait, || agent_sets().is_null());
+    s.ok(
+        "per-agent account chips narrow an agent's allowed accounts (hiding the redundant default dropdown and locking the last active chip) and clear back to all accounts when re-enabled",
+        narrowed_ui && narrowed_stored && pick_hidden == json!(true) && last_chip_disabled == json!(true) && restored_ui && restored_stored,
+        json!({ "narrowedUi": narrowed_ui, "pickHidden": pick_hidden, "lastChipDisabled": last_chip_disabled, "restoredUi": restored_ui, "sets": agent_sets() }),
+    );
+    // Reset nicknames and owner default back to ids[0] for the legacy pick checks below
+    let r0 = shell(api, session, "PUT", &format!("/api/connections/{several}/accounts/{}", ids[0]), Some(&json!({ "nickname": null, "default": true })), &[])?;
+    let r1 = shell(api, session, "PUT", &format!("/api/connections/{several}/accounts/{}", ids[1]), Some(&json!({ "nickname": null })), &[])?;
+    anyhow::ensure!(r0.status == 200 && r1.status == 200, "reset multi-account prefs: {r0}; {r1}");
+    b.reload(page)?;
+    anyhow::ensure!(b.until(page, &format!("!!document.querySelector('{pick}')"), wait), "reloaded after resetting multi-account prefs");
     b.eval(page, &format!("((p) => (p.value = {:?}, p.dispatchEvent(new Event('change')), true))(document.querySelector('{pick}'))", ids[1]))?;
     let agent_uses = || -> Value {
         shell(api, session, "GET", &format!("/api/computers/{computer}"), None, &[])
@@ -5142,6 +5388,241 @@ fn notice_ui(s: &mut Suite, b: &mut Browser, page: &Page, chat: &str, shots: &st
     );
     b.viewport(page, 1280, 800, false)?;
     notice_late_ui(s, b, page, chat)
+}
+
+/// A Vault ask from the agent of the chat open (FIN-1056), as its owner
+/// sees it: its card docked over the chat, just above where they type,
+/// never in the band, the chat keeping room for it (`dock-at`, `dock`:
+/// frame-messages.js), in dark, light and a phone's width; Save to Vault
+/// from it says "<name> saved to your Vault" a moment, then the card goes and
+/// the chat's room closes. Then one asked while settings are open: in the
+/// band there, docked once its chat is opened, folded away on Decline.
+/// Starts and ends on settings, nothing asked.
+fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, chat: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let name = "e2e-dock-github";
+    open_row(b, page, chat, wait)?;
+    let posted = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-ask", "body": { "text": format!("vault-ask-nowait {name} api.github.com Read your repos") } })), &[])?;
+    let card = format!("document.querySelector('#ask-dock:not([hidden]) .ask-card')?.innerText.includes({})", js(name));
+    let rose = b.until(page, &card, std::time::Duration::from_secs(120));
+    // where it is: over the chat's frame, its bottom just above the composer,
+    // the room under it as tall as it and its gap
+    let placed = |b: &mut Browser| -> Result<Value> {
+        let shell_side = b.eval(
+            page,
+            "(() => { const d = document.getElementById('ask-dock').getBoundingClientRect(); const f = [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.getBoundingClientRect(); \
+             return { card: { left: d.left, right: d.right, top: d.top, bottom: d.bottom, height: d.height }, frame: f && { left: f.left, right: f.right, top: f.top }, \
+             inBand: !!document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask]') }; })()",
+        )?;
+        let chat_side = b.eval_in_frame(page, chat, "(() => ({ say: document.getElementById('say').getBoundingClientRect().top, room: document.getElementById('dock').getBoundingClientRect().height }))()")?;
+        Ok(json!({ "shell": shell_side, "chat": chat_side }))
+    };
+    let fits = |v: &Value| {
+        let n = |p: &str| v.pointer(p).and_then(Value::as_f64).unwrap_or(f64::NAN);
+        let composer = n("/shell/frame/top") + n("/chat/say");
+        let gap = composer - n("/shell/card/bottom");
+        v.pointer("/shell/inBand") == Some(&Value::Bool(false))
+            && (0.0..=24.0).contains(&gap)
+            && n("/shell/card/left") >= n("/shell/frame/left") - 1.0
+            && n("/shell/card/right") <= n("/shell/frame/right") + 1.0
+            && n("/shell/card/top") >= n("/shell/frame/top")
+            && (n("/chat/room") - n("/shell/card/height")).abs() <= 16.0
+    };
+    // the room's transition runs 240 ms: a moment for it to settle
+    let mut seen = Value::Null;
+    let docked = rose && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); seen = v; ok }).unwrap_or(false));
+    // each theme drawn once its colours' transitions are done
+    let settled = "new Promise((r) => setTimeout(() => r(true), 400))";
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-light.png"));
+    s.ok(
+        "an ask from the open chat's agent docks its card over that chat, just above where they type, never in the band, and the chat keeps room for it",
+        posted.status == 200 && docked,
+        &seen,
+    );
+    b.viewport(page, 390, 844, true)?;
+    let mut phone = Value::Null;
+    let narrow = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); phone = v; ok }).unwrap_or(false));
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-390.png"));
+    s.ok("on a phone (390 px) too, above the composer and inside the chat", narrow, &phone);
+    b.viewport(page, 1280, 800, false)?;
+    // let the desktop layout and the chat's fresh `dock-at` settle after the
+    // phone viewport before clicking Save
+    let _ = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| fits(&v)).unwrap_or(false));
+    // Save from it: said a moment, then gone, the chat's room closed
+    // what the dock showed, each change, and anything the page threw: a
+    // failure says what happened between the press and the card going
+    b.eval(page, "(() => { const box = document.getElementById('ask-dock'); const seen = window.__dock = []; const t0 = performance.now(); \
+                  const note = (what) => seen.push([Math.round(performance.now() - t0), what, box.hidden, box.innerText.slice(0, 50)]); \
+                  new MutationObserver(() => note('dom')).observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class'] }); \
+                  addEventListener('error', (e) => note(`error ${e.message}`)); addEventListener('unhandledrejection', (e) => note(`rejected ${e.reason}`)); return true; })()")?;
+    let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_dock'; i.dispatchEvent(new Event('input', { bubbles: true })); return i.type === 'password'; })()")?;
+    b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Save to Vault')?.click(), true)")?;
+    let said = b.until(page, &format!("document.querySelector('#ask-dock:not([hidden]) .ask-done')?.innerText.includes({})", js(&format!("{name} saved to your Vault"))), wait);
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-saved.png"));
+    let gone = b.until(page, "document.getElementById('ask-dock').hidden", wait);
+    let closed = s.eventually(std::time::Duration::from_secs(5), || b.eval_in_frame(page, chat, "document.getElementById('dock').getBoundingClientRect().height").ok().and_then(|v| v.as_f64()) == Some(0.0));
+    let vault = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let kept = vault.text.contains(name);
+    s.ok(
+        "its field masked, Save to Vault from it says it was saved, by name, a moment, then the card goes and the chat's room closes; the secret is in their Vault",
+        typed == true && said && gone && closed && kept,
+        json!({ "typed": typed, "said": said, "gone": gone, "closed": closed, "vault": vault.body, "dock": b.eval(page, "window.__dock").unwrap_or(Value::Null) }),
+    );
+    // FIN-1144: asked to replace the secret its person keeps (the agent's
+    // call was refused), its card docks leading with the masked field and
+    // Replace; Replace swaps the value and keeps the rest, said a moment
+    let secret = |v: &crate::api::Reply| v.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == name).cloned()).unwrap_or(Value::Null);
+    let was = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-replace", "body": { "text": format!("vault-ask-nowait --replace {name} api.github.com The API refused the token you gave") } })), &[])?;
+    let led = format!(
+        "(() => {{ const c = document.querySelector('#ask-dock:not([hidden]) .ask-card'); return !!c && c.innerText.includes({}) && !!c.querySelector('.ask-field input[type=password]') && [...c.querySelectorAll('.ask-actions button')].map((b) => b.textContent).join() === 'Replace,Decline'; }})()",
+        js(&format!("asks you to replace {name}"))
+    );
+    let rose = b.until(page, &led, std::time::Duration::from_secs(120));
+    let mut seen = Value::Null;
+    let docked = rose && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); seen = v; ok }).unwrap_or(false));
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-light.png"));
+    b.viewport(page, 390, 844, true)?;
+    let mut phone = Value::Null;
+    let narrow = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); phone = v; ok }).unwrap_or(false));
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-390-light.png"));
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-390-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    // docked again at the desktop's width before it is answered there
+    let mut back = Value::Null;
+    let wide = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); back = v; ok }).unwrap_or(false));
+    b.eval(page, settled)?;
+    s.ok(
+        "asked to replace a secret its person keeps (`fragment vault ask --replace`), the agent's card docks over its chat leading with the masked field and Replace, beside Decline, on a desktop and a phone (390 px)",
+        asked.status == 200 && docked && narrow && wide,
+        json!({ "desktop": seen, "phone": phone, "back": back }),
+    );
+    // a paste with an invisible character (FIN-1144's value rule): refused
+    // under its field, in the Vault's words, what and after which, never
+    // the value; nothing replaced, the card still there
+    b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e\\u200b'; [...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Replace')?.click(); return true; })()")?;
+    let refused_line = "document.querySelector('#ask-dock:not([hidden]) .ask-failed')?.innerText ?? ''";
+    let refused = b.until(page, &format!("({refused_line}).includes('an invisible character after the 14th character')"), wait);
+    let refused_said = b.eval(page, refused_line)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-refused-light.png"));
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-refused-dark.png"));
+    b.color_scheme(page, "light")?;
+    let untouched = secret(&shell(api, session, "GET", "/api/vault", None, &[])?)["revision"] == was["revision"];
+    s.ok(
+        "a paste with an invisible character is refused under the card's field in the Vault's words, what and after which character, never the value; nothing is replaced and the card stays",
+        refused && untouched && !refused_said.as_str().unwrap_or_default().contains("github_pat") && b.eval(page, &led)? == true,
+        json!({ "said": refused_said, "untouched": untouched }),
+    );
+    // Enter in its field is Replace, its main answer; what the dock showed
+    // from here on (the Save's watcher above) said if it fails
+    b.eval(page, "(window.__dock && (window.__dock.length = 0), true)")?;
+    let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_replaced'; i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return true; })()")?;
+    let said = b.until(page, &format!("document.querySelector('#ask-dock:not([hidden]) .ask-done')?.innerText.includes({})", js(&format!("{name} replaced in your Vault"))), wait);
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-replaced.png"));
+    let gone = b.until(page, "document.getElementById('ask-dock').hidden", wait);
+    let now = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    let kept_rest = ["hosts", "place", "agents"].iter().all(|f| now[*f] == was[*f]);
+    let swapped = now["revision"] != was["revision"] && now["setAt"].as_i64() > was["setAt"].as_i64();
+    s.ok(
+        "Replace from it (Enter in its field) says it was replaced, by name, a moment, then the card goes; the secret has a new value (a new revision and setAt) and keeps its hosts, place and agents",
+        typed == true && said && gone && kept_rest && swapped,
+        json!({ "said": said, "gone": gone, "was": was, "now": now, "dock": b.eval(page, "window.__dock").unwrap_or(Value::Null) }),
+    );
+    // in the band too (settings open): the same card, and one the agent
+    // didn't ask to replace offers Replace beside Allow
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    let row = "document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask]')";
+    let answers = |labels: &str| format!("(() => {{ const r = {row}; return !!r && !!r.querySelector('input.notice-field[type=password]') && [...r.querySelectorAll('.notice-actions button')].map((b) => b.textContent).join() === {}; }})()", js(labels));
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-band-replace", "body": { "text": format!("vault-ask-nowait --replace {name} api.github.com The API refused the token you gave") } })), &[])?;
+    let banded = b.until(page, &answers("Replace,Decline"), std::time::Duration::from_secs(120));
+    let mut band_shots = vec![];
+    for (w, h, mobile, scheme) in [(1280, 800, false, "light"), (1280, 800, false, "dark"), (390, 844, true, "light"), (390, 844, true, "dark")] {
+        b.viewport(page, w, h, mobile)?;
+        b.color_scheme(page, scheme)?;
+        b.eval(page, settled)?;
+        b.eval(page, &format!("({row}?.scrollIntoView({{ block: 'center' }}), true)"))?;
+        band_shots.push(b.until(page, &answers("Replace,Decline"), wait));
+        let _ = b.screenshot(page, &shots.join(format!("vault-replace-band-{w}-{scheme}.png")));
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    let was = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    b.eval(page, &format!("(() => {{ const r = {row}; const i = r?.querySelector('input.notice-field'); if (!i) return false; i.value = 'github_pat_e2e_band'; [...r.querySelectorAll('.notice-actions button')].find((x) => x.textContent === 'Replace')?.click(); return true; }})()"))?;
+    let gone = b.until(page, &format!("!{row}"), wait);
+    let now = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    s.ok(
+        "in the band (settings open) the same card leads with the masked field and Replace, at 1280 and 390 px, light and dark; Replace there swaps the value and the card goes",
+        asked.status == 200 && banded && band_shots.iter().all(|x| *x) && gone && now["revision"] != was["revision"] && ["hosts", "place", "agents"].iter().all(|f| now[*f] == was[*f]),
+        json!({ "shots": band_shots, "gone": gone, "was": was, "now": now }),
+    );
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-band-allow", "body": { "text": format!("vault-ask-nowait {name} api.github.com Read your repos again") } })), &[])?;
+    let offered = b.until(page, &answers("Allow,Replace,Decline"), std::time::Duration::from_secs(120));
+    b.eval(page, &format!("({row}?.scrollIntoView({{ block: 'center' }}), true)"))?;
+    let _ = b.screenshot(page, &shots.join("vault-allow-or-replace-band-1280-light.png"));
+    // beside Allow, Enter in the field replaces nothing: Replace is a press of its own
+    let was = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    b.eval(page, &format!("(() => {{ const i = {row}?.querySelector('input.notice-field'); if (!i) return false; i.value = 'github_pat_e2e_enter'; i.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true }})); return true; }})()"))?;
+    b.eval(page, settled)?;
+    let stayed = b.eval(page, &answers("Allow,Replace,Decline"))? == true && secret(&shell(api, session, "GET", "/api/vault", None, &[])?)["revision"] == was["revision"];
+    b.eval(page, &format!("([...({row}?.querySelectorAll('.notice-actions button') ?? [])].find((x) => x.textContent === 'Decline')?.click(), true)"))?;
+    let declined = b.until(page, &format!("!{row}"), wait);
+    s.ok(
+        "asked by a name its person keeps with no --replace, the card offers the field and Replace beside Allow, so they can fix it even when the agent didn't ask; Enter in the field there replaces nothing; Decline takes it away",
+        asked.status == 200 && offered && stayed && declined,
+        json!({ "offered": offered, "stayed": stayed, "declined": declined }),
+    );
+    open_row(b, page, chat, wait)?;
+    shell(api, session, "DELETE", &format!("/api/vault/{name}"), None, &[])?;
+    // asked while settings are open: in the band there, with a way to its
+    // agent's chat, docked once that's taken, and a Decline folds it away
+    let later = "e2e-dock-later";
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-later", "body": { "text": format!("vault-ask-nowait {later} api.github.com Read your issues") } })), &[])?;
+    let banded = b.until(
+        page,
+        &format!("[...document.querySelectorAll('#computer-notices .computer-notice[data-kind=vault_ask]')].some((n) => n.innerText.includes({})) && document.getElementById('ask-dock').hidden", js(later)),
+        std::time::Duration::from_secs(120),
+    );
+    let way = "document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask] .notice-open-chat')";
+    let offered = b.eval(page, &format!("{way}?.innerText ?? null"))?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-band-settings.png"));
+    b.eval(page, &format!("({way}?.click(), true)"))?;
+    let landed = b.until(page, &format!("[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {} && !document.getElementById('frames').hidden", js(chat)), wait);
+    let landed_on = b.eval(page, "[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment ?? null")?;
+    let docked_card = format!("document.querySelector('#ask-dock:not([hidden]) .ask-card')?.innerText.includes({})", js(later));
+    let mut there = Value::Null;
+    let moved = b.until(page, &docked_card, wait) && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); there = v; ok }).unwrap_or(false));
+    let says = offered.as_str().is_some_and(|t| t.starts_with("Open ") && t.contains("chat"));
+    s.ok(
+        "one asked while settings were open waits in the band there, its Open chat takes the person to the agent's chat, and it docks above the composer there",
+        asked.status == 200 && banded && says && landed && moved,
+        json!({ "banded": banded, "offered": offered, "landed": landed, "landed_on": landed_on, "asked_in": chat, "docked": there }),
+    );
+    b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Decline')?.click(), true)")?;
+    let folded = b.until(page, "document.getElementById('ask-dock').hidden", wait)
+        && s.eventually(std::time::Duration::from_secs(5), || b.eval_in_frame(page, chat, "document.getElementById('dock').getBoundingClientRect().height").ok().and_then(|v| v.as_f64()) == Some(0.0));
+    let vault = shell(api, session, "GET", "/api/vault", None, &[])?;
+    s.ok("Decline from it folds the card away and closes the chat's room; nothing kept", folded && !vault.text.contains(later), json!({ "folded": folded, "vault": vault.body }));
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    Ok(())
 }
 
 /// Where a held call waits: before it is sent (the platform has not had
@@ -7741,7 +8222,8 @@ fn app_policy_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, app: &s
     let opened = b.until(&shell, &format!("!!{pane}?.querySelector('iframe') && !!{pane}.querySelector('button[aria-label=Reload]')"), wait);
     // in the same task as the press: nothing it could have waited for came
     let sent = b.eval(&shell, &format!("(() => {{ {pane}.querySelector('button[aria-label=Reload]').click(); const f = {pane}.querySelector('iframe'); return {{ src: f.hasAttribute('src'), allow: f.allow }}; }})()"))?;
-    let named = sent["src"] == true && sent["allow"] == "clipboard-write";
+    // its clipboard lent at its own origin, the page it lands on (FIN-508)
+    let named = sent["src"] == true && sent["allow"] == json!(format!("clipboard-write {}", api.site_origin(app)));
     let told = s.eventually(wait, || {
         let Ok(frame) = b.frame(app) else { return false };
         let state = b.eval(&frame, "navigator.permissions.query({ name: 'microphone' }).then((p) => p.state)");
@@ -10150,6 +10632,9 @@ fn add_agent_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
     let wait = std::time::Duration::from_secs(30);
     let agent_wait = std::time::Duration::from_secs(120);
     b.viewport(page, 1280, 900, false)?;
+    // its sidebar drawn again: the page leaves a phone's layout a moment
+    // after the viewport does, and Settings' row has no box until then
+    b.until(page, "!document.getElementById('layout').classList.contains('narrow') && document.getElementById('settings').getBoundingClientRect().width > 0", wait);
     // each agent's settings read (agent.json) held until New agent shows,
     // so the cards are drawn reading, however warm the reads
     b.eval(page, "(() => { const f = window.fetch; window.__settingsReads = []; window.fetch = (u, o) => (String(u).includes('path=agent.json') && !window.__settingsReadsGo) ? new Promise((res) => window.__settingsReads.push(() => res(f(u, o)))) : f(u, o); return true; })()")?;
@@ -10276,6 +10761,53 @@ fn screens_row_ui(s: &mut Suite, b: &mut Browser, page: &Page, shots: &std::path
         "Settings' Screens row with three agents' buttons keeps its words readable, at least 150 px wide in at most three lines, at a desktop's width and a phone's, every button inside the row and under its words",
         readable,
         json!(seen),
+    );
+    Ok(())
+}
+
+/// "Let Finite diagnose", in Settings' Agents (FIN-1108): each agent on the
+/// person's computer offers it. Valid: pressed, every agent's row says until
+/// when Finite can see how its calls go, and their computer's view says so,
+/// a day from now. Replay: Turn off ends it at once, every row and the view
+/// saying so. Shown off and on, wide and narrow, light and dark, for review.
+fn diagnose_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let rows = "[...document.querySelectorAll('#settings-page [data-diagnose]')]";
+    let says = |on: bool| {
+        let (words, button) = if on { ("startsWith('Finite can see how ')", "=== 'Turn off'") } else { ("includes('Let Finite see how its calls go for a day')", ".startsWith('Let Finite diagnose ')") };
+        format!("{rows}.length >= 2 && {rows}.every((r) => r.querySelector('span')?.textContent.{words} && !r.querySelector('button')?.hidden && r.querySelector('button').textContent{button})")
+    };
+    let until = || shell(api, session, "GET", "/api/computers", None, &[]).ok().map(|r| r.body["computers"][0]["diagnoseUntil"].clone()).unwrap_or(Value::Null);
+    let press = format!("({rows}[0]?.querySelector('button')?.click(), true)");
+    b.viewport(page, 1280, 900, false)?;
+    let off = b.until(page, &says(false), wait) && until().is_null();
+    // each row, off and on, wide and narrow, light and dark, for review
+    let shoot = |b: &mut Browser, state: &str| -> Result<()> {
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+                b.viewport(page, width, height, mobile)?;
+                b.eval(page, &format!("({rows}[0]?.scrollIntoView({{ block: 'center' }}), true)"))?;
+                let _ = b.screenshot(page, &shots.join(format!("settings-diagnose-{state}-{width}-{scheme}.png")));
+            }
+        }
+        b.color_scheme(page, "light")?;
+        b.viewport(page, 1280, 900, false)
+    };
+    shoot(b, "off")?;
+    let asked = crate::api::now_ms();
+    b.eval(page, &press)?;
+    let on = b.until(page, &says(true), wait);
+    let set = until();
+    let day = set.as_i64().is_some_and(|u| u >= asked + 24 * 3_600_000 - 5_000 && u <= crate::api::now_ms() + 24 * 3_600_000);
+    shoot(b, "on")?;
+    let shown = b.eval(page, &format!("{rows}.map((r) => r.innerText)"))?;
+    b.eval(page, &press)?;
+    let ended = b.until(page, &says(false), wait) && until().is_null();
+    s.ok(
+        "Let Finite diagnose: offered for each agent on the computer; pressed, every agent's row says until when and the computer's view says a day from now; Turn off ends it at once",
+        off && on && day && ended,
+        json!({ "off": off, "on": on, "until": set, "asked": asked, "shown": shown, "ended": ended }),
     );
     Ok(())
 }

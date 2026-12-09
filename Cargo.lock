@@ -702,12 +702,28 @@ dependencies = [
 
 [[package]]
 name = "fpac-format"
-version = "0.1.1"
-source = "git+https://github.com/finitecomputer/fpac?rev=ac0ce658b9be1ba490e10944f924ebc8a5a00b35#ac0ce658b9be1ba490e10944f924ebc8a5a00b35"
+version = "0.1.3"
+source = "git+https://github.com/finitecomputer/fpac?rev=61c454c529a4963183401384f757150b7c7b5486#61c454c529a4963183401384f757150b7c7b5486"
 dependencies = [
  "aes-gcm-siv",
  "sha2",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "fragment-box"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fragment-core",
+ "fragment-devstack",
+ "fragment-fakes",
+ "fragment-identity-door",
+ "fragment-nip98",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -776,11 +792,14 @@ name = "fragment-devstack"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "flate2",
  "fragment-core",
+ "fragment-fakes",
  "fragment-proto",
  "httparse",
  "libc",
+ "p256",
  "reqwest",
  "rusqlite",
  "serde_json",
@@ -807,6 +826,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "serde_json",
+ "sha1",
  "sha2",
  "tar",
  "tungstenite",
@@ -2375,9 +2395,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -3233,6 +3253,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
+ "fragment-box",
  "fragment-core",
  "fragment-devstack",
  "fragment-fakes",
@@ -3245,7 +3267,9 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "syn 2.0.119",
+ "tar",
 ]
 
 [[package]]

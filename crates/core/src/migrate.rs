@@ -154,6 +154,13 @@ pub const REGISTRY: Class = Class {
         step!("comp_until", "registry/0010_comp_until.sql"),
         step!("connection_signin_access", "registry/0011_connection_signin_access.sql"),
         step!("move_comps_open", "registry/0012_move_comps_open.sql"),
+        step!("wipe_revokes", "registry/0013_wipe_revokes.sql"),
+        step!("wipe_revokes_ended", "registry/0014_wipe_revokes_ended.sql"),
+        step!("connection_imports", "registry/0015_connection_imports.sql"),
+        step!("site_signins_by_fragment", "registry/0016_site_signins_by_fragment.sql"),
+        step!("site_lives", "registry/0017_site_lives.sql"),
+        step!("access_asks", "registry/0018_access_asks.sql"),
+        step!("connection_account_prefs", "registry/0019_connection_account_prefs.sql"),
     ],
     variants: &[],
     kept: &[],
@@ -161,7 +168,7 @@ pub const REGISTRY: Class = Class {
 
 pub const PRINCIPAL: Class = Class {
     name: "Principal",
-    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql")],
+    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql"), step!("notice_acks", "principal/0006_notice_acks.sql")],
     variants: &[],
     kept: &["wiped"],
 };
@@ -176,7 +183,7 @@ pub const SEARCH_INDEX: Class = Class { name: "SearchIndex", steps: &[step!("bas
 
 /// A person's Vault (FIN-466): its secrets; a wipe empties it and keeps
 /// the row that says so.
-pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vault/0001_baseline.sql"), step!("claims", "vault/0002_claims.sql"), step!("receipts", "vault/0003_receipts.sql"), step!("own_keys", "vault/0004_own_keys.sql")], variants: &[], kept: &["wiped"] };
+pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vault/0001_baseline.sql"), step!("claims", "vault/0002_claims.sql"), step!("receipts", "vault/0003_receipts.sql"), step!("own_keys", "vault/0004_own_keys.sql"), step!("spaced_values_forward_only", "vault/0005_spaced_values_forward_only.sql")], variants: &[], kept: &["wiped"] };
 
 /// Every platform class, as the lock lists them.
 /// The finite.computer move's one object (docs/migrations.md): removable

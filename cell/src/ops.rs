@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use fragment_core::permit::Action;
 use fragment_core::facet::{self, Answer, Answered, Refusal};
 use fragment_core::npub;
-use fragment_proto::{canonical_json, limits, valid_op_id, ErrorCode, OpCall, OpDecl, OpKind, Role, Via};
+use fragment_proto::{canonical_json, kept_raw, limits, valid_op_id, ErrorCode, OpCall, OpDecl, OpKind, Role, Via};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -225,22 +225,21 @@ impl FragmentCell {
     /// Test fleets only: one capability call, counted against the
     /// `facet-calls` lever's budget for the facet's current start and
     /// refused past it in the runtime's words (`facet::at_limit`), as
-    /// Cloudflare refuses a facet's subrequests past its life's limit.
-    pub(crate) fn facet_calls_lever(&self) -> CellResult<()> {
+    /// Cloudflare refuses a facet's subrequests past its life's limit: the
+    /// refusal to answer, which is the runtime's and never the platform's
+    /// own failure (the caller answers it unmarked).
+    pub(crate) fn facet_calls_lever(&self) -> CellResult<Option<CellError>> {
         if !self.cfg.test_hooks {
-            return Ok(());
+            return Ok(None);
         }
         let Some(limit) = self.meta(MetaKey::TestFacetCalls)?.and_then(|n| n.parse::<u64>().ok()) else {
-            return Ok(());
+            return Ok(None);
         };
         let start = self.app.starts();
         let (at, made) = self.facet_calls.get();
         let made = if at == start { made + 1 } else { 1 };
         self.facet_calls.set((start, made));
-        if made > limit {
-            return Err(CellError::host(format!("Too many subrequests by single Worker invocation (a test lever: {limit} capability calls a facet start)")));
-        }
-        Ok(())
+        Ok((made > limit).then(|| CellError::host(format!("Too many subrequests by single Worker invocation (a test lever: {limit} capability calls a facet start)"))))
     }
 
     /// The installed app code's identity (its stored loader id), when live has an app.
@@ -321,6 +320,10 @@ impl FragmentCell {
         if input_text.len() > limits::INPUT_MAX_BYTES {
             return Err(CellError::too_large("operation input", input_text.len(), limits::INPUT_MAX_BYTES));
         }
+        // the app is handed this text, and answers what it keeps of it as
+        // raw JSON: text serde_json will not keep so (fragment_proto::RESERVED_KEY)
+        // is refused before anything runs
+        kept_raw(&input_text).map_err(|why| CellError::invalid(format!("an operation's input: {why}")))?;
         if let Some(schema) = &inv.decl.input {
             fragment_core::schema::validate(schema, &inv.input).map_err(|e| CellError::invalid(format!("input {e}")))?;
         }
@@ -636,6 +639,22 @@ impl FragmentCell {
                 self.exec("UPDATE paid SET settled = 0 WHERE run = ?", vec![SqlStorageValue::Integer(run)])?;
                 json!({ "receipts": keys.len() })
             }
+            Some("forget-repo") => {
+                // a fragment whose facts lost its repository, as a storage
+                // fault might leave it: its files' reads fail as the
+                // platform's own (`fragment::missing`), which the app's
+                // `Files` must not hand its code word for word
+                self.del_meta(MetaKey::Repo)?;
+                json!({ "ok": true })
+            }
+            Some("host-failed") => {
+                // the platform's own failure with a diagnostic of `bytes`,
+                // past what the edge reads of a refusal (error.rs
+                // `public_answer`): it says a sentence all the same
+                let bytes = body["bytes"].as_u64().unwrap_or(0).min(1 << 20) as usize;
+                let diagnostic = format!("D1_ERROR: a test hook's failure {}", "at worker.js:1:2345 ".repeat(bytes / 20 + 1));
+                return Err(CellError::host(diagnostic));
+            }
             Some("forget-steps") => {
                 // the kept answers of every run in flight go
                 self.exec("DELETE FROM steps WHERE run IN (SELECT id FROM runs WHERE status IN ('queued', 'running'))", vec![])?;
@@ -757,6 +776,13 @@ impl FragmentCell {
                 // (fragment_core::grants::answered)
                 self.del_meta(MetaKey::Grants)?;
                 json!({ "forgot": true })
+            }
+            Some("set-grants") => {
+                // write a stored Grants value directly (e.g. to simulate retained
+                // multi-account grants after a deployment lowers `accounts_max` to 1)
+                let grants = fragment_core::grants::Grants::read(&body["grants"].to_string()).map_err(|e| CellError::invalid(format!("grants: {e}")))?;
+                self.set_meta(MetaKey::Grants, &grants.stored())?;
+                json!({ "set": true })
             }
             Some("posted-kept") => {
                 // a channel people may post to keeps fewer records, trimmed

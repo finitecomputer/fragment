@@ -593,3 +593,192 @@ test("on the platform's page one of its answers opens (the move's /move), a noti
   const elsewhere = page(t, [offer]);
   assert.equal(elsewhere.asked()?.id, "move:prj_1", "anywhere else: over the page");
 });
+
+// A Vault ask (FIN-466): its card carries a masked field, and only the
+// action that takes it (`field`) sends what it holds, as `value`.
+const ASK = "/api/vault/asks/0123456789abcdef0123456789abcdef";
+const asked = (o = {}) => ({
+  id: "vault_ask:0123456789abcdef0123456789abcdef", kind: "vault_ask", level: "info", title: "Juniper asks for github", text: "To push your shop's code",
+  field: { placeholder: "Paste it here" },
+  actions: [{ label: "Save", post: ASK, body: { held: "none" }, field: true }, { label: "Decline", post: `${ASK}/decline`, body: {} }],
+  ...o,
+});
+const fieldIn = (p) => walk(p.box).find((n) => n.tag === "input");
+
+test("a notice's field is masked, and Save sends what it holds as its value, once, and keeps no copy", async (t) => {
+  const p = page(t, [asked()]);
+  const input = fieldIn(p);
+  assert.ok(input, "its field is drawn");
+  assert.equal(input.type, "password", "masked");
+  assert.equal(input.autocomplete, "off");
+  assert.equal(input.placeholder, "Paste it here");
+  input.value = "ghp_secret123";
+  p.tap(asked().id, "Save");
+  assert.equal(p.calls.length, 1);
+  assert.deepEqual([p.calls[0].path, p.calls[0].body], [ASK, { held: "none", value: "ghp_secret123" }], "posted with held and the paste as value");
+  p.calls[0].ok({ id: "0123456789abcdef0123456789abcdef", name: "github", state: "saved", expiresAt: 1, url: "https://chat.test/vault/ask/0123456789abcdef0123456789abcdef" });
+  await settle();
+  assert.equal(input.value, "", "taken: no copy stays in the page");
+  assert.equal(p.calls[1].path, "/api/notices", "then read again");
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  assert.deepEqual(p.shown(), [], "answered, the card is gone");
+});
+
+test("an empty field posts nothing and says so; Decline sends no value", async (t) => {
+  const p = page(t, [asked()]);
+  p.tap(asked().id, "Save");
+  assert.equal(p.calls.length, 0, "nothing posted");
+  assert.ok(p.shown()[0].words.includes("Paste it first."), JSON.stringify(p.shown()));
+  fieldIn(p).value = "typed but not saved";
+  p.tap(asked().id, "Decline");
+  assert.deepEqual([p.calls[0].path, p.calls[0].body], [`${ASK}/decline`, {}], "Decline takes no field");
+});
+
+test("a Save the Vault refuses (its paste breaks a rule): the card stays, and the server's words are a failure under its field, not a line like its own", async (t) => {
+  const p = page(t, [asked({ detail: "Only api.github.com would receive it." })]);
+  fieldIn(p).value = "two words";
+  p.tap(asked().id, "Save");
+  const said = "a secret's value: 1 to 4096 printable characters, with no space";
+  p.calls[0].fail(Object.assign(new Error(said), { status: 400 }));
+  await settle();
+  p.calls[1].ok({ notices: [asked({ detail: "Only api.github.com would receive it." })] });
+  await settle();
+  const row = p.box.children[0];
+  const order = walk(row).filter((n) => n.tag === "p" || n.tag === "input");
+  const line = order.find((n) => n.textContent === said);
+  assert.ok(line, `the server's words are drawn: ${JSON.stringify(p.shown())}`);
+  assert.match(line.className, /\bnotice-failed\b/, "drawn as a failure, not as the card's own words");
+  assert.equal(order.at(-1), line, "under its field, where the person pasted: the last of its words");
+  assert.equal(order.at(-2), fieldIn(p), "its field still drawn, just above it");
+  assert.equal(fieldIn(p).value, "two words", "what they pasted kept, to correct and Save again");
+  assert.deepEqual(p.shown()[0].actions, [{ label: "Save", enabled: true }, { label: "Decline", enabled: true }], "its answers back, to try again");
+});
+
+test("a notice with no field, refused: the server's words are a failure under its words", async (t) => {
+  const q = page(t, [paused({ detail: "Your shared key's hourly cap" })]);
+  q.tap("key_paused:elevenlabs", "Allow up to $20 an hour");
+  q.calls[0].fail(Object.assign(new Error("That key isn't paused any more."), { status: 409 }));
+  await settle();
+  q.calls[1].ok({ notices: [paused({ detail: "Your shared key's hourly cap" })] });
+  await settle();
+  const words = walk(q.box.children[0]).filter((n) => n.tag === "p");
+  assert.equal(words.at(-1).textContent, "That key isn't paused any more.");
+  assert.match(words.at(-1).className, /\bnotice-failed\b/);
+});
+
+test("what the person pasted survives a redraw of the band, goes with its notice, and is discarded if the held grant changes", (t) => {
+  const p = page(t, [asked()]);
+  const input = fieldIn(p);
+  input.value = "half-pasted";
+  p.ui.renderComputer();
+  assert.equal(fieldIn(p), input, "the same input, moved into the new row");
+  assert.equal(fieldIn(p).value, "half-pasted");
+  // if the card's held grant changes, a fresh empty field replaces it
+  p.shell.notices = [asked({ actions: [{ label: "Save", post: ASK, body: { held: "rev2" }, field: true }, { label: "Decline", post: `${ASK}/decline`, body: {} }] })];
+  p.ui.renderComputer();
+  assert.notEqual(fieldIn(p), input, "new grant: new input");
+  assert.equal(fieldIn(p).value, "", "stale paste discarded");
+  // notice gone: field gone too
+  p.shell.notices = [];
+  p.ui.renderComputer();
+  p.shell.notices = [asked()];
+  p.ui.renderComputer();
+  assert.notEqual(fieldIn(p), input, "its notice gone, its field went with it");
+  assert.equal(fieldIn(p).value, "");
+});
+
+test("an Allow card for an existing secret has no field and posts allow + held revision", async (t) => {
+  const allowCard = {
+    id: "vault_ask:0123456789abcdef0123456789abcdef",
+    kind: "vault_ask",
+    level: "info",
+    title: "Bea asks to use github",
+    text: "Review PRs",
+    detail: "You already keep github for api.github.com.",
+    actions: [
+      { label: "Allow", post: ASK, body: { allow: true, held: "rev1" } },
+      { label: "Decline", post: `${ASK}/decline`, body: {} },
+    ],
+  };
+  const p = page(t, [allowCard]);
+  assert.equal(fieldIn(p), undefined, "no password field on Allow card");
+  p.tap(allowCard.id, "Allow");
+  assert.equal(p.calls.length, 1);
+  assert.deepEqual([p.calls[0].path, p.calls[0].body], [ASK, { allow: true, held: "rev1" }]);
+});
+
+test("a focused Vault ask deep link highlights and auto-focuses the card, then clears when answered or missing", async (t) => {
+  const box = new Node("div", "computer-notices");
+  const layer = topLayer();
+  const cover = layer.dialog("must-answer");
+  globalThis.document = {
+    hidden: false, addEventListener() {}, removeEventListener() {},
+    getElementById: (id) => ({ "computer-notices": box, "must-answer": cover })[id] ?? null,
+    activeElement: null,
+  };
+  const calls = [];
+  const api = (method, path, body) => new Promise((ok, fail) => calls.push({ method, path, body, ok, fail }));
+  const reads = { asked: 0, shown: 0, updating: false, listFailed: false, noticesFailed: false };
+  const shell = { notices: [asked()], reads, computer: { computer: COMPUTER, phase: "awake", generation: 3, notices: [] } };
+  let focusId = asked().id;
+  const cleared = [];
+  let ui = null;
+  const load = async () => {
+    const answer = await api("GET", "/api/notices");
+    shell.notices = answer.notices;
+    ui.renderComputer();
+  };
+  const stub = () => new Node("div");
+  ui = createComputer({
+    api, el: (tag, cls, text) => new Node(tag, cls, text), seg: (s) => s, named: (n) => n, section: stub, line: stub, actionLine: stub,
+    computer: () => shell.computer, notices: () => shell.notices, agents: () => new Map(), computerFailed: () => false, setupPending: () => true,
+    made: () => {}, computerIs: () => {}, openScreen: () => {}, markOffer: () => {}, reads: () => reads, load, openPage: () => {},
+    focusedNotice: () => focusId,
+    clearFocusedNotice: (answered) => { cleared.push(answered); focusId = null; },
+  });
+  t.after(() => ui.dispose());
+  ui.renderComputer();
+  const row = box.children[0];
+  assert.ok(row.className.includes("focused"), "deep-linked card highlighted");
+  const input = walk(row).find((n) => n.tag === "input");
+  assert.equal(globalThis.document.activeElement, input, "masked input auto-focused");
+  input.value = "ghp_deep_link";
+  walk(row).find((n) => n.tag === "button" && n.textContent === "Save").onclick();
+  calls[0].ok({ id: "0123456789abcdef0123456789abcdef", name: "github", state: "saved", expiresAt: 1, url: "https://chat.test/vault/ask/0123456789abcdef0123456789abcdef" });
+  await settle();
+  calls[1].ok({ notices: [] });
+  await settle();
+  assert.deepEqual(cleared, [true], "cleared as answered");
+
+  // Deep link to a missing/expired ask clears with answered=false
+  focusId = "vault_ask:ffffffffffffffffffffffffffffffff";
+  ui.renderComputer();
+  assert.deepEqual(cleared, [true, false], "cleared as missing");
+});
+
+test("quiet notices stay out of the top banner while banner notices keep showing", (t) => {
+  const p = page(t, [
+    { id: "update:0123456789ab", kind: "update", level: "info", title: "An update is ready for your computer", quiet: false, actions: [] },
+    { id: "announce:1", kind: "release", level: "info", title: "What's new in Finite", quiet: true, actions: [] },
+    { id: "credit_low:2026-12", kind: "credit_low", level: "warn", title: "Running low on credit", quiet: true, actions: [] },
+  ]);
+  assert.deepEqual(p.shown().map((r) => r.id), ["update:0123456789ab"], "only non-quiet notices render in the top banner");
+});
+
+test("dismissible banner notice shows Dismiss button and posts /api/notices/dismiss", async (t) => {
+  const p = page(t, [
+    { id: "announce:banner1", kind: "announcement", level: "info", title: "Scheduled maintenance", text: "Brief restart tonight.", quiet: false, dismissible: true, actions: [] },
+  ]);
+  assert.deepEqual(p.shown()[0].actions, [{ label: "Dismiss", enabled: true }], "dismissible banner row renders a Dismiss button");
+  p.tap("announce:banner1", "Dismiss");
+  assert.equal(p.calls.length, 1);
+  assert.equal(p.calls[0].method, "POST");
+  assert.equal(p.calls[0].path, "/api/notices/dismiss");
+  assert.deepEqual(p.calls[0].body, { id: "announce:banner1" });
+  p.calls[0].ok({ ok: true });
+  await settle();
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  assert.deepEqual(p.shown(), [], "banner clears once dismissed");
+});

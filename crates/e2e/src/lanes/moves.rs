@@ -754,8 +754,16 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     anyhow::ensure!(visit.status == 200 && visit.body["bound"] == 1, "its owner opens the move, and is bound: {visit}");
     let seat = || api.signed(&owner, "GET", "/api/seat", None).map(|r| r.body["seat"].clone()).unwrap_or(Value::Null);
     let comped = seat();
-    let yes = api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "answer", "old": old, "answer": "yes", "agent": identity })))?;
+    // its Yes names a chat of its owner's the agent is not in (FIN-702):
+    // kept with the move until its routine, which finds it holds no import
+    let apart = s.named(api, &owner, "apart")?;
+    let made = s.create(api, &owner, &apart)?;
+    s.commit(&made, &[("fragment.json", Some(CHAT_JSON))]);
+    let offered = || api.signed(&owner, "GET", "/api/migrations/offers", None).ok().and_then(|r| r.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == old.as_str()).cloned())).unwrap_or_default();
+    let yes = api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "answer", "old": old, "answer": "yes", "agent": identity, "chat": apart })))?;
     anyhow::ensure!(yes.status == 200, "Yes: {yes}");
+    let kept = offered();
+    s.ok("its Yes's chat is kept with the move (the offer's chat)", kept["chat"] == apart.as_str(), &kept);
     let tag = crate::Keys::generate().pubkey_hex()[..16].to_string();
     let (token, key) = (format!("123456:tg-sentinel-{tag}"), format!("sk-or-v1-sentinel-{tag}"));
     const NSEC: &str = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
@@ -820,10 +828,11 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let routine = || routines().into_iter().next();
     let landed = s.eventually(Duration::from_secs(30), || routine().is_some());
     let r = routine().unwrap_or_default();
+    let since = offered();
     s.ok(
-        "staged: the import's routine lands on the agent's own tasks, as the agent fragment itself, with no chat, naming its stage and the skill",
-        landed && r["principal"] == agent_npub.as_str() && r["body"]["chat"].is_null() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")),
-        &r,
+        "staged: the import's routine lands on the agent's own tasks, as the agent fragment itself, naming its stage and the skill, and no chat: the one its Yes named holds no import (the agent is not in it), so it runs at home, and the move names none since",
+        landed && r["principal"] == agent_npub.as_str() && r["body"]["chat"].is_null() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")) && since["chat"].is_null(),
+        json!({ "routine": r, "offer": since }),
     );
 
     // the agent reads its stage through its computer's egress, signed as itself
@@ -866,7 +875,7 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let signer = fragment_core::swap::Placeholder::new(fragment_core::catalog::Kind::Own, &ns_name, &tag).text();
     let given = fetched(s, 5, "credentials")?;
     let before = s.upstream.seen().len();
-    let listed = fetched(s, 6, &format!("fetch http://{site}/api/v1/sites with {signer}"))?;
+    let listed = fetched(s, 6, &format!("fetch https://{site}/api/v1/sites with {signer}"))?;
     let seen = s.upstream.seen().get(before..).and_then(|l| l.last().cloned()).unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
     let old_key = fragment_nip98::Keys::from_secret_hex(&fragment_core::npub::secret_hex(NSEC).context("NIP-19's example key")?).context("a key")?;
@@ -880,7 +889,7 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     // a git remote's own basic auth, as finite.site mints it, carries no placeholder: the Vault signs nothing over it
     let minted = format!("fs-minted-{tag}");
     let before = s.upstream.seen().len();
-    let cloned = fetched(s, 7, &format!("fetch http://{site}/a/b.git/info/refs?service=git-upload-pack with {minted} as basic git"))?;
+    let cloned = fetched(s, 7, &format!("fetch https://{site}/a/b.git/info/refs?service=git-upload-pack with {minted} as basic git"))?;
     let seen = s.upstream.seen().get(before..).and_then(|l| l.last().cloned()).unwrap_or_default();
     let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{minted}")));
     s.ok(
@@ -892,6 +901,69 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let after = fetched(s, 4, &format!("fetch {base}/zip with {agent_name} in x-fragment-agent"))?;
     s.ok("it says it is done: the move waits for staff's retire, and its stage's routes refuse at once", done.starts_with("fetched 200:") && done.contains("retiring") && after.starts_with("fetched 409:"), format!("{done} | {after}"));
     mover.run_once()?;
+
+    // FIN-1136: staff's retry of a finished upgrade (retiring, no command)
+    // sends the repair routine text telling the agent to re-read
+    // import-agent-home and run fragment session import first, and keeps
+    // doing so if that repair fails and is retried again; after done ok and
+    // restart-old + a fresh Yes, the routine returns to the normal text.
+    let op_session = api.sign_in("operator@e2e.test")?;
+    let _ = api.approve(&op_session, &s.operator);
+    let operator = s.operator.clone();
+    let act = |op: &str| api.signed(&operator, "POST", &format!("/api/admin/migrations/{old}"), Some(&json!({ "op": op })));
+    let routine_for = |st: &str| {
+        records(api, &owner, &agent_name, "tasks")
+            .into_iter()
+            .find(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(st)))
+    };
+
+    // 1. retry from retiring -> repair routine
+    let r2 = act("retry")?;
+    anyhow::ensure!(r2.status == 200 && r2.body["attempt"] == 2, "retry from retiring: {r2}");
+    mover.run_once()?;
+    let stage2 = format!("{old}.p1.2");
+    let landed2 = s.eventually(Duration::from_secs(30), || routine_for(&stage2).is_some());
+    let text2 = routine_for(&stage2).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(
+        "staff retry of a finished upgrade sends the repair routine telling the agent to re-read import-agent-home and run fragment session import",
+        landed2 && text2 == fragment_core::migrations::repair_routine_text(&stage2),
+        json!({ "landed": landed2, "text": text2 }),
+    );
+
+    // 2. repair fails (held) -> staff retry again -> still repair routine
+    let base2 = format!("http://api.fragment.internal/api/migrations/stages/{stage2}");
+    let fail2 = fetched(s, 8, &format!("fetch {base2}/done with {agent_name} in x-fragment-agent posting {{\"ok\":false,\"why\":\"chat files: not counted\"}}"))?;
+    anyhow::ensure!(fail2.starts_with("fetched 200:") && fail2.contains("held"), "repair fail -> held: {fail2}");
+    let r3 = act("retry")?;
+    anyhow::ensure!(r3.status == 200 && r3.body["attempt"] == 3, "retry held repair: {r3}");
+    mover.run_once()?;
+    let stage3 = format!("{old}.p1.3");
+    let landed3 = s.eventually(Duration::from_secs(30), || routine_for(&stage3).is_some());
+    let text3 = routine_for(&stage3).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(
+        "retrying a held repair still sends the repair routine text",
+        landed3 && text3 == fragment_core::migrations::repair_routine_text(&stage3),
+        json!({ "landed": landed3, "text": text3 }),
+    );
+
+    // 3. repair succeeds (retiring), then restart-old + fresh Yes -> normal routine text again
+    let base3 = format!("http://api.fragment.internal/api/migrations/stages/{stage3}");
+    let ok3 = fetched(s, 9, &format!("fetch {base3}/done with {agent_name} in x-fragment-agent posting {{\"ok\":true}}"))?;
+    anyhow::ensure!(ok3.starts_with("fetched 200:") && ok3.contains("retiring"), "repair ok -> retiring: {ok3}");
+    let restarted = act("restart-old")?;
+    anyhow::ensure!(restarted.status == 200 && restarted.body["state"] == "open", "restart-old: {restarted}");
+    mover.run_once()?;
+    let yes4 = api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "answer", "old": old, "answer": "yes", "agent": identity })))?;
+    anyhow::ensure!(yes4.status == 200 && yes4.body["attempt"] == 4, "fresh yes after restart-old: {yes4}");
+    mover.run_once()?;
+    let stage4 = format!("{old}.p1.4");
+    let landed4 = s.eventually(Duration::from_secs(30), || routine_for(&stage4).is_some());
+    let text4 = routine_for(&stage4).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(
+        "after restart-old and a fresh Yes, the routine returns to the normal import text",
+        landed4 && text4 == fragment_core::migrations::routine_text(&stage4),
+        json!({ "landed": landed4, "text": text4 }),
+    );
     Ok(())
 }
 
@@ -1184,6 +1256,15 @@ fn move_page_ui(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, mover
         asked && again == agents && routines.len() == 1 && routines.iter().all(under_way),
         json!({ "agents": again, "routines": routines }),
     );
+    // FIN-702: its Yes named the chat its import is to run in, its new
+    // agent's one chat, which the move keeps and its row opens
+    let offers = super::shell::shell(api, session, "GET", "/api/migrations/offers", None, &[])?;
+    let offered = offers.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == old)).cloned().unwrap_or_default();
+    s.ok(
+        "its Yes named its new agent's own chat, as Add made it, for its import to run in: the move keeps it (the offer's chat)",
+        chats.len() == 1 && offered["chat"] == chats[0].as_str(),
+        json!({ "offer": offered, "chats": chats }),
+    );
     let moves = api.signed(&s.operator, "GET", "/api/admin/migrations", None)?;
     let m = moves.body["moves"].as_array().and_then(|ms| ms.iter().find(|m| m["old"] == old)).cloned().unwrap_or_default();
     let ledger = super::shell::shell(api, session, "GET", "/api/ledger", None, &[])?;
@@ -1369,7 +1450,20 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
         json!({ "kept": kept, "pip": after_fail, "move": state(&wren) }),
     );
 
-    // Pip chosen: its Yes alone, nothing made, nothing of it changed
+    // Pip chosen: its Yes alone, nothing made, nothing of it changed. Its
+    // person had archived Pip's chat (FIN-702): the Yes names it for the
+    // import, and it is in their list again once the Yes lands
+    // whether their list has `name` archived (a row says `archived` only
+    // when it is)
+    let archived = |name: &str| -> bool {
+        let list = call("GET", "/api/fragments", None).map(|r| r.body["fragments"].clone()).unwrap_or_default();
+        list.as_array().and_then(|l| l.iter().find(|f| f["name"] == name)).is_some_and(|f| f["archived"] == true)
+    };
+    anyhow::ensure!(call("PUT", &format!("/api/fragments/{chat}/archived"), Some(json!({ "archived": true })))?.status == 200, "Pip's chat archived");
+    let hidden = archived(&chat);
+    // the page read again, its list holding the chat archived
+    b.reload(&page)?;
+    anyhow::ensure!(b.until(&page, &format!("!!{row}?.querySelector('.move-into')"), wait), "the question again");
     b.click(&page, &radio(&pip))?;
     b.click(&page, "#move-page button.primary")?;
     let bound = b.until(&page, &format!("{row}?.dataset.state === 'asked'"), Duration::from_secs(60));
@@ -1377,10 +1471,13 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
     let m = state(&wren);
     let now = pip_is()?;
     let gone = b.eval(&page, &format!("!{row}?.querySelector('.move-into') && !document.querySelector('#move-page button.primary')"))?;
+    let shown_again = s.eventually(wait, || !archived(&chat));
+    let offers = call("GET", "/api/migrations/offers", None)?;
+    let offered = offers.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == wren.as_str())).cloned().unwrap_or_default();
     s.ok(
-        "Pip chosen, Upgrade: Wren's move is bound to Pip (asked), no agent or chat made, Pip's SOUL, memories, skill, agent.json and name as they were; nothing left to ask",
-        bound && m["agent"] == identity.as_str() && m["state"] == "asked" && now == was && gone == true,
-        json!({ "move": m, "pip": now }),
+        "Pip chosen, Upgrade: Wren's move is bound to Pip (asked), no agent or chat made, Pip's SOUL, memories, skill, agent.json and name as they were; nothing left to ask; its Yes named Pip's own chat, archived, which is in their list again",
+        hidden && bound && m["agent"] == identity.as_str() && m["state"] == "asked" && now == was && gone == true && offered["chat"] == chat.as_str() && shown_again,
+        json!({ "move": m, "pip": now, "offer": offered, "archived": archived(&chat) }),
     );
 
     // Pip took in Wren: it is no one else's, ever; another old agent of
@@ -1397,6 +1494,8 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
         shown && finch_asked == false && refused.status == 409 && refused.to_string().contains("that agent took in another upgrade already") && state(&finch)["state"] == "open",
         json!({ "refused": refused.to_string(), "finch": state(&finch) }),
     );
+    // Finch put off (Not now), so its offer covers none of the chats below
+    anyhow::ensure!(call("POST", &format!("/api/migrations/offers/{finch}/later"), Some(json!({})))?.status == 200, "Finch put off");
 
     // the mover stages Wren: its import's routine on Pip's own tasks, and
     // the person, on the page, taken to Pip's own chat
@@ -1414,11 +1513,35 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
     let r = routine().unwrap_or_default();
     let end = pip_is()?;
     s.ok(
-        "staged: Wren's import begins in Pip, its routine on Pip's own tasks as Pip, naming its stage and the skill; the person is taken to Pip's own chat; Pip's self still as it was, and still no other agent",
-        arrived && landed && r["principal"] == pip_npub.as_str() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")) && end == was && state(&wren)["state"] == "importing",
+        "staged: Wren's import begins in Pip, its routine on Pip's own tasks as Pip, naming its stage and the skill, and the chat its Yes named; the person is taken to that chat; Pip's self still as it was, and still no other agent",
+        arrived && landed && r["principal"] == pip_npub.as_str() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")) && r["body"]["chat"] == chat.as_str() && end == was && state(&wren)["state"] == "importing",
         json!({ "routine": r, "pip": end, "move": state(&wren) }),
     );
     b.close(page)?;
+
+    // /move again, at 1280 and 390 px: Wren's row opens the chat its Yes
+    // named, as it imports (FIN-702)
+    let mut opened = vec![];
+    for (width, height, phone) in [(1280, 800, false), (390, 844, true)] {
+        let p = b.open(&format!("{}/move", api.base))?;
+        b.viewport(&p, width, height, phone)?;
+        b.color_scheme(&p, "light")?;
+        let button = format!("[...({row}?.querySelectorAll('button') ?? [])].find((x) => x.textContent === 'Open chat')");
+        let drawn = b.until(&p, &format!("!!{button}"), wait);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&p, &shots.join(format!("into-open-chat-{width}-light.png")));
+        b.eval(&p, &format!("({button}.click(), true)"))?;
+        let there = b.until(&p, &shown_chat, wait);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&p, &shots.join(format!("into-opened-{width}-light.png")));
+        opened.push(json!({ "width": width, "drawn": drawn, "there": there }));
+        b.close(p)?;
+    }
+    s.ok(
+        "at 1280 and 390 px, Wren's row on /move has Open chat, which opens the chat its import runs in, as its Yes named it",
+        opened.iter().all(|o| o["drawn"] == true && o["there"] == true),
+        json!(opened),
+    );
     Ok(())
 }
 
@@ -1620,28 +1743,82 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
     let refused = [WORKTREE_GIT, "workspace/projects/app/.git/HEAD", "workspace/projects/app/.git/objects/ab/cdef"];
     let deep_at: std::collections::BTreeMap<&str, String> = deeps.iter().chain(&refused).map(|p| (*p, kept_at(p).unwrap_or_default())).collect();
     let deep_notes: Vec<Option<std::path::PathBuf>> = deeps.iter().map(|p| note_for(p)).collect();
-    // count and hash every file of the stage: each in one place, whole, but those never read
+    // each file a note keeps, by its path in the stage: where its record
+    // says its bytes are, under the record's `at` by its path (or the name
+    // it is kept by, FIN-863), in parts when past one, each part's length.
+    // Every caller's part is the platform's `storePartBytes` (FIN-758): the
+    // person's upload bound here, under a zone's, so the agent keeps the
+    // weights in parts. A note naming another fragment or part is off.
+    let mut by_note: std::collections::BTreeMap<String, Vec<(String, u64)>> = std::collections::BTreeMap::new();
+    let mut off_notes = vec![];
+    for note in notes_under(&notes) {
+        let (Some(r), Some(dir)) = (record(&note), note.parent().and_then(|d| d.strip_prefix(&notes).ok()).and_then(|d| d.to_str())) else { continue };
+        let (at, part) = (r["at"].as_str().unwrap_or_default(), r["partBytes"].as_u64().unwrap_or(0));
+        if r["fragment"] != storage.as_str() || part != crate::UPLOAD_MAX_BYTES {
+            off_notes.push(json!({ "note": note.display().to_string(), "fragment": r["fragment"], "partBytes": r["partBytes"] }));
+            continue;
+        }
+        for f in r["files"].as_array().into_iter().flatten() {
+            let (Some(rel), Some(size)) = (f["path"].as_str(), f["size"].as_u64()) else { continue };
+            let kept = f["stored"].as_str().unwrap_or(rel);
+            let n = size.div_ceil(part).max(1);
+            let parts = match n {
+                1 => vec![(format!("{at}/{kept}"), size)],
+                _ => (1..=n).map(|i| (format!("{at}/{kept}.part-{i:04}-of-{n:04}"), (size - (i - 1) * part).min(part))).collect(),
+            };
+            by_note.insert(if dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") }, parts);
+        }
+    }
+    // count and hash every file of the stage: each in one place, whole
+    // (in storage, where its note says), but those never read
     let read = |fragment: &str, path: &str| api.signed(&owner, "GET", &format!("/api/f/{fragment}/file?path={}", crate::api::url_enc(path)), None);
-    let (mut here, mut there, mut unread, mut wrong) = (0, 0, 0, vec![]);
+    let (mut here, mut there, mut unread, mut wrong, mut parted) = (0, 0, 0, vec![], vec![]);
     for (path, want) in &files {
         let in_files = match path.strip_prefix("workspace/") {
             Some(rel) => Some(read(&name, &format!("files/{rel}"))?),
             None => None,
         };
-        let in_storage = read(&storage, &deep_at.get(path.as_str()).cloned().unwrap_or_else(|| format!("home/{path}")))?;
+        // its parts read in order, each its length, and joined; one no
+        // note names is not kept (its own place in storage looked at too)
+        let (storage_status, in_storage) = match by_note.get(path.as_str()) {
+            Some(parts) => {
+                let mut bytes = Vec::new();
+                let mut status = 200;
+                for (part, len) in parts {
+                    let r = read(&storage, part)?;
+                    if r.status != 200 || r.bytes.len() as u64 != *len {
+                        status = if r.status == 200 { 0 } else { r.status };
+                        break;
+                    }
+                    bytes.extend(r.bytes);
+                }
+                if parts.len() > 1 {
+                    parted.push(path.as_str());
+                }
+                (status, (status == 200).then_some(bytes))
+            }
+            None => (read(&storage, &format!("home/{path}"))?.status, None),
+        };
         let files_status = in_files.as_ref().map_or(404, |r| r.status);
-        match (in_files.is_some_and(|r| r.status == 200 && r.bytes == *want), in_storage.status == 200 && in_storage.bytes == *want) {
+        match (in_files.is_some_and(|r| r.status == 200 && r.bytes == *want), in_storage.as_ref() == Some(want)) {
             (true, false) => here += 1,
             (false, true) => there += 1,
-            (false, false) if path.ends_with("/.env") && files_status == 404 && in_storage.status == 404 => unread += 1,
-            _ => wrong.push(format!("{path}: files {files_status} storage {}", in_storage.status)),
+            (false, false) if path.ends_with("/.env") && files_status == 404 && storage_status == 404 => unread += 1,
+            _ => wrong.push(format!("{path}: files {files_status} storage {storage_status}")),
         }
     }
     let manifest = opened.body["manifest"]["files"].as_u64().unwrap_or(0);
     s.ok(
-        "nothing is left behind: every file of the stage, counted against its manifest and hashed, is in the files or kept whole in storage, but a key file, never read",
-        wrong.is_empty() && here + there + unread == manifest as usize && unread == 1 && there >= 10 && stored["files"].as_u64() == Some(there as u64) && all["unread"] == 1,
-        json!({ "here": here, "there": there, "unread": unread, "manifest": manifest, "wrong": wrong, "stored": stored }),
+        "nothing is left behind: every file of the stage, counted against its manifest and hashed, is in the files or kept whole in storage where its note says (the weights, past one part, in parts), but a key file, never read",
+        wrong.is_empty()
+            && off_notes.is_empty()
+            && here + there + unread == manifest as usize
+            && unread == 1
+            && there >= 10
+            && stored["files"].as_u64() == Some(there as u64)
+            && all["unread"] == 1
+            && parted.contains(&"workspace/models/llama.gguf"),
+        json!({ "here": here, "there": there, "unread": unread, "manifest": manifest, "wrong": wrong, "off_notes": off_notes, "parted": parted, "stored": stored }),
     );
     // the work kept is one note (within a note's bounds), larger than the room
     let weights = note_of("workspace");
@@ -1784,6 +1961,19 @@ fn owner_sees(s: &mut Suite, api: &Api, owner: &crate::Keys, pages: &[(&str, &st
 }
 
 /// The bytes the files under `dir` hold.
+/// The notes under `dir`, at any depth.
+fn notes_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(listed) = std::fs::read_dir(dir) else { return vec![] };
+    listed
+        .flatten()
+        .flat_map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => notes_under(&e.path()),
+            Ok(t) if t.is_file() && e.file_name().to_string_lossy().ends_with(".offloaded.md") => vec![e.path()],
+            _ => vec![],
+        })
+        .collect()
+}
+
 fn disk_used(dir: &std::path::Path) -> u64 {
     let Ok(listed) = std::fs::read_dir(dir) else { return 0 };
     listed.flatten().map(|e| match e.file_type() {

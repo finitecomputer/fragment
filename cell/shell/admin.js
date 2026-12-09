@@ -161,6 +161,8 @@ async function orgs(more = false) {
   say(`${rows.children.length} orgs`);
 }
 
+/** What the trial form offers first: a month more than the trial has. */
+const TRIAL_MORE_MS = 30 * 24 * 3600 * 1000;
 const dollars = (micros) => `$${(micros / 1e6).toFixed(2)}`;
 const fresh = () => `admin-${crypto.randomUUID()}`;
 
@@ -260,6 +262,7 @@ async function openOrg(id) {
   fact("id", v.id);
   fact("paid by invoice", v.invoiced ? (v.invoiced.seats != null ? `yes: ${seats} of ${v.invoiced.seats} prepaid seats taken` : `yes, no seat cap: ${seats} seats`) : "no");
   fact("credit", ledger.unread ? `unread: ${ledger.unread}` : `${dollars(ledger.balanceMicros)} left, ${dollars(ledger.spentMicros)} of its ${dollars(ledger.budgetMicros)} budget spent this month`);
+  if (v.trialEnd) fact("trial ends", new Date(v.trialEnd * 1000).toLocaleString());
   const again = async (said) => {
     await openOrg(id);
     await orgs();
@@ -282,6 +285,10 @@ async function openOrg(id) {
     }));
     mark.append(clear);
   }
+  // a running trial's end, moved on its Stripe subscription (FIN-898): a
+  // later day gives more time, an earlier one undoes a slip; the time of
+  // day stays the trial's own
+  const trial = v.trialEnd ? trialForm(v, again) : el("span");
   // a seat comped into this org: theirs at once, or offered (someone in another org moves by their own yes)
   const email = input("email", { type: "email" });
   const kind = el("select");
@@ -320,9 +327,22 @@ async function openOrg(id) {
   const more = el("button", "More");
   more.type = "button";
   more.hidden = true;
-  box.replaceChildren(el("h2", v.name), facts, table, mark, comp, credit, setBudget, payer, el("h3", "Seat history, newest first"), history, more);
+  box.replaceChildren(el("h2", v.name), facts, table, trial, mark, comp, credit, setBudget, payer, el("h3", "Seat history, newest first"), history, more);
   box.hidden = false;
   await seatHistory(org, v.members, historyRows, more);
+}
+
+/** The form that moves `v`'s running trial's end to another day, a month on at first. */
+function trialForm(v, again) {
+  const ends = new Date(v.trialEnd * 1000);
+  const day = input("the trial's new last day", { type: "date" });
+  day.value = new Date(ends.getTime() + TRIAL_MORE_MS).toLocaleDateString("en-CA");
+  return form("Move the trial's end", [day], async () => {
+    const [y, m, d] = day.value.split("-").map(Number);
+    const at = new Date(y, m - 1, d, ends.getHours(), ends.getMinutes(), ends.getSeconds());
+    const o = await api("PUT", `/api/admin/orgs/${encodeURIComponent(v.id)}/trial`, { trialEnd: Math.floor(at.getTime() / 1000) });
+    await again(`${o.name}'s trial now ends ${new Date(o.trialEnd * 1000).toLocaleString()}`);
+  });
 }
 
 // ---- trials
@@ -400,13 +420,12 @@ async function glance() {
   $("tiles").replaceChildren(
     tile("Signups today", v.signups.today, `${v.signups.hour} in the last hour · ${v.signups.week} this week · ${v.signups.total} in all`),
     tile("Computers awake now", read ? logs.computersAwakeNow : "–", read ? `${logs.computersAwakeToday} today · ${logs.computersAwakeWeek} this week` : "from the logs"),
-    tile("Fragments awake now", read ? logs.fragmentsAwakeNow : "–", read ? `${logs.fragmentsAwakeToday} today` : "from the logs"),
     tile("Seats paid", h.seatsPaid, `${h.seatsComped} comped · ${h.orgsPaying} orgs paying`),
     tile("Signed in, last 24 hours", v.signedIn.day, `${v.signedIn.week} in the last 7 days`),
   );
   $("glance-logs").textContent =
     logs.state === "notConfigured"
-      ? "Computers and fragments come from the deployment's logs, which aren't configured here (observability_read)."
+      ? "Computers come from the deployment's logs, which aren't configured here (observability_read)."
       : logs.state === "failed"
         ? `The logs couldn't be read: ${logs.why}`
         : [logs.whyKept && `Newer numbers couldn't be read: ${logs.whyKept}`, logs.whyUnread && `Why saves failed couldn't be read: ${logs.whyUnread}`].filter(Boolean).join(" ");

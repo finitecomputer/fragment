@@ -45,6 +45,7 @@ use crate::js;
 pub(crate) const PROFILES_MAX: usize = 64;
 
 pub(crate) mod admin;
+pub(crate) mod asks;
 pub(crate) mod billing;
 pub(crate) mod calls;
 pub(crate) mod content;
@@ -59,7 +60,7 @@ mod signin;
 mod connection_signin;
 pub(crate) mod wipe;
 use calls::{
-    Active, AddKey, AgentForgotten, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
+    Active, AddKey, AgentForgotten, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, ForgetSite, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
     ProfilesAnswer, Redeem, RegisterAgent, Resolve, RevokeKey, Session, SetPicture, SubjectOf, TestHook, View, WipeBegin, WipeBilling, WipeLook, WipeStep,
     DownFor, TEST_DOWN_FOR_MAX, TEST_HOLD_MAX_MS,
 };
@@ -68,8 +69,8 @@ pub use signin::SESSION_TTL_MS;
 /// The fleet's one registry cell.
 pub const NAME: &str = "registry";
 
-// exported by the cell's build alone (lib.rs, "Workers, one crate")
-#[cfg_attr(not(feature = "apart"), durable_object)]
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct RegistryCell {
     state: State,
     /// The state as the runtime handed it (what a restart onto a newer
@@ -124,7 +125,7 @@ pub struct RegistryCell {
     schema: crate::schema::Schema,
 }
 
-#[cfg(not(feature = "apart"))]
+#[cfg(feature = "cell")]
 impl DurableObject for RegistryCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -178,31 +179,31 @@ impl DurableObject for RegistryCell {
             return Response::ok("");
         }
         if let Err(e) = self.sweep_alarm().await {
-            console_error!("the registry's sweep failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's sweep failed ({:?})", e.code);
             self.sweep_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         if let Err(e) = self.reconcile_alarm().await {
-            console_error!("the registry's reconcile with Stripe failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's reconcile with Stripe failed ({:?})", e.code);
         }
         if let Err(e) = self.arm_reconcile().await {
-            console_error!("the registry's next reconcile was not armed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's next reconcile was not armed ({:?})", e.code);
         }
         if let Err(e) = self.quantity_alarm().await {
-            console_error!("the registry's pushes of seat counts to Stripe failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's pushes of seat counts to Stripe failed ({:?})", e.code);
         }
         if let Err(e) = self.cancel_alarm().await {
-            console_error!("the registry's cancels of subscriptions failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's cancels of subscriptions failed ({:?})", e.code);
         }
         if let Err(e) = self.sync_alarm().await {
-            console_error!("the registry's plan pushes failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's plan pushes failed ({:?})", e.code);
             self.sync_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         if let Err(e) = self.comps_alarm().await {
-            console_error!("the registry's comps' ends failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's comps' ends failed ({:?})", e.code);
             self.sync_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         if let Err(e) = self.claims_alarm().await {
-            console_error!("the registry's kept invite claims failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's kept invite claims failed ({:?})", e.code);
             self.claims_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         Response::ok("")
@@ -846,6 +847,9 @@ impl RegistryCell {
         if let Some(answer) = self.invites_route(&path, &bytes).await {
             return answer;
         }
+        if let Some(answer) = self.asks_route(&path, &bytes).await {
+            return answer;
+        }
         if let Some(answer) = self.trials_route(&path, &bytes) {
             return answer;
         }
@@ -862,6 +866,7 @@ impl RegistryCell {
             calls::FinishConnection::PATH => reply::<calls::FinishConnection>(self.finish_connection(body(&bytes)?).await),
             calls::FenceConnection::PATH => reply::<calls::FenceConnection>(self.fence_connection(body(&bytes)?)),
             calls::ConnectionFences::PATH => reply::<calls::ConnectionFences>(self.connection_fences(body(&bytes)?)),
+            calls::SetConnectionAccountPref::PATH => reply::<calls::SetConnectionAccountPref>(self.set_connection_account_pref(body(&bytes)?)),
             calls::Disconnected::PATH => reply::<calls::Disconnected>(self.disconnected(body(&bytes)?)),
             Resolve::PATH => reply::<Resolve>(self.key_holder(&body::<Resolve>(&bytes)?.key)),
             Lookup::PATH => reply::<Lookup>(self.lookup(body(&bytes)?)),
@@ -880,6 +885,7 @@ impl RegistryCell {
             Exchange::PATH => reply::<Exchange>(self.exchange(body(&bytes)?).await),
             Session::PATH => reply::<Session>(self.session(body(&bytes)?)),
             EndSession::PATH => reply::<EndSession>(self.end_site_session(body(&bytes)?)),
+            ForgetSite::PATH => reply::<ForgetSite>(self.forget_site(body(&bytes)?)),
             Logout::PATH => reply::<Logout>(self.logout(body(&bytes)?)),
             Mint::PATH => reply::<Mint>(self.mint(body(&bytes)?).await),
             Redeem::PATH => reply::<Redeem>(self.redeem(body(&bytes)?)),
@@ -890,6 +896,8 @@ impl RegistryCell {
             WipeBegin::PATH => reply::<WipeBegin>(self.wipe_begin(body(&bytes)?)),
             WipeStep::PATH => reply::<WipeStep>(self.wipe_step(body(&bytes)?)),
             WipeBilling::PATH => reply::<WipeBilling>(self.wipe_billing(body(&bytes)?).await),
+            calls::WipeConnections::PATH => reply::<calls::WipeConnections>(self.wipe_connections(body(&bytes)?)),
+            calls::WipeRevokeNoted::PATH => reply::<calls::WipeRevokeNoted>(self.wipe_revoke_noted(body(&bytes)?)),
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}"))),
         }
     }

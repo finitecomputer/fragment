@@ -42,8 +42,10 @@
   // beside them is refused), each a zone's own name on the account: the
   // platform's route `<platform_host>/*` is in its zone, with a proxied
   // record at its apex, and the fragments' `*.<fragment_suffix>/*` in the
-  // suffix's, with the wildcard record above (the bare suffix has neither).
-  // One zone for both names it twice. It takes no --branch.
+  // suffix's, with the wildcard record above. The bare suffix (which a
+  // wildcard never matches) has its own route and apex record there: the
+  // cell redirects it, and its `www`, to the platform. One zone for both
+  // names it twice. It takes no --branch.
   // "platform_host": "finite.chat",
   // "fragment_suffix": "finite.place",
   // 32 random bytes or more, as text (`cargo xtask secret gen`): seals
@@ -90,6 +92,12 @@
   // it). Leave it out and the glance shows the registry's numbers and
   // says the logs' are not configured.
   // "observability_read": "fragment-observability-read",
+  // Cloudflare's own record of each request (its invocation log: the URL,
+  // the headers, a container's id), kept beside the platform's own lines
+  // when true. Off unless asked: production keeps none, and a preview asks,
+  // to debug its hosted runs. Our own lines are kept either way; traces
+  // never are (a fetch's URL may carry a filled secret).
+  // "request_logs": true,
   // The AI Gateway the model route and image steps call through: one of
   // your own, named (never "default", which makes one that logs), with
   // Unified Billing, zero data retention on and its logs off. Without it,
@@ -162,10 +170,15 @@
     // Transcription (docs/api.md, Models): an agent's voice memos, here on
     // Workers AI's Whisper at its neurons a minute of audio. A self-hosted
     // deployment names its own OpenAI-compatible server, at its dollars a
-    // minute (docs/self-host.md, "Use your own models"):
+    // minute or a request (docs/self-host.md, "Use your own models"):
     //   "transcription": { "provider": "openai", "base_url": "https://stt.example.internal/v1",
     //                      "key": "fragment-transcription-key", "model": "whisper-large-v3",
     //                      "price": { "audio_minute": 0 } }
+    // A deployment whose routes are private (Private and Standard, below)
+    // names a private one, or refuses every memo: Tinfoil's Whisper,
+    //   "transcription": { "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1",
+    //                      "key": "fragment-tinfoil-api-key", "model": "whisper-large-v3-turbo",
+    //                      "price": { "request": 0.01 }, "private": true }
     "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo",
                        "price": { "neurons_a_minute": 46.63 } }
     // Embeddings (docs/api.md, Models): BGE-M3 on Workers AI unnamed, as
@@ -279,7 +292,7 @@
   // The connectors: the doors its people may open (docs/computers.md,
   // "Connector policy"), [{id, relayTargets: [{host, port}]}]. Omitted: the
   // cell's default, SimpleX with its twelve XFTP hosts on 443, and Telegram
-  // (a connector fragment, no relay). [] is the
+  // and Slack (connector fragments, no relay). [] is the
   // kill switch: no connector may be linked, redeemed or relayed (an
   // unlink still works), and no computer relay opens.
   // "connectors": [{ "id": "simplex", "relayTargets": [{ "host": "xftp1.simplex.im", "port": 443 }] }],

@@ -1,5 +1,5 @@
 //! The cleaner Worker (FIN-783; docs/computers.md, "A disk"): this crate
-//! built with the `cleaner` feature (lib.rs, "Workers, one crate"),
+//! built with its `cleaner` feature alone (lib.rs, "Two Workers, one crate"),
 //! deployed as its own Worker beside the cell from the same run and release
 //! (cell/wrangler.cleaner.jsonc; xtask/src/deploy.rs), so a disk's deletes
 //! cost no fragment's isolate anything (Paul, 2026-12-01: "the cleaner runs
@@ -8,7 +8,7 @@
 //! platform's bucket and nothing else.
 //!
 //! One call, `POST /clean`, from a sleeping computer's Durable Object, at
-//! most once a day (its count of what it keeps, computer.rs): the disk's
+//! most once a day (its count of what it keeps, computer/object.rs): the disk's
 //! prefix and the heads the DO stores. It lists the prefix whole, reads the
 //! checkpoints it keeps, each checked against the sum its head names or
 //! R2's own, plans by `fragment_core::computer::clean` (FPAC's rule), and,
@@ -73,7 +73,9 @@ pub struct Cleaned {
 
 /// The cell's side: a pass asked of the cleaner Worker through its binding
 /// (cell/wrangler.jsonc `services`), its answer as it said it. A deployment
-/// that binds none has no cleaner: none asked (computer.rs).
+/// that binds none has no cleaner: none asked (computer/object.rs). The
+/// Computer's module's alone (lib.rs, "One Worker, several Wasm modules").
+#[cfg(feature = "computer")]
 pub(crate) async fn ask(env: &Env, ask: &Clean) -> CellResult<Cleaned> {
     let worker = env.service(BINDING).map_err(|_| CellError::host(format!("this deployment binds no cleaner Worker ({BINDING})")))?;
     let mut init = worker::RequestInit::new();

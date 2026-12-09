@@ -404,13 +404,30 @@ pub const DELEGATING: &str = "Hand big builds (a new app, a large change, or wid
 /// fills (`disk_filling`; the bridge's disk note at its next turn).
 pub const DISK: &str = "Your computer's disk holds 20 GB, and your files count at their full size there: check with du -sh /data and du -sh --apparent-size /data, the larger, as df -h / shows more room than a restart has. Check before a big download, dataset or build. When told it is almost full, a write fails for lack of space, or your owner says so, load the disk-space-finite skill: it says how much fits and moves big files to storage, safely.";
 
+/// What every agent is told of secrets, after `DISK` on every turn
+/// (Austin, 2026-12-02: asked to connect GitHub on preview, his agent loaded
+/// the bundled `github` skill rather than `fragment`, asked him to paste a
+/// token in chat, and after pushback called Hermes' desktop `browser_vault`
+/// tool and told him to open a Settings page Fragment does not have;
+/// FIN-988). Then (Austin, 2026-12-03, FIN-1057: asked again on preview,
+/// his agent sent the card's link in Finite's own chat, where it only
+/// reloaded the page the card was on; scoped GitHub's token to github.com,
+/// not the api.github.com its calls go to; and, after its same-name ask
+/// for that host went unanswered, asked under a new name for the token to
+/// be pasted again): one --to per host the API uses, the same name for
+/// another host (an Allow), and the link only where no card shows. The
+/// `fragment` skill's first page (`computer.md`, "Connections") says the
+/// same beside the rest of the environment.
+pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m), one --to per host its API uses (GitHub: also api.github.com): they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows.";
+
 /// The relay's hint, appended to every agent's system prompt on every turn
 /// in our chats (Hermes' `platform_hints.relay.append`): how it asks
 /// (`ASKING`), then the files it is sent (`FILES`) and its voice memos
 /// (`VOICE`), then how it sends one (`SENDING`), SimpleX's rule
-/// (`SIMPLEX`), delegation (`DELEGATING`), and its disk (`DISK`).
+/// (`SIMPLEX`), delegation (`DELEGATING`), its disk (`DISK`), and how it
+/// asks for a secret (`SECRETS`).
 pub fn relay_hint() -> String {
-    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}")
+    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}")
 }
 
 /// How long Hermes' janitor leaves a browser browser_exec started and no
@@ -878,12 +895,13 @@ pub const SYSTEM_CHROMIUM: &str = "/usr/bin/chromium";
 /// The script at `CHROMIUM`, written at image build: regular distro
 /// Chromium, `full` (no headless shell: the full one runs
 /// headed on a desktop and headless with none, as its caller asks), its
-/// scratch the container's `/tmp` (`CHROMIUM_TMP`).
+/// scratch the container's `/tmp` (`CHROMIUM_TMP`). `full` is Debian's
+/// launcher, which sources `CHROMIUM_HOOK`.
 pub fn chromium_script(full: &Path) -> String {
     let s = full.display().to_string();
     assert!(full.is_absolute() && !s.contains('\''), "a browser's path, absolute, quotable: {s}");
     let flags = CHROMIUM_FLAGS.join(" ");
-    format!("#!/bin/sh\n# Regular Chromium from the pinned desktop image, with its container flags.\n# --test-type suppresses the unsupported --no-sandbox infobar, as Hermes' dock does.\nexport TMPDIR={CHROMIUM_TMP}\n# Distro Chromium 154 puts a headless throwaway profile under XDG_CONFIG_HOME,\n# unlike the testing build's TMPDIR. Keep it out of every saved home too.\nfor arg in \"$@\"; do\n  case \"$arg\" in --headless|--headless=*) export XDG_CONFIG_HOME=\"/tmp/fragment-chromium-$(id -u)\" ;; esac\ndone\nexec '{s}' {flags} --test-type {CHROMIUM_REGULAR} \"$@\"\n")
+    format!("#!/bin/sh\n# Regular Chromium from the pinned desktop image, with its container flags.\n# --test-type suppresses the unsupported --no-sandbox infobar, as Hermes' dock does.\n# A headless one's throwaway profile goes to /tmp by {CHROMIUM_HOOK}.\nexport TMPDIR={CHROMIUM_TMP}\nexec '{s}' {flags} --test-type {CHROMIUM_REGULAR} \"$@\"\n")
 }
 
 /// Chromium's scratch: the container's own `/tmp`, which no save keeps.
@@ -891,13 +909,46 @@ pub fn chromium_script(full: &Path) -> String {
 /// profile's scratch (its work's `tmp_dir`, through a link), Hermes' browser
 /// tool at the gateway's own (`/data/hermes/cache/scratch`).
 /// Chromium keeps there the shared memory `--disable-dev-shm-usage` moves
-/// out of `/dev/shm`; a headless call also gets an XDG_CONFIG_HOME under
-/// /tmp, where distro Chromium 154 puts its throwaway profile when no
-/// user-data directory is named (the testing build 145 used TMPDIR).
-/// This is throwaway state any save would carry, and under the
-/// gateway's scratch a hold while one runs would find its databases under
-/// Hermes' home, locked.
+/// out of `/dev/shm`, and a headless one its throwaway profile and cache
+/// (`CHROMIUM_HOOK`). This is throwaway state any save would carry, and
+/// under the gateway's scratch a hold while one runs would find its
+/// databases under Hermes' home, locked.
 pub const CHROMIUM_TMP: &str = "/tmp";
+
+/// A file Debian's Chromium launcher (`SYSTEM_CHROMIUM`, a shell script)
+/// sources before it starts the browser, as it does every file in
+/// `/etc/chromium.d`, its arguments those the browser gets: so it reaches
+/// every distro Chromium the image starts, however started (the image's
+/// own `CHROMIUM`, which runs it; Playwright's, through that; and
+/// `chromium` from any `PATH`, which `CHROMIUM` is on none of).
+pub const CHROMIUM_HOOK: &str = "/etc/chromium.d/fragment-headless";
+
+/// The hook at `CHROMIUM_HOOK`: a headless call (`--headless`,
+/// `--headless=<mode>`, or either with Chromium's other switch prefix `-`;
+/// never an argument after `--`, which Chromium reads as no switch) gets
+/// its `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in `CHROMIUM_TMP`. Distro Chromium (154 on) started headless with no
+/// profile named makes its throwaway profile in
+/// `$XDG_CONFIG_HOME/chromium-headless/scoped_dir*` and its cache in
+/// `$XDG_CACHE_HOME/chromium-headless/scoped_dir*` (by default the caller's
+/// `~/.config` and `~/.cache`), and removes the profile only when it exits
+/// cleanly, the cache never. Killed, it left both in Hermes' home, and the
+/// profile's three SQLite databases among what a hold copies: a teammate's
+/// computer had 33, and every hold failed past its bound
+/// (held.rs, `THROWAWAY`). Before, `CHROMIUM` moved only the profile, and
+/// only for a caller that ran it. A browser that names its profile
+/// (Hermes', Playwright's) writes neither.
+pub fn chromium_hook() -> String {
+    format!(
+        "# Fragment (images/hermes/boot/src/hermes.rs, CHROMIUM_HOOK): a headless\n# Chromium's throwaway profile and cache go to {CHROMIUM_TMP}, never a saved\n# home. Sourced by /usr/bin/chromium with the browser's arguments.\nfor fragment_arg in \"$@\"; do\n  case \"$fragment_arg\" in\n    --) break ;;\n    --headless|--headless=*|-headless|-headless=*)\n      export XDG_CONFIG_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/config\" XDG_CACHE_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/cache\"\n      break ;;\n  esac\ndone\nunset fragment_arg\n"
+    )
+}
+
+/// Whether `launcher` (Debian's `SYSTEM_CHROMIUM`, its text) sources the
+/// files of `CHROMIUM_HOOK`'s directory: checked at image build, so a base
+/// whose launcher stops doing so fails it rather than leaking again.
+pub fn launcher_sources_hooks(launcher: &str) -> bool {
+    launcher.lines().map(str::trim).any(|l| l == "for file in /etc/chromium.d/*; do") && launcher.contains(". $file")
+}
 
 /// Where `SYSTEM_CHROMIUM` takes the interception CA: Debian Chromium's
 /// managed policy directory, rather than Chrome for Testing's. The CA
@@ -1080,14 +1131,19 @@ pub fn browser_dir(agent_fragment: &str) -> PathBuf {
 }
 
 /// What a profile's terminal knows of the agent it runs (cli/GUIDE.md, "As
-/// an agent"): the agent fragment its computer signs as, and the person it
-/// acts for, its owner. Hermes passes these from the profile's `.env` to its
-/// terminal's commands (`terminal.env_passthrough`, scoped per profile under
-/// one gateway), so each agent's commands act as that agent alone.
-pub const PROFILE_ENV: [&str; 2] = ["FRAGMENT_AS_AGENT", "FRAGMENT_FOR"];
+/// an agent"): the agent fragment its computer signs as, the person it acts
+/// for (its owner), and the path to its multi-account connections catalog.
+/// Hermes passes these from the profile's `.env` to its terminal's commands
+/// (`terminal.env_passthrough`, scoped per profile under one gateway), so
+/// each agent's commands act as that agent alone.
+pub const PROFILE_ENV: [&str; 4] = ["FRAGMENT_AS_AGENT", "FRAGMENT_FOR", "FRAGMENT_CONNECTIONS_FILE", "FRAGMENT_READY_FILE"];
 
 /// The profile's credentials file, which its terminal's shell sources.
 pub const CREDENTIALS_FILE: &str = "credentials.sh";
+
+/// The profile's multi-account connections catalog (placeholders only),
+/// pointed to by `FRAGMENT_CONNECTIONS_FILE`.
+pub const CONNECTIONS_FILE: &str = "connections.json";
 
 /// An environment variable's name a credential may be given in: upper
 /// case, and not one of the profile's own.
@@ -1126,13 +1182,28 @@ pub fn credential_vars(agent: &Agent) -> Vec<(String, String)> {
 /// A profile's `.env`: who the agent is, and its credentials, each a
 /// placeholder (the computer holds no credential: the swap fills them on
 /// the way to their providers).
+#[cfg(test)]
 pub fn profile_env(agent: &Agent) -> String {
+    profile_env_at(agent, None, None)
+}
+
+/// A profile's `.env`, exporting `FRAGMENT_CONNECTIONS_FILE` when
+/// `connections` is given and `FRAGMENT_READY_FILE` when `ready` is given.
+pub fn profile_env_at(agent: &Agent, connections: Option<&Path>, ready: Option<&Path>) -> String {
     let line_safe = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\'' && b != b'\\' && b != b'#');
     assert!(line_safe(&agent.fragment) && line_safe(&agent.owner), "an agent's fragment and owner are names: {agent:?}");
     let mut e = format!(
         "# The profile of {}; the computer holds no credential, only placeholders.\n{}={}\n{}={}\n",
         agent.fragment, PROFILE_ENV[0], agent.fragment, PROFILE_ENV[1], agent.owner
     );
+    if let Some(path) = connections.and_then(|p| p.to_str()) {
+        assert!(line_safe(path), "connections path must be line-safe: {path:?}");
+        e.push_str(&format!("{}={path}\n", PROFILE_ENV[2]));
+    }
+    if let Some(path) = ready.and_then(|p| p.to_str()) {
+        assert!(line_safe(path), "ready path must be line-safe: {path:?}");
+        e.push_str(&format!("{}={path}\n", PROFILE_ENV[3]));
+    }
     for (name, placeholder) in credential_vars(agent) {
         e.push_str(&format!("{name}={placeholder}\n"));
     }
@@ -1141,8 +1212,26 @@ pub fn profile_env(agent: &Agent) -> String {
 
 /// The profile's credentials for its terminal's shell (`CREDENTIALS_FILE`,
 /// sourced as a session's shell starts): each exported under its name.
+#[cfg(test)]
 pub fn credentials_sh(agent: &Agent) -> String {
+    credentials_sh_at(agent, None, None)
+}
+
+/// The profile's credentials for its terminal's shell, exporting
+/// `FRAGMENT_CONNECTIONS_FILE` when `connections` is given and
+/// `FRAGMENT_READY_FILE` when `ready` is given.
+pub fn credentials_sh_at(agent: &Agent, connections: Option<&Path>, ready: Option<&Path>) -> String {
     let mut s = format!("# Written by hermes-boot: {}'s credentials, placeholders the computer's swap fills.\n", agent.fragment);
+    if let Some(path) = connections.and_then(|p| p.to_str()) {
+        assert!(!path.is_empty() && !path.contains('\'') && !path.contains('\n'), "connections path must be shell-safe: {path:?}");
+        s.push_str(&format!("export {}='{path}'\n", PROFILE_ENV[2]));
+    } else {
+        s.push_str(&format!("unset {}\n", PROFILE_ENV[2]));
+    }
+    if let Some(path) = ready.and_then(|p| p.to_str()) {
+        assert!(!path.is_empty() && !path.contains('\'') && !path.contains('\n'), "ready path must be shell-safe: {path:?}");
+        s.push_str(&format!("export {}='{path}'\n", PROFILE_ENV[3]));
+    }
     for (name, placeholder) in credential_vars(agent) {
         s.push_str(&format!("export {name}='{placeholder}'\n"));
     }
@@ -1786,7 +1875,7 @@ mod tests {
         assert!(p.contains("browser:\n  headed: true\n  executable_path: \"/opt/fragment/bin/chromium\"\n"), "Hermes' browser, headed, on the image's Chromium, in the profile's own config: {p}");
         let overlay_browser: Vec<&str> = m.lines().skip_while(|l| *l != "browser:").skip(1).take_while(|l| l.starts_with("  ")).collect();
         assert_eq!(overlay_browser, ["  inactivity_timeout: 86400"], "the overlay's browser setting is its idle bound alone; the rest is each profile's: {m}");
-        assert!(p.contains("terminal:\n  home_mode: \"profile\"\n  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\"]\n"), "its terminal acts as the agent, in its own home: {p}");
+        assert!(p.contains("terminal:\n  home_mode: \"profile\"\n  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\"]\n"), "its terminal acts as the agent, in its own home: {p}");
         assert!(p.contains("\n  cwd: \"/data/work/juniper--k3x9\"\n"), "its terminal works in its work directory: {p}");
         assert_eq!(work_dir("juniper--k3x9"), PathBuf::from("/data/work/juniper--k3x9"));
         assert!(
@@ -1816,7 +1905,7 @@ mod tests {
     #[test]
     fn every_agent_is_told_its_chat_files_are_on_its_computer() {
         let m = managed_config(&[], CARD_TIMEOUT_S);
-        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}"));
+        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}"));
         // its disk, read by itself, and the skill that makes room on it
         assert!(DISK.contains("du -sh /data") && DISK.contains("du -sh --apparent-size /data") && DISK.contains("disk-space-finite") && !DISK.contains(['`', '\n', '$']) && DISK.len() < 450, "{DISK}");
         assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "its files beside how to ask, in the relay's hint: {m}");
@@ -1890,6 +1979,48 @@ mod tests {
             assert!(SIMPLEX.contains(said), "{said}: {SIMPLEX}");
         }
         assert!(!SIMPLEX.contains(['`', '\n', '$', '"', '|']) && SIMPLEX.len() < 160, "one short plain line: {SIMPLEX}");
+    }
+
+    /// Goal (Austin, 2026-12-02, FIN-988: asked to connect GitHub on preview,
+    /// his agent loaded the bundled `github` skill rather than `fragment` and
+    /// asked him to paste a token in chat, then pointed him to Hermes
+    /// Desktop's settings): every agent is told, on every turn in our chats,
+    /// never to ask for a secret in chat, as a file, or in a desktop app, and
+    /// to run `fragment vault ask` instead; and the `fragment` skill's first
+    /// page says the same. Method: the overlay's relay hint after `DISK`, its
+    /// words, and the page's Connections section.
+    #[test]
+    fn every_agent_is_told_to_ask_for_secrets_through_the_vault() {
+        let m = managed_config(&[], CARD_TIMEOUT_S);
+        assert!(relay_hint().ends_with(&format!("{DISK}\n\n{SECRETS}")), "after disk: {}", relay_hint());
+        assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "in the relay's hint: {m}");
+        for said in [
+            "Never ask your owner to paste a secret, token or API key in chat",
+            "attach it as a file",
+            "save it in a desktop app",
+            "fragment vault ask <name> --why \"<one line>\" --to <host>",
+            "masked card",
+            "placeholder, never the value",
+            "--no-wait",
+            "/vault/ask/<id>",
+            "fragment vault wait <id>",
+            // FIN-1057: every host its API uses, the same name for another
+            // host, and the link never where the card already shows
+            "one --to per host its API uses",
+            "api.github.com",
+            "ask again by the same name: they tap Allow, no second paste",
+            "only over Telegram or SimpleX",
+            "never in Finite's own chat, where the card already shows",
+        ] {
+            assert!(SECRETS.contains(said), "{said}: {SECRETS}");
+        }
+        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 600, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
+        let page = include_str!("computer.md");
+        let section = page.split("\n## ").find(|s| s.starts_with("Connections\n")).expect("computer.md has Connections");
+        let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>", "per host its API uses", "Only over Telegram/SimpleX (not Finite's chat)"] {
+            assert!(section.contains(said), "computer.md, \"Connections\", says {said}: {section}");
+        }
     }
 
     /// Goal (Paul, 2026-10-26: "it has to be clear obvious and reliable where
@@ -2003,6 +2134,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Goal (a teammate's computer, 2026-12-08: 33 headless Chromium
+    /// profiles left in Hermes' home, and every hold failed): a headless
+    /// call of distro Chromium, however started, gets its config and cache
+    /// homes in `/tmp`, where its throwaway profile and cache go; any other
+    /// call keeps its own. Run here by `sh`, sourced as Debian's launcher
+    /// sources it (a launcher of its shape), whose own check is below.
+    #[test]
+    fn a_headless_chromium_keeps_its_throwaway_profile_in_tmp() {
+        let dir = std::env::temp_dir().join(format!("hermes-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chromium.d")).unwrap();
+        std::fs::write(dir.join("chromium.d/fragment-headless"), chromium_hook()).unwrap();
+        let launcher = format!(
+            "#!/bin/sh\nfor file in {}/chromium.d/*; do\n  . $file\ndone\necho \"config=${{XDG_CONFIG_HOME-unset}} cache=${{XDG_CACHE_HOME-unset}} left=${{fragment_arg-unset}} args=$*\"\n",
+            dir.display()
+        );
+        std::fs::write(dir.join("chromium"), launcher).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("sh").arg(dir.join("chromium")).args(args).env_remove("XDG_CONFIG_HOME").env_remove("XDG_CACHE_HOME").env("HOME", "/data/hermes").output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap().trim().to_string();
+        let moved = format!("config=/tmp/fragment-chromium-{uid}/config cache=/tmp/fragment-chromium-{uid}/cache left=unset");
+        for headless in [&["--headless", "--dump-dom", "about:blank"][..], &["--no-sandbox", "--headless=new", "--print-to-pdf=/tmp/r.pdf", "file:///tmp/r.html"], &["--headless=old", "--headless"], &["-headless", "about:blank"], &["--headless", "--", "report.html"]] {
+            assert_eq!(run(headless), format!("{moved} args={}\n", headless.join(" ")), "{headless:?}");
+        }
+        for headed in [&["--user-data-dir=/p", "https://example.com"][..], &["https://example.com/--headless"], &["--headless-mode", "about:blank"], &["report.html", "--", "--headless"], &[]] {
+            assert_eq!(run(headed), format!("config=unset cache=unset left=unset args={}\n", headed.join(" ")), "{headed:?}");
+        }
+        // Debian's launcher's own lines (trixie's chromium 154 to 156), and one without them
+        let debian = "# Source additional settings\nfor file in /etc/chromium.d/*; do\n  test $file = /etc/chromium.d/README || expr $file : .*\\.dpkg > /dev/null || . $file\ndone\n";
+        assert!(launcher_sources_hooks(debian));
+        assert!(!launcher_sources_hooks("#!/bin/sh\nexec /usr/lib/chromium/chromium \"$@\"\n"));
+        assert_eq!(Path::new(CHROMIUM_HOOK).parent(), Some(Path::new("/etc/chromium.d")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Hermes' container guesses, pinned: each named once, as Hermes reads
     /// it. The home mode is also each profile's config's (Hermes reads a
     /// served profile's from it alone), the same value, and nothing else the
@@ -2092,6 +2260,12 @@ mod tests {
             placeholder: placeholder.into(),
             hosts: vec!["api.perplexity.ai".into()],
             model_base: None,
+            account_id: None,
+            account: None,
+            nickname: None,
+            default: false,
+            access: None,
+            granted: vec![],
         }
     }
 
@@ -2230,13 +2404,32 @@ mod tests {
             credential("perplexity", &["PERPLEXITY_API_KEY"], &format!("fck_perplexity_{tag}")),
             credential("google", &["GOOGLE_OAUTH_ACCESS_TOKEN"], &format!("fcx_google_{tag}")),
         ];
-        let e = profile_env(&a);
-        assert!(e.contains(&format!("\nPERPLEXITY_API_KEY=fck_perplexity_{tag}\n")) && e.contains(&format!("\nGOOGLE_OAUTH_ACCESS_TOKEN=fcx_google_{tag}\n")), "{e}");
-        let s = credentials_sh(&a);
-        assert!(s.contains(&format!("\nexport PERPLEXITY_API_KEY='fck_perplexity_{tag}'\n")), "{s}");
+        let e = profile_env_at(
+            &a,
+            Some(Path::new("/data/hermes/profiles/juniper--k3x9/connections.json")),
+            Some(Path::new("/var/lib/fragment-run/ready.json")),
+        );
+        assert!(
+            e.contains("\nFRAGMENT_CONNECTIONS_FILE=/data/hermes/profiles/juniper--k3x9/connections.json\n")
+                && e.contains("\nFRAGMENT_READY_FILE=/var/lib/fragment-run/ready.json\n")
+                && e.contains(&format!("\nPERPLEXITY_API_KEY=fck_perplexity_{tag}\n"))
+                && e.contains(&format!("\nGOOGLE_OAUTH_ACCESS_TOKEN=fcx_google_{tag}\n")),
+            "{e}"
+        );
+        let s = credentials_sh_at(
+            &a,
+            Some(Path::new("/data/hermes/profiles/juniper--k3x9/connections.json")),
+            Some(Path::new("/var/lib/fragment-run/ready.json")),
+        );
+        assert!(
+            s.contains("\nexport FRAGMENT_CONNECTIONS_FILE='/data/hermes/profiles/juniper--k3x9/connections.json'\n")
+                && s.contains("\nexport FRAGMENT_READY_FILE='/var/lib/fragment-run/ready.json'\n")
+                && s.contains(&format!("\nexport PERPLEXITY_API_KEY='fck_perplexity_{tag}'\n")),
+            "{s}"
+        );
         let env = ["GOOGLE_OAUTH_ACCESS_TOKEN".to_string(), "PERPLEXITY_API_KEY".to_string(), "XAI_API_KEY".to_string()];
         let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &env, Path::new("/c.sh"));
-        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"GOOGLE_OAUTH_ACCESS_TOKEN\"]"), "{p}");
+        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\", \"GOOGLE_OAUTH_ACCESS_TOKEN\"]"), "{p}");
     }
 
     /// Every pinned provider name, plus dynamic internal secrets, is
@@ -2248,7 +2441,7 @@ mod tests {
         env.extend(["AUXILIARY_TEST_API_KEY", "AUXILIARY_TEST_BASE_URL", "GATEWAY_RELAY_TEST_TOKEN", "GATEWAY_RELAY_TEST_SECRET", "GATEWAY_RELAY_TEST_KEY", "GOOGLE_OAUTH_ACCESS_TOKEN", "X_API_BEARER_TOKEN"].map(str::to_string));
         let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &env, Path::new("/c.sh"));
         let passed = p.lines().find(|l| l.starts_with("  env_passthrough:")).unwrap();
-        assert_eq!(passed, "  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"GOOGLE_OAUTH_ACCESS_TOKEN\", \"X_API_BEARER_TOKEN\"]");
+        assert_eq!(passed, "  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\", \"GOOGLE_OAUTH_ACCESS_TOKEN\", \"X_API_BEARER_TOKEN\"]");
     }
 
     /// Invalid: a credential the platform sent out of shape (a name an image
@@ -2266,7 +2459,7 @@ mod tests {
         ];
         assert_eq!(credential_vars(&a), vec![("A_KEY".to_string(), format!("fck_a_{tag}"))]);
         let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://m"), &["FRAGMENT_FOR".into(), "HERMES_HOME".into(), "A_KEY".into()], Path::new("/c.sh"));
-        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"A_KEY\"]"), "{p}");
+        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\", \"A_KEY\"]"), "{p}");
         assert!(!credentials_sh(&a).contains("rm -rf"));
     }
 

@@ -19,6 +19,7 @@
 
 pub mod display;
 pub mod fake;
+pub mod fpac;
 pub mod hermes;
 pub mod model;
 pub mod rfb;
@@ -35,6 +36,18 @@ use fragment_bridge::driver::{self, BridgeError, Config};
 use fragment_bridge::engine::Settings;
 use fragment_bridge::runtime::script::{Script, ScriptConfig};
 use fragment_bridge::runtime::{Command, Runtime, RuntimeFuture, RuntimeIo};
+
+/// The platform the Docker lane builds and runs the images for:
+/// `FRAGMENT_DOCKER_PLATFORM`, or Cloudflare's, linux/amd64. The lane's
+/// arm64 jobs (images.yml) set linux/arm64, a self-hosted box's on Apple
+/// silicon, on an arm64 runner: native, never emulated.
+pub fn platform() -> &'static str {
+    match std::env::var("FRAGMENT_DOCKER_PLATFORM").as_deref() {
+        Err(_) | Ok("linux/amd64") => "linux/amd64",
+        Ok("linux/arm64") => "linux/arm64",
+        Ok(other) => panic!("FRAGMENT_DOCKER_PLATFORM is linux/amd64 or linux/arm64, not {other:?}"),
+    }
+}
 
 /// A fresh directory under the target dir, for one test's state.
 pub fn dir(name: &str) -> PathBuf {
@@ -110,7 +123,7 @@ pub struct Running {
 }
 
 pub fn config(api: &str, state: &Path, settings: Settings) -> Config {
-    Config { api: api.to_string(), state_dir: state.join("bridge"), media_dir: state.join("media"), media_max_bytes: fragment_bridge::limits::SCRATCH_MAX_BYTES, restore_pending: false, restored: state.join("restored"), hold: hold_path(state), held: held_path(state), left_out: vec![], settings, agents_file: None, screen: None, keepalive_ping: Duration::from_millis(fragment_bridge::limits::KEEPALIVE_PING_MS), computer_every: Duration::from_millis(fragment_bridge::limits::COMPUTER_EVERY_MS), simplex: None }
+    Config { api: api.to_string(), state_dir: state.join("bridge"), media_dir: state.join("media"), media_max_bytes: fragment_bridge::limits::SCRATCH_MAX_BYTES, restore_pending: false, restored: state.join("restored"), hold: hold_path(state), held: held_path(state), saving: state.join("saving"), left_out: vec![], settings, agents_file: None, screen: None, keepalive_ping: Duration::from_millis(fragment_bridge::limits::KEEPALIVE_PING_MS), computer_every: Duration::from_millis(fragment_bridge::limits::COMPUTER_EVERY_MS), simplex: None }
 }
 
 /// A bridge on the test's runtime, beside the fakes, as the tests have run

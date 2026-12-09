@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use fragment_proto::{canonical_json, limits, AddSchedule, ChannelDecl, ErrorCode, Role};
+use fragment_proto::{canonical_json, kept_raw, limits, AddSchedule, ChannelDecl, ErrorCode, Role};
 use serde_json::Value;
 
 use crate::cron::Cron;
@@ -52,6 +52,9 @@ pub enum Refusal {
     /// Whose ask it is (FIN-720) is no longer in the fragment: as if they
     /// asked now, they could not post there.
     AskerGone,
+    /// Its record, as kept, is JSON serde_json will not keep as raw JSON
+    /// (`fragment_proto::kept_raw`): its fire's append would refuse it.
+    Unkept(String),
 }
 
 impl Refusal {
@@ -60,7 +63,7 @@ impl Refusal {
         match self {
             Refusal::RecordTooLarge(_) => ErrorCode::TooLarge,
             Refusal::BelowPostRole { .. } | Refusal::Relays | Refusal::Answers | Refusal::AskerGone => ErrorCode::Forbidden,
-            Refusal::Cron(_) | Refusal::TooOften(_) | Refusal::NoChannel(_) | Refusal::TakesNoPosts(_) | Refusal::FromMembers(_) => ErrorCode::InvalidRequest,
+            Refusal::Cron(_) | Refusal::TooOften(_) | Refusal::NoChannel(_) | Refusal::TakesNoPosts(_) | Refusal::FromMembers(_) | Refusal::Unkept(_) => ErrorCode::InvalidRequest,
         }
     }
 }
@@ -83,6 +86,7 @@ impl fmt::Display for Refusal {
             Refusal::Relays => write!(f, "a scheduled record is the fragment's own, and relays no one (`relayed`): an agent's owner's words come only through a door its owner opened"),
             Refusal::Answers => write!(f, "a scheduled record is the fragment's own, and answers no question (`answers`): only whom a question asks answers it, in their own post"),
             Refusal::AskerGone => write!(f, "whoever asked for this schedule is no longer in this fragment, so it fires no more for them"),
+            Refusal::Unkept(why) => write!(f, "a scheduled record: {why}"),
         }
     }
 }
@@ -114,6 +118,7 @@ pub fn check(add: &AddSchedule) -> Result<Checked, Refusal> {
     if body.len() > limits::RECORD_SCHEDULE_BODY_MAX_BYTES {
         return Err(Refusal::RecordTooLarge(body.len()));
     }
+    kept_raw(&body).map_err(Refusal::Unkept)?;
     const { assert!(limits::RECORD_SCHEDULE_BODY_MAX_BYTES < limits::RECORD_BODY_MAX_BYTES, "a scheduled record fits a channel record") };
     fires(&add.record)?;
     Ok(Checked { cron, expr, channel: add.channel.clone(), body })
@@ -152,6 +157,16 @@ pub fn admit_channel(channel: &str, decl: Option<&ChannelDecl>, builtin: bool, r
         return Err(Refusal::BelowPostRole { channel: channel.to_string(), post });
     }
     Ok(())
+}
+
+/// Whether someone holding `role` sees a schedule on a channel whose read
+/// role is `read` (`None`: the fragment declares it no longer). A schedule
+/// carries the body each fire appends, so it is shown as that record is:
+/// to a role that may read its channel (cell/src/channels.rs
+/// `channel_read_role`, the one read check). One on a channel no longer
+/// declared has no reader but its owner, who may still see and remove it.
+pub fn shown(role: Role, read: Option<Role>) -> bool {
+    role >= read.unwrap_or(Role::Owner)
 }
 
 /// Which kept schedule an add is the same as, its replay (FIN-720): the
@@ -268,6 +283,18 @@ mod tests {
 
     fn channel(post: Option<Role>, from: Option<IdentityKind>) -> ChannelDecl {
         ChannelDecl { read: Role::Viewer, post, signed_in: false, from, listed: None, newest: vec![] }
+    }
+
+    /// A record serde_json will not keep as raw JSON, kept as canonical
+    /// JSON (an object whose least key is `fragment_proto::RESERVED_KEY`),
+    /// is refused at its add, 400; with a key before it, it is kept.
+    #[test]
+    fn a_record_serde_json_will_not_keep_is_refused() {
+        let named = |before: &str| -> serde_json::Value { serde_json::from_str(&format!(r#"{{"{before}":1,"{}":2}}"#, fragment_proto::RESERVED_KEY)).unwrap() };
+        let refused = check(&add("0 * * * *", named("b"))).unwrap_err();
+        assert!(matches!(refused, Refusal::Unkept(_)) && refused.code() == ErrorCode::InvalidRequest, "{refused}");
+        assert!(refused.to_string().contains(fragment_proto::RESERVED_KEY), "{refused}");
+        assert!(check(&add("0 * * * *", named("!"))).is_ok());
     }
 
     /// Valid: an hourly, a weekday and a quarter-hourly schedule, kept with
@@ -391,5 +418,23 @@ mod tests {
         ] {
             assert_eq!(said(expr), words, "{expr}");
         }
+    }
+
+    /// A schedule's record is shown as its channel's records are: to a
+    /// role that may read the channel, and to no one less (a viewer sees
+    /// no record of an editors' or an owner's channel). One whose channel
+    /// is no longer declared, to its owner alone.
+    #[test]
+    fn a_schedule_shows_as_its_channel_reads() {
+        let roles = [Role::Public, Role::Viewer, Role::Editor, Role::Owner];
+        for read in roles {
+            for role in roles {
+                assert_eq!(shown(role, Some(read)), role >= read, "{role:?} on a channel {read:?} reads");
+            }
+        }
+        assert!(!shown(Role::Viewer, Some(Role::Editor)), "a viewer sees no schedule of an editors' channel");
+        assert!(!shown(Role::Editor, Some(Role::Owner)), "an editor sees no schedule of an owner's channel");
+        assert!(shown(Role::Viewer, Some(Role::Viewer)), "a viewer sees one of a viewers' channel");
+        assert!(shown(Role::Owner, None) && !shown(Role::Editor, None) && !shown(Role::Viewer, None), "a channel no longer declared: its owner alone");
     }
 }

@@ -3,7 +3,68 @@
 Shortcuts are allowed only through this ledger (engineering style §1).
 Each entry says what the shortcut is, where and why, its risk, and the
 condition that deletes it. An entry without a delete condition is
-unfinished design, not debt.
+unfinished design, not debt. From 2026-12-02, a PR that adds or changes
+an entry for code kept for older releases, moves or rollbacks also names
+the date by which it goes (AGENTS.md, "Rules and approvals").
+
+## A move's chat is a meta row
+
+- **Shortcut:** two per-move hints are kept in the Migrations object's
+  `meta` rather than columns of `moves`: the chat a move's Yes named for
+  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`)
+  and whether staff's retry began from a finished upgrade waiting for
+  `retire` (FIN-1136, `repair:<old>`, `repair_key`). A Yes writes
+  `chat:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
+  `retiring` move sets `repair:<old>`; leaving the import/held cycle or
+  forgetting the move clears it; `routine` reads both.
+- **Why:** a Migrations step would have the object refuse the release
+  before, and production keeps its rollback (docs/MODEL.md, "Schemas").
+  A release before `chat:<old>` ignores it (its routines name no chat and
+  its `/move` opens the agent's own chat); the release before `repair:<old>`
+  already reads `chat:<old>` and ignores `repair:<old>` (its routines send
+  the plain import sentence while preserving chat routing).
+- **Risk:** a move forgotten under the release before (a rollback) leaves
+  its row behind: `chat:<old>` clears on the next Yes, and `repair:<old>`
+  clears on Yes or any exit out of `asked`/`staging`/`importing`/`held`.
+- **Delete when:** the next Migrations step that makes its release
+  forward only lands, and by 2027-03-31 with a step of its own if none
+  has. That step adds `moves.chat` and `moves.repair`, copies each meta
+  row into them and deletes them, and `chat_key` / `repair_key` go.
+
+## Two install lines name a CLI release by hand
+
+- **Shortcut:** `README.md` and `docs/self-host/install.md` fetch the CLI
+  from its exact release on GitHub, v0.15.26 (`PINNED_CLI` in
+  xtask/src/main.rs), not from a platform's `/cli/` as every other
+  install line does (`cli_download`, cell/src/lib.rs).
+- **Why:** both are read on GitHub as soon as they merge, before
+  finite.chat runs a release that serves `/cli/` (and while a rollback
+  could still go back to one that doesn't), and a box on a release packed
+  before `/cli/` has no such route.
+- **Risk:** their readers install v0.15.26 while a newer CLI is out. It
+  works: an older client reads every newer answer (`cargo xtask wire`),
+  and a released CLI tells its person when finite.chat names a newer one.
+  A box's people get no such notice.
+- **Delete when:** production has served `/cli/` for a week with no
+  rollback target before it, and a box release names its CLI
+  (`Manifest::cli`), by 2026-12-31: the README fetches from
+  `https://finite.chat/cli/`, the self-host guide from
+  `https://chat.example.net/cli/`, and `PINNED_CLI` goes.
+
+## The root lock's ws is newer than miniflare asks for
+
+- **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
+  wrangler's miniflare, which pins it to exactly 8.21.0.
+- **Why:** 8.21.0 has a memory-exhaustion denial of service through
+  automatic pong replies (GHSA-37g9-w4hg-h9qr, high), fixed in 8.23.0,
+  and miniflare's newest release still pins 8.21.0, so no wrangler bump
+  reaches the fix (FIN-928). 8.23.0 is the same major line, and miniflare
+  is dev, e2e and deploy tooling, never in the Worker.
+- **Risk:** miniflare runs on a `ws` it wasn't released with; the e2e is
+  what says it still works.
+- **Delete when:** the wrangler the repo pins brings a miniflare whose own
+  `ws` is 8.23.0 or later. Then drop the override, and the lock keeps
+  miniflare's.
 
 ## A deleted fragment's owner-named repo stays at code.storage
 
@@ -24,6 +85,36 @@ unfinished design, not debt.
   their owner (the rollout's fence past it). Then a sweep deletes the
   repos no live fragment names (FIN-540), and `repo_goes` takes every
   deleted life's repo.
+
+## An agent's ask of its person is polled
+
+- **Shortcut:** `fragment vault ask` reads its ask every 2 s until it ends
+  (`GET /api/vault/asks/{id}`, cli/src/main.rs `vault_ask`), at most ten
+  minutes and a minute past: about 330 reads, each the registry's and the
+  person's Vault's.
+- **Why:** the first cut of an agent's ask (FIN-466) keeps to the routes
+  the Vault has; a socket the CLI follows is a route and a watch of its own.
+- **Risk:** a person slow to answer costs their agent's ask its reads; a
+  few at once are a few hundred small calls.
+- **Delete when:** the Vault tells an ask's end on a socket the agent's CLI
+  holds (as the list's watch tells a page), and the CLI waits on it.
+
+## The app's yes to a fragment names no life
+
+- **Shortcut:** a yes given on the platform's own page ("Continue to X as
+  you?") names the life of the name it asked about, and holds only while
+  that is still the name's (`Mint::life`, `site_signin::still_its_life`;
+  FIN-678). The iPhone app asks the person itself and then signs
+  `POST /api/f/{name}/session` with `consent: true`, which names no life,
+  so its yes is taken for whatever life holds the name as it is sent.
+- **Why:** naming the life there is a change to that route's body and to
+  the app, which shows its own confirmation; the platform's page was
+  fixed first (Codex on #1548).
+- **Risk:** someone who leaves the app's confirmation open while its
+  fragment is deleted and its name made again by someone else, then says
+  yes, signs in to the new fragment, which learns who they are.
+- **Delete when:** the app sends the life its first ask answered (the
+  route's answer carries it), and the route refuses a yes naming none.
 
 ## Seats held before their history began have no entry
 
@@ -51,16 +142,16 @@ unfinished design, not debt.
   mail fake (`FRAGMENT_MAIL_URL`). A self-hosted node has no mailer: celld
   binds `EMAIL` with workerd's class and every send rejects
   (`E_NO_MAILER`, "this node has no mailer"), which the cell takes as any
-  failed send (`upstream_failed`). An invite to someone new is refused and
-  not kept; a key's or an export's mail is logged as failed; an org's
-  `mailed` and a trial's send say it was not sent. Paul, 2026-10-22: not
-  solved in this pass.
-- **Risk:** on a self-hosted box, people new to it cannot be invited by
-  mail, and nothing mailed reaches anyone. Whether a box with no mailer
-  should still make invites is a product rule, its own PR.
+  failed send (`upstream_failed`). A deployment with no `mail_from` (a
+  box) keeps an invite by email unmailed, among its person's notices; a
+  key's or an export's mail is logged as failed; an org's `mailed` and a
+  trial's send say it was not sent. Paul, 2026-10-22: not solved in this
+  pass.
+- **Risk:** on a self-hosted box, nothing mailed reaches anyone: an
+  invitee learns of an invite only when they next sign in, and no one is
+  mailed when a key is added to their account.
 - **Delete when:** celld relays mail for its node (SMTP, or a company's
-  relay, behind the same binding: its `SendEmail`'s seam), or that product
-  rule lands.
+  relay, behind the same binding: its `SendEmail`'s seam; FIN-1076).
 
 ## A self-hosted box signs in through WorkOS's surface
 
@@ -660,7 +751,9 @@ unfinished design, not debt.
 
 - **Shortcut:** a computer's `fragment sync`, `deploy`, `rollback` and
   `drafts` hold a 15-minute repo token
-  (`fragment_core::codestorage::guest_api`).
+  (`fragment_core::codestorage::guest_api`). On a box whose store is at a
+  loopback address (macrofiche, docs/self-host.md seam 5) the guest
+  reaches it through its egress, still with that token.
 - **Risk:** a credential in a guest that otherwise holds none (decision
   43).
 - **Delete when:** a computer's sync and deploy go through its API
@@ -767,17 +860,15 @@ unfinished design, not debt.
   ended. **Delete when:** Paul sets the hold (one constant), or the
   turn's end is its runtime's word rather than its computer's.
 
-## A computer's turns route is answered and ignored
+## An old bridge's turns route answers 404
 
-- **Shortcut:** `/api/computer/turns` and the bridge's `driver::Turns`
-  that calls it stay while computers run images whose bridge tells its
-  turns: what it opens is not taken, and its end of a turn it told
-  before place-opened turns still ends that turn, so a turn running
-  across that deploy stays held (cell/src/runs_on.rs `turns`).
-- **Risk:** a computer can end early only the turns it told before that
-  release, as it could then; a call a turn, and code nothing else reads.
-  **Delete when:** every computer runs an image whose bridge no longer
-  calls it (FIN-615 PR 8, with bare `for=`).
+- **Shortcut:** the egress answers `/api/computer/turns` 404 (cell/src/computer.rs
+  `egress_api`), so a bridge from before FIN-615 PR 8, which tells its turns
+  there, takes it as nothing to tell (its `unknown_ok`). Sent on through
+  `asked`, someone else's ask could refuse it (403), which that bridge
+  takes as its claim unanswered, and its turn would never run.
+- **Risk:** none but one arm of code that nothing new calls.
+- **Delete when:** every computer runs an image from FIN-615 PR 8 on.
 
 ## A card's answer resumes nothing
 
@@ -895,12 +986,14 @@ unfinished design, not debt.
 - **Risk:** slower isolate starts and less memory for every object, and
   an easier next raise. Every fragment's isolate carries machinery it
   never uses.
-- **Delete when:** the cell is split into Workers of their own, so a
+- **Delete when:** the cell is split into pieces of their own, so a
   fragment carries only its own machinery (Paul, 11-10: "eventually we
   should refactor so these are multiple workers not a monolith… why
   should every fragment need all this machinery"), and the move's code
-  is removed (FIN-463's debt entry). First candidates: the Migrations
-  object, the export's archive builder, the Computer DO's routes.
+  is removed (FIN-463's debt entry). An object leaves as a Wasm module
+  of its own in the cell's Worker (decision 72): SearchIndex first
+  (FIN-993), then the Computer (FIN-986), its egress staying the cell's;
+  next the Migrations object and the export's archive builder.
 
 ## The admin Worker deploys after the cell, not with it
 
@@ -1276,20 +1369,25 @@ unfinished design, not debt.
 - **Delete when:** someone needs old versions of large files, and a
   per-fragment policy keeps those the last N live commits name.
 
-## Files depend on code.storage, a hosted service with no self-hosted twin
+## The hosted fleet's files depend on code.storage, a hosted service
 
-- **Shortcut:** files live in code.storage through its REST API
-  (cell/src/cs.rs, cli/src/sync/); the only twin is the fake.
-- **Risk:** not self-hostable; one outage stops every fragment's files.
-- **Delete when:** a self-hostable service answers the same REST subset
-  with the fake's rules as its conformance suite and the e2e passing on
-  it, or files move to Cloudflare Artifacts once it has a commit API or
-  reaches GA (decision 1).
+- **Shortcut:** the hosted fleet's files live in code.storage through
+  its REST API (cell/src/cs.rs, cli/src/sync/). A self-hosted box has
+  its twin, macrofiche, which answers the same routes and passes the
+  e2e (docs/self-host.md, seam 5); the hosted fleet does not run it.
+- **Risk:** one outage of code.storage stops every hosted fragment's
+  files.
+- **Delete when:** the hosted fleet's files live in a store we run
+  (macrofiche on our own machines, proven by the whole e2e on it and a
+  carry of every repo with its history), or files move to Cloudflare
+  Artifacts once it has a commit API or reaches GA (decision 1).
 
 ## The cell signs code.storage tokens for any repo a fragment names
 
 - **Shortcut:** a repo's id is code.storage's, so `codestorage_token`
-  (cell/src/keys.rs) signs for any repo the supervisor names.
+  (cell/src/keys.rs) signs for any repo the supervisor names. macrofiche
+  takes the same tokens (one org key for every repo), so a self-hosted
+  box carries this as it is.
 - **Risk:** a tricked supervisor gets another fragment's repo.
 - **Delete when:** tokens are signed only for the repo the fragment's
   creation recorded, checked on every token, with a test.
@@ -1377,7 +1475,7 @@ unfinished design, not debt.
 
 - **Shortcut:** xtask reads a deployment's `models` naming `cheap`,
   `medium`, `fallback` and `vision` as the routes they meant
-  (fragment_core::models `legacy`, deploy.rs `models_cell`); the e2e's
+  (fragment_core::models `legacy`, crates/devstack/src/models.rs `cell`); the e2e's
   configs and most of core's model tests are of that shape.
 - **Risk:** two shapes of one config; an error names `models.slots.<x>`
   for a file that wrote `models.<x>`.
@@ -1389,8 +1487,9 @@ unfinished design, not debt.
 
 - **Shortcut:** xtask gives a deployment's `models` that names no
   `transcription` slot Workers AI's Whisper large v3 turbo at its 46.63
-  neurons a minute (deploy.rs `TRANSCRIPTION_UNTIL_NAMED`, in
-  `models_cell`; a config naming no `models` is read as `{}`), where every
+  neurons a minute (crates/devstack/src/models.rs
+  `TRANSCRIPTION_UNTIL_NAMED`, in `cell`, which deploy.rs reads a config's
+  `models` with; a config naming no `models` is read as `{}`), where every
   deployment transcribed before the slot was its config's (FIN-742). The
   cell names no transcription model: without the slot it transcribes
   nothing.
@@ -1399,10 +1498,11 @@ unfinished design, not debt.
   lands first and the configs follow.
 - **Risk:** a model named in tooling, not config, until the configs
   name it; a box's models file without the slot is given a model its node
-  cannot run.
+  cannot run; and a deployment with a private route refuses every memo on
+  it, as it is not private, until its config names a private slot.
 - **Delete when:** fragment-deploy's `preview.jsonc` and
   `production.jsonc` name `models.transcription`, and production runs a
-  release that reads it (no rollback past it). Then `models_cell` adds
+  release that reads it (no rollback past it). Then `models::cell` adds
   nothing, and a config without the slot transcribes nothing.
 
 ## An older bridge reads the state's snapshot, not its log
@@ -1495,3 +1595,22 @@ unfinished design, not debt.
   one (FIN-780). Then each import's commit names its old brain, its
   sequence and the folders its copy could read, the page at the last
   import's commit is the base, and the file goes.
+
+## A box's release is packed by hand
+
+- **Shortcut:** a box's release is made by `cargo xtask box pack` on a
+  Linux machine of its architecture and of the box's glibc or older
+  (Debian 13 for a Mac's box), with a celld built there from the fork's
+  default branch (xtask/src/box_pack.rs), and the agents' image it names
+  pushed by hand, and handed to the box's operator. CI publishes none.
+- **Why:** the box needed to run master with no patch and no checkout
+  first (FIN-962); publishing on a tag, with celld built at a pinned
+  commit on x86_64 and arm64 runners, is its own change.
+- **Risk:** a release is as good as the machine and the celld it was
+  packed with: its manifest records the commit, the celld's version and
+  each file's SHA-256, but nothing attests where it was built.
+- **Delete when:** CI packs and publishes the box's release on a tag, its
+  celld built at a pinned fork commit for each architecture and its
+  agents' image built natively for each, pushed to a public registry by
+  digest with its provenance attested, and the install steps download it
+  from there.

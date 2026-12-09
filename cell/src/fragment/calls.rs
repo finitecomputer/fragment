@@ -27,12 +27,9 @@ use crate::deliveries::DeliveryKind;
 
 pub(crate) const HEADER: &str = "x-fragment-call";
 
-/// A call to a fragment: `PATH` names its route, the implementing type is
-/// its body, and `Answer` is what a 200 carries.
-pub(crate) trait Call: Serialize {
-    const PATH: &'static str;
-    type Answer;
-}
+/// A call to a fragment (`routed::Call`): `PATH` names its route, the
+/// implementing type is its body, and `Answer` is what a 200 carries.
+pub(crate) use crate::routed::Call;
 
 /// A record relayed through an agent's door (channels.rs `door_checked`),
 /// checked by that agent's fragment: posted by its agent `identity`,
@@ -86,6 +83,18 @@ pub(crate) struct Named {
 impl Call for FaceOf {
     const PATH: &'static str = "/call/face";
     type Answer = Named;
+}
+
+/// Its life (FIN-678): the identity its agent acts as, else its npub; none
+/// where no life holds the name (never made, or ended). What its person's
+/// Vault binds a grant to as it is set (vault.rs `lives_now`), so a
+/// fragment made again under the name is not granted it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LifeOf {}
+
+impl Call for LifeOf {
+    const PATH: &'static str = "/call/life";
+    type Answer = Option<String>;
 }
 
 /// What an agent member's owner lends it here for someone else's ask
@@ -367,6 +376,21 @@ impl Call for Report {
     type Answer = ();
 }
 
+/// What the delivery consumer asks a fragment before it sends a record
+/// delivery, and before each retry (subscriptions.rs `deliverable`):
+/// whether subscription `sub` of its life `incarnation` may still be sent
+/// its channel's records.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Deliverable {
+    pub incarnation: String,
+    pub sub: i64,
+}
+
+impl Call for Deliverable {
+    const PATH: &'static str = "/call/delivery/deliverable";
+    type Answer = bool;
+}
+
 /// What the meter's consumer tells the fragment its batch `seq` came to
 /// (meter.rs `meter_acked`).
 #[derive(Debug, Serialize, Deserialize)]
@@ -404,11 +428,14 @@ impl Call for Whose {
 }
 
 /// The finite.computer move's routine (migrations.rs), appended to this
-/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`).
+/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`),
+/// naming the chat its Yes named, if any (FIN-702).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Routine {
     pub key: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
 }
 
 impl Call for Routine {

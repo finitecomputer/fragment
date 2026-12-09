@@ -45,16 +45,6 @@ pub enum ApiError {
     TooLarge,
 }
 
-/// A call a platform from before has no route for (404) did nothing, and
-/// owes nothing: the turns it is told, which it does not take.
-fn unknown_ok(answered: Result<Value, ApiError>) -> Result<(), ApiError> {
-    match answered {
-        Ok(_) => Ok(()),
-        Err(e) if e.status() == Some(404) => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 impl ApiError {
     /// The agent is not (or no longer) in that fragment, or it is gone.
     pub fn gone(&self) -> bool {
@@ -524,6 +514,22 @@ fn encode(s: &str) -> String {
 }
 
 /// A refusal's answer: its status and `{error, message}`.
+/// A call the platform never answered: counted for its next read of the
+/// view (`reach::failed`), its words its error's and its sources'.
+fn unanswered(e: &(dyn std::error::Error + 'static)) -> ApiError {
+    let words = crate::reach::words(e);
+    crate::reach::failed(&words);
+    ApiError::Transport(words)
+}
+
+/// A call that got no answer within its deadline: counted, as any
+/// unanswered call is (`reach::failed`).
+fn timed_out(path: &str) -> ApiError {
+    let words = format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS);
+    crate::reach::failed(&words);
+    ApiError::Transport(words)
+}
+
 fn refused(status: StatusCode, bytes: &[u8]) -> ApiError {
     let v: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
     ApiError::Refused {
@@ -573,7 +579,7 @@ impl Api {
         };
         let req = req.body(whole(body)).map_err(|e| ApiError::Transport(e.to_string()))?;
         let call = async {
-            let res = self.client.request(req).await.map_err(|e| ApiError::Transport(e.to_string()))?;
+            let res = self.client.request(req).await.map_err(|e| unanswered(&e))?;
             let status = res.status();
             let bytes = Limited::new(res.into_body(), max).collect().await.map_err(|e| {
                 if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
@@ -586,7 +592,7 @@ impl Api {
         };
         let (status, bytes) = match tokio::time::timeout(Duration::from_millis(limits::HTTP_TIMEOUT_MS), call).await {
             Ok(r) => r?,
-            Err(_) => return Err(ApiError::Transport(format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS))),
+            Err(_) => return Err(timed_out(path)),
         };
         if status.is_success() {
             return Ok(bytes);
@@ -599,8 +605,8 @@ impl Api {
     /// `ANSWER_MAX_BYTES`) as `Refused`.
     async fn head_of(&self, req: Request<ReqBody>, path: &str) -> Result<Response<Incoming>, ApiError> {
         let res = match tokio::time::timeout(Duration::from_millis(limits::HTTP_TIMEOUT_MS), self.client.request(req)).await {
-            Ok(r) => r.map_err(|e| ApiError::Transport(e.to_string()))?,
-            Err(_) => return Err(ApiError::Transport(format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS))),
+            Ok(r) => r.map_err(|e| unanswered(&e))?,
+            Err(_) => return Err(timed_out(path)),
         };
         if res.status().is_success() {
             return Ok(res);
@@ -630,12 +636,20 @@ impl Api {
     /// has (`disk::query`: the start line's numbers).
     pub async fn computer(&self, simplex: bool) -> Result<Computer, ApiError> {
         let disk = crate::disk::query();
-        let query: Vec<&str> = [if simplex { "simplex=1" } else { "" }, disk.as_str()].into_iter().filter(|q| !q.is_empty()).collect();
+        let (reach, told) = crate::reach::query();
+        let query: Vec<&str> = [if simplex { "simplex=1" } else { "" }, disk.as_str(), reach.as_str()].into_iter().filter(|q| !q.is_empty()).collect();
         let path = if query.is_empty() { "/api/computer".to_string() } else { format!("/api/computer?{}", query.join("&")) };
-        let c: Computer = self.json(Method::GET, &path, None, None).await?;
+        let c: Computer = match self.json(Method::GET, &path, None, None).await {
+            Ok(c) => c,
+            Err(e) => {
+                crate::reach::unsaid(told);
+                return Err(e);
+            }
+        };
         if !disk.is_empty() {
             crate::disk::said();
         }
+        crate::reach::said(told);
         if c.agents.len() > limits::AGENTS_MAX {
             return Err(ApiError::Decode(format!("{} agents; a computer runs at most {}", c.agents.len(), limits::AGENTS_MAX)));
         }
@@ -662,27 +676,6 @@ impl Api {
         let why: String = why.chars().take(500).collect();
         let v: Value = self.json(Method::POST, "/unusable", None, Some(json!({ "why": why, "blank": blank, "unmountable": unmountable }))).await?;
         Ok(v["taken"] == true)
-    }
-
-    /// `PUT /api/computer/turns {life, generation, turn, place, asker?, mandate?}`, as the
-    /// agent (docs/computers.md, "The fragment API"): a turn its agent's
-    /// fragment is told it runs, so the agent's calls for its owner carry
-    /// whose ask they are. A platform from before has no such route (404:
-    /// as the agent, it goes on to the platform's API, which has none), and
-    /// is told nothing.
-    pub async fn turn_open(&self, agent: &str, (life, start): (&str, u64), turn: &str, told: &crate::engine::Told) -> Result<(), ApiError> {
-        let body = json!({ "life": life, "generation": start, "turn": turn, "place": told.place, "asker": told.asker, "mandate": told.mandate });
-        unknown_ok(self.json::<Value>(Method::PUT, "/api/computer/turns", Some(name(agent)?), Some(body)).await)
-    }
-
-    /// `DELETE /api/computer/turns {life, generation, turn?}`, as the
-    /// agent: a turn ended, or, with none named, its agent's turns taken by
-    /// this life (a bridge's start: every other life's forgotten). Each call
-    /// names the bridge life it is and its computer's start; one from a life
-    /// since retired is refused (409), and changes nothing.
-    pub async fn turn_close(&self, agent: &str, (life, start): (&str, u64), turn: Option<&str>) -> Result<(), ApiError> {
-        let body = json!({ "life": life, "generation": start, "turn": turn });
-        unknown_ok(self.json::<Value>(Method::DELETE, "/api/computer/turns", Some(name(agent)?), Some(body)).await)
     }
 
     /// `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
