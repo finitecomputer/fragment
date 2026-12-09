@@ -1,5 +1,5 @@
 //! The passkey door's pages: sign in, enroll from an invite, and manage
-//! (add a passkey, recover with a code). Each is one small HTML page and
+//! (add a passkey, get new recovery codes, recover with a code). Each is one small HTML page and
 //! the door's own script (door.js), from the door's own origin, nothing
 //! loaded from anywhere else; every value in them is escaped.
 
@@ -54,15 +54,19 @@ pub fn enroll(base: &str, invite: &str, email: &str) -> String {
     )
 }
 
-/// Another passkey (approved by one of the account's own), or a new one by
-/// a recovery code.
+/// Another passkey or new recovery codes (each approved by one of the
+/// account's own passkeys), or a new passkey by a recovery code.
 pub fn manage(base: &str) -> String {
     page(
         "Passkeys",
         &[("base", base)],
         "<form id=\"add\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Email\" required>\
 <button>Add a passkey (use one you have first)</button></form>\
-<form id=\"recover\"><input name=\"email\" type=\"email\" autocomplete=\"username\" placeholder=\"Email\" required>\
+<form id=\"newcodes\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Email\" required>\
+<button>Get new recovery codes (use a passkey you have first)</button></form>\
+<section id=\"codes\" hidden><p>Your new recovery codes. Keep them somewhere safe: your old ones no longer work, and these are not shown again.</p><pre></pre></section>\
+<form id=\"recover\"><p>Lost all your passkeys? A recovery code makes a new one, and your other passkeys stop working.</p>\
+<input name=\"email\" type=\"email\" autocomplete=\"username\" placeholder=\"Email\" required>\
 <input name=\"code\" autocomplete=\"off\" placeholder=\"Recovery code\" required><button>Make a new passkey with a recovery code</button></form>",
     )
 }

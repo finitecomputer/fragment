@@ -30,15 +30,33 @@ pub const EMAIL_BYTES_MAX: usize = 254;
 
 const FILE: &str = "accounts.json";
 const LOCK: &str = "accounts.lock";
-/// The asks an inviter's signatures answered (passkeys.rs `asked_invite`),
-/// each event's id and when: a file of its own beside the accounts, so a
-/// door of an older release reads its accounts as before, and a replay is
-/// refused across this door's restarts too.
-const ASKS: &str = "asks.json";
-/// The asks' file at most (`passkeys::ASKS_MAX` of them is some 30 KB).
-const ASKS_BYTES_MAX: u64 = 256 << 10;
+/// What the door answers once, each in a file of its own beside the
+/// accounts (so a door of an older release reads its accounts as before),
+/// so a replay is refused across this door's restarts too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Once {
+    /// The asks an inviter's signatures answered (passkeys.rs
+    /// `asked_invite`): each event's id and when.
+    Asks,
+    /// The ceremonies' flows answered (passkeys.rs `spend`): each flow's
+    /// id and when.
+    Flows,
+}
 
-/// Whether an ask is answered here for the first time.
+impl Once {
+    fn file(self) -> &'static str {
+        match self {
+            Once::Asks => "asks.json",
+            Once::Flows => "flows.json",
+        }
+    }
+}
+
+/// A once-file at most (`passkeys::ASKS_MAX` asks are some 30 KB,
+/// `passkeys::SPENT_MAX` flows some 90 KB).
+const ONCE_BYTES_MAX: u64 = 256 << 10;
+
+/// Whether an id is answered here for the first time.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ask {
     First,
@@ -205,29 +223,32 @@ impl Store {
         Ok(out)
     }
 
-    /// The ask `id` (an event's id) at `now_s`: its first time, or again
-    /// while it is remembered (`keep_s` from its first). At most `max` are
+    /// The id `id` of `once` at `now_s`: its first time, or again while it
+    /// is remembered (`keep_s` from its first). At most `max` are
     /// remembered at once: past that, `Full`. Under the exclusive lock,
     /// written before it answers.
-    pub fn ask(&self, id: &str, now_s: i64, keep_s: i64, max: usize) -> Result<Ask, StoreError> {
+    pub fn once(&self, once: Once, id: &str, now_s: i64, keep_s: i64, max: usize) -> Result<Ask, StoreError> {
         let _lock = self.lock(true)?;
-        let path = self.dir.join(ASKS);
-        let mut asks: Vec<(String, i64)> = match fs::metadata(&path) {
+        let path = self.dir.join(once.file());
+        let mut seen: Vec<(String, i64)> = match fs::metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(StoreError::Io { path, source: e }),
             Ok(meta) if meta.mode() & 0o077 != 0 => return Err(StoreError::Exposed { path, mode: meta.mode() & 0o777 }),
-            Ok(meta) if meta.len() > ASKS_BYTES_MAX => return Err(StoreError::TooLarge { path }),
+            Ok(meta) if meta.len() > ONCE_BYTES_MAX => return Err(StoreError::TooLarge { path }),
             Ok(_) => serde_json::from_slice(&fs::read(&path).map_err(io(&path))?).map_err(|e| StoreError::Malformed { path: path.clone(), why: e.to_string() })?,
         };
-        asks.retain(|(_, at)| now_s.saturating_sub(*at) <= keep_s);
-        if asks.iter().any(|(a, _)| a == id) {
+        seen.retain(|(_, at)| now_s.saturating_sub(*at) <= keep_s);
+        if seen.iter().any(|(a, _)| a == id) {
             return Ok(Ask::Again);
         }
-        if asks.len() >= max {
-            return Err(StoreError::Full("the door remembers ASKS_MAX asks at once"));
+        if seen.len() >= max {
+            return Err(StoreError::Full(match once {
+                Once::Asks => "the door remembers ASKS_MAX asks at once",
+                Once::Flows => "the door remembers SPENT_MAX flows at once",
+            }));
         }
-        asks.push((id.to_string(), now_s));
-        self.write_file(ASKS, &serde_json::to_vec(&asks).expect("asks serialize"), ASKS_BYTES_MAX)?;
+        seen.push((id.to_string(), now_s));
+        self.write_file(once.file(), &serde_json::to_vec(&seen).expect("ids serialize"), ONCE_BYTES_MAX)?;
         Ok(Ask::First)
     }
 

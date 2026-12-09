@@ -27,7 +27,7 @@ use url::Url;
 
 use crate::codes::{random_code, Codes};
 use crate::config::{Client, Config, SignIn, CALLBACK_PATH};
-use crate::passkeys::{pages, Invited, PasskeyError, Passkeys, INVITES_PATH};
+use crate::passkeys::{pages, Invited, PasskeyError, Passkeys, FLOW_BYTES_MAX, INVITES_PATH};
 use crate::oidc::{self, Authorize, OidcError, Refusal, SignInSecrets, CODE_MAX};
 use crate::person::{person_of, EMAIL_BYTES_MAX};
 use crate::provider::{ClientError, ProviderClient};
@@ -48,8 +48,10 @@ pub const QUERY_BYTES_MAX: usize = 8 * 1024;
 /// The platform's state at most (its own is 64 hex digits).
 pub const STATE_BYTES_MAX: usize = 1024;
 const _: () = assert!(CONNECTION_TIMEOUT.as_millis() > 4 * oidc::FETCH_TIMEOUT_MS as u128, "a callback's four calls to the provider fit in its connection");
-/// A passkey ceremony's body at most (a credential with its attestation).
-pub const PASSKEY_BODY_BYTES_MAX: usize = 64 * 1024;
+/// A passkey ceremony's body at most (a credential with its attestation,
+/// and a flow's token).
+pub const PASSKEY_BODY_BYTES_MAX: usize = 128 * 1024;
+const _: () = assert!(FLOW_BYTES_MAX * 2 <= PASSKEY_BODY_BYTES_MAX, "a step's flow leaves half its body to the credential");
 /// An inviter's ask at most (`{"email": …}`).
 pub const ASK_BODY_BYTES_MAX: usize = 4 * 1024;
 /// An invite's link token: 64 hex digits.
@@ -156,7 +158,7 @@ impl Shared {
     fn new(config: Config) -> Result<Shared, StartError> {
         let (provider, passkeys) = match &config.signin {
             SignIn::Provider(p) => (Some(ProviderClient::new(p.settings.clone(), p.client_secret.clone(), p.ca_pem.as_deref())?), None),
-            SignIn::Passkeys(k) => (None, Some(Passkeys::new(k.clone())?)),
+            SignIn::Passkeys(k) => (None, Some(Passkeys::new(k.clone(), &config.secret)?)),
         };
         let state_key = StateKey::of(&config.secret);
         Ok(Shared { config, codes: Mutex::new(Codes::new()), provider, passkeys, state_key })
@@ -446,6 +448,12 @@ fn need<'a>(v: &'a Option<String>, what: &'static str) -> Result<&'a str, Passke
     v.as_deref().filter(|s| !s.is_empty() && s.len() <= STATE_BYTES_MAX * 2).ok_or(PasskeyError::Refused(what))
 }
 
+/// A step's flow: its token, as long as its account's passkeys make it
+/// (passkeys.rs `FLOW_BYTES_MAX`).
+fn flow(v: &Option<String>) -> Result<&str, PasskeyError> {
+    v.as_deref().filter(|s| !s.is_empty() && s.len() <= FLOW_BYTES_MAX).ok_or(PasskeyError::Refused("no flow"))
+}
+
 fn credential<T: serde::de::DeserializeOwned>(v: &Option<serde_json::Value>) -> Result<T, PasskeyError> {
     let v = v.clone().ok_or(PasskeyError::Refused("no credential"))?;
     serde_json::from_value(v).map_err(|_| PasskeyError::Refused("that is not a passkey's answer"))
@@ -493,7 +501,7 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
     }
     let body = match Limited::new(req.into_body(), PASSKEY_BODY_BYTES_MAX).collect().await {
         Ok(body) => body.to_bytes(),
-        Err(_) => return json(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": "a step is at most 64 KiB" })),
+        Err(_) => return json(StatusCode::PAYLOAD_TOO_LARGE, json!({ "error": "a step is at most 128 KiB" })),
     };
     let Ok(step) = serde_json::from_slice::<Step>(&body) else {
         return json(StatusCode::BAD_REQUEST, json!({ "error": "not a step of this door's" }));
@@ -503,11 +511,11 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
         Ok(match path {
             "/passkeys/signin/begin" => {
                 let begun = shared.state_key.open(need(&step.state, "no sign-in to finish: start again where you began")?, now).map_err(|_| PasskeyError::Refused("this sign-in is too old: start again where you began"))?;
-                let (flow, options) = passkeys.signin_begin(begun, need(&step.email, "an email")?)?;
+                let (flow, options) = passkeys.signin_begin(begun, need(&step.email, "an email")?, now)?;
                 json!({ "flow": flow, "options": options })
             }
             "/passkeys/signin/finish" => {
-                let (begun, person) = passkeys.signin_finish(need(&step.flow, "no flow")?, &credential(&step.credential)?)?;
+                let (begun, person) = passkeys.signin_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 let to = shared.config.client(&begun.client_id).and_then(|c| c.redirect_uris.get(usize::from(begun.callback)).map(|u| (c, u)));
                 let Some((client, to)) = to else {
                     return Err(PasskeyError::Refused("this sign-in's client is no longer the door's: start again"));
@@ -524,29 +532,37 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 json!({ "flow": flow, "options": options })
             }
             "/passkeys/enroll/finish" => {
-                let codes = passkeys.enroll_finish(need(&step.flow, "no flow")?, &credential(&step.credential)?, now)?;
+                let codes = passkeys.enroll_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 let next = shared.config.clients.first().and_then(|c| c.redirect_uris.first()).map(|u| format!("{}/", u.origin().ascii_serialization())).unwrap_or_default();
                 json!({ "recovery_codes": codes, "continue": next })
             }
             "/passkeys/add/begin" => {
-                let (flow, options) = passkeys.add_begin(need(&step.email, "an email")?)?;
+                let (flow, options) = passkeys.add_begin(need(&step.email, "an email")?, now)?;
                 json!({ "flow": flow, "options": options })
             }
             "/passkeys/add/prove" => {
-                let (flow, options) = passkeys.add_prove(need(&step.flow, "no flow")?, &credential(&step.credential)?)?;
+                let (flow, options) = passkeys.add_prove(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 json!({ "flow": flow, "options": options })
             }
             "/passkeys/add/finish" => {
-                passkeys.add_finish(need(&step.flow, "no flow")?, &credential(&step.credential)?)?;
+                passkeys.add_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 json!({ "ok": true })
             }
             "/passkeys/recover/begin" => {
-                let (flow, options) = passkeys.recover_begin(need(&step.email, "an email")?, need(&step.code, "a recovery code")?)?;
+                let (flow, options) = passkeys.recover_begin(need(&step.email, "an email")?, need(&step.code, "a recovery code")?, now)?;
                 json!({ "flow": flow, "options": options })
             }
             "/passkeys/recover/finish" => {
-                passkeys.recover_finish(need(&step.flow, "no flow")?, &credential(&step.credential)?)?;
+                passkeys.recover_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 json!({ "ok": true })
+            }
+            "/passkeys/codes/begin" => {
+                let (flow, options) = passkeys.codes_begin(need(&step.email, "an email")?, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/codes/finish" => {
+                let codes = passkeys.codes_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
+                json!({ "recovery_codes": codes })
             }
             _ => return Err(PasskeyError::Refused("no such step")),
         })

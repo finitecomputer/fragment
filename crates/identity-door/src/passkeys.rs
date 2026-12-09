@@ -22,17 +22,26 @@
 //!   state's disk (store.rs `ask`), so a replay is refused across restarts.
 //! - *Every later passkey* needs the account's own: a sign-in with one of
 //!   its passkeys first, or, when they are all lost, one of its recovery
-//!   codes (`RECOVERY_CODES`, shown once at enrollment, kept as their
-//!   SHA-256, each good once). There is no other way in, and no reset by an
+//!   codes (`RECOVERY_CODES`, kept as their SHA-256, each good once). A
+//!   recovery's passkey replaces all of the account's others, so whoever
+//!   holds a lost device is shut out with it. The codes are shown once, at
+//!   enrollment; a person who proves one of their passkeys gets a new set,
+//!   which replaces the old. There is no other way in, and no reset by an
 //!   operator.
 //! - *A sign-in* names the account's email, and only that account's
 //!   passkeys can answer its challenge (user verification required).
 //!
 //! **What the browser and the door share:** nothing but the page's flow.
-//! Each flow (a challenge in progress) lives in the door's memory alone,
-//! for `FLOW_TTL`, once, at most `FLOWS_MAX` at a time; a restart forgets
-//! them, and a person begins again. The platform's own state rides sealed
-//! in the sign-in page (state.rs) and back out to its callback, as with a
+//! Each flow (a ceremony in progress: its challenge, and what it is for)
+//! rides sealed in its token (state.rs, under a key of its own), so a
+//! ceremony begun costs the door nothing, and a door restarted in the
+//! middle finishes it. A token opens for `FLOW_TTL_S`, and answers once: a
+//! step whose proof checks spends its flow, and the flows spent are kept on
+//! the state's disk (store.rs `Once::Flows`) until their tokens could no
+//! longer open, so a replay is refused across restarts too. Only a proof
+//! that checks is kept, so no one fills that list without a passkey, an
+//! invite or a recovery code of the home's. The platform's own state rides
+//! sealed in the sign-in page and back out to its callback, as with a
 //! provider. No cookie is set.
 //!
 //! **What WebAuthn checks for us:** the relying party id (the box's
@@ -43,11 +52,9 @@
 pub mod pages;
 pub mod store;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
@@ -57,13 +64,17 @@ use webauthn_rs::prelude::{
 
 use crate::codes::random_code;
 use crate::person::{subject_of, Person};
-use crate::state::Begun;
-use store::{Account, Invite, State, Store, StoreError, EMAIL_BYTES_MAX, RECOVERY_CODES};
+use crate::state::{Begun, StateKey};
+use store::{Account, Ask, Invite, Once, State, Store, StoreError, EMAIL_BYTES_MAX, PASSKEYS_MAX, RECOVERY_CODES};
 
-/// A challenge in progress, at most this long.
-pub const FLOW_TTL: Duration = Duration::from_secs(300);
-/// Challenges in progress at once, at most.
-pub const FLOWS_MAX: usize = 256;
+/// A ceremony in progress, at most this long.
+pub const FLOW_TTL_S: i64 = 300;
+/// A flow's token at most, sealed: a sign-in's carries its account's
+/// passkeys (public keys, at most `PASSKEYS_MAX`): some 12 KB at that, and
+/// some 40 KB when each has the longest credential id WebAuthn allows.
+pub const FLOW_BYTES_MAX: usize = 48 * 1024;
+/// Flows answered, each remembered for `FLOW_TTL_S`, at most at once.
+pub const SPENT_MAX: usize = 1024;
 /// An invite is good this long, unless its maker says less.
 pub const INVITE_TTL_S: i64 = 24 * 3600;
 /// An invite's own life, at most.
@@ -136,6 +147,7 @@ fn webauthn_error(e: impl std::fmt::Display) -> PasskeyError {
 }
 
 /// What a flow is waiting for.
+#[derive(Serialize, Deserialize)]
 enum Flow {
     /// A sign-in for the platform: its sealed round trip, and the account.
     SignIn { begun: Begun, account: Uuid, auth: PasskeyAuthentication },
@@ -148,21 +160,45 @@ enum Flow {
     /// A new passkey for an account whose passkeys are lost, by one of its
     /// recovery codes (spent only once the passkey is made).
     Recover { account: Uuid, code_sha256: String, reg: PasskeyRegistration },
+    /// New recovery codes for an account, once its own passkey answers.
+    Codes { account: Uuid, auth: PasskeyAuthentication },
+}
+
+/// A flow as its token holds it: its own id (what spending it keeps), and
+/// when it began.
+#[derive(Serialize, Deserialize)]
+struct Sealed {
+    id: String,
+    at_s: i64,
+    flow: Flow,
+}
+
+/// What a new passkey does to its account.
+enum Kept {
+    /// One more, approved by one of its own.
+    Added,
+    /// The only one: a recovery code's, spent with it.
+    Recovered { code_sha256: String },
 }
 
 pub struct Passkeys {
     pub config: PasskeysConfig,
     webauthn: Webauthn,
     store: Store,
-    flows: Mutex<HashMap<String, (Instant, Flow)>>,
+    /// What flows are sealed with (`StateKey::of_flows`).
+    key: StateKey,
 }
 
-/// An email as an account takes it: a mailbox, trimmed and lower-cased.
+/// An email as an account takes it: trimmed and lower-cased, and one an
+/// HTML `type=email` field takes (the WHATWG rule), with a dot in its
+/// domain: so every form of the door's takes every account's email.
 pub fn email_ok(email: &str) -> Option<String> {
     let e = email.trim().to_ascii_lowercase();
     let (local, domain) = e.split_once('@')?;
-    let ok = !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && e.len() <= EMAIL_BYTES_MAX && e.bytes().all(|b| b.is_ascii_graphic()) && !domain.contains('@');
-    ok.then_some(e)
+    let local_ok = !local.is_empty() && local.bytes().all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+/=?^_`{|}~-".contains(&b));
+    let label_ok = |l: &str| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !l.starts_with('-') && !l.ends_with('-');
+    let domain_ok = domain.contains('.') && domain.split('.').all(label_ok);
+    (local_ok && domain_ok && e.len() <= EMAIL_BYTES_MAX).then_some(e)
 }
 
 /// A verified NIP-98 header's event id (checked against its content by
@@ -203,32 +239,50 @@ fn code_sha256(given: &str) -> String {
     sha256_hex(&norm)
 }
 
+/// A new set of recovery codes: the codes, to be shown once, and their
+/// hashes, kept.
+fn new_codes() -> (Vec<String>, Vec<String>) {
+    let codes: Vec<String> = (0..RECOVERY_CODES).map(|_| recovery_code()).collect();
+    let hashes = codes.iter().map(|c| code_sha256(c)).collect();
+    (codes, hashes)
+}
+
 impl Passkeys {
-    pub fn new(config: PasskeysConfig) -> Result<Passkeys, PasskeyError> {
+    /// The door's passkeys, on its state's directory; `secret` is the
+    /// door's own (its flows are sealed with a key derived from it).
+    pub fn new(config: PasskeysConfig, secret: &[u8]) -> Result<Passkeys, PasskeyError> {
         let webauthn = WebauthnBuilder::new(&config.rp_id, &config.origin).map_err(webauthn_error)?.rp_name(&config.rp_name).build().map_err(webauthn_error)?;
         let store = Store::open(&config.state_dir)?;
-        Ok(Passkeys { config, webauthn, store, flows: Mutex::new(HashMap::new()) })
+        Ok(Passkeys { config, webauthn, store, key: StateKey::of_flows(secret) })
     }
 
-    fn put(&self, flow: Flow) -> Result<String, PasskeyError> {
-        let mut flows = self.flows.lock().expect("the flows' lock is never poisoned");
-        let now = Instant::now();
-        flows.retain(|_, (at, _)| now.duration_since(*at) < FLOW_TTL);
-        if flows.len() >= FLOWS_MAX {
-            return Err(PasskeyError::Refused("too many sign-ins are under way: try again in a minute"));
+    /// `flow`, begun at `now_s`, sealed into its token: the door keeps
+    /// nothing of it.
+    fn seal(&self, flow: Flow, now_s: i64) -> Result<String, PasskeyError> {
+        let sealed = Sealed { id: token(), at_s: now_s, flow };
+        // PASSKEYS_MAX passkeys seal well inside it (a host test measures)
+        self.key.seal_value(&sealed, FLOW_BYTES_MAX).ok_or(PasskeyError::Refused("this account's passkeys are too many to ask at once"))
+    }
+
+    /// The flow a token holds, if this door sealed it within `FLOW_TTL_S`
+    /// of `now_s`: its id, to spend once its proof checks, and the flow.
+    fn open(&self, token: &str, now_s: i64) -> Result<(String, Flow), PasskeyError> {
+        const GONE: PasskeyError = PasskeyError::Refused("this sign-in expired or was already answered: start again");
+        let s: Sealed = self.key.open_value(token, FLOW_BYTES_MAX).map_err(|_| GONE)?;
+        if !(0..FLOW_TTL_S).contains(&now_s.saturating_sub(s.at_s)) {
+            return Err(GONE);
         }
-        let id = token();
-        flows.insert(id.clone(), (now, flow));
-        assert!(flows.len() <= FLOWS_MAX);
-        Ok(id)
+        Ok((s.id, s.flow))
     }
 
-    /// The flow `id`, taken: a flow is answered once.
-    fn take(&self, id: &str) -> Result<Flow, PasskeyError> {
-        let mut flows = self.flows.lock().expect("the flows' lock is never poisoned");
-        match flows.remove(id) {
-            Some((at, flow)) if at.elapsed() < FLOW_TTL => Ok(flow),
-            _ => Err(PasskeyError::Refused("this sign-in expired or was already answered: start again")),
+    /// Spends the flow `id`, once its proof checked: a flow is answered
+    /// once, across restarts too (store.rs `Once::Flows`).
+    fn spend(&self, id: &str, now_s: i64) -> Result<(), PasskeyError> {
+        match self.store.once(Once::Flows, id, now_s, FLOW_TTL_S, SPENT_MAX) {
+            Ok(Ask::First) => Ok(()),
+            Ok(Ask::Again) => Err(PasskeyError::Refused("this sign-in expired or was already answered: start again")),
+            Err(StoreError::Full(_)) => Err(PasskeyError::Refused("too many sign-ins at once: try again in a minute")),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -277,7 +331,7 @@ impl Passkeys {
             return Err(not("not signed by this door's inviter"));
         }
         let id = ask_id(authorization).ok_or_else(|| not("not a NIP-98 event"))?;
-        match self.store.ask(&id, now_s, 2 * ASK_WINDOW_S, ASKS_MAX) {
+        match self.store.once(Once::Asks, &id, now_s, 2 * ASK_WINDOW_S, ASKS_MAX) {
             Ok(store::Ask::First) => {}
             Ok(store::Ask::Again) => return Err(not("this ask was answered already")),
             Err(StoreError::Full(_)) => return Err(PasskeyError::Refused("too many invites asked at once: try again in a minute")),
@@ -317,18 +371,18 @@ impl Passkeys {
         }
         let account = Uuid::new_v4();
         let (ccr, reg) = self.webauthn.start_passkey_registration(account, &email, &email, None).map_err(webauthn_error)?;
-        let flow = self.put(Flow::Enroll { invite_sha256: sha256_hex(invite), email, account, reg })?;
+        let flow = self.seal(Flow::Enroll { invite_sha256: sha256_hex(invite), email, account, reg }, now_s)?;
         Ok((flow, ccr))
     }
 
     /// The new account, made: its recovery codes, to be shown once.
     pub fn enroll_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential, now_s: i64) -> Result<Vec<String>, PasskeyError> {
-        let Flow::Enroll { invite_sha256, email, account, reg } = self.take(flow)? else {
+        let (id, Flow::Enroll { invite_sha256, email, account, reg }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not an enrollment: start again"));
         };
         let passkey = self.webauthn.finish_passkey_registration(credential, &reg).map_err(|_| PasskeyError::Refused("that passkey was not made for this enrollment"))?;
-        let codes: Vec<String> = (0..RECOVERY_CODES).map(|_| recovery_code()).collect();
-        let hashes: Vec<String> = codes.iter().map(|c| code_sha256(c)).collect();
+        self.spend(&id, now_s)?;
+        let (codes, hashes) = new_codes();
         self.store.change(|st| {
             st.prune(now_s);
             // the invite is spent once, and only for an email still without
@@ -351,29 +405,35 @@ impl Passkeys {
 
     // ---- signing in for the platform
 
-    pub fn signin_begin(&self, begun: Begun, email: &str) -> Result<(String, RequestChallengeResponse), PasskeyError> {
+    pub fn signin_begin(&self, begun: Begun, email: &str, now_s: i64) -> Result<(String, RequestChallengeResponse), PasskeyError> {
         let a = self.account(&self.store.read()?, email)?;
         let (rcr, auth) = self.webauthn.start_passkey_authentication(&a.passkeys).map_err(webauthn_error)?;
-        let flow = self.put(Flow::SignIn { begun, account: a.id, auth })?;
+        let flow = self.seal(Flow::SignIn { begun, account: a.id, auth }, now_s)?;
         Ok((flow, rcr))
     }
 
     /// The account's own passkey answered: the person, and the round trip
     /// back to the platform.
-    pub fn signin_finish(&self, flow: &str, credential: &PublicKeyCredential) -> Result<(Begun, Person), PasskeyError> {
-        let Flow::SignIn { begun, account, auth } = self.take(flow)? else {
+    pub fn signin_finish(&self, flow: &str, credential: &PublicKeyCredential, now_s: i64) -> Result<(Begun, Person), PasskeyError> {
+        let (id, Flow::SignIn { begun, account, auth }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not a sign-in: start again"));
         };
-        let a = self.prove(account, credential, &auth)?;
+        let a = self.prove(&id, account, credential, &auth, now_s)?;
         Ok((begun, self.person(&a)))
     }
 
-    /// Checks an assertion of one of `account`'s passkeys, and keeps its
-    /// counter: the account as it is now.
-    fn prove(&self, account: Uuid, credential: &PublicKeyCredential, auth: &PasskeyAuthentication) -> Result<Account, PasskeyError> {
+    /// Checks an assertion of one of `account`'s passkeys, spends the flow
+    /// `id`, and keeps the passkey's counter: the account as it is now. A
+    /// passkey the account no longer holds (a recovery replaced it since
+    /// the flow began) proves nothing.
+    fn prove(&self, id: &str, account: Uuid, credential: &PublicKeyCredential, auth: &PasskeyAuthentication, now_s: i64) -> Result<Account, PasskeyError> {
         let result = self.webauthn.finish_passkey_authentication(credential, auth).map_err(|_| PasskeyError::Refused("that passkey did not answer for this account"))?;
+        self.spend(id, now_s)?;
         self.store.change(|st| {
             let a = st.by_id_mut(account).ok_or(PasskeyError::Refused("that account is gone"))?;
+            if !a.passkeys.iter().any(|p| p.cred_id() == result.cred_id()) {
+                return Err(PasskeyError::Refused("that passkey is no longer this account's"));
+            }
             for p in a.passkeys.iter_mut() {
                 p.update_credential(&result);
             }
@@ -383,33 +443,58 @@ impl Passkeys {
 
     // ---- another passkey: proven by one of the account's own
 
-    pub fn add_begin(&self, email: &str) -> Result<(String, RequestChallengeResponse), PasskeyError> {
+    pub fn add_begin(&self, email: &str, now_s: i64) -> Result<(String, RequestChallengeResponse), PasskeyError> {
         let a = self.account(&self.store.read()?, email)?;
         let (rcr, auth) = self.webauthn.start_passkey_authentication(&a.passkeys).map_err(webauthn_error)?;
-        Ok((self.put(Flow::AddProve { account: a.id, auth })?, rcr))
+        Ok((self.seal(Flow::AddProve { account: a.id, auth }, now_s)?, rcr))
     }
 
-    pub fn add_prove(&self, flow: &str, credential: &PublicKeyCredential) -> Result<(String, CreationChallengeResponse), PasskeyError> {
-        let Flow::AddProve { account, auth } = self.take(flow)? else {
+    pub fn add_prove(&self, flow: &str, credential: &PublicKeyCredential, now_s: i64) -> Result<(String, CreationChallengeResponse), PasskeyError> {
+        let (id, Flow::AddProve { account, auth }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not a passkey's approval: start again"));
         };
-        let a = self.prove(account, credential, &auth)?;
+        let a = self.prove(&id, account, credential, &auth, now_s)?;
         let exclude = a.passkeys.iter().map(|p| p.cred_id().clone()).collect();
         let (ccr, reg) = self.webauthn.start_passkey_registration(a.id, &a.email, &a.email, Some(exclude)).map_err(webauthn_error)?;
-        Ok((self.put(Flow::AddMake { account: a.id, reg })?, ccr))
+        Ok((self.seal(Flow::AddMake { account: a.id, reg }, now_s)?, ccr))
     }
 
-    pub fn add_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential) -> Result<(), PasskeyError> {
-        let Flow::AddMake { account, reg } = self.take(flow)? else {
+    pub fn add_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential, now_s: i64) -> Result<(), PasskeyError> {
+        let (id, Flow::AddMake { account, reg }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not a new passkey: start again"));
         };
         let passkey = self.webauthn.finish_passkey_registration(credential, &reg).map_err(|_| PasskeyError::Refused("that passkey was not made for this account"))?;
-        self.keep(account, passkey, None)
+        self.spend(&id, now_s)?;
+        self.keep(account, passkey, Kept::Added)
+    }
+
+    // ---- new recovery codes: proven by one of the account's own passkeys
+
+    pub fn codes_begin(&self, email: &str, now_s: i64) -> Result<(String, RequestChallengeResponse), PasskeyError> {
+        let a = self.account(&self.store.read()?, email)?;
+        let (rcr, auth) = self.webauthn.start_passkey_authentication(&a.passkeys).map_err(webauthn_error)?;
+        Ok((self.seal(Flow::Codes { account: a.id, auth }, now_s)?, rcr))
+    }
+
+    /// The account's new recovery codes, to be shown once: they replace
+    /// its old ones, used or not.
+    pub fn codes_finish(&self, flow: &str, credential: &PublicKeyCredential, now_s: i64) -> Result<Vec<String>, PasskeyError> {
+        let (id, Flow::Codes { account, auth }) = self.open(flow, now_s)? else {
+            return Err(PasskeyError::Refused("this is not an ask for new codes: start again"));
+        };
+        self.prove(&id, account, credential, &auth, now_s)?;
+        let (codes, hashes) = new_codes();
+        self.store.change(|st| {
+            st.by_id_mut(account).ok_or(PasskeyError::Refused("that account is gone"))?.recovery = hashes;
+            Ok::<_, PasskeyError>(())
+        })?;
+        eprintln!("identity-door: account {account} has new recovery codes (approved by its own passkey)");
+        Ok(codes)
     }
 
     // ---- a lost account: a recovery code makes a new passkey
 
-    pub fn recover_begin(&self, email: &str, code: &str) -> Result<(String, CreationChallengeResponse), PasskeyError> {
+    pub fn recover_begin(&self, email: &str, code: &str, now_s: i64) -> Result<(String, CreationChallengeResponse), PasskeyError> {
         let a = self.account(&self.store.read()?, email)?;
         let sha = code_sha256(code);
         if !a.recovery.iter().any(|h| bool::from(h.as_bytes().ct_eq(sha.as_bytes()))) {
@@ -417,35 +502,44 @@ impl Passkeys {
         }
         let exclude = a.passkeys.iter().map(|p| p.cred_id().clone()).collect();
         let (ccr, reg) = self.webauthn.start_passkey_registration(a.id, &a.email, &a.email, Some(exclude)).map_err(webauthn_error)?;
-        Ok((self.put(Flow::Recover { account: a.id, code_sha256: sha, reg })?, ccr))
+        Ok((self.seal(Flow::Recover { account: a.id, code_sha256: sha, reg }, now_s)?, ccr))
     }
 
-    pub fn recover_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential) -> Result<(), PasskeyError> {
-        let Flow::Recover { account, code_sha256, reg } = self.take(flow)? else {
+    /// The new passkey, the account's only one from now: the lost devices'
+    /// passkeys go with it.
+    pub fn recover_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential, now_s: i64) -> Result<(), PasskeyError> {
+        let (id, Flow::Recover { account, code_sha256, reg }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not a recovery: start again"));
         };
         let passkey = self.webauthn.finish_passkey_registration(credential, &reg).map_err(|_| PasskeyError::Refused("that passkey was not made for this recovery"))?;
-        self.keep(account, passkey, Some(code_sha256))
+        self.spend(&id, now_s)?;
+        self.keep(account, passkey, Kept::Recovered { code_sha256 })
     }
 
-    /// Adds `passkey` to `account`, spending `code` (a recovery's) with it.
-    fn keep(&self, account: Uuid, passkey: Passkey, code: Option<String>) -> Result<(), PasskeyError> {
-        self.store.change(|st| {
+    /// Gives `account` `passkey`: one more, or, by a recovery code (spent
+    /// with it), its only one.
+    fn keep(&self, account: Uuid, passkey: Passkey, how: Kept) -> Result<(), PasskeyError> {
+        let replaced = self.store.change(|st| {
             if st.credential_taken(&passkey) {
                 return Err(PasskeyError::Refused("that passkey is already an account's"));
             }
             let a = st.by_id_mut(account).ok_or(PasskeyError::Refused("that account is gone"))?;
-            if let Some(code) = &code {
-                let at = a.recovery.iter().position(|h| h == code).ok_or(PasskeyError::Refused("that recovery code was used meanwhile"))?;
-                a.recovery.remove(at);
-            }
-            if a.passkeys.len() >= store::PASSKEYS_MAX {
-                return Err(PasskeyError::Refused("this account holds as many passkeys as it may"));
-            }
+            let replaced = match &how {
+                Kept::Recovered { code_sha256 } => {
+                    let at = a.recovery.iter().position(|h| h == code_sha256).ok_or(PasskeyError::Refused("that recovery code was used meanwhile"))?;
+                    a.recovery.remove(at);
+                    std::mem::take(&mut a.passkeys).len()
+                }
+                Kept::Added if a.passkeys.len() >= PASSKEYS_MAX => return Err(PasskeyError::Refused("this account holds as many passkeys as it may")),
+                Kept::Added => 0,
+            };
             a.passkeys.push(passkey.clone());
-            Ok(())
+            Ok(replaced)
         })?;
-        eprintln!("identity-door: account {account} added a passkey ({})", if code.is_some() { "by a recovery code" } else { "approved by its own" });
+        match how {
+            Kept::Added => eprintln!("identity-door: account {account} added a passkey (approved by its own)"),
+            Kept::Recovered { .. } => eprintln!("identity-door: account {account} replaced its {replaced} passkeys by a recovery code"),
+        }
         Ok(())
     }
 }
@@ -473,19 +567,33 @@ mod tests {
         (by.header("POST", ASK_URL, &body, at), body)
     }
 
+    /// The door's secret, in tests.
+    const SECRET: &[u8] = b"a door secret of at least thirty-two bytes, for tests";
+
     fn door(name: &str) -> (Passkeys, PathBuf) {
         let d = std::env::temp_dir().join(format!("door-passkeys-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        let p = Passkeys::new(PasskeysConfig { rp_id: "home.example.com".into(), origin: Url::parse("https://home.example.com").unwrap(), rp_name: "Fragment".into(), state_dir: d.clone(), inviter: Some(inviter().pubkey_hex().to_string()) }).unwrap();
+        let p = Passkeys::new(PasskeysConfig { rp_id: "home.example.com".into(), origin: Url::parse("https://home.example.com").unwrap(), rp_name: "Fragment".into(), state_dir: d.clone(), inviter: Some(inviter().pubkey_hex().to_string()) }, SECRET).unwrap();
         (p, d)
     }
 
-    // Goal: emails are mailboxes, trimmed and lower-cased; anything else
-    // is refused.
+    /// The same door, restarted: a new process on the same state and secret.
+    fn restarted(p: &Passkeys) -> Passkeys {
+        Passkeys::new(p.config.clone(), SECRET).unwrap()
+    }
+
+    // Goal: emails are mailboxes, trimmed and lower-cased, each one an
+    // HTML `type=email` field takes, so every form of the door's can be
+    // sent with it; anything else is refused.
     #[test]
     fn emails_are_mailboxes() {
         assert_eq!(email_ok(" Ada@Example.COM ").as_deref(), Some("ada@example.com"));
-        for bad in ["", "ada", "ada@", "@example.com", "ada@localhost", "ada@example.", "a b@example.com", "a@b@example.com", &format!("{}@example.com", "a".repeat(250))] {
+        for good in ["a.b+c@example.co.uk", "o'neil@example.com", "x_y@sub-1.example.com", "1@2.io"] {
+            assert_eq!(email_ok(good).as_deref(), Some(good), "{good:?}");
+        }
+        let long_label = format!("a@{}.com", "b".repeat(64));
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        for bad in ["", "ada", "ada@", "@example.com", "ada@localhost", "ada@example.", "a b@example.com", "a@b@example.com", "\"a,b\"@example.com", "a(b)@example.com", "a,b@example.com", "a@-example.com", "a@example-.com", "a@exa_mple.com", "a@[127.0.0.1]", "a@example..com", "a@.example.com", "a\\b@example.com", &long_label, &too_long] {
             assert_eq!(email_ok(bad), None, "{bad:?}");
         }
     }
@@ -505,7 +613,7 @@ mod tests {
         assert!(!state.contains(&t) && state.contains(&sha256_hex(&t)), "the token's hash alone is kept");
         let t2 = p.invite("BO@example.com", 3600, 1_001).unwrap();
         assert!(p.invite_email(&t, 1_001).is_err(), "the newer invite replaces the older");
-        let again = Passkeys::new(p.config.clone()).unwrap();
+        let again = restarted(&p);
         assert_eq!(again.invite_email(&t2, 1_002).unwrap(), "bo@example.com");
         assert!(p.invite("x@example.com", 30, 1_000).is_err() && p.invite("x@example.com", INVITE_TTL_MAX_S + 1, 1_000).is_err());
         p.store
@@ -566,12 +674,12 @@ mod tests {
         // a restart: the asks answered are the state's, not the process's
         let (h, body) = ask(&inviter(), "kai@example.com", now);
         assert!(matches!(p.asked_invite(Some(&h), ASK_URL, &body, now), Ok(Invited::New(_))));
-        let again = Passkeys::new(p.config.clone()).unwrap();
+        let again = restarted(&p);
         assert!(matches!(again.asked_invite(Some(&h), ASK_URL, &body, now + 5), Err(PasskeyError::NotAsked(_))), "a replay after a restart");
 
         let mut no_inviter = p.config.clone();
         no_inviter.inviter = None;
-        let q = Passkeys::new(no_inviter).unwrap();
+        let q = Passkeys::new(no_inviter, SECRET).unwrap();
         let (h, body) = ask(&inviter(), "jo@example.com", clock() + 1);
         assert!(matches!(q.asked_invite(Some(&h), ASK_URL, &body, clock() + 1), Err(PasskeyError::NotAsked(_))), "a door with no inviter takes no asks");
         std::fs::remove_dir_all(&d).unwrap();
@@ -584,30 +692,60 @@ mod tests {
         let (p, d) = door("asks-bounded");
         let now = clock() + 1;
         for i in 0..ASKS_MAX {
-            assert_eq!(p.store.ask(&format!("{i:064x}"), now, 2 * ASK_WINDOW_S, ASKS_MAX).unwrap(), store::Ask::First);
+            assert_eq!(p.store.once(Once::Asks, &format!("{i:064x}"), now, 2 * ASK_WINDOW_S, ASKS_MAX).unwrap(), Ask::First);
         }
-        assert_eq!(p.store.ask(&format!("{:064x}", 7), now, 2 * ASK_WINDOW_S, ASKS_MAX).unwrap(), store::Ask::Again);
-        assert!(matches!(p.store.ask(&"f".repeat(64), now, 2 * ASK_WINDOW_S, ASKS_MAX), Err(StoreError::Full(_))), "full");
-        assert_eq!(p.store.ask(&"f".repeat(64), now + 2 * ASK_WINDOW_S + 1, 2 * ASK_WINDOW_S, ASKS_MAX).unwrap(), store::Ask::First, "the old ones forgotten");
+        assert_eq!(p.store.once(Once::Asks, &format!("{:064x}", 7), now, 2 * ASK_WINDOW_S, ASKS_MAX).unwrap(), Ask::Again);
+        assert_eq!(p.store.once(Once::Flows, &format!("{:064x}", 7), now, FLOW_TTL_S, SPENT_MAX).unwrap(), Ask::First, "an ask's id is no flow's");
+        assert!(matches!(p.store.once(Once::Asks, &"f".repeat(64), now, 2 * ASK_WINDOW_S, ASKS_MAX), Err(StoreError::Full(_))), "full");
+        assert_eq!(p.store.once(Once::Asks, &"f".repeat(64), now + 2 * ASK_WINDOW_S + 1, 2 * ASK_WINDOW_S, ASKS_MAX).unwrap(), Ask::First, "the old ones forgotten");
         let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(d.join("asks.json")).unwrap());
         assert_eq!(mode & 0o777, 0o600, "owner-only, as the accounts");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    // Goal: a flow is answered once, and not past its life; a flow of one
-    // kind does not answer another's step.
+    // Goal: a flow of one kind does not answer another's step; a
+    // credential the flow never asked for makes nothing, and spends
+    // nothing; a token opens only as this door sealed it, within its life.
     #[test]
-    fn flows_are_single_use() {
+    fn flows_open_only_as_sealed() {
         let (p, d) = door("flows");
         let t = p.invite("dee@example.com", 3600, 1_000).unwrap();
         let (flow, ccr) = p.enroll_begin(&t, 1_000).unwrap();
         assert_eq!(ccr.public_key.rp.id, "home.example.com");
-        assert!(matches!(p.add_finish(&flow, &dummy_registration()), Err(PasskeyError::Refused(_))), "an enrollment's flow is no other step's");
-        assert!(matches!(p.take(&flow), Err(PasskeyError::Refused(_))), "and it was spent by the wrong step");
-        let (flow, _) = p.enroll_begin(&t, 1_000).unwrap();
+        assert!(matches!(p.add_finish(&flow, &dummy_registration(), 1_000), Err(PasskeyError::Refused(_))), "an enrollment's flow is no other step's");
         assert!(matches!(p.enroll_finish(&flow, &dummy_registration(), 1_000), Err(PasskeyError::Refused(_))), "a credential this enrollment never asked for");
         assert!(p.store.read().unwrap().accounts.is_empty(), "nothing made");
         assert!(p.invite_email(&t, 1_000).is_ok(), "and the invite is not spent");
+        assert!(!d.join("flows.json").exists(), "nor any flow: only a proof that checks spends one");
+        assert!(p.open(&flow, 1_000 + FLOW_TTL_S - 1).is_ok());
+        assert!(p.open(&flow, 1_000 + FLOW_TTL_S).is_err(), "past its life");
+        assert!(p.open(&flow, 999).is_err(), "from the future");
+        let other = Passkeys::new(p.config.clone(), b"another door's secret, thirty-two bytes or more").unwrap();
+        assert!(other.open(&flow, 1_000).is_err(), "another door's secret");
+        let (body, tag) = flow.split_once('.').unwrap();
+        let t2 = p.invite("eve@example.com", 3600, 1_000).unwrap();
+        let (flow2, _) = p.enroll_begin(&t2, 1_000).unwrap();
+        assert!(p.open(&format!("{}.{tag}", flow2.split_once('.').unwrap().0), 1_000).is_err(), "another flow under this one's tag");
+        assert!(p.open(&format!("{body}x.{tag}"), 1_000).is_err());
+        assert!(p.open(&"a".repeat(FLOW_BYTES_MAX + 1), 1_000).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: a ceremony begun costs the door nothing: past the old cap of
+    // 256 at once, anyone may begin as many as they like, and no one else's
+    // is refused for it.
+    #[test]
+    fn flows_begun_are_never_kept() {
+        let (p, d) = door("begun");
+        let phone = Device::new();
+        let codes = enroll(&p, &phone, "fox@example.com", 1_000);
+        assert_eq!(codes.len(), RECOVERY_CODES);
+        let before = std::fs::read_dir(&d).unwrap().count();
+        for _ in 0..2_000 {
+            p.add_begin("fox@example.com", 1_000).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), before, "nothing written for them");
+        assert!(sign_in(&p, &phone, "fox@example.com", 1_001).is_ok(), "and the person signs in");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -616,17 +754,17 @@ mod tests {
     #[test]
     fn strangers_get_no_challenge() {
         let (p, d) = door("strangers");
-        let begun = Begun { client_id: "c".into(), callback: 0, client_state: None, at_s: 0, salt: "s".into() };
-        assert!(matches!(p.signin_begin(begun, "nobody@example.com"), Err(PasskeyError::Refused(_))));
-        assert!(matches!(p.add_begin("nobody@example.com"), Err(PasskeyError::Refused(_))));
+        assert!(matches!(p.signin_begin(begun(), "nobody@example.com", 0), Err(PasskeyError::Refused(_))));
+        assert!(matches!(p.add_begin("nobody@example.com", 0), Err(PasskeyError::Refused(_))));
+        assert!(matches!(p.codes_begin("nobody@example.com", 0), Err(PasskeyError::Refused(_))));
         p.store
             .change(|st| -> Result<(), PasskeyError> {
                 st.accounts.push(Account { id: Uuid::new_v4(), email: "ed@example.com".into(), created_at_s: 0, passkeys: vec![], recovery: vec![code_sha256("AAAA-BBBB-CCCC-DDDD-EEEE")] });
                 Ok(())
             })
             .unwrap();
-        assert!(matches!(p.recover_begin("ed@example.com", "AAAA-BBBB-CCCC-DDDD-EEEF"), Err(PasskeyError::Refused(_))));
-        assert!(p.recover_begin("ed@example.com", "aaaa bbbb cccc dddd eeee").is_ok(), "a code as typed, case and spaces aside");
+        assert!(matches!(p.recover_begin("ed@example.com", "AAAA-BBBB-CCCC-DDDD-EEEF", 0), Err(PasskeyError::Refused(_))));
+        assert!(p.recover_begin("ed@example.com", "aaaa bbbb cccc dddd eeee", 0).is_ok(), "a code as typed, case and spaces aside");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -643,6 +781,225 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), codes.len());
         assert_eq!(code_sha256(&codes[0]), code_sha256(&codes[0].to_lowercase().replace('-', " ")));
+    }
+
+    // Goal: each ceremony's flow answers once. Valid: the person's own
+    // passkey signs them in. Invalid: another device's answer is refused,
+    // and spends nothing. Replay: the same flow and answer again is
+    // refused. Restart: a flow begun before the door restarts finishes
+    // after it, and one answered before it is refused after it too.
+    #[test]
+    fn a_flow_answers_once_across_restarts() {
+        let (p, d) = door("once");
+        let (phone, stranger) = (Device::new(), Device::new());
+        enroll(&p, &phone, "gus@example.com", 1_000);
+        assert_eq!(sign_in(&p, &phone, "gus@example.com", 1_001).unwrap().email, "gus@example.com");
+
+        let (flow, options) = p.signin_begin(begun(), "gus@example.com", 1_002).unwrap();
+        assert!(matches!(p.signin_finish(&flow, &stranger.get(&options), 1_002), Err(PasskeyError::Refused(_))), "a device not the account's");
+        let answer = phone.get(&options);
+        assert!(p.signin_finish(&flow, &answer, 1_002).is_ok(), "the refusal spent nothing");
+        assert!(matches!(p.signin_finish(&flow, &answer, 1_003), Err(PasskeyError::Refused(_))), "a replay");
+
+        let (before, options) = p.signin_begin(begun(), "gus@example.com", 1_004).unwrap();
+        let again = restarted(&p);
+        assert!(matches!(again.signin_finish(&flow, &answer, 1_005), Err(PasskeyError::Refused(_))), "a replay after a restart");
+        assert!(again.signin_finish(&before, &phone.get(&options), 1_005).is_ok(), "a flow begun before the restart finishes after it");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: a recovery code's passkey becomes the account's only one: the
+    // lost devices sign no one in after it, nor finish a flow begun before
+    // it, and the code is spent. An account at `PASSKEYS_MAX` (no more may
+    // be added) recovers too, and its sign-in's flow seals well within
+    // `FLOW_BYTES_MAX` even when each has the longest credential id
+    // WebAuthn allows. An approval answers once.
+    #[test]
+    fn recovery_replaces_the_lost_devices() {
+        let (p, d) = door("recover");
+        let codes = enroll(&p, &Device::new(), "hu@example.com", 1_000);
+        let first = Device::new();
+        let codes = {
+            // the enrolled device is lost at once; `first` comes by a code
+            let (flow, options) = p.recover_begin("hu@example.com", &codes[0], 1_000).unwrap();
+            p.recover_finish(&flow, &first.create(&options), 1_000).unwrap();
+            codes
+        };
+        let mut devices = vec![first];
+        while devices.len() < PASSKEYS_MAX {
+            let next = Device::long();
+            let (flow, options) = p.add_begin("hu@example.com", 1_001).unwrap();
+            let proof = devices[0].get(&options);
+            let (made, options) = p.add_prove(&flow, &proof, 1_001).unwrap();
+            assert!(matches!(p.add_prove(&flow, &proof, 1_001), Err(PasskeyError::Refused(_))), "an approval answers once");
+            p.add_finish(&made, &next.create(&options), 1_001).unwrap();
+            devices.push(next);
+        }
+        let (flow, options) = p.add_begin("hu@example.com", 1_002).unwrap();
+        let (made, options) = p.add_prove(&flow, &devices[1].get(&options), 1_002).unwrap();
+        assert!(matches!(p.add_finish(&made, &Device::new().create(&options), 1_002), Err(PasskeyError::Refused(_))), "past PASSKEYS_MAX");
+
+        let (stale, options) = p.signin_begin(begun(), "hu@example.com", 1_003).unwrap();
+        assert!(stale.len() < FLOW_BYTES_MAX * 9 / 10, "a sign-in's flow for PASSKEYS_MAX passkeys: {} bytes", stale.len());
+        eprintln!("a sign-in's flow for {PASSKEYS_MAX} passkeys, {} of them with 1023-byte ids: {} bytes", PASSKEYS_MAX - 1, stale.len());
+        let stale_answer = devices[2].get(&options);
+
+        let phone = Device::new();
+        let (flow, options) = p.recover_begin("hu@example.com", &codes[1], 1_004).unwrap();
+        let made = phone.create(&options);
+        p.recover_finish(&flow, &made, 1_004).unwrap();
+        assert!(matches!(p.recover_finish(&flow, &made, 1_004), Err(PasskeyError::Refused(_))), "a replay");
+        assert_eq!(p.store.read().unwrap().by_email("hu@example.com").unwrap().passkeys.len(), 1, "the new device's alone");
+        for lost in &devices {
+            assert!(sign_in(&p, lost, "hu@example.com", 1_005).is_err(), "a lost device signs no one in");
+        }
+        assert!(matches!(p.signin_finish(&stale, &stale_answer, 1_005), Err(PasskeyError::Refused(_))), "nor finishes a flow begun before the recovery");
+        assert!(sign_in(&p, &phone, "hu@example.com", 1_006).is_ok());
+        assert!(p.recover_begin("hu@example.com", &codes[1], 1_006).is_err(), "the code is spent");
+        assert!(p.recover_begin("hu@example.com", &codes[2], 1_006).is_ok(), "the others are not");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: a person who proves one of their passkeys gets new recovery
+    // codes, which replace the old; another device's answer gets none, and
+    // the same answer twice gets one set.
+    #[test]
+    fn new_codes_replace_the_old() {
+        let (p, d) = door("codes");
+        let phone = Device::new();
+        let old = enroll(&p, &phone, "ivo@example.com", 1_000);
+        let (flow, options) = p.codes_begin("ivo@example.com", 1_001).unwrap();
+        assert!(matches!(p.codes_finish(&flow, &Device::new().get(&options), 1_001), Err(PasskeyError::Refused(_))), "another device's");
+        let answer = phone.get(&options);
+        let new = p.codes_finish(&flow, &answer, 1_001).unwrap();
+        assert!(matches!(p.codes_finish(&flow, &answer, 1_002), Err(PasskeyError::Refused(_))), "a replay");
+        assert_eq!(new.len(), RECOVERY_CODES);
+        assert!(new.iter().all(|c| !old.contains(c)));
+        assert!(p.recover_begin("ivo@example.com", &old[0], 1_002).is_err(), "an old code is spent");
+        assert!(p.recover_begin("ivo@example.com", &new[0], 1_002).is_ok(), "a new one works");
+        let kept = std::fs::read_to_string(d.join("accounts.json")).unwrap();
+        assert!(!kept.contains(&new[0]) && kept.contains(&code_sha256(&new[0])), "a code's hash alone is kept");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A passkey on a device the tests hold: a P-256 key (ring's) that
+    /// answers as a browser's authenticator does for `home.example.com`,
+    /// user verified, its counter always 0 (as a synced passkey keeps it),
+    /// so nothing but the door's own spent flows refuses a replay.
+    struct Device {
+        id: Vec<u8>,
+        key: ring::signature::EcdsaKeyPair,
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    /// The challenge an options' JSON carries, its bytes.
+    fn challenge_of(options: &impl Serialize) -> Vec<u8> {
+        use base64::Engine;
+        let v = serde_json::to_value(options).unwrap();
+        let c = v["publicKey"]["challenge"].as_str().unwrap().replace('+', "-").replace('/', "_");
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(c.trim_end_matches('=')).unwrap()
+    }
+
+    impl Device {
+        fn new() -> Device {
+            use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+            Device { id: random_code()[..16].to_vec(), key }
+        }
+
+        /// One whose credential id is as long as WebAuthn allows (1023
+        /// bytes), as a security key's may be.
+        fn long() -> Device {
+            Device { id: (0..1023).map(|_| random_code()[0]).collect(), ..Device::new() }
+        }
+
+        /// Its authenticator data: the relying party's hash, its flags
+        /// (user present and verified; `made` adds the credential), and a
+        /// counter of 0.
+        fn data(&self, made: bool) -> Vec<u8> {
+            use ring::signature::KeyPair;
+            let mut d = Sha256::digest(b"home.example.com").to_vec();
+            d.push(if made { 0x45 } else { 0x05 });
+            d.extend_from_slice(&[0; 4]);
+            if made {
+                d.extend_from_slice(&[0; 16]);
+                d.extend_from_slice(&(self.id.len() as u16).to_be_bytes());
+                d.extend_from_slice(&self.id);
+                // 0x04, x, y
+                let point = self.key.public_key().as_ref();
+                // its COSE key in CBOR: {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y}
+                d.extend_from_slice(&[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+                d.extend_from_slice(&point[1..33]);
+                d.extend_from_slice(&[0x22, 0x58, 0x20]);
+                d.extend_from_slice(&point[33..65]);
+            }
+            d
+        }
+
+        fn client_data(kind: &str, challenge: &[u8]) -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({ "type": kind, "challenge": b64(challenge), "origin": "https://home.example.com", "crossOrigin": false })).unwrap()
+        }
+
+        /// A new passkey for `options`' challenge, attested "none".
+        fn create(&self, options: &CreationChallengeResponse) -> RegisterPublicKeyCredential {
+            let data = self.data(true);
+            // {"fmt": "none", "attStmt": {}, "authData": data}, in CBOR
+            let mut att = vec![0xa3, 0x63];
+            att.extend_from_slice(b"fmt");
+            att.push(0x64);
+            att.extend_from_slice(b"none");
+            att.push(0x67);
+            att.extend_from_slice(b"attStmt");
+            att.extend_from_slice(&[0xa0, 0x68]);
+            att.extend_from_slice(b"authData");
+            att.push(0x59);
+            att.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+            att.extend_from_slice(&data);
+            let client = Device::client_data("webauthn.create", &challenge_of(options));
+            serde_json::from_value(serde_json::json!({
+                "id": b64(&self.id), "rawId": b64(&self.id), "type": "public-key",
+                "response": { "attestationObject": b64(&att), "clientDataJSON": b64(&client) }
+            }))
+            .unwrap()
+        }
+
+        /// Its assertion for `options`' challenge.
+        fn get(&self, options: &RequestChallengeResponse) -> PublicKeyCredential {
+            let data = self.data(false);
+            let client = Device::client_data("webauthn.get", &challenge_of(options));
+            let mut signed = data.clone();
+            signed.extend_from_slice(&Sha256::digest(&client));
+            let sig = self.key.sign(&ring::rand::SystemRandom::new(), &signed).unwrap();
+            serde_json::from_value(serde_json::json!({
+                "id": b64(&self.id), "rawId": b64(&self.id), "type": "public-key",
+                "response": { "authenticatorData": b64(&data), "clientDataJSON": b64(&client), "signature": b64(sig.as_ref()) }
+            }))
+            .unwrap()
+        }
+    }
+
+    /// `email`'s account, enrolled by an invite with `device`: its
+    /// recovery codes.
+    fn enroll(p: &Passkeys, device: &Device, email: &str, now: i64) -> Vec<String> {
+        let t = p.invite(email, 3600, now).unwrap();
+        let (flow, options) = p.enroll_begin(&t, now).unwrap();
+        p.enroll_finish(&flow, &device.create(&options), now).unwrap()
+    }
+
+    fn begun() -> Begun {
+        Begun { client_id: "c".into(), callback: 0, client_state: None, at_s: 0, salt: "s".into() }
+    }
+
+    /// `email` signed in by `device`.
+    fn sign_in(p: &Passkeys, device: &Device, email: &str, now: i64) -> Result<Person, PasskeyError> {
+        let (flow, options) = p.signin_begin(begun(), email, now)?;
+        p.signin_finish(&flow, &device.get(&options), now).map(|(_, person)| person)
     }
 
     fn dummy_registration() -> RegisterPublicKeyCredential {

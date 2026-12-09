@@ -83,7 +83,7 @@ fn invite(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let made = fragment_identity_door::passkeys::Passkeys::new(k.clone()).and_then(|p| p.invite(&email, hours * 3600, now));
+    let made = fragment_identity_door::passkeys::Passkeys::new(k.clone(), &config.secret).and_then(|p| p.invite(&email, hours * 3600, now));
     match made {
         Ok(token) => {
             println!("{}/invite/{token}", config.public_url.as_str().trim_end_matches('/'));
