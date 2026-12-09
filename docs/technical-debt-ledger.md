@@ -800,9 +800,10 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   posted as the agent into its `<label>-simplex` chat), and the
   connector's (templates/simplex on the platform's door, cell/door.mjs:
   no key, records the platform checks through `job.door`). Settings
-  makes the connector for every seat (D3) but where an always-on
-  computer that does SimpleX keeps an agent's own: its links there, and
-  a chat moved from finite.computer to keep (FIN-463).
+  makes the connector for every new link, on every seat (D3, FIN-947);
+  an always-on computer that does SimpleX keeps only the links made there
+  before, and a chat moved from finite.computer, staged there to keep
+  (FIN-463), until each moves.
 - **Risk:** two paths to keep proven for one messenger. Files too: the
   door's runner shares the bridge's file rules (its bounds, notes and
   kinds, `simplex::run`) but keeps its own receiving and sending state

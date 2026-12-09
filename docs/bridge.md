@@ -583,9 +583,14 @@ never reaches another agent's core.
 
 - **Only where the image names the core** (`BRIDGE_SIMPLEX_BIN`). The
   bridge's reads of its computer say so (`?simplex=1`), so its owner's
-  Settings offer SimpleX. And **only while the computer is always on**
+  Settings show its links. And **only while the computer is always on**
   (its view's `alwaysOn`: docs/billing.md): a computer that sleeps would
   hear nothing, so it runs no core.
+- **No new link is made here** (FIN-947): a new SimpleX link is a door
+  (templates/simplex, on every seat). Settings open this link page only
+  for an agent with a link made here before, as its SimpleX chat in their
+  list says (below), until it moves to a door: whom it is linked to,
+  Unlink, and Link again to reconnect.
 - **SimpleX is a chat of its own**: the agent's chat with its owner,
   labelled `<label>-simplex` and titled SimpleX (docs/api.md, "An
   agent's home"). Its name is chosen once and written to `link.json`
