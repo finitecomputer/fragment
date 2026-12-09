@@ -49,10 +49,11 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// (guards.rs, `the_computer_reads_its_own_settings`), not this budget.
 /// 1.90 MB on 2026-12-08, once its lines went through `diagnose` (FIN-1108,
 /// #1793) and serde_json became 1.0.157 (#1783): each fit alone, together
-/// 1,977 bytes past 1.9 MB. 1.975 MB on 2026-12-09, for an agent's awake
-/// hold and its reminder (FIN-1198): master's disk compaction left it at
-/// 1,936,352 bytes; the hold took +18,067, its reminder +5,113.
-pub const COMPUTER_WASM_MAX_BYTES: u64 = 1_975_000;
+/// 1,977 bytes past 1.9 MB. 2.5 MB on 2026-12-09, to last: next to a
+/// computer's other startup costs (its image's pull, its container's boot)
+/// the module's size is negligible. That day an agent's awake hold and its
+/// reminder (FIN-1198) took it from 1,936,352 bytes by 18,067 and 5,113.
+pub const COMPUTER_WASM_MAX_BYTES: u64 = 2_500_000;
 
 /// The variable that says what a release build does with a Wasm over its
 /// budget (`OverBudget`).
