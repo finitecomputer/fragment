@@ -580,6 +580,12 @@ pub struct ComputerView {
     /// before the move, restored, holds no mark of it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub simplex_moved: Vec<String>,
+    /// The guest's view only: a part of it went unread (its owner's Vault,
+    /// or their connections' states, did not answer), so its agents'
+    /// credentials may be short of what they hold. Nothing tells its guest
+    /// when they answer again, so it reads its view again shortly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 /// What takes a computer's disk (docs/computers.md, "Room to

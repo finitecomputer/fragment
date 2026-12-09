@@ -6,11 +6,13 @@
 # client would feel (xtask/src/wire/lock.rs). Never edit it by hand: a
 # fact gone on purpose is retired in wire.retired.
 
+bound AddSchedule.when default null
 bound AnswerAsk.allow default false
 bound AnswerAsk.replace default false
 bound AnswerAsk.value default null
 bound AskSecret.hosts default []
 bound AskSecret.replace default false
+bound CallGrant.grantedAt range i64
 bound ChannelPage.more default false
 bound ChannelPage.next range i64
 bound ChannelRecord.asker default null
@@ -31,6 +33,7 @@ bound Counts.members range u64
 bound ErrorBody.reason default null
 bound ErrorBody.retry_after_ms default null
 bound ErrorBody.retry_after_ms range u64
+bound FireSchedule.force default false
 bound FragmentList.limits default null
 bound FragmentStatus.agentRole default null
 bound FragmentStatus.blobMinBytes default null
@@ -158,6 +161,18 @@ bound RosterAgent.picture_url default null
 bound RosterAgent.sites default []
 bound RosterTaken.bound range u32
 bound RosterTaken.withdrawn range u32
+bound Schedule.createdAt range i64
+bound Schedule.id range i64
+bound Schedule.lastAt default null
+bound Schedule.lastAt range i64
+bound Schedule.nextAt default null
+bound Schedule.nextAt range i64
+bound Schedule.when default null
+bound ScheduleFired.reason default null
+bound ScheduleFired.record default null
+bound ScheduleRemoved.removed range i64
+bound ScheduleWhen.fragment default null
+bound ScheduleWhen.input default null
 bound Secret.apps default []
 bound Secret.lives default {}
 bound Secret.revision default null
@@ -194,11 +209,17 @@ bound channels.read.query.limit range u64
 bound migrations.copy.query.bytes range u64
 bound migrations.copy.query.offset range u64
 bound migrations.part.path.n range u32
+bound schedules.fire.path.id range i64
+bound schedules.remove.path.id range i64
 branches LiveIn.subscribe oneOf
 branches LiveOut.result oneOf
 branches LiveOut.result.#1 status
 extends LiveOut.presence Present
 extends LiveOut.record ChannelRecord
+field AddSchedule.channel required string
+field AddSchedule.cron required string
+field AddSchedule.record required any
+field AddSchedule.when optional ScheduleWhen|null
 field AnswerAsk.allow optional boolean
 field AnswerAsk.held required string
 field AnswerAsk.replace optional boolean
@@ -211,6 +232,14 @@ field AskSecret.hosts optional array<string>
 field AskSecret.name required string
 field AskSecret.replace optional boolean
 field AskSecret.why required string
+field CallGrant.grantedAt required integer
+field CallGrant.grantedBy required string
+field CallGrant.op required string
+field CallGrant.target required string
+field CallGrantList.grants required array<CallGrant>
+field CallGrantRemoved.ok required boolean
+field CallGrantRemoved.op required string
+field CallGrantRemoved.target required string
 field ChannelNewest.channel required string
 field ChannelNewest.records required array<ChannelRecord>
 field ChannelPage.channel required string
@@ -250,6 +279,7 @@ field ErrorBody.error required ErrorCode
 field ErrorBody.message required string
 field ErrorBody.reason optional Reason|null
 field ErrorBody.retry_after_ms optional integer|null
+field FireSchedule.force optional boolean
 field FragmentList.fragments required array<ListedFragment>
 field FragmentList.limits optional UploadLimits|null
 field FragmentStatus.agentRole optional string|null
@@ -500,6 +530,8 @@ field PostsHeldAsk.ids required array<string>
 field Present.data required any
 field Present.id required string
 field Present.principal required string
+field PutCallGrant.op required string
+field PutCallGrant.target required string
 field PutDraft.text optional string|null
 field PutDraft.turn required string
 field PutSecret.agents required array<string>
@@ -544,6 +576,31 @@ field RosterPerson.workos_id required string
 field RosterTaken.bound required integer
 field RosterTaken.replay required boolean
 field RosterTaken.withdrawn required integer
+field Schedule.channel required string
+field Schedule.createdAt required integer
+field Schedule.createdBy required string
+field Schedule.cron required string
+field Schedule.id required integer
+field Schedule.lastAt optional integer|null
+field Schedule.nextAt optional integer|null
+field Schedule.paused required boolean
+field Schedule.record required any
+field Schedule.said required string
+field Schedule.when optional ScheduleWhen|null
+field ScheduleAdded.replayed required boolean
+field ScheduleAdded.schedule required Schedule
+field ScheduleFired.fired required boolean
+field ScheduleFired.reason optional string|null
+field ScheduleFired.record optional ChannelRecord|null
+field ScheduleFired.schedule required Schedule
+field ScheduleFired.skipped required boolean
+field ScheduleList.schedules required array<Schedule>
+field ScheduleRemoved.ok required boolean
+field ScheduleRemoved.removed required integer
+field ScheduleWhen.field required string
+field ScheduleWhen.fragment optional string|null
+field ScheduleWhen.input optional any
+field ScheduleWhen.op required string
 field SearchAnswer.fragments required array<ListedFragment>
 field SearchAnswer.messages required array<MessageHit>
 field Secret.agents required array<string>
@@ -617,11 +674,16 @@ field channels.read.query.before optional integer
 field channels.read.query.limit optional integer
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
+field fragments.grant.path.name required string
+field fragments.grants.path.name required string
 field fragments.list.query.for optional string
 field fragments.microphone.path.name required string
 field fragments.pin.path.name required string
 field fragments.seen.path.name required string
 field fragments.status.path.name required string
+field fragments.ungrant.path.name required string
+field fragments.ungrant.path.op required string
+field fragments.ungrant.path.target required string
 field live.open.path.name required string
 field members.lend.path.agent required string
 field members.lend.path.name required string
@@ -645,6 +707,12 @@ field migrations.secrets.path.old required string
 field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
 field notices.list.query.field optional string
+field schedules.add.path.name required string
+field schedules.fire.path.id required integer
+field schedules.fire.path.name required string
+field schedules.list.path.name required string
+field schedules.remove.path.id required integer
+field schedules.remove.path.name required string
 field search.find.query.q required string
 field vault.answer.path.ask required string
 field vault.asked.path.ask required string
@@ -703,6 +771,19 @@ route fragments.dock path fragments.dock.path
 route fragments.dock query fragments.dock.query
 route fragments.dock request SetDock
 route fragments.dock response Docked
+route fragments.grant PUT /api/f/{name}/grants
+route fragments.grant accepts nip98
+route fragments.grant accepts session
+route fragments.grant path fragments.grant.path
+route fragments.grant query fragments.grant.query
+route fragments.grant request PutCallGrant
+route fragments.grant response CallGrant
+route fragments.grants GET /api/f/{name}/grants
+route fragments.grants accepts nip98
+route fragments.grants accepts session
+route fragments.grants path fragments.grants.path
+route fragments.grants query fragments.grants.query
+route fragments.grants response CallGrantList
 route fragments.list GET /api/fragments
 route fragments.list accepts nip98
 route fragments.list accepts session
@@ -735,6 +816,12 @@ route fragments.status accepts session
 route fragments.status path fragments.status.path
 route fragments.status query fragments.status.query
 route fragments.status response FragmentStatus
+route fragments.ungrant DELETE /api/f/{name}/grants/{target}/{op}
+route fragments.ungrant accepts nip98
+route fragments.ungrant accepts session
+route fragments.ungrant path fragments.ungrant.path
+route fragments.ungrant query fragments.ungrant.query
+route fragments.ungrant response CallGrantRemoved
 route fragments.watch GET /api/fragments/watch
 route fragments.watch accepts nip98
 route fragments.watch accepts session
@@ -882,6 +969,32 @@ route notices.read path notices.read.path
 route notices.read query notices.read.query
 route notices.read request MarkNoticesRead
 route notices.read response Done
+route schedules.add POST /api/f/{name}/schedules
+route schedules.add accepts nip98
+route schedules.add accepts session
+route schedules.add path schedules.add.path
+route schedules.add query schedules.add.query
+route schedules.add request AddSchedule
+route schedules.add response ScheduleAdded
+route schedules.fire POST /api/f/{name}/schedules/{id}/fire
+route schedules.fire accepts nip98
+route schedules.fire accepts session
+route schedules.fire path schedules.fire.path
+route schedules.fire query schedules.fire.query
+route schedules.fire request FireSchedule
+route schedules.fire response ScheduleFired
+route schedules.list GET /api/f/{name}/schedules
+route schedules.list accepts nip98
+route schedules.list accepts session
+route schedules.list path schedules.list.path
+route schedules.list query schedules.list.query
+route schedules.list response ScheduleList
+route schedules.remove DELETE /api/f/{name}/schedules/{id}
+route schedules.remove accepts nip98
+route schedules.remove accepts session
+route schedules.remove path schedules.remove.path
+route schedules.remove query schedules.remove.query
+route schedules.remove response ScheduleRemoved
 route search.find GET /api/search
 route search.find accepts nip98
 route search.find accepts session
@@ -940,12 +1053,16 @@ route vault.remove accepts session
 route vault.remove path vault.remove.path
 route vault.remove query vault.remove.query
 route vault.remove response SecretRemoved
+type AddSchedule in object closed
 type AnswerAsk in object closed
 type AppUse both object closed
 type Archived out object
 type AskSecret in object closed
 type AskState out enum
 type Author out enum open
+type CallGrant out object
+type CallGrantList out object
+type CallGrantRemoved out object
 type ChannelNewest out object
 type ChannelPage out object
 type ChannelRecord out object
@@ -958,6 +1075,7 @@ type Docked out object
 type Done out object
 type ErrorBody out object
 type ErrorCode out enum open
+type FireSchedule in object closed
 type FragmentKind out enum open
 type FragmentList out object
 type FragmentStatus out object
@@ -1057,6 +1175,7 @@ type Posted out object
 type PostsHeld out object
 type PostsHeldAsk in object closed
 type Present out object
+type PutCallGrant in object closed
 type PutDraft in object
 type PutSecret in object closed
 type Reason out enum open
@@ -1069,6 +1188,12 @@ type Roster in object
 type RosterAgent in object
 type RosterPerson in object
 type RosterTaken out object
+type Schedule out object
+type ScheduleAdded out object
+type ScheduleFired out object
+type ScheduleList out object
+type ScheduleRemoved out object
+type ScheduleWhen both object closed
 type SearchAnswer out object
 type Secret out object
 type SecretAsk out object
@@ -1107,6 +1232,10 @@ type fragments.archive.path in object
 type fragments.archive.query in object
 type fragments.dock.path in object
 type fragments.dock.query in object
+type fragments.grant.path in object
+type fragments.grant.query in object
+type fragments.grants.path in object
+type fragments.grants.query in object
 type fragments.list.path in object
 type fragments.list.query in object
 type fragments.microphone.path in object
@@ -1117,6 +1246,8 @@ type fragments.seen.path in object
 type fragments.seen.query in object
 type fragments.status.path in object
 type fragments.status.query in object
+type fragments.ungrant.path in object
+type fragments.ungrant.query in object
 type fragments.watch.path in object
 type fragments.watch.query in object
 type live.open.path in object
@@ -1165,6 +1296,14 @@ type notices.list.path in object
 type notices.list.query in object
 type notices.read.path in object
 type notices.read.query in object
+type schedules.add.path in object
+type schedules.add.query in object
+type schedules.fire.path in object
+type schedules.fire.query in object
+type schedules.list.path in object
+type schedules.list.query in object
+type schedules.remove.path in object
+type schedules.remove.query in object
 type search.find.path in object
 type search.find.query in object
 type vault.answer.path in object
