@@ -31,6 +31,7 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
         return Err(CellError::new(ErrorCode::Forbidden, "notices are a person's: an agent's owner is told of it"));
     }
     let person = who.identity.id;
+    let changelog = cfg.changelog_url(url);
     // a client that draws a notice's field, and every word of a card before
     // its actions (the shell's band), says so; any other is sent a Vault
     // ask's link in place of its field and its grant (`vault::notices`).
@@ -62,7 +63,7 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
     let platform = cfg.platform();
     let fresh = fragment_core::notice::FreshSince { credit_at: ledger.credit_at, spending_at: ledger.spending_at };
     let ledger_bytes = serde_json::to_vec(&ledger.notices).map_err(|e| CellError::host(format!("ledger notices encode: {e}")))?;
-    let finalized = fragment_core::notice::finalize(&[&ledger_bytes, &vault?, &computer, &registry?, &moves?], &acks?, &platform, fresh)
+    let finalized = fragment_core::notice::finalize(&[&ledger_bytes, &vault?, &computer, &registry?, &moves?], &acks?, &platform, changelog, fresh)
         .ok_or_else(|| CellError::host("an owner's notices did not decode as a notice list"))?;
     // stale read-only acks, guarded by `dismissed_at IS NULL AND read_at = ?`
     if !finalized.stale_acks.is_empty() {

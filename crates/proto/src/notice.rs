@@ -12,6 +12,10 @@ use serde_json::Value;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NoticeList {
     pub notices: Vec<Notice>,
+    /// The deployment's changelog fragment URL, when configured (`changelog_fragment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub changelog: Option<String>,
 }
 
 /// One thing a person is told, in the server's words, with what they may do

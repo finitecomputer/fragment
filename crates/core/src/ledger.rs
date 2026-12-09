@@ -1011,7 +1011,7 @@ impl Ledger {
     /// told to their pages once (`said::news`), its standing or anything
     /// else they say (a seat's Buy credit). As the route answers them.
     pub fn told_key(&self, now_ms: i64, sold: bool, spent_hour: (i64, Option<i64>)) -> String {
-        serde_json::to_string(&fragment_proto::notice::NoticeList { notices: self.said(now_ms, sold, spent_hour) }).expect("notices serialize")
+        serde_json::to_string(&fragment_proto::notice::NoticeList { notices: self.said(now_ms, sold, spent_hour), changelog: None }).expect("notices serialize")
     }
 
     pub fn standing(&self, now_ms: i64) -> Standing {
