@@ -327,7 +327,7 @@ pub(crate) enum Admits {
 /// platform stamped who wrote it and whose ask it was (FIN-615), so an
 /// app's own input schema reads it as it always has.
 fn app_input(record: &ChannelRecord) -> Value {
-    let unstamped = ChannelRecord { author: None, asker: None, mandate: None, ..record.clone() };
+    let unstamped = ChannelRecord { author: None, asker: None, schedule: None, mandate: None, ..record.clone() };
     json!({ "channel": record.channel, "record": unstamped })
 }
 
