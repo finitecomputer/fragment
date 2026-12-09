@@ -3033,12 +3033,12 @@ fn intercept_takes_model_ids(s: &mut Suite, api: &Api, owner_id: &str, fetched: 
     let said = fetched(s, 80, "models")?;
     let (listed, given) = said.strip_prefix("models: ").and_then(|r| r.split_once("; given: ")).unwrap_or_default();
     let given: Value = serde_json::from_str(given).unwrap_or(Value::Null);
-    // each tier's route as the guest reads it (2026-10-24): the node's labels, its fallback's and vision's ids
-    let route = |label: &str| json!({ "label": label, "private": false, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH });
-    let routes = json!({ "cheap": route(crate::RECOMMENDED_LABEL), "medium": route(crate::STANDARD_LABEL) });
+    // each route as the guest reads it (FIN-1185): every one the node lists, in order, by its name, its model's and its fallback's ids, and the default
+    let route = |name: &str, id: &str| json!({ "name": name, "id": id, "fallback": INKLING_SMALL });
+    let choices = json!([route("cheap", DEEPSEEK_FLASH), route("medium", MEDIUM_MODEL), route(crate::THIRD_ROUTE, INKLING_SMALL)]);
     s.ok(
-        "the intercept lists the route's models' ids (GET /v1/models, naming no agent, as Hermes' /model asks it), each once, and they are the ids its view names by the route's names (GET /api/computer's models), each tier's route beside them",
-        listed == format!("{DEEPSEEK_FLASH}, {MEDIUM_MODEL}, {INKLING_SMALL}") && given == json!({ "images": [], "cheap": DEEPSEEK_FLASH, "medium": MEDIUM_MODEL, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH, "routes": routes }),
+        "the intercept lists the route's models' ids (GET /v1/models, naming no agent, as Hermes' /model asks it), each once, and its guest reads every route its view lists (GET /api/computer's models), by its name, and the default",
+        listed == format!("{DEEPSEEK_FLASH}, {MEDIUM_MODEL}, {INKLING_SMALL}") && given == json!({ "images": [], "choices": choices, "default": "cheap" }),
         &said,
     );
     let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
@@ -3418,7 +3418,7 @@ fn routine_checks(s: &mut Suite, api: &Api, c: &Routined, say: &dyn Fn(u32, &str
     let woke = s.eventually(c.wake, || phase(api, c.owner, c.id) == "awake");
     let done = |recs: &[Value]| {
         agent_replies(recs, c.identity).iter().skip(replied_before).any(|r| match c.scripted {
-            true => r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] water the plants")),
+            true => r["body"]["text"].as_str().is_some_and(|t| t.contains(&format!("[your routine (#{r1})] water the plants"))),
             false => said_something(r),
         })
     };
@@ -3465,7 +3465,7 @@ fn routine_checks(s: &mut Suite, api: &Api, c: &Routined, say: &dyn Fn(u32, &str
         &r,
     );
     let at_home = |s: &Suite, chat: &str, after: usize| {
-        let done = |recs: &[Value]| agent_replies(recs, c.identity).iter().skip(after).any(|r| !c.scripted || r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] say hi at home")));
+        let done = |recs: &[Value]| agent_replies(recs, c.identity).iter().skip(after).any(|r| !c.scripted || r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine (#") && t.contains("] say hi at home")));
         s.eventually(c.wake + Duration::from_secs(60), || done(&records(api, c.owner, chat, "chat")))
     };
     let lever = cron_now(api, c.agent)?;
@@ -3513,6 +3513,14 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let unscripted = |s: &mut Suite, label: &str| s.skip(label, "it needs the stub image's scripted runtime, and this computer runs the deployment's own image");
     let again = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
     s.ok("making it again answers the same one", again.status == 200 && again.body["computer"] == id.as_str(), &again);
+    if fakes {
+        // its view lists every route the deployment does, in its order, each
+        // by its name and label, and names the default (FIN-1185)
+        use fragment_core::models::{DEEPSEEK_FLASH, INKLING_SMALL, MEDIUM_MODEL};
+        let choice = |name: &str, label: &str, id: &str| json!({ "name": name, "label": label, "private": false, "id": id, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH });
+        let listed = json!([choice("cheap", crate::RECOMMENDED_LABEL, DEEPSEEK_FLASH), choice("medium", crate::STANDARD_LABEL, MEDIUM_MODEL), choice(crate::THIRD_ROUTE, crate::THIRD_LABEL, INKLING_SMALL)]);
+        s.ok("its view lists each route the deployment does, in order, each by its name and label, and names the default", r.body["models"]["choices"] == listed && r.body["models"]["default"] == "cheap", &r.body["models"]);
+    }
     let origin = r.body["origin"].as_str().unwrap_or("").to_string();
     s.ok("it has an origin of its own, cross-site from the platform", origin.contains("--computer.") || (s.hosted() && origin.contains("--computer--")), &origin);
     let r = api.signed(&stranger, "GET", &format!("/api/computers/{id}"), None)?;
@@ -4521,7 +4529,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let listed = api.signed(&owner, "GET", &routines_of, None)?;
     let replied_before = agent_replies(&records(&api, &owner, &chat_name, "chat"), &identity).len();
     let lever = cron_now(&api, &agent_name)?;
-    let again = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).iter().skip(replied_before).any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] water the plants again")));
+    let again = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).iter().skip(replied_before).any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine (#") && t.contains("] water the plants again")));
     let ran = s.eventually(wake, || again(&api));
     s.ok(
         "after a crash of the platform its agent's scheduled routine is kept as it was, and fires",

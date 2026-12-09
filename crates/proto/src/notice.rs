@@ -76,7 +76,8 @@ pub struct Notice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub agent: Option<String>,
-    /// Shown in the notifications inbox only (not in the top banner above chat).
+    /// Shown in a notifications inbox alone, never in a banner: a client
+    /// with no inbox shows it nowhere. Every client is sent it.
     #[serde(default, skip_serializing_if = "crate::is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub quiet: bool,

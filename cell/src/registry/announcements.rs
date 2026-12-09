@@ -211,20 +211,19 @@ impl RegistryCell {
     }
 
     /// Active broadcast announcements eligible for `person` (`created_at >= person.created_at`,
-    /// audience matches `recipient`, and placement matches `include_quiet`), converted into
-    /// wire `Notice` items with absolute `action.open` URLs.
+    /// and audience matches `recipient`), converted into wire `Notice` items with
+    /// absolute `action.open` URLs. A quiet one is sent to every client, which
+    /// keeps it out of a banner itself (`Notice::quiet`).
     pub(super) fn announcements_for(
         &self,
         person: &str,
         recipient: AnnouncementRecipient,
-        include_quiet: bool,
         changelog_base: Option<&str>,
     ) -> CellResult<Vec<Notice>> {
         let Some(joined) = self.row::<CreatedRow>("SELECT created_at FROM identities WHERE id = ?", vec![person.into()])? else {
             return Ok(vec![]);
         };
         let now = js::now_ms();
-        let quiet_clause = if include_quiet { "" } else { "AND quiet = 0" };
         let rows = match recipient.sql_role() {
             Some(role) => self.rows::<AnnouncementRow>(
                 &format!(
@@ -233,7 +232,6 @@ impl RegistryCell {
                        AND (expires_at IS NULL OR expires_at > ?)
                        AND created_at >= ?
                        AND audience IN ('all', ?)
-                       {quiet_clause}
                      ORDER BY created_at DESC, id DESC"
                 ),
                 vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(joined.created_at), role.into()],
@@ -245,7 +243,6 @@ impl RegistryCell {
                        AND (expires_at IS NULL OR expires_at > ?)
                        AND created_at >= ?
                        AND audience = 'all'
-                       {quiet_clause}
                      ORDER BY created_at DESC, id DESC"
                 ),
                 vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(joined.created_at)],
@@ -255,23 +252,21 @@ impl RegistryCell {
         rows.into_iter().map(|row| Ok(announcement_to_notice(&row.into_proto()?, &platform, changelog_base))).collect()
     }
 
-    /// Active broadcast announcements eligible by `created_at` and placement for
+    /// Active broadcast announcements eligible by `created_at` for
     /// a person without a Registry seat (`mine.seat == None`), leaving audience
     /// matching (`seats` vs `guests`) to `notices::route` once the person's
     /// actual ledger standing is known.
-    pub(super) fn announcements_unseated(&self, person: &str, include_quiet: bool) -> CellResult<Vec<Announcement>> {
+    pub(super) fn announcements_unseated(&self, person: &str) -> CellResult<Vec<Announcement>> {
         let Some(joined) = self.row::<CreatedRow>("SELECT created_at FROM identities WHERE id = ?", vec![person.into()])? else {
             return Ok(vec![]);
         };
         let now = js::now_ms();
-        let quiet_clause = if include_quiet { "" } else { "AND quiet = 0" };
         let rows = self.rows::<AnnouncementRow>(
             &format!(
                 "SELECT {COLUMNS} FROM announcements
                  WHERE retracted_at IS NULL
                    AND (expires_at IS NULL OR expires_at > ?)
                    AND created_at >= ?
-                   {quiet_clause}
                  ORDER BY created_at DESC, id DESC"
             ),
             vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(joined.created_at)],

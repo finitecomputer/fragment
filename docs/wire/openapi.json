@@ -267,6 +267,15 @@
             "description": "npub, `anon:…`, or `platform`",
             "type": "string"
           },
+          "schedule": {
+            "default": null,
+            "description": "The schedule id that fired this record (`record_schedules.id`; FIN-1081),\nstamped only on platform-appended schedule fires. Absent on all other records.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "seq": {
             "format": "int64",
             "type": "integer"
@@ -2289,7 +2298,7 @@
           },
           "quiet": {
             "default": false,
-            "description": "Shown in the notifications inbox only (not in the top banner above chat).",
+            "description": "Shown in a notifications inbox alone, never in a banner: a client\nwith no inbox shows it nowhere. Every client is sent it.",
             "type": "boolean"
           },
           "read": {
@@ -7923,15 +7932,6 @@
             "description": "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
             "in": "query",
             "name": "field",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.",
-            "in": "query",
-            "name": "inbox",
             "required": false,
             "schema": {
               "type": "string"

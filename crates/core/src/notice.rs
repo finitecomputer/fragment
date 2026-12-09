@@ -288,14 +288,12 @@ impl FreshSince {
 /// notice is no longer emitted by any owner, never an announcement's
 /// (`ANNOUNCEMENT_ID_PREFIX`), carrying their observed `read_at` for race-free
 /// cleanup (while dismissed rows stay intact under `PrincipalCell`'s
-/// independent cap), drops `quiet` notices for clients without `?inbox=1`, resolves
-/// any relative `/…` action links against `platform_origin`, applies per-person
+/// independent cap), resolves any relative `/…` action links against `platform_origin`, applies per-person
 /// read/dismiss acks (honoring `fresh` watermarks so escalated or recurred ledger
 /// warnings arrive unread durably), and attaches the deployment's changelog URL.
 pub fn finalize(
     owners: &[&[u8]],
     acks: &[NoticeAck],
-    include_quiet: bool,
     platform_origin: &str,
     changelog: Option<String>,
     fresh: FreshSince,
@@ -318,12 +316,7 @@ pub fn finalize(
         })
         .collect();
     let map: HashMap<&str, &NoticeAck> = acks.iter().map(|a| (a.id.as_str(), a)).collect();
-    notices.retain(|n| {
-        if n.quiet && !include_quiet {
-            return false;
-        }
-        !(n.dismissible && map.get(n.id.as_str()).is_some_and(|a| a.dismissed_at.is_some()))
-    });
+    notices.retain(|n| !(n.dismissible && map.get(n.id.as_str()).is_some_and(|a| a.dismissed_at.is_some())));
     let base = platform_origin.trim_end_matches('/');
     for n in &mut notices {
         if let Some(read_at) = map.get(n.id.as_str()).and_then(|a| a.read_at) {
@@ -559,7 +552,7 @@ mod tests {
             NoticeAck { id: "announce:expired".into(), read_at: Some(40), dismissed_at: Some(45) },
             NoticeAck { id: "credit_low:2026-12".into(), read_at: Some(40), dismissed_at: Some(45) },
         ];
-        let done = finalize(&[&owner1, &owner2], &acks, true, "https://finite.chat", Some("https://changelog--k3x9.finite.place".into()), FreshSince::default()).unwrap();
+        let done = finalize(&[&owner1, &owner2], &acks, "https://finite.chat", Some("https://changelog--k3x9.finite.place".into()), FreshSince::default()).unwrap();
         assert_eq!(done.list.notices.len(), 1, "dismissible announcement removed; non-dismissible update kept");
         assert!(done.list.notices[0].read, "update marked read");
         assert_eq!(done.list.notices[0].actions[0].open.as_deref(), Some("https://finite.chat/settings#settings-billing"));
@@ -570,16 +563,16 @@ mod tests {
         // FreshSince watermark durably suppresses older read_at on escalated/recurred credit or spending.
         let credit_notice = Notice { id: "credit".into(), kind: "credit".into(), level: NoticeLevel::Warn, title: "Read-only".into(), text: None, detail: None, until: None, actions: vec![], must_answer: false, image: None, field: None, agent: None, quiet: false, read: false, dismissible: false, at: None };
         let owner_credit = serde_json::to_vec(&NoticeList { notices: vec![credit_notice], changelog: None }).unwrap();
-        let fresh_unread = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None }], true, "https://finite.chat", None, FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
+        let fresh_unread = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None }], "https://finite.chat", None, FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
         assert!(!fresh_unread.list.notices[0].read, "older read_at < credit_at arrives unread");
-        let fresh_read = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(100), dismissed_at: None }], true, "https://finite.chat", None, FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
+        let fresh_read = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(100), dismissed_at: None }], "https://finite.chat", None, FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
         assert!(fresh_read.list.notices[0].read, "newer read_at >= credit_at is read");
 
-        // Older clients (e.g. iOS) that omit `?inbox=1` never receive quiet notices.
-        let legacy = finalize(&[&owner1, &owner2], &[], false, "https://finite.chat", None, FreshSince::default()).unwrap();
-        assert_eq!(legacy.list.notices.len(), 1);
-        assert_eq!(legacy.list.notices[0].id, "update:abc");
-        assert!(finalize(&[&owner1, br#"{"error":"deploying"}"#], &[], true, "https://finite.chat", None, FreshSince::default()).is_none());
+        // A quiet notice not dismissed reaches every client, which keeps it
+        // out of a banner itself (an inbox's alone: `Notice::quiet`).
+        let told = finalize(&[&owner1, &owner2], &[], "https://finite.chat", None, FreshSince::default()).unwrap();
+        assert_eq!(told.list.notices.iter().map(|n| (n.id.as_str(), n.quiet)).collect::<Vec<_>>(), vec![("update:abc", false), ("announce:a1", true)]);
+        assert!(finalize(&[&owner1, br#"{"error":"deploying"}"#], &[], "https://finite.chat", None, FreshSince::default()).is_none());
     }
 
     /// Goal: a person who read an operator's announcement still has it read
@@ -610,7 +603,7 @@ mod tests {
         let inbox = |a: &Announcement, recipient: AnnouncementRecipient, acks: &mut Vec<NoticeAck>| -> Option<bool> {
             let shown: Vec<Notice> = recipient.matches(a.audience).then(|| announcement_to_notice(a, "https://finite.chat", None)).into_iter().collect();
             let owner = serde_json::to_vec(&NoticeList { notices: shown, changelog: None }).unwrap();
-            let done = finalize(&[&owner], acks, true, "https://finite.chat", None, FreshSince::default()).expect("the list reads");
+            let done = finalize(&[&owner], acks, "https://finite.chat", None, FreshSince::default()).expect("the list reads");
             acks.retain(|k| !done.stale_acks.iter().any(|s| s.id == k.id && Some(s.read_at) == k.read_at));
             done.list.notices.first().map(|n| n.read)
         };
