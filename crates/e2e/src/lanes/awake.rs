@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use super::computers::{agent_replies, clock_on, members_only, newest_save, phase, saves_of, turn_of, AGENT_JSON, CHAT_JSON, SAVE_TAKEN};
+use super::computers::{agent_replies, clock_on, newest_save, phase, saves_of, turn_of, SAVE_TAKEN};
 use super::jobs::records;
 use crate::api::Api;
 use crate::{Need, Suite};
@@ -109,18 +109,19 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     let made = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
     let id = made.body["computer"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(made.status == 200 && made.body["image"] == "stub", "a computer on the stub: {made}");
-    let agent = s.named(api, &owner, "awake-agent")?;
-    let a = s.create(api, &owner, &agent)?;
-    s.commit(&a, &[("fragment.json", Some(AGENT_JSON))]);
-    s.deploy(&a);
-    members_only(api, &owner, &agent)?;
+    // its agent and its chat, made as the shell makes them (the `agent` and
+    // `chat` templates), so its owner's shell opens on them as theirs, not
+    // on a first run making them an agent
+    let made_agent = api.create_with(&owner, json!({ "label": s.name("awake-agent"), "template": "agent", "title": "Juniper" }))?;
+    let agent = made_agent.body["name"].as_str().unwrap_or("").to_string();
+    anyhow::ensure!(made_agent.status == 200, "its agent: {made_agent}");
     let r = api.signed(&owner, "PUT", &format!("/api/computers/{id}/agents/{agent}"), Some(&json!({})))?;
-    let identity = r.body["agents"][0]["identity"].as_str().unwrap_or("").to_string();
-    let chat = s.named(api, &owner, "awake-chat")?;
-    let c = s.create(api, &owner, &chat)?;
-    s.commit(&c, &[("fragment.json", Some(CHAT_JSON))]);
-    s.deploy(&c);
-    api.signed(&owner, "PUT", &format!("/api/f/{chat}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
+    let identity = r.body["agents"].as_array().and_then(|a| a.iter().find(|x| x["fragment"] == agent.as_str())).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
+    anyhow::ensure!(fragment_core::npub::is_identity(&identity), "{agent} assigned: {r}");
+    let made_chat = api.create_with(&owner, json!({ "label": s.name("awake-chat"), "template": "chat", "title": "The crawl" }))?;
+    let chat = made_chat.body["name"].as_str().unwrap_or("").to_string();
+    let joined = api.signed(&owner, "PUT", &format!("/api/f/{chat}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
+    anyhow::ensure!(made_chat.status == 200 && joined.status == 200, "its chat: {made_chat} {joined}");
     let talk = Chat { api, owner: &owner, chat: &chat, agent: &agent, identity: &identity };
 
     // ---- asked from a turn, in bounds and out
@@ -188,7 +189,11 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     chrome.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = chrome.open(&format!("{}/", api.base))?;
     chrome.viewport(&page, 1280, 800, false)?;
-    let ready = chrome.until(&page, "!document.getElementById('layout').hidden", Duration::from_secs(60));
+    // its chat opened from its sidebar, as its owner opens it (shell.js:
+    // its row's key, `chat:<name>`)
+    let row = format!("#chats .row[data-key=\"chat:{chat}\"]");
+    let ready = chrome.until(&page, &format!("!document.getElementById('layout').hidden && document.querySelector({row:?}) !== null"), Duration::from_secs(60));
+    let _ = chrome.click(&page, &row);
     // the band offers its chat until it is open, then it docks there
     if !chrome.until(&page, &format!("{DOCKED} !== null"), Duration::from_secs(10)) {
         chrome.until(&page, "document.querySelector('.notice-open-chat') !== null", Duration::from_secs(20));
@@ -215,6 +220,9 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     chrome.viewport(&page, 1280, 800, false)?;
     chrome.color_scheme(&page, "light")?;
     let shown = chrome.until(&page, &format!("{DOCKED} !== null"), Duration::from_secs(20));
+    // settled from that resize first: a card drawn again between a press
+    // and its release (a read come back) takes no click, as for a hand
+    std::thread::sleep(Duration::from_secs(1));
     let pressed = shown && chrome.click(&page, "#ask-dock .ask-card[data-kind=\"awake\"] .ask-actions button").is_ok();
     let done = pressed && chrome.until(&page, "document.body.innerText.includes('Your computer can sleep now')", Duration::from_secs(20));
     let asleep = pressed && s.eventually(WAKE, || phase(api, &owner, &id) == "asleep");
