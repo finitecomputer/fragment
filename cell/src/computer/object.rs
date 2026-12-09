@@ -4737,7 +4737,7 @@ impl ComputerCell {
     /// time, and its owner sees it.
     async fn remind(&self, agent: &str, key: String, text: String) {
         let id = self.meta(MetaKey::Id).ok().flatten();
-        if !self.lifecycle().is_ok_and(|life| life.awake_reminds_of(agent, &key)) {
+        if !self.lifecycle().is_ok_and(|life| life.awake_reminds_of(agent, &key, self.now())) {
             self.say(json!({ "computer": id, "awake": "unreminded", "held": false }), json!({ "agent": agent }));
             return;
         }

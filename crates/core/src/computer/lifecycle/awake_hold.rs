@@ -114,12 +114,12 @@ impl Lifecycle {
         }
     }
 
-    /// Whether a reminder (`Action::Remind`) is of a hold held still, as its
-    /// DO posts it: one its owner stopped, its agent ended or asked a later
-    /// end of meanwhile (heard while an action before it was under way) is
-    /// not, and is posted never.
-    pub fn awake_reminds_of(&self, agent: &str, key: &str) -> bool {
-        self.awake_holds().any(|h| h.agent == agent && h.reminder_key() == key)
+    /// Whether a reminder (`Action::Remind`) is of a hold held still at
+    /// `now`, as its DO posts it: one its owner stopped, its agent ended or
+    /// asked a later end of meanwhile (heard while an action before it was
+    /// under way), or past its end, is not, and is posted never.
+    pub fn awake_reminds_of(&self, agent: &str, key: &str, now_ms: i64) -> bool {
+        self.awake_holds().any(|h| h.agent == agent && h.reminder_key() == key && now_ms < h.until_ms)
     }
 
     /// An awake hold asked or ended (`Event::AwakeAsked`, `AwakeEnded`).

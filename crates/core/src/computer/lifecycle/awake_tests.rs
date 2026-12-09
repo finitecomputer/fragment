@@ -358,14 +358,15 @@ fn its_agent_is_reminded_once_before_its_end() {
     assert_eq!(key, l.awake[0].reminder_key());
     // as its DO posts it: of a hold held still, never one ended or moved
     // meanwhile (an owner's Stop heard while a save before it was under way)
-    assert!(l.awake_reminds_of(JUNIPER, &key) && !l.awake_reminds_of(FRED, &key));
+    assert!(l.awake_reminds_of(JUNIPER, &key, due) && !l.awake_reminds_of(FRED, &key, due));
+    assert!(!l.awake_reminds_of(JUNIPER, &key, until), "past its end (no event since to drop it): posted never");
     let mut stopped = l.clone();
     stopped.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: Some(T + 11_000) }, due + 10);
-    assert!(!stopped.awake_reminds_of(JUNIPER, &key), "stopped meanwhile: posted never");
+    assert!(!stopped.awake_reminds_of(JUNIPER, &key, due + 20), "stopped meanwhile: posted never");
     let mut moved = l.clone();
     moved.apply(Event::Opened { socket: Socket::Keepalive }, due + 10);
     ask(&mut moved, JUNIPER, 2 * HOUR, due + 20);
-    assert!(!moved.awake_reminds_of(JUNIPER, &key), "a later end asked meanwhile: its own reminder, not this one");
+    assert!(!moved.awake_reminds_of(JUNIPER, &key, due + 30), "a later end asked meanwhile: its own reminder, not this one");
     assert!(reminds(&l.apply(Event::Alarm, due + 1)).is_empty() && reminds(&l.apply(Event::Alarm, due + 60_000)).is_empty(), "once");
     // stored, read again: reminded still, never again
     let text = serde_json::to_string(&l).unwrap();
