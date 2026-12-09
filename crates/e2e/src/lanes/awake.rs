@@ -117,7 +117,9 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     let r = api.signed(&owner, "PUT", &format!("/api/computers/{id}/agents/{agent}"), Some(&json!({})))?;
     let identity = r.body["agents"].as_array().and_then(|a| a.iter().find(|x| x["fragment"] == agent.as_str())).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
     anyhow::ensure!(fragment_core::npub::is_identity(&identity), "{agent} assigned: {r}");
-    let made_chat = api.create_with(&owner, json!({ "label": s.name("awake-chat"), "template": "chat", "title": "The crawl" }))?;
+    // its own chat, labelled as the shell labels it (`<its label>-chat`,
+    // shell.js `makeAgent`): its home, where a routine naming no chat runs
+    let made_chat = api.create_with(&owner, json!({ "label": format!("{}-chat", s.name("awake-agent")), "template": "chat", "title": "The crawl" }))?;
     let chat = made_chat.body["name"].as_str().unwrap_or("").to_string();
     let joined = api.signed(&owner, "PUT", &format!("/api/f/{chat}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
     anyhow::ensure!(made_chat.status == 200 && joined.status == 200, "its chat: {made_chat} {joined}");
