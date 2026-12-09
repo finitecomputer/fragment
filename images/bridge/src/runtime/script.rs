@@ -63,15 +63,16 @@
 //!   root (`/data`), and `read <path>`: that file's text, or `none` (what a
 //!   save kept, and left out);
 //! - `think <text>`: one model call through the computer's model intercept
-//!   (`$FRAGMENT_MODEL`, the cheap tier, as the agent): the reply is the
-//!   model's answer; `think as <key> <text>` names its agent by its key
-//!   alone, `Authorization: Bearer <key>`, as an OpenAI SDK does; `think on
-//!   <model> <text>` names `<model>` (a model's id, or any name) instead of
-//!   the cheap tier;
+//!   (`$FRAGMENT_MODEL`, naming no model: the deployment's default route,
+//!   as the agent): the reply is the model's answer; `think as <key>
+//!   <text>` names its agent by its key alone, `Authorization: Bearer
+//!   <key>`, as an OpenAI SDK does; `think on <model> <text>` names
+//!   `<model>` (a model's id, or any name);
 //! - `models`: what the intercept lists (`GET /v1/models`, no agent named:
-//!   as Hermes' `/model` asks it) and what the computer's view names by the
-//!   route's names (`GET /api/computer`'s `models`): the reply is `models:
-//!   <ids, comma between>; given: <the view's, as JSON>`;
+//!   as Hermes' `/model` asks it) and the deployment's routes as the
+//!   computer's view lists them (`GET /api/computer`'s `models`, as this
+//!   image reads them): the reply is `models: <ids, comma between>; given:
+//!   <the view's, as JSON>`;
 //! - `transcribe <words> [as <key>] [header <agent>]`: a voice memo that
 //!   says `<words>` (a WAV the Workers AI fake reads them from) sent through
 //!   the intercept as an OpenAI SDK sends one, `POST
@@ -560,7 +561,7 @@ trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
 
 /// One model call, `said` as the user's message, on `on` (a model's id or
-/// a name; the cheap tier unless named), as `agent`, named by its
+/// a name; none named, the default route), as `agent`, named by its
 /// `x-fragment-agent`, or by `key` alone (`Authorization: Bearer <key>`):
 /// the answer's text.
 async fn think(agent: &str, key: Option<&str>, on: Option<&str>, said: &str) -> Result<String, String> {
@@ -570,7 +571,11 @@ async fn think(agent: &str, key: Option<&str>, on: Option<&str>, said: &str) -> 
 
     let model = std::env::var("FRAGMENT_MODEL").map_err(|_| "no FRAGMENT_MODEL".to_string())?;
     let base = crate::net::Base::parse(&model)?;
-    let body = serde_json::json!({ "model": on.unwrap_or("cheap"), "messages": [{ "role": "user", "content": said }] }).to_string();
+    let mut body = serde_json::json!({ "messages": [{ "role": "user", "content": said }] });
+    if let Some(on) = on {
+        body["model"] = on.into();
+    }
+    let body = body.to_string();
     let named = match key {
         Some(k) => ("authorization", format!("Bearer {k}")),
         None => ("x-fragment-agent", agent.to_string()),
