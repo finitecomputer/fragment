@@ -318,7 +318,7 @@ fn an_awake_hold_never_outlives_its_start() {
 #[test]
 fn its_owner_is_told_of_a_hold_with_stop() {
     let n = ComputerNotice::Awake { agent: JUNIPER.into(), reason: "an overnight crawl".into(), since: T, until: T + HOUR };
-    let facts = said::Facts { computer: "computer:aa", generation: 3, always_on: false, support: None, now_ms: T };
+    let facts = said::Facts { computer: "computer:aa", generation: 3, always_on: false, support: None, changelog: None, now_ms: T };
     let said = said::said(&[n], &facts).remove(0);
     assert_eq!((said.id.as_str(), said.kind.as_str(), said.level, said.agent.as_deref()), (&*format!("awake:{JUNIPER}:{T}"), "awake", NoticeLevel::Info, Some(JUNIPER)));
     assert_eq!(said.title, "Your computer is staying awake");
