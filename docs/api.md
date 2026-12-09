@@ -781,17 +781,18 @@ a visitor there. The yes is kept per person and fragment (their newest
 is deleted.
 
 A fragment's site and frame sessions, their redemptions and its yeses are
-its life's alone (`fragment_core::site_signin`). Any create of its name
-forgets them before the new life is written, and the registry counts the
-name's lives: a sign-in as a member, or after an invite's yes, is minted
-only for the life that knew the person, and a delete forgets only its own
-life's rows, never a newer one's. A name made again knows no one an
-earlier life knew until they sign in again, or say yes again: the yes
-page names the life it asked about, and a yes to it once the name was
+its life's alone (`fragment_core::site_signin`): each names the life it
+is for by its npub, the fragment's word, and acts for that life only. A
+sign-in as a member, or after an invite's yes, is minted for the life
+that knew the person; a remembered yes signs them in only to the life it
+was given to; a delete forgets its own life's rows, never a newer one's,
+and a create forgets the name's earlier ones. A name made again knows no
+one an earlier life knew until they sign in again, or say yes again: the
+yes page names the life it asked about, and a yes to it once the name was
 made again is refused (409), as is one naming none (400: a page from
-before pages named it); a site or frame request whose session the
-registry answered in another life of the name is nobody's there. The
-iPhone app's yes names no life yet (docs/technical-debt-ledger.md).
+before pages named a life's npub); a site or frame request whose session
+names another life of the name is nobody's there. The iPhone app's yes
+names no life yet (docs/technical-debt-ledger.md).
 
 ### Opening a fragment by its URL (docs/cloudflare-v1.md, R4)
 

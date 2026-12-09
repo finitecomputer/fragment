@@ -358,10 +358,6 @@ pub(crate) enum MetaKey {
     /// with a delete (`fragment_core::ended::repo_goes`). A life made
     /// before that naming has none: its repo, named by its owner, stays.
     RepoOfLife,
-    /// The name's life as the registry counted it at this life's create
-    /// (`fragment_core::site_signin`): its delete forgets only this life's
-    /// sign-ins. A life made before that count has none.
-    SiteLife,
     /// Its app facet's name, `app@<incarnation>`: each life of a name has
     /// its own app database (`app_facet`).
     AppFacet,
@@ -591,7 +587,6 @@ impl MetaKey {
             MetaKey::InboxToken => "inbox_token",
             MetaKey::Repo => "repo",
             MetaKey::RepoOfLife => "repo_of_life",
-            MetaKey::SiteLife => "site_life",
             MetaKey::IndexVersion => "index_version",
             MetaKey::PollAt => "poll_at",
             MetaKey::LaunchRetryAt => "launch_retry_at",
@@ -1014,16 +1009,29 @@ impl FragmentCell {
     /// no one holds is 401; a registry that cannot answer is 503). Any
     /// other caller as it came.
     ///
-    /// A life made while the registry answered (the name deleted and made
-    /// again meanwhile) knows no one the answer named: its create forgot
-    /// every session after that answer, so the caller is nobody here, and
-    /// signs in again (FIN-678).
+    /// A session of another life of the name (one made again while the
+    /// registry answered among them) is nobody's here (`signed_here`), and
+    /// signs in again; one from before lives were kept names none, so a
+    /// life made while the registry answered drops it too.
     pub(crate) async fn identified<'a>(&self, caller: &'a Caller, name: &str) -> CellResult<Cow<'a, Caller>> {
         let Some(credential) = &caller.unresolved else { return Ok(Cow::Borrowed(caller)) };
         let life = self.meta(MetaKey::CreatedAt)?;
         let signed = credential.clone().resolve(&self.env, name).await?;
         let signed = signed.filter(|_| self.meta(MetaKey::CreatedAt).ok().flatten() == life);
+        let signed = self.signed_here(signed)?;
         Ok(Cow::Owned(Caller { signed, unresolved: None, url: caller.url.clone(), site: caller.site }))
+    }
+
+    /// `signed` as this life takes it: a site session's identity only while
+    /// the session names this life (`fragment_core::site_signin::its_life`;
+    /// none once it ended, or before it began); any other as it came.
+    pub(crate) fn signed_here(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
+        let Some(signed) = signed else { return Ok(None) };
+        if signed.life.is_none() {
+            return Ok(Some(signed));
+        }
+        let here = self.life_of()?;
+        Ok(here.filter(|here| fragment_core::site_signin::its_life(signed.life.as_deref(), here)).map(|_| signed))
     }
 
     /// The caller of a read that answers alike for everyone who may see
@@ -1216,12 +1224,9 @@ impl FragmentCell {
                 return Err(CellError::new(ErrorCode::NotFound, "the app at this address has ended"));
             }
         }
-        // an identity the router resolved in another life of the name (one
-        // made again since) is nobody's here (FIN-678)
-        let signed = match req.headers().get(crate::registry::calls::SITE_LIFE_HEADER)? {
-            Some(answered) if answered != self.meta(MetaKey::SiteLife)?.unwrap_or_else(|| "0".into()) => None,
-            _ => signed,
-        };
+        // a site session the router resolved for another life of the name
+        // (one made again since) is nobody's here
+        let signed = self.signed_here(signed)?;
         let caller = Caller { signed: self.as_whom(signed)?, unresolved: credential, url, site: path.starts_with("/serve/") };
         // every request the router hands a fragment is its owner's to pay for
         self.count_request().await;
@@ -1263,7 +1268,8 @@ impl FragmentCell {
             // whether the caller may read it, and no more: what a sign-in
             // asks before it mints a member's redemption (auth.rs
             // `mint_for`); the router maps no outside path here
-            (Method::Get, ["signin", "known"]) => json_response(&json!({ "role": self.require(&caller, false, Role::Viewer)? })),
+            // and the life that knows them, which their mint names
+            (Method::Get, ["signin", "known"]) => json_response(&json!({ "role": self.require(&caller, false, Role::Viewer)?, "life": self.life_key()? })),
             // whom someone asking for access asks (auth/ask.rs); the
             // router maps no outside path here either
             (Method::Get, ["signin", "asking"]) => self.may_ask_route(&caller),
@@ -1562,19 +1568,17 @@ impl FragmentCell {
                 false => None,
             };
             // no sign-in of an earlier life of the name's carries into this
-            // one (`fragment_core::site_signin`): the registry forgets them
-            // and counts this life, its last await, so none is made for an
-            // earlier life after it (a member's mint names the life it was
-            // asked about). A registry that cannot answer makes nothing
-            let site = crate::ask_registry(&self.env, &crate::registry::calls::ForgetSite { fragment: body.name.clone(), ended: None }).await?;
+            // one (`fragment_core::site_signin`): the registry forgets them,
+            // its last await. A registry that cannot answer makes nothing
+            crate::ask_registry(&self.env, &crate::registry::calls::ForgetSite { fragment: body.name.clone(), ended: None }).await?;
             laps.lap("signins");
-            Ok::<_, CellError>((agent, repo, fragment_npub, sealed, face, site.life))
+            Ok::<_, CellError>((agent, repo, fragment_npub, sealed, face))
         };
         // every await of its making is above: what follows is written in
         // one turn, its owner's row and its agent's together, so no list
         // row (this request's, `after_answer`'s, the alarm's) goes out
         // before either is in
-        let (agent, repo, fragment_npub, sealed, face, site_life) = match made.await {
+        let (agent, repo, fragment_npub, sealed, face) = match made.await {
             Ok(r) => r,
             Err(e) => {
                 self.del_meta(MetaKey::Name)?;
@@ -1602,7 +1606,6 @@ impl FragmentCell {
             (MetaKey::IndexVersion, "0"),
             (MetaKey::PollAt, poll_at.as_str()),
             (MetaKey::AppFacet, format!("{}@{created_at}", js::APP_FACET).as_str()),
-            (MetaKey::SiteLife, site_life.to_string().as_str()),
             // written last: a fragment exists once it has created_at
             (MetaKey::CreatedAt, created_at.as_str()),
         ] {
@@ -1722,17 +1725,16 @@ impl FragmentCell {
         // this life, which its end then clears, and never writes its pins,
         // tree or code into the next; asked again under the lock, which
         // another end may have taken first
-        let (name, ended, site_life, life_key) = {
+        let (name, ended, life_key) = {
             let _held = self.plane.lock().await;
             let name = self.name()?;
             self.require(caller, false, Role::Owner)?;
-            let site_life = self.meta(MetaKey::SiteLife)?.and_then(|l| l.parse::<u64>().ok());
             let life_key = self.life_key()?;
-            (name, self.end_life()?, site_life, life_key)
+            (name, self.end_life()?, life_key)
         };
         self.tell_ended(Some(&ended.owner)).await;
         self.forget_invites(&name, &ended.life).await;
-        self.forget_signins(&name, site_life).await;
+        self.forget_signins(&name, &life_key).await;
         self.forget_grants(&ended.owner, &name, &life_key).await;
         self.schedule().await?;
         json_response(&json!({ "ok": true, "deleted": name }))
@@ -1754,15 +1756,12 @@ impl FragmentCell {
     }
 
     /// The ended life's site sessions, their redemptions and its people's
-    /// yeses go now (`fragment_core::site_signin`), while `life`, the one it
-    /// counted at its create, is still the name's: a create since forgot
-    /// them itself, and every row after is the newer life's. A life from
-    /// before that count, or a registry that does not answer, leaves them
-    /// for the name's next create, or their own end; nothing answers on
-    /// the name meanwhile.
-    async fn forget_signins(&self, name: &str, life: Option<u64>) {
-        let Some(life) = life else { return };
-        let forget = crate::registry::calls::ForgetSite { fragment: name.to_string(), ended: Some(life) };
+    /// yeses go now (`fragment_core::site_signin`): those naming `life`, its
+    /// key, never a newer life's. A registry that does not answer leaves
+    /// them for the name's next create, or their own end; none acts for
+    /// another life meanwhile.
+    async fn forget_signins(&self, name: &str, life: &str) {
+        let forget = crate::registry::calls::ForgetSite { fragment: name.to_string(), ended: Some(life.to_string()) };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {
             console_error!("{name}: its ended life's sign-ins were not forgotten by the registry ({:?})", e.code);
         }
