@@ -1430,12 +1430,15 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     what.title = kind.tag[1];
     tags.append(el("span", "role-tag connector-tag", "Experimental"), what);
     s.append(tags, el("p", "muted", doors ? kind.said : `Couldn't read your ${kind.title} chats.`));
+    // every chat with reach the list holds now read whole: a connector is
+    // labelled as its computer's SimpleX chat is, and is no link there, so
+    // until its binding is read (its read failed, or under way: another
+    // tab made it) no agent's row is its computer's
+    const read = !!doors && reaching().every((name) => doors.has(name));
     const rows = agentsNow().map((a) => {
       // an agent whose SimpleX is a connector's (its computer's moved into
-      // one: docs/bridge.md, "SimpleX") has that connector's row; while its
-      // doors are unread, Try again, never its computer's (a connector is
-      // labelled as its computer's SimpleX chat is, and is no link there)
-      const its = kind === SIMPLEX && doors && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
+      // one: docs/bridge.md, "SimpleX") has that connector's row
+      const its = kind === SIMPLEX && read && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
       if (its) return its;
       const connector = boundOf(kind.door, a.fragment);
       const busy = making.has(`${kind.door} ${a.fragment}`);
