@@ -54,6 +54,17 @@ pub const STORED_PASS_MS: i64 = 30_000;
 /// this time.
 pub const STORED_LIST_MS: i64 = 20_000;
 const _: () = assert!(STORED_LIST_MS < STORED_PASS_MS && STORED_PASS_MS < STORED_EVERY_MS, "a listing fits its pass, and a pass its day");
+/// Its disk's cleaner's pass (cell/src/cleaner.rs), asked at most every
+/// `STORED_EVERY_MS`, after its count's attempt however that ended, is
+/// waited on this long, apart from the count's `STORED_PASS_MS`: a slow
+/// pass never holds up a count, nor a slow count a pass; one not answered
+/// by then is the next day's (what it deleted is gone; the rest is planned
+/// again).
+pub const STORED_CLEAN_MS: i64 = 60_000;
+/// Its disk's compaction (`computer::compact`), asked with its cleaner's
+/// pass, after it, is waited on this long: one not answered by then posts
+/// nothing (what it put is named by no head, and goes with a later pass).
+pub const STORED_COMPACT_MS: i64 = 60_000;
 /// A running computer is heard from at least every `METER_EVERY_MS` (its
 /// alarm), or each step of a save (`SAVE_DEADLINE_MS`), behind whose run
 /// that alarm can wait (`ALARM_WALL_MS`). An event that comes

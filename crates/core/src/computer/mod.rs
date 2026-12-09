@@ -79,6 +79,8 @@ pub mod said;
 pub mod start_line;
 
 mod awake;
+pub mod clean;
+pub mod compact;
 mod disk;
 pub mod egress;
 pub mod fpac;
@@ -95,6 +97,7 @@ mod stored;
 #[cfg(test)]
 mod testing;
 mod which;
+pub mod written;
 
 pub use awake::awake_batch;
 pub use disk::{disk_clear, disk_filling, delete_read, disk_of_df, disk_of_df_on_disk, fits_any_image, sizes_current, disk_of_sizes, DELETE_REFUSED, read_on_disk, reads_disk_after, restore_floor, restore_found_no_room, restore_writes, room, sizes_of, sizes_read, storage_kinds, ComputerDisk, DISK_READ, DISK_READ_ON_DISK, DISK_SLEEP_ARGV, IMAGE_DISK_MAX, RESTORE_FLOOR_MAX, RESTORE_SLACK_PCT, ROOM_CLEAR_MIN, ROOM_TOLD_MAX, SIZES_DEPTH, SIZES_LISTED_BY_S, SIZES_FILES_MAX, SIZES_FILE_MIN_KIB, SIZES_FOLDERS_MAX, SIZES_PATHS_MAX_BYTES, SIZES_READ_MAX_BYTES, SIZE_LINE_MAX_BYTES, SIZE_PATH_MAX_BYTES};
@@ -103,7 +106,7 @@ pub use images::{does_simplex, image_running, valid_version, version_now, versio
 pub use lifecycle::{alive, awake_ask_refused, unplanned_start, Action, Alive, AwakeHold, Ended, Event, Failing, Lifecycle, Phase, Retry, Rules, SaveNote, Saving, Socket, Step, Unsaved, Wake};
 pub use limits::{
     ALARM_LATE_MS, ALARM_WALL_MS, ALIVE_MS, AWAKE_FOR_MAX_MS, AWAKE_FOR_MIN_MS, AWAKE_HOLDS_MAX, AWAKE_REASON_MAX_CHARS, AWAKE_ROW_MAX_MS, DIAGNOSE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, FAILED_WHY_MAX_BYTES, HOLD_DEADLINE_MS, HOLD_WAIT_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, RETRY_PAUSE_MS, SAVES_KEPT, SAVE_DEADLINE_MS, SAVE_EVERY_MS, SAVE_RETRY_MS,
-    SAVE_SETTLE_MS, SET_ASIDE_KEPT_MS, SET_ASIDE_MAX, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, STARTS_OWED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, TAB_USED_EVERY_MS, TAKE_OVER_RETRY_MS, UNMARK_RETRY_MS, UNSAVED_MAX_MS_DEFAULT,
+    SAVE_SETTLE_MS, SET_ASIDE_KEPT_MS, SET_ASIDE_MAX, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, STORED_CLEAN_MS, STORED_COMPACT_MS, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, STARTS_OWED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, TAB_USED_EVERY_MS, TAKE_OVER_RETRY_MS, UNMARK_RETRY_MS, UNSAVED_MAX_MS_DEFAULT,
     UNSAVED_NOTICE_FAILURES, WONT_WAKE_RETRY_MS,
 };
 pub use notices::{notices, support_url_ok, SUPPORT_URL_MAX_BYTES};
