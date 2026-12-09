@@ -679,6 +679,7 @@ exec /usr/local/bin/node "$@"
 EOF
 COPY images/hermes/preload.py /opt/fragment/preload.py
 COPY images/hermes/tool_threads.py /opt/fragment/tool_threads.py
+COPY images/hermes/hook_gate.py /opt/fragment/hook_gate.py
 COPY images/hermes/relay_stop.py /opt/fragment/relay_stop.py
 COPY images/hermes/start_timing.py /opt/fragment/start_timing.py
 COPY images/hermes/deploy_wait.py /opt/fragment/deploy_wait.py

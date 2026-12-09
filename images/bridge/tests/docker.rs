@@ -1890,6 +1890,21 @@ async fn hermes_tool_workers_start_clean() {
     assert_eq!(code, 0, "{report}");
 }
 
+/// A tool call is never blocked because another session's call has the
+/// same provider id (`call_0`) and is still in the same hook: pinned
+/// Hermes gates a hook's callback by that id alone, so a delegated group's
+/// two children calling at once were one call, and one child's command was
+/// blocked (`a_groups_helpers_end_together`'s rare red); with the image's
+/// `hook_gate.py` each session's call is its own.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn hermes_hooks_tell_sessions_apart() {
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let c = Container::idle(&hermes_tag());
+    let (code, report) = c.exec_code(&["/opt/hermes/.venv/bin/python", "-c", include_str!("hook_gate.py")]);
+    assert_eq!(code, 0, "{report}");
+}
+
 /// Goal (Paul, 2026-10-09: a time-based fallback "only if time-based
 /// fallback is built into hermes"): a tier agent whose model stalls, its
 /// call streaming nothing, switches to the route's `fallback` by Hermes'

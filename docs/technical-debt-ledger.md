@@ -709,6 +709,23 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `hermes_tool_workers_start_clean`'s first assertion then fails, saying
   so.
 
+## Hermes' hook gate knows a tool call by its provider's id alone
+
+- **Shortcut:** Hermes skips a `pre_tool_call` or `post_tool_call`
+  callback while the same callback still runs for the same call, and
+  knows the call by its `tool_call_id` alone. Some providers name every
+  response's first call alike (`call_0`), so two sessions calling a tool
+  at once collide: the second's tool is blocked (`pre_tool_call` fails
+  closed) or its step is lost. A delegated group's child ended without
+  running its command this way. The image's `hook_gate.py` (installed at
+  preload) adds the call's session and task to the key.
+- **Risk:** it replaces a pinned private function
+  (`plugins_dispatch._hook_call_identity`); an upstream rename leaves
+  the gate as upstream's, and `hermes_hooks_tell_sessions_apart` fails.
+- **Delete when:** upstream's key names the session:
+  `hermes_hooks_tell_sessions_apart`'s first assertion then fails, saying
+  so.
+
 ## Hermes' steps are timed by their names
 
 - **Shortcut:** Hermes logs nothing of how long its gateway's start and
