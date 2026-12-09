@@ -19,6 +19,7 @@
 
 pub mod display;
 pub mod fake;
+pub mod fpac;
 pub mod hermes;
 pub mod model;
 pub mod rfb;

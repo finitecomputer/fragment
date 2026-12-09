@@ -680,6 +680,7 @@ EOF
 COPY images/hermes/preload.py /opt/fragment/preload.py
 COPY images/hermes/tool_threads.py /opt/fragment/tool_threads.py
 COPY images/hermes/relay_stop.py /opt/fragment/relay_stop.py
+COPY images/hermes/start_timing.py /opt/fragment/start_timing.py
 COPY images/hermes/deploy_wait.py /opt/fragment/deploy_wait.py
 COPY --from=plugin /opt/hermes/plugins/fragment-skill-fork /opt/hermes/plugins/fragment-skill-fork
 COPY --from=plugin /opt/hermes/plugins/fragment-deploy-wait /opt/hermes/plugins/fragment-deploy-wait

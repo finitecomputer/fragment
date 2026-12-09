@@ -41,6 +41,9 @@ step Registry 16 site_signins_by_fragment d3140ee480634970
 step Registry 17 site_lives 72cfce28f7369f0d
 step Registry 18 access_asks c9c3db9d29bef9b9
 step Registry 19 connection_account_prefs 6c5ec4b30f387730
+step Registry 20 site_signin_lives eb7b1c7d2b1f1457
+step Registry 21 vault_binds 5e5547e1d44a894a
+step Registry 22 announcements 5e484e1ce87b70e5
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -155,6 +158,8 @@ Registry index access_asks_owner: CREATE INDEX access_asks_owner ON access_asks 
 Registry index access_asks_requester: CREATE INDEX access_asks_requester ON access_asks (requester)
 Registry table admin_log: CREATE TABLE admin_log ( n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, operator TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL)
 Registry table agent_fragments: CREATE TABLE agent_fragments ( identity TEXT PRIMARY KEY, fragment TEXT NOT NULL)
+Registry table announcements: CREATE TABLE announcements ( id TEXT PRIMARY KEY, kind TEXT NOT NULL, audience TEXT NOT NULL, level TEXT NOT NULL, quiet INTEGER NOT NULL DEFAULT 1, title TEXT NOT NULL, text TEXT, action_label TEXT, action_open TEXT, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, expires_at INTEGER, retracted_at INTEGER )
+Registry index announcements_active: CREATE INDEX announcements_active ON announcements (created_at DESC) WHERE retracted_at IS NULL
 Registry table checkouts: CREATE TABLE checkouts ( session TEXT PRIMARY KEY, org TEXT NOT NULL, person TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL)
 Registry table cli_codes: CREATE TABLE cli_codes ( code TEXT PRIMARY KEY, key TEXT NOT NULL, created_at INTEGER NOT NULL, asked_place TEXT, asked_agent TEXT)
 Registry index cli_codes_created: CREATE INDEX cli_codes_created ON cli_codes (created_at)
@@ -170,9 +175,10 @@ Registry table connection_imports: CREATE TABLE connection_imports ( id INTEGER 
 Registry table connection_signins: CREATE TABLE connection_signins ( state TEXT PRIMARY KEY, session TEXT NOT NULL, provider TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, config TEXT NOT NULL, sealed TEXT NOT NULL, expires_at INTEGER NOT NULL, intent TEXT NOT NULL DEFAULT 'connect', account TEXT, access TEXT NOT NULL DEFAULT 'read')
 Registry index connection_signins_expires: CREATE INDEX connection_signins_expires ON connection_signins (expires_at)
 Registry index connection_signins_session: CREATE INDEX connection_signins_session ON connection_signins (session)
-Registry table consents: CREATE TABLE consents ( identity TEXT NOT NULL, fragment TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (identity, fragment))
+Registry table consents: CREATE TABLE consents ( identity TEXT NOT NULL, fragment TEXT NOT NULL, at INTEGER NOT NULL, life TEXT, PRIMARY KEY (identity, fragment))
 Registry index consents_at: CREATE INDEX consents_at ON consents (identity, at)
 Registry index consents_fragment: CREATE INDEX consents_fragment ON consents (fragment)
+Registry index consents_unbound: CREATE INDEX consents_unbound ON consents (fragment) WHERE life IS NULL
 Registry table e2e_days: CREATE TABLE e2e_days ( day INTEGER PRIMARY KEY, people INTEGER NOT NULL, paid_calls INTEGER NOT NULL)
 Registry table identities: CREATE TABLE identities ( id TEXT PRIMARY KEY, kind TEXT NOT NULL, owner TEXT, created_at INTEGER NOT NULL, held TEXT)
 Registry index identities_owner: CREATE INDEX identities_owner ON identities (owner) WHERE owner IS NOT NULL
@@ -210,15 +216,17 @@ Registry table plan_syncs: CREATE TABLE plan_syncs ( person TEXT PRIMARY KEY, si
 Registry index plan_syncs_due: CREATE INDEX plan_syncs_due ON plan_syncs (due)
 Registry table public_addresses: CREATE TABLE public_addresses ( label TEXT PRIMARY KEY, fragment TEXT NOT NULL, npub TEXT NOT NULL UNIQUE )
 Registry table quantity_syncs: CREATE TABLE quantity_syncs ( org TEXT PRIMARY KEY, since INTEGER NOT NULL, due INTEGER NOT NULL, tries INTEGER NOT NULL)
-Registry table redemptions: CREATE TABLE redemptions ( hash TEXT PRIMARY KEY, session TEXT NOT NULL, fragment TEXT NOT NULL, return_to TEXT NOT NULL, expires_at INTEGER NOT NULL, embedder TEXT)
+Registry table redemptions: CREATE TABLE redemptions ( hash TEXT PRIMARY KEY, session TEXT NOT NULL, fragment TEXT NOT NULL, return_to TEXT NOT NULL, expires_at INTEGER NOT NULL, embedder TEXT, life TEXT)
 Registry index redemptions_expires: CREATE INDEX redemptions_expires ON redemptions (expires_at)
 Registry index redemptions_fragment: CREATE INDEX redemptions_fragment ON redemptions (fragment)
 Registry index redemptions_session: CREATE INDEX redemptions_session ON redemptions (session, expires_at)
-Registry table sessions: CREATE TABLE sessions ( hash TEXT PRIMARY KEY, identity TEXT NOT NULL, fragment TEXT, parent TEXT, workos_sid TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, embedder TEXT, device_key TEXT)
+Registry index redemptions_unbound: CREATE INDEX redemptions_unbound ON redemptions (fragment) WHERE life IS NULL
+Registry table sessions: CREATE TABLE sessions ( hash TEXT PRIMARY KEY, identity TEXT NOT NULL, fragment TEXT, parent TEXT, workos_sid TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, embedder TEXT, device_key TEXT, life TEXT)
 Registry index sessions_device_key: CREATE UNIQUE INDEX sessions_device_key ON sessions (device_key) WHERE device_key IS NOT NULL
 Registry index sessions_expires: CREATE INDEX sessions_expires ON sessions (expires_at)
 Registry index sessions_fragment: CREATE INDEX sessions_fragment ON sessions (fragment) WHERE fragment IS NOT NULL
 Registry index sessions_parent_fragment: CREATE INDEX sessions_parent_fragment ON sessions (parent, fragment, created_at) WHERE parent IS NOT NULL
+Registry index sessions_unbound: CREATE INDEX sessions_unbound ON sessions (fragment) WHERE fragment IS NOT NULL AND life IS NULL
 Registry table site_lives: CREATE TABLE site_lives ( fragment TEXT PRIMARY KEY, life INTEGER NOT NULL )
 Registry table stripe_cancels: CREATE TABLE stripe_cancels ( subscription TEXT PRIMARY KEY, org TEXT NOT NULL, why TEXT NOT NULL, since INTEGER NOT NULL, due INTEGER NOT NULL, tries INTEGER NOT NULL)
 Registry index stripe_cancels_org: CREATE INDEX stripe_cancels_org ON stripe_cancels (org)
@@ -228,6 +236,7 @@ Registry index subjects_identity: CREATE INDEX subjects_identity ON subjects (id
 Registry table trial_codes: CREATE TABLE trial_codes ( id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL, days INTEGER NOT NULL, capacity INTEGER NOT NULL, expires_at INTEGER, active INTEGER NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL)
 Registry table trial_uses: CREATE TABLE trial_uses ( person TEXT PRIMARY KEY, code TEXT NOT NULL, at INTEGER NOT NULL, expires_at INTEGER NOT NULL, subscription TEXT, attempts TEXT)
 Registry index trial_uses_code: CREATE INDEX trial_uses_code ON trial_uses (code, expires_at)
+Registry table vault_binds: CREATE TABLE vault_binds ( one INTEGER PRIMARY KEY CHECK (one = 1), after TEXT NOT NULL)
 Registry table wipe_revokes: CREATE TABLE wipe_revokes ( identity TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, tries INTEGER NOT NULL, first_ms INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (identity, provider, account))
 Registry table wiped_agents: CREATE TABLE wiped_agents ( identity TEXT NOT NULL, agent TEXT NOT NULL, PRIMARY KEY (identity, agent))
 Registry table wiped_orgs: CREATE TABLE wiped_orgs ( identity TEXT NOT NULL, org TEXT NOT NULL, ended INTEGER NOT NULL, canceled INTEGER NOT NULL, lapsed INTEGER NOT NULL, PRIMARY KEY (identity, org))

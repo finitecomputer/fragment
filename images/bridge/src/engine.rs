@@ -1525,10 +1525,21 @@ impl Engine {
     fn task(&mut self, agent: &Agent, record: &Record) {
         match records::task(&record.body) {
             Task::Routine { text, chat } => {
+                // Only the agent's owner (or the agent acting for them) may
+                // start a routine on `tasks`; a non-owner editor's schedule
+                // carries their own `asker` and must never execute as owner.
+                if record.written_for().is_some_and(|w| w != agent.owner && w != agent.identity) {
+                    crate::ev!("task.ignored", { "agent": agent.fragment, "seq": record.seq, "asker": record.written_for(), "why": "only the agent's owner may schedule routines" });
+                    return;
+                }
                 let cause = Cause { fragment: agent.fragment.clone(), channel: record.channel.clone(), seq: record.seq };
                 let m = Message { text, ..Message::default() };
                 let owner = agent.owner.clone();
-                self.admit(agent, &chat, cause, record.at, (&owner, record.mandate.clone()), "your routine".into(), &m, 0, Ask::Routine);
+                let label = match record.schedule {
+                    Some(id) => format!("your routine (#{id})"),
+                    None => "your routine".into(),
+                };
+                self.admit(agent, &chat, cause, record.at, (&owner, record.mandate.clone()), label, &m, 0, Ask::Routine);
             }
             Task::Joined { fragment } => self.out.push(Effect::Discover { agent: agent.fragment.clone(), joined: fragment }),
             // Only its own bridge answers it (as itself, `owe_answer`): a

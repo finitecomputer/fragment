@@ -161,7 +161,10 @@ their Vault and never move, and an app's own stay with the app).
   release before gave it), so no agent or app loses one; a delete marks
   each such grant to its name as the ended life's (`vault/ended`,
   `fragment_core::vault::ended`), so the name made again binds none. That
-  mark is best effort, as the invites' forget is. A job's fills and its
+  mark is best effort, as the invites' forget is. The registry asks every
+  person's Vault, once, to bind them all to the life holding each name
+  (`vault/bind`), after which none is left to bind
+  (docs/technical-debt-ledger.md). A job's fills and its
   send ask as the life its run began in, and a step whose life ended
   meanwhile keeps nothing.
 - **A Nostr key signs, never leaves** (`place: {"sign": "nip98"}`): the

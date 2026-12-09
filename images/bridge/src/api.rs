@@ -102,9 +102,9 @@ pub struct Computer {
     /// in, whether its agents hold it now or not.
     #[serde(default, rename = "credentialEnv")]
     pub credential_env: Vec<String>,
-    /// The model route's models' ids by its names, as the deployment names
-    /// them now (docs/computers.md, "A model by its id"); none from a
-    /// platform before them.
+    /// The deployment's model routes as it names them now
+    /// (docs/computers.md, "A model by its id"); none from a platform
+    /// before them.
     #[serde(default)]
     pub models: Option<ModelIds>,
     /// It stays awake whatever is open: its owner's always-on seat
@@ -178,50 +178,58 @@ impl Computer {
     }
 }
 
-/// The model route's models' ids, by its names: what a call may name each
-/// slot by besides its name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The deployment's model routes as the computer's view lists them (`GET
+/// /api/computer`'s `models`; docs/computers.md, Models): every route in
+/// its config's order and the default's name (FIN-1185), and the ids of
+/// the models that read images. The two fixed routes the view carries
+/// beside the list for images older than it (`cheap`, `medium`,
+/// `fallback`, `vision`, `routes`) are not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelIds {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
-    pub cheap: String,
-    pub medium: String,
-    pub fallback: String,
-    pub vision: String,
-    /// Each tier's route (2026-10-24; a platform before it names none):
-    /// its fallback's and vision model's ids, which a tier agent's stall
-    /// falls back to (Paul: "a fallback on private should fall back to
-    /// something private, a fallback on normal should fall back to
-    /// something normal").
-    /// Boxed: a computer's view is the bridge's largest message without it.
+    /// Empty from a cell older than the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<RouteChoice>,
+    /// The route an agent naming none, or one not listed, runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routes: Option<Box<TierRoutes>>,
+    pub default: Option<String>,
 }
 
-/// The two tiers' routes (`ModelIds::routes`).
+/// A route as the view lists it: its name (what `agent.json`'s `tier`
+/// stores and its calls say, `x-fragment-tier`), its model's id (its
+/// Fast), its fallback's id, which its agents' stalls fall back to (Paul,
+/// 2026-10-24: "a fallback on private should fall back to something
+/// private, a fallback on normal should fall back to something normal"),
+/// the effort its turns think at, and its Deep. Its label and its vision
+/// are Settings' and the route's own: the image names `vision` by that
+/// alias, its route said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierRoutes {
-    pub cheap: TierRoute,
-    pub medium: TierRoute,
-}
-
-/// A tier's route as the view names it: what Settings calls it, whether it
-/// is private, and its fallback's and vision model's ids.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierRoute {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub private: bool,
+pub struct RouteChoice {
+    pub name: String,
+    pub id: String,
     pub fallback: String,
-    pub vision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Reasoning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep: Option<RouteMode>,
 }
 
-/// A tier's delegated-work route (decision 65). Absent on an older cell.
+/// A deployment's routes, at most (fragment_core::models::ROUTES_MAX).
+pub const ROUTES_MAX: usize = 8;
+/// A route's name's most bytes (fragment_core::models::SLOT_NAME_MAX_BYTES).
+pub const ROUTE_NAME_MAX_BYTES: usize = 24;
+
+/// Whether `name` may name a route: 1 to `ROUTE_NAME_MAX_BYTES` of
+/// lower-case letters, digits and `_`, a letter first, as the platform
+/// names one (fragment_core::models::valid_slot_name).
+pub fn route_name_ok(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=ROUTE_NAME_MAX_BYTES).contains(&b.len()) && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// A route's delegated-work mode, its Deep (decision 65). Absent on an
+/// older cell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteMode {
     pub id: String,
@@ -660,11 +668,18 @@ impl Api {
             return Err(ApiError::Decode(format!("more credentials than a deployment offers (at most {})", crate::runtime::CREDENTIALS_MAX)));
         }
         if let Some(m) = &c.models {
-            let routes = m.routes.iter().flat_map(|r| [&r.cheap, &r.medium]);
-            let routed = routes.flat_map(|r| [&r.fallback, &r.vision].into_iter().chain(r.deep.iter().flat_map(|d| [&d.id].into_iter().chain(d.fallback.iter()))));
+            if m.choices.len() > ROUTES_MAX { return Err(ApiError::Decode(format!("models.choices lists at most {ROUTES_MAX} routes"))); }
             if m.images.as_ref().is_some_and(|ids| ids.len() > 8) { return Err(ApiError::Decode("models.images names at most 8 models".into())); }
-            if let Some(bad) = [&m.cheap, &m.medium, &m.fallback, &m.vision].into_iter().chain(routed).chain(m.images.iter().flatten()).find(|id| !model_id_ok(id)) {
+            let routed = m.choices.iter().flat_map(|r| [&r.id, &r.fallback].into_iter().chain(r.deep.iter().flat_map(|d| [&d.id].into_iter().chain(d.fallback.iter()))));
+            if let Some(bad) = routed.chain(m.images.iter().flatten()).find(|id| !model_id_ok(id)) {
                 return Err(ApiError::Decode(format!("models: {bad:?} is no model id")));
+            }
+            if let Some(bad) = m.choices.iter().map(|r| &r.name).chain(m.default.iter()).find(|n| !route_name_ok(n)) {
+                return Err(ApiError::Decode(format!("models: {bad:?} is no route's name")));
+            }
+            let listed = |name: &String| m.choices.iter().any(|r| &r.name == name);
+            if !m.choices.is_empty() && !m.default.as_ref().is_some_and(listed) {
+                return Err(ApiError::Decode("models.default names none of models.choices".into()));
             }
         }
         Ok(c)

@@ -33,7 +33,7 @@ import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
 import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
-import { createNotifications } from "./notifications.js";
+import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
@@ -357,6 +357,9 @@ function allowOf(name, lends = true) {
 // navigation on); any other frame (a files view's, a setup's, a port's) is
 // lent no microphone, and asks for none.
 function frameOf(src, title, name = null, { lends = false } = {}) {
+  // the changelog's stranger's view of this fragment goes first: one origin,
+  // its page could reach into this frame (`openPublicFragment`)
+  if (name && document.querySelector(`#stack .pane[data-key="public:changelog"] iframe`)?.dataset.changelog === name) viewer.close("public:changelog");
   const frame = el("iframe");
   frame.setAttribute("aria-label", title);
   frame.allow = name ? allowOf(name, lends) : "clipboard-write";
@@ -1708,20 +1711,34 @@ addEventListener("message", async (e) => {
 // nothing does: its caller asks after the read that follows the action,
 // and `load` lets the newest read to land win, so the list it reads then
 // was read after the answer. Any other address, this page goes to.
-// A public, read-only fragment (the deployment's changelog) framed directly
-// in the viewer without `/auth/frame`, so no user session is minted and no
-// stranger-consent prompt blocks it.
+// A public, read-only fragment (the deployment's changelog), read as a
+// stranger (`openChangelog`): in the viewer only in a credentialless frame,
+// which sends none of the person's cookies (a session of theirs on it,
+// a frame's or a tab's) and changes none, never through `/auth/frame`; where
+// the browser has no such frame, in a tab of its own instead.
+// A frame of the same fragment open beside it (its app or its files, signed
+// in) is one origin with it, which its page could reach into: a tab then
+// too; and one opened after closes it (`frameOf`).
 function openPublicFragment(href, title = "What’s new") {
+  const name = fragmentOfUrl(new URL(href, location.href));
+  const beside = !!name && [...document.querySelectorAll("iframe[data-fragment]")].some((f) => f.dataset.fragment === name);
+  openChangelog(href, { beside, frame: (url) => framePublic(url, title, name), tab: (url) => window.open(url, "_blank", "noopener,noreferrer") });
+}
+function framePublic(href, title, name) {
   const key = "public:changelog";
   const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
   if (shown) {
     shown.dataset.src = href;
+    shown.dataset.changelog = name ?? "";
     shown.src = href;
     show({ key, title });
     navigated();
     return;
   }
   const frame = frameOf(href, title);
+  // set before it is shown, so its first load is credentialless too
+  frame.credentialless = true;
+  frame.dataset.changelog = name ?? "";
   show({
     key,
     title,
@@ -1741,10 +1758,18 @@ function openPublicFragment(href, title = "What’s new") {
           requestAnimationFrame(() => { f.src = target; });
         },
       },
-      { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.src || href, "_blank", "noopener"); } },
+      { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.src || href, "_blank", "noopener,noreferrer"); } },
     ],
   });
   navigated();
+}
+
+// The fragment `url` is a page of on this deployment (its host `ORIGIN`'s),
+// or none.
+function fragmentOfUrl(url) {
+  const [before, after] = ORIGIN.split("{name}");
+  const name = url.origin.startsWith(before) && url.origin.endsWith(after) ? url.origin.slice(before.length, url.origin.length - after.length) : null;
+  return name && FRAGMENT_NAME.test(name) ? name : null;
 }
 
 // Whether `url` is hosted on this deployment's fragment origin (`ORIGIN`),
@@ -2404,7 +2429,7 @@ function applyNotices(told, ticket) {
 async function refreshNotices() {
   if (!state.me) return;
   const ticket = ++reads.noticesAsked;
-  const told = await shellRead("/api/notices?field=1&inbox=1");
+  const told = await shellRead("/api/notices?field=1");
   // Background refreshes (poll, focus, wake, inbox-open) keep the last known
   // notices on transient errors or 503 deploys rather than raising the top
   // error band or discarding an older load() that succeeds afterwards.
@@ -2769,7 +2794,7 @@ async function load(changed = false) {
   const mine = ++reads.asked;
   const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1&inbox=1")]);
+  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1")]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;

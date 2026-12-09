@@ -4,20 +4,234 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fragment_proto::notice::NoticeList;
+use fragment_proto::notice::{Announcement, AnnouncementAudience, AnnouncementCreate, Notice, NoticeAction, NoticeList};
 use serde::{Deserialize, Serialize};
 
 use crate::price::USD;
 
+/// A changelog target (`FRAGMENT_CHANGELOG_FRAGMENT`, the deploy config's
+/// `changelog_fragment`) is at most this long.
+pub const CHANGELOG_TARGET_MAX_BYTES: usize = 256;
+pub const ANNOUNCEMENT_TITLE_MAX_CHARS: usize = 120;
+pub const ANNOUNCEMENT_TEXT_MAX_CHARS: usize = 500;
+pub const ANNOUNCEMENT_LABEL_MAX_CHARS: usize = 48;
+pub const ANNOUNCEMENT_OPEN_MAX_BYTES: usize = 512;
+pub const ANNOUNCEMENTS_LIST_MAX: usize = 100;
+pub const ANNOUNCEMENT_EXPIRES_MAX_MS: i64 = 10 * 365 * 24 * 3_600 * 1_000;
 /// Longest emitted notice ID is `asked:<63-byte fragment>:<63-byte npub>` (133 bytes);
 /// keep generous headroom so no owner-emitted notice ID is ever rejected by ack routes.
 pub const NOTICE_ID_MAX_BYTES: usize = 256;
 pub const NOTICE_READ_BATCH_MAX: usize = 100;
 pub const NOTICE_ACKS_MAX: usize = 500;
 
+/// Where a deployment's changelog fragment lives: either a fragment on this
+/// deployment (`<label>--<suffix>`, resolved on its fragment suffix) or an
+/// external `https://` URL (so a preview may point at production's changelog).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangelogTarget {
+    Fragment(String),
+    Url(String),
+}
+
+impl ChangelogTarget {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() || s.len() > CHANGELOG_TARGET_MAX_BYTES {
+            return None;
+        }
+        let name = s.trim_end_matches('/');
+        if fragment_proto::valid_fragment_name(name) {
+            return Some(ChangelogTarget::Fragment(name.to_string()));
+        }
+        if !s.starts_with("https://") || !s.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>'\\;,".contains(&b)) {
+            return None;
+        }
+        let parsed = url::Url::parse(s).ok()?;
+        if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+            return None;
+        }
+        let origin = parsed.origin().ascii_serialization();
+        if !crate::frames::is_origin(&origin) {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        if !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+            return None;
+        }
+        // a path of its own is kept as configured, its trailing slash too (a
+        // host may serve only `/releases/`); the root is the origin
+        let path = parsed.path();
+        let canonical = if path == "/" { origin } else { format!("{origin}{path}") };
+        Some(ChangelogTarget::Url(canonical))
+    }
+
+    /// Resolves to the full URL for the changelog page: a fragment's origin,
+    /// or the configured URL as written (its root as its origin).
+    pub fn resolve(&self, origin_of_fragment: impl FnOnce(&str) -> String) -> String {
+        match self {
+            ChangelogTarget::Fragment(name) => origin_of_fragment(name).trim_end_matches('/').to_string(),
+            ChangelogTarget::Url(u) => u.clone(),
+        }
+    }
+}
+
+/// Whether `raw` is a valid `changelog_fragment` config value.
+pub fn changelog_target_ok(raw: &str) -> bool {
+    ChangelogTarget::parse(raw).is_some()
+}
+
+/// Whether `open` is an allowed action target on an operator announcement:
+/// `"changelog"`, `"changelog#<anchor>"`, a platform path like `"/settings#settings-connections"`,
+/// or an `https://` / `mailto:` link.
+pub fn action_open_ok(open: &str) -> bool {
+    if open.is_empty() || open.len() > ANNOUNCEMENT_OPEN_MAX_BYTES {
+        return false;
+    }
+    if !open.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>'\\".contains(&b)) {
+        return false;
+    }
+    if open == "changelog" {
+        return true;
+    }
+    if let Some(anchor) = open.strip_prefix("changelog#") {
+        return !anchor.is_empty() && anchor.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    }
+    if open.starts_with('/') && !open.starts_with("//") {
+        return true;
+    }
+    crate::computer::support_url_ok(open)
+}
+
+/// Validates and normalizes an operator's new broadcast announcement.
+pub fn validate_announcement(mut c: AnnouncementCreate) -> Result<AnnouncementCreate, String> {
+    c.title = c.title.trim().to_string();
+    if c.title.is_empty() {
+        return Err("title is required".into());
+    }
+    if c.title.chars().count() > ANNOUNCEMENT_TITLE_MAX_CHARS {
+        return Err(format!("title is at most {ANNOUNCEMENT_TITLE_MAX_CHARS} characters"));
+    }
+    c.text = c.text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if let Some(t) = &c.text {
+        if t.chars().count() > ANNOUNCEMENT_TEXT_MAX_CHARS {
+            return Err(format!("text is at most {ANNOUNCEMENT_TEXT_MAX_CHARS} characters"));
+        }
+    }
+    c.action_label = c.action_label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+    c.action_open = c.action_open.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    match (&c.action_label, &c.action_open) {
+        (Some(label), Some(open)) => {
+            if label.chars().count() > ANNOUNCEMENT_LABEL_MAX_CHARS {
+                return Err(format!("actionLabel is at most {ANNOUNCEMENT_LABEL_MAX_CHARS} characters"));
+            }
+            if !action_open_ok(open) {
+                return Err("actionOpen must be `changelog`, `changelog#<anchor>`, a `/…` path, or an https:/mailto: link".into());
+            }
+        }
+        (None, None) => {}
+        _ => return Err("actionLabel and actionOpen must be given together".into()),
+    }
+    Ok(c)
+}
+
 /// Whether `id` is a valid notice ID for read/dismiss acknowledgements.
 pub fn valid_notice_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= NOTICE_ID_MAX_BYTES && id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Resolves an announcement's `action_open` against the deployment's
+/// platform origin and changelog URL (returning `None` if it targets `changelog`
+/// and none is configured). Relative `/…` paths are resolved against
+/// `platform_origin` so `NoticeAction.open` always obeys its `https:`/`mailto:`
+/// wire contract (including iOS `openURL`), while the shell still opens
+/// same-origin Settings paths in-app.
+pub fn resolve_action_open(open: &str, platform_origin: &str, changelog_base: Option<&str>) -> Option<String> {
+    if open == "changelog" {
+        return changelog_base.map(str::to_string);
+    }
+    if let Some(anchor) = open.strip_prefix("changelog#") {
+        return changelog_base.map(|base| format!("{base}#{anchor}"));
+    }
+    if open.starts_with('/') && !open.starts_with("//") {
+        return Some(format!("{}{open}", platform_origin.trim_end_matches('/')));
+    }
+    Some(open.to_string())
+}
+
+/// How a person's entitlement maps to broadcast announcement audiences,
+/// matching `/api/seat` (`orgs.rs`): active Registry seats and unseated users
+/// whose ledger is not a guest (`!ledger_guest`) are `ActiveSeat`; lapsed
+/// Registry seats are neither active seats nor guests (`LapsedSeat`, receiving
+/// `"all"` broadcasts only); unseated users whose ledger is a guest are `Guest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnouncementRecipient {
+    ActiveSeat,
+    LapsedSeat,
+    Guest,
+}
+
+impl AnnouncementRecipient {
+    pub fn classify(seat_good: Option<bool>, ledger_guest: bool) -> Self {
+        match seat_good {
+            Some(true) => Self::ActiveSeat,
+            Some(false) => Self::LapsedSeat,
+            None if !ledger_guest => Self::ActiveSeat,
+            None => Self::Guest,
+        }
+    }
+
+    /// Secondary audience value besides `"all"` that matches this recipient in SQL.
+    pub fn sql_role(self) -> Option<&'static str> {
+        match self {
+            Self::ActiveSeat => Some("seats"),
+            Self::Guest => Some("guests"),
+            Self::LapsedSeat => None,
+        }
+    }
+
+    pub fn matches(self, audience: AnnouncementAudience) -> bool {
+        match audience {
+            AnnouncementAudience::All => true,
+            AnnouncementAudience::Seats => self == Self::ActiveSeat,
+            AnnouncementAudience::Guests => self == Self::Guest,
+        }
+    }
+}
+
+/// An operator announcement's notice id: this, then the announcement's own.
+/// Such a notice is left out of a read while its reader is outside its
+/// audience (a seat lapsed, a guest seated), so its absence is no end of it:
+/// `finalize` keeps its read ack (bounded as every one is, by
+/// `NOTICE_ACKS_MAX`) for when it reaches them again (FIN-1113).
+pub const ANNOUNCEMENT_ID_PREFIX: &str = "announce:";
+
+/// Converts a stored `Announcement` into the wire `Notice` every client draws.
+pub fn announcement_to_notice(a: &Announcement, platform_origin: &str, changelog_base: Option<&str>) -> Notice {
+    let actions = match (&a.action_label, &a.action_open) {
+        (Some(label), Some(open)) => resolve_action_open(open, platform_origin, changelog_base)
+            .map(|url| NoticeAction::open(label.clone(), url))
+            .into_iter()
+            .collect(),
+        _ => vec![],
+    };
+    Notice {
+        id: format!("{ANNOUNCEMENT_ID_PREFIX}{}", a.id),
+        kind: a.kind.clone(),
+        level: a.level,
+        title: a.title.clone(),
+        text: a.text.clone(),
+        detail: None,
+        until: None,
+        actions,
+        must_answer: false,
+        image: None,
+        field: None,
+        agent: None,
+        quiet: a.quiet,
+        read: false,
+        dismissible: true,
+        at: Some(a.created_at),
+    }
 }
 
 /// One person's read/dismiss state for a notice (`PrincipalCell` `notice_acks`).
@@ -71,17 +285,17 @@ impl FreshSince {
 }
 
 /// Joins owner `NoticeList` JSON payloads, computes stale read-only acks whose
-/// notice is no longer emitted by any owner (carrying their observed `read_at`
-/// for race-free cleanup, while dismissed rows stay intact under `PrincipalCell`'s
-/// independent cap), drops `quiet` notices for clients without `?inbox=1`, resolves
-/// any relative `/…` action links against `platform_origin`, and applies per-person
+/// notice is no longer emitted by any owner, never an announcement's
+/// (`ANNOUNCEMENT_ID_PREFIX`), carrying their observed `read_at` for race-free
+/// cleanup (while dismissed rows stay intact under `PrincipalCell`'s
+/// independent cap), resolves any relative `/…` action links against `platform_origin`, applies per-person
 /// read/dismiss acks (honoring `fresh` watermarks so escalated or recurred ledger
-/// warnings arrive unread durably).
+/// warnings arrive unread durably), and attaches the deployment's changelog URL.
 pub fn finalize(
     owners: &[&[u8]],
     acks: &[NoticeAck],
-    include_quiet: bool,
     platform_origin: &str,
+    changelog: Option<String>,
     fresh: FreshSince,
 ) -> Option<FinalizedNotices> {
     let mut notices = Vec::new();
@@ -94,7 +308,7 @@ pub fn finalize(
         .iter()
         .filter_map(|a| {
             let read_at = a.read_at?;
-            if a.dismissed_at.is_none() && !live_ids.contains(a.id.as_str()) {
+            if a.dismissed_at.is_none() && !live_ids.contains(a.id.as_str()) && !a.id.starts_with(ANNOUNCEMENT_ID_PREFIX) {
                 Some(StaleAck { id: a.id.clone(), read_at })
             } else {
                 None
@@ -102,12 +316,7 @@ pub fn finalize(
         })
         .collect();
     let map: HashMap<&str, &NoticeAck> = acks.iter().map(|a| (a.id.as_str(), a)).collect();
-    notices.retain(|n| {
-        if n.quiet && !include_quiet {
-            return false;
-        }
-        !(n.dismissible && map.get(n.id.as_str()).is_some_and(|a| a.dismissed_at.is_some()))
-    });
+    notices.retain(|n| !(n.dismissible && map.get(n.id.as_str()).is_some_and(|a| a.dismissed_at.is_some())));
     let base = platform_origin.trim_end_matches('/');
     for n in &mut notices {
         if let Some(read_at) = map.get(n.id.as_str()).and_then(|a| a.read_at) {
@@ -123,7 +332,7 @@ pub fn finalize(
             }
         }
     }
-    Some(FinalizedNotices { list: NoticeList { notices }, stale_acks })
+    Some(FinalizedNotices { list: NoticeList { notices, changelog }, stale_acks })
 }
 
 /// Dollars as a person reads them: whole ones bare ($20), else to the cent
@@ -229,12 +438,92 @@ mod tests {
     }
 
     #[test]
-    fn finalize_applies_acks_freshness_and_quiet_filter() {
+    fn changelog_target_accepts_fragment_or_https_url() {
+        assert_eq!(ChangelogTarget::parse("changelog--k3x9"), Some(ChangelogTarget::Fragment("changelog--k3x9".into())));
+        assert_eq!(
+            ChangelogTarget::parse("changelog--k3x9").unwrap().resolve(|n| format!("https://{n}.finite.place")),
+            "https://changelog--k3x9.finite.place"
+        );
+        let ext = ChangelogTarget::parse("https://changelog--k3x9.finite.place/").expect("https url");
+        assert_eq!(ext, ChangelogTarget::Url("https://changelog--k3x9.finite.place".into()));
+        assert_eq!(ChangelogTarget::parse("https://A.COM"), Some(ChangelogTarget::Url("https://a.com".into())));
+        for bad in [
+            "",
+            "http://changelog.example.com",
+            "javascript:alert(1)",
+            "https://user:pass@a.com",
+            "https://a.com?x=1",
+            "https://a.com#top",
+            "not a fragment",
+            "https://localhost",
+            "https://*.example.com",
+            "https://a.b,default-src",
+            "https://a.b:9999999",
+        ] {
+            assert!(!changelog_target_ok(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn announcement_validation_audience_and_acks() {
+        let ok = validate_announcement(AnnouncementCreate {
+            title: "  What's new  ".into(),
+            text: Some("  Big update  ".into()),
+            audience: AnnouncementAudience::Seats,
+            level: NoticeLevel::Info,
+            quiet: true,
+            action_label: Some("What's new".into()),
+            action_open: Some("changelog#2026-12-04".into()),
+            expires_at: None,
+        })
+        .expect("valid");
+        assert_eq!(ok.title, "What's new");
+        assert_eq!(ok.text.as_deref(), Some("Big update"));
+        assert!(validate_announcement(AnnouncementCreate { title: " ".into(), ..ok.clone() }).is_err());
+        assert!(validate_announcement(AnnouncementCreate { action_open: Some("javascript:alert(1)".into()), ..ok.clone() }).is_err());
+        assert!(validate_announcement(AnnouncementCreate { action_label: None, ..ok.clone() }).is_err());
+
         // Max-length access-request notice ID (`asked:<63>:<63>` = 133 bytes) is accepted.
         let max_asked = format!("asked:{}:{}", "a".repeat(63), "b".repeat(63));
         assert_eq!(max_asked.len(), 133);
         assert!(valid_notice_id(&max_asked));
         assert!(!valid_notice_id(&"x".repeat(NOTICE_ID_MAX_BYTES + 1)));
+
+        // Recipient classification matches `/api/seat` across active, ledger-seated, lapsed, and guest.
+        assert_eq!(AnnouncementRecipient::classify(Some(true), true), AnnouncementRecipient::ActiveSeat);
+        assert_eq!(AnnouncementRecipient::classify(None, false), AnnouncementRecipient::ActiveSeat);
+        assert_eq!(AnnouncementRecipient::classify(Some(false), false), AnnouncementRecipient::LapsedSeat);
+        assert_eq!(AnnouncementRecipient::classify(None, true), AnnouncementRecipient::Guest);
+        assert!(AnnouncementRecipient::LapsedSeat.matches(AnnouncementAudience::All));
+        assert!(!AnnouncementRecipient::LapsedSeat.matches(AnnouncementAudience::Seats));
+        assert!(!AnnouncementRecipient::LapsedSeat.matches(AnnouncementAudience::Guests));
+
+        // Relative platform paths resolve to absolute URLs for wire contract / iOS compatibility.
+        assert_eq!(
+            resolve_action_open("/settings#settings-connections", "https://finite.chat/", None).as_deref(),
+            Some("https://finite.chat/settings#settings-connections")
+        );
+
+        let ann = Announcement {
+            id: "a1".into(),
+            kind: "announcement".into(),
+            audience: AnnouncementAudience::Seats,
+            level: NoticeLevel::Info,
+            quiet: true,
+            title: ok.title,
+            text: ok.text,
+            action_label: ok.action_label,
+            action_open: ok.action_open,
+            created_at: 1_000,
+            created_by: "npub1op".into(),
+            expires_at: None,
+            retracted_at: None,
+        };
+        let n = announcement_to_notice(&ann, "https://finite.chat", Some("https://changelog--k3x9.finite.place"));
+        assert_eq!(n.id, "announce:a1");
+        assert!(n.quiet && n.dismissible && !n.read);
+        assert_eq!(n.actions[0].open.as_deref(), Some("https://changelog--k3x9.finite.place#2026-12-04"));
+        assert!(announcement_to_notice(&ann, "https://finite.chat", None).actions.is_empty(), "no changelog configured drops changelog action");
 
         let keep = Notice {
             id: "update:abc".into(),
@@ -254,51 +543,82 @@ mod tests {
             dismissible: false,
             at: None,
         };
-        let quiet_dismissible = Notice {
-            id: "quiet:1".into(),
-            kind: "info".into(),
-            level: NoticeLevel::Info,
-            title: "Quiet".into(),
-            text: None,
-            detail: None,
-            until: None,
-            actions: vec![],
-            must_answer: false,
-            image: None,
-            field: None,
-            agent: None,
-            quiet: true,
-            read: false,
-            dismissible: true,
-            at: Some(1_000),
-        };
-        let owner1 = serde_json::to_vec(&NoticeList { notices: vec![keep] }).unwrap();
-        let owner2 = serde_json::to_vec(&NoticeList { notices: vec![quiet_dismissible] }).unwrap();
+        let owner1 = serde_json::to_vec(&NoticeList { notices: vec![keep], changelog: None }).unwrap();
+        let owner2 = serde_json::to_vec(&NoticeList { notices: vec![n], changelog: None }).unwrap();
         let acks = vec![
             NoticeAck { id: "update:abc".into(), read_at: Some(50), dismissed_at: Some(60) },
-            NoticeAck { id: "quiet:1".into(), read_at: Some(50), dismissed_at: Some(60) },
+            NoticeAck { id: "announce:a1".into(), read_at: Some(50), dismissed_at: Some(60) },
             NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None },
-            NoticeAck { id: "quiet:expired".into(), read_at: Some(40), dismissed_at: Some(45) },
+            NoticeAck { id: "announce:expired".into(), read_at: Some(40), dismissed_at: Some(45) },
+            NoticeAck { id: "credit_low:2026-12".into(), read_at: Some(40), dismissed_at: Some(45) },
         ];
-        let done = finalize(&[&owner1, &owner2], &acks, true, "https://finite.chat", FreshSince::default()).unwrap();
-        assert_eq!(done.list.notices.len(), 1, "dismissible quiet notice removed; non-dismissible update kept");
+        let done = finalize(&[&owner1, &owner2], &acks, "https://finite.chat", Some("https://changelog--k3x9.finite.place".into()), FreshSince::default()).unwrap();
+        assert_eq!(done.list.notices.len(), 1, "dismissible announcement removed; non-dismissible update kept");
         assert!(done.list.notices[0].read, "update marked read");
         assert_eq!(done.list.notices[0].actions[0].open.as_deref(), Some("https://finite.chat/settings#settings-billing"));
+        assert_eq!(done.list.changelog.as_deref(), Some("https://changelog--k3x9.finite.place"));
         // Only resolved read-only acks (`credit`) are marked stale, with exact observed `read_at`.
         assert_eq!(done.stale_acks, vec![StaleAck { id: "credit".to_string(), read_at: 40 }]);
 
         // FreshSince watermark durably suppresses older read_at on escalated/recurred credit or spending.
         let credit_notice = Notice { id: "credit".into(), kind: "credit".into(), level: NoticeLevel::Warn, title: "Read-only".into(), text: None, detail: None, until: None, actions: vec![], must_answer: false, image: None, field: None, agent: None, quiet: false, read: false, dismissible: false, at: None };
-        let owner_credit = serde_json::to_vec(&NoticeList { notices: vec![credit_notice] }).unwrap();
-        let fresh_unread = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None }], true, "https://finite.chat", FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
+        let owner_credit = serde_json::to_vec(&NoticeList { notices: vec![credit_notice], changelog: None }).unwrap();
+        let fresh_unread = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None }], "https://finite.chat", None, FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
         assert!(!fresh_unread.list.notices[0].read, "older read_at < credit_at arrives unread");
-        let fresh_read = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(100), dismissed_at: None }], true, "https://finite.chat", FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
+        let fresh_read = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(100), dismissed_at: None }], "https://finite.chat", None, FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
         assert!(fresh_read.list.notices[0].read, "newer read_at >= credit_at is read");
 
-        // Older clients (e.g. iOS) that omit `?inbox=1` never receive quiet notices.
-        let legacy = finalize(&[&owner1, &owner2], &[], false, "https://finite.chat", FreshSince::default()).unwrap();
-        assert_eq!(legacy.list.notices.len(), 1);
-        assert_eq!(legacy.list.notices[0].id, "update:abc");
-        assert!(finalize(&[&owner1, br#"{"error":"deploying"}"#], &[], true, "https://finite.chat", FreshSince::default()).is_none());
+        // A quiet notice not dismissed reaches every client, which keeps it
+        // out of a banner itself (an inbox's alone: `Notice::quiet`).
+        let told = finalize(&[&owner1, &owner2], &[], "https://finite.chat", None, FreshSince::default()).unwrap();
+        assert_eq!(told.list.notices.iter().map(|n| (n.id.as_str(), n.quiet)).collect::<Vec<_>>(), vec![("update:abc", false), ("announce:a1", true)]);
+        assert!(finalize(&[&owner1, br#"{"error":"deploying"}"#], &[], "https://finite.chat", None, FreshSince::default()).is_none());
+    }
+
+    /// Goal: a person who read an operator's announcement still has it read
+    /// when it reaches them again after a spell outside its audience (a
+    /// seats-only one while their seat lapsed; a guests-only one while they
+    /// held a seat), their inbox read in between: while it is left out for
+    /// them its read ack is not forgotten as stale (FIN-1113).
+    #[test]
+    fn an_announcement_stays_read_across_a_spell_outside_its_audience() {
+        let ann = |audience| Announcement {
+            id: "ann_0011223344556677".into(),
+            kind: "announcement".into(),
+            audience,
+            level: NoticeLevel::Info,
+            quiet: true,
+            title: "Planned maintenance".into(),
+            text: None,
+            action_label: None,
+            action_open: None,
+            created_at: 10,
+            created_by: "npub1operator".into(),
+            expires_at: None,
+            retracted_at: None,
+        };
+        // the inbox read as the route reads it for this recipient (the
+        // announcement where its audience takes them), then the acks it
+        // names stale forgotten, as `PrincipalCell::forget_notice_acks` does
+        let inbox = |a: &Announcement, recipient: AnnouncementRecipient, acks: &mut Vec<NoticeAck>| -> Option<bool> {
+            let shown: Vec<Notice> = recipient.matches(a.audience).then(|| announcement_to_notice(a, "https://finite.chat", None)).into_iter().collect();
+            let owner = serde_json::to_vec(&NoticeList { notices: shown, changelog: None }).unwrap();
+            let done = finalize(&[&owner], acks, "https://finite.chat", None, FreshSince::default()).expect("the list reads");
+            acks.retain(|k| !done.stale_acks.iter().any(|s| s.id == k.id && Some(s.read_at) == k.read_at));
+            done.list.notices.first().map(|n| n.read)
+        };
+        let spells = [
+            (AnnouncementAudience::Seats, AnnouncementRecipient::ActiveSeat, AnnouncementRecipient::LapsedSeat),
+            (AnnouncementAudience::Guests, AnnouncementRecipient::Guest, AnnouncementRecipient::ActiveSeat),
+        ];
+        for (audience, inside, outside) in spells {
+            let a = ann(audience);
+            let mut acks = vec![];
+            assert_eq!(inbox(&a, inside, &mut acks), Some(false), "{audience:?}: unread at first");
+            acks.push(NoticeAck { id: announcement_to_notice(&a, "https://finite.chat", None).id, read_at: Some(20), dismissed_at: None });
+            assert_eq!(inbox(&a, inside, &mut acks), Some(true), "{audience:?}: read");
+            assert_eq!(inbox(&a, outside, &mut acks), None, "{audience:?}: left out while outside its audience");
+            assert_eq!(inbox(&a, inside, &mut acks), Some(true), "{audience:?}: still read once back in it");
+        }
     }
 }

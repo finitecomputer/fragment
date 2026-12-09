@@ -146,6 +146,9 @@ pub struct Config {
     /// a push service may refuse one it cannot reach (Apple's answers 403
     /// `BadJwtToken`).
     pub platform_url: String,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (optional): the deployment's public
+    /// changelog fragment, as a local fragment name or external `https://` URL.
+    pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
     /// `FRAGMENT_INBOX_URL` (optional): where outside senders reach apps'
     /// inboxes (`POST <it>/api/f/<name>/inbox`), when that is not the
     /// platform's origin: a self-hosted box's public inbox, the one route
@@ -200,10 +203,8 @@ pub struct Config {
     pub cli_version: Option<String>,
     /// `FRAGMENT_DEPLOYED_AT`: when this release was deployed, whole
     /// seconds since 1970 (the deploy sets it; none where a fleet sets none,
-    /// dev's default). Every call into a platform object carries it beside
-    /// the release, and an object that refuses a call from a release
-    /// deployed after its own restarts onto it (fragment_core::release
-    /// `restarts`). A Worker variable, as the release is.
+    /// dev's default), which the platform's page names (shell.rs). A Worker
+    /// variable, as the release is.
     pub deployed_at: Option<u64>,
     /// `FRAGMENT_PROVIDERS` (and its parts after it, `providers`): the
     /// provider catalog (`fragment_core::catalog`),
@@ -268,16 +269,14 @@ fn egress_local(env: &Env) -> bool {
 }
 
 /// Its release, as every build reads it, each as `Config` derives it: the
-/// release every call into an object carries and is checked against, when
-/// it was deployed (`routed::stamp`), and whether this fleet has test
-/// levers. What an object in a Wasm module of its own reads of its
+/// release every call into an object carries and is checked against
+/// (`routed::stamp`), and whether this fleet has test levers. What an object in a Wasm module of its own reads of its
 /// deployment (lib.rs, "One Worker, several Wasm modules") besides its own
 /// settings (`Computer`): not `Config`, whose build parses every setting
 /// (the models, the connectors, the egress list), code and time such a
 /// module would carry and spend again at its first object.
 pub struct Release {
     pub deploy_id: String,
-    pub deployed_at: Option<u64>,
     /// SearchIndex's alone: the Computer reads its own (`Computer`), and
     /// the cell's build its `Config`'s.
     #[cfg(feature = "search_index")]
@@ -291,7 +290,6 @@ impl Release {
     pub fn from_env(env: &Env) -> &'static Release {
         let release = RELEASE.get_or_init(|| Release {
             deploy_id: deploy_id(env),
-            deployed_at: deployed_at(env),
             #[cfg(feature = "search_index")]
             test_hooks: test_secret(env, levers_fleet(egress_local(env), var(env, "FRAGMENT_HOST_LABEL_SUFFIX").is_some())).is_some(),
         });
@@ -326,6 +324,12 @@ pub struct Computer {
     /// none else, and none made before. Unset or empty: none (production
     /// today).
     pub computer_disks: Vec<String>,
+    /// `FRAGMENT_DISK_CLEANER=delete` (the deploy config's
+    /// `computers.disk_cleaner`): the disks' cleaner deletes what its plan
+    /// names (docs/computers.md, "A disk"). Unset: it plans and says what it
+    /// would delete, and deletes nothing (approved on 2026-12-01: plan-only
+    /// on preview until it is flipped).
+    pub disk_cleaner_deletes: bool,
     /// `FRAGMENT_COMPUTER_UNSAVED_MAX_MS` (the deploy config's
     /// `computers.unsaved_max_ms`): how long a computer whose sleep's save
     /// keeps failing stays awake before it sleeps unsaved. See
@@ -344,6 +348,9 @@ pub struct Computer {
     /// a `mailto:` address (`fragment_core::computer::support_url_ok`).
     /// Unset, the shell shows them what to tell whoever runs it.
     pub support_url: Option<String>,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (the deploy config's `changelog_fragment`):
+    /// where update notices link "What's new".
+    pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
     codestorage: CodeStorageConfig,
     workos: Option<WorkOsConfig>,
     host_suffix: String,
@@ -381,6 +388,7 @@ impl Computer {
             computer_image: var(env, "FRAGMENT_COMPUTER_IMAGE"),
             computer_snapshots: var(env, "FRAGMENT_COMPUTER_SNAPSHOTS").as_deref() != Some("off"),
             computer_disks: var(env, "FRAGMENT_COMPUTER_DISKS").map(|v| v.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default(),
+            disk_cleaner_deletes: var(env, "FRAGMENT_DISK_CLEANER").as_deref() == Some("delete"),
             computer_unsaved_max_ms: var(env, "FRAGMENT_COMPUTER_UNSAVED_MAX_MS")
                 .map(|v| v.parse::<i64>().ok().filter(|ms| *ms >= 0).unwrap_or_else(|| panic!("FRAGMENT_COMPUTER_UNSAVED_MAX_MS is a whole number of ms, not {v:?}")))
                 .unwrap_or(fragment_core::computer::UNSAVED_MAX_MS_DEFAULT),
@@ -392,6 +400,7 @@ impl Computer {
                 assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
                 u
             }),
+            changelog_fragment: changelog_fragment(env),
             codestorage: codestorage(env),
             workos: workos(env),
             host_suffix: host_suffix(env),
@@ -420,6 +429,17 @@ impl Computer {
         let platform = url::Url::parse(&self.platform_url).ok()?;
         let port = platform.port().map(|p| format!(":{p}")).unwrap_or_default();
         Some(format!("{}://{label}{}.{suffix}{port}", platform.scheme(), self.host_label_suffix()))
+    }
+
+    /// Resolved URL of the configured changelog fragment, on the platform's
+    /// scheme and port (for local fragment names) or as configured (for external URLs).
+    pub fn changelog_url(&self) -> Option<String> {
+        let target = self.changelog_fragment.as_ref()?;
+        let platform = url::Url::parse(&self.platform_url).ok()?;
+        let port = platform.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let suffix = &self.host_suffix;
+        let branch = self.host_label_suffix();
+        Some(target.resolve(|name| format!("{}://{name}{branch}.{suffix}{port}", platform.scheme())))
     }
 }
 
@@ -591,6 +611,8 @@ fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragmen
     let mut book = models.priced(fragment_core::price::PriceBook::defaults());
     book.keys = providers.key_prices();
     book.keys.extend(models.cost_keys());
+    // the platform's own (a computer's disk writes), whatever its keys
+    book.keys.extend(fragment_core::price::platform_keys());
     book.version = book.version.max(version);
     match book.validate() {
         Ok(()) => book,
@@ -677,6 +699,7 @@ impl Config {
                 },
             }),
             platform_url,
+            changelog_fragment: changelog_fragment(env),
             inbox_url: inbox_url(env),
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
@@ -867,6 +890,19 @@ impl Config {
         let branch = self.host_label_suffix.as_deref().unwrap_or("");
         format!("{}://{host}{branch}.{}{port}", arrived.scheme(), self.host_suffix)
     }
+
+    /// Resolved URL of the configured changelog fragment for a request arriving
+    /// at `arrived`, or `None` when no changelog fragment is configured.
+    pub fn changelog_url(&self, arrived: &url::Url) -> Option<String> {
+        self.changelog_fragment.as_ref().map(|target| target.resolve(|name| self.origin(arrived, name)))
+    }
+}
+
+/// `FRAGMENT_CHANGELOG_FRAGMENT`, optional: a local fragment name or external `https://` URL.
+fn changelog_fragment(env: &Env) -> Option<fragment_core::notice::ChangelogTarget> {
+    var(env, "FRAGMENT_CHANGELOG_FRAGMENT").map(|c| {
+        fragment_core::notice::ChangelogTarget::parse(&c).unwrap_or_else(|| panic!("FRAGMENT_CHANGELOG_FRAGMENT is not a fragment name or https:// URL: {c:?}"))
+    })
 }
 
 /// `FRAGMENT_DEFAULT_PLAN`, `guest` when unset. Any other value is the
