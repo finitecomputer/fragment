@@ -85,13 +85,33 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 What the platform tells a person, each in its own words, with what they may do about it.
 
+#### `notices.dismiss`
+
+`POST /api/notices/dismiss`: Dismiss a dismissible notice for the signed-in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`DismissNotice`](#dismissnotice)
+- Answer: [`Done`](#done)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
 #### `notices.list`
 
 `GET /api/notices`: What the signer is told now, the most pressing first: each owner's notices, in the server's words, with their actions.
 
 - Credentials: NIP-98, the shell's session
+- Query `field` (`string`, optional): `1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.
+- Query `inbox` (`string`, optional): `1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.
 - Answer: [`NoticeList`](#noticelist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
+#### `notices.read`
+
+`POST /api/notices/read`: Mark one or more notice IDs as read for the signed-in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`MarkNoticesRead`](#marknoticesread)
+- Answer: [`Done`](#done)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
 ### search
 
@@ -345,6 +365,40 @@ The move of finite.computer's agents (docs/migrations.md): the mover's roster, m
 
 A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered.
 
+#### `vault.answer`
+
+`POST /api/vault/asks/{ask}`: The person's answer to an ask, from the platform's own page: what they pasted, sealed in their Vault as a new secret for the agent toward the hosts asked; never one that replaces a secret they keep.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`AnswerAsk`](#answerask)
+- Answer: [`SecretAsk`](#secretask)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
+
+#### `vault.ask`
+
+`POST /api/vault/asks`: An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`AskSecret`](#asksecret)
+- Answer: [`SecretAsk`](#secretask)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
+
+#### `vault.asked`
+
+`GET /api/vault/asks/{ask}`: How the signing agent's own ask stands: waiting, saved, declined or expired.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`SecretAsk`](#secretask)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `vault.decline`
+
+`POST /api/vault/asks/{ask}/decline`: The person's Decline of an ask; again, it answers as the ask stands.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`SecretAsk`](#secretask)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
 #### `vault.lend`
 
 `PUT /api/vault/{secret}/apps/{app}`: Lends a secret to an app of the signer's under the name its code fills, and changes nothing else of it: its value, hosts, place, agents and other apps stay as they are.
@@ -369,21 +423,33 @@ A person's secrets, which their agents use without holding: set and listed by th
 - Credentials: NIP-98, the shell's session
 - Body: [`PutSecret`](#putsecret)
 - Answer: [`Secret`](#secret)
-- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
 
 #### `vault.remove`
 
 `DELETE /api/vault/{secret}`: Removes a secret: its agents' next use of it is refused.
 
 - Credentials: NIP-98, the shell's session
+- Query `held` (`string`, optional): The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.
 - Answer: [`SecretRemoved`](#secretremoved)
-- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
 
 ## Shapes
 
 Each says who writes it: the cell (out: a client reads it), a client
 (in: the cell reads it), or both. An open one's readers read past a
 value they do not know; a closed object refuses a field it does not know.
+
+### `AnswerAsk`
+
+in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a new secret, `allow: true` to share or widen a secret they already keep, or `replace: true` with what they pasted to swap its value.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `allow` | `boolean` | optional | True on an Allow card for an existing secret: keeps its sealed value and place, adds the asking agent, and unions any asked hosts. |
+| `held` | `string` | required | Which secret its card showed held under the ask's name (its revision, `"none"` for none), as the card's action carries it: the answer grants what the card said, or nothing (409). |
+| `replace` | `boolean` | optional | True for Replace on a card for an existing secret (FIN-1144), with `value`: swaps its sealed value and keeps its place, hosts and grants, adds the asking agent and unions any asked hosts, as Allow. |
+| `value` | `string` or `null` | optional | What the person pasted (required for a new secret; refused with `allow`). |
 
 ### `AppUse`
 
@@ -402,6 +468,23 @@ out. Its answer: the fragment, and whether it is archived now.
 | --- | --- | --- | --- |
 | `archived` | `boolean` | required |  |
 | `name` | `string` | required |  |
+
+### `AskSecret`
+
+in, closed. `POST /api/vault/asks`: an agent asks its person for a secret. The person answers in a card the platform draws (a notice, `GET /api/notices`, also reached directly at `SecretAsk.url`), never in a chat's records, so no agent, model or app ever reads what they paste.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `hosts` | `array` of `string` | optional | The hosts it would go to (exact DNS names, at most 8); none, kept and sent nowhere until its person says where. |
+| `name` | `string` | required | The secret's name in its person's Vault (1 to 32 of `a-z0-9-`). |
+| `replace` | `boolean` | optional | A secret its person keeps already (its value refused, say): its card leads with a masked field and Replace, which swaps the sealed value and keeps the rest (FIN-1144). For a new name, no different. Written only when true, so an ask without it reads as before. |
+| `why` | `string` | required | Why, in the agent's words, shown on the card: 1 to 200 characters. |
+
+### `AskState`
+
+out. Where an ask stands.
+
+Values: `waiting`, `saved`, `declined`, `expired`.
 
 ### `Author`
 
@@ -486,6 +569,14 @@ out.
 | `events` | `integer` | required | Records of its `events` channel. |
 | `files` | `integer` | required | Files at main. |
 | `members` | `integer` | required | Its members. |
+
+### `DismissNotice`
+
+in, closed. `POST /api/notices/dismiss`: dismiss a dismissible notice.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `id` | `string` | required |  |
 
 ### `Docked`
 
@@ -728,11 +819,12 @@ Exactly one of these holds:
 
 out, open. A frame the fragment sends. Open (`x-fragment-open`, docs/wire): a reader skips a frame it does not know (the CLI's `channel --follow`, cell/client.mjs, the iOS app).
 
-`type: "hello"`. First on every socket: who the page is to the fragment (the role is fixed while the socket stays open), the platform's origin (the one page that frames it with its person's session, whose messages a framed page may take: docs/api.md, The shell), and everyone on the page who shares presence; and what a message of the person's may carry (add-only: absent from an older platform).
+`type: "hello"`. First on every socket: who the page is to the fragment (the role is fixed while the socket stays open), the platform's origin (the one page that frames it with its person's session, whose messages a framed page may take: docs/api.md, The shell), and everyone on the page who shares presence; and what a message of the person's may carry (add-only: absent from an older platform). `inbox`: the origin outside senders reach apps' inboxes at, where it is not the platform's (a self-hosted box's public inbox; add-only, and absent where senders use the platform's).
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `id` | `string` | required |  |
+| `inbox` | `string` or `null` | optional |  |
 | `limits` | [`UploadLimits`](#uploadlimits) or `null` | optional |  |
 | `platform` | `string` | required |  |
 | `presence` | `array` of [`Present`](#present) | required |  |
@@ -795,6 +887,15 @@ Exactly one of these holds:
 
 `type: "pong"`. 
 
+### `Lives`
+
+out. The life each agent and app a secret names was granted in (FIN-678), each grant's own: its fragment's npub (an agent's identity) as the secret was set, or null where no fragment held the name then. Only that life uses it: a fragment made again under the name is another, and uses it once its person sets the secret again. A name missing here was granted before lives were kept: it binds to the first life that uses it, if that life began before the secret's value was set.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `agents` | `map` of `string` or `null` | optional |  |
+| `apps` | `map` of `string` or `null` | optional |  |
+
 ### `Mailbox`
 
 out. `GET /api/migrations/mover/mailbox`: what the mover is told to do, oldest first, at most `MAILBOX_MAX`. A command stays until a report on it is taken, so reading again is the retry.
@@ -818,6 +919,7 @@ both. `manifest.json`, as the mover writes it beside the zip (last).
 | `left_more` | `integer` or `null` | optional | Paths left behind past the list, if any. |
 | `old` | `string` | required |  |
 | `phase` | [`Phase`](#phase) | required |  |
+| `restricted_folders` | `array` of [`RestrictedBrain`](#restrictedbrain) | optional | Restricted folders of organization Brains carried in this stage (FIN-902): folders whose access on finite-brain is narrower than the full team, so the importer leaves them out of a wider team Brain by default unless explicitly included. |
 | `simplex` | `boolean` | optional | It carries its owner's SimpleX chat (docs/migrations.md, "SimpleX in a stage"), which runs only on a computer that stays on: its person's comped `seat` is made always-on as it completes. |
 | `zip_bytes` | `integer` | required | The zip's size and SHA-256 (hex). |
 | `zip_sha256` | `string` | required |  |
@@ -827,6 +929,14 @@ both. `manifest.json`, as the mover writes it beside the zip (last).
 out. How a retired old agent is marked on the old platform.
 
 Values: `migrated`, `archived`.
+
+### `MarkNoticesRead`
+
+in, closed. `POST /api/notices/read`: mark these notice IDs as read in the inbox.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ids` | `array` of `string` | required |  |
 
 ### `Member`
 
@@ -894,12 +1004,18 @@ out. One thing a person is told, in the server's words, with what they may do ab
 | field | type | | |
 | --- | --- | --- | --- |
 | `actions` | `array` of [`NoticeAction`](#noticeaction) | required | What the person may do about it; the first is the main one. |
+| `agent` | `string` or `null` | optional | The agent it is about, by its fragment's name (a Vault ask's: the agent asking, FIN-1056): a client may show it in that agent's open chat, above where the person types to it, rather than in its list. A client from before it shows it in its list. |
+| `at` | `integer` or `null` | optional | When the notice was created (ms since the epoch), for relative time in the inbox. |
 | `detail` | `string` or `null` | optional | The platform's own words, small, for whoever helps (why a start failed, as it said it). |
+| `dismissible` | `boolean` | optional | Whether the person may dismiss this notice (`POST /api/notices/dismiss`). |
+| `field` | [`NoticeField`](#noticefield) or `null` | optional | A field the person pastes a secret into (a Vault ask's, FIN-466): masked, never shown again, kept nowhere but the page's own input; an action that takes it (`NoticeAction::field`) sends what it holds. A client from before it shows none, so such an action is refused. |
 | `id` | `string` | required | Unique among the person's notices, and the same across reads while it tells the same thing: what a client keys its row by. |
 | `image` | `string` or `null` | optional | A picture beside its words (an agent's): a platform path, read with the person's own credential. A client from before it shows none. |
 | `kind` | `string` | required | What it is about (`spending`), for tests and logs. No client reads it to decide what to draw. |
 | `level` | [`NoticeLevel`](#noticelevel) | required |  |
 | `mustAnswer` | `boolean` | optional | It must be answered (FIN-458): a client shows it alone, over everything, until one of its actions goes through, and the read after no longer has it. The first such in the list first: its owner lists its own oldest first. A client from before it shows it as any other. |
+| `quiet` | `boolean` | optional | Shown in the notifications inbox only (not in the top banner above chat). |
+| `read` | `boolean` | optional | Whether the person has already read this notice in the inbox. |
 | `text` | `string` or `null` | optional | A sentence or two under it. |
 | `title` | `string` | required | One short line. |
 | `until` | [`Until`](#until) or `null` | optional | When what it tells ends by the clock alone (a paused key resumes). |
@@ -911,9 +1027,19 @@ out. What a person may do about a notice: `post` its `body` to a platform route 
 | field | type | | |
 | --- | --- | --- | --- |
 | `body` | `any` | optional | The JSON `post` sends (none: `{}`). |
+| `done` | `string` or `null` | optional | What a client may say a moment once the post is taken ("github saved to your Vault"), in the server's words. None: it says nothing of its own, or a word of its own ("Done"). |
+| `field` | `boolean` | optional | A post that sends its notice's field (`Notice::field`): what the person typed, as `value` beside `body`'s own fields. Empty, the client posts nothing and says so. |
 | `label` | `string` | required |  |
 | `open` | `string` or `null` | optional | An `https:` page or a `mailto:` address. |
 | `post` | `string` or `null` | optional | A platform path (`/api/computers/{id}/restart`). |
+
+### `NoticeField`
+
+out. A notice's secret field: what it says while empty.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `placeholder` | `string` | required |  |
 
 ### `NoticeLevel`
 
@@ -936,6 +1062,7 @@ out. One old agent of the person's, and where its move is.
 | field | type | | |
 | --- | --- | --- | --- |
 | `agent` | `string` or `null` | optional | The new agent it is brought into, after Yes. |
+| `chat` | `string` or `null` | optional | The chat its import runs in, as its Yes named it (`OfferYes::chat`, FIN-702). None for a Yes that named none: its import runs in its agent's home, as any routine naming no chat does. |
 | `image` | `string` or `null` | optional | Its picture, a platform path (`…/offers/{old}/picture`), when the roster has one. |
 | `name` | `string` | required | Its name on finite.computer. |
 | `old` | `string` | required |  |
@@ -949,6 +1076,7 @@ in. `POST /api/migrations/offers/{old}/yes`: the person's Yes, bound to an agent
 | field | type | | |
 | --- | --- | --- | --- |
 | `agent` | `string` | required | The agent: its identity's id or npub. |
+| `chat` | `string` or `null` | optional | The chat its import is to run in (a fragment's full name; FIN-702): its routine names it, so it runs there whatever the agent's home. None: in its agent's home, as it fires. |
 
 ### `Offers`
 
@@ -1119,8 +1247,10 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 | --- | --- | --- | --- |
 | `agents` | `array` of `string` | required | The agents that may use it, each by its fragment's name (Paul, 2026-11-09: per agent). With `apps`, at least one between them. |
 | `apps` | `array` of [`AppUse`](#appuse) | optional | The apps that may use it, each under the name its code fills (FIN-615, PR 12: per app, as per agent). |
+| `held` | `string` or `null` | optional | The secret as its writer last read it (`Secret::revision`), or `none` for a name not kept: one that changed since is refused (409) and nothing is written. None, it is set whatever is held. |
 | `hosts` | `array` of `string` | required | The only hosts it is ever sent to (exact DNS names); none, it is parked and fills nothing. |
 | `place` | [`Place`](#place) | optional | Where it goes on a request; none, `Authorization: Bearer {}`. |
+| `renew` | `array` of `string` | optional | With `held`, agents of `agents` it grants as they are now though it names them already: an agent made again since, which its person turns on again (Settings). Every other agent and app it grants already keeps the life it was granted, and each it adds is granted the life it holds now (docs/secrets.md, "A person's Vault"). |
 | `value` | `string` or `null` | optional | The value: a printable token, or, for `place.sign`, a Nostr secret key as 64 hex. None, the value it holds is kept: a secret it does not hold yet, or one that would go from signing to filling or back, is refused (400). |
 
 ### `Reason`
@@ -1154,6 +1284,26 @@ out. A report's answer: the move's state after it, its attempt, and whether this
 | `attempt` | `integer` | required |  |
 | `state` | [`MoveState`](#movestate) | required |  |
 | `taken` | `boolean` | required |  |
+
+### `RestrictedBrain`
+
+both. Restricted folders of one organization Brain carried in a stage (FIN-902).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `brain` | `string` | required | The Brain's id (`workspace/finitebrain/<brain>`). |
+| `folders` | `array` of [`RestrictedFolder`](#restrictedfolder) | required | Folders whose audience is narrower than all members of the Brain. |
+| `members` | `integer` | required | Total members of the organization Brain on finite-brain. |
+
+### `RestrictedFolder`
+
+both. One folder of an organization Brain with narrower access than all members.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `access` | `string` | required | Access mode on finite-brain (`restricted`, `admin_only`, `owner`). |
+| `path` | `string` | required | Folder path relative to the Brain's root (no leading slash). |
+| `readers` | `array` of `string` | optional | Resolved emails (or user IDs when unresolved) granted access. |
 
 ### `Role`
 
@@ -1224,9 +1374,23 @@ out. A secret as its person reads it: everything but its value.
 | `agents` | `array` of `string` | required |  |
 | `apps` | `array` of [`AppUse`](#appuse) | optional |  |
 | `hosts` | `array` of `string` | required |  |
+| `lives` | [`Lives`](#lives) | required | The life each agent and app it names was granted in (FIN-678); none in a secret kept before lives were. |
 | `name` | `string` | required |  |
 | `place` | [`Place`](#place) | required |  |
+| `revision` | `string` or `null` | optional | Which one it is (a new value, or a change to its hosts, place, agents or apps, makes another), in every answer that reads it: what a `PutSecret::held` names. Never kept with it. |
 | `setAt` | `integer` | required | When its value was set, in ms since the epoch. |
+
+### `SecretAsk`
+
+out. An ask, as its agent and its person read it: never a value.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `expiresAt` | `integer` | required | When it expires unanswered, in ms since the epoch. |
+| `id` | `string` | required | 32 hex. |
+| `name` | `string` | required |  |
+| `state` | [`AskState`](#askstate) | required |  |
+| `url` | `string` | required | Platform-origin URL the person can open directly (`/vault/ask/{id}`) to enter or approve this secret on the platform's own page. |
 
 ### `SecretKind`
 
@@ -1397,6 +1561,7 @@ out. The one statement of what a person's message may carry, as the deployment s
 | field | type | | |
 | --- | --- | --- | --- |
 | `filesPerMessage` | `integer` | required | `limits::FILES_PER_MESSAGE`. |
+| `storePartBytes` | `integer` or `null` | optional | One part's bytes for `fragment home files --store`, the same for every caller (person and agent alike) so a run resumed by someone else writes the same part paths (FIN-758): the deployment's person upload limit, capped at `limits::UPLOAD_MAX_BYTES_DEFAULT`. Add-only: absent from an older platform, where `--store` refuses before writing rather than risking mismatched part paths. |
 | `uploadMaxBytes` | `integer` | required | One file's bytes (`limits::UPLOAD_MAX_BYTES_DEFAULT` unless named). |
 
 ### `Urls`
@@ -1406,6 +1571,7 @@ out.
 | field | type | | |
 | --- | --- | --- | --- |
 | `canonical` | `string` | required | Its own origin, where its page is served. |
+| `inbox` | `string` or `null` | optional | Where outside senders send its inbox's webhooks instead, when that is not the platform's origin: a self-hosted box's public inbox (add-only; absent, `platform`). |
 | `platform` | `string` | required | The platform's own origin, where people open its join links and send its inbox's webhooks: a client inside a computer reaches the API at an internal host, so a link for a person names this one. |
 
 ### `Visibility`

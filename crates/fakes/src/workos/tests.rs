@@ -331,3 +331,91 @@ fn a_user_not_kept_is_handed_out_to_no_one() {
     assert!(other != new && other != dev, "a restart hands neither subject to another email");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Goal: the stand-in provider renews a grant as a provider does for a
+/// deployment that keeps its own tokens (a self-hosted box): a refresh
+/// token its exchange gave answers a new access token, as its client;
+/// another client, one never given, or one revoked is refused for good;
+/// the Slack-shaped client rotates its refresh token, the one used then
+/// refused (a replay); a failure the test asks for keeps the grant.
+#[test]
+fn a_refresh_renews_its_grant_and_a_spent_or_revoked_one_is_refused() {
+    let p = Pipes::start();
+    let post = |path: &str, form: &[(&str, &str)]| {
+        let r = p.http.post(format!("{}{path}", p.fake.url)).form(form).send().unwrap();
+        (r.status().as_u16(), serde_json::from_slice::<Value>(&r.bytes().unwrap()).unwrap_or(Value::Null))
+    };
+    let ours = [("client_id", "mock-connection-client"), ("client_secret", "mock-connection-secret")];
+    let refresh_at = |path: &str, refresh: &str, client: &[(&str, &str)]| {
+        let form: Vec<(&str, &str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh)].into_iter().chain(client.iter().copied()).collect();
+        post(path, &form)
+    };
+    let grant = p.exchange("ada");
+    let refresh = grant["refresh_token"].as_str().unwrap();
+
+    // valid: a new access token, the refresh token kept, its scopes and org
+    let (status, renewed) = refresh_at("/test-oauth/token", refresh, &ours);
+    assert_eq!(status, 200, "{renewed}");
+    assert_ne!(renewed["access_token"], grant["access_token"]);
+    assert!(renewed.get("refresh_token").is_none() && renewed["expires_in"] == 3600 && renewed["scope"] == "mail.read openid", "{renewed}");
+    assert_eq!(renewed["instance_url"], format!("https://ada.{ACCOUNT_HOSTS_UNDER}"));
+    assert_eq!(p.fake.refreshed(), [renewed["access_token"].as_str().unwrap().to_string()]);
+    assert_eq!(p.fake.refresh_of(renewed["access_token"].as_str().unwrap()).as_deref(), Some(refresh));
+
+    // invalid: another client, or a token never handed out
+    let (status, answer) = refresh_at("/test-oauth/token", refresh, &[("client_id", "mock-connection-client"), ("client_secret", "wrong")]);
+    assert_eq!((status, answer["error"].as_str()), (401, Some("invalid_client")), "{answer}");
+    let (status, answer) = refresh_at("/test-oauth/token", "mock_refresh_nonesuch", &ours);
+    assert_eq!((status, answer["error"].as_str()), (400, Some("invalid_grant")), "{answer}");
+    assert!(p.fake.refreshes_with(refresh), "a refusal of another client spends nothing");
+
+    // a failure keeps the grant; a refusal for good ends it
+    p.fake.fail_next_refresh();
+    let asked = p.fake.refresh_asks();
+    assert_eq!(refresh_at("/test-oauth/token", refresh, &ours).0, 503);
+    assert_eq!(p.fake.refresh_asks(), asked + 1, "a failure is an ask too");
+    assert_eq!(refresh_at("/test-oauth/token", refresh, &ours).0, 200, "the grant outlives a failure");
+    p.fake.refuse_next_refresh();
+    let (status, answer) = refresh_at("/test-oauth/token", refresh, &ours);
+    assert_eq!((status, answer["error"].as_str()), (400, Some("invalid_grant")), "{answer}");
+    assert_eq!(refresh_at("/test-oauth/token", refresh, &ours).0, 400, "and it stays refused");
+
+    // revoked by its refresh token: never renewed again
+    let other = p.exchange("bea");
+    let other_refresh = other["refresh_token"].as_str().unwrap();
+    assert_eq!(post("/test-oauth/revoke", &[("token", other_refresh)]).0, 200);
+    assert!(p.fake.revoked().contains(&other_refresh.to_string()) && !p.fake.refreshes_with(other_refresh));
+    assert_eq!(refresh_at("/test-oauth/token", other_refresh, &ours).0, 400);
+
+    // the Slack-shaped client's: rotated, the one used then refused (200, ok: false)
+    let (id, secret) = SLACK_CLIENT;
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let q = [("client_id", id), ("response_type", "code"), ("code_challenge_method", "S256"), ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), ("redirect_uri", "http://127.0.0.1:9/cb"), ("user_scope", "mail.read,openid"), ("state", "s")];
+    let r = p.http.get(format!("{}/test-oauth/authorize", p.fake.url)).query(&q).send().unwrap();
+    let back = url::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+    let code = back.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let (_, exchanged) = post("/test-oauth/slack/token", &[("code", &code), ("code_verifier", verifier), ("redirect_uri", "http://127.0.0.1:9/cb"), ("client_id", id), ("client_secret", secret), ("grant_type", "authorization_code")]);
+    let first = exchanged["authed_user"]["refresh_token"].as_str().unwrap().to_string();
+    let slack = [("client_id", id), ("client_secret", secret)];
+    let (status, rotated) = refresh_at("/test-oauth/slack/token", &first, &slack);
+    assert_eq!(status, 200);
+    assert!(rotated["ok"] == true && rotated["token_type"] == "user" && rotated["expires_in"] == 43200 && rotated["scope"] == "mail.read,openid", "{rotated}");
+    let second = rotated["refresh_token"].as_str().unwrap();
+    assert_ne!(second, first);
+    let (status, replayed) = refresh_at("/test-oauth/slack/token", &first, &slack);
+    assert_eq!((status, replayed["ok"].as_bool(), replayed["error"].as_str()), (200, Some(false), Some("invalid_refresh_token")), "the refresh token used works no more");
+    assert_eq!(refresh_at("/test-oauth/slack/token", second, &slack).0, 200);
+}
+
+/// A grant whose exchange named no life (Salesforce's) is renewed with none.
+#[test]
+fn a_grant_of_no_life_is_renewed_with_none() {
+    let p = Pipes::start();
+    p.fake.omit_next_expires_in();
+    let grant = p.exchange("sf");
+    assert!(grant.get("expires_in").is_none());
+    let form = [("grant_type", "refresh_token"), ("refresh_token", grant["refresh_token"].as_str().unwrap()), ("client_id", "mock-connection-client"), ("client_secret", "mock-connection-secret")];
+    let r = p.http.post(format!("{}/test-oauth/token", p.fake.url)).form(&form).send().unwrap();
+    let renewed: Value = serde_json::from_slice(&r.bytes().unwrap()).unwrap();
+    assert!(renewed["access_token"].is_string() && renewed.get("expires_in").is_none(), "{renewed}");
+}

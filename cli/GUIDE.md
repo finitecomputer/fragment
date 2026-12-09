@@ -18,7 +18,7 @@ You drive fragments with the `fragment` CLI. On macOS or Linux, with no
 sudo (on Windows, in WSL; the same command updates it):
 
 ```
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 ```
 
 If `fragment` is then not found, run it as `~/.local/bin/fragment`, or
@@ -240,7 +240,7 @@ lists their templates:
 folder, from the platform's own templates: one of `blank`, `todo`,
 `inbox`, `calories`, `doc` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
-`skills`, `sessions`, `telegram`, `simplex`, runs the platform's current release and is named in its
+`skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
 template's: its name, set by `fragment rename` after. Any other is
 refused, naming them.
@@ -1233,6 +1233,33 @@ Anyone who can edit the app can make it use the key, toward its hosts
 alone; it is lent nothing while its link opens it. Until it is lent, the
 fetch fails saying the app needs it.
 
+### Asking your person for a secret
+
+On a computer, when a task needs a key or token your person has (a
+GitHub token, an API key), ask for it; never ask them to paste it in the
+chat, where it lands in records and in your context:
+
+```
+fragment vault ask github --why "To push your shop's code" --to api.github.com
+```
+
+They get a card on their page (who asks, your why, where it goes), also at
+its own link (`{{platform}}/vault/ask/<id>`). For a new secret, the card
+has a masked field; what they paste goes into their Vault, never to you.
+For one they already keep, it offers Allow, Replace or Decline: Allow
+shares the saved secret (and any new hosts) without asking for it again,
+and Replace swaps its value. If its provider refuses the secret they gave
+(a 401, "invalid token"), don't ask again the same way: ask with
+`--replace` and say why, and the card leads with a field for the new
+value. The command
+waits (at most 10 minutes) and prints the stand-in to
+send in the secret's place (`fck_github_…`, as a bearer token unless they set
+it otherwise), which works only toward the hosts named. Pass `--no-wait` to
+return the ask id and link right away so you can send the link in chat and
+later run `fragment vault wait <id>`. Declined or unanswered, it exits 1
+saying so: tell them, and go on without it. Name a secret in `a-z0-9-`, and
+name every host it must reach.
+
 ## Rules of the road
 
 1. **The event log is truth.** Read `fragment events` before and after
@@ -1253,11 +1280,18 @@ a key's of the same name (`fck_`). Each connection's skill says its
 addresses and quirks; the command is the same for all of them:
 
 ```
+fragment connection accounts google
 fragment connection call linear POST https://api.linear.app/graphql --query 'query { viewer { name } }'
-fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10
+fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10 --account Work
 fragment connection call hubspot POST https://api.hubapi.com/crm/v3/objects/contacts --body '{"properties": {"email": "ada@example.com"}}'
 fragment connection call dropbox POST https://content.dropboxapi.com/2/files/download --header 'Dropbox-API-Arg: {"path": "/plan.pdf"}' --out plan.pdf
 ```
+
+When an owner connects several accounts for one provider (such as Google),
+`fragment connection accounts <provider>` lists the accounts this agent may
+use (email, nickname, default, access, scopes — never tokens), and
+`--account <email|nickname|id>` (or `FRAGMENT_CONNECTION_ACCOUNT`) targets
+a specific account without falling back to the default on a miss.
 
 A refusal is one line of JSON on stderr, `{error, status, message, hint,
 body}`, and exit 1. `body` is what the service answered, as it came: read
@@ -1294,7 +1328,8 @@ fragment new <dir> [--template T]        fragment triggers <name>
 fragment new --list                      fragment pause|unpause <name> <op>
 fragment create <name> [--visibility V] [--template T [--title T]] [--show-tokens]
 fragment inbox <name> --payload JSON [--source S]   # the token from $FRAGMENT_INBOX_TOKEN, else stdin
-fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR]   # a connected service's API, as an agent
+fragment connection accounts <connection>   # list connected accounts this agent may use (multi-account providers)
+fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR] [--account SELECTOR]   # a connected service's API, as an agent
 fragment list                            fragment rotate <name> [--inbox] [--view]
 fragment status <name>                   fragment visibility <name> [V]
 fragment open <name>                     fragment members list|rm|leave ...
@@ -1316,6 +1351,8 @@ fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
 fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault list                      fragment vault rm <secret>
+fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused
+fragment vault wait <id>                 # wait for an ask created with --no-wait and print its stand-in
 fragment deploy <name> [--dir D] [--note N]
 fragment read <name> <path>              # one file at main, as a viewer may
 fragment write <name> <path> --text T | --from FILE|- [--message M]

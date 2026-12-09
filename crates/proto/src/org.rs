@@ -186,6 +186,19 @@ pub struct OrgView {
     /// It pays Finite by invoice (`None`: it does not).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoiced: Option<Invoiced>,
+    /// When its running trial ends, seconds since the epoch (`None`: it is
+    /// in no trial).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_end: Option<i64>,
+}
+
+/// `PUT /api/admin/orgs/{org}/trial`: when an org's running trial ends, an
+/// operator's (FIN-898): seconds since the epoch, earlier or later than
+/// its end now, at most 90 days from now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetTrialEnd {
+    pub trial_end: i64,
 }
 
 /// An org's invoiced mark (docs/billing.md, "An org paid by invoice"): an
@@ -492,10 +505,6 @@ pub enum GlanceLogs {
         computers_awake_now: u64,
         computers_awake_today: u64,
         computers_awake_week: u64,
-        /// Distinct fragments' Durable Objects that ran: in the last ten
-        /// minutes, and since `dayStart`.
-        fragments_awake_now: u64,
-        fragments_awake_today: u64,
         /// Computers whose lines in the last day say they are in trouble,
         /// the most lines first.
         trouble: Vec<GlanceTrouble>,

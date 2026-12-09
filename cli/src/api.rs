@@ -245,15 +245,13 @@ pub struct AgentMode {
 /// The header that names the agent a request acts as.
 pub const AGENT_HEADER: &str = "x-fragment-agent";
 
-/// Whether the platform honors `for` on `method path`: a fragment's routes
-/// (`/api/f/…`, and its own at `/f/…`), the fragment list, the invites
-/// waiting (`/api/invites…`, an agent's for its owner), and a search
-/// across fragments (`POST /api/search`; never the launcher's `GET`); it
-/// refuses it on every other route (cell/src/lib.rs `signer`).
+/// Whether an agent names its owner in `for` on `method path`: where the
+/// platform honors it (`fragment_core::mandate::honors_for`, the egress's
+/// one list), and a fragment's own routes at `/f/…` (its live socket),
+/// which its egress takes as it came. It says what the call is for; the
+/// egress says whose it may be (cell/src/runs_on.rs `asked`).
 pub fn honors_for(method: &str, path: &str) -> bool {
-    let p = path.split('?').next().unwrap_or(path);
-    let stage_copy = method == "POST" && p.starts_with("/api/migrations/stages/") && p.ends_with("/copy");
-    p.starts_with("/api/f/") || p.starts_with("/f/") || p == "/api/fragments" || p == "/api/invites" || p.starts_with("/api/invites/") || (method == "POST" && p == "/api/search") || stage_copy
+    fragment_core::mandate::honors_for(method, path) || path.starts_with("/f/")
 }
 
 impl From<Identity> for Signer {
@@ -415,12 +413,6 @@ impl Client {
     /// it has one.
     #[allow(clippy::too_many_arguments)]
     fn send(&self, method: &str, path: &str, body: Bytes, replay: Replay, signed: Signed, timeout: Duration, content_type: Option<&str>) -> Result<Resp> {
-        self.send_with(method, path, body, replay, signed, timeout, content_type, None)
-    }
-
-    /// `send`, asking for one `range` of the answer's bytes when given.
-    #[allow(clippy::too_many_arguments)]
-    fn send_with(&self, method: &str, path: &str, body: Bytes, replay: Replay, signed: Signed, timeout: Duration, content_type: Option<&str>, range: Option<&str>) -> Result<Resp> {
         let path = &self.resolved(path)?;
         let url = self.url(method, path);
         let verb: reqwest::Method = method.parse()?;
@@ -430,9 +422,6 @@ impl Client {
             let mut req = self.http.request(verb.clone(), &url).header(header, value).timeout(timeout);
             if let Some(t) = content_type {
                 req = req.header("content-type", t);
-            }
-            if let Some(r) = range {
-                req = req.header("range", r);
             }
             if body.is_empty() { req } else { req.body(attempt_body(&body)) }
         };
@@ -470,6 +459,11 @@ impl Client {
         let timeout = timeout_for(body.len() as u64);
         self.send("POST", path, Bytes::from(body), Replay::ById, Signed::Body, timeout, None)
     }
+    /// `post_json_by_id` for a call the server may take up to `timeout` to
+    /// answer (a wipe's: `fragment_core::wipe::CALL_ANSWER_MS`).
+    pub fn post_json_by_id_within(&self, path: &str, v: &impl serde::Serialize, timeout: Duration) -> Result<Resp> {
+        self.send("POST", path, Bytes::from(serde_json::to_vec(v)?), Replay::ById, Signed::Body, timeout, None)
+    }
     pub fn put_json(&self, path: &str, v: &impl serde::Serialize) -> Result<Resp> {
         self.request("PUT", path, Some(serde_json::to_vec(v)?))
     }
@@ -494,18 +488,88 @@ impl Client {
         self.send("POST", path, Bytes::new(), Replay::Safe, Signed::Body, timeout_for(bytes), None)
     }
     /// `len` bytes of what `path` answers, from `offset` (a `Range` the
-    /// answer must honor whole, 206), or its refusal.
+    /// answer must honor whole, 206 with a matching `Content-Range`), or its
+    /// refusal. Checks status, `Content-Range`, and `Content-Length` before
+    /// reading body bytes, and caps reads at `len + 1` bytes so a server
+    /// ignoring `Range` (e.g. answering 200 with a multi-gigabyte stage) can
+    /// never be buffered into memory (FIN-555).
     pub fn get_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        use std::io::Read as _;
+        const REFUSAL_MAX_BYTES: u64 = 64 * 1024;
+        const PREALLOC_MAX: usize = 8 * 1024 * 1024;
+
         assert!(len > 0, "a range holds a byte");
-        let range = format!("bytes={offset}-{}", offset + len - 1);
-        let resp = self.send_with("GET", path, Bytes::new(), Replay::Safe, Signed::Body, timeout_for(len), None, Some(&range))?;
-        if !resp.ok() {
-            return Err(anyhow::Error::new(resp.refusal()).context(format!("{path}, {range}")));
+        let end = offset.checked_add(len - 1).ok_or_else(|| anyhow::anyhow!("{path}: range overflow at {offset}+{len}"))?;
+        let range = format!("bytes={offset}-{end}");
+        let resolved = self.resolved(path)?;
+        let url = self.url("GET", &resolved);
+        let what = format!("GET {resolved} ({range})");
+        let timeout = timeout_for(len);
+
+        let mut last = None;
+        for attempt in 0..REQUEST_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(300 * attempt as u64));
+            }
+            let t0 = std::time::Instant::now();
+            let (header, value) = self.signer.header("GET", &url, &[]);
+            let sent = self.http.get(&url).header(header, value).header("range", &range).timeout(timeout).send();
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) if e.is_builder() => return Err(e).context("building the request"),
+                Err(e) => {
+                    if self.verbose {
+                        eprintln!("{what} -> retry after error ({}ms [retries={attempt}])", t0.elapsed().as_millis());
+                    }
+                    last = Some(e.to_string());
+                    continue;
+                }
+            };
+            crate::notice::heard(resp.url().host_str(), resp.headers().get("x-fragment-cli").and_then(|v| v.to_str().ok()));
+            let status = resp.status().as_u16();
+            if self.verbose {
+                eprintln!("{what} -> {status} ({}ms [retries={attempt}])", t0.elapsed().as_millis());
+            }
+            if !(200..300).contains(&status) {
+                let mut body = Vec::new();
+                if let Err(e) = resp.take(REFUSAL_MAX_BYTES).read_to_end(&mut body) {
+                    if self.verbose {
+                        eprintln!("{what} -> retry after error body read failure ({}ms [retries={attempt}])", t0.elapsed().as_millis());
+                    }
+                    last = Some(e.to_string());
+                    continue;
+                }
+                return Err(anyhow::Error::new(Resp { status, body }.refusal()).context(format!("{path}, {range}")));
+            }
+            if status != 206 {
+                anyhow::bail!("{path}, {range}: answered {status}, not 206 Partial Content");
+            }
+            let content_range = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
+            if !content_range.is_some_and(|cr| valid_content_range(cr, offset, end)) {
+                anyhow::bail!("{path}, {range}: answered 206 with content-range {:?}, not bytes {offset}-{end}/*", content_range);
+            }
+            if let Some(cl) = resp.content_length() {
+                if cl != len {
+                    anyhow::bail!("{path}, {range}: answered 206 with content-length {cl}, not {len}");
+                }
+            }
+            let mut body = Vec::with_capacity(usize::try_from(len).unwrap_or(PREALLOC_MAX).min(PREALLOC_MAX));
+            if let Err(e) = resp.take(len.saturating_add(1)).read_to_end(&mut body) {
+                if self.verbose {
+                    eprintln!("{what} -> retry after body read error ({}ms [retries={attempt}])", t0.elapsed().as_millis());
+                }
+                last = Some(e.to_string());
+                continue;
+            }
+            if body.len() as u64 != len {
+                anyhow::bail!("{path}, {range}: answered 206 with {} bytes, not {len}", body.len());
+            }
+            return Ok(body);
         }
-        if resp.status != 206 || resp.body.len() as u64 != len {
-            anyhow::bail!("{path}, {range}: answered {} with {} bytes, not that range", resp.status, resp.body.len());
-        }
-        Ok(resp.body)
+        Err(anyhow::Error::new(CodedError {
+            code: Code::Unavailable,
+            msg: format!("request failed after retries ({} unreachable, or it dropped the connection mid-body — check the request size): {}", self.host, last.unwrap_or_else(|| "no error recorded".into())),
+        }))
     }
     /// A signed GET whose answer goes to `to` as it arrives (an export's
     /// archive, which may be tens of gigabytes), never held whole, given
@@ -637,6 +701,20 @@ pub fn send_retrying(build: impl Fn() -> reqwest::blocking::RequestBuilder, repl
         }
     }
     Err(Failed::Exhausted { last: last.unwrap_or_else(|| "no error recorded".into()), reached })
+}
+
+/// Whether a `Content-Range` header honors the exact requested byte span
+/// `offset..=end` (`bytes <offset>-<end>/<total>` where `<total>` is `*` or a
+/// size strictly greater than `end`).
+fn valid_content_range(header: &str, offset: u64, end: u64) -> bool {
+    let Some(rest) = header.trim().strip_prefix("bytes ") else { return false };
+    let Some((span, total)) = rest.split_once('/') else { return false };
+    let Some((start, finish)) = span.split_once('-') else { return false };
+    let (Ok(start), Ok(finish)) = (start.parse::<u64>(), finish.parse::<u64>()) else { return false };
+    if start != offset || finish != end {
+        return false;
+    }
+    total == "*" || total.parse::<u64>().is_ok_and(|n| n > end)
 }
 
 pub fn encode_q(s: &str) -> String {
@@ -971,5 +1049,128 @@ mod tests {
         assert_eq!(wrong.downcast_ref::<CodedError>().map(|e| e.code), Some(Code::ServerError));
         let refused = c.call_as::<Value>(Resp { status: 402, body: br#"{"error":"budget_used_up","message":"out"}"#.to_vec() }).unwrap_err();
         assert_eq!(refused.downcast_ref::<CodedError>().map(|e| e.code), Some(Code::BudgetUsedUp));
+    }
+
+    /// Goal (FIN-555): `get_range` rejects non-206 status, missing or
+    /// mismatched `Content-Range`, or mismatched `Content-Length` from
+    /// response headers BEFORE reading any body bytes, and caps chunked reads
+    /// at `len + 1` bytes so a misbehaving server cannot OOM the CLI.
+    #[test]
+    fn get_range_checks_headers_before_reading_body_and_caps_stream() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        fn one_shot_server(raw_response: &'static [u8], hold_open: bool) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 2048];
+                    let _ = stream.read(&mut req);
+                    let _ = stream.write_all(raw_response);
+                    let _ = stream.flush();
+                    if hold_open {
+                        // Wait for client to drop the socket without draining body.
+                        let mut drain = [0u8; 64];
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.read(&mut drain);
+                    }
+                }
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        // 1. Valid 206 with matching Content-Range and exact len succeeds
+        let (url, h) = one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789", false);
+        let c = Client::new(&url, crate::auth::fixed(7));
+        assert_eq!(c.get_range("/zip", 10, 10).unwrap(), b"0123456789");
+        h.join().unwrap();
+
+        // 2. 200 OK claiming a 1 GiB body that never arrives: rejected immediately on headers
+        let (url, h) = one_shot_server(b"HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\n", true);
+        let c = Client::new(&url, crate::auth::fixed(7));
+        let err = c.get_range("/zip", 10, 10).unwrap_err().to_string();
+        assert!(err.contains("answered 200, not 206"), "{err}");
+        h.join().unwrap();
+
+        // 3. 206 with wrong Content-Range and a 1 GiB body that never arrives: rejected immediately
+        let (url, h) = one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/100\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\n", true);
+        let c = Client::new(&url, crate::auth::fixed(7));
+        let err = c.get_range("/zip", 10, 10).unwrap_err().to_string();
+        assert!(err.contains("content-range"), "{err}");
+        h.join().unwrap();
+
+        // 4. 206 missing Content-Range: rejected immediately
+        let (url, h) = one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789", false);
+        let c = Client::new(&url, crate::auth::fixed(7));
+        let err = c.get_range("/zip", 10, 10).unwrap_err().to_string();
+        assert!(err.contains("content-range"), "{err}");
+        h.join().unwrap();
+
+        // 5. 206 with valid Content-Range but mismatched Content-Length: rejected immediately
+        let (url, h) = one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\n", true);
+        let c = Client::new(&url, crate::auth::fixed(7));
+        let err = c.get_range("/zip", 10, 10).unwrap_err().to_string();
+        assert!(err.contains("content-length 1073741824, not 10"), "{err}");
+        h.join().unwrap();
+
+        // 6. 206 chunked (no Content-Length) streaming more than len bytes: stopped at len + 1
+        let (url, h) = one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n", false);
+        let c = Client::new(&url, crate::auth::fixed(7));
+        let err = c.get_range("/zip", 10, 10).unwrap_err().to_string();
+        assert!(err.contains("11 bytes, not 10"), "{err}");
+        h.join().unwrap();
+
+        // 7. valid_content_range edge cases
+        assert!(valid_content_range("bytes 0-0/1", 0, 0));
+        assert!(valid_content_range("bytes 10-19/*", 10, 19));
+        assert!(!valid_content_range("bytes 10-19/19", 10, 19), "total must exceed end");
+        assert!(!valid_content_range("bytes 10-20/100", 10, 19));
+        assert!(!valid_content_range("items 10-19/100", 10, 19));
+
+        // 8. Truncated 502 refusal retries and succeeds when next attempt returns valid 206
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let h = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut req = [0u8; 2048];
+                    let _ = stream.read(&mut req);
+                    if n == 0 {
+                        // Declares 100 bytes but closes immediately after 5 bytes
+                        let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\nConnection: close\r\n\r\nerror");
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789");
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let c = Client::new(&format!("http://{addr}"), crate::auth::fixed(7));
+        assert_eq!(c.get_range("/zip", 10, 10).unwrap(), b"0123456789");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "retried truncated 502");
+        h.join().unwrap();
+
+        // 9. Complete refusal returns immediately after 1 request (no retry)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let h = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror");
+                let _ = stream.flush();
+            }
+        });
+        let c = Client::new(&format!("http://{addr}"), crate::auth::fixed(7));
+        assert!(c.get_range("/zip", 10, 10).is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "complete refusal does not retry");
+        h.join().unwrap();
     }
 }

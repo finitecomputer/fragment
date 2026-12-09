@@ -9,7 +9,9 @@
 //! its row goes once the queue has it, so a failure between the record and
 //! the queue delays a delivery but never loses it. Receivers see a
 //! delivery at least once. The consumer here, a stateless isolate, sends
-//! it. A push service that answers 404 or 410 has dropped the
+//! it, a record only once its fragment says, again, that its subscriber
+//! may read it now (subscriptions.rs `deliverable`), before its first send
+//! and each retry. A push service that answers 404 or 410 has dropped the
 //! subscription, so the fragment drops it too; a 429, 5xx, or network
 //! failure is retried with a delay that grows with the message's age; one
 //! that runs out of retries lands on the dead-letter queue and in the
@@ -23,6 +25,7 @@
 
 use std::time::Duration;
 
+use fragment_core::subscription::{self, Asked, AtSend};
 use fragment_core::webpush::Tokens;
 use fragment_proto::{limits, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -32,7 +35,7 @@ use worker::*;
 use crate::config::Config;
 use crate::cs::FetchFailed;
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::{Outcome, Report};
+use crate::fragment::calls::{Deliverable, Outcome, Report};
 use crate::fragment::{FragmentCell, MetaKey};
 use crate::js;
 
@@ -78,10 +81,11 @@ struct PendingPush {
 const WAKE_PREFIX: &str = "computer:";
 
 /// The wake of `computer` that outbox row `id` holds, for record `seq` of
-/// `channel`, posted at `at` (ms).
+/// `channel`, posted at `at` (ms), by subscription `sub`.
 struct Wake {
     id: i64,
     attempts: i64,
+    sub: i64,
     computer: String,
     channel: String,
     seq: i64,
@@ -91,6 +95,8 @@ struct Wake {
 /// How a wake went.
 enum Woken {
     Up,
+    /// Not sent: its subscriber may not read the channel now.
+    Withheld,
     /// For good: it won't wake, its owner cannot pay, or it is gone.
     Refused(String),
     /// For now: the outbox tries it again.
@@ -208,10 +214,10 @@ impl FragmentCell {
         for row in &rows {
             let (id, attempts) = (row["id"].as_i64().expect("delivery_outbox.id"), row["attempts"].as_i64().expect("delivery_outbox.attempts"));
             match decode(row) {
-                Pending::Record { sub, channel, seq } => match self.record_delivery(sub, &channel, seq, &fragment, &incarnation) {
+                Pending::Record { sub, channel, seq } => match self.record_delivery(sub, &channel, seq, &fragment, &incarnation).await {
                     Ok(Some(d)) if d.url.starts_with(WAKE_PREFIX) => {
                         let at = self.record_at(&channel, seq);
-                        wakes.push(Wake { id, attempts, computer: d.url, channel, seq, at })
+                        wakes.push(Wake { id, attempts, sub, computer: d.url, channel, seq, at })
                     }
                     Ok(Some(d)) => singles.push((id, attempts, d)),
                     Ok(None) => self.outbox_done(id),
@@ -222,7 +228,7 @@ impl FragmentCell {
         }
         // the wakes go out beside the queue's sends, each on its own: a
         // computer that takes its time starting holds up nothing else
-        let woken = futures_util::future::join_all(wakes.iter().map(|w| self.wake(w, &fragment)));
+        let woken = futures_util::future::join_all(wakes.iter().map(|w| self.wake(w, &fragment, &incarnation)));
         let sent = async {
             let mut chunks = singles.chunks(QUEUE_BATCH);
             for chunk in chunks.by_ref() {
@@ -250,6 +256,7 @@ impl FragmentCell {
                     self.outbox_done(w.id);
                     drained.woken += 1;
                 }
+                Woken::Withheld => self.outbox_done(w.id),
                 Woken::Refused(why) => {
                     self.outbox_done(w.id);
                     self.event("delivery.failed", &format!("a computer's wake: {why}"), json!({ "kind": DeliveryKind::Record.as_str(), "status": 0 }));
@@ -267,20 +274,30 @@ impl FragmentCell {
     /// `channel` (its guest reads the record itself), with when the record
     /// was posted (whether its guest has taken it up yet: docs/computers.md,
     /// Lifecycle), and says how it went in one line.
-    async fn wake(&self, w: &Wake, fragment: &str) -> Woken {
+    async fn wake(&self, w: &Wake, fragment: &str, incarnation: &str) -> Woken {
         let laps = js::Laps::start();
-        let woken = match crate::computer::ask(&self.env, &w.computer, "computer/wake", &json!({ "why": "record", "at": w.at })).await {
-            Ok(_) => Woken::Up,
-            // one that won't wake, or whose owner cannot pay, is not worth retrying
-            Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => Woken::Refused(e.message),
-            Err(e) => Woken::Later(e.message),
+        // asked again as it goes: the drain's other rows awaited since it
+        // was decided, and a wake starts a computer its owner pays for
+        // (FIN-656); a check that fails is tried again
+        let (woken, error) = match self.sub_may_read(w.sub, incarnation).await {
+            Ok(true) => match crate::computer::tell(&self.env, &w.computer, &crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at }).await {
+                Ok(_) => (Woken::Up, None),
+                // one that won't wake, or whose owner cannot pay, is not worth retrying
+                Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => (Woken::Refused(e.message), Some(e.code)),
+                Err(e) => (Woken::Later(e.message), Some(e.code)),
+            },
+            Ok(false) => (Woken::Withheld, None),
+            Err(e) => (Woken::Later(e.message), Some(e.code)),
         };
-        let (outcome, why) = match &woken {
-            Woken::Up => ("up", None),
-            Woken::Refused(why) => ("refused", Some(why)),
-            Woken::Later(why) => ("later", Some(why)),
+        let outcome = match &woken {
+            Woken::Up => "up",
+            Woken::Withheld => "withheld",
+            Woken::Refused(_) => "refused",
+            Woken::Later(_) => "later",
         };
-        laps.log("delivery.wake", json!({ "computer": w.computer, "fragment": fragment, "channel": w.channel, "seq": w.seq, "attempts": w.attempts, "outcome": outcome, "why": why }));
+        // its outcome and its error's code, never its words: those its
+        // outbox row keeps (FIN-1108)
+        laps.log("delivery.wake", json!({ "computer": w.computer, "fragment": fragment, "channel": w.channel, "seq": w.seq, "attempts": w.attempts, "outcome": outcome, "error": error }));
         woken
     }
 
@@ -432,11 +449,11 @@ async fn consume_one(raw: RawMessage, env: &Env, cfg: &Config, dead: bool) {
     let id = raw.id();
     let message = match Message::<Delivery>::try_from(raw) {
         Ok(m) => m,
-        Err(e) => {
+        Err(_) => {
             // one no cell of this release sends (an older one's, say): no
             // receiver can take it; neither retried nor marked, it is acked
             // with its batch, and the rest of the batch goes on
-            console_error!("{}", json!({ "event": "delivery.unreadable", "id": id, "message": e.to_string() }));
+            console_error!("{}", json!({ "event": "delivery.unreadable", "id": id }));
             return;
         }
     };
@@ -446,13 +463,43 @@ async fn consume_one(raw: RawMessage, env: &Env, cfg: &Config, dead: bool) {
         message.ack();
         return;
     }
-    match send(env, d).await {
-        Ok(None) => message.ack(),
-        Ok(Some(_)) | Err(_) => {
-            // no attempt count in workers-rs 0.8.5: the delay grows with the message's age
-            let age_s = ((js::now_ms() - message.timestamp().as_millis() as i64) / 1000).max(0) as u32;
-            let delay = age_s.clamp(cfg.delivery_retry_s, cfg.delivery_retry_max_s);
-            message.retry_with_options(&QueueRetryOptionsBuilder::new().with_delay_seconds(delay).build());
+    if d.kind == DeliveryKind::Record {
+        match subscription::at_send(asked(env, d).await) {
+            AtSend::Send => {}
+            AtSend::Withhold => {
+                console_log!("{}", json!({ "event": "delivery.withheld", "fragment": d.fragment, "sub": d.sub }));
+                message.ack();
+                return;
+            }
+            AtSend::Retry => return retry(&message, cfg),
         }
     }
+    match send(env, d).await {
+        Ok(None) => message.ack(),
+        Ok(Some(_)) | Err(_) => retry(&message, cfg),
+    }
+}
+
+/// Asks a record delivery's fragment whether its subscriber may still be
+/// sent it (`calls::Deliverable`): the queue holds the URL and the record,
+/// and access may have narrowed since the outbox queued it. `None`: a
+/// delivery that names no subscription, which no one can be asked about.
+async fn asked(env: &Env, d: &Delivery) -> Option<Asked> {
+    let sub = d.sub?;
+    Some(match crate::fragment::call(env, &d.fragment, &Deliverable { incarnation: d.incarnation.clone(), sub }).await {
+        Ok(true) => Asked::Yes,
+        Ok(false) => Asked::No,
+        Err(e) => {
+            console_error!("{}", json!({ "event": "delivery.unasked", "fragment": d.fragment, "sub": sub, "error": e.code }));
+            Asked::Unanswered
+        }
+    })
+}
+
+/// Tries a message again: no attempt count in workers-rs 0.8.5, so the
+/// delay grows with the message's age.
+fn retry(message: &Message<Delivery>, cfg: &Config) {
+    let age_s = ((js::now_ms() - message.timestamp().as_millis() as i64) / 1000).max(0) as u32;
+    let delay = age_s.clamp(cfg.delivery_retry_s, cfg.delivery_retry_max_s);
+    message.retry_with_options(&QueueRetryOptionsBuilder::new().with_delay_seconds(delay).build());
 }

@@ -109,6 +109,16 @@ export class App extends DurableObject {
     }
   }
 
+  // A file's stat the platform may fail, caught by the job.
+  async leery({ path }, job) {
+    try {
+      await job.files.stat(path);
+      return { caught: false };
+    } catch (e) {
+      return { caught: true, name: e.name, message: e.message };
+    }
+  }
+
   // What a fetch answered, as the job sees it.
   async probe({ url }, job) {
     const r = await job.fetch(url);

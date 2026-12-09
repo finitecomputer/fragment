@@ -5,8 +5,9 @@
 //! never sits between it and Anthropic: no proxy, no base URL, no key, and
 //! no `ANTHROPIC_*` or `CLAUDE_CODE_*` setting of anyone's reaches it.
 //!
-//! - **A session per agent and chat.** Its id is derived from the two and
-//!   the chat's `/new` count (`session_id`), so every life names the same
+//! - **A session per agent and chat**, and per room of a chat
+//!   (`TurnStart::conversation`). Its id is derived from the two and the
+//!   chat's `/new` count (`session_id`), so every life names the same
 //!   one. A process is started for its first turn, resuming the session
 //!   when its transcript is on disk (under `CLAUDE_CONFIG_DIR`, in `/data`,
 //!   so a save carries it), and stops once idle. A process that dies leaves
@@ -203,9 +204,37 @@ impl Generations {
     }
 }
 
+/// A session's hold on a turn sent to it, from its sending until the turn
+/// ends (its `Turn`, or the card asking to install Claude Code, drops it):
+/// a session with none is idle, and may be stopped for another (`run`),
+/// never one a turn is on its way to.
+struct Lease(Arc<AtomicUsize>);
+
+impl Lease {
+    fn take(counter: &Arc<AtomicUsize>) -> Lease {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Lease(counter.clone())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A session's task, as the bridge holds it: its sender, its turns'
+/// leases (`Lease`), when it was last sent something, and the task.
+struct Session {
+    tx: mpsc::Sender<ToSession>,
+    leased: Arc<AtomicUsize>,
+    used: u64,
+    task: tokio::task::JoinHandle<()>,
+}
+
 /// What the bridge tells a session's task.
 enum ToSession {
-    Start(Box<TurnStart>),
+    Start(Box<TurnStart>, Lease),
     Stop(String),
     Answer { turn: String, prompt: String, option: Option<String>, words: Option<String> },
     Forget(String),
@@ -213,8 +242,9 @@ enum ToSession {
 
 async fn run(cfg: ClaudeConfig, mut io: RuntimeIo) -> Result<(), RuntimeError> {
     let generations = Arc::new(Mutex::new(Generations::load(&cfg.state_dir)));
-    let mut sessions: HashMap<(String, String), mpsc::Sender<ToSession>> = HashMap::new();
+    let mut sessions: HashMap<(String, String), Session> = HashMap::new();
     let mut turns: HashMap<String, (String, String)> = HashMap::new();
+    let mut sent = 0u64;
     let mut shutdown = io.shutdown.clone();
     // It can take a turn from its start: one it cannot run (no `claude`,
     // not signed in) ends saying why, never waits unclaimed.
@@ -226,41 +256,58 @@ async fn run(cfg: ClaudeConfig, mut io: RuntimeIo) -> Result<(), RuntimeError> {
             _ = crate::net::stopped(&mut shutdown) => return Ok(()),
         };
         let Some(c) = c else { return Ok(()) };
-        sessions.retain(|_, tx| !tx.is_closed());
+        sessions.retain(|_, s| !s.tx.is_closed());
         turns.retain(|_, key| sessions.contains_key(key));
         let (key, msg) = match c {
             Command::Start(ts) => {
-                let key = (ts.agent.fragment.clone(), ts.fragment.clone());
+                // a session per conversation: its chat, or a room of it
+                let key = (ts.agent.fragment.clone(), ts.conversation());
                 if !sessions.contains_key(&key) && sessions.len() >= SESSIONS_MAX {
-                    let turn = ts.turn.clone();
-                    let _ = io.events.send(Event::End { turn, outcome: Outcome::Error("too many Claude conversations are open on this computer; try again in a few minutes".into()) }).await;
-                    continue;
+                    // the least lately used of the idle ones stops for it (a
+                    // door's rooms are many, each a session): its transcript
+                    // stays on disk, and its next turn resumes it. None
+                    // idle: refused, saying so.
+                    let idle = sessions.iter().filter(|(_, s)| s.leased.load(Ordering::SeqCst) == 0).min_by_key(|(_, s)| s.used).map(|(k, _)| k.clone());
+                    let Some(old) = idle.and_then(|k| sessions.remove(&k)) else {
+                        let turn = ts.turn.clone();
+                        let _ = io.events.send(Event::End { turn, outcome: Outcome::Error("too many Claude conversations are open on this computer; try again in a few minutes".into()) }).await;
+                        continue;
+                    };
+                    crate::ev!("claude.evicted", { "for": ts.turn });
+                    // its sender dropped, it stops its process and ends
+                    drop(old.tx);
+                    let _ = tokio::time::timeout(Duration::from_millis(EXIT_GRACE_MS + 1_000), old.task).await;
                 }
                 turns.insert(ts.turn.clone(), key.clone());
-                (key, ToSession::Start(ts))
+                (key, Err(ts))
             }
             Command::Stop { turn } => match turns.get(&turn) {
-                Some(key) => (key.clone(), ToSession::Stop(turn)),
+                Some(key) => (key.clone(), Ok(ToSession::Stop(turn))),
                 None => continue,
             },
             Command::Answer { turn, prompt, option, words, .. } => match turns.get(&turn) {
-                Some(key) => (key.clone(), ToSession::Answer { turn, prompt, option, words }),
+                Some(key) => (key.clone(), Ok(ToSession::Answer { turn, prompt, option, words })),
                 None => continue,
             },
             Command::Forget { turn } => match turns.remove(&turn) {
-                Some(key) => (key, ToSession::Forget(turn)),
+                Some(key) => (key, Ok(ToSession::Forget(turn))),
                 None => continue,
             },
             // Claude Code never waits on words mid-turn (it asks in a reply,
             // and the answer is the next turn), and its menu has no aside.
             Command::Tell { .. } | Command::Aside { .. } => continue,
         };
-        let tx = sessions.entry(key.clone()).or_insert_with(|| {
+        sent += 1;
+        let s = sessions.entry(key.clone()).or_insert_with(|| {
             let (tx, rx) = mpsc::channel(16);
-            tokio::spawn(session(cfg.clone(), key.clone(), generations.clone(), rx, io.events.clone(), io.held.clone(), io.unquiet.clone()));
-            tx
+            let task = tokio::spawn(session(cfg.clone(), key.clone(), generations.clone(), rx, io.events.clone(), io.held.clone(), io.unquiet.clone()));
+            Session { tx, leased: Arc::new(AtomicUsize::new(0)), used: sent, task }
         });
-        let _ = tx.send(msg).await;
+        s.used = sent;
+        // a turn's lease is taken as it is sent, before its session can
+        // read it: no idle session has one on its way
+        let msg = msg.unwrap_or_else(|ts| ToSession::Start(ts, Lease::take(&s.leased)));
+        let _ = s.tx.send(msg).await;
     }
 }
 
@@ -276,6 +323,8 @@ struct Proc {
     started: bool,
     /// What it was started with (`--model`, `--effort`: `flags`).
     flags: ClaudeSettings,
+    /// Credential environment variables it was started with.
+    env_vars: Vec<(String, String)>,
 }
 
 /// One question of an `AskUserQuestion` call, shown as a card.
@@ -311,6 +360,8 @@ struct Turn {
     said: Option<(String, u32)>,
     asked: Vec<Asked>,
     stopping: bool,
+    /// Its session's hold on it, let go as it ends.
+    _lease: Lease,
 }
 
 /// A session counted while its process runs with no turn on it: what a
@@ -351,7 +402,7 @@ async fn session(cfg: ClaudeConfig, key: (String, String), generations: Arc<Mute
     let mut requests = 0u64;
     let mut idle = Idle { counted: false, unquiet };
     // a turn asking its person to install Claude Code (`INSTALL_CARD`)
-    let mut asking: Option<Box<TurnStart>> = None;
+    let mut asking: Option<(Box<TurnStart>, Lease)> = None;
     // bounded by its idle stop, or the bridge dropping its sender
     loop {
         idle.set(proc.is_some() && turn.is_none());
@@ -363,7 +414,7 @@ async fn session(cfg: ClaudeConfig, key: (String, String), generations: Arc<Mute
             m = rx.recv() => {
                 let Some(m) = m else { break };
                 match m {
-                    ToSession::Start(ts) => {
+                    ToSession::Start(ts, lease) => {
                         // the bridge runs one turn of an agent in a chat at a
                         // time, so one still here was let go of: it ends on its
                         // process before this one starts there
@@ -407,7 +458,7 @@ async fn session(cfg: ClaudeConfig, key: (String, String), generations: Arc<Mute
                                 continue;
                             }
                             let id = session_id(&agent, &chat, generations.lock().expect("generations").of(&gen_key));
-                            begin(&cfg, &asked, &cwd, &id, &mut proc, &mut turn, &events).await;
+                            begin(&cfg, &asked, &cwd, &id, &mut proc, &mut turn, &events, lease).await;
                             continue;
                         }
                         // not installed: its person may install it from here,
@@ -419,7 +470,7 @@ async fn session(cfg: ClaudeConfig, key: (String, String), generations: Arc<Mute
                                 PromptOption { id: INSTALL_NO.into(), label: "Not now".into(), style: None, words: false, computer: false },
                             ];
                             let _ = events.send(Event::Prompt { turn: ts.turn.clone(), prompt: INSTALL_CARD.into(), text: INSTALL_ASK.into(), options, ttl_ms: None }).await;
-                            asking = Some(ts);
+                            asking = Some((ts, lease));
                             continue;
                         }
                         // signed out: its person signs in from the turn's card
@@ -427,10 +478,10 @@ async fn session(cfg: ClaudeConfig, key: (String, String), generations: Arc<Mute
                             continue;
                         }
                         let id = session_id(&agent, &chat, generations.lock().expect("generations").of(&gen_key));
-                        begin(&cfg, &ts, &cwd, &id, &mut proc, &mut turn, &events).await;
+                        begin(&cfg, &ts, &cwd, &id, &mut proc, &mut turn, &events, lease).await;
                     }
-                    ToSession::Answer { turn: id, prompt, option, .. } if prompt == INSTALL_CARD && asking.as_ref().is_some_and(|a| a.turn == id) => {
-                        let ts = asking.take().expect("checked");
+                    ToSession::Answer { turn: id, prompt, option, .. } if prompt == INSTALL_CARD && asking.as_ref().is_some_and(|(a, _)| a.turn == id) => {
+                        let (ts, lease) = asking.take().expect("checked");
                         idle_since = Instant::now();
                         // not now, or the card expired: it says so, and ends
                         if option.as_deref() != Some(INSTALL_YES) {
@@ -446,15 +497,15 @@ async fn session(cfg: ClaudeConfig, key: (String, String), generations: Arc<Mute
                         idle.set(false);
                         if installed && ensure_signed_in(&cfg, &ts, &mut rx, &events).await {
                             let id = session_id(&agent, &chat, generations.lock().expect("generations").of(&gen_key));
-                            begin(&cfg, &ts, &cwd, &id, &mut proc, &mut turn, &events).await;
+                            begin(&cfg, &ts, &cwd, &id, &mut proc, &mut turn, &events, lease).await;
                         }
                     }
-                    ToSession::Stop(id) if asking.as_ref().is_some_and(|a| a.turn == id) => {
+                    ToSession::Stop(id) if asking.as_ref().is_some_and(|(a, _)| a.turn == id) => {
                         asking = None;
                         let _ = events.send(Event::End { turn: id, outcome: Outcome::Stopped }).await;
                         idle_since = Instant::now();
                     }
-                    ToSession::Forget(id) if asking.as_ref().is_some_and(|a| a.turn == id) => {
+                    ToSession::Forget(id) if asking.as_ref().is_some_and(|(a, _)| a.turn == id) => {
                         asking = None;
                         idle_since = Instant::now();
                     }
@@ -1119,6 +1170,153 @@ pub fn agents_md(agent: &Agent) -> String {
 /// only from v2.1.277). An agent's own `CLAUDE.md` is never written over.
 pub const CLAUDE_MD: &str = "@AGENTS.md\n";
 
+/// The credential environment variables a Claude process is started with
+/// (first occurrence per variable name wins, matching Hermes' `credential_vars`).
+fn credential_env_vars(agent: &Agent) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for cred in &agent.credentials {
+        for e in cred.env.iter().filter(|e| !withheld(e)) {
+            if !vars.iter().any(|(n, _)| n == e) {
+                vars.push((e.clone(), cred.placeholder.clone()));
+            }
+        }
+    }
+    vars
+}
+
+/// Where a Claude Code agent's multi-account connections catalog is stored,
+/// under `config_dir` (outside the agent's working repository so `git add`
+/// never picks it up).
+pub fn connections_file(config_dir: &Path, fragment: &str) -> PathBuf {
+    config_dir.join(crate::runtime::CLAUDE_CONNECTIONS_DIR).join(format!("{fragment}.json"))
+}
+
+/// Writes the agent's multi-account connections catalog (`FRAGMENT_CONNECTIONS_FILE`)
+/// atomically under `config_dir` when its contents changed, without following
+/// any guest-controlled symlinks: opens `<config_dir>/fragment-connections`
+/// with `O_DIRECTORY | O_NOFOLLOW` (never calling path-based `chown` on the
+/// directory) and creates/fchowns/renames the file strictly through that
+/// directory descriptor (`openat` `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchown`
+/// + `renameat`).
+fn write_connections_file(config_dir: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io::Result<PathBuf> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    std::fs::create_dir_all(config_dir)?;
+    let dir = config_dir.join(crate::runtime::CLAUDE_CONNECTIONS_DIR);
+    let dir_c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+    // Create the subdirectory if absent; never chown it (root-owned 0755 is
+    // traversable by the agent user and cannot be abused via a planted symlink).
+    // SAFETY: `dir_c` is a valid NUL-terminated path.
+    if unsafe { libc::mkdir(dir_c.as_ptr(), 0o755) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+    }
+    // Open the directory without following symlinks so all subsequent operations
+    // stay pinned to this real directory inode.
+    // SAFETY: `dir_c` is a valid NUL-terminated path.
+    let raw_dirfd = unsafe { libc::open(dir_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if raw_dirfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_dirfd` is a valid open file descriptor we just created.
+    let dirfd = unsafe { OwnedFd::from_raw_fd(raw_dirfd) };
+
+    let file_name = format!("{}.json", agent.fragment);
+    let file_c = CString::new(file_name.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in filename"))?;
+    let path = connections_file(config_dir, &agent.fragment);
+    let text = crate::runtime::connections_json(agent);
+
+    let unchanged = {
+        // SAFETY: `dirfd` and `file_c` are valid; O_NOFOLLOW rejects symlinks and
+        // O_NONBLOCK prevents a planted FIFO from blocking before the regular-file check.
+        let existing = unsafe { libc::openat(dirfd.as_raw_fd(), file_c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if existing >= 0 {
+            // SAFETY: `existing` is a newly opened regular/non-symlink fd.
+            let mut f = unsafe { std::fs::File::from_raw_fd(existing) };
+            let is_regular = f.metadata().map(|m| m.is_file()).unwrap_or(false);
+            if is_regular {
+                let mut cur = String::new();
+                use std::io::Read;
+                f.read_to_string(&mut cur).is_ok() && cur == text
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !unchanged {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+            ^ TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let tmp_name = format!("{}.{}-{:016x}.tmp", agent.fragment, std::process::id(), nonce);
+        let tmp_c = CString::new(tmp_name.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in tmp filename"))?;
+        // SAFETY: `dirfd` and `tmp_c` are valid; O_CREAT|O_EXCL|O_NOFOLLOW never follows symlinks.
+        let raw_fd = unsafe { libc::openat(dirfd.as_raw_fd(), tmp_c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644) };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is a newly opened descriptor.
+        let mut f = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let write_result = (|| -> std::io::Result<()> {
+            f.write_all(text.as_bytes())?;
+            if let Some((uid, gid)) = run_as {
+                // SAFETY: `f` is an open file descriptor we created with O_CREAT|O_EXCL|O_NOFOLLOW.
+                if unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            drop(f);
+            // SAFETY: `dirfd`, `tmp_c`, and `file_c` are valid.
+            if unsafe { libc::renameat(dirfd.as_raw_fd(), tmp_c.as_ptr(), dirfd.as_raw_fd(), file_c.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if write_result.is_err() {
+            // SAFETY: best-effort cleanup of the temp file we created inside `dirfd`.
+            unsafe { libc::unlinkat(dirfd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+        }
+        write_result?;
+    }
+    Ok(path)
+}
+
+/// Removes an agent's connection catalog without following symlinks on its
+/// directory, so a failed catalog refresh never leaves a stale nickname map
+/// behind for explicit account selection.
+fn remove_connections_file(config_dir: &Path, fragment: &str) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let dir = config_dir.join(crate::runtime::CLAUDE_CONNECTIONS_DIR);
+    let dir_c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+    // SAFETY: `dir_c` is a valid NUL-terminated path; O_NOFOLLOW rejects symlinks.
+    let raw_dirfd = unsafe { libc::open(dir_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if raw_dirfd < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) };
+    }
+    // SAFETY: `raw_dirfd` is a valid open file descriptor we just created.
+    let dirfd = unsafe { OwnedFd::from_raw_fd(raw_dirfd) };
+    let file_name = format!("{fragment}.json");
+    let file_c = CString::new(file_name.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in filename"))?;
+    // SAFETY: `dirfd` and `file_c` are valid; unlinkat operates only inside `dirfd`.
+    if unsafe { libc::unlinkat(dirfd.as_raw_fd(), file_c.as_ptr(), 0) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// The agent's working directory, made ready for its `claude`: its own
 /// (`run_as`'s), with its `AGENTS.md` as it is now and a `CLAUDE.md` that
 /// reads it if it has none.
@@ -1143,13 +1341,25 @@ pub fn prepare(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io
 /// A turn's message to its session's `claude` (session `id`), started for
 /// it, resuming the session if its transcript is on disk, when none runs;
 /// one that will not start ends saying why.
-async fn begin(cfg: &ClaudeConfig, ts: &TurnStart, cwd: &Path, id: &str, proc: &mut Option<Proc>, turn: &mut Option<Turn>, events: &mpsc::Sender<Event>) {
+#[allow(clippy::too_many_arguments)]
+async fn begin(cfg: &ClaudeConfig, ts: &TurnStart, cwd: &Path, id: &str, proc: &mut Option<Proc>, turn: &mut Option<Turn>, events: &mpsc::Sender<Event>, lease: Lease) {
     let message = message(ts);
-    // its agent asks another model or effort now (`agent.json`'s `claude`):
+    if let Err(e) = write_connections_file(&cfg.config_dir, &ts.agent, cfg.run_as) {
+        crate::ev!("claude.connections_failed", { "agent": ts.agent.fragment, "turn": ts.turn, "error": e.to_string() });
+        let _ = remove_connections_file(&cfg.config_dir, &ts.agent.fragment);
+        if let Some(p) = proc.take() {
+            stop(p).await;
+        }
+        let _ = events.send(Event::End { turn: ts.turn.clone(), outcome: Outcome::Error(format!("could not refresh connections catalog: {e}")) }).await;
+        return;
+    }
+    // its agent asks another model or effort now (`agent.json`'s `claude`),
+    // or its credential env vars changed (e.g. default account switched):
     // the process it idles in stops between turns, and this turn resumes
     // the session on the new ones
     let flags = flags(cfg, &ts.agent);
-    if let Some(p) = proc.take_if(|p| p.flags != flags) {
+    let env_vars = credential_env_vars(&ts.agent);
+    if let Some(p) = proc.take_if(|p| p.flags != flags || p.env_vars != env_vars) {
         crate::ev!("claude.flags_changed", { "turn": ts.turn, "from": p.flags, "to": flags });
         stop(p).await;
     }
@@ -1171,7 +1381,7 @@ async fn begin(cfg: &ClaudeConfig, ts: &TurnStart, cwd: &Path, id: &str, proc: &
         }
         Err(e) => crate::ev!("claude.write", { "turn": ts.turn, "error": e.to_string() }),
     }
-    *turn = Some(Turn { id: ts.turn.clone(), agent: ts.agent.clone(), message: (!started).then_some(message), retried: false, part: 1, draft: String::new(), drafted_at: None, draft_due: false, calls: HashMap::new(), said: None, asked: Vec::new(), stopping: false });
+    *turn = Some(Turn { id: ts.turn.clone(), agent: ts.agent.clone(), message: (!started).then_some(message), retried: false, part: 1, draft: String::new(), drafted_at: None, draft_due: false, calls: HashMap::new(), said: None, asked: Vec::new(), stopping: false, _lease: lease });
 }
 
 /// What an agent's sessions start with: its own model (`agent.json`'s
@@ -1184,6 +1394,10 @@ fn flags(cfg: &ClaudeConfig, agent: &Agent) -> ClaudeSettings {
 /// Starts the session's `claude`: resuming it, or naming it new.
 fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) -> Result<Proc, String> {
     prepare(cwd, agent, cfg.run_as).map_err(|e| format!("{}: {e}", cwd.display()))?;
+    let conn_path = write_connections_file(&cfg.config_dir, agent, cfg.run_as).map_err(|e| {
+        let _ = remove_connections_file(&cfg.config_dir, &agent.fragment);
+        format!("{}: {e}", cfg.config_dir.display())
+    })?;
     let mut c = as_person(cfg, &cfg.bin);
     c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
     c.args(["--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio"]);
@@ -1198,13 +1412,14 @@ fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) 
     c.current_dir(cwd);
     // its terminal's `fragment` acts as the agent, for its owner, as a
     // Hermes agent's does (its profile's environment)
-    c.env("FRAGMENT_AS_AGENT", &agent.fragment).env("FRAGMENT_FOR", &agent.owner);
+    c.env("FRAGMENT_AS_AGENT", &agent.fragment)
+        .env("FRAGMENT_FOR", &agent.owner)
+        .env("FRAGMENT_CONNECTIONS_FILE", &conn_path);
     // the agent's connections, as every runtime's tools get them: a
     // placeholder its computer's egress swaps (never a model's key)
-    for cred in &agent.credentials {
-        for e in cred.env.iter().filter(|e| !withheld(e)) {
-            c.env(e, &cred.placeholder);
-        }
+    let env_vars = credential_env_vars(agent);
+    for (e, placeholder) in &env_vars {
+        c.env(e, placeholder);
     }
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = c.spawn().map_err(|e| match e.kind() {
@@ -1243,7 +1458,7 @@ fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) 
         }
     });
     crate::ev!("claude.start", { "agent": agent.fragment, "session": id, "resume": resume });
-    Ok(Proc { child, stdin, lines, stderr, resumed: resume, started: false, flags })
+    Ok(Proc { child, stdin, lines, stderr, resumed: resume, started: false, flags, env_vars })
 }
 
 async fn write(stdin: &mut ChildStdin, v: &Value) -> std::io::Result<()> {
@@ -1581,6 +1796,27 @@ mod tests {
         assert!(std::fs::read_to_string(cwd.join("AGENTS.md")).expect("again").contains("You are Rowan the Builder"));
         assert_eq!(std::fs::read_to_string(cwd.join("CLAUDE.md")).expect("its own"), "My own notes.\n", "never written over");
         assert!(NOT_INSTALLED.contains("claude auth login") && NOT_INSTALLED.contains("Install it"), "says what to do");
+        assert!(!cwd.join(".fragment-connections.json").exists(), "cwd stays free of connection catalogs");
+        let cfg_dir = dir.join("claude");
+        let conn = write_connections_file(&cfg_dir, &a, None).expect("connections file");
+        assert_eq!(conn, connections_file(&cfg_dir, &a.fragment));
+        assert!(conn.is_file());
+        // A symlink planted at the connections directory must be refused without writing through it.
+        let decoy = dir.join("decoy");
+        std::fs::create_dir_all(&decoy).expect("decoy dir");
+        let bad_cfg = dir.join("claude-symlink");
+        std::fs::create_dir_all(&bad_cfg).expect("bad cfg");
+        std::os::unix::fs::symlink(&decoy, bad_cfg.join(crate::runtime::CLAUDE_CONNECTIONS_DIR)).expect("symlink");
+        assert!(write_connections_file(&bad_cfg, &a, None).is_err(), "symlinked catalog dir is refused");
+        assert!(!decoy.join(format!("{}.json", a.fragment)).exists(), "symlink target untouched");
+        // remove_connections_file removes a real catalog file, ignores NotFound,
+        // and never follows a symlinked catalog directory.
+        std::fs::write(decoy.join(format!("{}.json", a.fragment)), "keep").expect("decoy file");
+        assert!(remove_connections_file(&bad_cfg, &a.fragment).is_err(), "symlinked dir refused on remove");
+        assert!(decoy.join(format!("{}.json", a.fragment)).is_file(), "decoy file untouched");
+        remove_connections_file(&cfg_dir, &a.fragment).expect("removed real catalog");
+        assert!(!conn.exists(), "catalog file removed");
+        remove_connections_file(&cfg_dir, &a.fragment).expect("removing missing catalog is Ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1627,7 +1863,7 @@ mod tests {
     #[test]
     fn its_words_stream_as_the_draft() {
         let agent = Agent { fragment: "juniper--k3x9".into(), identity: "npub1j".into(), name: "juniper".into(), owner: "npub1paul".into(), credentials: vec![], key: None, runtime: Some("claude".into()), claude: Default::default() };
-        let mut t = Turn { id: "t".into(), agent, message: None, retried: false, part: 1, draft: "stale".into(), drafted_at: None, draft_due: false, calls: HashMap::new(), said: None, asked: Vec::new(), stopping: false };
+        let mut t = Turn { id: "t".into(), agent, message: None, retried: false, part: 1, draft: "stale".into(), drafted_at: None, draft_due: false, calls: HashMap::new(), said: None, asked: Vec::new(), stopping: false, _lease: Lease::take(&Arc::new(AtomicUsize::new(0))) };
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let text = |s: &str| json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": s } });
@@ -1690,6 +1926,8 @@ mod tests {
             continues: None,
             age: None,
             disk: None,
+            room: None,
+            place: None,
         };
         assert_eq!(message(&ts), "[Recent channel messages]\nthe turn before was cut\n\n[New message]\n[Replying to your previous message: \"earlier\"]\n[paul] hi\n[paul sent a file: 'a.png' (image/png). It is on your computer at: /tmp/m/a.png]");
         // A message's lines after its first are indented, so none of them

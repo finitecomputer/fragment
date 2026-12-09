@@ -53,7 +53,8 @@ use fragment_proto::{ErrorCode, IdentityKind};
 use serde_json::{json, Value};
 use worker::*;
 
-use crate::config::Config;
+use crate::computer::calls::OwnKeys;
+use crate::config::{Config, Connecting};
 use crate::error::{CellError, CellResult};
 use crate::fragment::json_response;
 use crate::keys::PipesAccount;
@@ -71,12 +72,22 @@ pub async fn workos_user(env: &Env, cfg: &Config, who: &str) -> CellResult<Optio
 /// (registry/connection_signin.rs `fence_connection`): providers whole,
 /// and single accounts of several, by identifier. Pipes' word is not
 /// taken for them until a connect of theirs is known to import again.
-async fn fenced_at(env: &Env, cfg: &Config, user: &str) -> CellResult<crate::registry::calls::FencedProviders> {
+async fn fenced_at(env: &Env, cfg: &impl Connecting, user: &str) -> CellResult<crate::registry::calls::FencedProviders> {
     let issuer = crate::keys::workos(env, cfg).await?.issuer();
     crate::ask_registry(env, &crate::registry::calls::ConnectionFences { issuer, subject: user.into() }).await
 }
 
-/// Each connection's state for a person (as Pipes says, with no token,
+/// A person's listed accounts at each connection provider together with
+/// their owner-chosen nicknames and per-provider defaults (from Registry).
+#[derive(Default)]
+pub struct ListedAccounts {
+    pub accounts: BTreeMap<String, Vec<PipesAccount>>,
+    pub nicknames: BTreeMap<(String, String), String>,
+    pub defaults: BTreeMap<String, String>,
+}
+
+/// Each connection's state for `person` (as Pipes says, or their Vault
+/// where the deployment keeps tokens there: `custody`; with no token,
 /// save one their disconnect fences: not connected, Pipes not asked),
 /// whose WorkOS user `user` finds (`workos_user`, or the one their computer
 /// keeps), asked only when the catalog has a connection: connected while
@@ -86,16 +97,17 @@ async fn fenced_at(env: &Env, cfg: &Config, user: &str) -> CellResult<crate::reg
 /// them, and an account a disconnect fences is not theirs.
 /// `accounts`, when asked for, gets each one's accounts as Pipes describes
 /// them (`keys::PipesAccount`: id, label and the scopes each was granted;
-/// several oldest first), from the same answers. (One function, not a
-/// second beside it: each is instantiated once per caller's future, and
-/// the cell's Wasm has a budget.)
+/// several oldest first) plus owner-chosen nicknames and defaults, from the
+/// same answers. (One function, not a second beside it: each is
+/// instantiated once per caller's future, and the cell's Wasm has a budget.)
 pub async fn connection_states(
     env: &Env,
-    cfg: &Config,
+    cfg: &impl Connecting,
+    person: &str,
     user: impl std::future::Future<Output = CellResult<Option<String>>>,
-    mut accounts: Option<&mut BTreeMap<String, Vec<PipesAccount>>>,
+    mut accounts: Option<&mut ListedAccounts>,
 ) -> CellResult<BTreeMap<String, ProviderState>> {
-    let connections: Vec<&fragment_core::catalog::Provider> = cfg.providers.providers().iter().filter(|p| p.kind == Kind::Connection).collect();
+    let connections: Vec<&fragment_core::catalog::Provider> = cfg.catalog().providers().iter().filter(|p| p.kind == Kind::Connection).collect();
     let mut states = BTreeMap::new();
     if connections.is_empty() {
         return Ok(states);
@@ -107,9 +119,17 @@ pub async fn connection_states(
         None => Default::default(),
     };
     let plural = match &user {
-        Some(u) if connections.iter().any(|p| p.several()) => Some(crate::keys::pipes_accounts(env, api, u).await?),
+        Some(u) if connections.iter().any(|p| p.several()) => Some(crate::custody::accounts(env, cfg, api, crate::custody::Whose { person, user: u }).await?),
         _ => None,
     };
+    if let Some(out) = accounts.as_deref_mut() {
+        for n in &fenced.nicknames {
+            out.nicknames.insert((n.provider.clone(), n.account.clone()), n.nickname.clone());
+        }
+        for d in &fenced.defaults {
+            out.defaults.insert(d.provider.clone(), d.account.clone());
+        }
+    }
     // at most `catalog::PROVIDERS_MAX` providers, one question each
     for p in connections {
         let provider = p.name.as_str();
@@ -126,29 +146,38 @@ pub async fn connection_states(
                 accounts::fenced(theirs, whole, &here)
             }
             (Some(_), _) if whole => vec![],
-            (Some(u), _) => Some(crate::keys::pipes_state(env, api, provider, u).await?).filter(|a| a.state != ProviderState::NotConnected).into_iter().collect(),
+            (Some(u), _) => Some(crate::custody::state(env, cfg, api, provider, crate::custody::Whose { person, user: u }).await?).filter(|a| a.state != ProviderState::NotConnected).into_iter().collect(),
         };
         states.insert(provider.to_string(), accounts::state_of(&held));
-        if let Some(accounts) = accounts.as_deref_mut() {
-            accounts.insert(provider.to_string(), held);
+        if let Some(out) = accounts.as_deref_mut() {
+            out.accounts.insert(provider.to_string(), held);
         }
     }
     Ok(states)
 }
 
 /// What a person's computer holds of their accounts (`connection_states`'
-/// `accounts`) to choose one for a swap: each of a connection's that takes
-/// several, in order (computer.rs `connection_token`).
-pub fn held_of(cfg: &Config, listed: &BTreeMap<String, Vec<PipesAccount>>) -> BTreeMap<String, Vec<Held>> {
-    listed.iter().filter(|(p, _)| cfg.providers.get(p).is_some_and(|p| p.several())).map(|(p, l)| (p.clone(), accounts::held(l))).gathered()
+/// `accounts`) to choose one for a swap and describe each to its guest:
+/// each of a connection's that takes several, in order (computer/object.rs `connection_token`).
+pub fn held_of(cfg: &impl Connecting, listed: &ListedAccounts) -> BTreeMap<String, Vec<Held>> {
+    listed
+        .accounts
+        .iter()
+        .filter_map(|(p, l)| {
+            let row = cfg.catalog().get(p).filter(|r| r.several())?;
+            let nicks: Vec<(&str, &str)> = listed.nicknames.iter().filter(|((prov, _), _)| prov == p).map(|((_, aid), n)| (aid.as_str(), n.as_str())).collect();
+            let def = listed.defaults.get(p).map(String::as_str);
+            Some((p.clone(), accounts::held_with(l, &nicks, def, row.connection_oauth.as_ref())))
+        })
+        .gathered()
 }
 
 /// `provider`'s accounts of the person signed in as `who`, as their list
 /// names them (`connection_states`), those they disconnected marked.
 async fn accounts_of(env: &Env, cfg: &Config, who: &str, provider: &str) -> CellResult<Vec<PipesAccount>> {
-    let mut listed = BTreeMap::new();
-    connection_states(env, cfg, workos_user(env, cfg, who), Some(&mut listed)).await?;
-    Ok(listed.remove(provider).unwrap_or_default())
+    let mut listed = ListedAccounts::default();
+    connection_states(env, cfg, who, workos_user(env, cfg, who), Some(&mut listed)).await?;
+    Ok(listed.accounts.remove(provider).unwrap_or_default())
 }
 
 /// What a disconnect of one of a person's several accounts takes away.
@@ -206,70 +235,75 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
     let computer = fragment_core::computer::default_computer_of(who);
     match (method.clone(), rest) {
         (Method::Get, []) => {
-            let mut listed = BTreeMap::new();
-            let states = connection_states(env, cfg, workos_user(env, cfg, who), Some(&mut listed)).await?;
+            let mut listed = ListedAccounts::default();
+            let states = connection_states(env, cfg, who, workos_user(env, cfg, who), Some(&mut listed)).await?;
             // the person's computer keeps them, for its guest's next read; one
             // not made yet has nothing to tell
-            let told = json!({ "connections": states, "accounts": held_of(cfg, &listed) });
-            /// `computer/own-keys`' answer: the own keys it kept before the
-            /// move (M16) and could not hand to their Vault, still owed.
-            #[derive(serde::Deserialize)]
-            struct OwnKeys {
-                providers: Vec<String>,
-            }
+            let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
             // their own keys are their Vault's, read once the computer has
-            // handed over any it kept, so one handed meanwhile by another
-            // touch is read too (Codex, #1345); with the hand-over gone, the
-            // two may be asked at once
-            let mut own: Vec<String> = match crate::routed::ask_object::<OwnKeys>(env, "COMPUTER", &computer, "computer/own-keys", &told).await {
-                Ok(keys) => keys.providers,
+            // handed over any it kept (its answer: those it still owes), so
+            // one handed meanwhile by another touch is read too (Codex,
+            // #1345); with the hand-over gone, the two may be asked at once
+            let mut own: Vec<String> = match crate::computer::call(env, &computer, &told).await {
+                Ok(owed) => owed.providers,
                 Err(e) if e.code == ErrorCode::NotFound => vec![],
                 Err(e) => return Err(e),
             };
+            let states = told.connections.unwrap_or_default();
             own.extend(crate::vault::names(env, who, &[]).await?.1);
             let providers = cfg
                 .providers
                 .providers()
                 .iter()
-                .map(|p| (p, listed.get(&p.name).map(Vec::as_slice).unwrap_or_default()))
-                .map(|(p, held)| (p, held, accounts::default_of(held)))
-                .map(|(p, held, account)| ProviderView {
-                    provider: p.name.clone(),
-                    name: p.title(),
-                    kind: p.kind,
-                    state: match p.kind {
-                        Kind::Connection => states.get(&p.name).copied().unwrap_or(ProviderState::NotConnected),
-                        Kind::Operator => ProviderState::Offered,
-                        Kind::Own if own.contains(&p.name) => ProviderState::Set,
-                        Kind::Own => ProviderState::NotSet,
-                    },
-                    hosts: p.hosts.clone(),
-                    env: p.env.clone(),
-                    price: p.price.map(|pr| ProviderPrice { micros: pr.micros, per: pr.per }),
-                    sign_in: p.oauth.as_ref().map(|o| ProviderSignIn { manage: o.manage.clone() }),
-                    models: p.models.as_ref().map(|m| m.offer.iter().map(|o| ProviderModel { id: o.id.clone(), name: o.name.clone() }).collect()),
-                    // the default account's, of several
-                    account: account.and_then(|a| a.label.clone()),
-                    granted: account.and_then(|a| a.scopes.clone()),
-                    missing: account.and_then(|a| missing(p.connection_oauth.as_ref(), a)),
-                    access: account.and_then(|a| access(p.connection_oauth.as_ref(), a)),
-                    accesses: p.connection_oauth.as_ref().map(|o| o.access.offered()),
-                    note: p.note.clone(),
-                    scope_names: (!p.scope_names.is_empty()).then(|| p.scope_names.clone()),
-                    accounts: p.several().then(|| {
-                        held.iter()
-                            .filter_map(|a| {
-                                let (granted, missing, access) = match a.fenced {
-                                    true => (None, None, None),
-                                    false => (a.scopes.clone(), missing(p.connection_oauth.as_ref(), a), access(p.connection_oauth.as_ref(), a)),
-                                };
-                                Some(ConnectionAccount { id: a.id.clone()?, account: a.label.clone(), state: a.state, granted, missing, access, disconnecting: a.fenced })
-                            })
-                            .collect()
-                    }),
-                    accounts_max: p.several().then(|| p.accounts_max()),
-                    // as the ledger charges its calls (none for another kind)
-                    charged: cfg.book.key_charge(&p.name).map(|(micros, per)| ProviderPrice { micros, per }),
+                .map(|p| (p, listed.accounts.get(&p.name).map(Vec::as_slice).unwrap_or_default()))
+                .map(|(p, held)| {
+                    let chosen_def = listed.defaults.get(&p.name).map(String::as_str);
+                    (p, held, accounts::default_of_with(held, chosen_def))
+                })
+                .map(|(p, held, account)| {
+                    let def_id = account.and_then(|a| a.id.as_deref());
+                    ProviderView {
+                        provider: p.name.clone(),
+                        name: p.title(),
+                        kind: p.kind,
+                        state: match p.kind {
+                            Kind::Connection => states.get(&p.name).copied().unwrap_or(ProviderState::NotConnected),
+                            Kind::Operator => ProviderState::Offered,
+                            Kind::Own if own.contains(&p.name) => ProviderState::Set,
+                            Kind::Own => ProviderState::NotSet,
+                        },
+                        hosts: p.hosts.clone(),
+                        env: p.env.clone(),
+                        price: p.price.map(|pr| ProviderPrice { micros: pr.micros, per: pr.per }),
+                        sign_in: p.oauth.as_ref().map(|o| ProviderSignIn { manage: o.manage.clone() }),
+                        models: p.models.as_ref().map(|m| m.offer.iter().map(|o| ProviderModel { id: o.id.clone(), name: o.name.clone() }).collect()),
+                        // the default account's, of several
+                        account: account.and_then(|a| a.label.clone()),
+                        granted: account.and_then(|a| a.scopes.clone()),
+                        missing: account.and_then(|a| missing(p.connection_oauth.as_ref(), a)),
+                        access: account.and_then(|a| access(p.connection_oauth.as_ref(), a)),
+                        accesses: p.connection_oauth.as_ref().map(|o| o.access.offered()),
+                        install: p.connection_oauth.as_ref().and_then(fragment_core::connection_signin::install_url),
+                        note: p.note.clone(),
+                        scope_names: (!p.scope_names.is_empty()).then(|| p.scope_names.clone()),
+                        accounts: p.several().then(|| {
+                            held.iter()
+                                .filter_map(|a| {
+                                    let id = a.id.clone()?;
+                                    let (granted, missing, access) = match a.fenced {
+                                        true => (None, None, None),
+                                        false => (a.scopes.clone(), missing(p.connection_oauth.as_ref(), a), access(p.connection_oauth.as_ref(), a)),
+                                    };
+                                    let nickname = (!a.fenced).then(|| listed.nicknames.get(&(p.name.clone(), id.clone())).cloned()).flatten();
+                                    let default = !a.fenced && def_id == Some(id.as_str());
+                                    Some(ConnectionAccount { id, account: a.label.clone(), nickname, default, state: a.state, granted, missing, access, disconnecting: a.fenced })
+                                })
+                                .collect()
+                        }),
+                        accounts_max: p.several().then(|| p.accounts_max()),
+                        // as the ledger charges its calls (none for another kind)
+                        charged: cfg.book.key_charge(&p.name).map(|(micros, per)| ProviderPrice { micros, per }),
+                    }
                 })
                 .collect();
             json_response(&Providers { providers })
@@ -299,7 +333,10 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             let (intent, access) = Intent::asked(&asked).map_err(CellError::invalid)?;
             // an access its row offers: read only is none where the provider
             // has no read-only scope (the account's own permissions are the limit)
-            let grant = o.access.of(access).ok_or_else(|| CellError::invalid(format!("{provider} offers read and write alone: its provider has no read-only access, so what your agents may do is what the account you sign in as may (connect it with {{\"access\": \"write\"}})")))?;
+            let grant = o.access.of(access).ok_or_else(|| match access {
+                ConnectionAccess::Read => CellError::invalid(format!("{provider} offers read and write alone: its provider has no read-only access, so what your agents may do is what the account you sign in as may (connect it with {{\"access\": \"write\"}})")),
+                ConnectionAccess::Write => CellError::invalid(format!("{provider} is read only (connect it with {{\"access\": \"read\"}})")),
+            })?;
             if intent != Intent::Connect {
                 if !p.several() {
                     return Err(CellError::invalid(format!("{provider} connects one account here: connect it with no body")));
@@ -364,12 +401,46 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             // each step may be asked again: a token Pipes no longer gives
             // revokes nothing, and an account it no longer holds is deleted
             let revoked = match (&user, &going) {
-                (Some(u), Some(Going::Held(..)) | None) => disconnect(env, cfg, provider, p.connection_oauth.as_ref(), u, id.as_deref()).await?,
+                (Some(u), Some(Going::Held(..)) | None) => disconnect(env, cfg, provider, p.connection_oauth.as_ref(), crate::custody::Whose { person: who, user: u }, id.as_deref()).await?,
                 _ => false,
             };
-            let states = disconnected_told(env, cfg, &computer, provider, user).await?;
+            let states = disconnected_told(env, cfg, who, &computer, provider, user).await?;
             let state = states.get(*provider).copied().unwrap_or(ProviderState::NotConnected);
             json_response(&json!({ "provider": provider, "account": id, "state": state, "revoked": revoked }))
+        }
+        (Method::Put, [provider, "accounts", account]) => {
+            let p = provider_of(provider)?;
+            if p.kind != Kind::Connection || !p.several() {
+                return Err(CellError::invalid(format!("{provider} is no connection here that takes several accounts")));
+            }
+            if !accounts::valid_account_id(account) {
+                return Err(CellError::invalid("an account is its id, as GET /api/connections lists it"));
+            }
+            let asked: Value = serde_json::from_slice(body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            let pref = accounts::PrefAsk::parse(&asked).map_err(CellError::invalid)?;
+            let user = workos_user(env, cfg, who).await?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no {provider} account {account:?} of yours")))?;
+            let theirs = accounts_of(env, cfg, who, provider).await?;
+            if !theirs.iter().any(|a| !a.fenced && a.id.as_deref() == Some(*account)) {
+                return Err(CellError::new(ErrorCode::NotFound, format!("no {provider} account {account:?} of yours: GET /api/connections lists them")));
+            }
+            let issuer = crate::keys::workos(env, cfg).await?.issuer();
+            let nickname = match pref.nickname {
+                Some(Some(nick)) => crate::registry::calls::NicknameOp::Set(nick),
+                Some(None) => crate::registry::calls::NicknameOp::Clear,
+                None => crate::registry::calls::NicknameOp::Keep,
+            };
+            let set = crate::registry::calls::SetConnectionAccountPref {
+                issuer,
+                subject: user.clone(),
+                provider: (*provider).to_string(),
+                account: (*account).to_string(),
+                nickname,
+                default: pref.default,
+            };
+            crate::ask_registry(env, &set).await?;
+            // tell the person's computer immediately so guests learn of the new nickname/default
+            let _ = disconnected_told(env, cfg, who, &computer, provider, Some(user)).await;
+            json_response(&json!({ "provider": provider, "account": account, "ok": true }))
         }
         (Method::Put | Method::Delete, [provider, "key"]) => {
             // one offered here; the Vault checks it is an own key's, and the key
@@ -408,28 +479,33 @@ fn access(o: Option<&ConnectionOAuth>, account: &PipesAccount) -> Option<Connect
 /// write where the row names it alone.
 fn missing(o: Option<&ConnectionOAuth>, account: &PipesAccount) -> Option<Vec<String>> {
     let (o, granted) = o.zip(account.scopes.as_deref())?;
-    let grant = access(Some(o), account).and_then(|a| o.access.of(a)).unwrap_or(&o.access.write);
+    let grant = access(Some(o), account).and_then(|a| o.access.of(a)).or(o.access.write.as_ref()).or(o.access.read.as_ref())?;
     Some(fragment_core::connection_signin::missing(&grant.scopes, granted))
 }
 
 /// Where the provider sends the person's browser back.
-pub(crate) fn callback_url(cfg: &Config, provider: &str) -> String {
+pub(crate) fn callback_url(cfg: &impl Connecting, provider: &str) -> String {
     format!("{}/api/connections/{provider}/callback", cfg.platform())
 }
 
-/// `user`'s connection to `provider` taken away (of several, the account
+/// `whose` connection to `provider` taken away (of several, the account
 /// `account` names): its grant revoked at the provider first, while Pipes
 /// still holds a token for it (`o.revoke`; a failure there is logged and
 /// the account goes anyway: the person asked for their agents to lose it),
-/// then its account deleted at Pipes, which ends every swap of it. Answers
+/// then its account deleted at Pipes, which ends every swap of it; held in
+/// their Vault, the Vault does both (vault/held.rs `held_end`). Answers
 /// whether the provider confirmed the revoke.
-async fn disconnect(env: &Env, cfg: &Config, provider: &str, o: Option<&ConnectionOAuth>, user: &str, account: Option<&str>) -> CellResult<bool> {
+async fn disconnect(env: &Env, cfg: &Config, provider: &str, o: Option<&ConnectionOAuth>, whose: crate::custody::Whose<'_>, account: Option<&str>) -> CellResult<bool> {
+    if crate::custody::in_vaults(cfg)? {
+        return crate::vault::held::end(env, whose.person, provider, account).await;
+    }
+    let user = whose.user;
     let api = &cfg.workos()?.api;
     let revoked = match o.and_then(|o| o.revoke.as_deref()) {
         Some(revoke) => match revoke_grant(env, cfg, api, provider, user, account, revoke).await {
             Ok(r) => r,
             Err(e) => {
-                console_error!("{}", json!({ "connection-disconnect": provider, "not-revoked": e.message }));
+                console_error!("{}", json!({ "connection-disconnect": provider, "not-revoked": e.code }));
                 false
             }
         },
@@ -437,6 +513,136 @@ async fn disconnect(env: &Env, cfg: &Config, provider: &str, o: Option<&Connecti
     };
     crate::keys::pipes_delete(env, api, provider, user, account).await?;
     Ok(revoked)
+}
+
+/// The wipe of `person`'s connections (wipe.rs, its `connections` step;
+/// FIN-588; `fragment_core::wipe_connections`): each account Pipes holds
+/// for their WorkOS user at each connection of the catalog, by its id, its
+/// grant revoked at its provider (where its row names `revoke`), that kept,
+/// and only then deleted at Pipes (`wipe_connections::end_account`). The
+/// registry is asked first, which fences every connection of theirs (none
+/// imports after, and none whose import's outcome is unknown is still
+/// held: 429 until then, and this call lists again), and again once Pipes
+/// listed their accounts, so only a list made while the wipe stood at
+/// this step is acted on (a call that stalled past the wipe's end never
+/// reaches the next person's accounts). A revoke that failed keeps its
+/// account, counted, and the step not done; past its tries it is given
+/// up. Each account begins before `deadline`, but the call's first,
+/// which begins however slowly Pipes listed (`end_account`'s `first`);
+/// one cut after its revoke resumes at its delete.
+pub(crate) async fn wipe(env: &Env, cfg: &Config, person: &str, deadline: i64) -> CellResult<fragment_core::wipe_connections::Wiped> {
+    use fragment_core::wipe_connections::{self as wiping, Ending, Failures, Kept};
+    let mut out = wiping::Wiped::default();
+    let connections: Vec<&fragment_core::catalog::Provider> = cfg.providers.providers().iter().filter(|p| p.kind == Kind::Connection).collect();
+    if connections.is_empty() {
+        return Ok(out);
+    }
+    // held in their Vault (FIN-883): what its wipe set aside (the ledger's
+    // step, before this one), each ended as one at Pipes is
+    let held = crate::custody::in_vaults(cfg)?;
+    let issuer = crate::keys::workos(env, cfg).await?.issuer();
+    let ask = crate::registry::calls::WipeConnections { identity: person.to_string(), issuer };
+    let subject = crate::ask_registry(env, &ask).await?.subject;
+    let user = match (subject, held) {
+        (Some(u), _) => u,
+        // Pipes keeps a WorkOS user's: none, nothing there
+        (None, false) => return Ok(out),
+        // a Vault keeps a person's, whoever they signed in as
+        (None, true) => String::new(),
+    };
+    let api = &cfg.workos()?.api;
+    let answer = match held {
+        true => {
+            let names: Vec<&str> = connections.iter().map(|p| p.name.as_str()).collect();
+            crate::routed::ask_object(env, "VAULT", person, "wipe/held/list", &names).await?
+        }
+        false => crate::keys::pipes_accounts(env, api, &user).await?,
+    };
+    let again = crate::ask_registry(env, &ask).await?;
+    if !held && again.subject.as_deref() != Some(user.as_str()) {
+        return Err(CellError::host(format!("the WorkOS user of {person} changed while their wipe listed their connections")));
+    }
+    let kept = |provider: &str, id: &str| -> CellResult<Kept> {
+        match again.failures.iter().find(|f| f.provider == provider && f.account == id) {
+            None => Ok(Kept::default()),
+            Some(f) => Ok(Kept { failures: Failures { tries: f.tries, first_ms: Some(f.first_ms) }, ended: wiping::Ended::of_code(f.ended).map_err(CellError::host)? }),
+        }
+    };
+    let mut vendor = WipeVendor { env, cfg, api, person, user: &user, held };
+    // bounded: at most `catalog::PROVIDERS_MAX` providers, `catalog::ACCOUNTS_MAX` accounts each
+    for p in connections {
+        let ids = wiping::listed(&answer, &p.name).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
+        let revokes = p.connection_oauth.as_ref().is_some_and(|o| o.revoke.is_some());
+        for id in ids {
+            let ending = wiping::end_account(&mut vendor, &p.name, &id, revokes, kept(&p.name, &id)?, deadline, out.none_yet()).await?;
+            match &ending {
+                // the vendor's words, never: its code alone is ours
+                Ending::Kept { tries, .. } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "not-revoked": true, "tries": tries })),
+                Ending::Deleted { given_up: Some(_) } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "given-up": true })),
+                Ending::Deleted { given_up: None } | Ending::Cut => {}
+            }
+            let cut = ending == Ending::Cut;
+            out.add(&p.name, &id, ending);
+            if cut {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A wipe's calls for one person's accounts (`wipe_connections::Vendor`):
+/// Pipes' vend and delete by the account's id alone (`held`: their Vault's,
+/// of what its wipe set aside, the vend its refresh token), the provider's
+/// revoke at its row's `revoke` (`keys::connection_revoke_answer`), and the
+/// registry's record of each (`calls::WipeRevokeNoted`).
+struct WipeVendor<'a> {
+    env: &'a Env,
+    cfg: &'a Config,
+    api: &'a str,
+    person: &'a str,
+    user: &'a str,
+    held: bool,
+}
+
+impl fragment_core::wipe_connections::Vendor for WipeVendor<'_> {
+    type Error = CellError;
+
+    fn now(&self) -> i64 {
+        crate::js::now_ms()
+    }
+
+    async fn vend(&mut self, provider: &str, id: &str) -> Result<(u16, Value), String> {
+        if self.held {
+            let answer: CellResult<Value> = crate::routed::ask_object(self.env, "VAULT", self.person, &format!("wipe/held/token/{provider}"), &id).await;
+            return answer.map(|a| (200, a)).map_err(|e| e.message);
+        }
+        crate::keys::pipes_token(self.env, self.api, provider, self.user, Some(id)).await.map_err(|e| e.message)
+    }
+
+    async fn revoke(&mut self, provider: &str, token: &str) -> Result<(u16, Value), String> {
+        let revoke = self.cfg.providers.get(provider).and_then(|p| p.connection_oauth.as_ref()).and_then(|o| o.revoke.as_deref()).ok_or_else(|| format!("{provider} names no revoke"))?;
+        reachable(self.cfg, revoke).map_err(|e| e.message)?;
+        crate::keys::connection_revoke_answer(self.env, provider, revoke, &fragment_core::connection_signin::revoke_form(token)).await.map_err(|e| e.message)
+    }
+
+    async fn delete(&mut self, provider: &str, id: &str) -> CellResult<()> {
+        if self.held {
+            let _: Value = crate::routed::ask_object(self.env, "VAULT", self.person, &format!("wipe/held/delete/{provider}"), &id).await?;
+            return Ok(());
+        }
+        crate::keys::pipes_delete(self.env, self.api, provider, self.user, Some(id)).await
+    }
+
+    async fn note(&mut self, provider: &str, id: &str, note: fragment_core::wipe_connections::Note) -> CellResult<u32> {
+        use fragment_core::wipe_connections::{Ended, Note};
+        let ended = match note {
+            Note::Failed => None,
+            Note::Ended(e) => Some(Ended::code(Some(e))),
+        };
+        let ask = crate::registry::calls::WipeRevokeNoted { identity: self.person.to_string(), provider: provider.to_string(), account: id.to_string(), ended };
+        Ok(crate::ask_registry(self.env, &ask).await?.tries)
+    }
 }
 
 /// The grant behind `user`'s account at `provider` (of several, the one
@@ -460,14 +666,15 @@ async fn revoke_grant(env: &Env, cfg: &Config, api: &str, provider: &str, user: 
 /// not made yet has no guest. One not told is the disconnect's failure,
 /// which the person asks again (each step of it may be asked twice).
 /// Answers the states it told.
-async fn disconnected_told(env: &Env, cfg: &Config, computer: &str, provider: &str, user: Option<String>) -> CellResult<BTreeMap<String, ProviderState>> {
-    let mut listed = BTreeMap::new();
-    let states = connection_states(env, cfg, std::future::ready(Ok(user)), Some(&mut listed)).await?;
-    match crate::computer::ask(env, computer, "computer/own-keys", &json!({ "connections": states, "accounts": held_of(cfg, &listed) })).await {
-        Ok(_) => Ok(states),
-        Err(e) if e.code == ErrorCode::NotFound => Ok(states),
+async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str, provider: &str, user: Option<String>) -> CellResult<BTreeMap<String, ProviderState>> {
+    let mut listed = ListedAccounts::default();
+    let states = connection_states(env, cfg, person, std::future::ready(Ok(user)), Some(&mut listed)).await?;
+    let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
+    match crate::computer::tell(env, computer, &told).await {
+        Ok(_) => Ok(told.connections.unwrap_or_default()),
+        Err(e) if e.code == ErrorCode::NotFound => Ok(told.connections.unwrap_or_default()),
         Err(e) => {
-            console_error!("{}", json!({ "connection-disconnect": provider, "computer-not-told": e.message }));
+            console_error!("{}", json!({ "connection-disconnect": provider, "computer-not-told": e.code }));
             Err(CellError::new(e.code, format!("{provider} is disconnected, but your computer could not be told yet: disconnect again ({})", e.message)))
         }
     }
@@ -478,7 +685,7 @@ async fn disconnected_told(env: &Env, cfg: &Config, computer: &str, provider: &s
 /// failed.
 async fn own_changed(env: &Env, person: &str) {
     if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
-        console_error!("{{\"own-key\":\"changed\",\"told\":\"owner\",\"error\":{:?}}}", e.message);
+        console_error!("{}", json!({ "own-key": "changed", "told": "owner", "error": e.code }));
     }
 }
 
@@ -681,8 +888,9 @@ async fn finish(req: &Request, env: &Env, cfg: &Config, url: &Url, provider: &st
     let key = match own_signin::key_of(status, &answer) {
         Ok(k) => k,
         Err(own_signin::ExchangeError::Refused(..)) => return Ok(Err(Unfinished::CodeRefused)),
-        Err(own_signin::ExchangeError::Failed(why)) => {
-            console_error!("{}", json!({ "own-key-sign-in": provider, "no-key": why }));
+        Err(own_signin::ExchangeError::Failed(_)) => {
+            // the vendor's words, never (FIN-1108)
+            console_error!("{}", json!({ "own-key-sign-in": provider, "no-key": true }));
             return Ok(Err(Unfinished::NoKey));
         }
     };

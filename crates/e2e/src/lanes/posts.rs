@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use fragment_nip98::Keys;
-use fragment_proto::{limits, ErrorCode};
+use fragment_proto::{limits, ErrorCode, RESERVED_KEY};
 use serde_json::{json, Value};
 
 use super::app::ship;
@@ -177,6 +177,18 @@ pub fn posts(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         "a byte over it is 413, and appends nothing",
         r.status == 413 && r.code() == Some(ErrorCode::TooLarge) && records(api, &owner, &name, "chat").len() == 1,
+        &r,
+    );
+    // serde_json's own key (fragment_proto::RESERVED_KEY) in a body, as the
+    // least key of an object, so first once sorted: sent as text, after
+    // another key, as any client may (a `Value` sent here would be written
+    // with it first, which the cell's parser refuses on its own)
+    let text = format!(r#"{{"id":"reserved","body":{{"text":"hi","x":{{"b":1,"{RESERVED_KEY}":2}}}}}}"#);
+    let call = Call { method: "POST", url: format!("{}/api/f/{name}/channels/chat", api.base), body: Some(text.into_bytes()), content_type: Some("application/json"), keys: Some(&editor), ..Call::default() };
+    let r = api.call(call)?;
+    s.ok(
+        "a body naming serde_json's own key is 400, and appends nothing",
+        r.status == 400 && r.code() == Some(ErrorCode::InvalidRequest) && records(api, &owner, &name, "chat").len() == 1,
         &r,
     );
 
@@ -805,13 +817,17 @@ fn newest(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
 
     // live deleted (no code: no channel keeps anything), then deployed again
     // as it was: keeping starts from its next record (Codex on this read)
-    if !s.hosted() {
+    let deleted_live = "with live deleted and deployed again, what was kept before is gone: keeping starts from the next record";
+    if !s.hosted() && !s.store_levers() {
+        // the contract deletes no branch: only the fake's lever does
+        s.skip_lever(deleted_live, "a branch deleted");
+    } else if !s.hosted() {
         s.undeploy(&c);
         let gone = s.eventually(Duration::from_secs(30), || read(&viewer, "wall").is_ok_and(|r| r.status == 404));
         s.deploy(&c);
         let back = s.eventually(Duration::from_secs(30), || read(&viewer, "wall").is_ok_and(|r| r.status == 200));
         let r = read(&viewer, "wall")?;
-        s.ok("with live deleted and deployed again, what was kept before is gone: keeping starts from the next record", gone && back && said(&r).is_empty(), &r);
+        s.ok(deleted_live, gone && back && said(&r).is_empty(), &r);
     }
     Ok(())
 }

@@ -117,7 +117,7 @@ async fn checkout(env: &Env, cfg: &Config, by: By, buy: Buy) -> CellResult<Check
     if let (Err(e), Some(attempt)) = (&made, &plan.hold) {
         if let Err(again) = ask_registry(env, &TrialRelease { person: plan.person.clone(), attempt: attempt.clone() }).await {
             // its place is held until the Checkout's own expiry, as before
-            console_error!("{}", json!({ "trial_release": attempt, "after": e.message, "failed": again.message }));
+            console_error!("{}", json!({ "trial_release": attempt, "after": e.code, "failed": again.code }));
         }
     }
     made
