@@ -71,6 +71,7 @@ person's fragment so labelled.
 | `POST /api/test/people` | `{after?}` → `{people: [{identity, email}], next}`, 100 a page |
 | `POST /api/test/ledger` | `{identity, op, …}` |
 | `POST /api/test/keys` | `{fragment, op, plaintext \| sealed}` |
+| `POST /api/test/vault` | `{person, op}` → `{changed}` (`as-before-lives` leaves every grant of their Vault's naming no life, as a release before lives were kept set them; `bind` binds them, as the registry's sweep asks it to) |
 | `POST /api/test/list` | `{identity, op}` |
 | `POST /api/test/fragment` | `{fragment, op, …}` |
 | `POST /api/test/computer` | `{computer, op, times?, on?, ms?, freeze?, offsetMs?, generation?, agent?, row?, provider?, key?, total?, free?, data?, save?, head?, epoch?, step?}` (`fpac` reads a disk's row, its last fallback and its move's state; `fpac-head {head}`, asleep, makes `head` its newest; `fpac-objects {epoch}` lists what that life put in the bucket; `fpac-status` reads its running daemon's count, which `kill` reads too, just before its signal; `fpac-saves`, on a computer made on a disk and never started, makes it one with saves, as one made before its deployment put computers on disks; `fpac-move-fail {step}` fails its next move onto a disk at `copy`, `flush`, `mismatch`, `check` or `cut`; `stored {ms?, on?}` reads its count of what it keeps; `ms` puts its last count that much earlier and, as `on: true`, has its alarm count and send at once; `on: false` counts here instead, keeping the row owed; its answer's `written` is what its disk's writes were charged up to (`epoch`, `bytes`, `objects`) and their rows owed; `clock {ms?}`, a local fleet's alone (403 on a branch, whose computers bill real time), moves the computer's clock on `ms` as that much time passing would, and reads `{now, offset, alarm}` on it: everything the computer decides by reads its clock (its lifecycle, its alarm, its saves' and counts' times, the levers' waits, its container host's bounds), so a test drives a deadline rather than wait it out; `saves` reads its `now` and `alarm` too) |
@@ -781,17 +782,18 @@ a visitor there. The yes is kept per person and fragment (their newest
 is deleted.
 
 A fragment's site and frame sessions, their redemptions and its yeses are
-its life's alone (`fragment_core::site_signin`). Any create of its name
-forgets them before the new life is written, and the registry counts the
-name's lives: a sign-in as a member, or after an invite's yes, is minted
-only for the life that knew the person, and a delete forgets only its own
-life's rows, never a newer one's. A name made again knows no one an
-earlier life knew until they sign in again, or say yes again: the yes
-page names the life it asked about, and a yes to it once the name was
+its life's alone (`fragment_core::site_signin`): each names the life it
+is for by its npub, the fragment's word, and acts for that life only. A
+sign-in as a member, or after an invite's yes, is minted for the life
+that knew the person; a remembered yes signs them in only to the life it
+was given to; a delete forgets its own life's rows, never a newer one's,
+and a create forgets the name's earlier ones. A name made again knows no
+one an earlier life knew until they sign in again, or say yes again: the
+yes page names the life it asked about, and a yes to it once the name was
 made again is refused (409), as is one naming none (400: a page from
-before pages named it); a site or frame request whose session the
-registry answered in another life of the name is nobody's there. The
-iPhone app's yes names no life yet (docs/technical-debt-ledger.md).
+before pages named a life's npub); a site or frame request whose session
+names another life of the name is nobody's there. The iPhone app's yes
+names no life yet (docs/technical-debt-ledger.md).
 
 ### Opening a fragment by its URL (docs/cloudflare-v1.md, R4)
 
@@ -1025,7 +1027,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `GET /api/search?q=` | any signer | → `SearchAnswer` (docs/wire, `search.find`; Search). `q` once, at most `SEARCH_QUERY_MAX_BYTES` and `SEARCH_QUERY_WORDS_MAX` words (400). Not for `for` |
 | `POST /api/search` | any signer, `for` too | `Across {q, in, limit?, mode?, fields?, after?, before?}` → `FoundAcross {results, fragments, semantic}`: one question asked of several fragments' indexes (Search across fragments) |
 | `GET /api/access` | a person | Sharing, "Who has access to what" |
-| `DELETE /api/f/{name}` | the owner (never an agent) | → `{ok, deleted}` once it is gone: 404 to everyone, out of its owner's list, its name free. Its members' lists, app database and blobs go after, by its alarm (`fragment_core::ended`: retried, a part refused or failing ten tries held and tried daily). An agent fragment's agent leaves its computer and is named by it no more. Its code.storage repo is deleted by the same alarm, retried and held as the rest, when it is named by the life's own key (Names). A repo named by its owner (a fragment made before that naming) stays: a rolled-back release names repos so, and its create of the name would find one whose delete was still to come. Those wait for a sweep once no rollback can reach such a release (FIN-540). A life made again under the name, even before that delete, has a fresh repo of its own and is untouched by the old one's cleanup. Nothing reaches copies outside the platform: what an agent's computer synced, or exports people downloaded |
+| `DELETE /api/f/{name}` | the owner (never an agent) | → `{ok, deleted}` once it is gone: 404 to everyone, out of its owner's list, its name free. Its members' lists, app database and blobs go after, by its alarm (`fragment_core::ended`: retried, a part refused or failing ten tries held and tried daily). An agent fragment's agent leaves its computer and is named by it no more. Its code.storage repo is deleted by the same alarm, retried and held as the rest, whether it is named by the life's own key (Names) or by its owner (a fragment made before that naming). An owner-named repo a delete left before deletes took them waits for a sweep (FIN-540). A life made again under the name, even before that delete, has a fresh repo of its own and is untouched by the old one's cleanup. Nothing reaches copies outside the platform: what an agent's computer synced, or exports people downloaded |
 | `GET /api/f/{name}/status` | viewer | → `FragmentStatus` (docs/wire, `fragments.status`), as the caller's role sees it: the share link's and the inbox's tokens only for those who hold them |
 | `GET /api/f/{name}/manifest` | viewer | → `fragment.json` at main; none 404 |
 | `GET /api/f/{name}/members` | viewer | → `MemberList` (docs/wire, `members.list`); to the owner, and their agent for them, each person's `email` too, as the share sheet shows it (decision 48); on a connector bound as an agent's door, that agent's row says its `door` while it is open (An agent's doors) |
@@ -1064,8 +1066,8 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
 | `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first, each one whose channel the asker may read (Scheduled records) |
 | `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record, when?}` → `{schedule, replayed}`; optional `when` (`{fragment?, op, input?, field}`) guards each tick via a read-only query as the schedule's asker (bound to the target's life `npub`); a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
-| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused}` → `{schedule}`; a resume past the overdraft 402; one whose channel the asker may not read 404 |
-| `POST /api/f/{name}/schedules/{id}/fire` | editor | `{force?}` → `{fired, skipped, reason?, record?, schedule}`: triggers a scheduled record immediately between cron ticks; evaluates any `when` guard live as the schedule's asker (`force: true` bypasses `when.field` truthiness while still enforcing live access and role checks); past the overdraft 402 |
+| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused?, cron?, channel?, record?}` (at least one) → `{schedule}`; editing content validates `cron`/`channel`/`record` and records the editing caller's `asker`, its `when` guard kept as it is; a resume or edit past the overdraft 402; one whose channel the asker may not read 404 |
+| `POST /api/f/{name}/schedules/{id}/fire` | editor, and only the schedule's asker (in person or through their own agent) | `{force?}` → `{fired, skipped, reason?, record?, schedule}`: triggers a scheduled record immediately between cron ticks; evaluates any `when` guard live as the schedule's asker (`force: true` bypasses `when.field` truthiness while still enforcing live access and role checks); anyone else 403; past the overdraft 402 |
 | `DELETE /api/f/{name}/schedules/{id}` | editor | → `{ok, removed}`; none 404 |
 | `GET /api/f/{name}/database?table=&offset=` | the owner (never an agent) | its app's database, for an export (`__dump`, cell/platform.mjs). No `table`: `{schema: [{type, name, table, sql}], tables}`, the platform's own tables left out. A `table`: `{table, offset, rows, next}`, at most 1000 rows and about 4 MiB from `offset`, each a JSON object (a blob `{"$base64"}`); not in the schema 404. No app code: 404 `no_code` |
 | `POST /api/f/{name}/inbox` | the inbox token, or the secret its code's `inbox` names (Apps) | the token in `x-fragment-inbox-token` or `?t=`, or, when its code names an inbox, its secret in its header or its HMAC signature (and no token: 403 otherwise, saying why a signature is refused); JSON `{source?, payload}` (any other JSON, or text, is the payload), at most 64 KiB → `{ok, seq, runs}`, or its `answer` query's. Bad token 403; `INBOX_PENDING_MAX` pending 429 |
@@ -1367,6 +1369,8 @@ parent brain and its sources, or a person's brains and Session Archive.
   statistics are not in the answer.
 - The body is at most 16 KiB; the question is checked as a fragment's
   search checks it, before anything is embedded or asked.
+- Its waits, in `Server-Timing`: `auth`, embedding (`gate`, `key`, `embed`
+  when semantic), `fanout`, `frag_p50`, `frag_max`, and `total`.
 
 ## Apps
 
@@ -2466,7 +2470,8 @@ none. Its variables follow `prefers-color-scheme` through `light-dark()`
 `"dark"` on `<html>`): `--bg`, `--fg`, `--muted`, `--faint`, `--line`,
 `--line-strong`, `--surface`, `--soft`, `--accent`, `--on-accent`,
 `--success`, `--danger`, `--font`, `--font-display`, `--font-mono`,
-`--text-sm`, `--text-lg`, `--text-xl`, `--radius`. Their names hold across
+`--text-sm`, `--text-lg`, `--text-xl`, `--radius`, and `--main-max`
+(optional, defaulting to `40rem` on `:where(main)`). Their names hold across
 releases; their values and the base styles may change. Base styles use
 `:where()`, so a page's rules win. It imports its fonts from the
 fragment's own origin (`__fonts/fonts.css`): no page of the platform's
@@ -2723,7 +2728,7 @@ in place. Their pages are told when notices change (`watch`'s `changed`).
 
 | method & path | who | answer |
 | --- | --- | --- |
-| `GET /api/notices[?field=1][&inbox=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice]}`: their ledger's (out of credit, and with `inbox=1` a quiet 20% low-credit warning), their Vault's, their computer's (none while they have none), then the registry's (their seat, their invites, then the requests for access to their fragments), then the move's offers; `inbox=1` includes `quiet: true` notices so legacy clients without an inbox never show them in the top band |
+| `GET /api/notices[?field=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice]}`: their ledger's (out of credit, or a quiet warning at 20% of a seat's monthly credit), their Vault's, their computer's (none while they have none), then the registry's (their seat, their invites, then the requests for access to their fragments), then the move's offers. Its `quiet: true` notices are sent to every client, asked with `field=1` or not: one belongs in a notifications inbox alone (the shell's), never a banner, and a client with no inbox shows none of them (iOS) |
 | `POST /api/notices/read` | a person (an agent 403) | `MarkNoticesRead {ids}` (at most 100) → `{ok: true}`; records `read_at` in `PrincipalCell` and notifies open tabs |
 | `POST /api/notices/dismiss` | a person (an agent 403) | `DismissNotice {id}` → `{ok: true}`; records `dismissed_at` in `PrincipalCell` (hides `dismissible: true` notices) and notifies open tabs |
 

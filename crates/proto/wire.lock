@@ -19,6 +19,8 @@ bound ChannelRecord.asker default null
 bound ChannelRecord.at range i64
 bound ChannelRecord.author default null
 bound ChannelRecord.mandate default null
+bound ChannelRecord.schedule default null
+bound ChannelRecord.schedule range i64
 bound ChannelRecord.seq range i64
 bound Command.as default null
 bound Command.attempt range u32
@@ -208,7 +210,6 @@ bound migrations.copy.query.offset range u64
 bound migrations.part.path.n range u32
 bound schedules.fire.path.id range i64
 bound schedules.remove.path.id range i64
-bound schedules.set.path.id range i64
 branches LiveIn.subscribe oneOf
 branches LiveOut.result oneOf
 branches LiveOut.result.#1 status
@@ -252,6 +253,7 @@ field ChannelRecord.channel required string
 field ChannelRecord.kind required string
 field ChannelRecord.mandate optional string|null
 field ChannelRecord.principal required string
+field ChannelRecord.schedule optional integer|null
 field ChannelRecord.seq required integer
 field CodeStatus.error required string|null
 field CodeStatus.id required string|null
@@ -593,7 +595,6 @@ field ScheduleFired.skipped required boolean
 field ScheduleList.schedules required array<Schedule>
 field ScheduleRemoved.ok required boolean
 field ScheduleRemoved.removed required integer
-field ScheduleUpdated.schedule required Schedule
 field ScheduleWhen.field required string
 field ScheduleWhen.fragment optional string|null
 field ScheduleWhen.input optional any
@@ -622,7 +623,6 @@ field SetArchived.archived required boolean
 field SetDock.dock required boolean
 field SetMicrophone.microphone required boolean
 field SetPinned.pinned required boolean
-field SetSchedule.paused required boolean
 field Sharing.guests required integer
 field Sharing.invites optional integer|null
 field Sharing.members required integer
@@ -705,15 +705,12 @@ field migrations.secrets.path.old required string
 field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
 field notices.list.query.field optional string
-field notices.list.query.inbox optional string
 field schedules.add.path.name required string
 field schedules.fire.path.id required integer
 field schedules.fire.path.name required string
 field schedules.list.path.name required string
 field schedules.remove.path.id required integer
 field schedules.remove.path.name required string
-field schedules.set.path.id required integer
-field schedules.set.path.name required string
 field search.find.query.q required string
 field vault.answer.path.ask required string
 field vault.asked.path.ask required string
@@ -996,13 +993,6 @@ route schedules.remove accepts session
 route schedules.remove path schedules.remove.path
 route schedules.remove query schedules.remove.query
 route schedules.remove response ScheduleRemoved
-route schedules.set PUT /api/f/{name}/schedules/{id}
-route schedules.set accepts nip98
-route schedules.set accepts session
-route schedules.set path schedules.set.path
-route schedules.set query schedules.set.query
-route schedules.set request SetSchedule
-route schedules.set response ScheduleUpdated
 route search.find GET /api/search
 route search.find accepts nip98
 route search.find accepts session
@@ -1201,7 +1191,6 @@ type ScheduleAdded out object
 type ScheduleFired out object
 type ScheduleList out object
 type ScheduleRemoved out object
-type ScheduleUpdated out object
 type ScheduleWhen both object closed
 type SearchAnswer out object
 type Secret out object
@@ -1214,7 +1203,6 @@ type SetArchived in object
 type SetDock in object
 type SetMicrophone in object
 type SetPinned in object
-type SetSchedule in object closed
 type Sharing out object
 type Sizes in object
 type StageComplete in object
@@ -1314,8 +1302,6 @@ type schedules.list.path in object
 type schedules.list.query in object
 type schedules.remove.path in object
 type schedules.remove.query in object
-type schedules.set.path in object
-type schedules.set.query in object
 type search.find.path in object
 type search.find.query in object
 type vault.answer.path in object

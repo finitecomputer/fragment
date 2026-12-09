@@ -368,14 +368,20 @@ impl FragmentCell {
         json_response(&ScheduleAdded { schedule: row.view(), replayed: false })
     }
 
-    /// `PUT /api/f/<name>/schedules/<id>` `{paused}` (editor): paused, it
-    /// fires no more; resumed (a write, as an add is), from its next minute
-    /// after now, none it missed. Asked again, the same answer.
+    /// `PUT /api/f/<name>/schedules/<id>` `{paused?, cron?, channel?, record?}`
+    /// (editor): pause/resume and/or edit a schedule in place. Editing `cron`,
+    /// `channel`, or `record` validates the full schedule (as `add_schedule`
+    /// does) and records the editing caller's `asker` so no editor can fire a
+    /// modified record under another member's identity.
     pub(crate) async fn set_schedule(&self, caller: &Caller, id: &str, body: SetSchedule) -> CellResult<Response> {
         let role = self.require(caller, false, Role::Editor)?;
         let by = self.caller_id(caller)?.to_string();
         let id = schedule_id(id)?;
-        if !body.paused {
+        let editing_content = body.cron.is_some() || body.channel.is_some() || body.record.is_some();
+        if !editing_content && body.paused.is_none() {
+            return Err(CellError::invalid("name at least one field to change: paused, cron, channel, or record"));
+        }
+        if editing_content || body.paused == Some(false) {
             self.writable().await?;
         }
         let row = self.schedule_row(id)?;
@@ -384,20 +390,68 @@ impl FragmentCell {
         if !self.schedule_shown(role, &row.channel)? {
             return Err(CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")));
         }
-        if row.next_at.is_none() == body.paused {
+        if let Some(expected) = &body.if_record {
+            if &row.record() != expected {
+                return Err(CellError::new(ErrorCode::Conflict, format!("schedule #{id} changed meanwhile; read it again and retry")));
+            }
+        }
+        let target_paused = body.paused.unwrap_or(row.next_at.is_none());
+        if !editing_content && row.next_at.is_none() == target_paused {
             return json_response(&ScheduleUpdated { schedule: row.view() });
         }
         let now = js::now_ms();
-        let next = match body.paused {
-            true => None,
-            false => Some(row.cron().next_fire(now, now).ok_or_else(|| CellError::invalid("this schedule never fires again"))?),
+        let row = if editing_content {
+            let asker = caller.signed.as_ref().and_then(|s| s.acting_for.clone()).unwrap_or_else(|| by.clone());
+            // an edit leaves its `when` guard as it is: its columns are not
+            // written, and the guard is asked as whoever asks for it next
+            let merged = AddSchedule {
+                cron: body.cron.unwrap_or_else(|| row.cron.clone()),
+                channel: body.channel.unwrap_or_else(|| row.channel.clone()),
+                record: body.record.unwrap_or_else(|| row.record()),
+                when: None,
+            };
+            let checked = schedule::check(&merged)?;
+            let builtin = BUILTIN_CHANNELS.contains(&checked.channel.as_str());
+            let decl = if builtin { None } else { self.declared_channel(&checked.channel)? };
+            schedule::admit_channel(&checked.channel, decl.as_ref(), builtin, role)?;
+            let cron_changed = checked.expr != row.cron;
+            let next = match target_paused {
+                true => None,
+                false if row.next_at.is_none() || cron_changed => {
+                    Some(checked.cron.next_fire(now, now).ok_or_else(|| CellError::invalid("this schedule never fires again"))?)
+                }
+                false => row.next_at,
+            };
+            let next_at = next.map_or(SqlStorageValue::Null, SqlStorageValue::Integer);
+            let rows: Vec<Row> = self.typed(
+                &format!("UPDATE record_schedules SET cron = ?, channel = ?, body = ?, next_at = ?, asker = ? WHERE id = ? RETURNING {COLUMNS}"),
+                vec![
+                    checked.expr.as_str().into(),
+                    checked.channel.as_str().into(),
+                    checked.body.as_str().into(),
+                    next_at,
+                    asker.as_str().into(),
+                    SqlStorageValue::Integer(id),
+                ],
+            )?;
+            let row = rows.into_iter().next().ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")))?;
+            assert_eq!(row.next_at.is_none(), target_paused, "schedule #{id}'s pause was written");
+            let summary = format!("schedule #{id} ({}) on {}, edited by {}", row.cron, row.channel, npub::display(&by));
+            self.event("schedule.edited", &summary, json!({ "schedule": id, "cron": row.cron, "channel": row.channel, "by": npub::display(&by) }));
+            row
+        } else {
+            let next = match target_paused {
+                true => None,
+                false => Some(row.cron().next_fire(now, now).ok_or_else(|| CellError::invalid("this schedule never fires again"))?),
+            };
+            let next_at = next.map_or(SqlStorageValue::Null, SqlStorageValue::Integer);
+            let rows: Vec<Row> = self.typed(&format!("UPDATE record_schedules SET next_at = ? WHERE id = ? RETURNING {COLUMNS}"), vec![next_at, SqlStorageValue::Integer(id)])?;
+            let row = rows.into_iter().next().ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")))?;
+            assert_eq!(row.next_at.is_none(), target_paused, "schedule #{id}'s pause was written");
+            let kind = if target_paused { "schedule.paused" } else { "schedule.resumed" };
+            self.event(kind, &format!("schedule #{id} by {}", npub::display(&by)), json!({ "schedule": id, "by": npub::display(&by) }));
+            row
         };
-        let next_at = next.map_or(SqlStorageValue::Null, SqlStorageValue::Integer);
-        let rows: Vec<Row> = self.typed(&format!("UPDATE record_schedules SET next_at = ? WHERE id = ? RETURNING {COLUMNS}"), vec![next_at, SqlStorageValue::Integer(id)])?;
-        let row = rows.into_iter().next().ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")))?;
-        assert_eq!(row.next_at.is_none(), body.paused, "schedule #{id}'s pause was written");
-        let kind = if body.paused { "schedule.paused" } else { "schedule.resumed" };
-        self.event(kind, &format!("schedule #{id} by {}", npub::display(&by)), json!({ "schedule": id, "by": npub::display(&by) }));
         self.schedule().await?;
         json_response(&ScheduleUpdated { schedule: row.view() })
     }
@@ -518,8 +572,18 @@ impl FragmentCell {
             return Ok(());
         }
         let life = self.life()?;
-        for r in &due {
-            let at = r.next_at.expect("a due schedule names its minute");
+        for snapshot in &due {
+            let at = snapshot.next_at.expect("a due schedule names its minute");
+            // Re-read immediately before admission/append so an edit, pause, or
+            // removal that landed while an earlier row awaited `append_own` is
+            // never overwritten with stale instructions or channel.
+            let fresh: Vec<Row> = self.typed(
+                &format!("SELECT {COLUMNS} FROM record_schedules WHERE id = ? AND next_at = ?"),
+                vec![SqlStorageValue::Integer(snapshot.id), SqlStorageValue::Integer(at)],
+            )?;
+            let Some(r) = fresh.into_iter().next() else {
+                continue;
+            };
             let builtin = BUILTIN_CHANNELS.contains(&r.channel.as_str());
             let decl = if builtin { None } else { self.declared_channel(&r.channel)? };
             let record = r.record();
@@ -584,7 +648,7 @@ impl FragmentCell {
                     false
                 }
             };
-            self.record_moves_on(r, now, fired)?;
+            self.record_moves_on(&r, now, fired)?;
         }
         Ok(())
     }

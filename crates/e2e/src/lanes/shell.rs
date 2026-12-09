@@ -1400,8 +1400,8 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let settings = shell(api, &session, "GET", &format!("/api/f/{}/file?path=agent.json", own_named(api, &session, &first_label)?), None, &[])?;
     s.ok(
-        "the shell's first agent names the cheap tier (DeepSeek V4.1 Flash), and no colour: its colour is its identity's",
-        settings.status == 200 && settings.body["tier"] == "cheap" && settings.body.get("color").is_none(),
+        "the shell's first agent names no route, so it runs the deployment's default (FIN-1185: no code names one), and no colour: its colour is its identity's",
+        settings.status == 200 && settings.body.get("tier").is_none() && settings.body.get("color").is_none(),
         &settings,
     );
     // ready is ready: its computer awake, and the agent following its chat
@@ -1713,7 +1713,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     vault_dock_ui(s, api, &mut b, &page, &session, &chat, &shots)?;
     reasoning_ui(s, api, &mut b, &page, &session, &shots)?;
     home_ui(s, api, &mut b, &page, &me, &shots)?;
-    one_route_ui(s, api, &mut b, &session)?;
+    one_route_ui(s, api, &mut b, &session, &shots)?;
     models_ui(s, api, &mut b, &page, &session, &chat, &shots)?;
     left_and_back_ui(s, api, &mut b, &page, &session, &chat)?;
     computer_ui(s, api, &mut b, &page, &session, &chat, &shots)?;
@@ -2768,15 +2768,16 @@ fn faces_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person,
     b.eval(page, &format!("(document.querySelector({screen_pane})?.closest('.pane')?.querySelector('button[aria-label=Close]')?.click(), true)"))?;
     b.until(page, &format!("!document.querySelector({screen_pane})"), wait);
     // its page (its chat's ⋯, Its profile): its new name, and no old one
-    // anywhere on it (its job says the new one); the model it runs, its
-    // tier's (agent.json's `cheap`), by its id as their computer's view
-    // names it
+    // anywhere on it (its job says the new one); the model it runs, the
+    // default route's (its agent.json names none), by its id as their
+    // computer's view lists it
     b.click(page, "#chat-options")?;
     let profile = menu_item(b, page, "Its profile")?;
     let mut seen = Value::Null;
     // its own origin's frame (a screen's names it in its address too)
     let its_page = api.site_origin(&agent);
-    let cheap = r.body["computers"][0]["models"]["cheap"].as_str().unwrap_or("").to_string();
+    let models = &r.body["computers"][0]["models"];
+    let cheap = models["choices"].as_array().into_iter().flatten().find(|c| c["name"] == models["default"]).and_then(|c| c["id"].as_str()).unwrap_or("").to_string();
     let named = profile
         && s.eventually(wait, || {
             seen = b.eval_in_frame(page, &its_page, "({ name: document.getElementById('name')?.textContent ?? null, title: document.title, model: document.getElementById('tier')?.textContent ?? null, soul: document.getElementById('soul')?.textContent ?? '', text: document.body.innerText })").unwrap_or(Value::Null);
@@ -2787,7 +2788,7 @@ fn faces_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person,
     let said_frank = soul.split(|c: char| !c.is_alphanumeric()).any(|w| w == "Frank");
     let _ = b.screenshot(page, &shots.join("agent-page-renamed.png"));
     s.ok(
-        "its page shows its new name, and none of the names it had (its job, which named it, says the new one), and the model it runs by its id (its tier's, as their computer's view names it), never a tier's name",
+        "its page shows its new name, and none of the names it had (its job, which named it, says the new one), and the model it runs by its id (the default route's, as their computer's view lists it), never a route's name",
         named && seen["title"] == "Frankie" && !text.contains(me.first_title) && soul.trim() == job_of("Frankie").trim() && !said_frank && !cheap.is_empty() && cheap != "cheap" && !text.contains("cheap model"),
         json!({ "was": me.first_title, "seen": seen, "cheap": cheap }),
     );
@@ -5768,14 +5769,14 @@ fn notice_late_ui(s: &mut Suite, b: &mut Browser, page: &Page, chat: &str) -> Re
     Ok(())
 }
 
-/// The shell at Settings, its computers' view with the tiers' labels named
-/// in `drop` taken away from its first document: a deployment that labels
-/// fewer routes than the node's two.
+/// The shell at Settings, its computers' view with the labels of the routes
+/// named in `drop` taken away from its first document: a deployment that
+/// labels fewer routes than the node's three.
 fn open_with_fewer_labels(b: &mut Browser, api: &Api, drop: &[&str]) -> Result<Page> {
     let script = format!(
         "(() => {{ if (window !== window.top) return true; const real = window.fetch.bind(window); const drop = {}; \
          window.fetch = async (url, o) => {{ const r = await real(url, o); if (url !== '/api/computers' || o?.method !== 'GET' || !r.ok) return r; \
-           const v = await r.clone().json(); for (const c of v.computers ?? []) for (const t of drop) if (c.models?.routes?.[t]) delete c.models.routes[t].label; \
+           const v = await r.clone().json(); for (const c of v.computers ?? []) for (const r of c.models?.choices ?? []) if (drop.includes(r.name)) delete r.label; \
            return new Response(JSON.stringify(v), {{ status: r.status, headers: {{ 'content-type': 'application/json' }} }}); }}; return true; }})()",
         serde_json::to_string(drop).expect("names")
     );
@@ -5784,11 +5785,17 @@ fn open_with_fewer_labels(b: &mut Browser, api: &Api, drop: &[&str]) -> Result<P
     Ok(page)
 }
 
-/// Alex's review of #586 (P2): with a single labelled route and no provider
-/// connected, an agent on the other tier still has a choice, its own tier
-/// or the route, so Settings offers it; one on the labelled route's own
-/// tier has none, and no pick is shown; none labelled, none, as before.
-fn one_route_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str) -> Result<()> {
+/// Every route the deployment lists (FIN-1185): with no provider
+/// connected, an agent naming none is shown on the default route, every
+/// labelled route offered in the config's order by its label and its
+/// model's id; a third route, picked, is its agent.json's `tier`, its page
+/// naming that route's model; a name the deployment no longer lists is
+/// shown as picked, saying the default it runs on. Then Alex's review of
+/// #586 (P2): with a single labelled route, an agent on another route
+/// still has a choice, its own route or the labelled one, so Settings
+/// offers it; one on the labelled route has none, and no pick is shown;
+/// none labelled, none, as before.
+fn one_route_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     let ready = "document.querySelector('[data-model-for]')?.dataset.read === '1'";
     let lead_of = "document.querySelector('[data-model-for]')?.dataset.modelFor ?? ''";
@@ -5797,57 +5804,128 @@ fn one_route_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str) -> Res
         b.until(page, &format!("!document.querySelector('[data-model-for={lead:?}]') || document.querySelector('[data-model-for={lead:?}]').dataset.read === '1'"), wait);
         b.eval(page, &format!("(() => {{ const p = document.querySelector('[data-model-for={lead:?}]'); if (!p) return null; if (p.closest('.agent-model-label').hidden) return 'hidden'; return {{ value: p.value, options: [...p.options].map((o) => [o.value, o.textContent]) }}; }})()"))
     };
-    let probe = open_with_fewer_labels(b, api, &["medium"])?;
+    let probe = open_with_fewer_labels(b, api, &[])?;
     b.until(&probe, ready, wait);
     let lead = b.eval(&probe, lead_of)?.as_str().unwrap_or("").to_string();
     let file = format!("/api/f/{lead}/file?path=agent.json");
     let agent_json = || shell(api, session, "GET", &file, None, &[]).map(|r| r.body).unwrap_or(Value::Null);
-    let write_tier = |tier: &str| shell(api, session, "POST", &format!("/api/f/{lead}/files"), Some(&json!({ "message": "the e2e's tier", "files": [{ "path": "agent.json", "text": format!("{:#}\n", json!({ "tier": tier })) }] })), &[]).map(|r| r.status);
+    let write_json = |v: &Value| shell(api, session, "POST", &format!("/api/f/{lead}/files"), Some(&json!({ "message": "the e2e's route", "files": [{ "path": "agent.json", "text": format!("{v:#}\n") }] })), &[]).map(|r| r.status);
+    let write_tier = |tier: &str| write_json(&json!({ "tier": tier }));
     let view = shell(api, session, "GET", "/api/computers", None, &[])?.body["computers"][0]["models"].clone();
-    let (cheap, medium) = (view["cheap"].as_str().unwrap_or("").to_string(), view["medium"].as_str().unwrap_or("").to_string());
+    let id_of = |name: &str| view["choices"].as_array().into_iter().flatten().find(|r| r["name"] == name).and_then(|r| r["id"].as_str()).unwrap_or("").to_string();
+    let (cheap, medium, third) = (id_of("cheap"), id_of("medium"), id_of(crate::THIRD_ROUTE));
     let pick = |b: &mut Browser, page: &Page, value: &str| -> Result<bool> {
         b.eval(page, &format!("(() => {{ const p = document.querySelector('[data-model-for={lead:?}]'); p.value = {value:?}; p.dispatchEvent(new Event('change')); return true; }})()"))?;
         Ok(b.until(page, &format!("document.querySelector('[data-model-for={lead:?}]')?.dataset.saved === {value:?}"), wait))
     };
-    // only the cheap tier labelled: an agent on it has no choice
+    // its pick as a person sees it, in its Edit dialog: wide and on a phone, light and dark
+    let shoot = |b: &mut Browser, page: &Page, name: &str| -> Result<()> {
+        b.eval(page, &format!("(document.querySelector('[data-edit-agent={lead:?}]').click(), true)"))?;
+        anyhow::ensure!(b.until(page, "!!document.getElementById('edit-agent')?.open", wait), "{lead}'s Edit opened");
+        for (width, theme) in [(1280, "light"), (1280, "dark"), (390, "light"), (390, "dark")] {
+            b.viewport(page, width, if width > 390 { 800 } else { 844 }, width == 390)?;
+            b.color_scheme(page, theme)?;
+            b.eval(page, &format!("(document.querySelector('[data-model-for={lead:?}]').scrollIntoView({{ block: 'center' }}), true)"))?;
+            let _ = b.screenshot(page, &shots.join(format!("routes-{name}-{width}-{theme}.png")));
+        }
+        b.eval(page, "(document.getElementById('edit-agent')?.close(), true)")?;
+        b.viewport(page, 1280, 800, false)?;
+        Ok(())
+    };
+    let every = json!([
+        ["route:cheap", format!("{} · {cheap}", crate::RECOMMENDED_LABEL)],
+        ["route:medium", format!("{} · {medium}", crate::STANDARD_LABEL)],
+        [format!("route:{}", crate::THIRD_ROUTE), format!("{} · {third}", crate::THIRD_LABEL)],
+    ]);
+    // an agent naming no route: on the default, every labelled route offered
+    // (a setting of its own beside it, which a pick keeps)
+    let wrote = write_json(&json!({ "kept": "this" }))?;
+    b.reload(&probe)?;
+    b.until(&probe, ready, wait);
+    let fresh = shown(b, &probe, &lead)?;
+    s.ok(
+        "an agent naming no route is shown on the deployment's default, every route it labels offered in its order, each by its label and its model's id",
+        wrote == 200 && !third.is_empty() && fresh == json!({ "value": "route:cheap", "options": every }),
+        json!({ "shown": fresh, "view": view }),
+    );
+    // a third route, picked: its name stored, its page naming its model
+    let took = pick(b, &probe, &format!("route:{}", crate::THIRD_ROUTE))?;
+    let stored = agent_json();
+    shoot(b, &probe, "third-picked")?;
+    let its_page = api.site_origin(&lead);
+    b.eval(&probe, &format!("([...document.querySelectorAll('.agent-setting[data-agent={lead:?}] button.row')].find((b) => b.textContent === 'Open')?.click(), true)"))?;
+    let named = s.eventually(wait, || b.eval_in_frame(&probe, &its_page, "document.getElementById('tier')?.textContent ?? null").ok() == Some(json!(third)));
+    s.ok(
+        "a third route picked in Settings is its agent.json's route, by its name, its other settings kept, and its page names that route's model by its id",
+        took && stored == json!({ "kept": "this", "tier": crate::THIRD_ROUTE }) && named,
+        json!({ "took": took, "stored": stored, "page": b.eval_in_frame(&probe, &its_page, "document.getElementById('tier')?.textContent ?? null").ok() }),
+    );
+    b.close(probe)?;
+    // a route no longer listed: shown as picked, saying the default it runs
+    // on; a tier that is no name at all (a list), shown as none, on the default
+    let probe = open_with_fewer_labels(b, api, &[])?;
+    let odd = write_json(&json!({ "tier": ["medium"] }))?;
+    b.reload(&probe)?;
+    b.until(&probe, ready, wait);
+    let listed_tier = shown(b, &probe, &lead)?;
+    s.ok(
+        "an agent whose tier is no route's name in form (a list) is shown on the default, as its computer runs it",
+        odd == 200 && listed_tier == json!({ "value": "route:cheap", "options": every }),
+        &listed_tier,
+    );
+    let gone = write_tier("retired")?;
+    b.reload(&probe)?;
+    b.until(&probe, ready, wait);
+    let retired = shown(b, &probe, &lead)?;
+    shoot(b, &probe, "retired")?;
+    let mut with_it = every.as_array().cloned().unwrap_or_default();
+    with_it.push(json!(["route:retired", format!("retired: no longer offered, runs on {} · {cheap}", crate::RECOMMENDED_LABEL)]));
+    s.ok(
+        "an agent naming a route the deployment no longer lists is shown on it, saying it runs on the default, every listed route offered",
+        gone == 200 && retired == json!({ "value": "route:retired", "options": with_it }),
+        &retired,
+    );
+    b.close(probe)?;
+    // only the cheap route labelled: an agent on it has no choice
+    let probe = open_with_fewer_labels(b, api, &["medium", crate::THIRD_ROUTE])?;
     let wrote = write_tier("cheap")?;
     b.reload(&probe)?;
     b.until(&probe, ready, wait);
     let on_it = shown(b, &probe, &lead)?;
-    // one on the medium tier may pick the labelled route, its own tier shown as it is
+    // one on the medium route may pick the labelled route, its own shown as it is
     let moved = write_tier("medium")?;
     b.reload(&probe)?;
     b.until(&probe, ready, wait);
     let off_it = shown(b, &probe, &lead)?;
     let took = pick(b, &probe, "route:cheap")? && agent_json()["tier"] == "cheap";
     s.ok(
-        "one labelled route, no provider: an agent on its tier has no choice and no pick; one on the other tier is offered the route and its own tier, and picks the route",
+        "one labelled route, no provider: an agent on it has no choice and no pick; one on another route is offered the labelled one and its own, and picks the labelled one",
         wrote == 200 && moved == 200
             && on_it == "hidden"
-            && off_it == json!({ "value": "route:medium", "options": [["route:cheap", format!("{} · {cheap}", crate::RECOMMENDED_LABEL)], ["route:medium", format!("Medium ({medium})")]] })
+            && off_it == json!({ "value": "route:medium", "options": [["route:cheap", format!("{} · {cheap}", crate::RECOMMENDED_LABEL)], ["route:medium", format!("medium ({medium})")]] })
             && took,
         json!({ "onIt": on_it, "offIt": off_it, "took": took }),
     );
     b.close(probe)?;
-    // only the medium tier labelled: an agent on the cheap tier may pick it
-    let probe = open_with_fewer_labels(b, api, &["cheap"])?;
+    // only the medium route labelled: an agent on the cheap route may pick it
+    let probe = open_with_fewer_labels(b, api, &["cheap", crate::THIRD_ROUTE])?;
     b.until(&probe, ready, wait);
     let offered = shown(b, &probe, &lead)?;
     let took = pick(b, &probe, "route:medium")? && agent_json()["tier"] == "medium";
     s.ok(
-        "only the other route labelled: an agent on the cheap tier is offered it and its own tier, and picks it",
-        offered == json!({ "value": "route:cheap", "options": [["route:medium", format!("{} · {medium}", crate::STANDARD_LABEL)], ["route:cheap", format!("Cheap ({cheap})")]] }) && took,
+        "only another route labelled: an agent on the cheap route is offered it and its own, and picks it",
+        offered == json!({ "value": "route:cheap", "options": [["route:medium", format!("{} · {medium}", crate::STANDARD_LABEL)], ["route:cheap", format!("cheap ({cheap})")]] }) && took,
         json!({ "offered": offered, "took": took }),
     );
     b.close(probe)?;
     // none labelled: no pick without a provider, as before
-    let probe = open_with_fewer_labels(b, api, &["cheap", "medium"])?;
+    let probe = open_with_fewer_labels(b, api, &["cheap", "medium", crate::THIRD_ROUTE])?;
     b.until(&probe, ready, wait);
     let none = shown(b, &probe, &lead)?;
     s.ok("no route labelled, no provider: no model pick, as before", none == "hidden", &none);
     b.close(probe)?;
     let back = write_tier("cheap")?;
-    anyhow::ensure!(back == 200, "the agent back on the cheap tier: {back}");
+    anyhow::ensure!(back == 200, "the agent back on the cheap route: {back}");
     Ok(())
 }
 
@@ -5914,7 +5992,7 @@ fn reasoning_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
     b.eval(page,"(() => {const real=window.fetch;window.fetch=async(u,o)=>{if(o?.method==='GET'&&/\\/file\\?path=agent\\.json$/.test(String(u))){window.fetch=real;return new Response(JSON.stringify({error:'not_found'}),{status:404,headers:{'content-type':'application/json'}});}return real(u,o);};return true;})()")?;
     let fresh = pick(b, &fast_model, "openrouter z-ai/glm-5.3")?;
     let made = agent_json();
-    s.ok("an explicit BYO model pick on a missing file creates Fast and Deep safely", fresh && made == json!({"tier":"cheap","model":{"provider":"openrouter","id":"z-ai/glm-5.3","deep":{"provider":"openrouter","id":"z-ai/glm-5.3","reasoning":"high"}}}), &made);
+    s.ok("an explicit BYO model pick on a missing file creates Fast and Deep safely", fresh && made == json!({"model":{"provider":"openrouter","id":"z-ai/glm-5.3","deep":{"provider":"openrouter","id":"z-ai/glm-5.3","reasoning":"high"}}}), &made);
     let route = pick(b, &fast_model, "route:cheap")?;
     s.ok("returning to a platform tier removes BYO modes and hides personal effort controls", route && agent_json().get("model").is_none() && b.eval(page,&format!("{fast}.hidden && {deep_model}.closest('.agent-model-label').hidden"))? == true, agent_json());
     anyhow::ensure!(write_json(&json!({"tier":"cheap"}))? == 200, "agent.json put back");
@@ -6215,19 +6293,20 @@ fn models_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let view = || shell(api, session, "GET", "/api/computers", None, &[]).map(|r| r.body["computers"][0].clone()).unwrap_or(Value::Null);
     let runs_on = |v: &Value| v["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == lead.as_str())).map(|a| a["modelProviders"].clone()).unwrap_or(Value::Null);
     let connected = view();
-    let cheap = connected["models"]["cheap"].as_str().unwrap_or("").to_string();
-    let medium = connected["models"]["medium"].as_str().unwrap_or("").to_string();
+    let choices = connected["models"]["choices"].as_array().cloned().unwrap_or_default();
+    let routes: Vec<(String, String, String)> = choices.iter().map(|r| (r["name"].as_str().unwrap_or("").into(), r["label"].as_str().unwrap_or("").into(), r["id"].as_str().unwrap_or("").into())).collect();
+    let cheap = routes.first().map(|r| r.2.clone()).unwrap_or_default();
     let vendor = b.eval(page, "document.getElementById('settings-page').innerText.includes('Workers AI') || [...document.querySelectorAll('[data-model-for] option')].some((o) => o.textContent.includes('Workers AI'))")?;
-    let labels = [crate::RECOMMENDED_LABEL, crate::STANDARD_LABEL];
+    let labels = [("cheap", crate::RECOMMENDED_LABEL), ("medium", crate::STANDARD_LABEL), (crate::THIRD_ROUTE, crate::THIRD_LABEL)];
     s.ok(
-        "then each agent offers the deployment's routes, each by its label and its model's id as their computer's view names it (the one it runs on now picked), then the provider's models, and no vendor: no Workers AI anywhere in settings; the view names each route and the providers whose models the agent may run",
+        "then each agent offers every route the deployment lists, in its order, each by its label and its model's id as their computer's view lists it (the one it runs on now picked), then the provider's models, and no vendor: no Workers AI anywhere in settings; the view lists each route and the providers whose models the agent may run",
         read && !lead.is_empty()
             && before["tier"] == "cheap"
-            && !cheap.is_empty() && cheap != "cheap"
-            && ["medium", "fallback", "vision"].iter().all(|n| connected["models"][n].as_str().is_some_and(|id| !id.is_empty()))
-            && connected["models"]["routes"]["cheap"]["label"] == labels[0] && connected["models"]["routes"]["medium"]["label"] == labels[1]
-            && options.first().is_some_and(|o| o[0] == "route:cheap" && o[1] == format!("{} · {cheap}", labels[0]).as_str())
-            && options.get(1).is_some_and(|o| o[0] == "route:medium" && o[1] == format!("{} · {medium}", labels[1]).as_str())
+            && connected["models"]["default"] == "cheap"
+            && routes.len() == labels.len()
+            && routes.iter().zip(labels).all(|((name, label, id), want)| (name.as_str(), label.as_str()) == want && !id.is_empty() && id != name)
+            && options.len() > routes.len()
+            && routes.iter().zip(&options).all(|((name, label, id), o)| o[0] == format!("route:{name}").as_str() && o[1] == format!("{label} · {id}").as_str())
             && options.iter().any(|o| o[0] == "openrouter anthropic/claude-sonnet-5.5" && o[1] == "Claude Sonnet 5.5")
             && vendor == false
             && runs_on(&connected) == json!([crate::SWAP_ROUTER]),
@@ -6296,7 +6375,7 @@ fn models_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let private = pick(b, "route:cheap")?;
     let on_private = agent_json();
     s.ok(
-        "picked, the other route is the agent's tier (medium), no model of its own; picked back, the first again",
+        "picked, the other route is the agent's route (medium), no model of its own; picked back, the first again",
         standard && on_standard["tier"] == "medium" && on_standard.get("model").is_none() && private && on_private["tier"] == "cheap",
         json!({ "standard": on_standard, "private": on_private }),
     );

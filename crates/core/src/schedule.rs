@@ -290,6 +290,26 @@ pub fn manual_fire_key(id: i64, now_ms: i64, nonce: u64) -> String {
     format!("schedule:{id}:manual:{now_ms}:{nonce:08x}")
 }
 
+/// The schedule id that a fire key names, a tick's (`schedule:<id>:<due>`,
+/// `fire_key`) or a manual fire's (`manual_fire_key`), or `None` for any
+/// other record key.
+pub fn id_of_fire_key(key: &str) -> Option<i64> {
+    let rest = key.strip_prefix("schedule:")?;
+    let (id, due) = rest.split_once(':')?;
+    let id = id.parse::<i64>().ok().filter(|n| *n > 0)?;
+    match due.strip_prefix("manual:") {
+        Some(manual) => {
+            let (at, nonce) = manual.split_once(':')?;
+            at.parse::<i64>().ok().filter(|n| *n >= 0)?;
+            (!nonce.is_empty() && nonce.len() <= 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit())).then_some(())?;
+        }
+        None => {
+            due.parse::<i64>().ok().filter(|n| *n > 0)?;
+        }
+    }
+    Some(id)
+}
+
 const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const DAY_SHORT: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 pub(crate) const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -498,6 +518,26 @@ mod tests {
         assert_eq!(fire_key(3, due), fire_key(3, due));
         assert_ne!(fire_key(3, due), fire_key(3, due + 60 * MINUTE));
         assert_ne!(fire_key(3, due), fire_key(4, due));
+        assert_eq!(id_of_fire_key(&fire_key(7, due)), Some(7));
+        assert_eq!(id_of_fire_key("post:abc:1"), None);
+        assert_eq!(id_of_fire_key("schedule:0:1"), None);
+        assert_eq!(id_of_fire_key("schedule:7:bad"), None);
+    }
+
+    /// Goal: a manual fire ("Garden now", `fragment schedule fire`) names its
+    /// schedule as a tick's fire does, so its agent is told which routine
+    /// it runs (`#<id>`) and can edit it in place. Invalid: a manual key
+    /// whose time or nonce is not one.
+    #[test]
+    fn a_manual_fire_names_its_schedule() {
+        assert_eq!(id_of_fire_key(&manual_fire_key(7, NOW, 0xabc)), Some(7));
+        assert_eq!(id_of_fire_key(&manual_fire_key(7, 0, u64::MAX)), Some(7));
+        assert_ne!(manual_fire_key(7, NOW, 1), fire_key(7, NOW / MINUTE * MINUTE));
+        assert_eq!(id_of_fire_key("schedule:7:manual"), None);
+        assert_eq!(id_of_fire_key("schedule:7:manual:x:00000abc"), None);
+        assert_eq!(id_of_fire_key("schedule:7:manual:1:"), None);
+        assert_eq!(id_of_fire_key("schedule:7:manual:1:nothex!!"), None);
+        assert_eq!(id_of_fire_key("schedule:0:manual:1:00000abc"), None);
     }
 
     #[test]
