@@ -31,23 +31,20 @@
 //! agent unassigned already is (`fragment_core::ended::agent_left`).
 //!
 //! **Its code.storage repo goes with it** (Paul, 2026-11-18: a delete is
-//! when the files are really gone), when the repo is named by the life's
-//! own key (`fragment_core::ended::repo_goes`; its `RepoOfLife` mark). Its
-//! end records the repo beside it (`ended_repos`), which the alarm deletes
-//! with the rest, retried as the rest are: the life is cleaned up only
-//! once its repo is gone too. A name made again before that delete gets a
+//! when the files are really gone). Its end records the repo beside it
+//! (`ended_repos`), which the alarm deletes with the rest, retried as the
+//! rest are: the life is cleaned up only once its repo is gone too. A name made again before that delete gets a
 //! fresh repo of its own (`fragment_core::codestorage::repo_name`), so
 //! the delete never reaches it. A blessed fragment's repo is made at its
 //! first file (`seed::Making::SeedsLater`): one whose life ended while
 //! code.storage made it is recorded by that seed (`end_repo_of_no_life`).
 //!
 //! A repo named by its owner (a life made before repos were named by its
-//! key) stays with a delete: an older release, rolled back to, names a
-//! repo so, and its create of the name would find one whose delete was
-//! still to come (FIN-538). Those wait for a sweep once no rollback can
-//! reach such a release (FIN-540; docs/technical-debt-ledger.md). Nor does
-//! a delete reach copies an agent's computer synced, or exports people
-//! downloaded.
+//! key, 2026-11-18) goes as one named by its life's key does: no release
+//! that names repos so can be rolled back to, so nothing makes that name
+//! again (FIN-538). One a delete left before this release waits for a sweep
+//! (FIN-540; docs/technical-debt-ledger.md). Nor does a delete reach copies
+//! an agent's computer synced, or exports people downloaded.
 //!
 //! **A SimpleX connector's door goes with it.** Its end records its door
 //! (`ended_doors`, Fragment step 13), which the alarm ends (cell/door.mjs
@@ -230,9 +227,9 @@ impl FragmentCell {
 
     /// `end_life`, its agent recorded to leave its computer and the
     /// registry's names (a delete's), or not (a wipe's, which empties
-    /// both), and its repo recorded when it goes (`rules::repo_goes`).
+    /// both), and its repo recorded.
     fn end(&self, by: End) -> CellResult<Ended> {
-        let [name, created_at, owner, npub, version, identity, computer, search, repo, of_life, door_template] = self.metas([
+        let [name, created_at, owner, npub, version, identity, computer, search, repo, door_template] = self.metas([
             MetaKey::Name,
             MetaKey::CreatedAt,
             MetaKey::Owner,
@@ -242,7 +239,6 @@ impl FragmentCell {
             MetaKey::Computer,
             MetaKey::Search,
             MetaKey::Repo,
-            MetaKey::RepoOfLife,
             MetaKey::DoorTemplate,
         ])?;
         let name = name.ok_or_else(|| missing(MetaKey::Name))?;
@@ -277,12 +273,10 @@ impl FragmentCell {
              ON CONFLICT (incarnation, principal) DO NOTHING",
             vec![SqlStorageValue::Integer(incarnation), SqlStorageValue::Integer(version), now],
         )?;
-        // its repo, deleted by the alarm: a wipe's always, a delete's when
-        // named by this life's key (an owner-named one stays: FIN-538); a
-        // life whose repo was not made (a blessed fragment's, made at its
-        // first file: `seed::Making::SeedsLater`) records none here,
-        // and its seed records one it makes after (`end_repo_of_no_life`)
-        let repo = repo.filter(|_| rules::repo_goes(by, of_life.is_some()));
+        // its repo, deleted by the alarm, however it is named; a life whose
+        // repo was not made (a blessed fragment's, made at its first file:
+        // `seed::Making::SeedsLater`) records none here, and its seed
+        // records one it makes after (`end_repo_of_no_life`)
         if let Some(repo) = &repo {
             assert!(!repo.is_empty(), "a made repo has a name");
             self.exec(
