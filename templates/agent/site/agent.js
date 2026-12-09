@@ -33,8 +33,9 @@ async function identity() {
 // runs it (its `agents` answer, docs/api.md, The shell): the model of a
 // provider its owner connected (`agent.json`'s `model: {provider, id}`)
 // while the computer gives it that provider's models (`modelProviders`),
-// else its tier's (`medium`, else the default `cheap`: `high` is off,
-// decision 23), as the deployment names it (`models`). Without that answer
+// else the route it picked (`tier`), as the deployment lists its routes
+// (`models.choices`), and the default route when it picked none the
+// deployment lists (docs/computers.md, "Each route"). Without that answer
 // (opened outside its owner's shell), or with the agent on no computer of
 // theirs, it names none: `agent.json` alone does not say what runs
 // (docs/computers.md, "An agent's own model").
@@ -42,7 +43,9 @@ function runs(settings, me, models) {
   if (!me) return "";
   const own = settings.model;
   if (own?.provider && own?.id && me.modelProviders?.includes(own.provider)) return `${own.id} (${own.provider})`;
-  return models?.[settings.tier === "medium" ? "medium" : "cheap"] ?? "";
+  const routes = models?.choices ?? [];
+  const named = (name) => routes.find((r) => r.name === name);
+  return (named(settings.tier) ?? named(models?.default))?.id ?? "";
 }
 
 async function main() {
@@ -118,7 +121,7 @@ async function main() {
   try {
     settings = JSON.parse((await text("agent.json")) || "{}");
   } catch {}
-  // anything but an object names the default tier, as its computer reads it
+  // anything but an object names the default route, as its computer reads it
   if (!settings || typeof settings !== "object") settings = {};
   model();
   const avatar = document.getElementById("avatar");

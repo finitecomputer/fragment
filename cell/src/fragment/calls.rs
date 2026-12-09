@@ -295,7 +295,8 @@ impl Call for AgentJoined {
 /// who signs in as it, verified (registry/invites.rs): `yes`, they accept
 /// it, and their `agents` come in with them (decision 64),
 /// at most `AGENTS_PER_OWNER_MAX`; no, they decline it. 404 when none
-/// waits. A yes answers the role they hold now; a no, none.
+/// waits. A yes answers the role they hold now, in the life the claim was
+/// made in (`Claimed`); a no, none.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct InviteAnswer {
     pub email: String,
@@ -304,9 +305,18 @@ pub(crate) struct InviteAnswer {
     pub yes: bool,
 }
 
+/// A yes's claim: the role it left its person with, and the life (its
+/// key, runs_on.rs `life_key`) it made them a member of, which their
+/// sign-in after it names (fragment_core::site_signin).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Claimed {
+    pub role: Role,
+    pub life: String,
+}
+
 impl Call for InviteAnswer {
     const PATH: &'static str = "/call/invite";
-    type Answer = Option<Role>;
+    type Answer = Option<Claimed>;
 }
 
 /// A wipe's end of a fragment its person `owner` owns (wipe.rs; ended.rs

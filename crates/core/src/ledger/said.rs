@@ -306,7 +306,7 @@ mod tests {
             let (_, fresh) = ledger_fresh_notices(Some(&told(kept)), &told(now), now_ms);
             let watermark = FreshSince { credit_at: None, spending_at: fresh.then_some(now_ms) };
             let ack = NoticeAck { id: read.id.clone(), read_at: Some(read_at), dismissed_at: None };
-            let list = finalize(&[told(now).as_bytes()], &[ack], true, "https://finite.chat", watermark).expect("the told list reads");
+            let list = finalize(&[told(now).as_bytes()], &[ack], "https://finite.chat", watermark).expect("the told list reads");
             list.list.notices.iter().find(|n| n.kind == "spending").expect("the warning is shown").read
         };
         let five = spending(5_100_000, Some(4_000)).expect("past $5");

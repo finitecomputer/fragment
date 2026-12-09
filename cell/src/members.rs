@@ -62,7 +62,7 @@ pub(crate) struct AskedOf {
 }
 
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::{AgentMade, InviteAnswer};
+use crate::fragment::calls::{AgentMade, Claimed, InviteAnswer};
 use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
 use crate::js;
 use crate::principal::calls::{Face, IndexChange, List};
@@ -1255,8 +1255,10 @@ impl FragmentCell {
     /// counts it no more. 404 when none waits (revoked, expired, or met
     /// already), and the registry forgets it. A full fragment keeps it.
     /// Their agents (`claim.agents`, the registry's) come in with them
-    /// (decision 64: `agents_join`), or the claim is refused whole.
-    pub(crate) async fn claim_invite(&self, claim: &InviteAnswer) -> CellResult<Role> {
+    /// (decision 64: `agents_join`), or the claim is refused whole. Answers
+    /// the role it left them with, and the life (its key) whose member it
+    /// made them, read in the turn that writes it.
+    pub(crate) async fn claim_invite(&self, claim: &InviteAnswer) -> CellResult<Claimed> {
         self.name()?;
         assert!(npub::is_identity(&claim.identity), "the registry names a person by their npub");
         self.drop_spent_invites().await?;
@@ -1281,6 +1283,7 @@ impl FragmentCell {
         // met, whatever it grants: the owner's list counts it no more
         self.sharing_changed()?;
         let now = if kept { current.expect("kept is a role held") } else { role };
+        let life = self.life_key()?;
         if !kept {
             self.exec(
                 "INSERT INTO members (principal, role, added_by, added_at, kind) VALUES (?, ?, ?, ?, 'person')
@@ -1298,7 +1301,7 @@ impl FragmentCell {
         }
         self.flush_index().await;
         self.flush_joined().await;
-        Ok(now)
+        Ok(Claimed { role: now, life })
     }
 
     /// How many of `ids` are no members here.

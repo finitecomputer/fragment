@@ -49,16 +49,16 @@ sudo systemctl restart fragment-box    # restart it
 journalctl -u fragment-box -n 100      # its recent log
 ```
 
-Stopping Fragment first saves every running agent's computer and puts
-it to sleep, a few seconds each. Its log says what became of each
-(`fragment-box stop: … saved (save N)`). When Fragment starts again, it
-wakes those computers from those saves (`fragment-box: woke … awake`).
-A stop waits 14 minutes at most for the saves. A computer that wasn't
-saved keeps running while Fragment is down, and its agent takes it back,
-as it was, when Fragment starts again. So does every running computer
-when Fragment crashes. The exception is a computer whose saves have
-failed for 30 minutes, the longest one runs unsaved: it stops then,
-whatever Fragment does, and starts again from its last save.
+Stopping or restarting Fragment leaves every agent's computer running,
+with whatever it hasn't saved yet. When Fragment starts again, each
+agent takes its computer back, as it was. So does every agent when
+Fragment crashes. While Fragment is down, agents can't reach their
+models or chats. The exception is a computer whose saves have failed
+for 30 minutes, the longest one runs unsaved: it stops then, whatever
+Fragment does, and starts again from its last save.
+
+Stopping the engine or the VM does stop the computers: see [After a
+Mac restarts](#after-a-mac-restarts).
 
 macrofiche, which keeps every app's source, is a service of its own:
 restarting Fragment leaves it running. Stop it only with Fragment
@@ -102,7 +102,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 | The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, otherwise over SSH from your office network on macOS 26 and later ([troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back)), or by a person at the Mac. Nobody needs to log in |
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
 | The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
-| Agents' computers | Those running when Fragment stopped start again by themselves, the rest when next used, each from its last save |
+| Agents' computers | Those at work or always on start again by themselves, the rest when next used, each from its last save |
 
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.
@@ -116,7 +116,6 @@ So stop Fragment and the VM first. Take a backup
 sudo systemctl stop fragment-box
 ```
 
-That saves and stops every running agent's computer, then Fragment.
 Wait for it to return, then, on the Mac:
 
 ```sh
@@ -129,10 +128,15 @@ FileVault off, use `sudo shutdown -r now` in place of `fdesetup
 authrestart`. Afterwards, check that
 `https://chat.example.net/` answers `200` from a tailnet device.
 
+Either way, the VM's stop ends the agents' computers. Each comes back
+from its last save. An agent's computer saves once its work ends and
+every 15 minutes while it works, so one that was at work loses what it
+did since its last save: about 15 minutes of work, a little more if a
+save was still under way. A backup holds those same saves. Reboot when
+agents are quiet, if you can.
+
 A restart without these steps, such as a power cut, a crash, or Restart
-in the Apple menu, ends the box as a power cut would. Each agent's
-computer then starts again from its last save, without what it did
-since.
+in the Apple menu, ends the box as a power cut would.
 
 If it doesn't come back, see
 [troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back).
@@ -527,7 +531,10 @@ github.com/finitecomputer/fragment-in-a-box. `activate` and `rollback` also
 write the release's agents' system image to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
-1. Take a backup.
+1. Take a backup. Then, if `/etc/systemd/system/fragment-box.service`
+   still has an `ExecStop=` line, from an earlier install, apply
+   [its fix](troubleshoot.md#each-stop-of-fragment-ends-failed-with-usage-fragment-box-run)
+   now, before anything stops Fragment for this upgrade.
 2. In the box, download both files into `~/fragment-box/`, as
    [install.md Step 6](install.md#step-6-fragment) does, then check, unpack
    and make the release current:
@@ -554,8 +561,9 @@ write the release's agents' system image to
    link names the one in use. Then `sudo systemctl start macrofiche
    fragment-box-backup.timer`.
 4. If the engine changed, replace its programs and keep its settings.
-   Stop Fragment (`sudo systemctl stop fragment-box`), which saves and
-   stops every computer. From sandcastle's `docs/mac.md`, run step 5 only: in
+   Stop Fragment (`sudo systemctl stop fragment-box`). Restarting the
+   engine ends the agents' computers, each back from its last save, as
+   [a reboot](#after-a-mac-restarts) does. From sandcastle's `docs/mac.md`, run step 5 only: in
    `~/src/sandcastle`, `git fetch && git checkout <the sandcastle commit
    its notes name>`, then its two `cargo build` lines; rebuild libkrun or
    libkrunfw only if its notes say their versions changed; then its `sudo install` lines.
