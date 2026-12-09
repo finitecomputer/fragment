@@ -339,7 +339,7 @@ signer's key, 64 hex>]`.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
-| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}]}`; anyone else 404 |
+| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise |
 | `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added (at most `KEYS_PER_IDENTITY_MAX`, revoked ones counted); a person is mailed (Mail). Held by someone else, or revoked: 409 |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, for good. An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
@@ -2792,6 +2792,7 @@ each signed by its agent fragment as a computer's guest's are.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
+| `GET /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}` while it runs on the platform, else `{agent, host: null}`: the shell lists an operator's agents on the platform so, beside their computer's. Anyone else 403 |
 | `PUT /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}`: it runs on the platform, its own key the agent's identity (`identity`, its npub), an editor of its own fragment. Again, the same. Anyone else 403; one running on a computer 409 (take it off there first) |
 | `DELETE /api/platform/agents/{fragment}` | the same | → `{agent, host: null}`: it signs nothing for the platform from now on, and what its runtime object kept (its turns, its memory index) is deleted. One not on the platform: the same, nothing changed |
 

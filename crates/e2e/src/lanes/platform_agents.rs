@@ -3,7 +3,8 @@
 //! which needs no computer. Added to a chat, it answers what is for it,
 //! with the records a computer's agent writes (docs/chat-records.md): its
 //! claim, its reply drafted then posted, and its end; what is for someone
-//! else starts nothing. Anyone else is refused. Taken off the platform it
+//! else starts nothing. Anyone else is refused. The shell's reads say who
+//! may choose it and where an agent runs. Taken off the platform it
 //! answers nothing, and put back it answers again. Valid and invalid.
 
 use std::time::{Duration, Instant};
@@ -53,6 +54,20 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
     let again = put(&op, &agent)?;
     s.ok("put there again, it is as it was", again.status == 200 && again.body["identity"] == identity.as_str(), &again);
 
+    // ---- what the shell reads: who may choose it, and where an agent runs
+    let me_op = api.signed(&op, "GET", "/api/identities/me", None)?;
+    let me_ivy = api.signed(&ivy, "GET", "/api/identities/me", None)?;
+    s.ok(
+        "an operator is told they may put an agent on the platform, and no one else is told anything",
+        me_op.body["platformAgents"] == true && me_ivy.status == 200 && me_ivy.body.get("platformAgents").is_none(),
+        json!({ "operator": me_op.body.get("platformAgents"), "other": me_ivy.body.get("platformAgents") }),
+    );
+    let where_ = |keys: &Keys, agent: &str| api.signed(keys, "GET", &format!("/api/platform/agents/{agent}"), None);
+    let read = where_(&op, &agent)?;
+    s.ok("where it runs reads back: the platform, as its identity", read.status == 200 && read.body["host"] == "platform" && read.body["identity"] == identity.as_str(), &read);
+    let theirs_read = where_(&op, &their_agent)?;
+    s.ok("where someone else's agent runs is not an operator's to read (403)", theirs_read.status == 403, &theirs_read);
+
     // ---- a chat with it: what is for it is answered, and nothing else
     let chat = api.create_with(&op, json!({ "label": "plat-chat", "template": "chat", "title": "Platform" }))?;
     let chat = chat.body["name"].as_str().context("the chat's name")?.to_string();
@@ -91,7 +106,12 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
 
     // ---- taken off, it answers nothing; put back, it answers again
     let off = api.signed(&op, "DELETE", &format!("/api/platform/agents/{agent}"), None)?;
-    s.ok("its operator takes it off the platform", off.status == 200 && off.body["host"].is_null(), &off);
+    let gone = where_(&op, &agent)?;
+    s.ok(
+        "its operator takes it off the platform, and it reads so",
+        off.status == 200 && off.body["host"].is_null() && gone.status == 200 && gone.body["host"].is_null() && gone.body.get("identity").is_none(),
+        json!({ "off": off.body, "read": gone.body }),
+    );
     let unheard = say("plat-3", json!({ "text": "anyone there?" }))?;
     // its record's wake found it off before it is put back
     std::thread::sleep(QUEUE_DRAIN);
