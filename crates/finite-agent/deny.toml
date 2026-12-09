@@ -10,4 +10,11 @@ unsound = "all"
 unmaintained = "workspace"
 yanked = "warn"
 unused-ignored-advisory = "deny"
-ignore = []
+ignore = [
+    # chrono is unmaintained (no vulnerability; no safe upgrade). This crate
+    # names it only to turn on its `now` feature, which oi-kit-provider-types
+    # calls without asking for (Utc::now); chrono is in the graph through
+    # oi-kit and rmcp's oauth2 either way. Goes when oi-kit asks for `now`
+    # itself or leaves chrono.
+    { id = "RUSTSEC-2026-0543", reason = "named only to turn on `now` for oi-kit, which links chrono regardless" },
+]
