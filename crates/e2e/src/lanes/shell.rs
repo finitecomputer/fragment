@@ -1569,9 +1569,9 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
         &text[..text.len().min(600)],
     );
     // SimpleX: its connector's on any seat (D3), and its computer's where an
-    // always-on computer whose image does it keeps it (its links, and a
-    // moved chat to keep there, until they move to doors: D4); the stub's
-    // bridge never says its image does
+    // always-on computer whose image does it keeps a link made there before
+    // (until it moves to a door: D4; a new link is a door, FIN-947); the
+    // stub's bridge never says its image does
     const CONNECTOR_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for]:not([data-simplex-computer])";
     const COMPUTER_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for][data-simplex-computer]";
     let computers = shell(api, &session, "GET", "/api/computers", None, &[])?;
@@ -1591,19 +1591,30 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
         &tags,
     );
     // its bridge says its image does (the lever, as `?simplex=1` would) on a
-    // $200 seat, its computer kept on: its computer's row; its holder lets it
-    // sleep (Billing's box, Settings left open): its connector's; kept on
-    // again, its computer's; its image no longer doing it, its connector's,
-    // through the list's socket, with what was typed elsewhere on them kept
-    // (Alex's review), and nothing else redrawn
+    // $200 seat, its computer kept on. A link made there before doors (its
+    // SimpleX chat, as its computer makes one as it links) keeps its
+    // computer's row, Open and Set up, until it moves to a door; its holder
+    // lets it sleep (Billing's box, Settings left open): its connector's;
+    // kept on again, its computer's; its image no longer doing it, its
+    // connector's, through the list's socket, with what was typed elsewhere
+    // on them kept (Alex's review), and nothing else redrawn
+    let first_agent = own_named(api, &session, &first_label)?;
     let op_session = api.sign_in("operator@e2e.test")?;
     let _ = api.approve(&op_session, &s.operator);
     let on = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": true }))?;
     let comped = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": email, "kind": "seat_always_on" })))?;
+    let made = shell(api, &session, "POST", "/api/fragments", Some(&json!({ "label": format!("{first_label}-simplex"), "template": "chat", "title": "SimpleX" })), &[])?;
+    anyhow::ensure!(made.status == 200, "its SimpleX chat: {made}");
+    let sx = made.body["name"].as_str().unwrap_or("").to_string();
+    let joined = shell(api, &session, "PUT", &format!("/api/f/{sx}/members/{first_id}"), Some(&json!({ "role": "editor" })), &[])?;
+    anyhow::ensure!(joined.status == 200, "its agent in its SimpleX chat: {joined}");
     b.eval(&page, "(document.getElementById('settings').click(), true)")?;
     let box_ = "[...document.querySelectorAll('#settings-page label')].find((l) => l.textContent.includes('Let my computer sleep'))?.querySelector('input')";
-    let row_is = |which: &str| format!("!!document.querySelector({which:?}) && !document.querySelector({other:?})", other = if which == CONNECTOR_ROW { COMPUTER_ROW } else { CONNECTOR_ROW });
-    let kept_on = b.until(&page, &format!("!!({box_}) && !({box_}).checked && {}", row_is(COMPUTER_ROW)), std::time::Duration::from_secs(30));
+    // the first agent's row, the connector's or its computer's
+    let its = |row: &str| format!("document.querySelector({})", js(&format!("{row}[data-simplex-for={}]", js(&first_agent))));
+    let row_is = |which: &str| format!("(!!{} && !{})", its(which), its(if which == CONNECTOR_ROW { COMPUTER_ROW } else { CONNECTOR_ROW }));
+    let opens = format!("{}?.closest('.settings-line')?.querySelector('[data-simplex-open]')?.dataset.simplexOpen === {}", its(COMPUTER_ROW), js(&sx));
+    let kept_on = b.until(&page, &format!("!!({box_}) && !({box_}).checked && {} && {opens}", row_is(COMPUTER_ROW)), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
     let sleeps = b.until(&page, &row_is(CONNECTOR_ROW), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
@@ -1614,10 +1625,28 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let kept = b.eval(&page, "location.pathname === '/settings' && document.getElementById('build-prompt').value.endsWith('kept as typed')")?;
     b.eval(&page, "(document.getElementById('build-prompt').value = document.getElementById('build-prompt').value.replace('kept as typed', ''), true)")?;
     s.ok(
-        "an always-on computer whose image does SimpleX keeps each agent's SimpleX (its computer's Set up); let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn",
+        "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn",
         on.status == 200 && comped.status == 200 && kept_on && sleeps && back && off.status == 200 && off.body["simplex"] == false && followed && kept == json!(true),
         json!({ "on": on.body, "comped": comped.status, "keptOn": kept_on, "sleeps": sleeps, "back": back, "off": off.body, "followed": followed, "kept": kept, "simplex": b.eval(&page, "document.getElementById('settings-simplex')?.innerText ?? ''")? }),
     );
+    // A new SimpleX link is a door, whatever its computer's Sleep setting
+    // (FIN-947): its image doing SimpleX again and its computer still kept
+    // on (its link's row shows it, as the shell's view says), the agent's
+    // SimpleX chat gone, so no link made there, its row is its connector's
+    // Set up alone, and stays so
+    let again = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": true }))?;
+    let seen_on = b.until(&page, &format!("!({box_}).checked && {}", row_is(COMPUTER_ROW)), wait);
+    let gone = shell(api, &session, "DELETE", &format!("/api/f/{sx}"), None, &[])?;
+    let door = b.until(&page, &row_is(CONNECTOR_ROW), wait);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let row = b.eval(&page, &format!("(() => {{ const go = {}; return {{ only: {}, kept_on: !({box_}).checked, buttons: [...(go?.closest('.settings-line')?.querySelectorAll('button') ?? [])].map((x) => x.textContent) }}; }})()", its(CONNECTOR_ROW), row_is(CONNECTOR_ROW)))?;
+    s.ok(
+        "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's",
+        again.status == 200 && seen_on && matches!(gone.status, 200 | 204) && door && row == json!({ "only": true, "kept_on": true, "buttons": ["Set up"] }),
+        json!({ "again": again.body, "seenOn": seen_on, "gone": gone.status, "door": door, "row": row }),
+    );
+    let off = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": false }))?;
+    anyhow::ensure!(off.status == 200, "the simplex lever off: {off}");
     // as it was for what follows: its computer let sleep, no SimpleX
     shell(api, &session, "PUT", "/api/seat", Some(&json!({ "sleeps": true })), &[])?;
     let account = b.eval(&page, ACCOUNT_SEEN)?;
@@ -6066,7 +6095,8 @@ fn home_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person, 
     // A pane of its link page stands in a frame (`data-simplex`), and its
     // asks are its messages (the shell takes a message only from such a
     // frame, of its origin); the computer says its image does SimpleX, and
-    // it is kept on: Settings' SimpleX row is then the computer's own
+    // it is kept on: Settings' SimpleX row of an agent with its SimpleX chat
+    // (a link made there before) is then the computer's own
     // (`data-simplex-computer`), shown once the shell's view of it says so
     // (every seat's Settings shows SimpleX, its connector's elsewhere)
     let computer = shell(api, me.session, "GET", "/api/computers", None, &[])?.body["computers"][0]["computer"].as_str().unwrap_or("").to_string();
