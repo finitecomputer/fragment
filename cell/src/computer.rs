@@ -206,7 +206,7 @@ async fn send_api(env: &Env, who: &str, method: Method, id: &str, url: String, b
 /// the platform's page alone (the shell's tab onto a port: decisions 11
 /// and 41), never by a fragment's, which is one site with this origin.
 pub(crate) async fn serve_host(req: Request, env: &Env, url: &Url, id: &str, signer: Option<String>) -> CellResult<Response> {
-    let platform = Config::from_env(env).platform();
+    let shown = Config::from_env(env).shown();
     let reference = crate::error::reference_of(&req)?;
     let answered = match host_answer(req, env, url, id, signer).await {
         // the computer object's own refusal (its sessions' storage, its
@@ -215,16 +215,16 @@ pub(crate) async fn serve_host(req: Request, env: &Env, url: &Url, id: &str, sig
         Ok(resp) => crate::error::public_answer(resp, &reference).await?,
         Err(e) => e.public_response(&reference)?,
     };
-    framed_by(answered, &platform)
+    framed_by(answered, &shown)
 }
 
-/// `resp` with `frame-ancestors <platform>` added (an image's own policy
+/// `resp` with `frame-ancestors <platform>` added (wherever the
+/// platform's pages show: `Shown`; an image's own policy
 /// stays: a second one only narrows it), and without the headers that
 /// would widen a service worker's scope here
 /// (`fragment_core::computer::origin`). A socket's upgrade shows nothing,
 /// and keeps the answer it had.
-pub(crate) fn framed_by(resp: Response, platform: &str) -> CellResult<Response> {
-    assert!(fragment_core::frames::is_origin(platform), "frame-ancestors names the platform's origin alone");
+pub(crate) fn framed_by(resp: Response, shown: &fragment_core::frames::Shown) -> CellResult<Response> {
     if resp.status_code() == 101 {
         return Ok(resp);
     }
@@ -232,7 +232,7 @@ pub(crate) fn framed_by(resp: Response, platform: &str) -> CellResult<Response> 
     for k in fragment_core::computer::origin::DROPPED_ANSWER_HEADERS {
         h.delete(k)?;
     }
-    h.append("content-security-policy", &format!("frame-ancestors {platform}"))?;
+    h.append("content-security-policy", &format!("frame-ancestors {}", shown.elsewhere()))?;
     Ok(resp.with_headers(h))
 }
 

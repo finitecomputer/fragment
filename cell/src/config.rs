@@ -772,6 +772,12 @@ impl Config {
         self.platform_url.clone()
     }
 
+    /// Where the platform's own pages show: its origin and its embedder's
+    /// page (`embedded_by`), the pages every framing policy names.
+    pub fn shown(&self) -> fragment_core::frames::Shown {
+        fragment_core::frames::Shown::new(&self.platform_url, self.embedded_by.as_deref())
+    }
+
     /// Where outside senders reach apps' inboxes, when not the platform's
     /// origin (`FRAGMENT_INBOX_URL`).
     pub fn inbox(&self) -> Option<String> {

@@ -1275,7 +1275,7 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     // passes as it is (`error::PLATFORM_REFUSAL`)
     let resp = error::public_answer(resp, &error::reference_of(&req)?).await?;
     match fetched.navigation {
-        true => bound(resp, fetched.framed.then(|| frames::ancestors(framed, &platform)).as_deref()),
+        true => bound(resp, fetched.framed.then(|| frames::ancestors(framed, &cfg.shown())).as_deref()),
         false => Ok(resp),
     }
 }
@@ -1367,7 +1367,7 @@ fn framing_floor(resp: Response, cfg: &Config, host: &str) -> CellResult<Respons
     } else {
         Answered::Platform
     };
-    if let Some((ancestors, options)) = floor(answered, &cfg.platform()) {
+    if let Some((ancestors, options)) = floor(answered, &cfg.shown()) {
         if let Some(policy) = with_frame_floor(h.get("content-security-policy")?.as_deref(), &ancestors) {
             h.set("content-security-policy", &policy)?;
         }
@@ -1398,7 +1398,7 @@ async fn route_inner(req: Request, env: &Env, ctx: &Context) -> CellResult<Respo
             // a refused signature is still this origin's answer, framed as its others are
             Some(_) => match signer(env, &req, &url, &[]).await {
                 Ok(signed) => Some(signed.identity.id),
-                Err(e) => return computer::framed_by(e.response()?, &cfg.platform()),
+                Err(e) => return computer::framed_by(e.response()?, &cfg.shown()),
             },
             None => None,
         };

@@ -414,6 +414,7 @@ fn an_inviters_ask_makes_one_invite() {
             rp_name: "Fragment".into(),
             state_dir: dir.clone(),
             inviter: with_inviter.then(|| inviter.pubkey_hex().to_string()),
+            embedded_by: None,
         };
         let client = Client::with_secret(CLIENT, SECRET, &["http://localhost/auth/callback"]).unwrap();
         let config = Config::with_passkeys("127.0.0.1:0".parse().unwrap(), "http://localhost/__door", DOOR_SECRET.to_vec(), passkeys, vec![client]).unwrap();

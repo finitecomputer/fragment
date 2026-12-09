@@ -48,6 +48,7 @@ fn door_on(port: u16, state: &Path, inviter: &Keys, callback: &str) -> Result<Do
         rp_name: "Fragment".into(),
         state_dir: state.to_path_buf(),
         inviter: Some(inviter.pubkey_hex().to_string()),
+        embedded_by: None,
     };
     let client = Client::with_secret(DOOR_CLIENT, DOOR_KEY, &[callback])?;
     Ok(Door::start(Config::with_passkeys(([127, 0, 0, 1], port).into(), &url, DOOR_SECRET.to_vec(), passkeys, vec![client])?)?)

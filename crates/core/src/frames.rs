@@ -42,6 +42,64 @@ pub fn platform_frame(dest: &str, mode: &str, site: &str) -> bool {
     framed && mode == "navigate" && site == "same-origin"
 }
 
+/// Where the platform's own pages show (the shell, and the pages it
+/// frames): on the platform's origin and, on a platform one other site's
+/// page embeds (`FRAGMENT_EMBEDDED_BY`: a private home's, which
+/// finite.chat frames; docs/api.md, Embedded), in that page too. A
+/// browser checks `frame-ancestors` against every ancestor of a frame,
+/// not its parent alone, so each policy that lets the platform's pages
+/// frame an answer names the embedder beside them, and only through this.
+/// The embedder is trusted as the platform's own pages are: it can lay
+/// what it frames under a click of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    platform: String,
+    embedder: Option<String>,
+}
+
+impl Shown {
+    pub fn new(platform: &str, embedder: Option<&str>) -> Shown {
+        assert!(is_origin(platform), "the platform is named by its origin: {platform:?}");
+        assert!(embedder.is_none_or(is_origin), "an embedder is named by its origin: {embedder:?}");
+        assert!(embedder != Some(platform), "the platform's own origin embeds nothing of its own");
+        Shown { platform: platform.to_string(), embedder: embedder.map(str::to_string) }
+    }
+
+    /// The sources naming the platform's pages in another origin's
+    /// policy (a fragment's, a computer's).
+    pub fn elsewhere(&self) -> String {
+        self.and(&self.platform)
+    }
+
+    /// The sources naming the platform's pages in its own origin's policy
+    /// (a page the shell frames: `/auth/frame`, a notice).
+    pub fn at_home(&self) -> String {
+        self.and("'self'")
+    }
+
+    /// The sources that may frame the shell's page itself: the embedder's
+    /// page alone, or none.
+    pub fn shell(&self) -> String {
+        self.embedder.clone().unwrap_or_else(|| "'none'".to_string())
+    }
+
+    /// Whether another site's page shows the platform's, which
+    /// `X-Frame-Options` cannot name: a page that sends it to a browser
+    /// without CSP sends it only when not.
+    pub fn embedded(&self) -> bool {
+        self.embedder.is_some()
+    }
+
+    fn and(&self, first: &str) -> String {
+        let named = match &self.embedder {
+            Some(embedder) => format!("{first} {embedder}"),
+            None => first.to_string(),
+        };
+        assert!(!named.contains([';', ',']), "one directive's sources");
+        named
+    }
+}
+
 /// Whom a fragment's answer to a frame's navigation was made for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framed {
@@ -75,14 +133,13 @@ pub enum Framed {
 /// - A stranger's answer may show in this origin's pages and the
 ///   platform's (the shell shows a public fragment to someone signed out).
 ///   It acts for no one, and no other page may lay it under a click.
-pub fn ancestors(framed: Framed, platform: &str) -> String {
-    assert!(is_origin(platform), "the platform is named by its origin: {platform:?}");
-    let named = match framed {
-        Framed::Session | Framed::Stranger => format!("'self' {platform}"),
+///
+/// The platform's pages are wherever they show (`Shown`).
+pub fn ancestors(framed: Framed, shown: &Shown) -> String {
+    match framed {
+        Framed::Session | Framed::Stranger => format!("'self' {}", shown.elsewhere()),
         Framed::OwnPage => "'self'".to_string(),
-    };
-    assert!(!named.contains(';') && !named.contains(','), "one directive's sources");
-    named
+    }
 }
 
 #[cfg(test)]
@@ -150,15 +207,41 @@ mod tests {
     #[test]
     fn frame_ancestors() {
         for platform in ["https://fragment.club", "http://127.0.0.1:8790"] {
-            assert_eq!(ancestors(Framed::Session, platform), format!("'self' {platform}"));
-            assert_eq!(ancestors(Framed::OwnPage, platform), "'self'");
-            assert_eq!(ancestors(Framed::Stranger, platform), format!("'self' {platform}"));
+            let shown = Shown::new(platform, None);
+            assert_eq!(ancestors(Framed::Session, &shown), format!("'self' {platform}"));
+            assert_eq!(ancestors(Framed::OwnPage, &shown), "'self'");
+            assert_eq!(ancestors(Framed::Stranger, &shown), format!("'self' {platform}"));
         }
+    }
+
+    /// Goal: on a platform another site's page embeds, every policy that
+    /// lets the platform's pages frame an answer names that page too (a
+    /// browser checks each ancestor), and the shell's own page shows in
+    /// that page alone; without one, nothing changes. Method: each
+    /// source list, embedded and not.
+    #[test]
+    fn an_embedder_is_named_wherever_the_platform_is() {
+        let alone = Shown::new("https://h1.example", None);
+        assert_eq!((alone.elsewhere(), alone.at_home(), alone.shell(), alone.embedded()), ("https://h1.example".into(), "'self'".into(), "'none'".into(), false));
+        let embedded = Shown::new("https://h1.example", Some("https://finite.chat"));
+        assert_eq!(embedded.elsewhere(), "https://h1.example https://finite.chat");
+        assert_eq!(embedded.at_home(), "'self' https://finite.chat");
+        assert_eq!(embedded.shell(), "https://finite.chat");
+        assert!(embedded.embedded());
+        assert_eq!(ancestors(Framed::Session, &embedded), "'self' https://h1.example https://finite.chat");
+        assert_eq!(ancestors(Framed::Stranger, &embedded), "'self' https://h1.example https://finite.chat");
+        assert_eq!(ancestors(Framed::OwnPage, &embedded), "'self'");
     }
 
     #[test]
     #[should_panic(expected = "the platform is named by its origin")]
     fn a_platform_that_is_no_origin_is_never_named() {
-        ancestors(Framed::Stranger, "https://fragment.club https://evil.example");
+        Shown::new("https://fragment.club https://evil.example", None);
+    }
+
+    #[test]
+    #[should_panic(expected = "an embedder is named by its origin")]
+    fn an_embedder_that_is_no_origin_is_never_named() {
+        Shown::new("https://h1.example", Some("https://finite.chat 'unsafe-inline'"));
     }
 }

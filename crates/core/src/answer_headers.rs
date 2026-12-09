@@ -12,7 +12,7 @@
 //! page may frame) keeps its policy as it came, and no answer gets a
 //! second policy beside its own.
 
-use crate::frames::{self, Framed};
+use crate::frames::{self, Framed, Shown};
 
 /// `Strict-Transport-Security`: a year, the value the HSTS preload list
 /// asks as its minimum and scanners expect. Without `includeSubDomains`:
@@ -31,9 +31,12 @@ pub fn hsts(scheme: &str) -> Option<&'static str> {
 }
 
 /// The platform's host: only its own pages may frame its answers (the
-/// shell frames `/share` and `/auth/frame` there). `X-Frame-Options`
-/// says the same to a browser without CSP.
-pub const PLATFORM_FRAME_ANCESTORS: &str = "frame-ancestors 'self'";
+/// shell frames `/share` and `/auth/frame` there), wherever they show
+/// (`Shown`). `X-Frame-Options` says the same to a browser without CSP,
+/// where it can: it cannot name an embedder.
+pub fn platform_frame_ancestors(shown: &Shown) -> String {
+    format!("frame-ancestors {}", shown.at_home())
+}
 pub const PLATFORM_FRAME_OPTIONS: &str = "SAMEORIGIN";
 
 /// The platform's answers on a fragment's host: the fragment's own pages
@@ -41,8 +44,8 @@ pub const PLATFORM_FRAME_OPTIONS: &str = "SAMEORIGIN";
 /// policy a stranger's answer to a frame already gets (`frames::ancestors`),
 /// so a browser without Fetch Metadata, or a scan, sees it too. No `X-Frame-Options`:
 /// it cannot name a second origin, and `SAMEORIGIN` would break the shell.
-pub fn fragment_frame_ancestors(platform: &str) -> String {
-    format!("frame-ancestors {}", frames::ancestors(Framed::Stranger, platform))
+pub fn fragment_frame_ancestors(shown: &Shown) -> String {
+    format!("frame-ancestors {}", frames::ancestors(Framed::Stranger, shown))
 }
 
 /// Who made an answer, by its host and, on a fragment's, by its maker:
@@ -66,10 +69,10 @@ pub enum Answered {
 /// embed it wherever it could before this floor; a frame's
 /// navigation, with Fetch Metadata, still gets the cell's own policy
 /// beside the app's (`bound`). `None` for a computer's, framed already.
-pub fn floor(answered: Answered, platform: &str) -> Option<(String, Option<&'static str>)> {
+pub fn floor(answered: Answered, shown: &Shown) -> Option<(String, Option<&'static str>)> {
     match answered {
-        Answered::Platform => Some((PLATFORM_FRAME_ANCESTORS.to_string(), Some(PLATFORM_FRAME_OPTIONS))),
-        Answered::FragmentPlatform => Some((fragment_frame_ancestors(platform), None)),
+        Answered::Platform => Some((platform_frame_ancestors(shown), (!shown.embedded()).then_some(PLATFORM_FRAME_OPTIONS))),
+        Answered::FragmentPlatform => Some((fragment_frame_ancestors(shown), None)),
         Answered::FragmentApp | Answered::Computer => None,
     }
 }
@@ -203,8 +206,9 @@ mod tests {
     /// origin, and the one for a local fleet.
     #[test]
     fn fragment_frames_only_self_and_platform() {
-        assert_eq!(fragment_frame_ancestors("https://finite.chat"), "frame-ancestors 'self' https://finite.chat");
-        assert_eq!(fragment_frame_ancestors("http://127.0.0.1:8790"), "frame-ancestors 'self' http://127.0.0.1:8790");
+        let shown = |p| Shown::new(p, None);
+        assert_eq!(fragment_frame_ancestors(&shown("https://finite.chat")), "frame-ancestors 'self' https://finite.chat");
+        assert_eq!(fragment_frame_ancestors(&shown("http://127.0.0.1:8790")), "frame-ancestors 'self' http://127.0.0.1:8790");
     }
 
     /// Goal: a platform origin that is not one cannot widen the policy.
@@ -212,7 +216,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "the platform is named by its origin")]
     fn fragment_policy_refuses_a_non_origin() {
-        fragment_frame_ancestors("https://*.finite.place");
+        fragment_frame_ancestors(&Shown::new("https://*.finite.place", None));
     }
 
     /// Goal: a published fragment's own page keeps its framing to its app,
@@ -221,17 +225,22 @@ mod tests {
     /// Method: each kind of answer.
     #[test]
     fn an_apps_own_answer_gets_no_floor() {
-        let platform = "https://finite.chat";
-        assert_eq!(floor(Answered::FragmentApp, platform), None);
-        assert_eq!(floor(Answered::Computer, platform), None);
-        assert_eq!(floor(Answered::FragmentPlatform, platform), Some((fragment_frame_ancestors(platform), None)));
-        assert_eq!(floor(Answered::Platform, platform), Some((PLATFORM_FRAME_ANCESTORS.to_string(), Some(PLATFORM_FRAME_OPTIONS))));
+        let shown = Shown::new("https://finite.chat", None);
+        assert_eq!(floor(Answered::FragmentApp, &shown), None);
+        assert_eq!(floor(Answered::Computer, &shown), None);
+        assert_eq!(floor(Answered::FragmentPlatform, &shown), Some((fragment_frame_ancestors(&shown), None)));
+        assert_eq!(floor(Answered::Platform, &shown), Some(("frame-ancestors 'self'".to_string(), Some(PLATFORM_FRAME_OPTIONS))));
     }
 
-    /// Goal: the platform's floor lets only its own pages frame it.
+    /// Goal: the platform's floor lets only its own pages frame it, and
+    /// on a platform another site's page embeds, that page too, with no
+    /// `X-Frame-Options` (which would refuse it).
     #[test]
     fn platform_frames_only_itself() {
-        assert_eq!(PLATFORM_FRAME_ANCESTORS, "frame-ancestors 'self'");
+        assert_eq!(platform_frame_ancestors(&Shown::new("https://finite.chat", None)), "frame-ancestors 'self'");
         assert_eq!(PLATFORM_FRAME_OPTIONS, "SAMEORIGIN");
+        let embedded = Shown::new("https://h1.example", Some("https://finite.chat"));
+        assert_eq!(floor(Answered::Platform, &embedded), Some(("frame-ancestors 'self' https://finite.chat".to_string(), None)));
+        assert_eq!(floor(Answered::FragmentPlatform, &embedded), Some(("frame-ancestors 'self' https://h1.example https://finite.chat".to_string(), None)));
     }
 }

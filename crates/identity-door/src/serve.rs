@@ -298,8 +298,10 @@ async fn authorize(shared: &Shared, req: &Request<Incoming>) -> Response<Full<By
     };
     let hint = param(&pairs, "login_hint").filter(|h| !h.is_empty() && h.len() <= LOGIN_HINT_BYTES_MAX && h.bytes().all(|b| b.is_ascii_graphic()));
     let Some(client_of_provider) = shared.provider.as_ref() else {
-        // a passkey door: its own page signs the person in
-        return html(StatusCode::OK, pages::signin(&base_path(shared), &sealed, hint));
+        // a passkey door: its own page signs the person in, in its
+        // embedder's frame too
+        let shown = shared.passkeys.as_ref().and_then(Passkeys::embedded_by);
+        return html(StatusCode::OK, pages::signin(&base_path(shared), &sealed, hint), shown);
     };
     let provider = match client_of_provider.provider().await {
         Ok(provider) => provider,
@@ -401,14 +403,14 @@ fn passkey_route(shared: &Shared, passkeys: &Passkeys, method: &Method, path: &s
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
             Some(resp)
         }
-        "/passkeys" => Some(html(StatusCode::OK, pages::manage(&base))),
+        "/passkeys" => Some(html(StatusCode::OK, pages::manage(&base), None)),
         _ => {
             let invite = path.strip_prefix("/invite/")?;
             if invite.len() != INVITE_BYTES || !invite.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Some(page(StatusCode::NOT_FOUND, "No such invite", "This invite is used, expired, or not this home's."));
             }
             Some(match passkeys.invite_email(invite, now_s()) {
-                Ok(email) => html(StatusCode::OK, pages::enroll(&base, invite, &email)),
+                Ok(email) => html(StatusCode::OK, pages::enroll(&base, invite, &email), None),
                 Err(_) => page(StatusCode::NOT_FOUND, "No such invite", "This invite is used, expired, or not this home's."),
             })
         }
@@ -669,13 +671,22 @@ fn json(status: StatusCode, value: serde_json::Value) -> Response<Full<Bytes>> {
 }
 
 /// A passkey page: the door's own script alone, its ceremonies to the
-/// door's own origin alone.
-fn html(status: StatusCode, html: String) -> Response<Full<Bytes>> {
+/// door's own origin alone. Shown in no frame, or in `embedder`'s page
+/// alone (`PasskeysConfig::embedded_by`), which `X-Frame-Options` cannot
+/// name.
+fn html(status: StatusCode, html: String, embedder: Option<&str>) -> Response<Full<Bytes>> {
+    assert!(embedder.is_none_or(fragment_core::frames::is_origin), "an embedder is an origin");
     let mut resp = bare(status, Bytes::from(html));
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    h.insert("content-security-policy", HeaderValue::from_static("default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"));
-    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    let policy = format!(
+        "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors {}",
+        embedder.unwrap_or("'none'")
+    );
+    h.insert("content-security-policy", HeaderValue::from_str(&policy).expect("an origin is a header's text"));
+    if embedder.is_none() {
+        h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    }
     resp
 }
 
