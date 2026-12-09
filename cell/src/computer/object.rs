@@ -4279,6 +4279,7 @@ impl ComputerCell {
         }
         match req.headers().get(KIND_HEADER)?.as_deref() {
             Some("keepalive") => return self.keepalive(&req).await,
+            Some("notices") => return self.notices_socket(&req),
             Some("port") => return self.port(req).await,
             Some("api") => return self.api(req).await,
             _ => {}
@@ -4373,6 +4374,10 @@ impl ComputerCell {
             calls::WakeUp::PATH => {
                 let b: calls::WakeUp = decode(&body)?;
                 self.must(MetaKey::Id)?;
+                // its guest told first, before the bookkeeping below
+                if let Some(n) = &b.notice {
+                    self.send_notice(n);
+                }
                 // work for its guest, unless taken up already (docs/computers.md, Lifecycle)
                 if let Some(at) = b.at.filter(|_| matches!(b.why, Wake::Record | Wake::Joined)) {
                     // its record's time, on its clock (`Clock::own`)
@@ -5303,6 +5308,50 @@ impl ComputerCell {
         self.state.accept_websocket_with_tags(&pair.server, &["keepalive", &generation]);
         self.drive(Event::Opened { socket: Socket::Keepalive }).await?;
         Ok(Response::from_websocket(pair.client)?)
+    }
+
+    /// The guest's notices socket (`GET /api/computer/notices`): told which
+    /// chat has a new record (`send_notice`). Unlike the keepalive it holds
+    /// nothing awake: tagged `n{generation}`, never `g{generation}`, so the
+    /// lifecycle never counts it, and its close is no keepalive's. One at a
+    /// time: a guest opens another only once it has given up on the last,
+    /// so those before it are closed (bounded, however its connections end).
+    fn notices_socket(&self, req: &Request) -> CellResult<Response> {
+        if req.headers().get("upgrade")?.is_none_or(|u| !u.eq_ignore_ascii_case("websocket")) {
+            return Err(CellError::invalid("the notices socket is a WebSocket"));
+        }
+        for before in self.state.get_websockets_with_tag("notices") {
+            let _ = before.close(Some(1000), Some("replaced"));
+        }
+        let pair = WebSocketPair::new()?;
+        // tagged with its container's start: an earlier start's is told nothing
+        let generation = format!("n{}", self.lifecycle()?.generation());
+        self.state.accept_websocket_with_tags(&pair.server, &["notices", &generation]);
+        Ok(Response::from_websocket(pair.client)?)
+    }
+
+    /// A wake's notice (its frame, as the fragment wrote it), sent to each
+    /// notices socket of the running start, for an agent it runs: one moved
+    /// off it keeps its wake subscriptions elsewhere, and its chats are no
+    /// longer its guest's to hear of. One not sent is passed over, never
+    /// the wake's failure: the guest reads every chat as it opens its
+    /// socket again.
+    fn send_notice(&self, frame: &str) {
+        let open = self.state.get_websockets_with_tag("notices");
+        if open.is_empty() {
+            return;
+        }
+        let Some(agent) = crate::json_text::<Value>(frame).ok().and_then(|v| v["agent"].as_str().map(str::to_string)) else { return };
+        // bounded: at most AGENTS_MAX rows
+        let Ok(rows) = self.rows("SELECT identity FROM agents", vec![]) else { return };
+        if !rows.iter().any(|r| r["identity"].as_str().is_some_and(|i| fragment_core::npub::display(i) == agent)) {
+            return;
+        }
+        let Ok(life) = self.lifecycle() else { return };
+        let tag = format!("n{}", life.generation());
+        for ws in open.iter().filter(|ws| self.state.get_tags(ws).contains(&tag)) {
+            let _ = ws.send_with_str(frame);
+        }
     }
 
     /// A request to one of its ports, from its owner (a session the router

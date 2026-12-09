@@ -66,7 +66,8 @@ cell applies it at every edge where a refusal leaves for someone outside
   port's runtime);
 - a computer's egress (`ComputerEgress::handle`, its guest's own door,
   which is not `fetch`): the computer object's refusal on
-  `/api/computer/keepalive` is said as at any edge, and no answer leaves
+  `/api/computer/keepalive` and `/api/computer/notices` is said as at any
+  edge, and no answer leaves
   there with the mark;
 - where a refusal leaves by no request's edge (`CellError::public_message`,
   with a reference of its own): a job's step the Workflow retries, whose
@@ -146,7 +147,7 @@ what the asker sent or may already see.
   call to the platform's API or a model re-enters the cell's own router
   (`crate::route`), so a platform failure there is redacted as at any
   edge before the guest reads it, and so is the computer object's refusal
-  on `/api/computer/keepalive`. A refusal the egress handler makes itself
+  on `/api/computer/keepalive` and `/api/computer/notices`. A refusal the egress handler makes itself
   (`ComputerEgress::handle`: signing, a route it has no answer for, an
   internal call's failure it wraps) keeps its whole message, unmarked:
   only that computer's guest (its owner's agent) reads it.
