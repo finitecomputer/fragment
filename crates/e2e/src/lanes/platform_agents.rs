@@ -5,7 +5,9 @@
 //! claim, its reply drafted then posted, and its end; what is for someone
 //! else starts nothing. Anyone else is refused. The shell's reads say who
 //! may choose it and where an agent runs. Taken off the platform it
-//! answers nothing, and put back it answers again. Valid and invalid.
+//! answers nothing, and put back it answers again. In the shell, an
+//! operator's New agent offers it, and one made so needs no computer and
+//! answers in its own chat. Valid and invalid.
 
 use std::time::{Duration, Instant};
 
@@ -24,7 +26,7 @@ const TURN_WITHIN: Duration = Duration::from_secs(60);
 
 pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
     // the operator's key; the scripted model, whose echo the reply carries
-    if !s.section_using("platform-agents", &[Need::Deployment, Need::Operator, Need::Fakes], &[]) {
+    if !s.section_using("platform-agents", &[Need::Deployment, Need::Operator, Need::Fakes, Need::Chrome], &[]) {
         return Ok(());
     }
     let op_session = api.sign_in("operator@e2e.test")?;
@@ -132,9 +134,102 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
         started == [turn.as_str(), later.as_str()] && ![elsewhere, unheard].iter().any(|seq| started.contains(&turn_of(&agent, &chat, "chat", *seq).as_str())),
         json!(all_work),
     );
+    shell_ui(s, api, &op, &op_session, &agent)?;
     let off = api.signed(&op, "DELETE", &format!("/api/platform/agents/{agent}"), None)?;
     anyhow::ensure!(off.status == 200, "taken off at the end: {off}");
     Ok(())
+}
+
+/// The operator's shell: Settings lists their agent on the platform (no
+/// computer lists it), New agent offers Hermes, Claude Code and FiniteAgent,
+/// and one made with FiniteAgent runs on the platform, no computer made for
+/// it, and answers in its own chat. Shot at a desktop's width and a
+/// phone's, light and dark.
+fn shell_ui(s: &mut Suite, api: &Api, op: &Keys, session: &str, juniper: &str) -> Result<()> {
+    let wait = Duration::from_secs(30);
+    let Some(mut b) = s.browser()? else {
+        s.ok("Chrome is installed for the platform-agents lane (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let shots = s.dir("platform-agents");
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let page = b.open(&format!("{}/settings", api.base))?;
+    b.viewport(&page, 1280, 900, false)?;
+    let card = js(&format!("#settings-page [data-agent-face=\"{juniper}\"]"));
+    let listed = b.until(&page, &format!("!!document.querySelector({card}) && !!document.querySelector('#settings-page .agent-add-open')"), wait);
+    b.click(&page, "#settings-page .agent-add-open")?;
+    let opened = b.until(&page, "document.getElementById('new-agent')?.open === true", wait);
+    let runs = b.eval(&page, "[...document.querySelectorAll('#new-agent .agent-add-runtime option')].map((o) => [o.value, o.textContent])")?;
+    b.eval(&page, &fill("#new-agent .agent-add-name", "Rowan"))?;
+    b.eval(&page, "(() => { const r = document.querySelector('#new-agent .agent-add-runtime'); if (!r) return false; r.value = 'finite'; r.dispatchEvent(new Event('change', { bubbles: true })); return true; })()")?;
+    let _ = b.screenshot(&page, &shots.join("new-agent-1280.png"));
+    b.viewport(&page, 390, 844, true)?;
+    let _ = b.screenshot(&page, &shots.join("new-agent-390.png"));
+    b.viewport(&page, 1280, 900, false)?;
+    s.ok(
+        "an operator's Settings lists their agent on the platform, and New agent offers Hermes, Claude Code and FiniteAgent",
+        listed && opened && runs == json!([["hermes", "Hermes"], ["claude", "Claude Code"], ["finite", "FiniteAgent"]]),
+        json!({ "listed": listed, "opened": opened, "runs": runs }),
+    );
+    b.eval(&page, "(document.querySelector('#new-agent .agent-add')?.requestSubmit(), true)")?;
+
+    // made: on the platform, its runtime named, no computer for it, its own chat
+    let mut agent = String::new();
+    let made = s.eventually(Duration::from_secs(60), || own_labelled(api, op, "rowan").map(|a| agent = a).is_ok());
+    let hosted = made && s.eventually(Duration::from_secs(60), || api.signed(op, "GET", &format!("/api/platform/agents/{agent}"), None).is_ok_and(|r| r.body["host"] == "platform"));
+    let mut chat = String::new();
+    let chat_made = s.eventually(wait, || own_labelled(api, op, "rowan-chat").map(|c| chat = c).is_ok());
+    let identity = api.signed(op, "GET", &format!("/api/platform/agents/{agent}"), None)?.body["identity"].as_str().unwrap_or("").to_string();
+    let joined = chat_made && s.eventually(wait, || api.signed(op, "GET", &format!("/api/f/{chat}/members"), None).is_ok_and(|r| r.body["members"].as_array().is_some_and(|m| m.iter().any(|m| m["principal"] == identity.as_str()))));
+    let runtime = api.signed(op, "GET", &format!("/api/f/{agent}/file?path=agent.json"), None).ok().and_then(|r| serde_json::from_str::<Value>(&r.text).ok()).map(|j| j["runtime"].clone());
+    let computers = api.signed(op, "GET", "/api/computers", None)?;
+    let shown = chat_made && b.until(&page, &format!("!document.getElementById('new-agent')?.open && location.pathname === '/' && [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {}", js(&chat)), wait);
+
+    // it answers in its chat, as the page shows
+    let seq = api.signed(op, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "plat-ui-1", "body": { "text": "hello Rowan" } })))?.body["record"]["seq"].as_i64().unwrap_or(0);
+    let turn = turn_of(&agent, &chat, "chat", seq);
+    let work = ended(api, op, &chat, &turn);
+    let drawn = s.eventually(wait, || b.eval_in_frame(&page, &chat, "[...document.querySelectorAll('.msg')].filter((m) => m.innerText.includes('hello Rowan')).length >= 2").is_ok_and(|v| v == json!(true)));
+    let _ = b.screenshot(&page, &shots.join("chat-1280.png"));
+    b.color_scheme(&page, "dark")?;
+    let _ = b.screenshot(&page, &shots.join("chat-1280-dark.png"));
+    b.viewport(&page, 390, 844, true)?;
+    let _ = b.screenshot(&page, &shots.join("chat-390-dark.png"));
+    b.color_scheme(&page, "light")?;
+    let _ = b.screenshot(&page, &shots.join("chat-390.png"));
+    s.ok(
+        "New agent, FiniteAgent: made on the platform, its agent.json naming it, no computer made, in its own chat, which opens, and it answers there",
+        hosted
+            && joined
+            && runtime == Some(json!("finite"))
+            && computers.body["computers"].as_array().is_some_and(|c| c.is_empty())
+            && shown
+            && work.iter().any(|r| r["body"]["kind"] == "turn.end" && r["body"]["outcome"] == "idle")
+            && drawn,
+        json!({ "agent": agent, "chat": chat, "hosted": hosted, "joined": joined, "runtime": runtime, "computers": computers.body, "shown": shown, "work": work, "drawn": drawn }),
+    );
+    let off = api.signed(op, "DELETE", &format!("/api/platform/agents/{agent}"), None)?;
+    anyhow::ensure!(off.status == 200, "Rowan taken off at the end: {off}");
+    Ok(())
+}
+
+/// `keys`' own fragment labelled `label` (the shell names what it makes
+/// from a label, with a random suffix).
+fn own_labelled(api: &Api, keys: &Keys, label: &str) -> Result<String> {
+    let r = api.signed(keys, "GET", "/api/fragments", None)?;
+    let list = r.body["fragments"].as_array().cloned().unwrap_or_default();
+    let found = list.iter().find_map(|f| f["name"].as_str().filter(|n| f["role"] == "owner" && fragment_proto::split_fragment_name(n).is_some_and(|(l, _)| l == label)));
+    found.map(str::to_string).with_context(|| format!("no fragment of theirs labelled {label}"))
+}
+
+/// Sets a field of the page's and fires its input, as typing would.
+fn fill(selector: &str, value: &str) -> String {
+    format!("(() => {{ const e = document.querySelector({}); if (!e) return false; e.value = {}; e.dispatchEvent(new Event('input', {{ bubbles: true }})); return true; }})()", js(selector), js(value))
+}
+
+/// `s` as a JavaScript string.
+fn js(s: &str) -> String {
+    serde_json::to_string(s).expect("a string serializes")
 }
 
 /// The work records of `turn` once it ended, or as they are at
