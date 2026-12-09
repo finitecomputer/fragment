@@ -68,9 +68,9 @@ A job that needs longer (a crawl overnight, a long build) asks from the
 turn that starts it: `fragment awake "<why, for your owner>" --for 6h`
 keeps your computer awake to then, 8 hours at most an ask. Your owner
 sees why, and can stop it. Asking again moves the end later; you are
-reminded 30 minutes before it, unless you asked for less than that. Run
-`fragment awake --end` once the job is done. A restart or a crash still
-ends the job and the hold.
+reminded 30 minutes before it, unless you asked for 30 minutes or less.
+Run `fragment awake --end` once the job is done. A restart or a crash
+still ends the job and the hold.
 
 ```
 fragment schedule add --routine "Tell me if the shelf is in stock" --cron "0 * * * *"

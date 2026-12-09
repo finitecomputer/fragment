@@ -1105,7 +1105,7 @@ mod tests {
         assert_eq!(hours * 3_600_000, fragment_bridge::limits::LEFT_RUNNING_HOLD_MS, "a bound in whole hours");
         let held = format!("keeps your computer awake up to {hours} hours after your turn; an idle server does not");
         // and a longer job keeps it awake itself, for a while, from its turn (FIN-1198)
-        for said in ["`fragment awake \"<why, for your owner>\" --for 6h` keeps your computer awake to then, 8 hours at most an ask", "Your owner sees why, and can stop it", "you are reminded 30 minutes before it, unless you asked for less than that", "`fragment awake --end`"] {
+        for said in ["`fragment awake \"<why, for your owner>\" --for 6h` keeps your computer awake to then, 8 hours at most an ask", "Your owner sees why, and can stop it", "you are reminded 30 minutes before it, unless you asked for 30 minutes or less", "`fragment awake --end`"] {
             assert!(page.contains(said), "computer.md says {said}");
         }
         for said in ["A sleep or a restart ends every process you started (a server, a background command, a loop), and nothing starts it again: never rely on crontab or `hermes cron`", "a schedule on yourself, kept through every restart and sleep", "What should run without you (frequent checks, or for others) is an app", &held] {
