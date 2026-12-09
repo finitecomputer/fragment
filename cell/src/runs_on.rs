@@ -43,6 +43,9 @@ use crate::registry::calls::{self, By};
 /// The agent fragment's channel its computer follows for its routines and
 /// its new fragments (docs/chat-records.md, `tasks`).
 pub(crate) const TASKS: &str = "tasks";
+/// An agent fragment's settings its computer's guest reads (its runtime,
+/// its model, its home: images/bridge `runtime::named`).
+pub(crate) const AGENT_JSON: &str = "agent.json";
 /// Notices one flush sends: a member's change makes one, so a flush has
 /// few; the rest wait for the next.
 const JOINED_FLUSH_MAX: i64 = 16;
@@ -130,6 +133,15 @@ pub(crate) fn wake_url(computer: &str) -> String {
 }
 
 impl FragmentCell {
+    /// Its `agent.json` moved (plane.rs `interpret_locked`): the computer it runs
+    /// on, if any, has its guest read it again (`computer::view_changed`),
+    /// at once rather than at a poll.
+    pub(crate) fn agent_json_moved(&self) {
+        let Ok(Some(computer)) = self.meta(MetaKey::Computer) else { return };
+        let env = self.env.clone();
+        worker::wasm_bindgen_futures::spawn_local(async move { crate::computer::view_changed(&env, &computer, "agent-json").await });
+    }
+
     /// Whether this agent's owner may `action` its door `door` now: the
     /// deployment's connector policy (fragment_core::connectors), asked at
     /// each ticket, redemption and relayed record's check. A door the
@@ -726,7 +738,8 @@ impl FragmentCell {
                     let env = self.env.clone();
                     worker::wasm_bindgen_futures::spawn_local(async move {
                         // its join's notice, posted just now on its agent's tasks
-                        let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()) };
+                        // no notice: its `joined` record on `tasks` carries its own
+                        let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()), notice: None };
                         if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
                             console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
                         }

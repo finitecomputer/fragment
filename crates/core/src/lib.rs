@@ -16,6 +16,7 @@ pub mod address;
 pub mod backoff;
 pub mod blob;
 pub mod body;
+pub mod call_grants;
 pub mod card;
 pub mod chat_rollup;
 pub mod cli_code;

@@ -680,13 +680,29 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
     }
 }
 
+/// The person's computer told their connections changed after a sign-in
+/// connected one (`computer::connections_changed`): it forgets the states
+/// it kept, and its guest reads its view again, those states read from
+/// where they are kept (a read of them that fails makes the view partial,
+/// which its guest reads again). So its guest has the connection at once,
+/// and no copy of the states read here can land after a disconnect's.
+/// Logged, never failed: the connection is made.
+async fn connected_told(req: &Request, env: &Env, url: &Url) {
+    match crate::auth::platform_session(req, env, url).await {
+        Ok(Some((_, live))) => crate::computer::connections_changed(env, &fragment_core::computer::default_computer_of(&live.identity.id)).await,
+        Ok(None) => {}
+        Err(e) => console_error!("{}", json!({ "connection-sign-in": "connected", "computer-not-told": e.code })),
+    }
+}
+
 /// Their own keys changed (M16: their Vault's): their open pages read
-/// their computer again, whose agents' models may change. Logged, never
-/// failed.
+/// their computer again, whose agents' models may change, and so does its
+/// guest. Logged, never failed.
 async fn own_changed(env: &Env, person: &str) {
     if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
         console_error!("{}", json!({ "own-key": "changed", "told": "owner", "error": e.code }));
     }
+    crate::computer::view_changed(env, &fragment_core::computer::default_computer_of(person), "own-key").await;
 }
 
 /// A sign-in to `provider`'s own key, begun: the person's Vault keeps
@@ -849,7 +865,10 @@ async fn finish_connection(req: &Request, env: &Env, url: &Url, provider: &str) 
     let code = crate::auth::query(url, "code").filter(|c| own_signin::valid_code(c) && crate::auth::query(url, "error").is_none());
     let call = FinishConnection::of(bound, session, provider.to_string(), code);
     Ok(match crate::ask_registry(env, &call).await {
-        Ok(ConnectionFinished::Connected) => Ok(()),
+        Ok(ConnectionFinished::Connected) => {
+            connected_told(req, env, url).await;
+            Ok(())
+        }
         Ok(ConnectionFinished::NotUnderWay) => Err(Unfinished::NotUnderWay),
         Ok(ConnectionFinished::Declined) => Err(Unfinished::Declined),
         Ok(ConnectionFinished::CodeRefused) => Err(Unfinished::CodeRefused),

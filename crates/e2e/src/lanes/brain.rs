@@ -15,6 +15,8 @@
 //! member; and a page grown past 1 MiB leaves the index by the brain's own
 //! fenced delete, while a delete a newer writer fenced is stale, no failure.
 
+#[path = "brain_ingest.rs"]
+mod ingest;
 #[path = "brain_parent.rs"]
 mod parent;
 
@@ -720,6 +722,7 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "index": index(api, &keys, &name), "gale": stands.body }),
     );
     parent::run(s, api, &keys)?;
+    ingest::run(s, api, &keys, &home)?;
     Ok(())
 }
 
