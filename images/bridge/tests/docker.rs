@@ -843,6 +843,23 @@ fn cold_steps(logs: &str, from: u64, fake: &Fake, chat: &str, message: &serde_js
     steps.iter().map(|(name, at)| format!("{name} {}", at.map_or("-".into(), |at| (at as i64 - from as i64).to_string()))).collect::<Vec<_>>().join(", ")
 }
 
+/// Hermes' own steps since `from` (ms since the epoch; the image's
+/// `start_timing.py`): each as `step@end+ms`, its end in ms from `from`
+/// (its start is its end less its ms). Asserts every step it times is
+/// found in this Hermes, and that `required` were timed.
+fn hermes_steps(logs: &str, from: u64, required: &[&str]) -> String {
+    let events = events_since(logs, from);
+    let off: Vec<&serde_json::Value> = events.iter().filter(|e| e["event"] == "hermes.timing_missing" || e["event"] == "hermes.timing_failed").collect();
+    assert!(off.is_empty(), "every step start_timing.py names is this Hermes' own: {off:?}");
+    let steps: Vec<&serde_json::Value> = events.iter().filter(|e| e["event"] == "hermes.step").collect();
+    for step in required {
+        assert!(steps.iter().any(|e| e["step"] == *step), "Hermes timed its {step}: {steps:?}");
+    }
+    let at = |e: &serde_json::Value| e["at"].as_u64().map_or(-1, |at| at as i64 - from as i64);
+    let lead = events.iter().filter(|e| matches!(e["event"].as_str(), Some("hermes.preloaded" | "hermes.go" | "hermes.main"))).map(|e| format!("{}@{}", e["event"].as_str().unwrap_or("?").trim_start_matches("hermes."), at(e)));
+    lead.chain(steps.iter().map(|e| format!("{}@{}+{}{}", e["step"].as_str().unwrap_or("?"), at(e), e["ms"], if e["failed"] == true { "!" } else { "" }))).collect::<Vec<_>>().join(", ")
+}
+
 /// The image's events logged since `from` (ms since the epoch), in order.
 fn events_since(logs: &str, from: u64) -> Vec<serde_json::Value> {
     logs.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).filter(|e: &serde_json::Value| e["at"].as_u64().is_some_and(|at| at >= from)).collect()
@@ -852,6 +869,11 @@ fn events_since(logs: &str, from: u64) -> Vec<serde_json::Value> {
 fn at_event(events: &[serde_json::Value], name: &str, agent: Option<&str>) -> Option<usize> {
     events.iter().position(|e| e["event"] == name && agent.is_none_or(|a| e["agent"] == a))
 }
+
+/// The steps of Hermes' start and first turn each wake in
+/// `a_cold_wake_by_its_steps` times (FIN-1203): from the gateway made to
+/// its first model call.
+const HERMES_STEPS: &[&str] = &["runner", "start", "relay_connect", "warm_up", "finish_startup_restore", "handle_message", "agent", "api_request"];
 
 /// Each call's hop to the platform in `a_cold_wake_by_its_steps`: a guess
 /// (the hop from a container to the cell is not measured), so the boot's
@@ -885,6 +907,7 @@ async fn a_cold_wake_by_its_steps() {
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
     fake.until(180_000, "the first start's reply", answered(&first)).await;
     eprintln!("hermes: a first start, its steps since docker run: {}", cold_steps(&c.logs(), from, &fake, &chat, &first, &model));
+    eprintln!("hermes: a first start, Hermes' own: {}", hermes_steps(&c.logs(), from, HERMES_STEPS));
     for wake in 1..=5 {
         let (_, code) = c.sigterm();
         assert_eq!(code, 0, "a clean stop before wake {wake}");
@@ -893,6 +916,7 @@ async fn a_cold_wake_by_its_steps() {
         c.start();
         fake.until(180_000, "a snapshot wake's reply", answered(&message)).await;
         eprintln!("hermes: snapshot wake {wake}, its steps since its start: {}", cold_steps(&c.logs(), from, &fake, &chat, &message, &model));
+        eprintln!("hermes: snapshot wake {wake}, Hermes' own: {}", hermes_steps(&c.logs(), from, HERMES_STEPS));
         // the last life is ended, and each profile written, before the gateway starts
         let events = events_since(&c.logs(), from);
         let gateway = at_event(&events, "boot.ready", None);
