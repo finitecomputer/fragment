@@ -25,10 +25,11 @@
 //!   person wiped) deletes all of it (`Forget`).
 //! - **Who puts an agent on it**: an operator, of their own agent, while
 //!   the deployment's switch is on (`FRAGMENT_PLATFORM_AGENTS`), by
-//!   `PUT /api/platform/agents/{fragment}`; `DELETE` takes it off.
+//!   `PUT /api/platform/agents/{fragment}`; `DELETE` takes it off, and
+//!   `GET` says whether it is there (the shell lists their agents so).
 
 use fragment_core::host;
-use fragment_proto::{valid_fragment_name, ErrorCode, IdentityKind};
+use fragment_proto::{valid_fragment_name, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 #[cfg(feature = "cell")]
@@ -128,18 +129,22 @@ impl PlatformEgress {
     }
 }
 
-/// `PUT|DELETE /api/platform/agents/{fragment}` (the router resolved the
-/// signer `who`): its agent put on the platform, or taken off it, by its
-/// owner, who is one of the deployment's operators, while the deployment
-/// runs agents there. A deployment that does not is 404, as if the route
-/// were none.
+/// `GET|PUT|DELETE /api/platform/agents/{fragment}` (the router resolved
+/// the signer `who`): whether its agent runs on the platform, and its
+/// identity when it does; its agent put there, or taken off, by its owner,
+/// who is one of the deployment's operators, while the deployment runs
+/// agents there. A deployment that does not is 404, as if the route were
+/// none.
 pub(crate) async fn route(env: &Env, who: &Signed, method: Method, rest: &[&str]) -> CellResult<Response> {
     let cfg = Config::from_env(env);
     let fragment = match rest {
         ["agents", fragment] if cfg.platform_agents => *fragment,
         _ => return Err(CellError::new(ErrorCode::NotFound, "no such route")),
     };
-    if who.identity.kind != IdentityKind::Person || !fragment_core::permit::operator(cfg.operators()?, Some(&who.identity.id), who.key.as_deref()) {
+    // an operator however they ask (decision 59): signed, or through the
+    // shell's session, which names no key
+    let view = crate::ask_registry(env, &crate::registry::calls::View { identity: None, by: crate::registry::calls::By::Identity(who.identity.id.clone()) }).await?;
+    if !crate::orgs::is_operator(cfg, &view)? {
         return Err(CellError::new(ErrorCode::Forbidden, "only the deployment's operators run an agent on the platform"));
     }
     if !valid_fragment_name(fragment) {
@@ -160,6 +165,14 @@ pub(crate) async fn route(env: &Env, who: &Signed, method: Method, rest: &[&str]
             crate::fragment::ask(env, fragment, "computer/unassign", &asked).await?;
             crate::fragment::json_response(&json!({ "agent": fragment, "host": null }))
         }
-        _ => Err(CellError::invalid("PUT puts an agent on the platform; DELETE takes it off")),
+        Method::Get => {
+            let hosted = crate::fragment::ask(env, fragment, "computer/hosted", &asked).await?;
+            let answer = match hosted["identity"].as_str() {
+                Some(identity) => json!({ "agent": fragment, "host": host::PLATFORM, "identity": fragment_core::npub::display(identity) }),
+                None => json!({ "agent": fragment, "host": null }),
+            };
+            crate::fragment::json_response(&answer)
+        }
+        _ => Err(CellError::invalid("GET says whether an agent runs on the platform; PUT puts it there; DELETE takes it off")),
     }
 }

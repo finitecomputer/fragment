@@ -982,7 +982,14 @@ async fn identities(mut req: Request, env: &Env, ctx: &Context, url: &Url, rest:
         }
         (Method::Get, [id]) => {
             let identity = named_identity(id)?;
-            json_answer(&ask_registry(env, &calls::View { identity, by: by() }).await?)
+            let mut view = ask_registry(env, &calls::View { identity, by: by() }).await?;
+            // whether they may put an agent on the platform: an operator,
+            // while the deployment runs agents there (finite_agent.rs)
+            let cfg = Config::from_env(env);
+            if *id == "me" && cfg.platform_agents && orgs::is_operator(cfg, &view)? {
+                view.platform_agents = Some(true);
+            }
+            json_answer(&view)
         }
         (Method::Post, [id, "keys"]) => {
             let identity = named_identity(id)?;
