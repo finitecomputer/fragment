@@ -79,6 +79,18 @@ mod tests {
         }
     }
 
+    /// Goal: the agent's guide names a hold's bound as the platform keeps
+    /// it (`AWAKE_FOR_MAX_MS`), never a copy that drifts from it.
+    #[test]
+    fn the_guide_names_the_bound_the_platform_keeps() {
+        let guide = include_str!("../GUIDE.md").split_whitespace().collect::<Vec<_>>().join(" ");
+        let hours = AWAKE_FOR_MAX_MS / 3_600_000;
+        assert_eq!(hours * 3_600_000, AWAKE_FOR_MAX_MS, "a bound in whole hours");
+        for said in [format!("({hours} hours at most an ask; asking again moves the end later)"), format!("its computer awake for a job ({hours}h at most)")] {
+            assert!(guide.contains(&said), "GUIDE.md says {said}");
+        }
+    }
+
     /// Goal: an ask names its reason and time, or ends with `--end`
     /// alone; both at once is no ask. Method: the command lines clap takes.
     #[test]
