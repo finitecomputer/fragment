@@ -237,9 +237,18 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             headers.set("x-fragment-relay-ms", &fragment_core::relay::MS_MAX.to_string())?;
             return Ok(Response::empty()?.with_headers(headers));
         }
-        "/api/computer/keepalive" => {
+        // the keepalive, and the notices socket (told which chat has news,
+        // keeping nothing awake): each the computer object's own WebSocket
+        "/api/computer/keepalive" | "/api/computer/notices" => {
+            let kind = path.trim_start_matches("/api/computer/");
+            // a page in the guest's browser could open it too (a browser
+            // names its page's origin on every WebSocket); the guest's own
+            // client names none
+            if kind == "notices" && req.headers().get("origin")?.is_some() {
+                return Err(CellError::new(ErrorCode::Forbidden, "the notices socket is the guest's own, not a page's"));
+            }
             let headers = Headers::new();
-            headers.set(KIND_HEADER, "keepalive")?;
+            headers.set(KIND_HEADER, kind)?;
             for k in ["upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"] {
                 if let Some(v) = req.headers().get(k)? {
                     headers.set(k, &v)?;
@@ -248,7 +257,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             headers.set("connection", "Upgrade")?;
             let mut init = RequestInit::new();
             init.with_method(Method::Get).with_headers(headers);
-            let inner = Request::new_with_init("https://computer.internal/keepalive", &init)?;
+            let inner = Request::new_with_init(&format!("https://computer.internal/{kind}"), &init)?;
             // the computer object's refusal, said to its guest as the edge says one
             let reference = crate::error::reference_of(&req)?;
             let answered = crate::routed::send(env, "COMPUTER", computer, inner).await?;

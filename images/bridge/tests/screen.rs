@@ -305,7 +305,7 @@ async fn a_cards_answer_for_the_computer_reaches_its_runtime_alone() {
     write_screens(&dir, &[]);
     let chat = fake.chat("talk", &["juniper"]);
     let (running, base) = bridge(&fake, &dir).await;
-    fake.until(10_000, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(10_000, "the bridge to follow", |w| w.follows() >= 2).await;
 
     let (status, page) = support::http(&base, "GET", "/answer/", &[], b"").await;
     assert!(status == 200 && page.contains("card-to-computer") && page.contains("computer-answered"), "its page: {status}");

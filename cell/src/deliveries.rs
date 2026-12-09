@@ -81,6 +81,13 @@ struct PendingPush {
     upto: i64,
 }
 
+/// Which chat has news, for whom: a wake's notice its computer's guest
+/// is sent on its notices socket (computer/calls.rs `WakeUp`), naming
+/// record `seq` of `channel` in `fragment` for the agent `agent`.
+pub(crate) fn posted(agent: &str, fragment: &str, channel: &str, seq: i64) -> String {
+    json!({ "type": "posted", "agent": fragment_core::npub::display(agent), "fragment": fragment, "channel": channel, "seq": seq }).to_string()
+}
+
 /// Whom a wake subscription wakes, by its URL (runs_on.rs `wake_url`).
 enum Waking {
     /// An agent, by its fragment, which wakes the computer it runs on.
@@ -340,17 +347,20 @@ impl FragmentCell {
     /// once), or a computer by a subscription from before. Whether anything
     /// was woken.
     async fn wake_up(&self, w: &Wake, fragment: &str, incarnation: &str) -> CellResult<bool> {
+        // its subscriber, in the turn `sub_may_read` decided in (its guest
+        // reads the record as that agent)
+        let Some((identity, _)) = self.sub_of(w.sub, incarnation)? else { return Ok(false) };
         match &w.to {
             Waking::Agent(agent) => {
-                let Some((identity, _)) = self.sub_of(w.sub, incarnation)? else { return Ok(false) };
-                let asked = AgentWake { identity, at: w.at };
+                let asked = AgentWake { identity, fragment: fragment.to_string(), channel: w.channel.clone(), seq: w.seq, at: w.at };
                 match agent == fragment {
                     true => self.agent_wake(asked).await,
                     false => crate::fragment::call(&self.env, agent, &asked).await,
                 }
             }
             Waking::Computer(computer) => {
-                let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at };
+                let notice = Some(posted(&identity, fragment, &w.channel, w.seq));
+                let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at, notice };
                 crate::computer::tell(&self.env, computer, &asked).await.map(|()| true)
             }
         }

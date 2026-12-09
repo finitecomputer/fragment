@@ -40,14 +40,18 @@ Their shapes are docs/api.md's; `api.rs` has one method per route. Each
 acts as one of the computer's agents (`x-fragment-agent`), but the
 computer's own:
 
-- the computer's: `GET /api/computer` (`?simplex=1` from an image that
+- the computer's: `GET /api/computer`, read at its start, at each
+  `computer` notice (its notices socket opens with one:
+  docs/computers.md), when its reach has news, and again on a backoff
+  when a read fails or comes short (an `agent.json` unread, a view
+  `partial`) (`?simplex=1` from an image that
   names a SimpleX core; on a disk, what its mount did, until a read has
   said it: `disk.rs`), `POST /api/computer/door`, and the WebSockets
-  `GET /api/computer/keepalive` and `GET /api/computer/relay`;
+  `GET /api/computer/keepalive`, `GET /api/computer/notices` and
+  `GET /api/computer/relay`;
 - what an agent follows: `GET /api/fragments`, and on each fragment
   `GET …/channels`, `…/channels/{c}`, `…/members` and `…/subscriptions`
-  (`POST` one when it has none), `GET /f/{f}/__people`, and the
-  `/f/{f}/__live` socket;
+  (`POST` one when it has none), and `GET /f/{f}/__people`;
 - what it writes: `POST …/channels/chat`, `…/channels/work` and its own
   `…/channels/tasks` (an ask's answer), `PUT …/channels/chat/draft`,
   `PUT` and `GET …/blobs/{sha256}` (an upload refused, as a viewer's in
@@ -61,6 +65,31 @@ The script runtime also calls its own fragment's `…/schedules?for=`, and
 a connector's `…/door?for=` (the lanes' refused bind). `hermes-boot`
 calls its own fragment's `…/files`, `…/file` and `POST …/files`, and its
 owner's skills' `…/files?for=` and `…/file?for=`.
+
+## What it follows
+
+Each agent follows its own `tasks` and the `chat` of every other
+fragment it is in and may post in: a wake subscription made at first
+sight (`LOOKS_AT_ONCE` such looks at a time, apart from reads), and the
+channel read from the engine's cursor. The notices socket
+(docs/computers.md) says which chat has news for which agent, and the
+bridge reads that chat; each time the socket opens (a start, or again
+after a deploy cut it), it reads every chat once, each agent's `tasks`
+first, then the latest, `SWEEP_READS_AT_ONCE` at a time. A wake's notice
+comes as it opens (the platform held it), so the chat that woke the
+computer is read at once, not at its turn in that read; the log's
+`notices.first` says how soon a socket's first notice came. A `joined` on
+`tasks` names the chat to follow, and makes every view of that chat
+stale before its next record. An agent's fragments are listed at a start
+and every `DISCOVER_EVERY_MS`, one listing at a time: a chat never seen
+is read, and one no longer listed is looked at again, where the bridge
+finds its agent gone (a public chat still reads, but refuses a
+non-member's subscription) and lets its turns there go. A fragment with no
+chat the agent may post in is looked at again at each listing. Nothing
+caps the chats followed but the listing's own answer: one idle costs a
+subscription and a task that waits. A platform that refuses the socket
+has every chat read every `NOTICES_REFUSED_SWEEP_MS` instead
+(docs/technical-debt-ledger.md).
 
 ## Settings
 
@@ -596,9 +625,14 @@ never reaches another agent's core.
 
 - **Only where the image names the core** (`BRIDGE_SIMPLEX_BIN`). The
   bridge's reads of its computer say so (`?simplex=1`), so its owner's
-  Settings offer SimpleX. And **only while the computer is always on**
+  Settings show its links. And **only while the computer is always on**
   (its view's `alwaysOn`: docs/billing.md): a computer that sleeps would
   hear nothing, so it runs no core.
+- **No new link is made here** (FIN-947): a new SimpleX link is a door
+  (templates/simplex, on every seat). Settings open this link page only
+  for an agent with a link made here before, as its SimpleX chat in their
+  list says (below), until it moves to a door: whom it is linked to,
+  Unlink, and Link again to reconnect.
 - **SimpleX is a chat of its own**: the agent's chat with its owner,
   labelled `<label>-simplex` and titled SimpleX (docs/api.md, "An
   agent's home"). Its name is chosen once and written to `link.json`

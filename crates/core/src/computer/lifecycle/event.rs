@@ -112,13 +112,6 @@ pub enum Event {
     /// Save `seq` of start `generation` failed (`seq` 0: its hold found no
     /// container to save).
     SaveFailed { generation: u64, seq: u64, why: String },
-    /// The DO's final unmark (`SAVE_UNMARK`) succeeded on start `generation`,
-    /// removing `/run/computer/saving` and any hold markers (FIN-1134).
-    Unmarked { generation: u64 },
-    /// The DO's final unmark (`SAVE_UNMARK`) failed transiently (or the
-    /// container probe failed) on start `generation`: retry via alarm with
-    /// backoff without starting another save (FIN-1134).
-    UnmarkFailed { generation: u64 },
     /// The sleep `generation` finished: the container is gone.
     Asleep { generation: u64 },
     /// A disk's sleep `generation` finished, its final flush not ending in
