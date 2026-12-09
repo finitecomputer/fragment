@@ -1280,6 +1280,49 @@ pub fn gateway_env(listen: &str, gateway_id: &str, secret: &str) -> String {
 /// keeps its marker of each chat there (its `seen.rs`).
 pub use wire::profile_dir;
 
+/// The boot's steps on each `state.db` (`CLEAR_LEASES`,
+/// `SETTLE_CUT_TURNS`, `REFRESH_PROMPTS`), Python run with the databases
+/// as its arguments: `each_db(work)` runs `work(path)` for every one of
+/// them, at most four at once, and gives their answers in the order they
+/// were named, once every one has been tried; then the first that raised
+/// raises (its traceback the script's failure, as before). The databases
+/// are each a profile's own, and nothing in one step waits on another's:
+/// they wait on the disk, which on a computer's disk is a read of what its
+/// wake has not fetched (FIN-1203: 3.0 s to clear four agents' leases one
+/// after another), so a step's time is its slowest database's, not their
+/// sum. Four at once: a computer has two CPUs, and the waits are the
+/// disk's.
+macro_rules! each_db {
+    () => {
+        r#"from concurrent.futures import ThreadPoolExecutor
+def each_db(work):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tried = [pool.submit(work, p) for p in sys.argv[1:]]
+    return [t.result() for t in tried]
+"#
+    };
+}
+
+/// Clears the cross-process leases Hermes keeps in each `state.db` it is
+/// given (a session's turn, a compression: `end_previous_life`), run by
+/// Hermes' Python as the hermes user with the databases as its arguments.
+pub const CLEAR_LEASES: &str = concat!(
+    "import sqlite3, sys\n",
+    each_db!(),
+    r#"def clear(p):
+    c = sqlite3.connect(p, timeout=5)
+    try:
+        names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        for t in ('session_turn_leases', 'compression_locks'):
+            if t in names:
+                c.execute('DELETE FROM ' + t)
+        c.commit()
+    finally:
+        c.close()
+each_db(clear)
+"#
+);
+
 /// Settles each turn a restart cut, in Hermes' own sessions, before the
 /// gateway starts (docs/computers.md, Durability, P5), run by Hermes' Python as
 /// the hermes user with each `state.db` to look in as its arguments.
@@ -1318,15 +1361,18 @@ pub use wire::profile_dir;
 /// an upgrade closes what the last of the old image cut. Idempotent: a
 /// settled turn and a closed tail are passed over. Prints `{"lost": n,
 /// "dropped": n, "closed": n}`.
-pub const SETTLE_CUT_TURNS: &str = r#"import json, sys
+pub const SETTLE_CUT_TURNS: &str = concat!(
+    r#"import json, sys
 from pathlib import Path
 from hermes_state import SessionDB
 from hermes_state_runtime import begin_runtime_epoch, cancel_session_input, list_session_admissions, recover_session_inputs, resolve_unknown_session_input
 from gateway.session_ingress_media import release_admission_media
 from gateway.session_results import close_discarded_turn
 from gateway.session_unattended_unknown import is_unattended
-lost = dropped = closed = 0
-for p in sys.argv[1:]:
+"#,
+    each_db!(),
+    r#"def settle(p):
+    lost = dropped = closed = 0
     db = SessionDB(Path(p))
     try:
         epoch = begin_runtime_epoch(db, instance_id="fragment-boot")
@@ -1354,8 +1400,11 @@ for p in sys.argv[1:]:
                 closed += 1
     finally:
         db.close()
-print(json.dumps({"lost": lost, "dropped": dropped, "closed": closed}))
-"#;
+    return lost, dropped, closed
+settled = each_db(settle)
+print(json.dumps({"lost": sum(s[0] for s in settled), "dropped": sum(s[1] for s in settled), "closed": sum(s[2] for s in settled)}))
+"#
+);
 
 /// What `SETTLE_CUT_TURNS` printed: the lost turns it settled, the
 /// messages it dropped unrun, and the tails it closed with no admission
@@ -1418,19 +1467,21 @@ pub fn inputs_changed(stamp: Option<&str>, inputs: &str) -> bool {
 /// at boot before the gateway starts or beside it (Hermes takes a request
 /// while it runs, a warm agent included). Prints `{"asked": n}`, n the
 /// databases.
-pub const REFRESH_PROMPTS: &str = r#"import json, sys
+pub const REFRESH_PROMPTS: &str = concat!(
+    r#"import json, sys
 from pathlib import Path
 from hermes_state import SessionDB
-asked = 0
-for p in sys.argv[1:]:
+"#,
+    each_db!(),
+    r#"def ask(p):
     db = SessionDB(Path(p))
     try:
         db.request_prompt_refresh(None)
-        asked += 1
     finally:
         db.close()
-print(json.dumps({"asked": asked}))
-"#;
+print(json.dumps({"asked": len(each_db(ask))}))
+"#
+);
 
 /// What `REFRESH_PROMPTS` printed: the databases it asked (its last line),
 /// or why that is not its answer.
@@ -1492,6 +1543,53 @@ pub fn lean_plugins(plugins_root: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal (FIN-1203): the boot's steps on each `state.db` run at once,
+    /// so one database's wait holds up no other's: with the first's write
+    /// lock held by another process, the second's leases are cleared
+    /// before it lets go, and the step still fails for the first. Method:
+    /// `CLEAR_LEASES` (only the standard library's sqlite3, so the host's
+    /// `python3` runs it) on two databases. One after another, the second
+    /// waited the first's 5 s, then the first's failure ended the step,
+    /// and its leases were never cleared.
+    #[test]
+    fn a_database_that_waits_holds_up_no_other() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("hermes-boot-each-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, second) = (dir.join("a.db"), dir.join("b.db"));
+        let py = |script: &str, args: &[&std::path::Path]| Command::new("python3").arg("-c").arg(script).args(args).output().expect("the host's python3");
+        let made = py("import sqlite3, sys\nfor p in sys.argv[1:]:\n    c = sqlite3.connect(p)\n    c.execute('CREATE TABLE session_turn_leases (id TEXT)')\n    c.execute(\"INSERT INTO session_turn_leases VALUES ('cut')\")\n    c.commit()\n", &[&first, &second]);
+        assert!(made.status.success(), "{made:?}");
+        let leases = |p: &std::path::Path| {
+            let out = py("import sqlite3, sys\nprint(sqlite3.connect(sys.argv[1], timeout=0).execute('SELECT count(*) FROM session_turn_leases').fetchone()[0])", &[p]);
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+        };
+        let mut locker = Command::new("python3")
+            .args(["-c", "import sqlite3, sys, time\nc = sqlite3.connect(sys.argv[1], isolation_level=None)\nc.execute('BEGIN EXCLUSIVE')\nprint('locked', flush=True)\ntime.sleep(20)"])
+            .arg(&first)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufReader::new(locker.stdout.take().unwrap()).read_line(&mut said).unwrap();
+        assert_eq!(said.trim(), "locked");
+        let began = std::time::Instant::now();
+        let clearing = Command::new("python3").arg("-c").arg(CLEAR_LEASES).args([&first, &second]).stderr(Stdio::piped()).spawn().unwrap();
+        while leases(&second) != Some(0) && began.elapsed() < std::time::Duration::from_secs(4) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let cleared_in = began.elapsed();
+        let still_locked = locker.try_wait().unwrap().is_none();
+        let done = clearing.wait_with_output().unwrap();
+        let _ = locker.kill();
+        let _ = locker.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(still_locked && cleared_in < std::time::Duration::from_secs(4), "the second's leases cleared in {cleared_in:?}, the first still locked: {still_locked}");
+        assert!(!done.status.success() && String::from_utf8_lossy(&done.stderr).contains("database is locked"), "the first's failure is the step's: {done:?}");
+    }
 
     /// Goal (Austin, 2026-11-17: `VOICE` never reached an open chat):
     /// a boot asks the sessions to rebuild their stored prompts exactly when
