@@ -98,7 +98,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::limits;
 use crate::net::{self, Body};
 use crate::records::{Outcome, Step};
-use crate::runtime::{Command, Event, LocalFile, Kept, Runtime, RuntimeError, RuntimeFuture, RuntimeIo, TurnStart};
+use crate::runtime::{Command, Event, Kept, LocalFile, OwnerOnlyCheck, Runtime, RuntimeError, RuntimeFuture, RuntimeIo, TurnStart};
 use crate::scratch::{InUse, NoRoom, Reservation, Scratch};
 use crate::transfer::Unreceived;
 use wire::{Action, FromGateway};
@@ -275,6 +275,9 @@ struct Inflight {
     /// parts they are in with their text as it stands.
     pictures: usize,
     pictured: HashMap<u32, String>,
+    /// Owner-only `brains.txt` roster carried on this turn; recorded into
+    /// `Loop::brains_sent` only once Hermes acknowledges delivery (FIN-960).
+    pending_brains: Option<String>,
 }
 
 impl Inflight {
@@ -365,7 +368,7 @@ async fn run(cfg: RelayConfig, listener: std::net::TcpListener, mut io: RuntimeI
         tokio::spawn(net::serve(listener, handler, io.shutdown.clone()));
     }
 
-    let mut st = Loop { cfg, events: io.events.clone(), media, scratch, wire_tx, inflight: HashMap::new(), by_chat: HashMap::new(), answers: Vec::new(), asides: VecDeque::new(), activity: std::collections::BTreeSet::new(), conn: None, greeted: false, next_message: 0, next_order: 0 };
+    let mut st = Loop { cfg, events: io.events.clone(), media, scratch, wire_tx, inflight: HashMap::new(), by_chat: HashMap::new(), brains_sent: HashMap::new(), check_owner_only: io.check_owner_only, answers: Vec::new(), asides: VecDeque::new(), activity: std::collections::BTreeSet::new(), conn: None, greeted: false, next_message: 0, next_order: 0 };
     let mut shutdown = io.shutdown.clone();
     // bounded by the bridge's life: one input per pass, ended by shutdown
     loop {
@@ -615,6 +618,13 @@ struct Loop {
     wire_tx: mpsc::Sender<Wire>,
     inflight: HashMap<String, Inflight>,
     by_chat: HashMap<String, String>,
+    /// Last owner-only `brains.txt` roster text acknowledged by Hermes per
+    /// chat session, paired with when it was acked so idle/daily session
+    /// resets still receive the roster again (FIN-960).
+    brains_sent: HashMap<String, (String, tokio::time::Instant)>,
+    /// Live owner-only audience revalidator invoked immediately before Relay
+    /// builds an outbound frame carrying `brains.txt`. `None` fails closed.
+    check_owner_only: Option<OwnerOnlyCheck>,
     /// Activity sockets currently reporting children running.
     activity: std::collections::BTreeSet<u64>,
     answers: Vec<PendingAnswer>,
@@ -662,7 +672,7 @@ impl Loop {
 
     async fn command(&mut self, c: Command) {
         match c {
-            Command::Start(ts) => self.start(*ts),
+            Command::Start(ts) => self.start(*ts).await,
             // A turn let go by the bridge (gone quiet, its agent gone) is
             // stopped as a Stop stops it, as Claude Code's is: once its
             // proof is gone it goes on as no one's ask (FIN-720). Its end,
@@ -782,7 +792,7 @@ impl Loop {
         }
     }
 
-    fn start(&mut self, ts: TurnStart) {
+    async fn start(&mut self, ts: TurnStart) {
         let chat = wire::chat_id(&ts.fragment, &ts.agent.fragment, ts.room.as_deref());
         let profile = wire::profile(&ts.agent.fragment);
         if let Some(old) = self.by_chat.get(&chat).cloned() {
@@ -814,18 +824,45 @@ impl Loop {
         // File notes belong after the new message's words. Hermes prepends
         // voice transcripts, so a channel-context block for the files would
         // leave those words above it and the "new message" empty.
-        // Menu commands keep their text verbatim.
-        let (text, context) = if ts.command {
+        // Menu commands keep their text verbatim; a session reset clears our
+        // remembered roster so the fresh session receives it again.
+        let (text, base_context) = if ts.command {
+            self.brains_sent.remove(&chat);
             (ts.text.clone(), super::with_files(ts.note.as_deref().unwrap_or(""), &ts.asker_name, ts.attachments.len(), &ts.files))
         } else {
-            (super::with_files(&ts.text, &ts.asker_name, ts.attachments.len(), &ts.files), ts.note.clone().unwrap_or_default())
+            let note = ts.note.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or("").to_string();
+            (super::with_files(&ts.text, &ts.asker_name, ts.attachments.len(), &ts.files), note)
         };
-        let m = wire::Inbound { chat: &chat, chat_name: &ts.chat_name, profile: &profile, message_id: &ts.turn, user_id: &ts.asker, user_name: &ts.asker_name, text: &text, media: &hosted, context: Some(&context), command: ts.command, quote: ts.quote.as_ref(), topic: wire::topic(ts.simplex) };
-        let frame = wire::inbound(&m, &ts.turn);
+        let base_inbound = wire::Inbound { chat: &chat, chat_name: &ts.chat_name, profile: &profile, message_id: &ts.turn, user_id: &ts.asker, user_name: &ts.asker_name, text: &text, media: &hosted, context: Some(&base_context), command: ts.command, quote: ts.quote.as_ref(), topic: wire::topic(ts.simplex) };
+        // Always retain the roster-free frame for reconnect replays so a
+        // cached roster can never be delivered later after an audience change.
+        let replay_frame = wire::inbound(&base_inbound, &ts.turn);
+        let verified_brains = if !ts.command && self.conn.is_some() && self.greeted {
+            if let Some(brains) = owner_brains(self.cfg.home.as_deref(), &chat, &ts, &self.brains_sent, tokio::time::Instant::now()) {
+                let ok = match &self.check_owner_only {
+                    Some(check) => check(ts.agent.fragment.clone(), ts.fragment.clone(), ts.agent.owner.clone()).await,
+                    None => false,
+                };
+                ok.then_some(brains)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (first_frame, candidate_brains) = match verified_brains {
+            Some(b) => {
+                let ctx = if base_context.is_empty() { b.clone() } else { format!("{b}\n\n{base_context}") };
+                let with_brains = wire::Inbound { context: Some(&ctx), ..base_inbound };
+                (wire::inbound(&with_brains, &ts.turn), Some(b))
+            }
+            None => (replay_frame.clone(), None),
+        };
         self.next_order += 1;
         let turn = ts.turn.clone();
-        let sent = self.send(frame.clone());
-        self.inflight.insert(turn.clone(), Inflight { start: ts, chat: chat.clone(), profile, order: self.next_order, frame, acked: false, sent, parts: HashMap::new(), next_part: 1, said: false, stopped: false, asking: false, hearing: false, carded: false, worded: false, drafting: false, worded_since_step: false, unworded_step: false, late_reply: None, queue: VecDeque::new(), words_at: None, held_at: None, ending: false, taken: Vec::new(), pictures: 0, pictured: HashMap::new() });
+        let sent = self.send(first_frame);
+        let pending_brains = if sent { candidate_brains } else { None };
+        self.inflight.insert(turn.clone(), Inflight { start: ts, chat: chat.clone(), profile, order: self.next_order, frame: replay_frame, acked: false, sent, parts: HashMap::new(), next_part: 1, said: false, stopped: false, asking: false, hearing: false, carded: false, worded: false, drafting: false, worded_since_step: false, unworded_step: false, late_reply: None, queue: VecDeque::new(), words_at: None, held_at: None, ending: false, taken: Vec::new(), pictures: 0, pictured: HashMap::new(), pending_brains });
         self.by_chat.insert(chat, turn.clone());
         crate::ev!("relay.inbound", { "turn": turn, "sent": sent });
     }
@@ -895,6 +932,9 @@ impl Loop {
     async fn frame(&mut self, f: FromGateway) {
         match f {
             FromGateway::Hello => {
+                // Hermes reconnected (possibly after restart/session close):
+                // clear remembered rosters so fresh sessions get `brains.txt`.
+                self.brains_sent.clear();
                 self.greet(true).await;
                 if let Some((_, tx)) = &self.conn {
                     let _ = tx.try_send(Message::text(wire::descriptor()));
@@ -915,7 +955,11 @@ impl Loop {
                 // every answer, then every Stop: Hermes drops what it
                 // already saw.
                 let mut unacked: BTreeMap<u64, (String, String)> = BTreeMap::new();
-                for (id, f) in self.inflight.iter().filter(|(_, f)| !f.acked) {
+                for (id, f) in self.inflight.iter_mut().filter(|(_, f)| !f.acked) {
+                    // Replayed turns always use the roster-free frame (`f.frame`)
+                    // with the same buffer_id; clear `pending_brains` so a later
+                    // ack does not record an unsent roster.
+                    f.pending_brains = None;
                     unacked.insert(f.order, (id.clone(), f.frame.clone()));
                 }
                 for (id, frame) in unacked.into_values() {
@@ -933,9 +977,10 @@ impl Loop {
                 }
             }
             FromGateway::InboundAck { buffer_id } => {
-                if let Some(f) = self.inflight.get_mut(&buffer_id) {
+                let acked_brains = if let Some(f) = self.inflight.get_mut(&buffer_id) {
                     if !f.acked {
                         f.acked = true;
+                        let brains = f.pending_brains.take().map(|b| (f.chat.clone(), b));
                         // Stopped before Hermes took it: tell it now.
                         let stop = f.stopped.then(|| wire::interrupt(&f.profile, &f.chat));
                         if let Some(frame) = stop {
@@ -943,9 +988,16 @@ impl Loop {
                         }
                         crate::ev!("relay.acked", { "turn": buffer_id });
                         self.emit(Event::Taken { turn: buffer_id.clone() }).await;
+                        brains
+                    } else {
+                        None
                     }
                 } else {
                     self.answers.retain(|a| a.buffer != buffer_id);
+                    None
+                };
+                if let Some((chat, roster)) = acked_brains {
+                    self.brains_sent.insert(chat, (roster, tokio::time::Instant::now()));
                 }
             }
             FromGateway::GoingIdle => {
@@ -1418,5 +1470,190 @@ impl Loop {
             f.said = true;
             f.went_on();
         }
+    }
+}
+
+/// Re-attach `brains.txt` after this interval so Hermes idle/daily session
+/// resets or context compaction never leave a chat permanently without its
+/// Brains roster (FIN-960).
+const BRAINS_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Read the agent's owner-only Brains roster (`brains.txt`) only when the
+/// chat's verified audience is exclusively the agent's owner (`ts.owner_only`),
+/// the asker is the owner, and it is neither a room nor a command — and emit
+/// it only when not already acknowledged within `BRAINS_TTL` with the same text.
+fn owner_brains(
+    home: Option<&std::path::Path>,
+    chat: &str,
+    ts: &TurnStart,
+    sent: &HashMap<String, (String, tokio::time::Instant)>,
+    now: tokio::time::Instant,
+) -> Option<String> {
+    if !ts.owner_only || ts.command || ts.room.is_some() || ts.asker != ts.agent.owner {
+        return None;
+    }
+    let path = wire::profile_dir(home?, &ts.agent.fragment).join(wire::BRAINS_FILE);
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prev, at)) = sent.get(chat) {
+        if prev == trimmed && now.saturating_duration_since(*at) < BRAINS_TTL {
+            return None;
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod brains_tests {
+    use super::*;
+    use crate::runtime::Agent;
+
+    fn turn(asker: &str, room: Option<&str>, command: bool, owner_only: bool) -> TurnStart {
+        TurnStart {
+            turn: "t1".into(),
+            agent: Agent { fragment: "juniper--k3x9".into(), identity: "npub1juniper".into(), name: "Juniper".into(), owner: "npub1paul".into(), credentials: vec![], key: None, runtime: None, claude: Default::default() },
+            fragment: "chat--k3x9".into(),
+            chat_name: "chat".into(),
+            seq: 1,
+            asker: asker.into(),
+            asker_name: "paul".into(),
+            text: "hi".into(),
+            attachments: vec![],
+            attachments_in: None,
+            late: None,
+            files: vec![],
+            routine: false,
+            claim_seq: None,
+            note: None,
+            age: None,
+            disk: None,
+            command,
+            reply_to: None,
+            quote: None,
+            simplex: false,
+            continues: None,
+            room: room.map(str::to_string),
+            place: None,
+            owner_only,
+        }
+    }
+
+    #[test]
+    fn owner_brains_is_attached_once_only_for_owner_only_chats() {
+        let dir = std::env::temp_dir().join(format!("bridge-owner-brains-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile = wire::profile_dir(&dir, "juniper--k3x9");
+        std::fs::create_dir_all(&profile).unwrap();
+        let file = profile.join(wire::BRAINS_FILE);
+        let r1 = "Your owner's brains: Garden (garden--k3x9, editor).";
+        std::fs::write(&file, format!("{r1}\n")).unwrap();
+        let mut sent = HashMap::new();
+        let t0 = tokio::time::Instant::now();
+        // Shared multi-person chat (owner_only = false) never receives owner's private brains
+        assert_eq!(owner_brains(Some(&dir), "shared", &turn("npub1paul", None, false, false), &sent, t0), None);
+        assert_eq!(owner_brains(Some(&dir), "dm", &turn("npub1teammate", None, false, true), &sent, t0), None);
+        assert_eq!(owner_brains(Some(&dir), "room", &turn("npub1paul", Some("C0123"), false, true), &sent, t0), None);
+        assert_eq!(owner_brains(Some(&dir), "dm", &turn("npub1paul", None, true, true), &sent, t0), None);
+        // Before ack, a retry/next turn still gets the roster (never suppressed before delivery)
+        assert_eq!(owner_brains(Some(&dir), "dm", &turn("npub1paul", None, false, true), &sent, t0).as_deref(), Some(r1));
+        assert_eq!(owner_brains(Some(&dir), "dm", &turn("npub1paul", None, false, true), &sent, t0).as_deref(), Some(r1));
+        // Once acked, unchanged roster is suppressed within TTL
+        sent.insert("dm".into(), (r1.into(), t0));
+        assert_eq!(owner_brains(Some(&dir), "dm", &turn("npub1paul", None, false, true), &sent, t0 + std::time::Duration::from_secs(60)), None);
+        // After TTL (idle/daily reset), roster is sent again
+        assert_eq!(owner_brains(Some(&dir), "dm", &turn("npub1paul", None, false, true), &sent, t0 + BRAINS_TTL).as_deref(), Some(r1));
+        // When roster changes within TTL, next turn receives the updated roster
+        let r2 = "Your owner's brains: Garden (garden--k3x9, editor); Ops (ops--a1b2, editor).";
+        std::fs::write(&file, format!("{r2}\n")).unwrap();
+        assert_eq!(owner_brains(Some(&dir), "dm", &turn("npub1paul", None, false, true), &sent, t0 + std::time::Duration::from_secs(60)).as_deref(), Some(r2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_revalidates_before_send_and_omits_roster_on_reconnect_replay() {
+        let dir = std::env::temp_dir().join(format!("bridge-relay-brains-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile = wire::profile_dir(&dir, "juniper--k3x9");
+        std::fs::create_dir_all(&profile).unwrap();
+        let roster = "Your owner's brains: Garden (garden--k3x9, editor).";
+        std::fs::write(profile.join(wire::BRAINS_FILE), format!("{roster}\n")).unwrap();
+
+        let make_loop = |allow: Arc<std::sync::atomic::AtomicBool>, calls: Arc<std::sync::atomic::AtomicUsize>| {
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            let (wire_tx, _wire_rx) = mpsc::channel(16);
+            let media_dir = dir.join("media");
+            std::fs::create_dir_all(&media_dir).unwrap();
+            let cfg = RelayConfig { listen: "127.0.0.1:0".parse().unwrap(), gateway_id: "g".into(), secret: "s".into(), media_dir: media_dir.clone(), media_max_bytes: 1024, media_local: true, home: Some(dir.clone()) };
+            let check: OwnerOnlyCheck = Arc::new(move |_, _, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let ok = allow.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { ok })
+            });
+            Loop {
+                cfg,
+                events: ev_tx,
+                media: Arc::new(Mutex::new(MediaTable::default())),
+                scratch: Arc::new(Scratch::new(media_dir, 1024).unwrap()),
+                wire_tx,
+                inflight: HashMap::new(),
+                by_chat: HashMap::new(),
+                brains_sent: HashMap::new(),
+                check_owner_only: Some(check),
+                answers: Vec::new(),
+                asides: VecDeque::new(),
+                activity: std::collections::BTreeSet::new(),
+                conn: None,
+                greeted: false,
+                next_message: 0,
+                next_order: 0,
+            }
+        };
+
+        // 1. Disconnected: skips check, stores roster-free frame, pending_brains is None
+        let allow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut st = make_loop(allow.clone(), calls.clone());
+        st.start(turn("npub1paul", None, false, true)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no HTTP check when disconnected");
+        assert!(!st.inflight["t1"].frame.contains(roster), "stored frame never caches roster");
+        assert!(st.inflight["t1"].pending_brains.is_none());
+
+        // 2. Connected + live check approves: first frame includes roster, stored replay omits it
+        let (ws1_tx, mut ws1_rx) = mpsc::channel(16);
+        st.conn = Some((1, ws1_tx));
+        st.greeted = true;
+        st.start(turn("npub1paul", None, false, true)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let first = ws1_rx.try_recv().unwrap().into_text().unwrap();
+        assert!(first.contains(roster), "live-verified initial frame carries roster");
+        assert!(!st.inflight["t1"].frame.contains(roster), "replay frame omits roster");
+        assert!(st.inflight["t1"].pending_brains.is_some());
+
+        // 3. Reconnect before ack: replays roster-free frame with same buffer_id and clears pending_brains
+        let (ws2_tx, mut ws2_rx) = mpsc::channel(16);
+        st.conn = Some((2, ws2_tx));
+        st.frame(FromGateway::Hello).await;
+        let _descriptor = ws2_rx.try_recv().unwrap();
+        let replayed = ws2_rx.try_recv().unwrap().into_text().unwrap();
+        let replayed_json: serde_json::Value = serde_json::from_str(&replayed).unwrap();
+        assert_eq!(replayed_json["bufferId"], "t1", "preserves bufferId on replay");
+        assert!(!replayed.contains(roster), "reconnect replay never sends stale roster");
+        assert!(st.inflight["t1"].pending_brains.is_none(), "pending_brains cleared on replay");
+        st.frame(FromGateway::InboundAck { buffer_id: "t1".into() }).await;
+        assert!(st.brains_sent.is_empty(), "ack of roster-free replay does not suppress future roster");
+
+        // 4. Connected + live check denies: outbound frame omits roster
+        allow.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut ts2 = turn("npub1paul", None, false, true);
+        ts2.turn = "t2".into();
+        st.start(ts2).await;
+        let denied = ws2_rx.try_recv().unwrap().into_text().unwrap();
+        assert!(!denied.contains(roster), "revoked audience never receives roster");
+        assert!(st.inflight["t2"].pending_brains.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

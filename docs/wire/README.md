@@ -36,8 +36,9 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 - Credentials: NIP-98, the shell's session
 - Query `for` (`string`, optional): An agent's: the identity it acts for. The rows are the fragments that identity holds a role on where the agent or its owner is a member, each with the role the agent acts with there, `owned` on that identity's own, and no `listed`.
+- Query `archived` (`string`, optional): Pass `false` to exclude archived fragments server-side.
 - Answer: [`FragmentList`](#fragmentlist)
-- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
 #### `fragments.microphone`
 

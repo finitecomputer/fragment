@@ -1928,6 +1928,7 @@ mod tests {
             disk: None,
             room: None,
             place: None,
+            owner_only: true,
         };
         assert_eq!(message(&ts), "[Recent channel messages]\nthe turn before was cut\n\n[New message]\n[Replying to your previous message: \"earlier\"]\n[paul] hi\n[paul sent a file: 'a.png' (image/png). It is on your computer at: /tmp/m/a.png]");
         // A message's lines after its first are indented, so none of them

@@ -204,9 +204,21 @@ struct Shared {
     /// The image's SimpleX, when it names a core: a move's routine waits
     /// for it (`feed`).
     simplex: Option<crate::simplex::run::Handle>,
+    /// This computer's active agents, updated alongside `Input::Agents`, so
+    /// `RuntimeLane` can verify every agent member of a chat belongs to the
+    /// same owner immediately before dispatching an owner-only turn.
+    agents: Mutex<Vec<Agent>>,
 }
 
 impl Shared {
+    fn set_agents(&self, agents: &[Agent]) {
+        *self.agents.lock().expect("agents") = agents.to_vec();
+    }
+
+    fn agents(&self) -> Vec<Agent> {
+        self.agents.lock().expect("agents").clone()
+    }
+
     fn cursor(&self, agent: &str, fragment: &str, channel: &str) -> u64 {
         self.cursors.lock().expect("cursors").get(&engine::cursor_key(agent, fragment, channel)).copied().unwrap_or(0)
     }
@@ -314,13 +326,30 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     let mut runtime_tasks = Vec::new();
     let mut runs = Vec::new();
     let marks = Marks::new(held_rx.clone());
+    let owner_only_check: crate::runtime::OwnerOnlyCheck = Arc::new({
+        let api = api.clone();
+        let shared = shared.clone();
+        move |agent, fragment, owner| {
+            let api = api.clone();
+            let agents = shared.agents();
+            Box::pin(async move {
+                match tokio::time::timeout(Duration::from_millis(limits::NOTE_READ_MS_MAX), verify_owner_only(&api, &agent, &fragment, &owner, &agents)).await {
+                    Ok(ok) => ok,
+                    Err(_) => {
+                        crate::ev!("owner_only.unread", { "fragment": fragment, "why": "the chat answered too slowly" });
+                        false
+                    }
+                }
+            })
+        }
+    });
     for (serves, runtime) in runtimes.into_inner() {
         engine = engine.with_runtime(&serves, runtime.menu());
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(256);
         let (event_tx, mut event_rx) = mpsc::channel::<Event>(1024);
         let (name, memory) = (runtime.name(), runtime.memory());
         runs.push(json!({ "serves": serves, "runtime": name }));
-        let task = tokio::spawn(runtime.run(RuntimeIo { commands: cmd_rx, events: event_tx, shutdown: stop.clone(), held: held_rx.clone(), unquiet: runtimes_unquiet.clone() }));
+        let task = tokio::spawn(runtime.run(RuntimeIo { commands: cmd_rx, events: event_tx, shutdown: stop.clone(), held: held_rx.clone(), unquiet: runtimes_unquiet.clone(), check_owner_only: Some(owner_only_check.clone()) }));
         runtime_tasks.push(Box::pin(async move { (name, task.await) }));
         to_runtime.insert(serves.clone(), (cmd_tx, memory));
         let inbox_tx = inbox_tx.clone();
@@ -463,6 +492,7 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
         Ok(())
     };
 
+    shared.set_agents(&computer.agents);
     let s = engine.step(Input::Agents(computer.agents.clone()), crate::log::now_ms());
     act(&engine, s)?;
     // its disk as its first view says it: filling, its agents are told at
@@ -536,6 +566,7 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                         screen_agents.send_if_modified(|was| if *was == now { false } else { *was = now; true });
                         // the roster first, then who of it is not ready: a turn
                         // starts on the runtime its agent names now
+                        shared.set_agents(&agents);
                         let s = engine.step(Input::Agents(agents.clone()), crate::log::now_ms());
                         if let Err(e) = act(&engine, s) {
                             break Err(e);
@@ -914,6 +945,15 @@ impl ViewCache {
         // the door this chat is of this agent's, as its own row says (the
         // connector's binding, while open: docs/api.md, "An agent's doors")
         self.view.door = members.iter().find(|m| m.principal == agent.identity).and_then(|m| m.door.clone()).filter(|d| records::door_ok(d));
+        self.view.any_door = members.iter().any(|m| m.door.is_some());
+        // Only check visibility when the chat's people are solely the agent's
+        // owner and no member row carries an external door; link/public chats
+        // are never private.
+        self.view.private = if !self.view.any_door && !self.view.people.is_empty() && self.view.people.iter().all(|p| p == &agent.owner) {
+            api.visibility(&agent.fragment, fragment).await.is_ok_and(|v| v == "members")
+        } else {
+            false
+        };
         // Who to name, at most `PEOPLE_MAX` (one `__people`): the writer whose
         // record asked first, then its people, then its other agents (an
         // agent's message, a hand-off, is told by its name: its title, as
@@ -1164,7 +1204,12 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
             match view.read(api, agent, fragment, Some(&record.principal)).await {
                 Ok(()) => {}
                 Err(e) if door && e.retryable() => return Some(Ended::Again(format!("its members did not read for its door (seq {}): {e}", record.seq))),
-                Err(e) => crate::ev!("view.unread", { "fragment": fragment, "error": e.to_string() }),
+                Err(e) => {
+                    // Fail closed on privacy when a view refresh fails so a stale
+                    // cache never qualifies a chat as owner-only.
+                    view.view.private = false;
+                    crate::ev!("view.unread", { "fragment": fragment, "error": e.to_string() });
+                }
             }
         }
         (Some(view.view.clone()), view.since)
@@ -2027,6 +2072,57 @@ impl Marks {
     }
 }
 
+/// True only when a fresh `GET /api/f/{chat}/members` response shows zero
+/// connector door bindings on any member row (including other same-owner
+/// agents), at least one human member all equal to `owner`, and every agent
+/// member belonging to this computer and the same `owner`.
+fn members_owner_only(members: &[api::Member], owner: &str, agents: &[Agent]) -> bool {
+    if members.iter().any(|m| m.door.is_some()) {
+        return false;
+    }
+    let mut has_person = false;
+    for m in members {
+        if m.kind == "agent" {
+            if !agents.iter().any(|x| x.identity == m.principal && x.owner == owner) {
+                return false;
+            }
+        } else {
+            has_person = true;
+            if m.principal != owner {
+                return false;
+            }
+        }
+    }
+    has_person
+}
+
+/// Revalidates a chat's live visibility and full membership immediately before
+/// Relay attaches private owner context so cached or scheduled views never
+/// authorize attaching it after a chat opens up, gains a guest, or binds a
+/// connector door. Fails closed on any error.
+async fn verify_owner_only(api: &Api, agent: &str, fragment: &str, owner: &str, agents: &[Agent]) -> bool {
+    let (members, visibility) = tokio::join!(api.members(agent, fragment), api.visibility(agent, fragment));
+    let members = match members {
+        Ok(m) => m,
+        Err(e) => {
+            crate::ev!("owner_only.unread", { "fragment": fragment, "error": e.to_string() });
+            return false;
+        }
+    };
+    let visibility = match visibility {
+        Ok(v) => v,
+        Err(e) => {
+            crate::ev!("owner_only.unread", { "fragment": fragment, "error": e.to_string() });
+            return false;
+        }
+    };
+    let ok = visibility == "members" && members_owner_only(&members, owner, agents);
+    if !ok {
+        crate::ev!("owner_only.revoked", { "fragment": fragment, "visibility": visibility });
+    }
+    ok
+}
+
 /// The message a turn's message quotes (`reply_to`, a seq on the chat's
 /// `chat`), read as the agent: its text (a command as typed; a file with no
 /// words, its names), cut to `QUOTE_TEXT_MAX_BYTES`, and whether it is the
@@ -2697,5 +2793,136 @@ mod tests {
         .join();
         assert!(ended.is_err());
         assert!(one.begin().is_some(), "a panicked read lets the next begin");
+    }
+
+    /// Goal (FIN-960): `verify_owner_only` revalidates live visibility and full
+    /// membership at turn dispatch, failing closed on link/public visibility,
+    /// guest people, foreign agents, a connector door bound to ANY member
+    /// (including another same-owner agent), or HTTP errors.
+    #[tokio::test]
+    async fn verify_owner_only_revalidates_live_audience_and_any_member_door() {
+        let a1 = crate::runtime::Agent { fragment: "juniper--k3x9".into(), identity: "npub1juniper".into(), name: "juniper".into(), owner: "npub1paul".into(), credentials: vec![], key: None, runtime: None, claude: Default::default() };
+        let a2 = crate::runtime::Agent { fragment: "cedar--m4p2".into(), identity: "npub1cedar".into(), name: "cedar".into(), owner: "npub1paul".into(), credentials: vec![], key: None, runtime: None, claude: Default::default() };
+        let computer_agents = vec![a1.clone(), a2.clone()];
+        let ts = crate::runtime::TurnStart {
+            turn: "t1".into(),
+            agent: a1.clone(),
+            fragment: "chat--a1b2".into(),
+            chat_name: "chat".into(),
+            seq: 1,
+            asker: "npub1paul".into(),
+            asker_name: "Paul".into(),
+            text: "hi".into(),
+            attachments: vec![],
+            attachments_in: None,
+            late: None,
+            files: vec![],
+            routine: false,
+            claim_seq: None,
+            note: None,
+            age: None,
+            disk: None,
+            command: false,
+            reply_to: None,
+            quote: None,
+            simplex: false,
+            continues: None,
+            room: None,
+            place: None,
+            owner_only: true,
+        };
+        let cases: Vec<(&str, u16, Value, u16, Value, bool)> = vec![
+            (
+                "private sole owner + own agents",
+                200,
+                json!({ "members": [
+                    { "principal": "npub1paul", "kind": "person", "role": "owner", "added_at": 1 },
+                    { "principal": "npub1juniper", "kind": "agent", "role": "editor", "added_at": 2 },
+                    { "principal": "npub1cedar", "kind": "agent", "role": "editor", "added_at": 3 }
+                ] }),
+                200,
+                json!({ "visibility": "members" }),
+                true,
+            ),
+            (
+                "visibility flipped to link",
+                200,
+                json!({ "members": [
+                    { "principal": "npub1paul", "kind": "person", "role": "owner", "added_at": 1 },
+                    { "principal": "npub1juniper", "kind": "agent", "role": "editor", "added_at": 2 }
+                ] }),
+                200,
+                json!({ "visibility": "link" }),
+                false,
+            ),
+            (
+                "guest person joined",
+                200,
+                json!({ "members": [
+                    { "principal": "npub1paul", "kind": "person", "role": "owner", "added_at": 1 },
+                    { "principal": "npub1skyler", "kind": "person", "role": "editor", "added_at": 2 },
+                    { "principal": "npub1juniper", "kind": "agent", "role": "editor", "added_at": 3 }
+                ] }),
+                200,
+                json!({ "visibility": "members" }),
+                false,
+            ),
+            (
+                "door bound to another same-owner agent",
+                200,
+                json!({ "members": [
+                    { "principal": "npub1paul", "kind": "person", "role": "owner", "added_at": 1 },
+                    { "principal": "npub1juniper", "kind": "agent", "role": "editor", "added_at": 2 },
+                    { "principal": "npub1cedar", "kind": "agent", "role": "editor", "added_at": 3, "door": "telegram" }
+                ] }),
+                200,
+                json!({ "visibility": "members" }),
+                false,
+            ),
+            (
+                "foreign agent in chat",
+                200,
+                json!({ "members": [
+                    { "principal": "npub1paul", "kind": "person", "role": "owner", "added_at": 1 },
+                    { "principal": "npub1juniper", "kind": "agent", "role": "editor", "added_at": 2 },
+                    { "principal": "npub1foreign", "kind": "agent", "role": "editor", "added_at": 3 }
+                ] }),
+                200,
+                json!({ "visibility": "members" }),
+                false,
+            ),
+            (
+                "status HTTP error fails closed",
+                200,
+                json!({ "members": [
+                    { "principal": "npub1paul", "kind": "person", "role": "owner", "added_at": 1 },
+                    { "principal": "npub1juniper", "kind": "agent", "role": "editor", "added_at": 2 }
+                ] }),
+                500,
+                json!({ "error": "boom" }),
+                false,
+            ),
+        ];
+        for (label, m_code, m_body, s_code, s_body, want) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+            let addr = listener.local_addr().expect("its address");
+            let (_stop_tx, stop) = watch::channel(false);
+            let answer = move |req: hyper::Request<hyper::body::Incoming>, _peer: std::net::SocketAddr| {
+                let m_body = m_body.clone();
+                let s_body = s_body.clone();
+                async move {
+                    let path = req.uri().path();
+                    if path.ends_with("/members") {
+                        crate::net::json_answer(hyper::StatusCode::from_u16(m_code).expect("code"), &m_body)
+                    } else {
+                        crate::net::json_answer(hyper::StatusCode::from_u16(s_code).expect("code"), &s_body)
+                    }
+                }
+            };
+            tokio::spawn(crate::net::serve(listener, answer, stop.clone()));
+            let api = Api::new(&format!("http://{addr}")).expect("an address");
+            let got = super::verify_owner_only(&api, &ts.agent.fragment, &ts.fragment, &ts.agent.owner, &computer_agents).await;
+            assert_eq!(got, want, "{label}");
+        }
     }
 }

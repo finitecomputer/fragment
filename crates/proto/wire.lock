@@ -617,6 +617,7 @@ field channels.read.query.before optional integer
 field channels.read.query.limit optional integer
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
+field fragments.list.query.archived optional string
 field fragments.list.query.for optional string
 field fragments.microphone.path.name required string
 field fragments.pin.path.name required string

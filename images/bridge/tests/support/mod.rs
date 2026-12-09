@@ -337,10 +337,10 @@ impl Runtime for Counting {
     }
 
     fn run(self: Box<Self>, io: RuntimeIo) -> RuntimeFuture {
-        let RuntimeIo { mut commands, events, shutdown, held, unquiet } = io;
+        let RuntimeIo { mut commands, events, shutdown, held, unquiet, check_owner_only } = io;
         let (to_inner, inner_commands) = mpsc::channel::<Command>(256);
         let runs = self.runs;
-        let inner = self.inner.run(RuntimeIo { commands: inner_commands, events, shutdown, held, unquiet });
+        let inner = self.inner.run(RuntimeIo { commands: inner_commands, events, shutdown, held, unquiet, check_owner_only });
         Box::pin(async move {
             // On the bridge's runtime, so a kill ends it with the bridge.
             tokio::spawn(async move {
@@ -380,10 +380,10 @@ impl Runtime for Refusing {
     }
 
     fn run(self: Box<Self>, io: RuntimeIo) -> RuntimeFuture {
-        let RuntimeIo { mut commands, events, shutdown, held, unquiet } = io;
+        let RuntimeIo { mut commands, events, shutdown, held, unquiet, check_owner_only } = io;
         let (to_inner, inner_commands) = mpsc::channel::<Command>(256);
         let refused = events.clone();
-        let inner = self.inner.run(RuntimeIo { commands: inner_commands, events, shutdown, held, unquiet });
+        let inner = self.inner.run(RuntimeIo { commands: inner_commands, events, shutdown, held, unquiet, check_owner_only });
         Box::pin(async move {
             // On the bridge's runtime, so a kill ends it with the bridge.
             tokio::spawn(async move {

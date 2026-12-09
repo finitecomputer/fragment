@@ -5658,3 +5658,23 @@ fn someone_heard_in_a_room_carries_no_mandate() {
     let t = started(&s).expect("the owner's turn").turn;
     assert_eq!(e.state().turns.get(t.as_str()).and_then(|t| t.mandate.clone()).as_deref(), Some("fm1.owner"), "its owner's words in a room carry theirs");
 }
+
+/// Goal (FIN-960): `TurnStart.owner_only` is true only when the chat is
+/// members-only (`private`), has no external door, has solely `agent.owner`
+/// among its people, and has only this computer's own agents for that owner.
+#[test]
+fn owner_only_gate_requires_private_sole_owner_and_own_agents() {
+    let a = agent("juniper");
+    let check = |v: ChatView| {
+        let mut e = engine(std::slice::from_ref(&a));
+        let s = said(&mut e, &a, &v, 1, "npub1paul", json!({ "text": "hi" }), T0);
+        started(&s).expect("turn").owner_only
+    };
+    let sole = ChatView { agents: vec![a.identity.clone()], people: vec!["npub1paul".into()], private: true, ..ChatView::default() };
+    assert!(check(sole.clone()), "members-only chat with sole owner and own agent is owner_only");
+    assert!(!check(ChatView { private: false, ..sole.clone() }), "link/public or stale view is never owner_only");
+    assert!(!check(ChatView { people: vec!["npub1paul".into(), "npub1skyler".into()], ..sole.clone() }), "shared chat with another person is never owner_only");
+    assert!(!check(ChatView { agents: vec![a.identity.clone(), "npub1foreign".into()], ..sole.clone() }), "chat with foreign/guest agent is never owner_only");
+    assert!(!check(ChatView { door: Some("telegram".into()), ..sole.clone() }), "door chat is never owner_only");
+    assert!(!check(ChatView { any_door: true, ..sole }), "door bound to another agent in the chat is never owner_only");
+}
