@@ -3513,6 +3513,14 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let unscripted = |s: &mut Suite, label: &str| s.skip(label, "it needs the stub image's scripted runtime, and this computer runs the deployment's own image");
     let again = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
     s.ok("making it again answers the same one", again.status == 200 && again.body["computer"] == id.as_str(), &again);
+    if fakes {
+        // its view lists every route the deployment does, in its order, each
+        // by its name and label, and names the default (FIN-1185)
+        use fragment_core::models::{DEEPSEEK_FLASH, INKLING_SMALL, MEDIUM_MODEL};
+        let choice = |name: &str, label: &str, id: &str| json!({ "name": name, "label": label, "private": false, "id": id, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH });
+        let listed = json!([choice("cheap", crate::RECOMMENDED_LABEL, DEEPSEEK_FLASH), choice("medium", crate::STANDARD_LABEL, MEDIUM_MODEL), choice(crate::THIRD_ROUTE, crate::THIRD_LABEL, INKLING_SMALL)]);
+        s.ok("its view lists each route the deployment does, in order, each by its name and label, and names the default", r.body["models"]["choices"] == listed && r.body["models"]["default"] == "cheap", &r.body["models"]);
+    }
     let origin = r.body["origin"].as_str().unwrap_or("").to_string();
     s.ok("it has an origin of its own, cross-site from the platform", origin.contains("--computer.") || (s.hosted() && origin.contains("--computer--")), &origin);
     let r = api.signed(&stranger, "GET", &format!("/api/computers/{id}"), None)?;

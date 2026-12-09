@@ -1484,16 +1484,21 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 
 ## The computer's view carries two fixed routes beside the list
 
-- **Shortcut:** the view's `models` keeps `cheap`, `medium`, `fallback`,
-  `vision` and `routes.{cheap,medium}` (fragment_core::models
-  `VIEW_ROUTES`, `Models::ids_by_name`): each the route of that name,
-  else the deployment's default, and the default's fallback and vision.
-  An image's bridge decodes them as required fields.
-- **Risk:** the only place code names a route; an older image runs an
-  agent on a route of any other name on the default, silently.
+- **Shortcut:** beside its list of routes (`choices`, `default`), the
+  view's `models` keeps `cheap`, `medium`, `fallback`, `vision` and
+  `routes.{cheap,medium}` (fragment_core::models `VIEW_ROUTES`,
+  `Models::ids_by_name`; fragment_proto `ModelIds`, `TierRoutes`,
+  `TierRoute`): each the route of that name, else the deployment's
+  default, and the default's fallback and vision. An image older than
+  the list (FIN-1185) decodes them as required fields, and nothing else.
+- **Risk:** the only place the cell's code names a route; an older image
+  runs an agent on a route of any other name on the default, silently, so
+  production's config offers no third route until production's pinned
+  image reads the list.
 - **Delete when:** every deployment's pinned image (production, preview,
-  each self-hosted box's) reads the view's list of routes; then the view
-  drops the two and their fields.
+  each self-hosted box's) reads `choices`, and by 2027-01-31; then the
+  view drops the five fields, `TierRoutes`, `TierRoute` and
+  `VIEW_ROUTES`'s use in `ids_by_name`.
 
 ## Model configs of the four-slot shape are read through a converter
 

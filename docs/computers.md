@@ -1378,10 +1378,15 @@ Any other path is 404, unmetered.
   models by those ids and reads them again while awake: a change of the
   deployment's `models` is a deploy, no new image, and an id no slot runs
   is refused (400). The route's names keep working.
-- **Each route.** The view's `models.routes` names the routes `cheap` and
-  `medium` (each the route of that name, else the deployment's default:
-  what an image older than the list reads): its label, whether it is
-  private, and its fallback's and vision model's ids.
+- **Each route.** The view's `models.choices` lists every route of the
+  deployment's, in its config's order (FIN-1185): its `name` (what
+  `agent.json`'s `tier` stores and `x-fragment-tier` says), its `label`,
+  whether it is `private`, and the ids of its model, its fallback and its
+  vision model; `models.default` names the default route, which an agent
+  naming no route, or one not listed, runs on. Beside them, for an image
+  older than the list, `cheap`, `medium`, `fallback`, `vision` and
+  `routes.{cheap,medium}` (each the route of that name, else the
+  default; docs/technical-debt-ledger.md).
 - **A slot's own fallback.** A call that fails before answering is made
   once more on its slot's fallback, however it named the slot, and never
   a third time. A call that streams nothing is the runtime's own to give
@@ -1395,7 +1400,7 @@ Any other path is 404, unmetered.
   tools call (web search, `x_search`, image generation), and an owner's
   own model.
 - **Fast and Deep** (decision 65). Each route runs Fast, its own slot, for
-  its agents' turns, and Deep for their delegates. `models.routes` carries
+  its agents' turns, and Deep for their delegates. `models.choices` carries
   each route's `reasoning` (Fast's effort) and `deep` (`{id, reasoning?,
   fallback?}`), absent when the deployment names none; an image copies
   them into each profile, and one that reads neither runs delegates on

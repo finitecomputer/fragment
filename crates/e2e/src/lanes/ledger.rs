@@ -1081,6 +1081,17 @@ fn by_id(s: &mut Suite, api: &Api, hand: &Keys, owner: &Keys, owner_id: &str, wa
         r.status == 200 && tried(s, calls) == [CHEAP, FALLBACK] && settled,
         json!({ "status": r.status, "tried": tried(s, calls), "entries": aig().len() - before }),
     );
+    // a third route (FIN-1185), by its name, a name no code knows, its route said: its slot's model, at its price
+    let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
+    s.ai.set_usage(&[Used { prompt: 12, cached: 0, completion: 5 }]);
+    let r = api.call(Call { method: "POST", url: format!("{}{MODEL_ROUTE}", api.base), body: Some(say(crate::THIRD_ROUTE).to_string().into_bytes()), content_type: Some("application/json"), keys: Some(hand), extra: vec![("x-fragment-tier", crate::THIRD_ROUTE.into())], ..Call::default() })?;
+    let priced = charge(&tokens(FALLBACK, 12, 0, 5));
+    let settled = s.eventually(wait, || aig().len() == before + 1 && settled_at(priced, FALLBACK));
+    s.ok(
+        "a call naming a third route by its name, its route said, runs on that route's model, charged at its price",
+        r.status == 200 && tried(s, calls) == [FALLBACK] && settled,
+        json!({ "status": r.status, "tried": tried(s, calls), "entries": aig().len() - before }),
+    );
     let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
     let r = api.signed(hand, "POST", MODEL_ROUTE, Some(&say("gpt-4o")))?;
     let said = r.message().to_string();
@@ -1090,7 +1101,7 @@ fn by_id(s: &mut Suite, api: &Api, hand: &Keys, owner: &Keys, owner_id: &str, wa
         &r,
     );
     let r = api.call(Call { method: "POST", url: format!("{}{MODEL_ROUTE}", api.base), body: Some(say(GLM).to_string().into_bytes()), content_type: Some("application/json"), keys: Some(hand), extra: vec![("x-fragment-tier", "cheapest".into())], ..Call::default() })?;
-    s.ok("a route said that is none is refused, naming the routes (400)", r.status == 400 && r.message().contains("x-fragment-tier names one of this deployment's routes: cheap, medium"), &r);
+    s.ok("a route said that is none is refused, naming the routes (400)", r.status == 400 && r.message().contains(&format!("x-fragment-tier names one of this deployment's routes: cheap, medium, {}", crate::THIRD_ROUTE)), &r);
     let r = api.signed(hand, "GET", MODELS_ROUTE, None)?;
     let listed: Vec<&str> = r.body["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
     s.ok(
