@@ -25,7 +25,7 @@ macOS or Linux, with no sudo (on Windows, run it in WSL). The same line
 updates it:
 
 ```
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 ```
 
 If `fragment` is then not found, `~/.local/bin` is not on the PATH: run
@@ -35,7 +35,7 @@ PATH="$HOME/.local/bin:$PATH"` and add that line to `~/.zshrc` or
 `~/.bashrc`.
 
 In a sandbox that reaches only the hosts it allows (Claude Code on the
-web, Codex cloud), the install needs `github.com` and
+web, Codex cloud), the install needs {{platform}}, `github.com` and
 `release-assets.githubusercontent.com`, and the CLI needs {{platform}}
 (and `*.code.storage` for `fragment sync` and `deploy --dir`). When one
 is blocked, ask your person to allow it in the environment's network
@@ -167,3 +167,11 @@ searches or model calls), or anything repeated or looping, quote it
 sentence: "That's about $4.80; you have $95 left this month. Go ahead?"
 Not for small one-off calls. Refused for credit or budget? `fragment
 quote` reads what is left: don't assume.
+
+## A secret your person has
+
+Never ask your person to paste a secret in chat. On a computer, run
+`fragment vault ask <name> --why "…" --to <host>`: they paste (or tap
+Allow) on a card only they see, and you get a stand-in. Over Telegram or
+SimpleX, pass `--no-wait`, send the printed `/vault/ask/<id>` link in
+chat, then run `fragment vault wait <id>` (GUIDE.md).

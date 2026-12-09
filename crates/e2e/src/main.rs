@@ -27,12 +27,18 @@
 //! Rendering), each saying why. Its secrets are read by celld from OpenBao,
 //! its node's secrets backend (docs/self-host.md, seam 12), unless
 //! `FRAGMENT_E2E_SECRETS=vars` puts them in its node's secrets file.
+//!
+//! `FRAGMENT_E2E_CODESTORE=macrofiche` keeps the node's git in macrofiche
+//! (`MACROFICHE_BIN`; docs/self-host.md, seam 5), started for the run
+//! (store.rs): the lanes read it through its REST API, and a check that
+//! pulls one of the code.storage fake's levers is a skip that says which.
 
 mod api;
 mod browser;
 mod hosted;
 mod lanes;
 mod needs;
+mod store;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -72,6 +78,10 @@ enum Shape {
     /// fallback Tinfoil's DeepSeek V4.1 Flash on a key of its own, priced by
     /// its slot, reading images (each the model fake's OpenAI-compatible face).
     PrivateTier,
+    /// As `PrivateTier`, its transcriptions on Workers AI's Whisper, which
+    /// is not private (`private_tier_open_ears_models`): a deployment whose
+    /// config names no private transcription slot, whose memos are refused.
+    PrivateTierOpenEars,
     /// As `Plain`, with no Stripe (no `stripe` in its config): billing
     /// off, as finite.chat launched, every seat an operator's comp.
     SellsNothing,
@@ -86,14 +96,27 @@ enum Shape {
     /// As `Plain`, people signing in through the identity door
     /// (crates/identity-door; docs/self-host.md, seam 4) at `Suite::door_url`
     /// instead of the WorkOS fake, as a self-hosted box does: the door's
-    /// client and key bound as `WORKOS_CLIENT` and `WORKOS_KEY`, and no
-    /// Pipes connection in its catalog (Pipes stay absent on self-host).
+    /// client and key bound as `WORKOS_CLIENT` and `WORKOS_KEY`, and its
+    /// people's connections kept in their Vaults (`FRAGMENT_CONNECTION_TOKENS
+    /// =vault`, FIN-883): the door has no Pipes.
     Door,
     /// As `Plain`, each new computer of its stub on a disk
     /// (`FRAGMENT_COMPUTER_DISKS`; docs/computers.md, "A disk"): the disk
     /// lane's, on a runtime that gives a container FUSE (krun's).
     Disks,
+    /// As `Plain`, with a self-hosted box's public inbox
+    /// (`PUBLIC_INBOX_ORIGIN`: `FRAGMENT_INBOX_URL`), so on celld its
+    /// connectors keep Slack (`devstack::celld::connectors`).
+    PublicInbox,
 }
+
+/// The public inbox's origin a node shaped `Shape::PublicInbox` names: the
+/// one webhook senders reach a box's apps' inboxes at.
+pub const PUBLIC_INBOX_ORIGIN: &str = "https://inbox.tailnet.e2e.test";
+
+/// The CLI release a local node names (`FRAGMENT_CLI_VERSION`), as
+/// production names its own: its `/cli/` install sends each machine there.
+pub const CLI_VERSION: &str = "0.15.26";
 
 /// The identity door's client, as a node shaped `Shape::Door` is bound to it.
 pub const DOOR_CLIENT: &str = "client_fragment_e2e_door";
@@ -138,8 +161,10 @@ pub const WHISPER_NEURONS_A_MINUTE: f64 = 46.63;
 pub const TRANSCRIPTION_KEY: &str = "tk_transcribe_e2e";
 
 /// The price of the private tier's transcription slot, dollars a minute of
-/// audio: OpenAI's whisper-1 list (2026-11-24), a test value.
+/// audio (OpenAI's whisper-1 list, 2026-11-24) and a request: test values,
+/// each part of a slot's price.
 pub const TRANSCRIPTION_AUDIO_MINUTE: f64 = 0.006;
+pub const TRANSCRIPTION_REQUEST: f64 = 0.001;
 
 /// A config's `models` of the shape before routes were a list, as the cell
 /// reads it (xtask's deploy reads it so: `fragment_core::models::legacy`).
@@ -183,9 +208,10 @@ pub const TINFOIL_KEY: &str = "tk_e2e0c0ffee";
 /// (`private_deep`), falling back to Private's Fast; Standard's
 /// OpenRouter's (`standard_deep`, at its own ceiling,
 /// `openrouter_deep_routing`), falling back to Cloudflare. Its
-/// transcriptions on an OpenAI-compatible API, a self-hosted Whisper
-/// server (the fake's face), on a key of their own (`TRANSCRIPTION_KEY`),
-/// at `TRANSCRIPTION_AUDIO_MINUTE`.
+/// transcriptions on an OpenAI-compatible API marked private, as Tinfoil's
+/// Whisper is on preview (the fake's face), on a key of their own
+/// (`TRANSCRIPTION_KEY`), at `TRANSCRIPTION_AUDIO_MINUTE` and
+/// `TRANSCRIPTION_REQUEST`.
 pub fn private_tier_models(fake: &str) -> Value {
     let mut private = json!({ "provider": "openai", "base_url": format!("{fake}/v1"), "model": fragment_core::models::FINITE_PRIVATE_FLASH, "private": true });
     let tinfoil = json!({ "provider": "openai", "base_url": format!("{fake}/v1"), "model": fragment_fakes::workers_ai::TINFOIL_FLASH, "price": tinfoil_price(), "images": true, "private": true });
@@ -196,10 +222,18 @@ pub fn private_tier_models(fake: &str) -> Value {
     let mut private_deep = tinfoil.clone();
     private_deep.as_object_mut().unwrap().extend([("reasoning".into(), json!("max")), ("max_tokens".into(), json!(DEEP_MAX_TOKENS)), ("fallback".into(), json!("cheap"))]);
     private.as_object_mut().unwrap().extend([("label".into(), json!("Private (recommended)")), ("reasoning".into(), json!("high")), ("deep".into(), json!("private_deep")), ("fallback".into(), json!("private_deep"))]);
-    // its transcriptions on a self-hosted Whisper server, the fake's
-    // OpenAI-compatible face, at the dollars a minute its slot names
-    let transcription = json!({ "provider": "openai", "base_url": format!("{fake}/v1"), "model": fragment_fakes::workers_ai::OPENAI_TRANSCRIBE_MODEL, "price": { "audio_minute": TRANSCRIPTION_AUDIO_MINUTE } });
+    // its transcriptions on a private Whisper server, the fake's
+    // OpenAI-compatible face, at the price its slot names
+    let transcription = json!({ "provider": "openai", "base_url": format!("{fake}/v1"), "model": fragment_fakes::workers_ai::OPENAI_TRANSCRIBE_MODEL, "price": { "audio_minute": TRANSCRIPTION_AUDIO_MINUTE, "request": TRANSCRIPTION_REQUEST }, "private": true });
     listed(json!({ "cheap": private, "medium": standard, "fallback": tinfoil, "vision": vision, "cloudflare": cloudflare, "private_deep": private_deep, "standard_deep": standard_deep, "transcription": transcription }))
+}
+
+/// `private_tier_models`, its transcriptions on Workers AI's Whisper
+/// (`whisper_slot`), which is not private (`Shape::PrivateTierOpenEars`).
+pub fn private_tier_open_ears_models(fake: &str) -> Value {
+    let mut models = private_tier_models(fake);
+    models["transcription"] = whisper_slot();
+    models
 }
 
 /// The most one call of a Deep slot writes on a node shaped as the private
@@ -328,6 +362,14 @@ pub const ORG_CONNECTION: &str = "e2e-org";
 pub const BASIC_CONNECTION: &str = "e2e-basic";
 pub const BASIC_CONNECTION_HOST: &str = "basic.test";
 pub const BASIC_CONNECTION_ENV: &str = "E2E_BASIC_TOKEN";
+/// A connection whose provider asks for its person's scopes and answers
+/// their grant as Slack does for a user token (its row's `format`, as
+/// deploy/providers/slack-user.jsonc names it),
+/// through the WorkOS fake's Slack-shaped client
+/// (`fragment_fakes::workos::SLACK_CLIENT`).
+pub const SLACK_SHAPED: &str = "e2e-slack";
+pub const SLACK_SHAPED_HOST: &str = "slack.test";
+pub const SLACK_SHAPED_ENV: &str = "E2E_SLACK_TOKEN";
 pub const ORG_CONNECTION_HOST: &str = "login.org.test";
 pub const ORG_CONNECTION_ENV: &str = "E2E_ORG_TOKEN";
 pub const SWAP_OWN: &str = "e2e-mail";
@@ -403,9 +445,26 @@ impl<T> Deref for Fake<T> {
     fn deref(&self) -> &T {
         match (&self.fake, self.lanes) {
             (Some(fake), true) => fake,
+            (None, false) if self.what == "code.storage" => {
+                panic!("the code.storage fake is not this run's (a hosted run, or git in macrofiche): a section that uses it declares Need::Fakes, a check that pulls one of its levers asks Suite::store_levers first, and reads go through Suite::file_at, head and repo_url")
+            }
             _ => panic!("the {} fake on the hosted lane: a section that uses it declares Need::Fakes", self.what),
         }
     }
+}
+
+/// Where a repo's main stood, to count the commits it took after
+/// (`Suite::commits_since`).
+pub enum Mark {
+    /// The commit packs the fake was sent for the repo, answered or not
+    /// (`CodeStorage::requests`).
+    Packs(u32),
+    /// The commit packs the fake was sent for any repo, answered or not
+    /// (`CodeStorage::commit_pack_count`): a check that a write lands in
+    /// no repo at all.
+    Global(u32),
+    /// main's head on macrofiche (`None`: no main yet).
+    Head(Option<String>),
 }
 
 /// One section as a dry run plans it: what it needs, what it uses where
@@ -488,6 +547,10 @@ pub struct Suite {
     /// Distinguishes this run's fragment names from any earlier state.
     run: String,
     pub fake: Fake<CodeStorage>,
+    /// macrofiche, when the node's git lives there (`FRAGMENT_E2E_CODESTORE`,
+    /// store.rs): its REST API, and the process, stopped at the run's end.
+    store: Option<store::External>,
+    macrofiche: Option<devstack::codestore::Macrofiche>,
     /// The model route's vendor boundary, text and images: Workers AI, scripted.
     pub ai: Fake<fragment_fakes::workers_ai::WorkersAi>,
     pub push: Fake<fragment_fakes::push::PushService>,
@@ -619,6 +682,13 @@ impl Suite {
     /// Whether the local node runs on celld (`FRAGMENT_E2E_RUNTIME=celld`).
     pub fn on_celld(&self) -> bool {
         self.celld.is_some()
+    }
+
+    /// Whether the run names the computer-dns section: its computers then
+    /// reach the internet (`Fleet::computer_internet`), as a deployment's
+    /// do, so their sidecar asks public DNS first, which the section drops.
+    fn reaches_internet(&self) -> bool {
+        self.only.as_ref().is_some_and(|only| only.iter().any(|o| o == lanes::dns::SECTION))
     }
 
     /// Whether the run names a real SimpleX link (`simplex-link`): its
@@ -908,6 +978,15 @@ impl Suite {
         started
     }
 
+    /// Starts the node shaped as the private tier, its transcriptions on a
+    /// slot that is not private (`Shape::PrivateTierOpenEars`).
+    pub fn start_as_private_tier_open_ears(&mut self) -> Result<Api> {
+        self.shape = Shape::PrivateTierOpenEars;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
     /// Starts the node with no Stripe (`Shape::SellsNothing`): billing off.
     pub fn start_selling_nothing(&mut self) -> Result<Api> {
         self.shape = Shape::SellsNothing;
@@ -949,6 +1028,15 @@ impl Suite {
         started
     }
 
+    /// Starts the node as a box with its public inbox on
+    /// (`Shape::PublicInbox`).
+    pub fn start_with_public_inbox(&mut self) -> Result<Api> {
+        self.shape = Shape::PublicInbox;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
     /// Starts the node with one operator key more in its catalog
     /// (`Shape::OneKeyMore`).
     pub fn start_with_a_key_more(&mut self) -> Result<Api> {
@@ -981,7 +1069,7 @@ impl Suite {
             host_secret: self.host_secret.clone(),
             codestorage_org: ORG.into(),
             codestorage_key_pem: self.org_key.clone(),
-            codestorage_url: self.fake.node().url.clone(),
+            codestorage_url: self.store_url(),
             host_suffix: self.suffix().to_string(),
             // a rehearsal's node is shaped as a branch deployment, whose
             // levers are scoped as a preview's are
@@ -997,13 +1085,15 @@ impl Suite {
             ai_gateway: None,
             models: match self.shape {
                 Shape::PrivateTier => Some(private_tier_models(&self.ai.node().url).to_string()),
-                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks => Some(plain_models().to_string()),
+                Shape::PrivateTierOpenEars => Some(private_tier_open_ears_models(&self.ai.node().url).to_string()),
+                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox => Some(plain_models().to_string()),
                 Shape::EmbeddingsRepinned => Some(repinned_models().to_string()),
             },
             model_keys: {
                 let key = |slot: &str, name: &str, value: &str| devstack::ModelKey { slot: slot.into(), name: name.into(), value: value.into() };
+                let ears = matches!(self.shape, Shape::PrivateTier);
                 match self.shape {
-                    Shape::PrivateTier => vec![
+                    Shape::PrivateTier | Shape::PrivateTierOpenEars => vec![
                         key("cheap", "fragment-finite-private-key", FINITE_PRIVATE_KEY),
                         // OpenRouter's, the key the model fake lets in for every model but Tinfoil's
                         key("medium", "fragment-openrouter-key", FINITE_PRIVATE_KEY),
@@ -1012,12 +1102,16 @@ impl Suite {
                         key("private_deep", "fragment-tinfoil-api-key", TINFOIL_KEY),
                         key("standard_deep", "fragment-openrouter-key", FINITE_PRIVATE_KEY),
                         key("transcription", "fragment-transcription-key", TRANSCRIPTION_KEY),
-                    ],
+                    ]
+                    .into_iter()
+                    .filter(|k| ears || k.slot != "transcription")
+                    .collect(),
                     _ => vec![],
                 }
             },
-            mail_url: Some(self.mail.node().url.clone()),
-            mail_from: Some(MAIL_FROM.into()),
+            // a self-hosted box has no mailer (crates/box), nor a node shaped as one
+            mail_url: (self.shape != Shape::Door).then(|| self.mail.node().url.clone()),
+            mail_from: (self.shape != Shape::Door).then(|| MAIL_FROM.into()),
             default_plan: Some(DEFAULT_PLAN.into()),
             delivery_retry_s: Some(1),
             workos: Some(match self.shape {
@@ -1043,8 +1137,15 @@ impl Suite {
             }),
             platform_url: match self.shape {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
-                Shape::Plain | Shape::PrivateTier | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks => format!("http://127.0.0.1:{}", self.port),
+                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox => format!("http://127.0.0.1:{}", self.port),
             },
+            inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
+            // the cell's `dev`: the levers' stand-in releases are ordered
+            // against it (fragment_core::release)
+            deploy_id: None,
+            // a CLI release, as production names its own: the install's
+            // `/cli/` sends each machine to it (author.rs, `cli`)
+            cli_version: Some(CLI_VERSION.into()),
             operators: Some(
                 std::iter::once(&self.operator).chain(self.wiper.as_ref()).map(|k| fragment_core::npub::encode(k.pubkey_hex())).collect::<Vec<_>>().join(","),
             ),
@@ -1067,34 +1168,36 @@ impl Suite {
             computers: self.node_computers,
             doors: self.node_doors,
             // a run must not depend on public DNS (devstack::Fleet), but
-            // for a door that links to SimpleX's servers for real
-            computer_internet: false,
+            // for a door that links to SimpleX's servers for real, and a
+            // computer-dns run's computers, whose public DNS it drops
+            computer_internet: self.reaches_internet(),
             door_internet: self.links_simplex(),
+            computer_pin: (!self.on_celld()).then(|| devstack::containers::WORKERD_PIN.into()),
             computer_unsaved_max_ms: Some(if self.shape == Shape::Disks { DISKS_UNSAVED_MAX_MS } else { UNSAVED_MAX_MS }),
             computer_disks: (self.shape == Shape::Disks).then(|| "stub".into()),
             providers: Some({
                 let mut rows = swap_providers(Some(self.openrouter.node().oauth()))?;
-                // the identity door has no Pipes: a self-hosted box's catalog
-                // has no connection
-                if self.shape != Shape::Door {
-                    rows.as_array_mut().expect("catalog").push(json!({ "name": "e2e-oauth", "kind": "connection", "hosts": ["oauth.test"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["E2E_OAUTH_TOKEN"], "connection_oauth": self.workos.node().connection_oauth() }));
-                    rows.as_array_mut().expect("catalog").push(json!({ "name": SEVERAL, "kind": "connection", "hosts": [SEVERAL_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [SEVERAL_ENV], "connection_oauth": self.workos.node().one_access_connection_oauth(), "accounts_max": SEVERAL_MAX }));
-                    rows.as_array_mut().expect("catalog").push(json!({ "name": ORG_CONNECTION, "kind": "connection", "hosts": [ORG_CONNECTION_HOST], "account_host": { "metadata": "instance_url", "under": fragment_fakes::workos::ACCOUNT_HOSTS_UNDER }, "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [ORG_CONNECTION_ENV], "connection_oauth": self.workos.node().connection_oauth() }));
-                    rows.as_array_mut().expect("catalog").push(json!({ "name": BASIC_CONNECTION, "kind": "connection", "hosts": [BASIC_CONNECTION_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [BASIC_CONNECTION_ENV], "client_auth": "basic", "connection_oauth": self.workos.node().basic_connection_oauth() }));
-                }
+                // the same connections on a box (Shape::Door), which keeps
+                // their tokens in its people's Vaults
+                rows.as_array_mut().expect("catalog").push(json!({ "name": "e2e-oauth", "kind": "connection", "hosts": ["oauth.test"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["E2E_OAUTH_TOKEN"], "connection_oauth": self.workos.node().installing_connection_oauth() }));
+                rows.as_array_mut().expect("catalog").push(json!({ "name": SEVERAL, "kind": "connection", "hosts": [SEVERAL_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [SEVERAL_ENV], "connection_oauth": self.workos.node().one_access_connection_oauth(), "accounts_max": SEVERAL_MAX }));
+                rows.as_array_mut().expect("catalog").push(json!({ "name": ORG_CONNECTION, "kind": "connection", "hosts": [ORG_CONNECTION_HOST], "account_host": { "metadata": "instance_url", "under": fragment_fakes::workos::ACCOUNT_HOSTS_UNDER }, "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [ORG_CONNECTION_ENV], "connection_oauth": self.workos.node().connection_oauth() }));
+                rows.as_array_mut().expect("catalog").push(json!({ "name": BASIC_CONNECTION, "kind": "connection", "hosts": [BASIC_CONNECTION_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [BASIC_CONNECTION_ENV], "client_auth": "basic", "connection_oauth": self.workos.node().basic_connection_oauth() }));
+                rows.as_array_mut().expect("catalog").push(json!({ "name": SLACK_SHAPED, "kind": "connection", "hosts": [SLACK_SHAPED_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [SLACK_SHAPED_ENV], "connection_oauth": self.workos.node().slack_connection_oauth() }));
                 if self.shape == Shape::OneKeyMore {
                     rows.as_array_mut().expect("catalog").push(added_key_row());
                 }
                 rows.to_string()
             }),
             operator_key_values: SWAP_KEYS.iter().chain((self.shape == Shape::OneKeyMore).then_some(&ADDED_KEY)).map(|(name, value, _)| (name.to_string(), value.to_string())).collect(),
-            connection_secret_values: match self.shape {
-                Shape::Door => vec![],
-                _ => vec![("e2e-oauth".into(), "mock-connection-secret".into()), (SEVERAL.into(), "mock-connection-secret".into()), (ORG_CONNECTION.into(), "mock-connection-secret".into()), (BASIC_CONNECTION.into(), fragment_fakes::workos::BASIC_CLIENT.1.into())],
-            },
+            connection_secret_values: vec![("e2e-oauth".into(), "mock-connection-secret".into()), (SEVERAL.into(), "mock-connection-secret".into()), (ORG_CONNECTION.into(), "mock-connection-secret".into()), (BASIC_CONNECTION.into(), fragment_fakes::workos::BASIC_CLIENT.1.into()), (SLACK_SHAPED.into(), fragment_fakes::workos::SLACK_CLIENT.1.into())],
+            // a self-hosted box keeps its people's tokens in their Vaults
+            // (FIN-883), with no Pipes behind its door
+            connection_tokens: (self.shape == Shape::Door).then(|| "vault".into()),
             swap_upstream: Some(self.upstream.node().url.clone()),
-            // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
-            connectors: self.on_celld().then(devstack::celld::connectors),
+            // celld's: a self-hosted deployment links no Telegram, and Slack
+            // only with its public inbox (Slack's one way in)
+            connectors: self.on_celld().then(|| devstack::celld::connectors(self.shape == Shape::PublicInbox)),
             // wrangler's local store, or celld's backend: a file of the
             // values, or OpenBao (`secrets_of`; seam 12)
             secrets: match &self.openbao {
@@ -1102,7 +1205,7 @@ impl Suite {
                 None => self.secrets.clone(),
             },
         };
-        fleet.configure(tools, &self.project)?;
+        fleet.configure(Some(tools), &self.project)?;
         let opts = devstack::NodeOptions {
             project: self.project.clone(),
             listener: self.listener.clone().context("a local run holds the node's port")?,
@@ -1126,7 +1229,7 @@ impl Suite {
     fn suffix(&self) -> &'static str {
         match self.shape {
             Shape::TwoSites => BOATS,
-            Shape::Plain | Shape::PrivateTier | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks => SUFFIX,
+            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox => SUFFIX,
         }
     }
 
@@ -1140,12 +1243,49 @@ impl Suite {
         self.node.take().expect("a running node").crash()
     }
 
+    /// The node's containers on celld's krun engine, each as the engine
+    /// lists it (devstack::celld `Engine::containers_of`).
+    pub fn engine_containers(&self) -> Result<Vec<Value>> {
+        let celld = self.celld.as_ref().context("only celld's node runs its containers on the krun engine")?;
+        celld.engine.containers_of(&self.project)
+    }
+
+    /// Starts a container by `name`, one of the node's, on celld's krun
+    /// engine, as celld starts one (devstack::celld `Engine::start_named`):
+    /// a stand-in for one a crash of the node left running.
+    pub fn engine_start_named(&self, name: &str, launch: &Value) -> Result<()> {
+        let celld = self.celld.as_ref().context("only celld's node runs its containers on the krun engine")?;
+        celld.engine.start_named(&self.project, name, launch)
+    }
+
+    /// Starts the node again, as `start(false)` does, keeping what its
+    /// last process left on celld's krun engine for its objects to take
+    /// back, as a box's node does (`CELLD_KEEP_CONTAINERS=1`, crates/box
+    /// `KEEP_VAR`). This start alone: later ones start clean, as dev's.
+    pub fn start_keeping(&mut self) -> Result<Api> {
+        const KEEP: &str = "CELLD_KEEP_CONTAINERS";
+        self.celld.as_mut().context("only celld's node keeps its containers")?.settings.push((KEEP.into(), "1".into()));
+        let started = self.start(false);
+        if let Some(celld) = self.celld.as_mut() {
+            celld.settings.retain(|(k, _)| k != KEEP);
+        }
+        started
+    }
+
     /// Has the run's computers that are up drop every query they would
     /// send public DNS (devstack::containers::drop_public_dns): the sidecars
     /// dropping, for `public_dns_asked`.
     pub fn drop_public_dns(&self) -> Result<Vec<String>> {
         anyhow::ensure!(!self.hosted_rules, "the hosted lane reaches no container: a section that does declares Need::Node");
         devstack::containers::drop_public_dns(&self.project)
+    }
+
+    /// Has each of the run's computers that starts from now drop every query
+    /// it would send public DNS from its start, until the watch's `stop`
+    /// (devstack::containers::drop_public_dns_at_start).
+    pub fn drop_public_dns_at_start(&self) -> Result<devstack::containers::DroppingAtStart> {
+        anyhow::ensure!(!self.hosted_rules && !self.on_celld(), "only a local run's computers are Docker's to reach: a section that does declares Need::LocalDocker");
+        devstack::containers::drop_public_dns_at_start(&self.project)
     }
 
     /// What the guest of `computer` wrote since its container started
@@ -1222,13 +1362,14 @@ impl Suite {
         Ok(r.body)
     }
 
-    /// A commit on main by another writer: a push through the fake, then
-    /// its owner's `refresh`, as the CLI pushes and refreshes. Hosted, its
-    /// owner's commit through the files route (`POST /api/f/{name}/files`:
-    /// one commit, main moved at once), since a preview's git is real.
+    /// A commit on main by another writer: a push through the fake (or a
+    /// commit pack to macrofiche), then its owner's `refresh`, as the CLI
+    /// pushes and refreshes. Hosted, its owner's commit through the files
+    /// route (`POST /api/f/{name}/files`: one commit, main moved at once),
+    /// since a preview's git is real.
     pub fn commit(&self, created: &Value, changes: &[(&str, Option<&[u8]>)]) -> String {
         if !self.hosted() {
-            let sha = self.fake.external_commit(&self.repo_of(created), "main", changes, "e2e commit");
+            let sha = self.unannounced_commit(&self.repo_of(created), changes, "e2e commit");
             self.refresh(created);
             return sha;
         }
@@ -1244,14 +1385,21 @@ impl Suite {
         r["commit"].as_str().unwrap_or_else(|| panic!("a commit answers its sha: {r}")).to_string()
     }
 
-    /// Moves live to main's tip through the fake, then refreshes (a ref
-    /// move as `fragment rollback` makes one). Hosted, its owner's deploy
-    /// (`POST /api/f/{name}/deploy`), which installs the app at once.
+    /// Moves live to main's tip through the fake (on macrofiche, live
+    /// created there or merged to it), then refreshes (a ref move as
+    /// `fragment rollback` makes one). Hosted, its owner's deploy (`POST
+    /// /api/f/{name}/deploy`), which installs the app at once.
     pub fn deploy(&self, created: &Value) -> String {
         if !self.hosted() {
             let repo = self.repo_of(created);
-            let tip = self.fake.branch(&repo, "main").expect("main has a commit");
-            self.fake.set_branch(&repo, "live", &tip);
+            let tip = match &self.store {
+                None => {
+                    let tip = self.fake.branch(&repo, "main").expect("main has a commit");
+                    self.fake.set_branch(&repo, "live", &tip);
+                    tip
+                }
+                Some(store) => store.go_live(&repo, "e2e deploy").unwrap_or_else(|e| panic!("a deploy of {repo}: {e:#}")),
+            };
             self.refresh(created);
             return tip;
         }
@@ -1260,11 +1408,166 @@ impl Suite {
     }
 
     /// Deletes live through the fake, then refreshes: the fragment runs no
-    /// code. Local only.
+    /// code. Local, on the fake only: the contract deletes no branch
+    /// (`store_levers`).
     pub fn undeploy(&self, created: &Value) {
         assert!(!self.hosted(), "live is deleted through the fake");
         self.fake.delete_branch(&self.repo_of(created), "live");
         self.refresh(created);
+    }
+
+    /// A commit on main of `repo` that nothing announces: only a refresh or
+    /// the poll finds it. Local only.
+    pub fn unannounced_commit(&self, repo: &str, changes: &[(&str, Option<&[u8]>)], message: &str) -> String {
+        match &self.store {
+            None => self.fake.external_commit(repo, "main", changes, message),
+            Some(store) => store.commit(repo, "main", changes, message).unwrap_or_else(|e| panic!("a commit on {repo}: {e:#}")).1,
+        }
+    }
+
+    /// Whether the code.storage fake's levers are the lanes': a local run
+    /// whose git is the fake in this process. Its levers are an outage, a
+    /// held, failed or sabotaged call, latency, a branch deleted or moved
+    /// anywhere, and counts of the requests it answered; on macrofiche a
+    /// check that pulls one is a skip that says which (`skip_lever`).
+    pub fn store_levers(&self) -> bool {
+        self.store.is_none()
+    }
+
+    /// A check that pulls the fake's `lever`, on macrofiche: a skip.
+    pub fn skip_lever(&mut self, label: &str, lever: &str) {
+        let store = self.store.as_ref().map_or("the code store", |s| s.label.as_str()).to_string();
+        self.skip(label, &format!("it pulls the code.storage fake's {lever}, and the node's git is in {store} ({}; docs/self-host.md, seam 5)", store::CODESTORE_VAR));
+    }
+
+    /// The code store's API base, as the node and the CLI reach it.
+    pub fn store_url(&self) -> String {
+        match &self.store {
+            Some(store) => store.url.clone(),
+            None => self.fake.node().url.clone(),
+        }
+    }
+
+    /// macrofiche's REST API, on a run whose git lives there.
+    pub fn external_store(&self) -> Option<&store::External> {
+        self.store.as_ref()
+    }
+
+    /// A file's bytes on a branch (or at a commit) of `repo`, as the store
+    /// holds them.
+    pub fn file_at(&self, repo: &str, at: &str, path: &str) -> Option<Vec<u8>> {
+        match &self.store {
+            None => self.fake.file_at(repo, at, path),
+            Some(store) => store.file(repo, at, path).unwrap_or_else(|e| panic!("{e:#}")),
+        }
+    }
+
+    /// A branch's head in `repo`, as the store holds it.
+    pub fn head(&self, repo: &str, branch: &str) -> Option<String> {
+        match &self.store {
+            None => self.fake.branch(repo, branch),
+            Some(store) => store.head(repo, branch).unwrap_or_else(|e| panic!("{e:#}")),
+        }
+    }
+
+    /// Every path on a branch of `repo`, as the store holds it (none when
+    /// the branch is absent).
+    pub fn paths(&self, repo: &str, branch: &str) -> Vec<String> {
+        match &self.store {
+            None => self.fake.paths(repo, branch),
+            Some(store) => store.paths(repo, branch).unwrap_or_else(|e| panic!("{e:#}")),
+        }
+    }
+
+    /// The url form of the repo named `name`, as the store lists it.
+    pub fn repo_url(&self, name: &str) -> Option<String> {
+        match &self.store {
+            None => self.fake.repo_url(name),
+            Some(store) => store.repo_url(name).unwrap_or_else(|e| panic!("{e:#}")),
+        }
+    }
+
+    /// Whether `repo` was deleted at the store.
+    pub fn repo_deleted(&self, repo: &str) -> bool {
+        match &self.store {
+            None => self.fake.repo_deleted(repo),
+            Some(store) => store.deleted(repo).unwrap_or_else(|e| panic!("{e:#}")),
+        }
+    }
+
+    /// A repo whose url form is its name, `name`, with `files` committed on
+    /// main: one made before the platform named repos as it does now. The
+    /// fake makes it by its lever; macrofiche's url form is its name, so it
+    /// is made through the API, as any writer makes one.
+    pub fn seed_repo(&self, name: &str, files: &[(&str, &[u8])]) {
+        let Some(store) = &self.store else { return self.fake.seed_repo(name, files) };
+        let url = store.create_repo(name).unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(url, name, "macrofiche's url form is a repo's name");
+        let changes: Vec<(&str, Option<&[u8]>)> = files.iter().map(|(p, b)| (*p, Some(*b))).collect();
+        store.commit(name, "main", &changes, "seed").unwrap_or_else(|e| panic!("{e:#}"));
+    }
+
+    /// `n` empty repos made after every existing one (a busy org, so a
+    /// lookup by name must page). On macrofiche, made as the cell makes
+    /// one, named for the run.
+    pub fn seed_filler(&self, n: usize) {
+        let Some(store) = &self.store else { return self.fake.seed_filler(n) };
+        for i in 0..n {
+            store.create_repo(&format!("filler-{}-{i}", self.run)).unwrap_or_else(|e| panic!("{e:#}"));
+        }
+    }
+
+    /// The requests to `repo` on one route (`"GET branch"`) the store has
+    /// answered, from every caller: the fake counts them; macrofiche's are
+    /// not counted here (`None`: a check of a count is a skip).
+    pub fn requests(&self, repo: &str, route: &str) -> Option<u32> {
+        self.store.is_none().then(|| self.fake.requests(repo, route))
+    }
+
+    /// Where every repo stands now, to count the commit packs after it:
+    /// on the fake, its global count (every repo's packs, answered or not);
+    /// on macrofiche, which counts no requests, `repo`'s main.
+    pub fn mark_global(&self, repo: &str) -> Mark {
+        match &self.store {
+            None => Mark::Global(self.fake.commit_pack_count()),
+            Some(_) => Mark::Head(self.head(repo, "main")),
+        }
+    }
+
+    /// Where `repo`'s main stands now, to count the commits after it
+    /// (`commits_since`).
+    pub fn mark(&self, repo: &str) -> Mark {
+        match &self.store {
+            None => Mark::Packs(self.fake.requests(repo, "POST commit-pack")),
+            Some(_) => Mark::Head(self.head(repo, "main")),
+        }
+    }
+
+    /// The commits `repo` took since `mark`: on the fake, the commit packs
+    /// sent since (`repo`'s, or every repo's for `mark_global`), answered
+    /// or not; on macrofiche, which counts no requests, the commits on main
+    /// past the marked head.
+    pub fn commits_since(&self, repo: &str, mark: &Mark) -> u64 {
+        match (mark, &self.store) {
+            (Mark::Packs(n), None) => u64::from(self.fake.requests(repo, "POST commit-pack") - n),
+            (Mark::Global(n), None) => u64::from(self.fake.commit_pack_count() - n),
+            (Mark::Head(marked), Some(store)) => {
+                // no main yet, as at the mark: nothing taken. A main the
+                // mark saw and the store no longer has is a fault, never
+                // "no commits"
+                if self.head(repo, "main").is_none() {
+                    assert!(marked.is_none(), "{repo}'s main, at {marked:?} when marked, is gone");
+                    return 0;
+                }
+                let history = store.history(repo, "main").unwrap_or_else(|e| panic!("{e:#}"));
+                let at = match marked {
+                    None => Some(history.len()),
+                    Some(sha) => history.iter().position(|c| c == sha),
+                };
+                at.unwrap_or_else(|| panic!("{repo}'s main moved more than {} commits past {marked:?}", store::HISTORY_MAX)) as u64
+            }
+            _ => unreachable!("a mark is the store's that made it"),
+        }
     }
 
     /// The repo `created` names; a chat's, made after its create answers
@@ -1582,10 +1885,26 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     let cli = cli_binary()?;
     let tools = devstack::Tools::locate()?;
     let org_key = fake::generate_org_key_pem();
-    let fake = CodeStorage::start(fake::Options { org: ORG.into(), org_key_pem: Some(org_key.clone()), ..Default::default() })?;
     let run = run_name();
     let scratch = root.join("target/e2e").join(&run);
     make_scratch(&scratch)?;
+    // the node's git: the fake in this process, or macrofiche started for
+    // the run on its scratch (docs/self-host.md, seam 5)
+    let choice = store::Choice::from_env()?;
+    if choice == store::Choice::Macrofiche && rehearse.is_some() {
+        bail!("a rehearsal keeps a preview's rules, its git hidden from the lanes: drop {}=macrofiche", store::CODESTORE_VAR);
+    }
+    let (fake, store, macrofiche) = match choice {
+        store::Choice::Fake => (Some(CodeStorage::start(fake::Options { org: ORG.into(), org_key_pem: Some(org_key.clone()), ..Default::default() })?), None, None),
+        store::Choice::Macrofiche => {
+            let bin = devstack::codestore::macrofiche_bin()?;
+            let opts = devstack::codestore::MacroficheOptions { dir: scratch.join("macrofiche"), port: devstack::free_port()?, org: ORG.into(), key_pem: org_key.clone(), log_dir: scratch.clone() };
+            let (m, took) = devstack::codestore::Macrofiche::start(&bin, &opts)?;
+            println!("code store: macrofiche {} at {} (ready in {took:.1?}; its log {})", bin.display(), m.url, m.log.display());
+            let store = store::External::new(&m.url, ORG, &org_key, "macrofiche".into())?;
+            (None, Some(store), Some(m))
+        }
+    };
     // the runtime: wrangler dev's workerd, or celld (docs/self-host.md, seam 1)
     let celld = match std::env::var("FRAGMENT_E2E_RUNTIME").as_deref() {
         Err(_) | Ok("wrangler") => None,
@@ -1698,7 +2017,12 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         port: listener.local_addr()?.port(),
         listener: Some(listener),
         run,
-        fake: Fake::of(hidden, "code.storage", fake),
+        fake: match fake {
+            Some(fake) => Fake::of(hidden, "code.storage", fake),
+            None => Fake::absent("code.storage"),
+        },
+        store,
+        macrofiche,
         ai: Fake::of(hidden, "Workers AI", fragment_fakes::workers_ai::WorkersAi::start(0)?),
         push: Fake::of(hidden, "push service", fragment_fakes::push::PushService::start()?),
         mail: Fake::of(hidden, "mail", fragment_fakes::mail::Mailer::start(0, false)?),
@@ -1913,6 +2237,18 @@ fn finish(s: &mut Suite) -> Result<()> {
             s.fail("OpenBao stops at the end of the run", format!("{e:#}"));
         }
     }
+    // the node's git, when macrofiche held it: alive through the whole
+    // run, then stopped as an operator stops it
+    if let Some(mut m) = s.macrofiche.take() {
+        match m.exited() {
+            Some(status) => s.fail("macrofiche runs through the whole run", format!("it exited ({status}); its log, {}", m.log.display())),
+            None => {
+                if let Err(e) = m.stop() {
+                    s.fail("macrofiche stops at the end of the run", format!("{e:#}"));
+                }
+            }
+        }
+    }
     // on celld, the node's state and OpenBao's, in RAM: gone with the run,
     // once both are stopped, and before an exit that runs no drop (OpenBao's
     // logs kept in the scratch, with the run's own)
@@ -1924,7 +2260,7 @@ fn finish(s: &mut Suite) -> Result<()> {
             Err(e) => s.fail("the run removes its state from RAM", format!("{e:#}")),
         }
     }
-    let skipped = match s.hosted() || s.on_celld() {
+    let skipped = match s.hosted() || s.on_celld() || s.store.is_some() {
         true => "skipped (each says why)",
         false => "skipped (the hosted lane's)",
     };

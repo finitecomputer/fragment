@@ -16,7 +16,7 @@
 # Its layers, by how often each changes: a deploy pushes, and a computer's
 # first start after it pulls, only the layers that changed (a layer is
 # shared by digest while its build step is cached).
-#   1. The base (4.3 GB, 1.4 GB compressed): Hermes' image flattened, with
+#   1. The base (4.0 GB, 1.3 GB compressed): Hermes' image flattened, with
 #      everything pinned on it and our edits to it. It changes when a pin,
 #      document-requirements.txt or one of its steps changes.
 #   1b. SimpleX's core, `simplex-chat` (79.5 MB, 18.8 MB compressed), pinned
@@ -106,10 +106,11 @@ COPY crates/devstack/Cargo.toml crates/devstack/Cargo.toml
 COPY crates/e2e/Cargo.toml crates/e2e/Cargo.toml
 COPY crates/fakes/Cargo.toml crates/fakes/Cargo.toml
 COPY crates/identity-door/Cargo.toml crates/identity-door/Cargo.toml
+COPY crates/box/Cargo.toml crates/box/Cargo.toml
 COPY xtask/Cargo.toml xtask/Cargo.toml
 RUN --mount=type=cache,id=cli-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cli-target,target=/src/target \
-    for m in crates/devstack crates/e2e crates/fakes crates/identity-door xtask; do mkdir -p "$m/src" && : > "$m/src/lib.rs"; done \
+    for m in crates/devstack crates/e2e crates/fakes crates/identity-door crates/box xtask; do mkdir -p "$m/src" && : > "$m/src/lib.rs"; done \
  && find cli crates templates -type f -exec touch {} + \
  && cargo build --release --locked -p fragment-cli \
  && mkdir -p /out && cp target/release/fragment /out/
@@ -123,7 +124,7 @@ RUN --mount=type=cache,id=cli-registry,target=/usr/local/cargo/registry \
 # - cua-driver-rs 0.28.3: its Linux binary tarball.
 # - gws 0.22.5: musl's x86_64 build; glibc's for aarch64, the only Linux
 #   arm64 build the release has (the base is Debian's).
-# - fpac v0.1.1, a computer's disk's daemon (docs/computers.md, "A disk"):
+# - fpac v0.1.3, a computer's disk's daemon (docs/computers.md, "A disk"):
 #   its x86_64 static build, named by its own SHA-256 (FPAC's
 #   docs/release.md). The release has no arm64 build: there, a stand-in
 #   that says so, and no computer of this image goes on a disk.
@@ -131,12 +132,12 @@ FROM alpine:3.20 AS downloads-amd64
 ADD --checksum=sha256:895fb14cfaa662d1c0947f2f871141fc89680fe3e70bff64c366cbe9e59aa4f0 https://github.com/simplex-chat/simplex-chat/releases/download/v7.0.3/simplex-chat-ubuntu-24_04-x86_64 /simplex-chat
 ADD --checksum=sha256:51de56e37e1e57cca613cff06e22a3c64bf8285ed97e518660f3d1cb2a4e6fcf https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.3/cua-driver-rs-0.28.3-linux-x86_64-binary.tar.gz /cua-driver.tgz
 ADD --checksum=sha256:4db473dde4b1ab872e4ff35d769b0d4af1f1a6441a605e79d5cf8ada9c87e920 https://github.com/googleworkspace/cli/releases/download/v0.22.5/google-workspace-cli-x86_64-unknown-linux-musl.tar.gz /gws.tgz
-ADD --checksum=sha256:6b664c74264f74720d39a745c138817fb55428110939f87d734187c5e7e3e1db https://github.com/finitecomputer/fpac/releases/download/v0.1.1/fpac-6b664c74264f74720d39a745c138817fb55428110939f87d734187c5e7e3e1db /fpac
+ADD --checksum=sha256:11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d https://github.com/finitecomputer/fpac/releases/download/v0.1.3/fpac-11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d /fpac
 FROM alpine:3.20 AS downloads-arm64
 ADD --checksum=sha256:91f332edc813cab78a848da7ba75ed91bcb8d09abf1fc92eca74330dc29ec970 https://github.com/simplex-chat/simplex-chat/releases/download/v7.0.3/simplex-chat-ubuntu-22_04-aarch64 /simplex-chat
 ADD --checksum=sha256:392cc554eb916b37d585c2ee2e8090cb1efe8d34b1657df77afd2e7a67d0f83b https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.3/cua-driver-rs-0.28.3-linux-arm64-binary.tar.gz /cua-driver.tgz
 ADD --checksum=sha256:94490295d9580e1e88574e715a0a162991747d12d62f8c7b8dcc8268b6c1cea0 https://github.com/googleworkspace/cli/releases/download/v0.22.5/google-workspace-cli-aarch64-unknown-linux-gnu.tar.gz /gws.tgz
-RUN printf '#!/bin/sh\necho "fpac: v0.1.1 has no arm64 build" >&2\nexit 1\n' > /fpac
+RUN printf '#!/bin/sh\necho "fpac: v0.1.3 has no arm64 build" >&2\nexit 1\n' > /fpac
 FROM downloads-${TARGETARCH} AS downloads
 
 # sandbox-shim, the Sandbox SDK's in-container half (its DirectoryBackup's
@@ -196,12 +197,78 @@ RUN tar -C /usr/local/bin -xzf /tmp/cua-driver.tgz cua-driver && rm /tmp/cua-dri
 # which the computer's egress swaps for the real token on Google's hosts
 # (`downloads`).
 COPY --from=downloads /gws.tgz /tmp/gws.tgz
-RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.tgz \
- && printf '%s\n' '#!/bin/sh' '# gws with the agent'"'"'s Google connection (images/hermes/Dockerfile).' \
-      '[ -n "$GOOGLE_WORKSPACE_CLI_TOKEN" ] || [ -z "$GOOGLE_OAUTH_ACCESS_TOKEN" ] || export GOOGLE_WORKSPACE_CLI_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"' \
-      'exec /opt/gws/gws "$@"' > /usr/local/bin/gws \
- && chmod 0755 /usr/local/bin/gws \
- && /usr/local/bin/gws --version | grep -q '0\.22\.5'
+RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.tgz
+COPY --chmod=0755 <<'EOF' /usr/local/bin/gws
+#!/bin/sh
+# gws with the agent's Google connection (images/hermes/Dockerfile).
+# Set GOOGLE_ACCOUNT=<email|nickname|id> to target a specific account when
+# the agent has several connected Google accounts (`FRAGMENT_CONNECTIONS_FILE`).
+if [ -n "${GOOGLE_ACCOUNT+x}" ]; then
+  if [ -n "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ]; then
+    echo "cannot set both GOOGLE_ACCOUNT and GOOGLE_WORKSPACE_CLI_TOKEN; unset one" >&2
+    exit 2
+  fi
+  token="$(python3 -c '
+import json, os, sys
+sel = os.environ.get("GOOGLE_ACCOUNT", "").strip()
+if not sel:
+    print("GOOGLE_ACCOUNT is set but empty; unset it to use the default account", file=sys.stderr)
+    sys.exit(2)
+ready_path = os.environ.get("FRAGMENT_READY_FILE", "").strip()
+agent_id = os.environ.get("FRAGMENT_AS_AGENT", "").strip()
+if ready_path:
+    try:
+        with open(ready_path, "r", encoding="utf-8") as rf:
+            ready_data = json.load(rf)
+        runtimes = ready_data.get("runtimes")
+        if not isinstance(runtimes, dict) or not agent_id or not runtimes.get(agent_id):
+            raise ValueError("not ready")
+    except Exception:
+        print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: connections catalog is refreshing", file=sys.stderr)
+        sys.exit(2)
+path = os.environ.get("FRAGMENT_CONNECTIONS_FILE", "")
+if not path or not os.path.isfile(path):
+    print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: FRAGMENT_CONNECTIONS_FILE is not available", file=sys.stderr)
+    sys.exit(2)
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: FRAGMENT_CONNECTIONS_FILE is unreadable", file=sys.stderr)
+    sys.exit(2)
+accts = (data.get("providers") or {}).get("google") or []
+low = sel.lower()
+def label(a):
+    n, e, i = a.get("nickname"), a.get("account"), a.get("id")
+    if n and e: return f"{n} ({e})"
+    return n or e or i or "?"
+exact = [a for a in accts if (a.get("id") or "").strip().lower() == low]
+if not exact:
+    exact = [a for a in accts if (a.get("account") or "").strip().lower() == low]
+if not exact:
+    exact = [a for a in accts if (a.get("nickname") or "").strip().lower() == low]
+if len(exact) == 1:
+    p = exact[0].get("placeholder") or ""
+    if not p:
+        print(f"GOOGLE_ACCOUNT={sel!r} has no placeholder", file=sys.stderr)
+        sys.exit(2)
+    print(p)
+elif len(exact) > 1:
+    names = ", ".join(label(a) for a in exact)
+    print(f"GOOGLE_ACCOUNT={sel!r} is ambiguous (matches: {names}); use the email address or account id", file=sys.stderr)
+    sys.exit(2)
+else:
+    avail = ", ".join(label(a) for a in accts) if accts else "none"
+    print(f"GOOGLE_ACCOUNT={sel!r} matched no allowed Google account (available: {avail})", file=sys.stderr)
+    sys.exit(2)
+')" || exit 2
+  export GOOGLE_WORKSPACE_CLI_TOKEN="$token"
+elif [ -z "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ] && [ -n "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]; then
+  export GOOGLE_WORKSPACE_CLI_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"
+fi
+exec /opt/gws/gws "$@"
+EOF
+RUN /usr/local/bin/gws --version | grep -q '0\.22\.5'
 
 # Root for the session (Paul, 2026-10-05: "hermes needs to be able to
 # install binaries (not persisted)"). Hermes stays its unprivileged user, as
@@ -211,9 +278,15 @@ RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.
 # so root inside it opens nothing of anyone else's. The system's
 # directories stay root's, as on a CI runner. What it installs lasts until
 # the computer's next start from this image (docs/computers.md, "Root in
-# our Hermes image"). apt's lists are kept, fresh as of this build. sudo
-# keeps npm's global prefix (npm_config_prefix, below), so `sudo npm
-# install -g` puts a program in /usr/local/bin, and Playwright's browsers
+# our Hermes image"). apt's package lists are not kept (the last install
+# below removes them), and apt fetches them itself the first time root
+# asks it for a package (its wrappers, below), so an install as the
+# skills write it (`sudo apt-get install -y <package>`) works on a fresh
+# computer. A build's lists go stale as Debian replaces versions, weigh
+# 21 MB, and change with every Debian update, which the image's secret
+# scan (images.yml) would read as new. sudo keeps npm's global prefix
+# (npm_config_prefix, below), so `sudo npm install -g` puts a program in
+# /usr/local/bin, and Playwright's browsers
 # directory (PLAYWRIGHT_BROWSERS_PATH), so `sudo playwright install` puts
 # a browser where an agent's own launch looks, never in root's cache, and
 # PLAYWRIGHT_SKIP_BROWSER_GC (the final stage), so it removes nothing there.
@@ -246,10 +319,54 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no
 
 # A computer's disk (docs/computers.md, "A disk"): its daemon, fpac
 # (`downloads`), and Debian's mke2fs, which makes a new disk's ext4 with an
-# option 1.47 added (assume_storage_prezeroed). The boot mounts it.
+# option 1.47 added (assume_storage_prezeroed). The boot mounts it. The
+# last install from apt, so apt's lists go here (sudo's install says why).
 COPY --from=downloads --chmod=0755 /fpac /usr/local/bin/fpac
 RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends e2fsprogs \
- && mke2fs -V 2>&1 | grep -Eq '^mke2fs 1\.(4[7-9]|[5-9][0-9])'
+ && mke2fs -V 2>&1 | grep -Eq '^mke2fs 1\.(4[7-9]|[5-9][0-9])' \
+ && rm -rf /var/lib/apt/lists/*
+
+# apt-get and apt, run as root with no package lists, fetch them first
+# when the command names a package from Debian's archive, then run as
+# Debian's: skills that install without `apt-get update` (Hermes'
+# ascii-art, minecraft-modpack-server, bioinformatics and hyperframes, the
+# Office skill's recalculation helper: Codex on #1679) work as written. A
+# local .deb, a removal, `update` itself or a call by anyone but root goes
+# straight through (Codex's second round: the lanes' offline install of a
+# .deb must not reach the network). Why a wrapper: Hermes' upstream skills
+# install without `update`, and we don't edit upstream skills. One script,
+# named for its tool. sudo's PATH (Debian's secure_path) and root's find
+# /usr/local/bin first. After the image's own installs, which run Debian's.
+RUN <<'EOF'
+set -eu
+cat > /usr/local/bin/apt-get <<'WRAPPER'
+#!/bin/sh
+# Debian's apt-get or apt (this file's name), its package lists fetched
+# first when root has none and the command names a package from Debian's
+# archive (images/hermes/Dockerfile): the image keeps no lists.
+sub= named= skip=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case $a in
+    -o|-c|-t|-a|--option|--config-file|--target-release|--host-architecture) skip=1 ;;
+    -*) ;;
+    *) if [ -z "$sub" ]; then sub=$a; else case $a in */*|*.deb) ;; *) named=1 ;; esac; fi ;;
+  esac
+done
+case $sub in
+  ''|update|clean|autoclean|remove|purge|autoremove|autopurge) fetch= ;;
+  install|reinstall) fetch=$named ;;
+  *) fetch=1 ;;
+esac
+if [ -n "$fetch" ] && [ "$(id -u)" = 0 ] && [ -z "$(find /var/lib/apt/lists -maxdepth 1 -name '*_Packages*' -print -quit 2>/dev/null)" ]; then
+  /usr/bin/apt-get -o Acquire::Retries=3 update >&2 || true
+fi
+exec "/usr/bin/${0##*/}" "$@"
+WRAPPER
+chmod 0755 /usr/local/bin/apt-get
+cp -p /usr/local/bin/apt-get /usr/local/bin/apt
+test "$(command -v apt-get)" = /usr/local/bin/apt-get
+EOF
 
 # Every agent reads the pinned Hermes skills through the boot's read-only
 # view, beside the platform skill. Move them out of Hermes' sync source:
@@ -406,6 +523,24 @@ RUN mkdir -p /tmp/rh \
  && install -d -m 1777 /tmp/node-compile-cache \
  && test "$(stat -c '%a %u:%g' / /opt /opt/fragment /opt/hermes /opt/hermes/plugins /usr /usr/local /usr/local/bin | sort -u)" = '755 0:0'
 
+# What no computer reads leaves the base: every start that pulls the image
+# onto a host pays for its bytes (FIN-1035). That is Debian's documentation
+# (no man or info reader is installed), but each package's copyright file,
+# which the published image carries (#1675); and the message translations
+# in /usr/share/locale, but English's: the image has the C locales alone,
+# where gettext reads none. Hermes' own (/opt/hermes/locales) and
+# Chromium's (/usr/lib/chromium/locales) stay. About 180 MB, 75 MB
+# compressed. The build fails on a base with a man or info reader, or
+# another locale, and if a copyright file went.
+RUN ! command -v man && ! command -v info \
+ && test -z "$(locale -a | grep -vxE 'C|C\.utf8|POSIX')" \
+ && kept="$(find /usr/share/doc -name copyright | sort)" \
+ && find /usr/share/doc -mindepth 1 -type f ! -name copyright -delete \
+ && find /usr/share/doc -mindepth 1 -type d -empty -delete \
+ && find /usr/share/man /usr/share/info -mindepth 1 -delete \
+ && find /usr/share/locale -mindepth 1 -maxdepth 1 -type d ! -name en ! -name 'en[_@]*' -exec rm -r {} + \
+ && test "$(find /usr/share/doc -name copyright | sort)" = "$kept"
+
 # Our Hermes plugin, compiled as the base's bytecode is; it goes in layer 2.
 FROM hermes AS plugin
 COPY images/hermes/plugins/fragment-skill-fork /opt/hermes/plugins/fragment-skill-fork
@@ -426,6 +561,13 @@ COPY --chmod=755 <<'EOF' /usr/local/bin/computer-check
 #!/bin/sh
 # The platform runs this after a restore, before the gate (docs/computers.md).
 exec /opt/fragment/bin/hermes-boot check-restore
+EOF
+# A move onto a disk's steps (docs/computers.md, "A move onto a disk"),
+# which the platform runs at a sleep: the bridge's (moving.rs), with the
+# last hold's database copies put where `check-restore` puts them back.
+COPY --chmod=755 <<'EOF' /usr/local/bin/computer-move
+#!/bin/sh
+exec /opt/fragment/bin/hermes-boot move "$@"
 EOF
 COPY --from=cli /out/fragment /usr/local/bin/fragment
 # Hermes' own CLI, by name, in an agent's terminal (`hermes --version`,
@@ -450,6 +592,14 @@ for word in "$@"; do
 done
 exec /opt/hermes/bin/hermes "$@"
 EOF
+# Tunnels are not allowed on a computer (FIN-980): a tunnel exposes its
+# owner's accounts and credit to whoever finds the app behind it. The
+# image ships none, and `cloudflared` and `ngrok` by name say so and what
+# does the job instead, `fragment deploy`: an agent learns the rule when
+# it runs one, as some of Hermes' bundled skills tell it to. A nudge, not
+# a wall: root can still install a real one.
+COPY images/hermes/no-tunnel /usr/local/bin/cloudflared
+COPY images/hermes/no-tunnel /usr/local/bin/ngrok
 # The computer's Python environment, active in every login shell, as each
 # command of Hermes' terminal runs in one (docs/computers.md, "Python in
 # our Hermes image"): `python`, `pip` and `uv pip` are its, and what they
@@ -624,6 +774,15 @@ RUN env | sort > /tmp/env.now \
 COPY --from=simplex --chmod=0700 /simplex-chat /opt/fragment/bin/simplex-chat
 RUN /opt/fragment/bin/simplex-chat --version | grep -q 'v7\.0\.0\.12'
 COPY --from=ours / /
+# The only cloudflared and ngrok on the image's PATH and a login shell's are
+# ours, the stand-in, which says what to do instead: the build fails on a
+# base that ships either (FIN-980).
+RUN for t in cloudflared ngrok; do \
+      for d in $(echo "$PATH" | tr : ' ') /usr/local/bin /usr/bin /bin; do \
+        [ ! -e "$d/$t" ] || [ "$d/$t" = "/usr/local/bin/$t" ] || { echo "the image ships $d/$t" >&2; exit 1; }; \
+      done; \
+      "/usr/local/bin/$t" tunnel 2>&1 | grep -q 'publish it with `fragment deploy`' || exit 1; \
+    done
 # uv by name on every PATH (/usr/local/bin): Hermes' own, the release its
 # PM's lock pins, which the boot makes the Python environment with too.
 RUN uv="$(/opt/hermes/.venv/bin/python -c 'from pm._uv import _toolchain; print(_toolchain(realize=False)[0])')" \

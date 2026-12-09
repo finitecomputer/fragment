@@ -5,6 +5,7 @@
 //!                    no fat LTO and no wasm-opt, so a change to a file of the
 //!                    release rebuilds in seconds; deploys and the e2e refuse it
 //!   dev [--clean] [--real-agent [--models <config>]] [--runtime wrangler|celld]
+//!       [--codestore fake|macrofiche|external]
 //!                    build, then run the stack in the foreground under
 //!                    `wrangler dev`: the cell on :8790 (fragments at
 //!                    <name>.fragment.localhost:8790), the
@@ -24,6 +25,21 @@
 //!                    from OpenBao on :8802, its audit log on, or with
 //!                    FRAGMENT_SECRETS_BACKEND=vars from its node's file
 //!                    of their values (seam 12)
+//!                    --codestore macrofiche keeps git in macrofiche
+//!                    (MACROFICHE_BIN) on :8792, its state under
+//!                    target/devstack/macrofiche; external, in a store
+//!                    already running (CODESTORAGE_API_URL, CODESTORAGE_ORG,
+//!                    CODESTORAGE_PRIVATE_KEY_FILE): docs/self-host.md, seam 5
+//!   box pack --celld <path> --computer-image <ref@sha256:…|celld-image:…>
+//!       [--cli <version>] [--out <dir>] [--version <id>]
+//!                    a self-hosted box's release from this checkout: its
+//!                    directory and tarball under target/box (the release
+//!                    cell, fragment-box, the celld named, esbuild and
+//!                    OpenBao, the agents' image by its pinned name, and
+//!                    the CLI release its people install, finite.chat's
+//!                    unless named),
+//!                    which a box runs with no cargo or checkout
+//!                    (xtask/src/box_pack.rs; docs/self-host.md, "The box")
 //!   try <template> [name]
 //!                    on the running dev stack: a fragment from a template
 //!                    (todo, inbox, notes), scaffolded under target/devstack/try
@@ -78,13 +94,15 @@
 //!                    input, or a file once), make a host secret, or list names
 //!                    and times; --local <state dir> for wrangler's local store
 //!                    instead (xtask/src/secret.rs)
-//!   deploy --config <file> [--branch <name>] [--pinned-only] [--preview-image <image>=<sha256:…>]…
+//!   deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] [--preview-image <image>=<sha256:…>]…
 //!                    build and deploy to Cloudflare from a deployment's config
 //!                    (deploy/example.jsonc), once its secrets are all in the
 //!                    store: a branch gets a complete copy of its own at
 //!                    <branch>.<zone> (xtask/src/deploy.rs); --pinned-only
 //!                    (CI's) refuses a config that builds a computer image
-//!                    rather than keeping it at its digest
+//!                    rather than keeping it at its digest; --no-build (CI's)
+//!                    ships the release's build cell/build holds, refused
+//!                    unless it was made from this very commit
 //!                    --preview-image (hermes, door) requires --branch preview
 //!                    --pinned-only, and changes only its in-memory pins
 //!   image preview --output <file> [--build | --dry-run] [--summary <file>]
@@ -94,10 +112,11 @@
 //!                    write each one's input key and digest for CI's preview
 //!                    deploy. --dry-run prints its plan without credentials
 //!                    or calls
-//!   image disk <reference>
+//!   image disk <reference> [--platform linux/amd64|linux/arm64]
 //!                    an image's share of a fresh computer's disk, refused past
 //!                    IMAGE_DISK_MAX (xtask/src/image/disk.rs; images/'s
-//!                    Docker lane runs it on the Hermes image)
+//!                    Docker lane runs it on the Hermes image, for each
+//!                    platform it builds). Cloudflare's linux/amd64 unless named
 //!   cli-release plan | record <tag>
 //!                    CI's CLI input lookup/version plan, or record and
 //!                    verify inputs after publishing all four tarballs
@@ -134,6 +153,7 @@ use anyhow::{bail, Context, Result};
 use fragment_devstack as devstack;
 
 mod audit;
+mod box_pack;
 mod build;
 mod built_paths;
 #[cfg(test)]
@@ -243,7 +263,6 @@ fn build_cmd(args: &[String]) -> Result<()> {
     }
 }
 
-/// What `cargo xtask dev` is asked for: `--clean`, `--real-agent`, and
 /// A plain dev stack's models: the cell's defaults, every route on the
 /// Workers AI fake, and its transcriptions on the fake's Whisper (the model
 /// preview's config names, at its price), as a deploy reads them.
@@ -254,16 +273,19 @@ fn dev_models() -> Result<String> {
     Ok(cell.to_string())
 }
 
-/// `--models <config>` with it; `--runtime celld` (docs/self-host.md, seam 1).
+/// What `cargo xtask dev` is asked for: `--clean`, `--real-agent`, and
+/// `--models <config>` with it; `--runtime celld` (docs/self-host.md, seam
+/// 1); `--codestore` (seam 5).
 struct DevArgs {
     clean: bool,
     real_agent: bool,
     models: Option<std::path::PathBuf>,
     celld: bool,
+    codestore: devstack::codestore::Kind,
 }
 
 fn dev_args(args: &[String]) -> Result<DevArgs> {
-    let mut out = DevArgs { clean: false, real_agent: false, models: None, celld: false };
+    let mut out = DevArgs { clean: false, real_agent: false, models: None, celld: false, codestore: devstack::codestore::Kind::Fake };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -277,7 +299,8 @@ fn dev_args(args: &[String]) -> Result<DevArgs> {
                     other => bail!("--runtime is wrangler or celld, not {}", other.unwrap_or("nothing")),
                 }
             }
-            other => bail!("dev takes --clean, --real-agent, --models <config> and --runtime <wrangler|celld>, not {other:?}"),
+            "--codestore" => out.codestore = devstack::codestore::Kind::parse(it.next().map(String::as_str).unwrap_or_default())?,
+            other => bail!("dev takes --clean, --real-agent, --models <config>, --runtime <wrangler|celld> and --codestore <fake|macrofiche|external>, not {other:?}"),
         }
     }
     if out.models.is_some() && !out.real_agent {
@@ -310,21 +333,22 @@ fn dev(args: &[String]) -> Result<()> {
     build::cell_as(build::Profile::Dev)?;
     let clean = args.clean;
     let state = devstack::repo_root().join("target/devstack/codestorage.json");
+    let macrofiche_dir = devstack::repo_root().join("target/devstack/macrofiche");
     let workos_users = devstack::repo_root().join("target/devstack/workos.json");
     if clean {
-        let _ = std::fs::remove_file(&state);
+        // the fake's and dev's own macrofiche's repos, never an external
+        // store's, wherever it keeps them
+        if args.codestore.cleared_by_clean() {
+            let _ = std::fs::remove_file(&state);
+            if macrofiche_dir.exists() {
+                std::fs::remove_dir_all(&macrofiche_dir).with_context(|| format!("clear {}", macrofiche_dir.display()))?;
+            }
+        }
         let _ = std::fs::remove_file(&workos_users);
         // the node's state too, before the fleet seeds its local store again
         devstack::clear_state(&devstack::cell_dir())?;
     }
-    let key = devstack::dev_secret("codestorage-org-key.pem", fragment_fakes::codestorage::generate_org_key_pem)?;
-    let fake = fragment_fakes::codestorage::CodeStorage::start(fragment_fakes::codestorage::Options {
-        org: DEV_ORG.into(),
-        org_key_pem: Some(key.clone()),
-        state_file: Some(state),
-        port: DEV_CODESTORAGE_PORT,
-        ..Default::default()
-    })?;
+    let store = dev_codestore(args.codestore)?;
     // sign-in: a real WorkOS environment when its files are named (its
     // redirect URI must include http://127.0.0.1:8790/auth/callback); else
     // on celld the identity door, as a self-hosted box signs people in;
@@ -369,9 +393,9 @@ fn dev(args: &[String]) -> Result<()> {
     };
     let fleet = devstack::Fleet {
         host_secret: devstack::dev_secret("host-secret", || devstack::random_hex(32))?,
-        codestorage_org: DEV_ORG.into(),
-        codestorage_key_pem: key,
-        codestorage_url: fake.url.clone(),
+        codestorage_org: store.org.clone(),
+        codestorage_key_pem: store.key_pem.clone(),
+        codestorage_url: store.url.clone(),
         host_suffix: "fragment.localhost".into(),
         host_label_suffix: None,
         // A dev fragment's pins move by its own moves, the CLI's refresh, and this poll.
@@ -411,6 +435,12 @@ fn dev(args: &[String]) -> Result<()> {
         observability: None,
         // the CLI's host: sign-in and approvals happen where it points
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
+        inbox_url: None,
+        // dev's one release, the cell's `dev`
+        deploy_id: None,
+        // the CLI release finite.chat names, for its `/cli/` install; none
+        // offline, and that install answers 404
+        cli_version: crate::cli_release::shipped().inspect_err(|e| println!("dev names no CLI release: {e:#}")).ok(),
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
         // dev runs no move (docs/migrations.md)
         migrations: None,
@@ -431,6 +461,9 @@ fn dev(args: &[String]) -> Result<()> {
         doors: false,
         computer_internet: true,
         door_internet: true,
+        // workerd's sidecar's address for the platform's names; celld's
+        // engine answers each name itself
+        computer_pin: celld.is_none().then(|| devstack::containers::WORKERD_PIN.into()),
         computer_unsaved_max_ms: None,
         computer_disks: None,
         // with the WorkOS fake (dev's default), its stand-in provider; a real
@@ -438,9 +471,10 @@ fn dev(args: &[String]) -> Result<()> {
         providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()))),
         operator_key_values: DEV_OPERATOR_KEYS.iter().map(|(name, _, key)| (name.to_string(), key.to_string())).collect(),
         connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
+        connection_tokens: None,
         swap_upstream: None,
         // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
-        connectors: celld.as_ref().map(|_| devstack::celld::connectors()),
+        connectors: celld.as_ref().map(|_| devstack::celld::connectors(false)),
         // wrangler's local store under cell/.wrangler/state; on celld, its
         // node's backend: a file of their values, or OpenBao (seam 12)
         secrets: match (&celld, &openbao) {
@@ -449,7 +483,7 @@ fn dev(args: &[String]) -> Result<()> {
             (Some(_), Some((bao, _))) => devstack::Secrets::OpenBao(bao.target()),
         },
     };
-    fleet.configure(&tools, &devstack::cell_dir())?;
+    fleet.configure(Some(&tools), &devstack::cell_dir())?;
     // the cell's token, renewed while the stack runs (each start renews it too)
     let _renewer = openbao.as_ref().map(|(bao, _)| devstack::openbao::Renewer::start(bao.target(), devstack::openbao::RENEW_EVERY));
     let opts = devstack::NodeOptions {
@@ -471,7 +505,7 @@ fn dev(args: &[String]) -> Result<()> {
     }
     println!("  node log:     {}", node.log.display());
     println!("  fragments:    http://<name>.fragment.localhost:{DEV_PORT}/");
-    println!("  code.storage: {} (the fake)", fake.url);
+    println!("  code.storage: {}", store.said);
     match &real {
         Some(r) => {
             println!("  models:       {} on real models, {}'s (paid by {}'s key); the rest on the Workers AI fake at {}", r.slots.join(", "), r.from.display(), dev_agent::KEY_FILE_ENV, ai.url);
@@ -503,25 +537,43 @@ fn dev(args: &[String]) -> Result<()> {
     println!("  try one:      cargo xtask try todo | inbox   (in another terminal)");
     println!("  wipe someone: fragment --host http://127.0.0.1:{DEV_PORT} operator wipe <email> --yes --key-file {}", operator_file.display());
     // Ctrl-C stops the node, and xtask outlives it to remove the containers
-    // it left (wrangler's teardown removes its computers, not their sidecars)
-    devstack::signals::outlive_interrupt()?;
+    // it left (wrangler's teardown removes its computers, not their
+    // sidecars), and notes it: a stop asked for
+    let interrupt = devstack::signals::outlive_interrupt()?;
     // SIGTERM or SIGHUP to xtask alone, which the node never hears: it would
     // run on, orphaned, starting Chromes; so all xtask started dies with it
-    // (`on_termination`; Ctrl-C, ignored here, still reaches the node itself)
+    // (`on_termination`; Ctrl-C, outlived here, still reaches the node
+    // itself). A stop asked for, so it exits 0 (devstack's watch.rs)
     let engine = celld.as_ref().map(|c| c.engine.clone());
     devstack::signals::on_termination(move |signal| {
-        println!("\nsignal {signal}: dev stopped its node and browsers, and removes its containers");
+        use std::io::Write;
+        // its terminal may be gone (SIGHUP): a print that fails is no reason
+        // to skip the sweep
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "\nsignal {signal}: dev stopped its node and browsers, and removes its containers");
         let removed = match &engine {
             Some(engine) => engine.remove(&devstack::cell_dir()),
             None => devstack::containers::remove(&devstack::cell_dir()).map(|r| r.containers),
         };
-        match removed {
-            Ok(n) => println!("removed {n} containers the dev node left"),
-            Err(e) => println!("could not remove the dev node's containers: {e:#}"),
-        }
+        let _ = match removed {
+            Ok(n) => writeln!(out, "removed {n} containers the dev node left"),
+            Err(e) => writeln!(out, "could not remove the dev node's containers: {e:#}"),
+        };
+        std::process::exit(0);
     })?;
-    let status = node.wait()?;
-    println!("the node exited: {status}");
+    let mut openbao = openbao.map(|(bao, _)| bao);
+    // until a stop is asked for, or the node or OpenBao ends by itself,
+    // which fails the run, so a supervisor starts it again (watch.rs)
+    let end = devstack::watch::until_end(node, openbao.as_mut(), interrupt)?;
+    println!("{}", end.line());
+    // dev's own macrofiche, stopped with the stack (a box's own store,
+    // `external`, is its own service)
+    if let Some(mut m) = store.macrofiche {
+        match m.stop() {
+            Ok(()) => println!("stopped macrofiche"),
+            Err(e) => println!("macrofiche: {e:#}"),
+        }
+    }
     // the runtime's own containers: wrangler's in Docker, or celld's VMs on
     // its krun engine (a node that stops reaps its own)
     let removed = match &celld {
@@ -529,7 +581,62 @@ fn dev(args: &[String]) -> Result<()> {
         None => devstack::containers::remove(&devstack::cell_dir())?.containers,
     };
     println!("removed {removed} containers the dev node left");
-    Ok(())
+    end.result()
+}
+
+/// The dev stack's code store (docs/self-host.md, seam 5), started or
+/// found: the fake on :8792 with its state in target/devstack (the
+/// default), macrofiche on :8792 with its state in
+/// target/devstack/macrofiche, or a store already running. A cell
+/// remembers each fragment's repo, so switching stores takes `--clean`
+/// (or carrying the repos across).
+struct DevStore {
+    url: String,
+    org: String,
+    key_pem: String,
+    /// What the banner says it is.
+    said: String,
+    /// Held while the stack runs (each stops when dropped).
+    _fake: Option<fragment_fakes::codestorage::CodeStorage>,
+    macrofiche: Option<devstack::codestore::Macrofiche>,
+}
+
+fn dev_codestore(kind: devstack::codestore::Kind) -> Result<DevStore> {
+    use devstack::codestore::{ExternalStore, Kind, Macrofiche, MacroficheOptions};
+    let root = devstack::repo_root();
+    match kind {
+        Kind::Fake => {
+            let key = devstack::dev_secret("codestorage-org-key.pem", fragment_fakes::codestorage::generate_org_key_pem)?;
+            let fake = fragment_fakes::codestorage::CodeStorage::start(fragment_fakes::codestorage::Options {
+                org: DEV_ORG.into(),
+                org_key_pem: Some(key.clone()),
+                state_file: Some(root.join("target/devstack/codestorage.json")),
+                port: DEV_CODESTORAGE_PORT,
+                ..Default::default()
+            })?;
+            let said = format!("{} (the fake)", fake.url);
+            Ok(DevStore { url: fake.url.clone(), org: DEV_ORG.into(), key_pem: key, said, _fake: Some(fake), macrofiche: None })
+        }
+        Kind::Macrofiche => {
+            let bin = devstack::codestore::macrofiche_bin()?;
+            let key = devstack::dev_secret("codestorage-org-key.pem", fragment_fakes::codestorage::generate_org_key_pem)?;
+            let opts = MacroficheOptions {
+                dir: root.join("target/devstack/macrofiche"),
+                port: DEV_CODESTORAGE_PORT,
+                org: DEV_ORG.into(),
+                key_pem: key.clone(),
+                log_dir: root.join("target/devstack"),
+            };
+            let (m, took) = Macrofiche::start(&bin, &opts)?;
+            let said = format!("{} (macrofiche {}, ready in {took:.1?}; its state {}, its log {})", m.url, bin.display(), opts.state().display(), m.log.display());
+            Ok(DevStore { url: m.url.clone(), org: DEV_ORG.into(), key_pem: key, said, _fake: None, macrofiche: Some(m) })
+        }
+        Kind::External => {
+            let x = ExternalStore::from_env()?;
+            let said = format!("{} (a store already running, org {})", x.url, x.org);
+            Ok(DevStore { url: x.url, org: x.org, key_pem: x.key_pem, said, _fake: None, macrofiche: None })
+        }
+    }
 }
 
 /// The dev stack's OpenBao (docs/self-host.md, seam 12), where the cell's
@@ -893,11 +1000,12 @@ fn check() -> Result<()> {
     no_eval_sinks(&root)?;
     no_remote_loads(&root)?;
     no_built_paths(&root)?;
+    no_latest_release(&root)?;
     schema_lock::holds(&root)?;
     wire::holds(&root)?;
     let read = |path: &str| std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"));
-    let copies = ["cli/GUIDE.md", "README.md", "cell/shell/settings.js"].map(|path| read(path).map(|text| (path, text)));
-    let copies: Vec<(&str, String)> = copies.into_iter().collect::<Result<_>>()?;
+    let copies = INSTALL_COPIES.map(|(path, platform)| read(path).map(|text| (path, platform, text)));
+    let copies: Vec<(&str, &str, String)> = copies.into_iter().collect::<Result<_>>()?;
     skill_installs_release(&read("cli/SKILL.md")?, &read(".github/workflows/release.yml")?, &copies)?;
     javascript_parses(&root)?;
     javascript_tests(&root)?;
@@ -905,9 +1013,17 @@ fn check() -> Result<()> {
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
         .current_dir(&root))?;
-    // the cell's build, then the admin Worker's (cell/src/lib.rs, "Two
-    // Workers, one crate"): each its own exports
-    for features in [&[][..], &["--features", "admin"]] {
+    // the cell's build, then the admin Worker's, SearchIndex's module's, the
+    // Computer's and the disks' cleaner Worker's (cell/src/lib.rs, "Two
+    // Workers, one crate"): each its own exports, and the object's code
+    // linted in its own build
+    for features in [
+        &[][..],
+        &["--no-default-features", "--features", "admin"],
+        &["--no-default-features", "--features", "search_index"],
+        &["--no-default-features", "--features", "computer"],
+        &["--no-default-features", "--features", "cleaner"],
+    ] {
         run(devstack::outside_cargo("cargo")
             .args(["clippy", "--target", "wasm32-unknown-unknown"])
             .args(features)
@@ -918,8 +1034,40 @@ fn check() -> Result<()> {
     Ok(())
 }
 
-/// Where the one-line install fetches the CLI from.
-const RELEASES: &str = "https://github.com/finitecomputer/fragment/releases/latest/download/";
+/// No committed file names GitHub's latest release (its downloads' or its
+/// API's): that is one flag per repository, which any release there takes
+/// by default, so an install that follows it breaks the day another
+/// release takes it. Each install names the exact version it fetches
+/// (`fragment_core::release::CLI_DOWNLOADS`, or a platform's `/cli/`).
+fn no_latest_release(root: &Path) -> Result<()> {
+    // spelled in two, so this file does not name it
+    let latest = concat!("releases/", "latest");
+    let out = Command::new("git").args(["grep", "-n", "-I", "-F", "-e", latest]).current_dir(root).output().context("git grep")?;
+    match out.status.code() {
+        Some(1) => Ok(()),
+        Some(0) => bail!("{latest} follows whichever release last took GitHub's one `latest` flag: name the exact version (releases/download/v<version>/…, or a platform's /cli/):\n{}", String::from_utf8_lossy(&out.stdout)),
+        _ => bail!("git grep: {}", String::from_utf8_lossy(&out.stderr)),
+    }
+}
+
+/// The CLI's one-line install (cli/SKILL.md), `{{from}}` where its file
+/// comes from: a platform's `/cli/`, which answers with the exact release
+/// that platform names (the cell's `cli_download`, `FRAGMENT_CLI_VERSION`).
+const INSTALL: &str = "mkdir -p ~/.local/bin && curl -fsSL {{from}}fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin";
+/// The skill's: its platform's `/cli/`.
+const INSTALL_FROM: &str = "{{platform}}/cli/";
+/// The exact release the README and the self-host guide fetch, on GitHub,
+/// until finite.chat and a box release serve `/cli/`
+/// (docs/technical-debt-ledger.md, "Two install lines name a CLI release
+/// by hand"; goes by 2026-12-31).
+const PINNED_CLI: &str = "https://github.com/finitecomputer/fragment/releases/download/v0.15.26/";
+/// Each copy of the install, and where it fetches from.
+const INSTALL_COPIES: [(&str, &str); 4] = [
+    ("cli/GUIDE.md", INSTALL_FROM),
+    ("cell/shell/settings.js", "${origin}/cli/"),
+    ("README.md", PINNED_CLI),
+    ("docs/self-host/install.md", PINNED_CLI),
+];
 /// Each target the release builds, and its asset's name: the `uname -s` and
 /// `uname -m` of the machines it runs on, which the install command names.
 const RELEASE_ASSETS: [(&str, &str); 4] = [
@@ -929,24 +1077,29 @@ const RELEASE_ASSETS: [(&str, &str); 4] = [
     ("aarch64-unknown-linux-musl", "Linux-aarch64"),
 ];
 
-/// cli/SKILL.md (`fragment skill`) is a skill, and its one-line install,
-/// which the shell's settings, GUIDE.md, and the README copy, fetches
-/// the latest release's `fragment-$(uname -s)-$(uname -m).tar.gz`: the
-/// release workflow (`.github/workflows/release.yml`) must build exactly
-/// those assets, each a tarball of `fragment` alone. Otherwise a renamed
-/// asset or a stale copy breaks the install, and nothing says so until
-/// someone runs it.
-fn skill_installs_release(skill: &str, workflow: &str, copies: &[(&str, String)]) -> Result<()> {
+/// cli/SKILL.md (`fragment skill`) is a skill, and its one-line install
+/// (`INSTALL`), which GUIDE.md, the README, the shell's settings and the
+/// self-host guide copy, fetches `fragment-$(uname -s)-$(uname -m).tar.gz`
+/// of the release its platform names: the release workflow
+/// (`.github/workflows/release.yml`) must build exactly the assets the
+/// platform sends it to (`fragment_core::release::CLI_ASSETS`), each a
+/// tarball of `fragment` alone. Otherwise a renamed asset or a stale copy
+/// breaks the install, and nothing says so until someone runs it.
+fn skill_installs_release(skill: &str, workflow: &str, copies: &[(&str, &str, String)]) -> Result<()> {
     anyhow::ensure!(skill.starts_with("---\nname: fragment\ndescription: "), "cli/SKILL.md opens with a skill's name and description");
-    let install = skill.lines().map(str::trim).find(|l| l.contains(RELEASES)).context("cli/SKILL.md shows no install command")?;
-    let fetched = format!("{RELEASES}fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin");
-    anyhow::ensure!(install.ends_with(&fetched), "the install command unpacks {fetched}, not: {install}");
-    for (path, text) in copies {
-        anyhow::ensure!(text.contains(install), "{path} does not show cli/SKILL.md's install command: {install}");
+    let install = INSTALL.replace("{{from}}", INSTALL_FROM);
+    anyhow::ensure!(skill.lines().any(|l| l.trim() == install), "cli/SKILL.md does not show the install command: {install}");
+    let pinned = PINNED_CLI.strip_prefix(fragment_core::release::CLI_DOWNLOADS).and_then(|v| v.strip_prefix('v')?.strip_suffix('/'));
+    anyhow::ensure!(pinned.and_then(fragment_core::release::cli_version).is_some(), "{PINNED_CLI} is no CLI release's downloads");
+    for (path, from, text) in copies {
+        let install = INSTALL.replace("{{from}}", from);
+        anyhow::ensure!(text.contains(&install), "{path} does not show cli/SKILL.md's install command: {install}");
     }
     let field = |key: &str| workflow.lines().filter_map(|l| l.trim().strip_prefix(key)).collect::<Vec<_>>();
     let built: Vec<(&str, &str)> = field("target: ").into_iter().zip(field("asset: ")).collect();
     anyhow::ensure!(built == RELEASE_ASSETS, "the release builds {built:?}, not the assets the install fetches: {RELEASE_ASSETS:?}");
+    let assets = RELEASE_ASSETS.map(|(_, asset)| asset);
+    anyhow::ensure!(assets == fragment_core::release::CLI_ASSETS, "the platform's /cli/ sends installs to {:?}, not the assets the release builds: {assets:?}", fragment_core::release::CLI_ASSETS);
     let packed = r#"tar -czf "$RUNNER_TEMP/fragment-${{ matrix.asset }}.tar.gz" -C "target/${{ matrix.target }}/release" fragment"#;
     anyhow::ensure!(workflow.contains(packed), "each release asset is a tarball of `fragment` alone: {packed}");
     // called from ci.yml, the release shares its run, and its artifacts
@@ -962,6 +1115,7 @@ fn main() -> Result<()> {
         Some("try") => try_template(&args[1..]),
         Some("e2e") => e2e(&args[1..]),
         Some("check") => check(),
+        Some("box") => box_pack::run(&args[1..]),
         Some("audit") => audit::run(&args[1..]),
         Some("schema-lock") => schema_lock::write(&devstack::repo_root()),
         Some("wire") => wire::write(&devstack::repo_root()),
@@ -972,7 +1126,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 
@@ -1046,12 +1200,23 @@ mod tests {
     fn the_install_fetches_what_the_release_builds() {
         let read = |path: &str| std::fs::read_to_string(super::devstack::repo_root().join(path)).unwrap();
         let (skill, workflow) = (read("cli/SKILL.md"), read(".github/workflows/release.yml"));
-        let copies = [("README.md", read("README.md"))];
+        let copies: Vec<_> = super::INSTALL_COPIES.iter().map(|(path, platform)| (*path, *platform, read(path))).collect();
         assert!(super::skill_installs_release(&skill, &workflow, &copies).is_ok());
         assert!(super::skill_installs_release(&skill, &workflow.replace("asset: Darwin-arm64", "asset: Darwin-aarch64"), &copies).is_err());
-        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", read("README.md").replace("uname -m", "arch"))]).is_err());
+        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", super::PINNED_CLI, read("README.md").replace("uname -m", "arch"))]).is_err());
+        // a copy that fetches from elsewhere than its own, or a skill that names one platform
+        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", "https://preview.example/cli/", read("README.md"))]).is_err());
+        assert!(super::skill_installs_release(&skill, &workflow, &[("cell/shell/settings.js", super::PINNED_CLI, read("cell/shell/settings.js"))]).is_err());
+        assert!(super::skill_installs_release(&skill.replace("{{platform}}/cli/", "https://finite.chat/cli/"), &workflow, &copies).is_err());
         assert!(super::skill_installs_release(&skill.replacen("name: fragment", "title: fragment", 1), &workflow, &copies).is_err());
         assert!(super::skill_installs_release(&skill, &workflow.replace("pattern: fragment-*", "pattern: '*'"), &copies).is_err());
+    }
+
+    /// No committed file follows GitHub's latest release: each install
+    /// names the exact version it fetches. Fails on a tree that still has one.
+    #[test]
+    fn nothing_follows_the_latest_release() {
+        super::no_latest_release(&super::devstack::repo_root()).unwrap();
     }
 
     /// Goal: `--build-only` takes a run's selection, which picks the

@@ -23,7 +23,7 @@ pub const WORKER_BUILD_VERSION: &str = "0.8.5";
 pub const CELL_WASM_MAX_BYTES: u64 = 8_000_000;
 
 /// The most the operators' admin Worker's Wasm may be, raw: the same
-/// crate's other build (cell/src/lib.rs, "Workers, one crate"), which
+/// crate's other build (cell/src/lib.rs, "Two Workers, one crate"), which
 /// holds only what the admin's routes reach of it: 0.70 MB with its first
 /// route, most of it what every caller carries (the deployment's settings,
 /// NIP-98, serde), and 1.09 MB with all of the admin's (2026-11-20), 1.2 MB
@@ -33,13 +33,91 @@ pub const CELL_WASM_MAX_BYTES: u64 = 8_000_000;
 /// its calls, carries that object into the admin, which this refuses.
 pub const ADMIN_WASM_MAX_BYTES: u64 = 2_000_000;
 
+/// The most SearchIndex's own Wasm module may be, raw (cell/src/lib.rs,
+/// "One Worker, several Wasm modules"): every isolate's start compiles it,
+/// and one that hosts an index instantiates it beside the cell's. 0.57 MB
+/// on 2026-12-02, the object and what it reaches; the cell's whole
+/// `Config` would bring it to 0.81 MB, which this refuses.
+pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
+
+/// The most the Computer's own Wasm module may be, raw (cell/src/lib.rs,
+/// "One Worker, several Wasm modules"): every isolate's start compiles it,
+/// and one that hosts a computer instantiates it beside the cell's. 1.81 MB
+/// on 2026-12-03, the object and what it reaches. The cell's whole `Config`
+/// would add only 20 KB here (the object reads the catalog, the models and
+/// the price book itself), so a guard holds it to `config::Computer`
+/// (guards.rs, `the_computer_reads_its_own_settings`), not this budget.
+/// 1.90 MB on 2026-12-08, once its lines went through `diagnose` (FIN-1108,
+/// #1793) and serde_json became 1.0.157 (#1783): each fit alone, together
+/// 1,977 bytes past 1.9 MB.
+pub const COMPUTER_WASM_MAX_BYTES: u64 = 1_950_000;
+
+/// The variable that says what a release build does with a Wasm over its
+/// budget (`OverBudget`).
+pub const WASM_BUDGET_VAR: &str = "FRAGMENT_WASM_BUDGET";
+
+/// What a release build does with a Wasm over its budget, any of the four
+/// above. Unset (`WASM_BUDGET_VAR`), it refuses the build, as a developer's
+/// `cargo xtask build` and `cargo xtask e2e` do, so the overage shows at
+/// once. `FRAGMENT_WASM_BUDGET=warn`, which CI's build sets
+/// (.github/actions/e2e-build), prints the same refusal as a GitHub
+/// warning annotation, and the build goes on: a size overage never holds a
+/// fix back from preview or production (new gates don't block shipping,
+/// 2026-12-08: two merges, each within the Computer's budget alone, held a
+/// fix back from preview for an hour). Any other value is refused.
+///
+/// Every budget above is our own choice, made by moving its number, and
+/// none stands for a platform's limit, so each one warns in CI. Cloudflare's
+/// one limit on a Worker's size is its uncompressed upload, 64 MiB on every
+/// plan since 2026-09-04 (developers.cloudflare.com/workers/platform/limits),
+/// which Cloudflare itself refuses at deploy. A budget that stood for a
+/// platform's limit would refuse in CI too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverBudget {
+    Refuse,
+    Warn,
+}
+
+impl OverBudget {
+    /// This process's, from `WASM_BUDGET_VAR`.
+    fn from_env() -> Result<OverBudget> {
+        OverBudget::from_value(std::env::var(WASM_BUDGET_VAR).ok().as_deref())
+    }
+
+    /// `WASM_BUDGET_VAR`'s value: unset refuses, `warn` warns, and nothing
+    /// else is a value.
+    fn from_value(value: Option<&str>) -> Result<OverBudget> {
+        match value {
+            None => Ok(OverBudget::Refuse),
+            Some("warn") => Ok(OverBudget::Warn),
+            Some(other) => bail!("{WASM_BUDGET_VAR} is warn or unset (refuse), not {other:?}"),
+        }
+    }
+}
+
+/// `refusal` as a GitHub Actions warning annotation, on a line of its own:
+/// the run's page lists it, and the build goes on. A workflow command's
+/// message escapes `%`, carriage returns and newlines.
+fn warning_annotation(refusal: &str) -> String {
+    let message = refusal.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    format!("::warning title=Wasm over its budget::{message}")
+}
+
 /// The admin Worker's build, in the cell's `build/` (so a build's lock,
 /// mark and the e2e's staged copy hold both: devstack's built.rs), beside
 /// the cell's Static Assets in `build/assets`.
 pub const ADMIN_BUILD: &str = "build/admin";
 
+/// SearchIndex's module's build, in the cell's `build/` as the admin's is:
+/// cell/entry.mjs imports it from there.
+pub const SEARCH_INDEX_BUILD: &str = "build/search-index";
+
+/// The Computer's module's build, in the cell's `build/` as SearchIndex's
+/// is: cell/entry.mjs imports it from there.
+pub const COMPUTER_BUILD: &str = "build/computer";
+
 /// The most the disks' cleaner Worker's Wasm may be, raw: the crate's build
-/// with the `cleaner` feature (cell/src/cleaner.rs), which reaches R2, FPAC's
+/// with its `cleaner` feature alone (cell/src/cleaner.rs), which reaches R2, FPAC's
 /// format and own store (its deletes' plan, and its compaction run in
 /// rounds) and none of the cell's objects (FIN-783): 0.36 MB when it came
 /// (2026-12-01), 0.5 MB once it compacted (2026-12-02, FPAC's store about
@@ -105,39 +183,72 @@ pub fn cell() -> Result<()> {
 /// a deploy uploads, `wrangler dev` serves and the e2e's staged copy holds.
 pub fn cell_as(profile: Profile) -> Result<()> {
     worker_build_installed()?;
+    let over = OverBudget::from_env()?;
     let t0 = Instant::now();
     let dir = devstack::cell_dir();
     let out = dir.join("build");
     // what `build/` holds is no finished build until this one is, and this
     // build alone writes it, and no reader reads it, until its mark
     let building = devstack::built::building(&out, profile.name())?;
+    // the commit it is made from, as the mark names it (built.rs)
+    let made_from = checkout_commit();
     let local = LocalPaths::here(&dir)?;
     let given = (std::env::var("CARGO_ENCODED_RUSTFLAGS").ok(), std::env::var("RUSTFLAGS").ok());
     let ours: Vec<String> = local.remapped().into_iter().chain(CELL_TARGET_FLAGS.map(String::from)).collect();
     let flags = encoded_rustflags(given, &ours);
     run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
-    let size = wasm_built(&out, &local, profile, &Wasm::CELL)?;
-    // the admin Worker: the same crate and flags, its other entry, after the
-    // cell's (whose build clears `build/`)
-    let admin = crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).args(["--out-dir", ADMIN_BUILD, "--", "--features", "admin"]).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir).status();
-    anyhow::ensure!(admin.context("run worker-build for the admin Worker")?.success(), "worker-build for the admin Worker (--features admin) failed");
-    let admin_size = wasm_built(&dir.join(ADMIN_BUILD), &local, profile, &Wasm::ADMIN)?;
-    // the disks' cleaner Worker, the same way
-    let cleaner = crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).args(["--out-dir", CLEANER_BUILD, "--", "--features", "cleaner"]).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir).status();
-    anyhow::ensure!(cleaner.context("run worker-build for the cleaner Worker")?.success(), "worker-build for the cleaner Worker (--features cleaner) failed");
-    let cleaner_size = wasm_built(&dir.join(CLEANER_BUILD), &local, profile, &Wasm::CLEANER)?;
+    let size = wasm_built(&out, &local, profile, over, &Wasm::CELL)?;
+    // the admin Worker, SearchIndex's module, the Computer's and the disks'
+    // cleaner Worker: the same crate and flags,
+    // each its own feature alone, after the cell's (whose build clears `build/`)
+    let other = |out_dir: &str, feature: &str| -> Result<()> {
+        let built = crate::devstack::outside_cargo("worker-build")
+            .args(profile.worker_build_args())
+            .args(["--out-dir", out_dir, "--", "--no-default-features", "--features", feature])
+            .env("CARGO_ENCODED_RUSTFLAGS", &flags)
+            .current_dir(&dir)
+            .status();
+        anyhow::ensure!(built.with_context(|| format!("run worker-build for {out_dir}"))?.success(), "worker-build for {out_dir} (--features {feature}) failed");
+        Ok(())
+    };
+    other(ADMIN_BUILD, "admin")?;
+    let admin_size = wasm_built(&dir.join(ADMIN_BUILD), &local, profile, over, &Wasm::ADMIN)?;
+    other(SEARCH_INDEX_BUILD, "search_index")?;
+    let search_size = wasm_built(&dir.join(SEARCH_INDEX_BUILD), &local, profile, over, &Wasm::SEARCH_INDEX)?;
+    other(COMPUTER_BUILD, "computer")?;
+    let computer_size = wasm_built(&dir.join(COMPUTER_BUILD), &local, profile, over, &Wasm::COMPUTER)?;
+    other(CLEANER_BUILD, "cleaner")?;
+    let cleaner_size = wasm_built(&dir.join(CLEANER_BUILD), &local, profile, over, &Wasm::CLEANER)?;
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
-    building.finish()?;
+    // a commit's build only if its tree held that commit throughout
+    let made_from = made_from.filter(|c| checkout_commit().as_ref() == Some(c));
+    building.finish(made_from.as_deref())?;
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; the cleaner Worker: {cleaner_size}; and {files} files of the release, {:.2} MB, in its Static Assets",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; the Computer's module: {computer_size}; the cleaner Worker: {cleaner_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
         profile.name(),
         t0.elapsed(),
-        bytes as f64 / 1e6
+        bytes as f64 / 1e6,
+        made_from.as_deref().unwrap_or("no commit (the tree has changes)")
     );
     Ok(())
 }
 
-/// A Worker this crate builds (cell/src/lib.rs, "Workers, one crate"),
+/// The commit the checkout holds, in full, when its tree is that commit's
+/// and nothing else (`git status` lists nothing): what a build of it is
+/// made from, and a deploy that builds nothing ships (deploy.rs,
+/// `--no-build`). None otherwise, or outside a git checkout.
+pub fn checkout_commit() -> Option<String> {
+    checkout_commit_at(&devstack::repo_root())
+}
+
+/// `checkout_commit` of the checkout at `root`.
+pub fn checkout_commit_at(root: &Path) -> Option<String> {
+    let git = |args: &[&str]| Command::new("git").args(args).current_dir(root).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    let head = String::from_utf8(git(&["rev-parse", "--verify", "HEAD"])?).ok()?.trim().to_string();
+    git(&["status", "--porcelain"])?.is_empty().then_some(head)
+}
+
+/// A Worker this crate builds (cell/src/lib.rs, "Two Workers, one crate"),
 /// and the most its Wasm may be.
 pub struct Wasm {
     /// Its Wasm, from the repo's root.
@@ -162,6 +273,18 @@ impl Wasm {
         limit: "ADMIN_WASM_MAX_BYTES",
         why: "the admin Worker's Wasm is what its routes reach of the crate: one that reaches an object's own code, not only its calls, carries that object into it",
     };
+    const SEARCH_INDEX: Wasm = Wasm {
+        file: "cell/build/search-index/index_bg.wasm",
+        max_bytes: SEARCH_INDEX_WASM_MAX_BYTES,
+        limit: "SEARCH_INDEX_WASM_MAX_BYTES",
+        why: "every isolate's start compiles SearchIndex's module, and one that hosts an index instantiates it beside the cell's: it holds the object and what the object reaches, and reads its deployment through `config::Release`, not the cell's `Config`",
+    };
+    const COMPUTER: Wasm = Wasm {
+        file: "cell/build/computer/index_bg.wasm",
+        max_bytes: COMPUTER_WASM_MAX_BYTES,
+        limit: "COMPUTER_WASM_MAX_BYTES",
+        why: "every isolate's start compiles the Computer's module, and one that hosts a computer instantiates it beside the cell's: it holds the object and what the object reaches (not its egress, the cell's), and reads its deployment through `config::Computer`, not the cell's `Config`",
+    };
     const CLEANER: Wasm = Wasm {
         file: "cell/build/cleaner/index_bg.wasm",
         max_bytes: CLEANER_WASM_MAX_BYTES,
@@ -172,15 +295,15 @@ impl Wasm {
 
 /// The Wasm worker-build wrote into `dir`, less its names (`without_names`),
 /// written back, checked for this machine's paths, and its size within its
-/// budget (the release's alone: dev's is held to none).
-fn wasm_built(dir: &Path, local: &LocalPaths, profile: Profile, w: &Wasm) -> Result<String> {
+/// budget (the release's alone: dev's is held to none), as `over` says.
+fn wasm_built(dir: &Path, local: &LocalPaths, profile: Profile, over: OverBudget, w: &Wasm) -> Result<String> {
     let wasm = dir.join(devstack::built::WASM);
     let built = std::fs::read(&wasm).with_context(|| format!("{} after worker-build", wasm.display()))?;
     let stripped = without_names(&built).with_context(|| format!("{} after worker-build", wasm.display()))?;
     std::fs::write(&wasm, &stripped).with_context(|| format!("write {}", wasm.display()))?;
     local.named_in(&stripped, w.file)?;
     match profile {
-        Profile::Release => within_budget(w, stripped.len() as u64),
+        Profile::Release => within_budget(w, stripped.len() as u64, over),
         Profile::Dev => Ok(format!("{} bytes of Wasm ({:.2} MB), dev's: no budget holds it (the release's is {} bytes)", stripped.len(), stripped.len() as f64 / 1e6, w.max_bytes)),
     }
 }
@@ -322,13 +445,22 @@ fn leb_u32(wasm: &[u8], at: &mut usize) -> Result<u32> {
     bail!("a number over five bytes")
 }
 
-/// The checked size and exact headroom within `w`'s budget, or the exact
-/// overage and why the build is refused.
-fn within_budget(w: &Wasm, size: u64) -> Result<String> {
+/// The checked size and exact headroom within `w`'s budget. Over it, the
+/// exact overage and why: the build refused (`OverBudget::Refuse`), or
+/// (`Warn`) that refusal printed as a warning annotation, at once and on a
+/// line of its own, and the size and overage, for the build's line.
+fn within_budget(w: &Wasm, size: u64, over: OverBudget) -> Result<String> {
     let (file, max, limit, why) = (w.file, w.max_bytes, w.limit, w.why);
     if size > max {
-        let over = size - max;
-        bail!("{file} is {size} bytes, over its budget of {max} bytes (excess bytes: {over}; xtask/src/build.rs, {limit}): {why}");
+        let excess = size - max;
+        let refusal = format!("{file} is {size} bytes, over its budget of {max} bytes (excess bytes: {excess}; xtask/src/build.rs, {limit}): {why}");
+        match over {
+            OverBudget::Refuse => bail!("{refusal}"),
+            OverBudget::Warn => {
+                println!("{}", warning_annotation(&refusal));
+                return Ok(format!("{size} bytes of Wasm ({:.2} MB; OVER its budget of {max} bytes by {excess} bytes: warned, not refused, {WASM_BUDGET_VAR}=warn)", size as f64 / 1e6));
+            }
+        }
     }
     let remaining = max - size;
     Ok(format!("{size} bytes of Wasm ({:.2} MB; budget {max} bytes; remaining bytes: {remaining})", size as f64 / 1e6))
@@ -587,12 +719,12 @@ mod tests {
             (7_999_999, "7999999 bytes of Wasm (8.00 MB; budget 8000000 bytes; remaining bytes: 1)"),
             (8_000_000, "8000000 bytes of Wasm (8.00 MB; budget 8000000 bytes; remaining bytes: 0)"),
         ] {
-            assert_eq!(super::within_budget(&super::Wasm::CELL, size).unwrap(), expected);
+            assert_eq!(super::within_budget(&super::Wasm::CELL, size, super::OverBudget::Refuse).unwrap(), expected);
         }
-        let refused = super::within_budget(&super::Wasm::CELL, super::CELL_WASM_MAX_BYTES + 1).unwrap_err().to_string();
+        let refused = super::within_budget(&super::Wasm::CELL, super::CELL_WASM_MAX_BYTES + 1, super::OverBudget::Refuse).unwrap_err().to_string();
         assert!(refused.starts_with("cell/build/index_bg.wasm is 8000001 bytes, over its budget of 8000000 bytes (excess bytes: 1;"), "{refused}");
         assert!(refused.contains("CELL_WASM_MAX_BYTES") && refused.contains("Static Assets"), "{refused}");
-        let refused = super::within_budget(&super::Wasm::CELL, u64::MAX).unwrap_err().to_string();
+        let refused = super::within_budget(&super::Wasm::CELL, u64::MAX, super::OverBudget::Refuse).unwrap_err().to_string();
         assert!(refused.starts_with("cell/build/index_bg.wasm is 18446744073709551615 bytes, over its budget of 8000000 bytes (excess bytes: 18446744073701551615;"), "{refused}");
     }
 
@@ -602,22 +734,73 @@ mod tests {
     fn the_admin_is_held_to_its_own_budget() {
         const _: () = assert!(super::ADMIN_WASM_MAX_BYTES * 3 < super::CELL_WASM_MAX_BYTES, "the admin is a small Worker");
         let max = super::ADMIN_WASM_MAX_BYTES;
-        assert!(super::within_budget(&super::Wasm::ADMIN, max).unwrap().ends_with("remaining bytes: 0)"));
-        let refused = super::within_budget(&super::Wasm::ADMIN, max + 1).unwrap_err().to_string();
+        assert!(super::within_budget(&super::Wasm::ADMIN, max, super::OverBudget::Refuse).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::ADMIN, max + 1, super::OverBudget::Refuse).unwrap_err().to_string();
         assert!(refused.starts_with(&format!("cell/build/admin/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, ADMIN_WASM_MAX_BYTES)", max + 1)), "{refused}");
         assert!(super::Wasm::ADMIN.file.starts_with("cell/") && super::Wasm::ADMIN.file.ends_with(&format!("{}/{}", super::ADMIN_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
     }
 
-    /// The cleaner Worker is held to its own budget, smaller still: it
+    /// SearchIndex's module is held to its own budget, under the admin's,
+    /// and its refusal names its own file and limit.
+    #[test]
+    fn the_search_index_module_is_held_to_its_own_budget() {
+        const _: () = assert!(super::SEARCH_INDEX_WASM_MAX_BYTES < super::ADMIN_WASM_MAX_BYTES, "an object's module is the smallest build");
+        let max = super::SEARCH_INDEX_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::SEARCH_INDEX, max, super::OverBudget::Refuse).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::SEARCH_INDEX, max + 1, super::OverBudget::Refuse).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/search-index/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, SEARCH_INDEX_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::SEARCH_INDEX.file.starts_with("cell/") && super::Wasm::SEARCH_INDEX.file.ends_with(&format!("{}/{}", super::SEARCH_INDEX_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
+    /// The Computer's module is held to its own budget, under the cell's,
+    /// and its refusal names its own file and limit.
+    #[test]
+    fn the_computer_module_is_held_to_its_own_budget() {
+        const _: () = assert!(super::COMPUTER_WASM_MAX_BYTES < super::CELL_WASM_MAX_BYTES, "an object's module is smaller than the cell");
+        let max = super::COMPUTER_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::COMPUTER, max, super::OverBudget::Refuse).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::COMPUTER, max + 1, super::OverBudget::Refuse).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/computer/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, COMPUTER_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::COMPUTER.file.starts_with("cell/") && super::Wasm::COMPUTER.file.ends_with(&format!("{}/{}", super::COMPUTER_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
+    /// The cleaner Worker is held to its own budget, under the admin's: it
     /// reaches the bucket and FPAC's format alone (FIN-783).
     #[test]
     fn the_cleaner_is_held_to_its_own_budget() {
-        const _: () = assert!(super::CLEANER_WASM_MAX_BYTES < super::ADMIN_WASM_MAX_BYTES, "the cleaner is the smallest Worker");
+        const _: () = assert!(super::CLEANER_WASM_MAX_BYTES < super::ADMIN_WASM_MAX_BYTES, "the cleaner is smaller than the admin");
         let max = super::CLEANER_WASM_MAX_BYTES;
-        assert!(super::within_budget(&super::Wasm::CLEANER, max).unwrap().ends_with("remaining bytes: 0)"));
-        let refused = super::within_budget(&super::Wasm::CLEANER, max + 1).unwrap_err().to_string();
+        assert!(super::within_budget(&super::Wasm::CLEANER, max, super::OverBudget::Refuse).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::CLEANER, max + 1, super::OverBudget::Refuse).unwrap_err().to_string();
         assert!(refused.starts_with(&format!("cell/build/cleaner/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, CLEANER_WASM_MAX_BYTES)", max + 1)), "{refused}");
-        assert!(super::Wasm::CLEANER.file.ends_with(&format!("{}/{}", super::CLEANER_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+        assert!(super::Wasm::CLEANER.file.starts_with("cell/") && super::Wasm::CLEANER.file.ends_with(&format!("{}/{}", super::CLEANER_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
+    /// Goal: CI's build (`FRAGMENT_WASM_BUDGET=warn`) goes on past every
+    /// budget, and says so loudly; a developer's (unset) refuses. Valid: a
+    /// size within its budget reads the same either way; one over it warns,
+    /// its size and overage in the build's line. Invalid: any other value
+    /// of the variable, refused, so a typo never turns a refusal off.
+    #[test]
+    fn ci_warns_past_a_wasm_budget_where_a_developer_is_refused() {
+        use super::OverBudget::{Refuse, Warn};
+        assert_eq!(super::OverBudget::from_value(None).unwrap(), Refuse);
+        assert_eq!(super::OverBudget::from_value(Some("warn")).unwrap(), Warn);
+        for typo in ["", "Warn", "warning", "refuse", "1", "true"] {
+            let said = super::OverBudget::from_value(Some(typo)).unwrap_err().to_string();
+            assert_eq!(said, format!("FRAGMENT_WASM_BUDGET is warn or unset (refuse), not {typo:?}"));
+        }
+        for w in [&super::Wasm::CELL, &super::Wasm::ADMIN, &super::Wasm::SEARCH_INDEX, &super::Wasm::COMPUTER, &super::Wasm::CLEANER] {
+            let max = w.max_bytes;
+            assert_eq!(super::within_budget(w, max, Warn).unwrap(), super::within_budget(w, max, Refuse).unwrap(), "{}", w.file);
+            let refused = super::within_budget(w, max + 1, Refuse).unwrap_err().to_string();
+            let warned = super::within_budget(w, max + 1, Warn).unwrap();
+            assert_eq!(warned, format!("{} bytes of Wasm ({:.2} MB; OVER its budget of {max} bytes by 1 bytes: warned, not refused, FRAGMENT_WASM_BUDGET=warn)", max + 1, (max + 1) as f64 / 1e6));
+            assert_eq!(super::warning_annotation(&refused), format!("::warning title=Wasm over its budget::{refused}"), "the refusal's text, whole");
+        }
+        let warned = super::within_budget(&super::Wasm::CELL, u64::MAX, Warn).unwrap();
+        assert!(warned.contains("by 18446744073701551615 bytes"), "{warned}");
+        assert_eq!(super::warning_annotation("50% over\r\nnext"), "::warning title=Wasm over its budget::50%25 over%0D%0Anext", "one line, its escapes GitHub's");
     }
 
     /// Goal: the cell's Wasm holds no path of the machine that built it.

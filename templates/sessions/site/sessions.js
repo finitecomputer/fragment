@@ -6,12 +6,17 @@
 // folds them. Everything is read from the archive's own files (`__file`).
 // Framed by the shell, a conversation offers Continue: the shell asks with
 // which of the person's agents, and makes a chat of it with that one (or
-// opens the chat it made before).
+// opens the chat it made before). The files an old agent's chats kept that
+// no chat names are a folder of their own (kind `files`), listed under the
+// chats; a file a message named that the archive doesn't keep is said, by
+// its name, never its old path.
 import { renderMarkdown } from "./markdown.js";
 import { icon } from "./icons.js";
 
-const KINDS = [["chat", "Chats"], ["cron", "Scheduled runs"], ["subagent", "Side tasks"]];
-const KIND_ONE = { chat: "Chat", cron: "Scheduled run", subagent: "Side task" };
+const KINDS = [["chat", "Chats"], ["files", "Files"], ["cron", "Scheduled runs"], ["subagent", "Side tasks"]];
+const KIND_ONE = { chat: "Chat", files: "Files", cron: "Scheduled run", subagent: "Side task" };
+// the kinds listed as they are; the rest folded away
+const SHOWN = new Set(["chat", "files"]);
 // a conversation's key, as the archive files one (fragment_core::session::key)
 const KEY = /^[a-z][a-z0-9]{0,31}-[A-Za-z0-9._-]{1,140}$/;
 
@@ -40,7 +45,8 @@ function row(e) {
   const li = el("li");
   const a = el("a");
   a.href = `?s=${encodeURIComponent(e.key)}`;
-  a.append(el("strong", null, e.title || "Untitled"), el("small", null, [day(e.ended_at ?? e.started_at), e.preview].filter(Boolean).join(" · ")));
+  const about = e.kind === "files" ? `${e.messages} ${e.messages === 1 ? "file" : "files"}` : e.preview;
+  a.append(el("strong", null, e.title || "Untitled"), el("small", null, [day(e.ended_at ?? e.started_at), about].filter(Boolean).join(" · ")));
   li.append(a);
   return li;
 }
@@ -60,7 +66,7 @@ async function list(page) {
     if (!items.length) return;
     const ul = el("ul", "sessions");
     ul.append(...items.map(row));
-    if (kind === "chat") return out.push(ul);
+    if (SHOWN.has(kind)) return out.push(ul);
     const d = el("details", "kind");
     d.append(el("summary", null, `${heading} (${items.length})`), ul);
     out.push(d);
@@ -124,7 +130,12 @@ function fileNode(a) {
   return link;
 }
 
-function said(role, text, files = []) {
+// a file a message named that the archive doesn't keep, said by its name
+const LEFT = { "not-moved": "wasn't moved", "too-large": "too large to keep here", empty: "empty" };
+const leftOf = (m) => (Array.isArray(m.files_left) ? m.files_left.filter((f) => typeof f?.name === "string" && f.name) : []);
+const leftNode = (f) => el("span", "archive-file archive-left", `${f.name} · ${LEFT[f.why] ?? "not kept here"}`);
+
+function said(role, text, files = [], left = []) {
   const m = el("div", `msg ${role === "user" ? "user mine" : "agent"}`);
   if (role === "user") {
     if (text) m.append(el("div", "bubble", text));
@@ -133,7 +144,7 @@ function said(role, text, files = []) {
     md.append(renderMarkdown(text));
     m.append(md);
   }
-  m.append(...files.map(fileNode));
+  m.append(...files.map(fileNode), ...left.map(leftNode));
   return m;
 }
 
@@ -158,17 +169,18 @@ function conversation(c) {
     const text = typeof m.text === "string" && m.text.trim() ? m.text : "";
     const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
     const files = filesOf(m);
+    const left = leftOf(m);
     if (m.summary) {
       flush();
       out.push(folded("Earlier, summarized", text));
-    } else if (m.role === "user" && (text || files.length) && !calls.length) {
+    } else if (m.role === "user" && (text || files.length || left.length) && !calls.length) {
       flush();
-      out.push(said("user", text, files));
+      out.push(said("user", text, files, left));
     } else if (m.role === "assistant") {
       if (m.reasoning) work.push({ verb: "Thought", detail: m.reasoning });
-      if (text || files.length) {
+      if (text || files.length || left.length) {
         flush();
-        out.push(said("assistant", text, files));
+        out.push(said("assistant", text, files, left));
       }
       for (const call of calls) work.push({ verb: call.name || "tool", args: call.arguments || "" });
     } else if (m.role === "tool") {
@@ -197,6 +209,12 @@ async function reader(page, key) {
   head.append(el("h1", null, c.title || "Untitled"));
   const about = [c.kind !== "chat" ? KIND_ONE[c.kind] : "", when(c.started_at, c.ended_at), c.with ? `with ${c.with}` : ""].filter(Boolean).join(" · ");
   if (about) head.append(el("p", null, about));
+  if (c.kind === "files") {
+    // a folder: nothing to continue
+    head.append(el("p", null, "Files your old agent's chats kept that no chat names."));
+    page.replaceChildren(head, ...conversation(c));
+    return;
+  }
   // Continue: the shell asks with which agent (or opens the chat one made)
   const go = el("button", "archive-continue", "Continue");
   go.type = "button";

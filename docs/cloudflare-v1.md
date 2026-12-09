@@ -72,6 +72,45 @@ computers) returns once this product works.
    allowed, at weaker isolation. fragment.club and fragment.boats stay
    celld's until cutover, and nothing on them migrates.
 
+### How an object leaves the cell's Wasm
+
+72. **An object only its own isolates use leaves as a Wasm module of its
+    own in the cell's Worker, not as a Worker of its own** (FIN-993,
+    2026-12-02; cell/src/lib.rs, "One Worker, several Wasm modules").
+    Its class, storage and bindings stay the cell's, and one upload
+    deploys both: a deploy stays atomic, every call is between objects
+    of one release, and a rollback is any earlier release, on Cloudflare
+    and on celld alike. entry.mjs imports the module at its object's
+    first start, so an isolate that hosts none never instantiates it.
+    A Worker of its own needs Cloudflare's class transfer, which is one
+    way (a rollback across it is refused), two deploys with a window
+    between them in which calls across them are refused as another
+    release's, and celld able to move a class with its storage. The
+    admin stays a Worker of its own (2): it holds no state, and nothing
+    in the system reads from it.
+    Measured on SearchIndex, the pilot (master ce387d099, CI's Rust):
+    the cell's Wasm went 7,926,204 → 7,804,240 bytes (−121,964), and the
+    module is 573,104 (810,181 while it read the cell's whole `Config`;
+    it reads `config::Release`). An isolate's start compiles every
+    module of the upload (workerd compiles a bundle's Wasm as it loads
+    the script, lazily, and V8 shares it between isolates): about 0.5 ms
+    more, 0.1 ms once V8 holds it, none seen at a local isolate's first
+    request. An index's first start in an isolate instantiates it
+    (0.2 ms) and warms its own copy of the code it shares with the cell:
+    a first search after a reload 21 → 25 ms locally (lower quartiles),
+    as with a Worker of its own (25 ms); warm searches unchanged.
+    On Cloudflare (a branch copy of preview) the Worker's startup time
+    went 15 → 16 ms, and its upload 3,162 → 3,363 KiB gzipped.
+    The Computer followed (FIN-986, master 80ffe8158): the cell's Wasm
+    went 7,826,545 → 6,939,382 bytes (−887,163), and its module is
+    1,806,747. The module reads `config::Computer`, the settings its
+    object reads, each built by the function `Config` uses; every call
+    out reads only `config::Release`. Its egress, which runs the
+    router, stays the cell's, and reaches the object only through its
+    calls (computer/calls.rs). Its class keeps its containers: the
+    JavaScript class entry.mjs exports is the one wrangler binds them
+    to.
+
 ### What a person sees
 
 6. **The shell is the platform's one page:** sign-in, a person's

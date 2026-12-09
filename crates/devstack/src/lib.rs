@@ -5,7 +5,9 @@
 //! docs/self-host.md, seam 1), its secrets bound by name the same way and
 //! read by celld from the node's secrets backend: a file of their values
 //! (`Secrets::Vars`) or OpenBao (openbao.rs, `Secrets::OpenBao`). `xtask
-//! dev` runs it in the foreground; the e2e starts, crashes, and restarts it.
+//! dev` runs it in the foreground; the e2e starts, crashes, and restarts it;
+//! a self-hosted box (crates/box) runs it from a release, outside any
+//! checkout, its project and state in the box's own directory.
 
 use std::fs;
 use std::io::Write;
@@ -21,18 +23,22 @@ use anyhow::{bail, Context, Result};
 
 pub mod built;
 pub mod celld;
+pub mod codestore;
 pub mod containers;
 mod framing;
 mod front;
+pub mod models;
 pub mod node;
 mod node_release;
 pub mod openbao;
 mod openbao_release;
+pub mod public_inbox;
 pub mod rows;
 pub mod shm;
 pub mod signals;
 pub mod store;
 mod tree;
+pub mod watch;
 
 /// A node must announce "ready" within this: wrangler builds the computer
 /// images first (a cold build of the stub compiles its bridge in Docker).
@@ -249,7 +255,7 @@ const ADMIN_BUCKET: &str = "STAGE";
 /// it imports from beside it, and theirs (a deploy runs it from the source
 /// tree, so only a staged copy can miss one:
 /// `the_staged_shim_holds_what_it_imports`).
-pub const SHIM_FILES: [&str; 7] = ["entry.mjs", "backups.mjs", "intercepts.mjs", "fpac.mjs", "relay.mjs", "door.mjs", "door-rules.mjs"];
+pub const SHIM_FILES: [&str; 8] = ["entry.mjs", "backups.mjs", "clock.mjs", "intercepts.mjs", "fpac.mjs", "relay.mjs", "door.mjs", "door-rules.mjs"];
 
 /// A copy of the built cell project at `dir`: its config (without its
 /// `build` step: a staged copy has no source to build), its shim, and its
@@ -579,6 +585,18 @@ pub struct Fleet {
     /// The platform's origin (sign-in, the platform session;
     /// `FRAGMENT_PLATFORM_URL`, which every fleet names).
     pub platform_url: String,
+    /// Where outside senders reach apps' inboxes, when not the platform
+    /// (`FRAGMENT_INBOX_URL`): a self-hosted box's public inbox
+    /// (public_inbox.rs). `None`: the platform's.
+    pub inbox_url: Option<String>,
+    /// The release this deployment runs (`FRAGMENT_DEPLOY_ID`, a release id:
+    /// `fragment_core::release::valid`): a self-hosted box's, its release's
+    /// version; `None`, the cell's `dev`.
+    pub deploy_id: Option<String>,
+    /// The CLI release this deployment names (`FRAGMENT_CLI_VERSION`,
+    /// major.minor.patch): its `x-fragment-cli`, and where its `/cli/`
+    /// install sends each machine. `None`: it names none, and that 404s.
+    pub cli_version: Option<String>,
     /// Who may grant credit and set plans (`FRAGMENT_OPERATORS`).
     pub operators: Option<String>,
     /// The finite.computer move (`FRAGMENT_MIGRATIONS_MOVER`,
@@ -628,6 +646,12 @@ pub struct Fleet {
     /// are off but for a run whose door links to SimpleX's servers for real
     /// (its `simplex-link`); `cargo xtask dev`'s are on.
     pub door_internet: bool,
+    /// Where a computer's guest pins the platform's names
+    /// (`FRAGMENT_COMPUTER_PIN`; docs/computers.md, "The platform's
+    /// names"): workerd's sidecar's address for them
+    /// (`containers::WORKERD_PIN`) on wrangler, none on celld, whose engine
+    /// answers each name itself at an address of its own.
+    pub computer_pin: Option<String>,
     /// How long a computer whose sleep's save keeps failing stays awake
     /// before it sleeps unsaved (`FRAGMENT_COMPUTER_UNSAVED_MAX_MS`; `None`:
     /// the cell's thirty minutes). The e2e's is short, so its lane sees the
@@ -647,10 +671,16 @@ pub struct Fleet {
     pub providers: Option<String>,
     pub operator_key_values: Vec<(String, String)>,
     pub connection_secret_values: Vec<(String, String)>,
+    /// Where its people's connection tokens are kept
+    /// (`FRAGMENT_CONNECTION_TOKENS`, `held_connections::Custody`): `None`,
+    /// WorkOS Pipes (hosted's, and the WorkOS fake's); `vault`, each
+    /// person's Vault, refreshed by the platform (a self-hosted box's).
+    pub connection_tokens: Option<String>,
     pub swap_upstream: Option<String>,
     /// The connectors its people may link (`FRAGMENT_CONNECTORS`, the
     /// policy's JSON; `None`: the cell's default). A self-hosted stack's
-    /// leaves Telegram out (`celld::connectors`).
+    /// leaves Telegram out, and Slack unless it has a public inbox
+    /// (`celld::connectors`).
     pub connectors: Option<String>,
     /// Where its secrets are (`Secrets`): the runtime's.
     pub secrets: Secrets,
@@ -755,13 +785,16 @@ impl Fleet {
     /// the node's file naming it and the path of the token that reads them
     /// (renewed, or made when it has lapsed). Clear the state first
     /// (`clear_state`), not after.
-    pub fn configure(&self, tools: &Tools, project: &Path) -> Result<()> {
+    /// `tools` (the pinned Node and its wrangler) seed wrangler's store, and
+    /// only it: a celld node's backend needs none (a box has no Node).
+    pub fn configure(&self, tools: Option<&Tools>, project: &Path) -> Result<()> {
         let bound = self.bound();
         // wrangler's store is wrangler's alone: its node is wrangler's
         let on_wrangler = matches!(self.secrets, Secrets::Store);
         write_local_config(project, &bound.cell(), &bound.admin(), &self.images, self.computers, self.doors, on_wrangler)?;
         match &self.secrets {
             Secrets::Store => {
+                let tools = tools.context("wrangler's local Secrets Store is seeded by its own wrangler: name the tools")?;
                 store::seed_local(tools, &state_dir(project), &self.values(&bound)?).map_err(|e| anyhow::anyhow!("seed the local Secrets Store: {e}"))?;
                 // a celld stack's file of values, left from a run before, goes
                 let _ = fs::remove_file(celld::secrets_file(project));
@@ -790,6 +823,14 @@ impl Fleet {
             ("FRAGMENT_JOB_RETRY_DELAY_S", retry.as_str()),
             ("FRAGMENT_DEPLOYED_AT", deployed_at.as_str()),
         ];
+        if let Some(id) = &self.deploy_id {
+            anyhow::ensure!(fragment_core::release::valid(id), "a release id is 1 to {} of letters, digits, `.`, `_` and `-`, not {id:?}", fragment_core::release::ID_MAX_BYTES);
+            vars.push(("FRAGMENT_DEPLOY_ID", id.as_str()));
+        }
+        if let Some(v) = &self.cli_version {
+            anyhow::ensure!(fragment_core::release::cli_version(v).is_some(), "a CLI release is major.minor.patch, not {v:?}");
+            vars.push(("FRAGMENT_CLI_VERSION", v.as_str()));
+        }
         if self.egress_local {
             vars.push(("FRAGMENT_EGRESS_LOCAL", "allow"));
         }
@@ -872,6 +913,9 @@ impl Fleet {
         if !self.door_internet {
             vars.push(("FRAGMENT_DOOR_INTERNET", "off"));
         }
+        if let Some(pin) = &self.computer_pin {
+            vars.push(("FRAGMENT_COMPUTER_PIN", pin.as_str()));
+        }
         if let Some(d) = &self.computer_disks {
             vars.push(("FRAGMENT_COMPUTER_DISKS", d.as_str()));
             // its disks' cleaner deletes what it plans: the disks lane checks
@@ -885,11 +929,17 @@ impl Fleet {
         if let Some(p) = &self.providers {
             vars.push(("FRAGMENT_PROVIDERS", p.as_str()));
         }
+        if let Some(t) = &self.connection_tokens {
+            vars.push(("FRAGMENT_CONNECTION_TOKENS", t.as_str()));
+        }
         if let Some(u) = &self.swap_upstream {
             vars.push(("FRAGMENT_SWAP_UPSTREAM", u.as_str()));
         }
         if let Some(c) = &self.connectors {
             vars.push(("FRAGMENT_CONNECTORS", c.as_str()));
+        }
+        if let Some(u) = &self.inbox_url {
+            vars.push(("FRAGMENT_INBOX_URL", u.as_str()));
         }
         write_dev_vars(project, &vars)
     }
@@ -1314,6 +1364,16 @@ impl Node {
     pub fn crash(mut self) -> Result<()> {
         self.kill();
         Ok(())
+    }
+
+    /// Whether the node's process has exited, left for `wait` to reap.
+    pub fn exited(&self) -> Result<bool> {
+        Ok(exited_unreaped(self.child.id(), false)?)
+    }
+
+    /// What runs it, as errors name it (`wrangler dev`, `celld dev`).
+    pub fn what(&self) -> &'static str {
+        self.what
     }
 
     /// Waits for the node's process to exit (the foreground `xtask dev`).

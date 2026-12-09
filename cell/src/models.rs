@@ -410,12 +410,13 @@ async fn tried(env: &Env, cfg: &Config, bounded: &Bounded<'static>, fallback: Op
             console_error!("{}", json!({ "event": "model.platform-key", "model": model.id(), "status": status, "alarm": alarm }));
         }
         let Some(next) = tries.after(status.map_or(Tried::Unreached, Tried::Answered)) else { return (answer, model, calls) };
-        // what the vendor said (its error, never the request's words)
-        let why = match answer {
-            Ok(mut failed) => bounded_text(&mut failed).await.chars().take(300).collect::<String>(),
-            Err(e) => e.message,
-        };
-        console_log!("{}", json!({ "event": "model.fallback", "from": model.id(), "to": next.id(), "status": status, "ms": js::now_ms() - t0, "why": why }));
+        // its answer read and let go, as before (an unread body holds its
+        // connection); its status logged, never the vendor's words, which
+        // may echo the input (FIN-1108)
+        if let Ok(mut failed) = answer {
+            bounded_text(&mut failed).await;
+        }
+        console_log!("{}", json!({ "event": "model.fallback", "from": model.id(), "to": next.id(), "status": status, "ms": js::now_ms() - t0 }));
         // Deep may fall back to Fast: its smaller cap still holds. Never
         // raise the caller's count, and copy the prompt only on this path.
         let cap = cfg.models.opts(next.slot).max_tokens.unwrap_or(bounds::MAX_TOKENS);
@@ -448,7 +449,7 @@ pub(crate) async fn run_form(env: &Env, model: &str, fields: &Value, payer: &str
         Some(_) => workers_ai(env, cfg, model, fields, &Metadata { user_id: opaque(payer), agent_id: None }).await?,
         None => {
             let fields = fields.as_object().ok_or_else(|| CellError::host("a form's fields are an object"))?;
-            js::ai_run_form(env.as_ref(), model, fields).await.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("the model did not answer: {}", e.message)))?
+            js::ai_run_form(env.as_ref(), model, fields).await.map_err(|_| unanswered("run-form"))?
         }
     };
     let status = resp.status_code();
@@ -502,7 +503,7 @@ async fn keyed_as(key: &str, base_url: &str, path: &str, content_type: &str, bod
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(h).with_body(Some(body)).with_redirect(RequestRedirect::Manual);
     let req = Request::new_with_init(&format!("{base_url}{path}"), &init)?;
-    Fetch::Request(req).send().await.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("the model did not answer: {e}")))
+    Fetch::Request(req).send().await.map_err(|_| unanswered("fetch"))
 }
 
 /// Makes a bounded call: `input` to Workers AI's `model`, through the AI
@@ -529,13 +530,22 @@ async fn workers_ai(env: &Env, cfg: &Config, model: &str, input: &Value, meta: &
         let mut init = RequestInit::new();
         init.with_method(Method::Post).with_headers(h).with_body(Some(input.to_string().into()));
         let req = Request::new_with_init(&format!("{url}/run/{model}"), &init)?;
-        return Fetch::Request(req).send().await.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("the model did not answer: {e}")));
+        return Fetch::Request(req).send().await.map_err(|_| unanswered("fetch"));
     }
     let Some(gateway) = &cfg.ai_gateway_id else {
         return Err(CellError::host("this deployment has no model route: set AI_GATEWAY_ID (its AI Gateway)"));
     };
     let options = json!({ "gateway": { "id": gateway, "metadata": metadata, "collectLog": false }, "extraHeaders": headers });
-    js::ai_run(env.as_ref(), model, input, &options).await.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("the model did not answer: {}", e.message)))
+    js::ai_run(env.as_ref(), model, input, &options).await.map_err(|_| unanswered("run"))
+}
+
+/// A model call that got no answer: its line says which call (status 0:
+/// none came), never the binding's exception or the fetch's failure,
+/// whose words may echo what was sent (FIN-1108); the refusal says only
+/// that (docs/security/error-responses.md).
+fn unanswered(call: &str) -> CellError {
+    crate::error::vendor_said("models", call, 0, "");
+    CellError::new(ErrorCode::UpstreamFailed, "the model did not answer")
 }
 
 /// An answer's body, at most `ANSWER_MAX_BYTES` (read no further).
@@ -775,9 +785,10 @@ pub(crate) async fn embedded(env: &Env, inputs: &[String], payer: &str, agent: O
 /// `POST /api/models/v1/audio/transcriptions`: an agent's transcription
 /// (the module's doc), signed by the agent; OpenAI's multipart shape, its
 /// `model` `whisper`, run on the deployment's transcription slot. Its owner
-/// pays, after its answer. A deployment that names no slot answers 404,
-/// and audio past `transcribe::AUDIO_MAX_BYTES` is 413, before anything is
-/// sent.
+/// pays, after its answer. A deployment that names no slot answers 404, one
+/// with a private route and a slot that is not private 403
+/// (`Models::transcription_refused`), and audio past
+/// `transcribe::AUDIO_MAX_BYTES` is 413, before anything is sent.
 pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, after: &dyn Background) -> CellResult<Response> {
     let body = read_body(&mut req, transcribe::BODY_MAX_BYTES).await?;
     let agent = crate::signer_for(env, &req, url, &body).await?;
@@ -789,6 +800,10 @@ pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, 
     let Some(slot) = &cfg.models.transcription else {
         return Err(CellError::new(ErrorCode::NotFound, "this deployment transcribes nothing: its models name no transcription slot (models.transcription)"));
     };
+    // a private route's memo goes to a private model, or nowhere
+    if let Some(why) = cfg.models.transcription_refused() {
+        return Err(CellError::new(ErrorCode::Forbidden, why));
+    }
     let content_type = req.headers().get("content-type")?.unwrap_or_default();
     let malformed = |m: multipart::Malformed| CellError::invalid(m.message());
     let boundary = multipart::boundary(&content_type).map_err(malformed)?;
@@ -801,10 +816,10 @@ pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, 
     let format = bounded.format;
     let sent = match &slot.upstream {
         Upstream::WorkersAi { model } => Sent::WorkersAi { model, input: transcribe::workers_ai_input(&bounded) },
-        Upstream::Openai { base_url, model, .. } => {
+        Upstream::Openai { base_url, .. } => {
             // the platform's own: 128 random bits no audio carries
             let boundary = format!("fragment-{}", js::random_hex::<16>());
-            let form = transcribe::openai_form(&bounded, model, &boundary).ok_or_else(|| CellError::host("a form's boundary was found in its audio: send it again"))?;
+            let form = transcribe::openai_form(slot, &bounded, &boundary).ok_or_else(|| CellError::host("a form's boundary was found in its audio: send it again"))?;
             Sent::Openai { base_url, content_type: format!("multipart/form-data; boundary={boundary}"), form }
         }
     };
@@ -887,15 +902,13 @@ async fn transcribed(env: &Env, cfg: &Config, model: &str, sent: &Sent, meta: &M
     if !transcribe::again(status, ms) {
         return (first, 1);
     }
-    // where the model's error is (the gateway's log of the call), never
-    // its body: an answer whose headers came fast can still stall its body,
-    // and a read of it would hold back the second try past what its client
-    // waits (Alex's review of #520)
-    let why = match first {
-        Ok(failed) => failed.headers().get("cf-aig-log-id").ok().flatten().map(|id| format!("cf-aig-log-id {id}")).unwrap_or_default(),
-        Err(e) => e.message,
-    };
-    console_log!("{}", json!({ "event": "model.transcribe-again", "model": model, "status": status, "ms": ms, "why": why }));
+    // its status alone: never its body (an answer whose headers came fast
+    // can still stall its body, and a read of it would hold back the second
+    // try past what its client waits: Alex's review of #520), its error's
+    // words or the gateway's log of the call, which holds what was said
+    // (FIN-1108)
+    drop(first);
+    console_log!("{}", json!({ "event": "model.transcribe-again", "model": model, "status": status, "ms": ms }));
     Delay::from(std::time::Duration::from_millis(transcribe::AGAIN_AFTER_MS)).await;
     (send(env, cfg, sent, &key, meta).await, 2)
 }

@@ -69,7 +69,7 @@ use crate::config::Config;
 use crate::cs::Cs;
 use crate::error::{CellError, CellResult};
 use crate::js;
-use crate::routed::{Credential, Routed, Signed};
+use crate::routed::{decode, reply, Credential, Routed, Signed};
 
 pub(crate) mod calls;
 
@@ -86,8 +86,8 @@ const ALARM_RETRY_MS: i64 = 30_000;
 /// (`fragment_core::alarm::card_waits`).
 const CARD_WAIT_MAX_MS: i64 = 10_000;
 
-// exported by the cell's build alone (lib.rs, "Workers, one crate")
-#[cfg_attr(not(feature = "apart"), durable_object)]
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct FragmentCell {
     pub(crate) state: State,
     pub(crate) raw: JsValue,
@@ -162,7 +162,7 @@ pub struct FragmentCell {
     pub(crate) schema: crate::schema::Schema,
 }
 
-#[cfg(not(feature = "apart"))]
+#[cfg(feature = "cell")]
 impl DurableObject for FragmentCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -358,6 +358,10 @@ pub(crate) enum MetaKey {
     /// with a delete (`fragment_core::ended::repo_goes`). A life made
     /// before that naming has none: its repo, named by its owner, stays.
     RepoOfLife,
+    /// The name's life as the registry counted it at this life's create
+    /// (`fragment_core::site_signin`): its delete forgets only this life's
+    /// sign-ins. A life made before that count has none.
+    SiteLife,
     /// Its app facet's name, `app@<incarnation>`: each life of a name has
     /// its own app database (`app_facet`).
     AppFacet,
@@ -587,6 +591,7 @@ impl MetaKey {
             MetaKey::InboxToken => "inbox_token",
             MetaKey::Repo => "repo",
             MetaKey::RepoOfLife => "repo_of_life",
+            MetaKey::SiteLife => "site_life",
             MetaKey::IndexVersion => "index_version",
             MetaKey::PollAt => "poll_at",
             MetaKey::LaunchRetryAt => "launch_retry_at",
@@ -757,56 +762,20 @@ pub(crate) async fn ask(env: &Env, name: &str, path: &str, body: &Value) -> Cell
 }
 
 /// Asks fragment `name` `call` (calls.rs): its answer, read as the call's
-/// type, or its refusal as it named it.
-pub(crate) async fn call<C: Call>(env: &Env, name: &str, call: &C) -> CellResult<C::Answer>
+/// type, or its refusal as it named it (`routed::call`).
+pub(crate) fn call<'a, C: Call>(env: &'a Env, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
 where
-    C::Answer: DeserializeOwned,
+    C::Answer: DeserializeOwned + 'a,
 {
-    let bytes = answered(env, name, C::PATH, call_body(call)).await?;
-    serde_json::from_slice(&bytes).map_err(|e| CellError::host(format!("{name}'s answer to {}: {e}", C::PATH)))
-}
-
-/// `call`'s round trip, one copy for every call: its 200's bytes, or its refusal.
-async fn answered(env: &Env, name: &str, path: &str, body: CellResult<String>) -> CellResult<Vec<u8>> {
-    let mut resp = sent(env, name, path, body).await?;
-    let status = resp.status_code();
-    let bytes = resp.bytes().await?;
-    if status == 200 {
-        return Ok(bytes);
-    }
-    Err(crate::routed::refusal(&bytes, || format!("{name} answered {status} to {path}")))
+    const { assert!(crate::routed::routed_under(C::PATH, "/call/"), "a fragment's calls are its /call/… routes") };
+    crate::routed::call(env, "FRAGMENT", name, call)
 }
 
 /// `call`, its answer passed on as the fragment made it, unread: its
-/// status, headers and body. Not an `async fn`: one future type (`sent`'s)
-/// serves every call.
+/// status, headers and body (`routed::pass`).
 pub(crate) fn pass<'a, C: Call>(env: &'a Env, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Response>> + 'a {
-    sent(env, name, C::PATH, call_body(call))
-}
-
-fn call_body<C: Call>(call: &C) -> CellResult<String> {
-    serde_json::to_string(call).map_err(|e| CellError::host(format!("{}'s body: {e}", C::PATH)))
-}
-
-/// Every call to a fragment: its body posted to its route (`call/…`,
-/// which `routed::internal_request` marks with `calls::HEADER`), and asked
-/// again while the fragment refuses this release (it did nothing).
-async fn sent(env: &Env, name: &str, path: &str, body: CellResult<String>) -> CellResult<Response> {
-    let (body, path) = (body?, path.trim_start_matches('/'));
-    crate::routed::send_again(env, "FRAGMENT", name, || crate::routed::internal_request(path, &body)).await
-}
-
-/// A call's body as the fragment decodes it: one it cannot is the caller's fault.
-fn decode<C: Call + DeserializeOwned>(body: &[u8]) -> CellResult<C> {
-    serde_json::from_slice(body).map_err(|e| CellError::invalid(format!("{}: {e}", C::PATH)))
-}
-
-/// A call's answer, as its type says.
-fn reply<C: Call>(answer: CellResult<C::Answer>) -> CellResult<Response>
-where
-    C::Answer: serde::Serialize,
-{
-    crate::json_answer(&answer?)
+    const { assert!(crate::routed::routed_under(C::PATH, "/call/"), "a fragment's calls are its /call/… routes") };
+    crate::routed::pass(env, "FRAGMENT", name, call)
 }
 
 pub(crate) use crate::json_response::json_response;
@@ -1044,9 +1013,16 @@ impl FragmentCell {
     /// asked of the registry here, once (a stale session is nobody; a key
     /// no one holds is 401; a registry that cannot answer is 503). Any
     /// other caller as it came.
+    ///
+    /// A life made while the registry answered (the name deleted and made
+    /// again meanwhile) knows no one the answer named: its create forgot
+    /// every session after that answer, so the caller is nobody here, and
+    /// signs in again (FIN-678).
     pub(crate) async fn identified<'a>(&self, caller: &'a Caller, name: &str) -> CellResult<Cow<'a, Caller>> {
         let Some(credential) = &caller.unresolved else { return Ok(Cow::Borrowed(caller)) };
+        let life = self.meta(MetaKey::CreatedAt)?;
         let signed = credential.clone().resolve(&self.env, name).await?;
+        let signed = signed.filter(|_| self.meta(MetaKey::CreatedAt).ok().flatten() == life);
         Ok(Cow::Owned(Caller { signed, unresolved: None, url: caller.url.clone(), site: caller.site }))
     }
 
@@ -1116,7 +1092,7 @@ impl FragmentCell {
     fn ready(&self) -> CellResult<()> {
         self.schema.ready()?;
         if let Err(e) = self.reach_told() {
-            worker::console_error!("its owner's row was not told its reach: {}", e.message);
+            worker::console_error!("its owner's row was not told its reach: {:?}", e.code);
         }
         Ok(())
     }
@@ -1148,7 +1124,11 @@ impl FragmentCell {
         // the app facet's capabilities: each call one of its subrequests,
         // to a fragment that is
         if calls::CAPABILITIES.contains(&path) {
-            self.facet_calls_lever()?;
+            if let Some(limit) = self.facet_calls_lever()? {
+                // the runtime's refusal, not the platform's: unmarked, so the
+                // app reads its words, as it reads Cloudflare's own throw
+                return Ok(limit.unmarked_response()?);
+            }
             self.name()?;
         }
         match path {
@@ -1171,6 +1151,7 @@ impl FragmentCell {
             DoorCheck::PATH => reply::<DoorCheck>(self.door_check(decode(body)?)),
             DoorActor::PATH => reply::<DoorActor>(self.door_actor(decode(body)?)),
             FaceOf::PATH => reply::<FaceOf>(self.face_of()),
+            calls::LifeOf::PATH => reply::<calls::LifeOf>(self.life_of()),
             calls::LendOf::PATH => reply::<calls::LendOf>(self.lend_here(&decode(body)?)),
             calls::AskFor::PATH => reply::<calls::AskFor>(self.ask_for(decode(body)?).await),
             calls::PostAsk::PATH => reply::<calls::PostAsk>(self.post_ask(decode(body)?).await),
@@ -1187,6 +1168,7 @@ impl FragmentCell {
                 })
             }
             Report::PATH => reply::<Report>(self.delivery_report(&decode(body)?)),
+            calls::Deliverable::PATH => reply::<calls::Deliverable>(self.deliverable(decode(body)?).await),
             calls::Acked::PATH => reply::<calls::Acked>(self.meter_acked(&decode(body)?).await),
             Whose::PATH => reply::<Whose>(self.whose(&decode::<Whose>(body)?.principal)),
             Routine::PATH => reply::<Routine>(self.move_routine(decode(body)?).await),
@@ -1234,6 +1216,12 @@ impl FragmentCell {
                 return Err(CellError::new(ErrorCode::NotFound, "the app at this address has ended"));
             }
         }
+        // an identity the router resolved in another life of the name (one
+        // made again since) is nobody's here (FIN-678)
+        let signed = match req.headers().get(crate::registry::calls::SITE_LIFE_HEADER)? {
+            Some(answered) if answered != self.meta(MetaKey::SiteLife)?.unwrap_or_else(|| "0".into()) => None,
+            _ => signed,
+        };
         let caller = Caller { signed: self.as_whom(signed)?, unresolved: credential, url, site: path.starts_with("/serve/") };
         // every request the router hands a fragment is its owner's to pay for
         self.count_request().await;
@@ -1276,6 +1264,13 @@ impl FragmentCell {
             // asks before it mints a member's redemption (auth.rs
             // `mint_for`); the router maps no outside path here
             (Method::Get, ["signin", "known"]) => json_response(&json!({ "role": self.require(&caller, false, Role::Viewer)? })),
+            // whom someone asking for access asks (auth/ask.rs); the
+            // router maps no outside path here either
+            (Method::Get, ["signin", "asking"]) => self.may_ask_route(&caller),
+            (Method::Post, ["signin", "ask"]) => {
+                let body = body_json(&mut req).await?;
+                self.ask_access(&caller, body).await
+            }
             (Method::Get, ["api", "status"]) => self.status(&caller),
             (Method::Get, ["api", "address"]) => self.address(&caller).await,
             (Method::Put, ["api", "address"]) => {
@@ -1448,7 +1443,7 @@ impl FragmentCell {
             (Method::Get, ["api", "search", "status"]) => self.search_status(&caller).await,
             (Method::Post, ["api", "subscriptions"]) => {
                 let body: Value = body_json(&mut req).await?;
-                self.subscribe(&caller, &body)
+                self.subscribe(&caller, &body).await
             }
             (Method::Get, ["api", "subscriptions"]) => self.subscriptions(&caller),
             (Method::Delete, ["api", "subscriptions", id]) => self.unsubscribe(&caller, id),
@@ -1566,13 +1561,20 @@ impl FragmentCell {
                 }
                 false => None,
             };
-            Ok::<_, CellError>((agent, repo, fragment_npub, sealed, face))
+            // no sign-in of an earlier life of the name's carries into this
+            // one (`fragment_core::site_signin`): the registry forgets them
+            // and counts this life, its last await, so none is made for an
+            // earlier life after it (a member's mint names the life it was
+            // asked about). A registry that cannot answer makes nothing
+            let site = crate::ask_registry(&self.env, &crate::registry::calls::ForgetSite { fragment: body.name.clone(), ended: None }).await?;
+            laps.lap("signins");
+            Ok::<_, CellError>((agent, repo, fragment_npub, sealed, face, site.life))
         };
         // every await of its making is above: what follows is written in
         // one turn, its owner's row and its agent's together, so no list
         // row (this request's, `after_answer`'s, the alarm's) goes out
         // before either is in
-        let (agent, repo, fragment_npub, sealed, face) = match made.await {
+        let (agent, repo, fragment_npub, sealed, face, site_life) = match made.await {
             Ok(r) => r,
             Err(e) => {
                 self.del_meta(MetaKey::Name)?;
@@ -1600,6 +1602,7 @@ impl FragmentCell {
             (MetaKey::IndexVersion, "0"),
             (MetaKey::PollAt, poll_at.as_str()),
             (MetaKey::AppFacet, format!("{}@{created_at}", js::APP_FACET).as_str()),
+            (MetaKey::SiteLife, site_life.to_string().as_str()),
             // written last: a fragment exists once it has created_at
             (MetaKey::CreatedAt, created_at.as_str()),
         ] {
@@ -1719,16 +1722,50 @@ impl FragmentCell {
         // this life, which its end then clears, and never writes its pins,
         // tree or code into the next; asked again under the lock, which
         // another end may have taken first
-        let (name, ended) = {
+        let (name, ended, site_life, life_key) = {
             let _held = self.plane.lock().await;
             let name = self.name()?;
             self.require(caller, false, Role::Owner)?;
-            (name, self.end_life()?)
+            let site_life = self.meta(MetaKey::SiteLife)?.and_then(|l| l.parse::<u64>().ok());
+            let life_key = self.life_key()?;
+            (name, self.end_life()?, site_life, life_key)
         };
         self.tell_ended(Some(&ended.owner)).await;
-        self.forget_invites(&name).await;
+        self.forget_invites(&name, &ended.life).await;
+        self.forget_signins(&name, site_life).await;
+        self.forget_grants(&ended.owner, &name, &life_key).await;
         self.schedule().await?;
         json_response(&json!({ "ok": true, "deleted": name }))
+    }
+
+    /// The ended life's grants in its owner's Vault (FIN-678): any to its
+    /// name from before lives were kept become this life's (vault.rs
+    /// `ended`), so the name made again binds none. An owner who is no
+    /// person has no Vault. Best effort, as the invites' forget: a Vault
+    /// that does not hear it leaves such a grant for the next life of the
+    /// name to bind, as master's release would have given it.
+    async fn forget_grants(&self, owner: &str, name: &str, life: &str) {
+        if !npub::is_identity(owner) {
+            return;
+        }
+        if let Err(e) = crate::vault::ended(&self.env, owner, name, life).await {
+            console_error!("{name}: its ended life's Vault grants were not marked ({:?})", e.code);
+        }
+    }
+
+    /// The ended life's site sessions, their redemptions and its people's
+    /// yeses go now (`fragment_core::site_signin`), while `life`, the one it
+    /// counted at its create, is still the name's: a create since forgot
+    /// them itself, and every row after is the newer life's. A life from
+    /// before that count, or a registry that does not answer, leaves them
+    /// for the name's next create, or their own end; nothing answers on
+    /// the name meanwhile.
+    async fn forget_signins(&self, name: &str, life: Option<u64>) {
+        let Some(life) = life else { return };
+        let forget = crate::registry::calls::ForgetSite { fragment: name.to_string(), ended: Some(life) };
+        if let Err(e) = crate::ask_registry(&self.env, &forget).await {
+            console_error!("{name}: its ended life's sign-ins were not forgotten by the registry ({:?})", e.code);
+        }
     }
 
     pub(crate) fn code_status(&self) -> CellResult<CodeStatus> {
@@ -1765,7 +1802,7 @@ impl FragmentCell {
             // why its link and public stay shut: what its share sheet offers
             link_shut: self.link_shut()?,
             inbox_token: if role >= Role::Editor { Some(inbox_token.ok_or_else(|| missing(MetaKey::InboxToken))?) } else { None },
-            urls: Urls { canonical: self.cfg.canonical(&caller.url, &facts.name), platform: self.cfg.platform() },
+            urls: Urls { canonical: self.cfg.canonical(&caller.url, &facts.name), platform: self.cfg.platform(), inbox: self.cfg.inbox() },
             blob_min_bytes: Some(fragment_core::blob::BLOB_MIN_BYTES as u64),
             page: self.cards()?.page,
             name: facts.name,
@@ -1927,7 +1964,7 @@ impl FragmentCell {
         let searched = self.search_woke.replace(false);
         if searched {
             if let Err(e) = self.schedule().await {
-                console_error!("{}", json!({ "event": "search.arm-failed", "code": e.code, "message": e.message }));
+                console_error!("{}", json!({ "event": "search.arm-failed", "code": e.code }));
             }
         }
         laps.lap("search");
@@ -1938,7 +1975,7 @@ impl FragmentCell {
         if listed {
             self.flush_index().await;
             if let Err(e) = self.schedule().await {
-                console_error!("{}", json!({ "event": "listed.arm-failed", "code": e.code, "message": e.message }));
+                console_error!("{}", json!({ "event": "listed.arm-failed", "code": e.code }));
             }
         }
         laps.lap("listed");

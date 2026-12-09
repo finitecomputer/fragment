@@ -1299,6 +1299,58 @@ fn a_disk_is_never_saved_and_its_sleep_is_its_stop() {
     assert!(!read.disk());
 }
 
+/// Goal (FIN-851): a computer with saves moves onto a disk at the stop of
+/// a sleep whose save worked, never before; that life ends saved as any
+/// sleep's does, and its next life's sleep is a disk's (its hold, then its
+/// stop: no save). An operator's choice of an old save takes it back off
+/// its disk, only while no start runs. Stored and read back, the mark is
+/// kept.
+#[test]
+fn a_computer_moves_onto_a_disk_at_a_saved_stop() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    let (_, slept) = run_alarms(&mut l, T + 2 * IDLE_MS);
+    let slept = slept.expect("it sleeps once idle");
+    let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, slept + 500));
+    let s = l.apply(Event::Saved { generation: g, seq }, slept + 2_000);
+    assert_eq!(s.actions, vec![Action::Stop { generation: g, saved: true }]);
+    l.moved_onto_disk(g);
+    assert!(l.disk());
+    let ended = l.apply(Event::Asleep { generation: g }, slept + 60_000).ended.expect("its life ends");
+    assert_eq!((ended.by, ended.saved), (LifeEnd::Sleep, true), "its sleep saved it");
+    let mut l: Lifecycle = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
+    assert!(l.disk(), "stored, read back: on its disk");
+    let woke = slept + 3_600_000;
+    let g2 = started(&mut l, woke);
+    let (saves, slept) = run_alarms(&mut l, woke + 2 * IDLE_MS);
+    assert!(saves.is_empty(), "a disk is never saved: {saves:?}");
+    let slept = slept.expect("it sleeps once idle");
+    let s = l.apply(Event::Held { generation: g2, held: true }, slept + 500);
+    assert_eq!(s.actions, vec![Action::Stop { generation: g2, saved: true }], "a disk's sleep: its hold, then its stop");
+    l.apply(Event::Asleep { generation: g2 }, slept + 2_000);
+    l.left_disk();
+    assert!(!l.disk(), "an operator's old save takes it off its disk");
+}
+
+/// Goal: a move is only ever at a stop whose save worked.
+#[test]
+#[should_panic(expected = "a computer moves at the stop of a sleep whose save worked")]
+fn a_computer_never_moves_awake() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.moved_onto_disk(g);
+}
+
+/// Goal: a computer leaves its disk only while no start runs.
+#[test]
+#[should_panic(expected = "a computer leaves its disk while no start runs")]
+fn a_computer_never_leaves_its_disk_running() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    started(&mut l, T);
+    l.left_disk();
+}
+
 /// Goal: a disk is saved for its owner's export alone, once, awake under
 /// the hold as any awake save; a failed one is tried again after its
 /// pause; one asked asleep is taken once it runs; a computer with saves of

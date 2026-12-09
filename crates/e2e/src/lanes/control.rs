@@ -199,13 +199,19 @@ pub fn create(s: &mut Suite, api: &Api) -> Result<()> {
         &r,
     );
     let repo = c["repo"].as_str().unwrap_or("").to_string();
-    s.ok("create returns the url-form repo identity", repo.len() == 36 && repo.matches('-').count() == 4, &r);
     // the one derivation of a repo's name (crates/core codestorage.rs):
     // `<name>--<12 hex of its life's key>`; a local node has no prefix
     let named = fragment_core::codestorage::repo_name("", &name, c["npub"].as_str().unwrap_or_default()).unwrap_or_default();
+    // the url form: the fake's is a UUID, the service's (and macrofiche's)
+    // the repo's name (macrofiche's contract, section 10)
+    let url_form = match s.store_levers() {
+        true => repo.len() == 36 && repo.matches('-').count() == 4,
+        false => repo == named,
+    };
+    s.ok("create returns the url-form repo identity", url_form, &r);
     s.ok(
         "the repo exists in code.storage as <name>--<its life's key's 12 hex>",
-        named.starts_with(&format!("{name}--")) && s.fake.repo_url(&named).as_deref() == Some(repo.as_str()),
+        named.starts_with(&format!("{name}--")) && s.repo_url(&named).as_deref() == Some(repo.as_str()),
         format!("{repo} ({named})"),
     );
     s.ok("create returns the fragment's own origin", c["canonical"] == api.site_url(&name, ""), &r);
@@ -286,7 +292,7 @@ pub fn create(s: &mut Suite, api: &Api) -> Result<()> {
     let theirs = fragment_core::codestorage::repo_name("", &reused, remade.body["npub"].as_str().unwrap_or_default()).unwrap_or_default();
     s.ok(
         "a name deleted and made again by someone else: a fresh repo, named for its new life",
-        deleted.status == 200 && remade.status == 200 && remade.body["repo"] != first["repo"] && s.fake.repo_url(&theirs).as_deref() == remade.body["repo"].as_str(),
+        deleted.status == 200 && remade.status == 200 && remade.body["repo"] != first["repo"] && s.repo_url(&theirs).as_deref() == remade.body["repo"].as_str(),
         format!("{deleted} {remade} (the earlier maker's repo {})", first["repo"]),
     );
 
@@ -328,7 +334,7 @@ pub fn create(s: &mut Suite, api: &Api) -> Result<()> {
     // its repo goes too, by its alarm, with the rest of its cleanup (Paul,
     // 2026-11-18: a delete is when the files are really gone)
     let (cleaned, last) = s.ended_cleaned(api, &name);
-    s.ok("its repo is deleted at code.storage by its alarm, with the rest of its cleanup", cleaned && s.fake.repo_deleted(&repo), format!("{last} ({repo})"));
+    s.ok("its repo is deleted at code.storage by its alarm, with the rest of its cleanup", cleaned && s.repo_deleted(&repo), format!("{last} ({repo})"));
     // made again once that is done: a fresh, empty repo, never the deleted one
     let r = api.create(&owner, &name)?;
     let second = r.body.clone();
@@ -338,11 +344,17 @@ pub fn create(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("a deleted name can be created again", r.status == 200 && r.body["owner"] == api.identity(&owner)?.as_str(), &r);
     s.ok(
         "made again once its repo is deleted, it has a fresh, empty repo, named for its new life",
-        !second_repo.is_empty() && second_repo != repo && s.fake.repo_url(&named).as_deref() == Some(second_repo.as_str()) && s.fake.paths(&second_repo, "main").is_empty() && files.body["files"] == json!([]),
+        !second_repo.is_empty() && second_repo != repo && s.repo_url(&named).as_deref() == Some(second_repo.as_str()) && s.paths(&second_repo, "main").is_empty() && files.body["files"] == json!([]),
         format!("{r} {files}"),
     );
     s.owned(&second, &owner);
     s.commit(&second, &[("notes.md", Some(b"the second life\n"))]);
+    // both hold a repo delete by the fake's refusal
+    if !s.store_levers() {
+        s.skip_lever("made again while its ended life's repo delete is held: a fresh repo of its own, and the held delete takes the old one alone", "refused repo deletes");
+        s.skip_lever("a delete queues none for a repo named by its owner, and its cleanup leaves that repo", "refused repo deletes");
+        return Ok(());
+    }
     // whatever each checks, code.storage takes repo deletes again after
     let held = made_again_while_its_repo_delete_waits(s, api, &owner, &name, &second_repo);
     s.fake.refuse_repo_deletes(false);

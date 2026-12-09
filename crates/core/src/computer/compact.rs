@@ -646,7 +646,8 @@ mod tests {
     /// Goal: a wake from the compacted head that takes its boot extents from
     /// the pack its checkpoint names, before any page (as FPAC's mount
     /// does), reads every byte as before: the compaction's checkpoint names
-    /// the head's own pack, whose images are the disk's bytes still (a
+    /// the head's own pack, and the pages its next open loads to check it,
+    /// as the head's did (FPAC v0.1.3), the pack's images the disk's bytes still (a
     /// compaction moves extents, it changes none), and a packed image of a
     /// moved extent, its old segment no longer listed, is not taken (Codex
     /// on this change). Method: a disk whose second life's boot read the
@@ -669,6 +670,9 @@ mod tests {
         };
         let (before, after) = (checkpoint(&h2), checkpoint(&moved.head));
         assert!(before.pack.is_some() && after.pack == before.pack, "the compaction's checkpoint names the head's pack");
+        // and the pages its next open loads to check that pack, as the
+        // head's did (FPAC v0.1.3, FIN-933: a pack places nothing by itself)
+        assert!(!before.boot_pages.is_empty() && after.boot_pages == before.boot_pages, "the compaction's checkpoint names the head's boot pages: {:?}, then {:?}", before.boot_pages, after.boot_pages);
         let mut s = Store::open(&mut b, &info(4, &moved.head)).unwrap();
         let mut cache = MemCache::default();
         let (name, pr) = s.pack_to_fetch().expect("its checkpoint names a pack");

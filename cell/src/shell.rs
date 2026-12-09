@@ -108,8 +108,8 @@ fn page_file(name: &str) -> &'static File {
     fragment_templates::shell(name).unwrap_or_else(|| panic!("the shell's {name} is in the release's index"))
 }
 
-/// Where the shell may frame: this origin, and every fragment's and
-/// computer's host under the suffix.
+/// Where the shell may frame: this origin, and every fragment's and computer's
+/// host under the suffix (external changelogs open in a new tab).
 fn frame_src(cfg: &Config, url: &Url) -> String {
     let platform = cfg.platform();
     let scheme = url.scheme();
@@ -117,7 +117,8 @@ fn frame_src(cfg: &Config, url: &Url) -> String {
     format!("'self' {platform} {scheme}://*.{}{port}", cfg.host_suffix)
 }
 
-/// `GET /`, `GET /settings`, `GET /apps`, `GET /brains`, `GET /history`, `GET /welcome` and `GET /move`:
+/// `GET /`, `GET /settings`, `GET /apps`, `GET /brains`, `GET /history`,
+/// `GET /welcome`, `GET /move`, and `GET /vault/ask/<id>`:
 /// the shell's page, for anyone (signed out, it asks them to sign in; the
 /// shell opens the view its path names), naming the release that answers
 /// it and when it was deployed (`fragment_templates::shell_page`): its

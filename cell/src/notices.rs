@@ -1,23 +1,29 @@
-//! `GET /api/notices` (FIN-458): what a person is told now. The router
+//! `GET /api/notices` (FIN-458), `POST /api/notices/read`, and
+//! `POST /api/notices/dismiss`: what a person is told now. The router
 //! asks each owner for its own notices, in its own words, at once, and
 //! puts them together, the most pressing first: their ledger's (their
-//! agents stopped for want of credit), their computer's, then the
-//! registry's (the invites waiting on their emails), then the move's (an
-//! offer to bring an old agent over: `migrations::notices`). It keeps none, and
-//! reads nothing in them: their lists are joined as bytes
-//! (`fragment_core::notice::joined`), each notice as its owner wrote it.
-//! Each owner tells the person's pages when its own change
-//! (`principal::calls::Changed`). An owner that does not answer fails the
-//! read: a page says it couldn't refresh, never that nothing is told.
+//! agents stopped for want of credit, or running low), their Vault's (an
+//! agent waiting on them for a secret: `vault::notices`), their computer's,
+//! then the registry's (invites waiting on their emails, access requests,
+//! and operator-published broadcasts), then the move's (an offer to bring
+//! an old agent over: `migrations::notices`), plus their own read/dismiss
+//! acks from `PrincipalCell`. Each owner tells the person's pages when its
+//! own change (`principal::calls::Changed`). An owner that does not answer
+//! fails the read: a page says it couldn't refresh, never that nothing is told.
 
-use futures_util::future::join4;
+use futures_util::future::join;
+use futures_util::future::join5;
 use worker::*;
 
 use crate::error::{CellError, CellResult};
-use crate::ledger::Route;
+use crate::ledger::{LedgerNotices, Route};
+use crate::principal::calls::{DismissNoticeCall, ForgetNoticeAcksCall, MarkNoticesReadCall, NoticeAcks};
 use crate::registry::calls::Call;
 use crate::registry::invites::NoticesOf;
+use fragment_proto::notice::{DismissNotice, MarkNoticesRead};
 use fragment_proto::{ErrorCode, IdentityKind};
+
+const ACK_BODY_MAX_BYTES: usize = 32 * 1024;
 
 pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config, url: &Url) -> CellResult<Response> {
     let who = crate::signer(env, req, url, &[]).await?;
@@ -25,13 +31,25 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
         return Err(CellError::new(ErrorCode::Forbidden, "notices are a person's: an agent's owner is told of it"));
     }
     let person = who.identity.id;
+    // a client that draws a notice's field, and every word of a card before
+    // its actions (the shell's band), says so; any other is sent a Vault
+    // ask's link in place of its field and its grant (`vault::notices`).
+    // A client with a notifications inbox opts in to `quiet: true` notices via
+    // `?inbox=1`, so older shells and iOS never show inbox-only items in their
+    // undismissible top band.
+    let fields = url.query_pairs().any(|(k, v)| k == "field" && v == "1");
+    let inbox = url.query_pairs().any(|(k, v)| k == "inbox" && v == "1");
     let asked = serde_json::to_string(&NoticesOf { person: person.clone() }).map_err(|e| CellError::host(format!("a registry call: {e}")))?;
-    let (ledger, computer, registry, moves) = join4(
-        // its body is `{}` (`NoticesOf {}`): the ledger reads none of it
-        crate::ledger::asked(env, &person, crate::ledger::NoticesOf::PATH, "{}".into()),
-        crate::computer::notices_for(env, &person),
-        crate::registry_round_trip(env, NoticesOf::PATH, asked),
-        crate::migrations::notices(env, cfg, &person),
+    let ((ledger, vault, computer, registry, moves), acks) = join(
+        join5(
+            // its body is `{}` (`NoticesOf {}`): the ledger reads none of it
+            crate::ledger::asked(env, &person, crate::ledger::NoticesOf::PATH, "{}".into()),
+            crate::vault::notices(env, &person, fields),
+            crate::computer::notices_for(env, &person),
+            crate::registry_round_trip(env, NoticesOf::PATH, asked),
+            crate::migrations::notices(env, cfg, &person),
+        ),
+        crate::principal::ask(env, &person, &NoticeAcks {}),
     )
     .await;
     let mut computer = computer?;
@@ -40,7 +58,40 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
         return Ok(computer);
     }
     let computer = computer.bytes().await?;
-    let ledger = ledger.map_err(CellError::from)?;
-    let joined = fragment_core::notice::joined(&[&ledger, &computer, &registry?, &moves?]).ok_or_else(|| CellError::host("an owner's notices are not a notice list"))?;
-    Ok(Response::builder().with_header("content-type", "application/json")?.fixed(joined))
+    let ledger_raw = ledger.map_err(CellError::from)?;
+    let ledger: LedgerNotices = serde_json::from_slice(&ledger_raw)
+        .map_err(|e| CellError::host(format!("ledger notices did not decode: {e}")))?;
+    let platform = cfg.platform();
+    let fresh = fragment_core::notice::FreshSince { credit_at: ledger.credit_at, spending_at: ledger.spending_at };
+    let ledger_bytes = serde_json::to_vec(&ledger.notices).map_err(|e| CellError::host(format!("ledger notices encode: {e}")))?;
+    let finalized = fragment_core::notice::finalize(&[&ledger_bytes, &vault?, &computer, &registry?, &moves?], &acks?, inbox, &platform, fresh)
+        .ok_or_else(|| CellError::host("an owner's notices did not decode as a notice list"))?;
+    // Only prune stale read-only acks on full `?inbox=1` reads (where all quiet & banner
+    // notices were queried), guarded by `dismissed_at IS NULL AND read_at = ?`.
+    if inbox && !finalized.stale_acks.is_empty() {
+        let _ = crate::principal::ask(env, &person, &ForgetNoticeAcksCall { stale: finalized.stale_acks }).await;
+    }
+    crate::json_answer(&finalized.list)
+}
+
+pub(crate) async fn mark_read(mut req: Request, env: &Env, url: &Url) -> CellResult<Response> {
+    let body = crate::read_body(&mut req, ACK_BODY_MAX_BYTES).await?;
+    let who = crate::signer(env, &req, url, &body).await?;
+    if who.identity.kind != IdentityKind::Person {
+        return Err(CellError::new(ErrorCode::Forbidden, "notices are a person's"));
+    }
+    let mark: MarkNoticesRead = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+    crate::principal::ask(env, &who.identity.id, &MarkNoticesReadCall { ids: mark.ids }).await?;
+    crate::json_answer(&serde_json::json!({ "ok": true }))
+}
+
+pub(crate) async fn dismiss(mut req: Request, env: &Env, url: &Url) -> CellResult<Response> {
+    let body = crate::read_body(&mut req, ACK_BODY_MAX_BYTES).await?;
+    let who = crate::signer(env, &req, url, &body).await?;
+    if who.identity.kind != IdentityKind::Person {
+        return Err(CellError::new(ErrorCode::Forbidden, "notices are a person's"));
+    }
+    let d: DismissNotice = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+    crate::principal::ask(env, &who.identity.id, &DismissNoticeCall { id: d.id }).await?;
+    crate::json_answer(&serde_json::json!({ "ok": true }))
 }

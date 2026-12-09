@@ -35,6 +35,7 @@ use crate::api::{url_enc, Api, Call, Reply};
 use crate::browser::{Browser, Page};
 use crate::Suite;
 
+mod ask_access;
 mod at_signin;
 mod label;
 
@@ -100,7 +101,7 @@ fn headers(r: &Reply) -> String {
 }
 
 /// A form a sharing page posts, from `origin`, with `session`'s cookie.
-fn post(api: &Api, path: &str, session: &str, origin: &str, fields: &[(&str, &str)]) -> Result<Reply> {
+pub(super) fn post(api: &Api, path: &str, session: &str, origin: &str, fields: &[(&str, &str)]) -> Result<Reply> {
     let body = fields.iter().map(|(k, v)| format!("{k}={}", url_enc(v))).collect::<Vec<_>>().join("&");
     api.call(Call {
         method: "POST",
@@ -114,7 +115,7 @@ fn post(api: &Api, path: &str, session: &str, origin: &str, fields: &[(&str, &st
 }
 
 /// A page's form token once its buttons have armed.
-fn armed(api: &Api, path: &str, session: &str) -> Result<String> {
+pub(super) fn armed(api: &Api, path: &str, session: &str) -> Result<String> {
     let r = with_session(api, "GET", path, session)?;
     anyhow::ensure!(r.status == 200, "GET {path}: {r}");
     std::thread::sleep(Duration::from_millis(form::DELAY_MS as u64 + 100));
@@ -195,7 +196,7 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         "the owner's sheet of a chat their agent is in has its lend card: anyone in it can ask their agent, which spends their credit and uses none of their accounts and keys until they say; an app it is in, an app without it, and a chat without it have none",
         joined.status == 200
             && card(&carded)
-            && carded.text.contains("People here can ask ")
+            && carded.text.contains("Anyone here can ask ")
             && switches(&carded, true, false)
             && [&r, &without, &bare].iter().all(|r| r.status == 200 && !card(r)),
         json!([joined.status, carded.status, bare.status, without.status]),
@@ -1090,5 +1091,6 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     );
     drop(chrome);
     label::only_you_label(s, api)?;
-    at_signin::invite_asked_first(s, api, &owner)
+    at_signin::invite_asked_first(s, api, &owner)?;
+    ask_access::requests(s, api, &owner, &owner_session)
 }
