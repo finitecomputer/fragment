@@ -1,5 +1,4 @@
 import { seatOffer } from "./billing.js";
-import { DEFAULT_AGENT_TIER } from "./agent-settings.js";
 import { PHASE } from "./computer.js";
 
 export function createOnboarding({ api, ui, account, fragments, computer, navigation, reads, load, skillsFragment, rosterChanged }) {
@@ -524,8 +523,9 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     } else {
       const owner = person().email || "your person";
       // what it runs on, as the bridge reads it (docs/bridge.md): Claude
-      // Code named, Hermes (none named) with its tier
-      const runs = setup.runtime === "claude" ? { runtime: "claude" } : { tier: DEFAULT_AGENT_TIER };
+      // Code named, else Hermes (none named) on the deployment's default
+      // route (none named)
+      const runs = setup.runtime === "claude" ? { runtime: "claude" } : {};
       if (setup.from) runs.from = setup.from;
       const files = [{ path: "SOUL.md", text: job(owner) }, { path: "agent.json", text: JSON.stringify(runs, null, 2) + "\n" }];
       // its role, beside its name in its face, before its job (whose file

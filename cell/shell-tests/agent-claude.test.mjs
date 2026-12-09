@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { claudeSet, claudeSettings, createAgentSettings, CLAUDE_MODELS, CLAUDE_EFFORTS, DEFAULT_AGENT_TIER, NEW_AGENT_RUNTIMES } from "../shell/agent-settings.js";
+import { claudeSet, claudeSettings, createAgentSettings, CLAUDE_MODELS, CLAUDE_EFFORTS, NEW_AGENT_RUNTIMES } from "../shell/agent-settings.js";
 
 test("a model set keeps its thinking; Claude's default takes the field away, and `claude` with its last", () => {
   const j = { runtime: "claude", claude: { effort: "high" } };
@@ -60,12 +60,12 @@ function settingsOver(held) {
   return { settings, files };
 }
 
-test("a Claude agent's write adds no tier; a Hermes agent's keeps its own, or the default", async () => {
+test("a write adds no tier: a Claude agent's has none, a Hermes agent's keeps its own or stays on the deployment's default (FIN-1185)", async () => {
   const { settings, files } = settingsOver({ clio: { runtime: "claude" }, juniper: {} });
   await settings.writeAgentJson("clio", (next) => (claudeSet(next, "effort", "low") ? "its thinking: Low" : null));
   assert.deepEqual(files.get("clio"), { runtime: "claude", claude: { effort: "low" } });
   await settings.writeAgentJson("juniper", (next) => ((next.home = "garden"), "its home"));
-  assert.deepEqual(files.get("juniper"), { tier: DEFAULT_AGENT_TIER, home: "garden" });
+  assert.deepEqual(files.get("juniper"), { home: "garden" });
 });
 
 test("a new agent is made on Hermes alone for now: Claude Code is left out of Add (Paul, 2026-11-03), an existing Claude agent's settings kept", () => {

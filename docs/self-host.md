@@ -58,7 +58,9 @@ beside it the operators' admin Worker, as on Cloudflare: its local config
 `wrangler.admin.celld.jsonc`, co-hosted with `celld dev --with`. The
 cell's `ADMIN` binding reaches it, and its bindings of the cell's classes
 (`script_name`) reach the cell's objects; the admin hosts none and runs
-none of their code. The stack needs the fork's selfhost line with
+none of their code. The disks' cleaner Worker is co-hosted the same way
+(`wrangler.cleaner.celld.jsonc`, a second `--with`), the cell's `CLEANER`
+binding its one caller, binding the cell's blobs' bucket alone. The stack needs the fork's selfhost line with
 finitecomputer/celld#35 (`durable-object-script-name-v1`; a celld without
 it refuses to start the pair) and finitecomputer/celld#38 (the Cache API).
 Its node's settings are celld's
@@ -80,7 +82,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | `durable_objects`: Migrations, and R2 `STAGE` | yes | off | the finite.computer move: unconfigured (`FRAGMENT_MIGRATIONS_MOVER` unset), as on any deployment but finite.chat's |
 | `migrations` (`new_sqlite_classes`, v1 to v4) | yes | works | |
 | `durable_objects.code_update_strategy` | accepted, no effect | works | celld reads the bindings alone; `celld dev` deploys once (`--no-watch`), and the e2e's reload restarts the node |
-| `services` (`ADMIN`: the operators' admin Worker) | yes, `Fetcher`, to the admin co-hosted beside the cell (`celld dev --with`) | works | the admin binds every one of the cell's classes by `script_name` (crates/devstack `pair_admin`): the cell's objects, as on Cloudflare |
+| `services` (`ADMIN`: the operators' admin Worker; `CLEANER`: the disks' cleaner) | yes, `Fetcher`, to each co-hosted beside the cell (`celld dev --with`) | works | the admin binds every one of the cell's classes by `script_name` (crates/devstack `pair_admin`): the cell's objects, as on Cloudflare |
 | `worker_loaders` (`LOADER`) and facets (`ctx.facets`) | yes | works | apps' facets, their databases capped past the cell's own (`CELLD_FACET_MAX_BYTES`), loaded code locked down (`CELLD_DYNAMIC_LOCKDOWN`); `facets.abort` releases a brain's facet (found 51, fixed in the fork) |
 | `workflows` (`JOBS`) | yes, durable | works | a sleep is an alarm, so a job sleeping through a crash wakes (local workerd's does not) |
 | `queues` (`DELIVERIES`, `METERS`, the dead letters) | yes | works | |
@@ -222,8 +224,10 @@ block alone, as its config writes it, checked as a deploy checks it
 (`devstack::models::cell`) but for its URLs, which may be this machine's
 (`http://127.0.0.1:<port>`, as a local fleet's egress reaches it). The key
 its OpenAI-compatible slots name is the value in `FRAGMENT_MODEL_KEY_FILE`
-(one; a server that takes none still gets a word). Slots it leaves out,
-and image steps, stay on the Workers AI fake. It is `--real-agent`'s
+(one; a server that takes none still gets a word). Text and embedding
+slots it leaves out, and image steps, stay on the Workers AI fake; a file
+naming no `transcription` slot transcribes nothing, so name one (below,
+the fake's Whisper). It is `--real-agent`'s
 models without our Hermes image, and the two are one or the other. A
 self-hosted model names its price in its slot, zero for the box's own:
 
@@ -231,7 +235,9 @@ self-hosted model names its price in its slot, zero for the box's own:
 {
   "cheap":  { "provider": "openai", "base_url": "http://127.0.0.1:18087/v1", "key": "local-key", "model": "local-27b",
               "price": { "input": 0, "output": 0 } },
-  "medium": { … the same }
+  "medium": { … the same },
+  "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo",
+                     "price": { "neurons_a_minute": 46.63 } }
 }
 ```
 
@@ -280,10 +286,8 @@ shape, so any server that answers that API serves it.
                      "model": "whisper-large-v3", "price": { "request": 0 }, "private": true }
   ```
 
-  The code names no transcription model. A config that names none is given
-  Workers AI's Whisper for now (the debt ledger), which a box without
-  Workers AI cannot run, and a box whose routes are private refuses: its
-  agents' voice memos fail.
+  The code names no transcription model. A config that names none
+  transcribes nothing.
 
 Not yet: a job's decisions (`ai.decide`, Clef) and its image step
 (`ai.image`, FLUX) still name Workers AI's models in code; they become
