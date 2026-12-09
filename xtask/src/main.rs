@@ -517,6 +517,11 @@ fn dev(args: &[String]) -> Result<()> {
             None => println!("  models:       {} (the Workers AI fake: echoes, never a real model; --real-agent for real ones)", ai.url),
         },
     }
+    // models read from a file that names no transcription slot transcribe nothing
+    let models = real.as_ref().map(|r| &r.models).or(file.as_ref().map(|f| &f.models));
+    if models.is_some_and(|m| serde_json::from_str::<serde_json::Value>(m).ok().and_then(|v| v.get(fragment_core::transcribe::TRANSCRIPTION).cloned()).is_none()) {
+        println!("  transcription: none (its models name no `transcription` slot: a voice memo's transcription answers 404)");
+    }
     println!("  seats:        {} (the Stripe fake: its Checkout is a Pay button)", stripe.url);
     match &openbao {
         Some((bao, took)) => println!(
@@ -1014,10 +1019,17 @@ fn check() -> Result<()> {
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
         .current_dir(&root))?;
-    // the cell's build, then the admin Worker's, SearchIndex's module's and
-    // the Computer's (cell/src/lib.rs, "Two Workers, one crate"): each its
-    // own exports, and the object's code linted in its own build
-    for features in [&[][..], &["--no-default-features", "--features", "admin"], &["--no-default-features", "--features", "search_index"], &["--no-default-features", "--features", "computer"]] {
+    // the cell's build, then the admin Worker's, SearchIndex's module's, the
+    // Computer's and the disks' cleaner Worker's (cell/src/lib.rs, "Two
+    // Workers, one crate"): each its own exports, and the object's code
+    // linted in its own build
+    for features in [
+        &[][..],
+        &["--no-default-features", "--features", "admin"],
+        &["--no-default-features", "--features", "search_index"],
+        &["--no-default-features", "--features", "computer"],
+        &["--no-default-features", "--features", "cleaner"],
+    ] {
         run(devstack::outside_cargo("cargo")
             .args(["clippy", "--target", "wasm32-unknown-unknown"])
             .args(features)
