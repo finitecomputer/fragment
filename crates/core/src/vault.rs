@@ -344,13 +344,9 @@ pub fn lend(held: &[AppUse], place: &Place, app: &str, key: &str) -> Result<Vec<
 pub enum LifeUse {
     /// The life it was granted in.
     Its,
-    /// Granted before lives were kept: bound to this life, the first that
-    /// uses it, as it does (the life that held the name then, as master's
-    /// release gave it). A life of the name's that ends first marks it as
-    /// that life's (`ended`), so none made after binds it.
-    Binds,
-    /// Another life of the name (one made again since), or a name no
-    /// fragment held as it was granted: none until its person sets it again.
+    /// Another life of the name (one made again since), a name no fragment
+    /// held as it was granted, or a grant naming no life: none until its
+    /// person sets it again.
     Not,
 }
 
@@ -360,63 +356,9 @@ pub enum LifeUse {
 /// renews an agent's grant of the same name.
 pub fn life_use(lives: &BTreeMap<String, Option<String>>, name: &str, life: &str) -> LifeUse {
     match lives.get(name) {
-        None => LifeUse::Binds,
         Some(Some(granted)) if granted == life => LifeUse::Its,
-        Some(_) => LifeUse::Not,
+        _ => LifeUse::Not,
     }
-}
-
-/// A life of `name` ended (`life`, its key): each grant to the name a
-/// secret holds from before lives were kept (`agents`, `apps`, its
-/// `lives`) is marked as that life's, so no life made after binds it
-/// (Codex on #1548: a replacement's first use bound one). A grant already
-/// bound keeps its life. Whether anything was marked.
-pub fn ended(agents: &[String], apps: &[AppUse], lives: &mut Lives, name: &str, life: &str) -> bool {
-    let mut marked = false;
-    if agents.iter().any(|a| a == name) && !lives.agents.contains_key(name) {
-        lives.agents.insert(name.to_string(), Some(life.to_string()));
-        marked = true;
-    }
-    if apps.iter().any(|a| a.app == name) && !lives.apps.contains_key(name) {
-        lives.apps.insert(name.to_string(), Some(life.to_string()));
-        marked = true;
-    }
-    marked
-}
-
-/// The fragments a secret grants from before lives were kept (each name
-/// its `agents` or `apps` grant that `lives` names no life for), each
-/// once: what `bind_all` needs the life of.
-pub fn unbound<'a>(agents: &'a [String], apps: &'a [AppUse], lives: &Lives) -> Vec<&'a str> {
-    let agents = agents.iter().map(String::as_str).filter(|a| !lives.agents.contains_key(*a));
-    let apps = apps.iter().map(|a| a.app.as_str()).filter(|a| !lives.apps.contains_key(*a));
-    let mut names: Vec<&str> = agents.chain(apps).collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
-/// Each grant of a secret from before lives were kept bound to the life
-/// holding its name now (`now`, the fragments' word), as its first use
-/// would have bound it (`LifeUse::Binds`), so no use binds one after
-/// (FIN-1176). A name no fragment holds now is bound to none, and used by
-/// none, as one granted while no fragment held it is: the life it was
-/// granted to ended. A name `now` does not answer stays as it was; a grant
-/// bound already keeps its life. Whether anything was bound.
-pub fn bind_all(agents: &[String], apps: &[AppUse], lives: &mut Lives, now: &BTreeMap<String, Option<String>>) -> bool {
-    let bind = |granted: &mut dyn Iterator<Item = &String>, held: &mut BTreeMap<String, Option<String>>| {
-        let mut bound = false;
-        for name in granted {
-            if let (false, Some(life)) = (held.contains_key(name), now.get(name)) {
-                held.insert(name.clone(), life.clone());
-                bound = true;
-            }
-        }
-        bound
-    };
-    let agents_bound = bind(&mut agents.iter(), &mut lives.agents);
-    let apps_bound = bind(&mut apps.iter().map(|a| &a.app), &mut lives.apps);
-    agents_bound || apps_bound
 }
 
 impl Checked {
@@ -579,9 +521,9 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
 }
 
 /// The lives `held` records for those of `agents` and `apps` it already
-/// grants: each keeps the life it was granted (FIN-678), and a name granted
-/// before lives were kept stays without one (it binds as it did). A name
-/// `held` does not grant has none here: its caller names its life.
+/// grants: each keeps the life it was granted (FIN-678), and one granted
+/// with none keeps none (no life uses it). A name `held` does not grant
+/// has none here: its caller names its life.
 pub fn kept_lives(held: Option<&Secret>, agents: &[String], apps: &[AppUse]) -> Lives {
     let mut kept = Lives::default();
     let Some(h) = held else { return kept };
@@ -1087,10 +1029,9 @@ mod tests {
 
     /// Goal: a secret granted to an agent or app is used by the life it was
     /// granted in, never by a fragment made again under its name (FIN-678;
-    /// Codex on #1548: a replacement agent inherited a Vault grant). A grant
-    /// from before lives were kept binds to the first life that uses it,
-    /// so no agent is cut off by the release. Method: each case of
-    /// `life_use`, on lives as a put keeps them.
+    /// Codex on #1548: a replacement agent inherited a Vault grant), and a
+    /// grant naming no life by none. Method: each case of `life_use`, on
+    /// lives as a put keeps them.
     #[test]
     fn a_grant_is_its_lifes_and_a_name_made_again_uses_none() {
         let (old, new) = ("npub1old", "npub1new");
@@ -1098,7 +1039,7 @@ mod tests {
         assert_eq!(life_use(&lives, AGENT, old), LifeUse::Its, "the live agent keeps using it");
         assert_eq!(life_use(&lives, AGENT, new), LifeUse::Not, "the agent made again under its name uses none of it");
         assert_eq!(life_use(&lives, APP, new), LifeUse::Not, "a name no fragment held as it was granted: none, whatever is made since");
-        assert_eq!(life_use(&BTreeMap::new(), AGENT, new), LifeUse::Binds, "granted before lives were kept: the first life that uses it");
+        assert_eq!(life_use(&BTreeMap::new(), AGENT, new), LifeUse::Not, "a grant naming no life: none");
         let checked = check("linear", &with_apps(put("v", &["api.linear.app"], Place::default(), &[AGENT, "bo--k3x9"]), &[app(APP, "LINEAR"), app(AGENT, "LINEAR")]), None, &catalog(), false).expect("agents and apps");
         assert_eq!(checked.named(), (vec![AGENT, "bo--k3x9"], vec![AGENT, APP]), "its agents and its apps, each grant's own");
         // a name both an agent and an app: a lend renews the app's grant alone
@@ -1107,59 +1048,6 @@ mod tests {
         both.apps.insert(AGENT.into(), Some(new.into()));
         assert_eq!(life_use(&both.agents, AGENT, new), LifeUse::Not, "the agent made again uses no agent grant a lend to its app renewed");
         assert_eq!(life_use(&both.apps, AGENT, new), LifeUse::Its);
-    }
-
-    /// Goal: a grant from before lives were kept stays usable by the life
-    /// holding its name (no agent or app loses one with the release), and
-    /// once a life of the name ends, it is that life's: the name made again
-    /// binds none of it (Codex on #1548). A grant bound already keeps its
-    /// life, and another name's is untouched. Method: `ended` on a secret
-    /// from before lives, then `life_use` for the next life.
-    #[test]
-    fn a_grant_from_before_lives_is_its_ended_lifes_and_never_the_next() {
-        let (old, new) = ("npub1old", "npub1new");
-        let agents = vec![AGENT.to_string(), "bo--k3x9".to_string()];
-        let apps = vec![app(APP, "LINEAR")];
-        let mut lives = Lives::default();
-        assert_eq!(life_use(&lives.agents, AGENT, old), LifeUse::Binds, "before any end: the life holding the name binds it");
-        assert!(ended(&agents, &apps, &mut lives, AGENT, old));
-        assert_eq!(life_use(&lives.agents, AGENT, new), LifeUse::Not, "the agent made again binds none of it");
-        assert_eq!(life_use(&lives.agents, "bo--k3x9", new), LifeUse::Binds, "another agent's grant is untouched");
-        assert!(ended(&agents, &apps, &mut lives, APP, old));
-        assert_eq!(life_use(&lives.apps, APP, new), LifeUse::Not);
-        lives.agents.insert("bo--k3x9".into(), Some(new.into()));
-        assert!(!ended(&agents, &apps, &mut lives, "bo--k3x9", old), "a grant bound already keeps its life");
-        assert_eq!(life_use(&lives.agents, "bo--k3x9", new), LifeUse::Its);
-        assert!(!ended(&agents, &apps, &mut lives, "zed--k3x9", old), "a name it doesn't grant: nothing");
-    }
-
-    /// Goal: every grant from before lives were kept is bound once, as its
-    /// first use would have bound it: to the life holding its name now, or
-    /// to none where no fragment holds it (that life ended); a grant bound
-    /// already keeps its life, and a name not answered stays unbound, for a
-    /// later run. Asked again, nothing changes (replay). Method: `unbound`
-    /// and `bind_all` on a secret from before lives, then `life_use`.
-    #[test]
-    fn grants_from_before_lives_are_bound_once_to_the_life_holding_each_name() {
-        let (old, now_its) = ("npub1old", "npub1now");
-        let agents = vec![AGENT.to_string(), "bo--k3x9".to_string(), "gone--k3x9".to_string(), "slow--k3x9".to_string()];
-        let apps = vec![app(APP, "LINEAR"), app(AGENT, "LINEAR")];
-        let mut lives = Lives::default();
-        lives.agents.insert("bo--k3x9".into(), Some(old.into()));
-        assert_eq!(unbound(&agents, &apps, &lives), vec![AGENT, "gone--k3x9", "slow--k3x9", APP], "each unbound name once, an agent's and an app's grant of one name together, in order");
-        let now: BTreeMap<String, Option<String>> =
-            [(AGENT.to_string(), Some(now_its.to_string())), (APP.to_string(), Some(now_its.to_string())), ("gone--k3x9".to_string(), None), ("bo--k3x9".to_string(), Some(now_its.to_string()))].into();
-        assert!(bind_all(&agents, &apps, &mut lives, &now));
-        assert_eq!(life_use(&lives.agents, AGENT, now_its), LifeUse::Its, "the life holding the name uses it, as it did");
-        assert_eq!(life_use(&lives.apps, AGENT, now_its), LifeUse::Its, "an app's grant of the name too, its own");
-        assert_eq!(life_use(&lives.apps, APP, now_its), LifeUse::Its);
-        assert_eq!(life_use(&lives.agents, "gone--k3x9", now_its), LifeUse::Not, "no fragment holds it: none, whatever is made since");
-        assert_eq!(life_use(&lives.agents, "bo--k3x9", old), LifeUse::Its, "a grant bound already keeps its life");
-        assert_eq!(life_use(&lives.agents, "slow--k3x9", now_its), LifeUse::Binds, "a name not answered stays for a later run");
-        assert_eq!(unbound(&agents, &apps, &lives), vec!["slow--k3x9"]);
-        let kept = lives.clone();
-        assert!(!bind_all(&agents, &apps, &mut lives, &now), "asked again: nothing to bind");
-        assert_eq!(lives, kept);
     }
 
     /// Goal: a secret kept before lives reads with none, and one with lives
@@ -1311,7 +1199,7 @@ mod tests {
         let lives = answer_lives(Some(&h), &put, "asker", "npub-asker-life");
         assert_eq!(lives.agents.get("asker"), Some(&Some("npub-asker-life".into())));
         assert_eq!(lives.agents.get("old-agent"), Some(&Some("npub-old-agent-life".into())), "kept, whatever holds the name now");
-        assert_eq!(lives.agents.get("legacy-agent"), None, "granted before lives: still without one");
+        assert_eq!(lives.agents.get("legacy-agent"), None, "granted with no life: still none");
         assert_eq!(lives.apps.get("bot--1"), Some(&Some("npub-first-bot-life".into())));
         // the asker already granted, as another life: the one it asked as
         h.lives.agents.insert("asker".into(), Some("npub-earlier-asker".into()));

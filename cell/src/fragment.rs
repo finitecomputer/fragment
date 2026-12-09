@@ -1012,13 +1012,10 @@ impl FragmentCell {
     ///
     /// A session of another life of the name (one made again while the
     /// registry answered among them) is nobody's here (`signed_here`), and
-    /// signs in again; one from before lives were kept names none, so a
-    /// life made while the registry answered drops it too.
+    /// signs in again.
     pub(crate) async fn identified<'a>(&self, caller: &'a Caller, name: &str) -> CellResult<Cow<'a, Caller>> {
         let Some(credential) = &caller.unresolved else { return Ok(Cow::Borrowed(caller)) };
-        let life = self.meta(MetaKey::CreatedAt)?;
         let signed = credential.clone().resolve(&self.env, name).await?;
-        let signed = signed.filter(|_| self.meta(MetaKey::CreatedAt).ok().flatten() == life);
         let signed = self.signed_here(signed)?;
         Ok(Cow::Owned(Caller { signed, unresolved: None, url: caller.url.clone(), site: caller.site }))
     }
@@ -1569,8 +1566,9 @@ impl FragmentCell {
                 false => None,
             };
             // no sign-in of an earlier life of the name's carries into this
-            // one (`fragment_core::site_signin`): the registry forgets them,
-            // its last await. A registry that cannot answer makes nothing
+            // one (`fragment_core::site_signin`), not even one its delete
+            // could not forget: the registry forgets them, its last await. A
+            // registry that cannot answer makes nothing
             crate::ask_registry(&self.env, &crate::registry::calls::ForgetSite { fragment: body.name.clone(), ended: None }).await?;
             laps.lap("signins");
             Ok::<_, CellError>((agent, repo, fragment_npub, sealed, face))
@@ -1736,31 +1734,15 @@ impl FragmentCell {
         self.tell_ended(Some(&ended.owner)).await;
         self.forget_invites(&name, &ended.life).await;
         self.forget_signins(&name, &life_key).await;
-        self.forget_grants(&ended.owner, &name, &life_key).await;
         self.schedule().await?;
         json_response(&json!({ "ok": true, "deleted": name }))
-    }
-
-    /// The ended life's grants in its owner's Vault (FIN-678): any to its
-    /// name from before lives were kept become this life's (vault.rs
-    /// `ended`), so the name made again binds none. An owner who is no
-    /// person has no Vault. Best effort, as the invites' forget: a Vault
-    /// that does not hear it leaves such a grant for the next life of the
-    /// name to bind, as master's release would have given it.
-    async fn forget_grants(&self, owner: &str, name: &str, life: &str) {
-        if !npub::is_identity(owner) {
-            return;
-        }
-        if let Err(e) = crate::vault::ended(&self.env, owner, name, life).await {
-            console_error!("{name}: its ended life's Vault grants were not marked ({:?})", e.code);
-        }
     }
 
     /// The ended life's site sessions, their redemptions and its people's
     /// yeses go now (`fragment_core::site_signin`): those naming `life`, its
     /// key, never a newer life's. A registry that does not answer leaves
     /// them for the name's next create, or their own end; none acts for
-    /// another life meanwhile.
+    /// another life meanwhile (`site_signin::its_life`).
     async fn forget_signins(&self, name: &str, life: &str) {
         let forget = crate::registry::calls::ForgetSite { fragment: name.to_string(), ended: Some(life.to_string()) };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {

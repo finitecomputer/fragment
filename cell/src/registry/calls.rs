@@ -544,11 +544,6 @@ pub(crate) enum TestHook {
     /// itself (`{ends}`, each null when it never does), which no route
     /// shows.
     CompEnds(String),
-    /// Whether the sweep asking every person's Vault to bind its grants
-    /// from before lives is still under way (`{sweeping}`, registry/
-    /// vaults.rs); a place (an npub, or any text that sorts among them)
-    /// sets it going again from there, its next run now.
-    VaultBinds(Option<String>),
 }
 
 /// `TestHook::E2eSignIn`: who, and the paid calls they are lent (the
@@ -645,10 +640,6 @@ pub(crate) enum SigninsHook {
     /// Every connect import whose outcome was unknown is let go, as its
     /// while running out (`connection_accounts::Deciding`).
     ForgetUncertainImports,
-    /// This fragment's site sessions, redemptions and yeses name no life,
-    /// as rows from before lives were kept do (docs/technical-debt-ledger.md,
-    /// "Sign-in rows from before lives were kept").
-    AsBeforeLives(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -659,8 +650,6 @@ pub(crate) struct SigninCounts {
     /// CLI codes waiting to be typed, and the people with wrong ones counted.
     pub cli_codes: u64,
     pub cli_misses: u64,
-    /// Site sessions, redemptions and yeses that name no life yet.
-    pub unbound: u64,
 }
 
 impl Call for TestHook {
@@ -957,8 +946,7 @@ pub(crate) struct LiveSession {
     pub embedder: Option<String>,
     /// A fragment's session: the life it was signed in to (its npub,
     /// `fragment_core::site_signin`), which the fragment holds it to
-    /// (`routed::Signed::life`); none for the platform's, or one from before
-    /// lives were kept, until the registry binds it.
+    /// (`routed::Signed::life`); none for the platform's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub life: Option<String>,
 }
@@ -1085,8 +1073,7 @@ pub(crate) struct Minted {
     pub invite: Option<serde_json::Value>,
     /// The life its redemption is for (its npub): the one the mint named,
     /// or a remembered yes's, which the router holds to the life the
-    /// fragment answers beside it. None with no redemption, or for a yes
-    /// from before lives were kept, until the registry binds it.
+    /// fragment answers beside it. None with no redemption.
     #[serde(default)]
     pub life: Option<String>,
 }

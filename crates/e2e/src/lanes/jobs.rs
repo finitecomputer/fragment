@@ -1002,56 +1002,11 @@ fn lent(s: &mut Suite, api: &Api, upstream: &Upstream) -> Result<()> {
         set_again.status == 200 && set_again.body["lives"]["apps"][&again] == remade["npub"] && now_its["status"] == "succeeded" && upstream.hits(&format!("/spell/{again_value}")).len() == 2,
         json!({ "set": set_again.body, "run": now_its }),
     );
-    // a grant from before lives were kept (a lever leaves every grant of
-    // her Vault so) is bound to the life holding its name by the
-    // registry's sweep of every person's Vault, as its first use would
-    // have bound it, so no use binds one after (FIN-1176)
-    let (kept, kept_info) = jobs_fragment(s, api, &ada, "lent-kept", |_| {})?;
-    private(&ada, &kept)?;
-    let kept_value = format!("sk-kept-{}", &Keys::generate().pubkey_hex()[..20]);
-    let lent_kept = vault(&ada, "kept-key", json!({ "value": kept_value, "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&kept) }))?;
-    let ada_id = api.identity(&ada)?;
-    let lever = |op: &str| api.unsigned("POST", "/api/test/vault", Some(&json!({ "person": ada_id, "op": op })));
-    let sweep = |after: Option<&str>| api.unsigned("POST", "/api/test/registry", Some(&json!({ "vaultBinds": after })));
-    let lives_of = |secret: &str| -> Value {
-        let listed = api.signed(&ada, "GET", "/api/vault", None).map(|r| r.body).unwrap_or(Value::Null);
-        listed["secrets"].as_array().and_then(|all| all.iter().find(|x| x["name"] == secret)).map(|x| x["lives"].clone()).unwrap_or(Value::Null)
-    };
-    let stripped = lever("as-before-lives")?;
-    let before = lives_of("kept-key");
-    // past every person: the next run asks no one, and the sweep is done
-    let past = sweep(Some(&format!("npub1{}", "z".repeat(58))))?;
-    let done = s.eventually(Duration::from_secs(30), || sweep(None).is_ok_and(|r| r.body["sweeping"] == false));
-    // from just before her: her Vault is asked on the next run
-    let from_her = sweep(Some(&ada_id[..ada_id.len() - 1]))?;
-    let mut after = Value::Null;
-    let bound = s.eventually(Duration::from_secs(30), || {
-        after = lives_of("kept-key");
-        after["apps"][&kept] == kept_info["npub"]
-    });
-    let again = lever("bind")?;
-    let ran = spell(&ada, &kept, "kept-bound", "127.0.0.1")?;
-    s.ok(
-        "a grant from before lives were kept is bound to the life holding its name by the registry's sweep of every person's Vault (which ends once past everyone), its app lent it as before; asked again, nothing changes",
-        lent_kept.status == 200
-            && stripped.status == 200
-            && stripped.body["changed"].as_u64() >= Some(1)
-            && before == json!({})
-            && past.status == 200
-            && done
-            && from_her.status == 200
-            && bound
-            && again.status == 200
-            && again.body["changed"] == 0
-            && ran["status"] == "succeeded"
-            && upstream.hits(&format!("/spell/{kept_value}")).len() == 1,
-        json!({ "stripped": stripped.body, "before": before, "done": done, "after": after, "again": again.body, "run": ran }),
-    );
 
     let logs = super::vault::logs(s);
     s.ok(
         "no lent value is in any node log",
-        !logs.is_empty() && !logs.contains(&lent_value) && !logs.contains(&tg_value) && !logs.contains(&again_value) && !logs.contains(&kept_value),
+        !logs.is_empty() && !logs.contains(&lent_value) && !logs.contains(&tg_value) && !logs.contains(&again_value),
         format!("{} bytes of logs", logs.len()),
     );
     Ok(())

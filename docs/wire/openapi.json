@@ -1825,7 +1825,7 @@
         "x-fragment-open": true
       },
       "Lives": {
-        "description": "The life each agent and app a secret names was granted in (FIN-678),\neach grant's own: its fragment's npub (an agent's identity) as the\nsecret was set, or null where no fragment held the name then. Only that\nlife uses it: a fragment made again under the name is another, and uses\nit once its person sets the secret again. A name missing here was\ngranted before lives were kept: it binds to the first life that uses\nit, if that life began before the secret's value was set.",
+        "description": "The life each agent and app a secret names was granted in (FIN-678),\neach grant's own: its fragment's npub (an agent's identity) as the\nsecret was set, or null where no fragment held the name then. Only that\nlife uses it: a fragment made again under the name is another, and uses\nit once its person sets the secret again. A name missing here is used\nby no life.",
         "properties": {
           "agents": {
             "additionalProperties": {

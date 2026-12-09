@@ -156,17 +156,9 @@ their Vault and never move, and an app's own stay with the app).
   identity, an app its npub (`fragment_core::vault::life_use`). A fragment
   deleted and made again under the name uses none of it until its person
   sets the secret again; it fails as one not granted (an agent's request
-  403, an app's job "needs" the key). A grant from before lives were kept
-  binds to the first life that uses it, the one holding the name (as the
-  release before gave it), so no agent or app loses one; a delete marks
-  each such grant to its name as the ended life's (`vault/ended`,
-  `fragment_core::vault::ended`), so the name made again binds none. That
-  mark is best effort, as the invites' forget is. The registry asks every
-  person's Vault, once, to bind them all to the life holding each name
-  (`vault/bind`), after which none is left to bind
-  (docs/technical-debt-ledger.md). A job's fills and its
-  send ask as the life its run began in, and a step whose life ended
-  meanwhile keeps nothing.
+  403, an app's job "needs" the key), as does a grant naming no life. A
+  job's fills and its send ask as the life its run began in, and a step
+  whose life ended meanwhile keeps nothing.
 - **A Nostr key signs, never leaves** (`place: {"sign": "nip98"}`): the
   Vault answers a fresh NIP-98 event over the request as it goes (its
   https URL, method and body's SHA-256) in `Authorization: Nostr …`, and

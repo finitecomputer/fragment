@@ -246,44 +246,6 @@ fn a_name_made_again_inherits_nothing(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
-/// Sign-in rows from before lives were kept name none (a test hook leaves
-/// a fragment's so): their people stay signed in, and said yes, across the
-/// deploy, taken for the life holding the name until the registry's alarm
-/// binds each to it; and a name deleted and made again inherits none of
-/// them all the same (docs/technical-debt-ledger.md, "Sign-in rows from
-/// before lives were kept").
-fn rows_from_before_lives(s: &mut Suite, api: &Api) -> Result<()> {
-    let held = Held::new(s, api, "beforelives")?;
-    let as_before = || -> Result<Value> {
-        let r = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": { "asBeforeLives": held.name } })))?;
-        anyhow::ensure!(r.status == 200, "the hook leaving {}'s rows as before lives: {r}", held.name);
-        Ok(r.body)
-    };
-    let unbound = as_before()?;
-    let during = held.answers(api)?;
-    signins(api, "sweep")?;
-    let mut last = Value::Null;
-    let bound = s.eventually(Duration::from_secs(10), || {
-        last = signins(api, "count").unwrap_or(Value::Null);
-        last["unbound"] == 0
-    });
-    let after = held.answers(api)?;
-    s.ok(
-        "rows from before lives were kept (a site and a frame session, a yes) keep their people signed in, and said yes, until the registry's alarm binds each to the life holding the name, and after",
-        unbound["unbound"].as_u64() >= Some(3) && reads(during.0) && reads(during.1) && during.2 == 302 && bound && reads(after.0) && reads(after.1) && after.2 == 302,
-        format!("unbound {} during {during:?} bound {bound} ({last}) after {after:?}", unbound["unbound"]),
-    );
-    as_before()?;
-    let remade = held.made_again(api)?;
-    let again = held.answers(api)?;
-    s.ok(
-        "and a name deleted and made again inherits none of them: they read as no one (401), and the yes is asked again",
-        remade && again.0 == 401 && again.1 == 401 && again.2 == 200 && again.3,
-        format!("remade {remade} after {again:?}"),
-    );
-    Ok(())
-}
-
 /// `__signout`, posted from the fragment's own page with its cookies.
 pub(super) fn signout(api: &Api, name: &str, cookies: &str) -> Result<Reply> {
     api.call(Call { method: "POST", url: api.site_url(name, "__signout"), cookie: Some(cookies.to_string()), extra: vec![("origin", api.site_origin(name))], ..Call::default() })
@@ -1355,7 +1317,6 @@ pub fn signin(s: &mut Suite, api: &Api) -> Result<()> {
     browser_logout(s, api)?;
     yes_to_a_name_made_again(s, api)?;
     a_name_made_again_inherits_nothing(s, api)?;
-    rows_from_before_lives(s, api)?;
 
     // sign-in's rows: bounded, and swept on the registry's alarm, never on a request
     // (paul is not in f: he says yes to it once, and its redemptions follow)

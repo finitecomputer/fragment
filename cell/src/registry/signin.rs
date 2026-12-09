@@ -35,9 +35,7 @@
 //! its life to the session it makes (`redeem`). A row acts only for its
 //! own life, so no one is signed in to, or said yes to, a name's new life
 //! by an earlier one. A create forgets the rows of the name's earlier
-//! lives, and a delete its own life's (`forget_site`). Rows from before
-//! lives were kept are bound to the life holding their name once, on the
-//! alarm (`bind_lives`).
+//! lives, and a delete its own life's (`forget_site`).
 //!
 //! A person's approved key (an iPhone's) has no browser, so no platform
 //! session: it signs `POST /api/f/{name}/session` for a top-level
@@ -209,13 +207,7 @@ struct RedemptionRow {
     session: String,
     return_to: String,
     embedder: Option<String>,
-    life: Option<String>,
-}
-
-/// A name with sign-in rows from before lives were kept (`bind_lives`).
-#[derive(Deserialize)]
-struct UnboundRow {
-    fragment: String,
+    life: String,
 }
 
 /// A live session as the registry found it: its hash, and whom it names.
@@ -352,16 +344,12 @@ impl RegistryCell {
         }
     }
 
-    /// The Registry's alarm: a sweep, and a batch of sign-in rows from
-    /// before lives were kept bound (`bind_lives`), then the next one armed
-    /// (soon when a table held more than a batch, or a batch was bound,
-    /// else by the earliest expiry, which a mint's redemption keeps a
-    /// minute or so away).
+    /// The Registry's alarm: a sweep, then the next one armed (soon when a
+    /// table held more than a batch, else by the earliest expiry).
     pub(super) async fn sweep_alarm(&self) -> CellResult<()> {
-        let more = self.sweep_signin(js::now_ms())?;
-        let bound = self.bind_lives().await?;
         let now = js::now_ms();
-        let next = if more || bound { Some(now + SWEEP_AGAIN_MS) } else { self.sweep_due()? };
+        let more = self.sweep_signin(now)?;
+        let next = if more { Some(now + SWEEP_AGAIN_MS) } else { self.sweep_due()? };
         if let Some(due) = next {
             self.state.storage().set_alarm(alarm_at(due.max(now + SWEEP_AGAIN_MS))).await?;
         }
@@ -378,9 +366,7 @@ impl RegistryCell {
         self.row::<SigninCounts>(
             "SELECT (SELECT COUNT(*) FROM logins) AS logins, (SELECT COUNT(*) FROM redemptions) AS redemptions,
                     (SELECT COUNT(*) FROM sessions) AS sessions, (SELECT COUNT(*) FROM cli_codes) AS cli_codes,
-                    (SELECT COUNT(*) FROM cli_misses) AS cli_misses,
-                    (SELECT COUNT(*) FROM sessions WHERE fragment IS NOT NULL AND life IS NULL) + (SELECT COUNT(*) FROM redemptions WHERE life IS NULL)
-                    + (SELECT COUNT(*) FROM consents WHERE life IS NULL) AS unbound",
+                    (SELECT COUNT(*) FROM cli_misses) AS cli_misses",
             vec![],
         )?
         .ok_or_else(|| CellError::host("COUNT answered no row"))
@@ -407,11 +393,6 @@ impl RegistryCell {
                 self.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", vec![SqlStorageValue::Integer(js::now_ms() + ms.clamp(0, 600_000)), sha(&state).into()])?;
             }
             SigninsHook::ForgetUncertainImports => self.deciding.borrow_mut().forget_uncertain(),
-            SigninsHook::AsBeforeLives(fragment) => {
-                for table in ["sessions", "redemptions", "consents"] {
-                    self.exec(&format!("UPDATE {table} SET life = NULL WHERE fragment = ?"), vec![fragment.as_str().into()])?;
-                }
-            }
             SigninsHook::UnfenceConnection { email, provider } => {
                 for table in ["connection_fences", "connection_account_fences"] {
                     self.exec(
@@ -457,12 +438,11 @@ impl RegistryCell {
     }
 
     /// A new session: the platform's (`site` none), or a fragment's, of
-    /// the life it was signed in to (`fragment_core::site_signin`; none for
-    /// one redeemed from a mint from before lives were kept, until bound).
-    fn new_session(&self, identity: &str, site: Option<(&str, Option<&str>)>, parent: Option<&str>, sid: Option<&str>, embedder: Option<&str>, expires_at: i64) -> CellResult<String> {
+    /// the life it was signed in to (`fragment_core::site_signin`).
+    fn new_session(&self, identity: &str, site: Option<(&str, &str)>, parent: Option<&str>, sid: Option<&str>, embedder: Option<&str>, expires_at: i64) -> CellResult<String> {
         let token = fresh_token();
         let opt = |v: Option<&str>| v.map_or(SqlStorageValue::Null, |s| s.into());
-        let (fragment, life) = site.map_or((None, None), |(f, l)| (Some(f), l));
+        let (fragment, life) = site.map_or((None, None), |(f, l)| (Some(f), Some(l)));
         self.exec(
             "INSERT INTO sessions (hash, identity, fragment, parent, workos_sid, embedder, created_at, expires_at, life) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
@@ -733,10 +713,10 @@ impl RegistryCell {
     /// A fragment's name begins a life (`ended` none: its create, before
     /// the life is written), or ended one (`ended`, its npub: its delete).
     /// A create forgets every site and frame session, unspent redemption
-    /// and yes the name's earlier lives left (`site_signin::FORGETS`); a
-    /// delete only its own life's (`FORGETS_LIFE`), so a life made since
-    /// keeps its own. In one turn with no await, so no request reads a
-    /// name half forgotten.
+    /// and yes the name's earlier lives left (`site_signin::FORGETS`), even
+    /// those a delete could not; a delete only its own life's
+    /// (`FORGETS_LIFE`), so a life made since keeps its own. In one turn
+    /// with no await, so no request reads a name half forgotten.
     pub(super) fn forget_site(&self, b: ForgetSite) -> CellResult<()> {
         if !fragment_proto::valid_fragment_name(&b.fragment) || b.ended.as_deref().is_some_and(|l| !npub::is_identity(l)) {
             return Err(CellError::invalid("a forgotten site is named by its fragment, and an ended one by its life's npub"));
@@ -758,48 +738,6 @@ impl RegistryCell {
             }
         }
         Ok(())
-    }
-
-    /// Rows from before lives were kept (`site_signin::UNBOUND`), each bound
-    /// once to the life that holds its name now (`LifeOf`, the fragment's
-    /// word), or forgotten where no fragment holds it: a batch of names a
-    /// run, each fragment asked side by side. A name whose fragment cannot
-    /// answer now waits for a later run. Whether it bound or forgot any:
-    /// then the alarm comes back soon for the next batch.
-    ///
-    /// Each name's binding is written after its ask, in one turn: a row
-    /// made since names its own life already, and a create since forgot
-    /// the name's unbound rows, so the binding meets only rows that were
-    /// that life's (docs/technical-debt-ledger.md, "Sign-in rows from
-    /// before lives were kept").
-    pub(super) async fn bind_lives(&self) -> CellResult<bool> {
-        let names: Vec<UnboundRow> = self.rows(site_signin::UNBOUND, vec![SqlStorageValue::Integer(site_signin::BIND_BATCH)])?;
-        assert!(names.len() as i64 <= site_signin::BIND_BATCH, "a run asks a batch of names at most");
-        if names.is_empty() {
-            return Ok(false);
-        }
-        let asked = names.iter().map(|n| crate::fragment::call(&self.env, &n.fragment, &crate::fragment::calls::LifeOf {}));
-        let lives = futures_util::future::join_all(asked).await;
-        let (mut bound, mut forgotten, mut waiting) = (0u64, 0u64, 0u64);
-        for (n, life) in names.iter().zip(lives) {
-            match life {
-                Ok(Some(life)) => {
-                    for sql in site_signin::BINDS {
-                        self.exec(sql, vec![n.fragment.as_str().into(), life.as_str().into()])?;
-                    }
-                    bound += 1;
-                }
-                Ok(None) => {
-                    for sql in site_signin::FORGETS_UNBOUND {
-                        self.rows::<IgnoredAny>(sql, vec![n.fragment.as_str().into()])?;
-                    }
-                    forgotten += 1;
-                }
-                Err(_) => waiting += 1,
-            }
-        }
-        console_log!("{}", serde_json::json!({ "signin-lives": { "bound": bound, "forgotten": forgotten, "waiting": waiting } }));
-        Ok(bound + forgotten > 0)
     }
 
     pub(super) fn logout(&self, b: Logout) -> CellResult<LoggedOut> {
@@ -858,10 +796,10 @@ impl RegistryCell {
             Consent::Remembered => {
                 #[derive(Deserialize)]
                 struct YesRow {
-                    life: Option<String>,
+                    life: String,
                 }
                 match self.row::<YesRow>("SELECT life FROM consents WHERE identity = ? AND fragment = ?", vec![who.into(), b.fragment.as_str().into()])? {
-                    Some(yes) => yes.life,
+                    Some(yes) => Some(yes.life),
                     None => return Ok(Minted { redeem: None, identity, email, invite: None, life: None }),
                 }
             }
@@ -881,7 +819,7 @@ impl RegistryCell {
                 b.life
             }
         };
-        let redeem = self.new_redemption(&hash, &b.fragment, life.as_deref(), &b.return_to, b.embedder.as_deref())?;
+        let redeem = self.new_redemption(&hash, &b.fragment, life.as_deref().expect("a redemption is for a life: a member's and a yes's mint name it, a remembered yes keeps it"), &b.return_to, b.embedder.as_deref())?;
         Ok(Minted { redeem: Some(redeem), identity, email, invite: None, life })
     }
 
@@ -918,9 +856,8 @@ impl RegistryCell {
     }
 
     /// Its caller armed the sweep for it (`mint`, ahead of its checks). It
-    /// is for `life`, which the session it makes names (none: a remembered
-    /// yes from before lives were kept, until bound).
-    fn new_redemption(&self, session: &str, fragment: &str, life: Option<&str>, return_to: &str, embedder: Option<&str>) -> CellResult<String> {
+    /// is for `life`, which the session it makes names.
+    fn new_redemption(&self, session: &str, fragment: &str, life: &str, return_to: &str, embedder: Option<&str>) -> CellResult<String> {
         let expires_at = js::now_ms() + REDEEM_TTL_MS;
         let redeem = fresh_token();
         let redeem_hash = sha(&redeem);
@@ -933,7 +870,7 @@ impl RegistryCell {
                 return_to.into(),
                 SqlStorageValue::Integer(expires_at),
                 embedder.map_or(SqlStorageValue::Null, |e| e.into()),
-                life.map_or(SqlStorageValue::Null, |l| l.into()),
+                life.into(),
             ],
         )?;
         // bounded: the session keeps this redemption and its newest others (a
@@ -976,7 +913,7 @@ impl RegistryCell {
                 vec![parent.into(), SqlStorageValue::Integer(js::now_ms())],
             )?
             .ok_or_else(refused)?;
-        let token = self.new_session(&p.identity, Some((&b.fragment, row.life.as_deref())), Some(parent), None, row.embedder.as_deref(), p.expires_at)?;
+        let token = self.new_session(&p.identity, Some((&b.fragment, row.life.as_str())), Some(parent), None, row.embedder.as_deref(), p.expires_at)?;
         // bounded: this session and the newest others of its kind on this
         // fragment are kept, the oldest end (a browser holds one cookie of
         // each an origin), so a page reloading its frames never ends

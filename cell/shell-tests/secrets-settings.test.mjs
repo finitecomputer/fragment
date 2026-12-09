@@ -73,7 +73,7 @@ const sheetSays = (sheet) => walk(sheet).find((x) => x.className.includes("secre
 
 // `vault`: what `GET /api/vault` answers (the secret as it is now); `vaultApi`,
 // in its place, a Vault of the test's own
-function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { fragment: "bea--k3x9" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }) {
+function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9", identity: "npub-ada" }, { fragment: "bea--k3x9", identity: "npub-bea" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }) {
   globalThis.MutationObserver ??= class {
     observe() {}
     disconnect() {}
@@ -139,7 +139,8 @@ test("placeLabel and parseHosts format placements and normalize host lists", () 
   assert.deepEqual(parseHosts("   "), []);
 });
 
-const github = () => ({ name: "github", hosts: ["api.github.com"], place: {}, agents: ["ada--k3x9"], setAt: 1700000000000, revision: "rev1" });
+// granted to ada in the life she acts as now (her identity, as the computer says)
+const github = () => ({ name: "github", hosts: ["api.github.com"], place: {}, agents: ["ada--k3x9"], lives: { agents: { "ada--k3x9": "npub-ada" }, apps: {} }, setAt: 1700000000000, revision: "rev1" });
 
 test("toggling per-agent access sends PUT without value and refuses removing the last agent", async () => {
   const { secretsSection, calls, reopened } = setup({ secrets: [github()] });
