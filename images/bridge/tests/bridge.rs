@@ -89,9 +89,10 @@ fn seq(r: &Value) -> u64 {
     r["seq"].as_u64().expect("a record's seq")
 }
 
-/// The bridge is following: the agent's tasks and each chat are live.
-async fn following(fake: &Fake, sockets: usize) {
-    fake.until(WAIT, "the bridge to follow its channels", |w| w.live_sockets() >= sockets).await;
+/// The bridge is following: the notices socket open, and the agent's tasks
+/// and each chat read since.
+async fn following(fake: &Fake, channels: usize) {
+    fake.until(WAIT, "the bridge to follow its channels", |w| w.follows() >= channels).await;
 }
 
 fn replies(w: &World, chat: &str) -> Vec<Value> {
@@ -605,7 +606,7 @@ async fn a_question_cut_by_a_crash_is_lost_and_its_answer_is_a_turn() {
         // question), where a life rolled back to before it reads it
         fake.until(WAIT, "its question on work", |w| !w.bodies(&chat, "work", "turn.asked").is_empty()).await;
         bridge.kill().await;
-        fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
         match wakes {
             "before" => support::restore_state(&dir, &before),
             "during" => {}
@@ -692,7 +693,7 @@ async fn catch_up_after_a_restart_without_a_duplicate() {
     fake.until(WAIT, "the slow turn to run", |w| w.drafts.iter().any(|d| d.2 == ts)).await;
     let took = bridge.stop().await;
     assert!(took < Duration::from_secs(3), "stopped in {took:?}");
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
 
     // said while it was down
     let two = fake.say(&chat, &person("paul"), json!({ "text": "two" }));
@@ -766,7 +767,7 @@ async fn a_relayed_record_is_its_owners_only_through_its_door() {
     });
     // a new life, one more said through the door meanwhile
     bridge.stop().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     let later = fake.say(&door, "npub1tgdoor", relayed("while it slept"));
     let bridge = support::start(cfg, support::script());
     fake.until(WAIT, "its turn", |w| asker(w, &door, &later).is_some()).await;
@@ -859,7 +860,7 @@ async fn agents_the_image_makes_ready() {
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     fake.with(|w| {
         assert!(replies(w, &grove).is_empty(), "not ready, maple is not run: {:?}", replies(w, &grove));
-        assert_eq!(w.live_sockets(), 2, "nor followed");
+        assert_eq!(w.follows(), 2, "nor followed");
     });
     let t = Instant::now();
     write_ready(&file, &["juniper--k3x9", "maple--k3x9"]);
@@ -878,14 +879,22 @@ async fn agents_the_image_makes_ready() {
     // Replay: the file written again with the same agents changes nothing.
     write_ready(&file, &["juniper--k3x9", "maple--k3x9"]);
     tokio::time::sleep(Duration::from_millis(1_500)).await;
-    fake.with(|w| assert_eq!(w.live_sockets(), 4, "juniper's and maple's tasks and chats, once each"));
+    fake.with(|w| assert_eq!(w.follows(), 4, "juniper's and maple's tasks and chats, once each"));
 
-    // Out of the file: maple is followed no more, and its chat goes unanswered.
+    // Out of the file: maple is followed no more, and its chat goes unanswered,
+    // unread: its notice is passed over (the computer read again for the file)
+    let computer_reads = |w: &World| w.calls.iter().filter(|c| *c == "GET /api/computer").count();
+    let read = fake.with(|w| computer_reads(w));
     write_ready(&file, &["juniper--k3x9"]);
-    fake.until(WAIT, "maple's follows dropped", |w| w.live_sockets() == 2).await;
+    fake.until(WAIT, "the computer read again for the file", |w| computer_reads(w) > read).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let grove_reads = fake.with(|w| w.reads_of(&grove, "chat"));
     fake.say(&grove, &person("paul"), json!({ "text": "still there?" }));
     tokio::time::sleep(Duration::from_millis(2_000)).await;
-    fake.with(|w| assert_eq!(replies(w, &grove).len(), 1, "no longer run: {:?}", replies(w, &grove)));
+    fake.with(|w| {
+        assert_eq!(replies(w, &grove).len(), 1, "no longer run: {:?}", replies(w, &grove));
+        assert_eq!(w.reads_of(&grove, "chat"), grove_reads, "nor read");
+    });
     bridge.stop().await;
 }
 
@@ -903,7 +912,7 @@ async fn an_agent_that_just_joined_answers_its_mention() {
     fake.say(&talk, &person("paul"), json!({ "text": "hello juniper" }));
     fake.until(WAIT, "the lead's reply, its view of the chat read", |w| replies(w, &talk).len() == 1).await;
     fake.join(&talk, "rowan");
-    fake.until(WAIT, "rowan following the chat it joined", |w| w.live_sockets() == 4).await;
+    fake.until(WAIT, "rowan following the chat it joined", |w| w.follows() == 4).await;
     fake.say(&talk, &person("paul"), json!({ "text": "@rowan welcome" }));
     fake.until(WAIT, "rowan's reply", |w| replies(w, &talk).len() == 2).await;
     tokio::time::sleep(Duration::from_millis(1_000)).await;
@@ -920,18 +929,18 @@ fn listings(w: &World) -> usize {
 }
 
 /// Goal (docs/computers.md, "An agent added to a fragment wakes its
-/// computer": woken, it follows the new chat before anyone speaks there): a
-/// listing of the agent's fragments that fails (a 503, a call that went
-/// unanswered) is asked again within seconds, never left to the next
-/// cadence (`DISCOVER_EVERY_MS`, 5 minutes). At a start nothing is
-/// followed until one lists: its chats, and its `tasks`, so the `joined`
-/// that woke it too (canary round 4, 2026-10-16: woken by a join, a
-/// computer followed nothing for the lane's 300 s). Method: a life follows
-/// its chat and stops (a sleep); asleep, its agent joins a new chat; the
-/// next life's first two listings fail. Valid: it follows the new chat
-/// within the backoff's first waits, and answers there. Replay: each of its
-/// chats and its tasks once, one wake subscription on the new chat, and no
-/// listing past the failed two, its start's, and the join's.
+/// computer": woken, it follows the new chat before anyone speaks there):
+/// its `tasks` is read at a start whatever its listing answers, so the
+/// `joined` that woke it is followed by the chat it names, with no listing
+/// (canary round 4, 2026-10-16: woken by a join, a computer followed
+/// nothing for the lane's 300 s); a listing that fails (a 503, a call that
+/// went unanswered) is asked again within seconds, never left to the next
+/// cadence (`DISCOVER_EVERY_MS`, 5 minutes). Method: a life follows its
+/// chat and stops (a sleep); asleep, its agent joins a new chat; the next
+/// life's first two listings fail. Valid: it follows the new chat and its
+/// old one, and answers in the new. Replay: each of its chats and its tasks
+/// once, one wake subscription on the new chat, and no listing past the
+/// failed two and its start's.
 #[tokio::test]
 async fn woken_by_a_join_it_follows_through_a_failed_listing() {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
@@ -940,7 +949,7 @@ async fn woken_by_a_join_it_follows_through_a_failed_listing() {
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
     following(&fake, 2).await;
     bridge.stop().await;
-    fake.until(WAIT, "the first life's sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "the first life's sockets closed", |w| w.follows() == 0).await;
 
     let next = fake.chat("next", &[]);
     fake.join(&next, "juniper");
@@ -950,28 +959,29 @@ async fn woken_by_a_join_it_follows_through_a_failed_listing() {
     });
     let t = Instant::now();
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
-    // within the backoff's first waits (0.5-1.5 s, then 1-3 s), not the next cadence
-    fake.until(WAIT, "the new chat followed, through two failed listings", |w| w.live_sockets() == 3 && w.fragments[&next].subscriptions.len() == 1).await;
-    eprintln!("start to following the new chat, two listings failed: {} ms", t.elapsed().as_millis());
-    fake.until(WAIT, "the join's listing", |w| listings(w) == before + 4).await;
+    // the old chat within the backoff's first waits (0.5-1.5 s, then 1-3 s), not the next cadence
+    fake.until(WAIT, "both chats followed, through two failed listings", |w| w.follows() == 3 && w.fragments[&next].subscriptions.len() == 1).await;
+    eprintln!("start to following both chats, two listings failed: {} ms", t.elapsed().as_millis());
+    fake.until(WAIT, "its start's listing", |w| listings(w) == before + 3).await;
     let said = fake.say(&next, &person("paul"), json!({ "text": "hello in the new chat" }));
     fake.until(WAIT, "its reply there", |w| replies(w, &next).len() == 1).await;
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     fake.with(|w| {
         assert_eq!(replies(w, &next), vec![json!({ "text": "echo: [paul] hello in the new chat", "turn": turn_of("juniper", &next, seq(&said)) })]);
-        assert_eq!(w.live_sockets(), 3, "its tasks and both chats, once each");
+        assert_eq!(w.follows(), 3, "its tasks and both chats, once each");
         assert_eq!(w.fragments[&next].subscriptions.len(), 1);
-        assert_eq!(listings(w), before + 4, "two failed, its start's, the join's: no more");
+        assert_eq!(listings(w), before + 3, "two failed and its start's: no more");
     });
     bridge.stop().await;
 }
 
 /// Goal: awake, a `joined` is followed at once whatever one read of the
 /// platform answers: a read of the computer that fails, or a listing that
-/// does, never leaves the new chat to the next cadence. Method: a bridge
-/// following its chat; the next read of the computer and the next listing
-/// fail; its agent joins a new chat. It follows that chat within seconds,
-/// and answers there.
+/// does, never leaves the new chat to the next cadence (the chat is
+/// followed by the name the `joined` says). Method: a bridge following its
+/// chat; the next read of the computer and the next listing fail; its
+/// agent joins a new chat. It follows that chat within seconds, and
+/// answers there.
 #[tokio::test]
 async fn awake_a_join_is_followed_through_failed_reads() {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
@@ -986,7 +996,7 @@ async fn awake_a_join_is_followed_through_failed_reads() {
     let next = fake.chat("next", &[]);
     fake.join(&next, "juniper");
     // within the backoff's first wait (0.5-1.5 s), not the next cadence
-    fake.until(WAIT, "the new chat followed", |w| w.live_sockets() == 3).await;
+    fake.until(WAIT, "the new chat followed", |w| w.follows() == 3).await;
     fake.say(&next, &person("paul"), json!({ "text": "hello in the new chat" }));
     fake.until(WAIT, "its reply there", |w| replies(w, &next).len() == 1).await;
     bridge.stop().await;
@@ -1016,11 +1026,11 @@ async fn a_broken_fragment_keeps_the_agent_from_no_other_chat() {
     fake.say(&talk, &person("paul"), json!({ "text": "hi" }));
     fake.until(WAIT, "a reply in the chat that answers", |w| replies(w, &talk).len() == 1).await;
     fake.with(|w| w.broken.clear());
-    fake.until(WAIT * 3, "the healed chat followed", |w| w.live_sockets() == 3).await;
+    fake.until(WAIT * 3, "the healed chat followed", |w| w.follows() == 3).await;
     fake.say(&broken, &person("paul"), json!({ "text": "and here" }));
     fake.until(WAIT, "a reply in the healed chat", |w| replies(w, &broken).len() == 1).await;
     tokio::time::sleep(Duration::from_millis(1_500)).await;
-    fake.with(|w| assert_eq!(w.live_sockets(), 3, "each once"));
+    fake.with(|w| assert_eq!(w.follows(), 3, "each once"));
     bridge.stop().await;
 }
 
@@ -1046,10 +1056,10 @@ async fn an_agent_that_left_is_not_followed_by_its_listing() {
     fake.until(WAIT, "the computer read again for the ready file", |w| w.calls.iter().filter(|c| *c == "GET /api/computer").count() >= 2).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     fake.with(|w| w.fail_lists = 0);
-    following(&fake, 2).await;
+    fake.until(WAIT, "juniper's chat followed", |w| w.reads_of("talk--k3x9", "chat") > 0).await;
     tokio::time::sleep(Duration::from_millis(5_000)).await;
     fake.with(|w| {
-        assert_eq!(w.live_sockets(), 2, "juniper's tasks and chat alone");
+        assert_eq!(w.reads_of(&grove, "chat"), 0, "maple's chat unread");
         assert!(w.fragments[&grove].subscriptions.is_empty(), "maple subscribed to nothing");
     });
     bridge.stop().await;
@@ -1792,7 +1802,7 @@ async fn sigterm_exits_within_five_seconds() {
     assert!(status.success(), "a clean exit: {status:?}");
     assert!(took < Duration::from_secs(5), "exited in {took:?}");
     eprintln!("sigterm: exited in {} ms", took.as_millis());
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0 && w.keepalive_open == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0 && w.keepalive_open == 0).await;
 }
 
 /// Goal (#557): a keepalive whose platform side a deploy cut, with no
@@ -1907,7 +1917,7 @@ async fn rollback_case(name: &str, lose_it_all: bool) {
     let saved = support::save_state(&dir);
     let t2 = said_and_ended(&fake, &chat, "two, with a tool").await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
 
     // the crash's wake: /data goes back to the save, or is gone
     if lose_it_all {
@@ -1978,7 +1988,7 @@ async fn a_memory_lost_alone_is_told_the_chat() {
     let start = |cfg: &fragment_bridge::driver::Config| support::start_killable(cfg.clone(), support::script_remembering(&dir, PACE));
     let lose = |bridge: support::Running| async {
         bridge.kill().await;
-        fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
         support::lose_memory(&dir);
     };
 
@@ -2034,7 +2044,7 @@ async fn a_recap_that_did_not_read_is_told_at_the_next_turn() {
     let one = said_and_ended(&fake, &chat, "one").await;
     assert_eq!(marker(&dir, &chat).as_deref(), Some(one.as_str()), "handed: the marker names it");
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     support::lose_memory(&dir);
     let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
     following(&fake, 2).await;
@@ -2070,7 +2080,7 @@ async fn a_recap_its_runtime_never_took_is_told_again() {
     let refused = said_and_ended(&fake, &chat, "refuse this one").await;
     assert_eq!(marker(&dir, &chat).as_deref(), Some(refused.as_str()), "untaken, its memory current: it never reached it");
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     support::lose_memory(&dir);
     let bridge = start(&cfg);
     following(&fake, 2).await;
@@ -2101,7 +2111,7 @@ async fn a_marker_stays_when_the_journal_cannot_say() {
     following(&fake, 2).await;
     let one = said_and_ended(&fake, &chat, "one").await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     support::lose_memory(&dir);
     // more of another's records on `work` than a note reads back
     fake.with(|w| {
@@ -2175,7 +2185,7 @@ async fn a_chat_read_again_is_told_after_a_sleep() {
     let a1 = said_and_ended(&fake, &talk, "one in talk").await;
     let b1 = said_and_ended(&fake, &other, "one in other").await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     // a new computer: no state, no memory; it reads both chats again
     support::lose_state(&dir);
     let bridge = start(&cfg);
@@ -2221,7 +2231,7 @@ async fn a_turn_cut_by_a_crash_ends_once_whatever_state_wakes() {
         let ts = turn_of("juniper", &chat, seq(&slow));
         fake.until(WAIT, "the slow turn running", |w| w.drafts.iter().any(|d| d.2 == ts)).await;
         bridge.kill().await;
-        fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
         match wakes {
             "before" => support::restore_state(&dir, &before),
             "during" => {}
@@ -2282,7 +2292,7 @@ async fn the_turn_after_a_cut_one_is_told_what_was_cut() {
         let cut = turn_of("juniper", &chat, seq(&slow));
         fake.until(WAIT, "the cut turn's step, then a draft", |w| w.bodies(&chat, "work", "turn.step").iter().any(|s| s["turn"] == cut.as_str()) && w.drafts.iter().any(|d| d.2 == cut)).await;
         bridge.kill().await;
-        fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
         match wakes {
             "before" => support::restore_state(&dir, &before),
             "during" => {}
@@ -2344,7 +2354,7 @@ async fn a_late_messages_age_comes_before_what_was_cut() {
         let cut = turn_of("juniper", &chat, seq(&said));
         fake.until(WAIT, "the cut turn under way", |w| if continued { w.bodies(&chat, "work", "turn.step").iter().any(|s| s["turn"] == cut.as_str()) && w.drafts.iter().any(|d| d.2 == cut) } else { w.bodies(&chat, "work", "turn.prompt").iter().any(|p| p["turn"] == cut.as_str()) }).await;
         bridge.kill().await;
-        fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
         let bridge = support::start_killable(cfg, support::script_paced(pace));
         let told = if continued {
             records::continuation_id(&cut)
@@ -2390,7 +2400,7 @@ async fn an_end_a_crash_kept_from_the_platform_is_posted_by_the_next_life() {
     });
     fake.until(WAIT, "its reply refused twice: the run is over, its end owed", |w| chat_posts(w) >= before + 2).await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     fake.with(|w| {
         assert!(ends_of(w, &chat, &ts).is_empty(), "its end never reached the platform");
         w.fail_posts = 0;
@@ -2425,7 +2435,7 @@ async fn said_while_it_was_down_is_answered_once_after_a_rollback() {
     let saved = support::save_state(&dir);
     let t2 = said_and_ended(&fake, &chat, "two").await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
 
     // said while it was down; it wakes with the save from before turn two
     let three = fake.say(&chat, &person("paul"), json!({ "text": "three" }));
@@ -2471,7 +2481,7 @@ async fn a_chat_of_long_messages_is_told_its_newest() {
     let saved = support::save_state(&dir);
     said_and_ended(&fake, &chat, "two").await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     support::restore_state(&dir, &saved);
     let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
     let t3 = said_and_ended(&fake, &chat, "three").await;
@@ -2506,7 +2516,7 @@ async fn a_recap_is_told_when_names_answer_slowly() {
     let t2 = turn_of("juniper", &chat, seq(&said));
     fake.until(WAIT, "skyler's turn's end", |w| !ends_of(w, &chat, &t2).is_empty()).await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     support::lose_state(&dir);
     let posted = fake.with(|w| work_posts(w, &chat));
     let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
@@ -2771,7 +2781,7 @@ async fn a_message_during_a_hold_waits_for_the_next_life() {
     fake.with(|w| assert_eq!(work_posts(w, &chat), claims_before, "nor claims it"));
     // the sleep's destroy; the next container's /run is fresh, its /data the save
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     support::unhold(&dir);
     support::restore_state(&dir, &saved);
 
@@ -2898,7 +2908,7 @@ async fn a_late_answer_survives_a_deploy_and_runs_once() {
     fake.until(WAIT, "the original card", |w| !w.bodies(&chat, "work", "turn.prompt").is_empty()).await;
     let card = fake.with(|w| w.bodies(&chat, "work", "turn.prompt")[0].clone());
     bridge.kill().await;
-    fake.until(WAIT, "the original life ended", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "the original life ended", |w| w.follows() == 0).await;
     let response = json!({ "kind": "prompt_response", "agent": "npub1juniper", "turn": turn, "prompt": card["prompt"], "option": "once" });
     let answer = fake.say(&chat, &person("paul"), response.clone());
     let fresh = turn_of("juniper", &chat, seq(&answer));
@@ -2920,7 +2930,7 @@ async fn a_late_answer_survives_a_deploy_and_runs_once() {
         assert!(!note.contains("cut short"), "the card's turn is told once, as its note: {note}");
     });
     bridge.kill().await;
-    fake.until(WAIT, "the second life ended", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "the second life ended", |w| w.follows() == 0).await;
     fake.say(&chat, &person("paul"), response);
     let bridge = support::start_killable(cfg, support::script());
     following(&fake, 2).await;
@@ -2966,7 +2976,7 @@ async fn a_live_answer_runs_once_whatever_landed_before_a_crash() {
             fake.until(WAIT, "acted on once its closure landed", |w| approved(w) == 1).await;
         }
         bridge.kill().await;
-        fake.until(WAIT, "the first life ended", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "the first life ended", |w| w.follows() == 0).await;
         support::restore_state(&dir, &saved);
         fake.with(|w| w.fail_closures = false);
         let bridge = support::start_killable(cfg, support::script());
@@ -3002,7 +3012,7 @@ async fn a_late_card_with_unavailable_history_runs_nothing() {
         fake.until(WAIT, "the original card", |w| !w.bodies(&chat, "work", "turn.prompt").is_empty()).await;
         let card = fake.with(|w| w.bodies(&chat, "work", "turn.prompt")[0].clone());
         bridge.kill().await;
-        fake.until(WAIT, "the original life ended", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "the original life ended", |w| w.follows() == 0).await;
         fake.with(|w| {
             if failure == "budget" {
                 for _ in 0..1100 {
@@ -3029,7 +3039,7 @@ async fn a_late_card_with_unavailable_history_runs_nothing() {
             assert!(reads <= 10, "bounded work scan: {reads}");
         }
         bridge.kill().await;
-        fake.until(WAIT, "the second life ended", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "the second life ended", |w| w.follows() == 0).await;
         fake.say(&chat, &person("paul"), response);
         let bridge = support::start_killable(cfg, support::script());
         following(&fake, 2).await;
@@ -3160,7 +3170,7 @@ async fn a_room_turn_never_spares_the_chats_own_conversation_its_recap() {
     let owner = said_and_ended(&fake, &chat, "remember the private codeword zebra").await;
     assert_eq!(marker(&dir, &chat).as_deref(), Some(owner.as_str()));
     bridge.kill().await;
-    fake.until(WAIT, "the old sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "the old sockets closed", |w| w.follows() == 0).await;
     support::lose_memory(&dir);
     let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
     following(&fake, 2).await;

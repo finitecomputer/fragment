@@ -1,11 +1,13 @@
 //! A fake fragment API for the bridge's tests, in process: the routes the
 //! bridge calls (src/api.rs), with the platform's semantics where the bridge
 //! depends on them: channels with seq, idempotent posts by id (409 for
-//! another body), drafts fanned out on `__live`, `__live` paging from a
-//! cursor, wake subscriptions, members, `GET /api/computer`, the keepalive
-//! socket, blobs, and a fragment's files. Levers drop every socket (a
-//! deploy), take the API down, fail posts, fail reads of the computer and of
-//! an agent's list, and break a fragment's channels.
+//! another body), wake subscriptions and the notices they send (the
+//! cell's `outbox_record` rule), members, `GET /api/computer`, the
+//! keepalive and notices sockets, blobs, and a fragment's files. `__live`
+//! too (drafts fanned out on it, paging from a cursor), which a bridge
+//! before notices followed by: counted, so a test says none opens. Levers
+//! drop every socket (a deploy), take the API down, fail posts, fail reads
+//! of the computer and of an agent's list, and break a fragment's channels.
 //!
 //! A request acts as the agent its `x-fragment-agent` names (the intercept's
 //! job, faked): one not assigned to the computer is refused. Each agent has
@@ -16,7 +18,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -63,6 +65,10 @@ pub struct Frag {
     pub blobs: HashMap<String, (String, Bytes)>,
     pub files: BTreeMap<String, Bytes>,
     pub commits: Vec<Value>,
+    /// Read by anyone signed in, as a public chat is: a non-member's reads
+    /// answer, anything else it asks (a wake subscription among them) is
+    /// refused 403, and its listing names it not.
+    pub public: bool,
 }
 
 struct LiveSock {
@@ -83,6 +89,37 @@ pub struct World {
     /// Keepalive sockets open now, and each open (true) and close (false).
     pub keepalive_open: u32,
     pub keepalive_log: Vec<bool>,
+    /// Notices sockets open now (one at most: a new one closes the one
+    /// before, as the platform's does), and how many opened in all.
+    pub notices_open: u32,
+    pub notices_opens: u32,
+    /// While set, `GET /api/computer/notices` is not a route, as on a
+    /// platform before it (401: it names no agent).
+    pub refuse_notices: bool,
+    /// Each read of a page of records as the bridge catches a channel up
+    /// (`CATCHUP_PAGE_RECORDS`): the agent's identity, the fragment, the
+    /// channel; and where in it the notices socket open now opened.
+    pub reads: Vec<(String, String, String)>,
+    reads_at_open: usize,
+    /// Each notice sent: the agent's identity, the fragment, the channel,
+    /// the seq.
+    pub notices_sent: Vec<(String, String, String, u64)>,
+    /// The next this many catch-up reads of each fragment named here
+    /// answer 503.
+    pub fail_reads_of: BTreeMap<String, u32>,
+    /// Each listing of an agent's fragments (`GET /api/fragments`) is
+    /// answered this much later: a slow platform.
+    pub list_delay_ms: u64,
+    /// Each look at a fragment's channels (`GET …/channels`) is answered
+    /// this much later: a slow platform.
+    pub channels_delay_ms: u64,
+    /// Catch-up reads of each fragment named here wait until it is let go
+    /// (removed): a read under way while notices come.
+    pub hold_reads_of: BTreeSet<String>,
+    /// Catch-up reads waiting at `hold_reads_of` now.
+    pub reads_held: u32,
+    /// `__live` sockets asked for (a bridge before notices).
+    pub live_opens: u32,
     /// Every request, as `METHOD path`.
     pub calls: Vec<String>,
     /// Every request as an agent: `METHOD path`, its query, the agent it
@@ -191,6 +228,10 @@ pub struct World {
     /// Keepalives whose platform side a deploy cut (`cut_keepalives`):
     /// counted closed, their sockets left open and silent.
     keepalives_cut: Vec<(u64, mpsc::UnboundedSender<Message>)>,
+    notices: Vec<(u64, mpsc::UnboundedSender<Message>)>,
+    /// Notices sockets whose platform side a deploy cut (`cut_notices`):
+    /// told nothing, answering nothing.
+    notices_cut: Vec<(u64, mpsc::UnboundedSender<Message>)>,
     next_sock: u64,
     clock: i64,
 }
@@ -248,6 +289,18 @@ impl World {
         for s in self.live.iter().filter(|s| s.fragment == fragment && s.live.iter().any(|l| l == channel)) {
             let _ = s.tx.send(Message::text(frame.to_string()));
         }
+        // each wake subscription to it tells the computer, as the cell's
+        // `outbox_record` does, but a subscriber's own words: not those on
+        // its `tasks`, nor those its door relays
+        let relayed = record["body"].get("relayed").is_some();
+        let subs: Vec<String> = f.subscriptions.iter().filter(|s| s["channel"] == channel && s["wake"] == json!(true)).filter_map(|s| s["principal"].as_str()).filter(|p| *p != principal || channel == "tasks" || relayed).map(str::to_string).collect();
+        for agent in subs {
+            let notice = json!({ "type": "posted", "agent": agent, "fragment": fragment, "channel": channel, "seq": seq });
+            for (_, tx) in &self.notices {
+                let _ = tx.send(Message::text(notice.to_string()));
+            }
+            self.notices_sent.push((agent, fragment.to_string(), channel.to_string(), seq));
+        }
         record
     }
 
@@ -268,8 +321,24 @@ impl World {
             .collect()
     }
 
-    pub fn live_sockets(&self) -> usize {
-        self.live.len()
+    /// The channels the bridge follows now: those it read, each once at
+    /// least, since the notices socket open now opened (none while none is).
+    pub fn follows(&self) -> usize {
+        if self.notices_open == 0 {
+            return 0;
+        }
+        self.reads[self.reads_at_open..].iter().collect::<std::collections::BTreeSet<_>>().len()
+    }
+
+    /// `follows`, or an older bridge's `__live` sockets open now: an older
+    /// image's, which follows by them.
+    pub fn followed_either(&self) -> usize {
+        self.follows().max(self.live.len())
+    }
+
+    /// How many times the bridge read `fragment`'s `channel` to catch it up.
+    pub fn reads_of(&self, fragment: &str, channel: &str) -> usize {
+        self.reads.iter().filter(|(_, f, c)| f == fragment && c == channel).count()
     }
 }
 
@@ -497,7 +566,7 @@ impl Fake {
         self.with(|w| w.append_aged(fragment, "chat", principal, body, ago))
     }
 
-    /// Closes every live and keepalive socket, as a deploy does.
+    /// Closes every live, keepalive and notices socket, as a deploy does.
     pub fn drop_sockets(&self) {
         self.with(|w| {
             for s in w.live.drain(..) {
@@ -506,6 +575,20 @@ impl Fake {
             for (_, k) in w.keepalives.drain(..) {
                 let _ = k.send(Message::Close(None));
             }
+            for (_, n) in w.notices.drain(..) {
+                let _ = n.send(Message::Close(None));
+            }
+        });
+    }
+
+    /// Cuts the platform's side of the notices socket as a deploy does, with
+    /// no close reaching the bridge: it is told nothing from then on, and
+    /// answers nothing, not even a ping.
+    pub fn cut_notices(&self) {
+        self.with(|w| {
+            let cut = std::mem::take(&mut w.notices);
+            w.notices_open -= cut.len() as u32;
+            w.notices_cut.extend(cut);
         });
     }
 
@@ -596,11 +679,27 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                 Method::GET if path.ends_with("/__people") => w.people_delay_ms,
                 Method::GET if path.contains("/blobs/") => w.blob_get_delay_ms,
                 Method::GET if path.contains("/channels/") && query(&q, "limit") == [fragment_bridge::limits::RECAP_PAGE_RECORDS.to_string()] => w.recap_page_delay_ms,
+                Method::GET if path == "/api/fragments" => w.list_delay_ms,
+                Method::GET if path.ends_with("/channels") => w.channels_delay_ms,
                 _ => 0,
             }
     };
     if delay_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+    if method == Method::GET && path.contains("/channels/") && query(&q, "limit") == [fragment_bridge::limits::CATCHUP_PAGE_RECORDS.to_string()] {
+        let held = |w: &World| w.hold_reads_of.iter().any(|f| path.starts_with(&format!("/api/f/{f}/")));
+        let waits = {
+            let mut w = world.lock().expect("the world");
+            let waits = held(&w);
+            w.reads_held += u32::from(waits);
+            waits
+        };
+        // bounded by the test, which lets each held fragment go
+        while held(&world.lock().expect("the world")) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        world.lock().expect("the world").reads_held -= u32::from(waits);
     }
     let parts: Vec<String> = path.trim_start_matches('/').split('/').map(str::to_string).collect();
     let p: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -680,6 +779,55 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             });
             return response;
         }
+        (Method::GET, ["api", "computer", "notices"]) if !world.lock().unwrap().refuse_notices => {
+            let Some((response, socket)) = net::accept_ws(&mut req) else { return refuse(StatusCode::BAD_REQUEST, "a socket") };
+            let world = world.clone();
+            tokio::spawn(async move {
+                let Some(ws) = socket.await else { return };
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let id = {
+                    let mut w = world.lock().unwrap();
+                    w.next_sock += 1;
+                    let id = w.next_sock;
+                    // one at a time, as the platform's: the one before is closed
+                    for (_, before) in w.notices.drain(..) {
+                        let _ = before.send(Message::Close(None));
+                    }
+                    w.notices.push((id, tx));
+                    w.notices_open = 1;
+                    w.notices_opens += 1;
+                    w.reads_at_open = w.reads.len();
+                    id
+                };
+                let (mut sink, mut stream) = ws.split();
+                loop {
+                    tokio::select! {
+                        m = rx.recv() => match m {
+                            Some(m) => { let close = matches!(m, Message::Close(_)); let _ = sink.send(m).await; if close { break; } }
+                            None => break,
+                        },
+                        m = stream.next() => match m {
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                            // a ping is answered, as the Computer DO answers it; a cut one's is not
+                            Some(Ok(Message::Text(t))) => {
+                                let cut = world.lock().unwrap().notices_cut.iter().any(|(i, _)| *i == id);
+                                if !cut && serde_json::from_str::<Value>(&t).is_ok_and(|v| v["type"] == "ping") {
+                                    let _ = sink.send(Message::text(json!({ "type": "pong" }).to_string())).await;
+                                }
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+                let mut w = world.lock().unwrap();
+                w.notices_cut.retain(|(i, _)| *i != id);
+                if w.notices.iter().any(|(i, _)| *i == id) {
+                    w.notices.retain(|(i, _)| *i != id);
+                    w.notices_open = 0;
+                }
+            });
+            return response;
+        }
         (Method::GET, ["api", "computer", "keepalive"]) => {
             let Some((response, socket)) = net::accept_ws(&mut req) else { return refuse(StatusCode::BAD_REQUEST, "a socket") };
             let world = world.clone();
@@ -749,7 +897,10 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             return refuse(StatusCode::FORBIDDEN, "not a member");
         }
         return match p[2] {
-            "__live" => live(&mut req, world, fragment, me),
+            "__live" => {
+                world.lock().unwrap().live_opens += 1;
+                live(&mut req, world, fragment, me)
+            }
             "__people" => {
                 let w = world.lock().unwrap();
                 let mut profiles = serde_json::Map::new();
@@ -830,7 +981,7 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
         }
     }
     let Some(f) = w.fragments.get(&fragment) else { return refuse(StatusCode::NOT_FOUND, "no such fragment") };
-    let Some(role) = World::role_in(f, &me, acting_for.as_deref()) else { return refuse(StatusCode::FORBIDDEN, "not a member") };
+    let Some(role) = World::role_in(f, &me, acting_for.as_deref()).or_else(|| (f.public && method == Method::GET).then(|| "public".to_string())) else { return refuse(StatusCode::FORBIDDEN, "not a member") };
     match (method, &p[3..]) {
         // what a status says of it that the image reads: its title (an
         // agent's name: hermes-boot's Bot Mode identity)
@@ -895,6 +1046,10 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             let held: Vec<Value> = v["ids"].as_array().into_iter().flatten().filter(|id| id.as_str().is_some_and(|id| c.ids.contains_key(id))).cloned().collect();
             answer(StatusCode::OK, json!({ "held": held }))
         }
+        (Method::GET, ["channels", _]) if w.fail_reads_of.get(&fragment).is_some_and(|n| *n > 0) && query(&q, "limit") == [fragment_bridge::limits::CATCHUP_PAGE_RECORDS.to_string()] => {
+            *w.fail_reads_of.get_mut(&fragment).expect("counted") -= 1;
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "deploying")
+        }
         (Method::GET, ["channels", _]) if w.fail_history_reads > 0 && query(&q, "limit").first().is_some_and(|l| *l == "100") => {
             w.fail_history_reads -= 1;
             refuse(StatusCode::SERVICE_UNAVAILABLE, "deploying")
@@ -903,9 +1058,25 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             let Some(c) = f.channels.get(*channel) else { return refuse(StatusCode::NOT_FOUND, "no such channel") };
             let after: u64 = query(&q, "after").first().and_then(|a| a.parse().ok()).unwrap_or(0);
             let limit: usize = query(&q, "limit").first().and_then(|a| a.parse().ok()).unwrap_or(1000).min(1000);
-            let page: Vec<Value> = c.records.iter().filter(|r| r["seq"].as_u64().unwrap_or(0) > after).take(limit).cloned().collect();
+            // at most `limit` records, and past the first at most the
+            // platform's bytes of bodies (`CHANNEL_HTTP_PAGE_MAX_BYTES`)
+            let rest: Vec<&Value> = c.records.iter().filter(|r| r["seq"].as_u64().unwrap_or(0) > after).collect();
+            let (mut page, mut bytes) = (Vec::new(), 0);
+            for r in rest.iter().take(limit) {
+                let size = r["body"].to_string().len();
+                if !page.is_empty() && bytes + size > fragment_bridge::limits::CHANNEL_PAGE_MAX_BYTES {
+                    break;
+                }
+                bytes += size;
+                page.push((*r).clone());
+            }
+            let more = rest.len() > page.len();
+            if limit == fragment_bridge::limits::CATCHUP_PAGE_RECORDS as usize {
+                let read = (me.clone(), fragment.clone(), channel.to_string());
+                w.reads.push(read);
+            }
             let next = page.last().and_then(|r| r["seq"].as_u64()).unwrap_or(after);
-            answer(StatusCode::OK, json!({ "channel": channel, "records": page, "next": next }))
+            answer(StatusCode::OK, json!({ "channel": channel, "records": page, "next": next, "more": more }))
         }
         (Method::POST, ["channels", channel]) => {
             let channel = channel.to_string();
