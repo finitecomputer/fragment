@@ -8,9 +8,10 @@
 //! Goal: only the inviter's signed ask makes an invite, once; the invite
 //! makes the person's passkey on their device and shows their recovery
 //! codes once; the person signs in to the platform with that passkey
-//! alone; their passkey adds another on their next device; their device
-//! lost, a recovery code makes a new passkey on another, once; a door
-//! restarted keeps its accounts.
+//! alone; their passkey adds another on their next device, and gets them
+//! new recovery codes in place of the old; their device lost, a recovery
+//! code makes a new passkey on another, once, and the lost device's
+//! passkey signs no one in after it; a door restarted keeps its accounts.
 //! Method: Chrome, its WebAuthn virtual authenticator as the person's
 //! device (a platform authenticator that verifies its user), driving the
 //! door's own pages at `http://localhost:<port>` (a passkey's relying
@@ -27,7 +28,7 @@ use fragment_identity_door::{Client, Config, Door};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
-use crate::api::{url_enc, Api, Call, Reply};
+use crate::api::{url_enc, Api, Reply};
 use crate::browser::{Lease, Page};
 use crate::{Need, Suite, DOOR_CLIENT, DOOR_KEY};
 
@@ -55,24 +56,27 @@ fn door_on(port: u16, state: &Path, inviter: &Keys, callback: &str) -> Result<Do
 
 /// The inviter's ask (or another's) for `email`'s invite: its answer, and
 /// the request's header and body, to send again.
-fn ask(api: &Api, port: u16, by: &Keys, email: &str, nonce: &str) -> Result<(Reply, String, Vec<u8>)> {
+fn ask(port: u16, by: &Keys, email: &str, nonce: &str) -> Result<(Reply, String, Vec<u8>)> {
     // signed for the door's public URL; sent to its address
     let signed_for = format!("http://localhost:{port}/passkeys/invites");
     let body = serde_json::to_vec(&json!({ "email": email, "nonce": nonce }))?;
     let header = by.header("POST", &signed_for, &body, now_s());
-    let r = send_ask(api, port, Some(&header), &body)?;
+    let r = send_ask(port, Some(&header), &body)?;
     Ok((r, header, body))
 }
 
-fn send_ask(api: &Api, port: u16, header: Option<&str>, body: &[u8]) -> Result<Reply> {
-    api.call(Call {
-        method: "POST",
-        url: format!("http://127.0.0.1:{port}/passkeys/invites"),
-        body: Some(body.to_vec()),
-        content_type: Some("application/json"),
-        extra: header.map(|h| vec![("authorization", h.to_string())]).unwrap_or_default(),
-        ..Call::default()
-    })
+/// An ask sent to the door itself: the suite's `Api` sends every call to
+/// the node, whatever its URL names.
+fn send_ask(port: u16, header: Option<&str>, body: &[u8]) -> Result<Reply> {
+    let mut req = reqwest::blocking::Client::builder().timeout(WAIT).build()?.post(format!("http://127.0.0.1:{port}/passkeys/invites")).header("content-type", "application/json").body(body.to_vec());
+    if let Some(h) = header {
+        req = req.header("authorization", h);
+    }
+    let resp = req.send()?;
+    let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+    let bytes = resp.bytes()?.to_vec();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(Reply { status, body: serde_json::from_str(&text).unwrap_or(Value::Null), text, bytes, headers })
 }
 
 /// Waits for the door's page to answer (its script marks it ready).
@@ -135,6 +139,43 @@ fn add(b: &mut Lease, page: &Page, door: &str, email: &str, from: &str) -> Resul
     Ok((text, refused, to))
 }
 
+/// The person asks for new recovery codes at the door's passkey page,
+/// proven by the passkey on the browser's device: the codes shown, and
+/// what the page said.
+fn new_codes(b: &mut Lease, page: &Page, door: &str, email: &str) -> Result<(Vec<String>, String, bool)> {
+    b.navigate(page, &format!("{door}/passkeys"))?;
+    anyhow::ensure!(ready(b, page), "the door's passkey page is ready");
+    let fill = format!("(() => {{ const f = document.getElementById('newcodes'); f.email.value = {}; f.requestSubmit(); }})()", json!(email));
+    b.eval(page, &fill)?;
+    b.until(page, "document.getElementById('said').textContent !== ''", WAIT);
+    let codes = b.eval(page, "document.getElementById('codes').hidden ? '' : document.querySelector('#codes pre').textContent")?.as_str().unwrap_or("").lines().map(str::to_string).collect();
+    let (text, refused) = said(b, page);
+    Ok((codes, text, refused))
+}
+
+/// A thief with a copy of a lost device's passkey tries the platform's
+/// sign-in at the door. The door asks for the account's passkeys as they
+/// are now; the thief's script asks the device for any passkey of the
+/// door's instead (as a page of their own could) and hands its answer to
+/// the door: the door's answer (status, and its error).
+fn stolen_sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str) -> Result<(u64, String)> {
+    b.clear_cookies()?;
+    b.navigate(page, &format!("{}/auth/login?return=/x&login_hint={}", api.base, url_enc(email)))?;
+    let at_door = b.until(page, &format!("location.origin === '{door}' && document.querySelector('main')?.dataset.ready === '1'"), WAIT);
+    anyhow::ensure!(at_door, "the platform's sign-in reached the door's page: {:?}", b.eval(page, "location.href"));
+    let steal = format!(
+        "(async () => {{ const m = document.querySelector('main'); const post = (p, body) => fetch(m.dataset.base + p, {{ method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: JSON.stringify(body) }}); \
+const begun = await (await post('/passkeys/signin/begin', {{ state: m.dataset.state, email: {} }})).json(); \
+const options = PublicKeyCredential.parseRequestOptionsFromJSON({{ ...begun.options.publicKey, allowCredentials: [] }}); \
+const answer = await navigator.credentials.get({{ publicKey: options }}); \
+const r = await post('/passkeys/signin/finish', {{ flow: begun.flow, credential: answer.toJSON() }}); \
+return [r.status, (await r.json()).error || '']; }})()",
+        json!(email)
+    );
+    let v = b.eval(page, &steal)?;
+    Ok((v[0].as_u64().unwrap_or(0), v[1].as_str().unwrap_or("").to_string()))
+}
+
 pub(super) fn passkeys(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("passkeys", &[Need::Node, Need::Chrome]) {
         return Ok(());
@@ -161,11 +202,11 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     let ada = "ada@home.e2e.test";
 
     // only the inviter's signed ask makes an invite, and only once
-    let (asked, header, body) = ask(api, port, inviter, ada, "first")?;
+    let (asked, header, body) = ask(port, inviter, ada, "first")?;
     let invite = asked.body["invite"].as_str().unwrap_or("").to_string();
-    let again = send_ask(api, port, Some(&header), &body)?;
-    let (stranger, _, _) = ask(api, port, &Keys::generate(), "bo@home.e2e.test", "first")?;
-    let unsigned = send_ask(api, port, None, &serde_json::to_vec(&json!({ "email": "cy@home.e2e.test" }))?)?;
+    let again = send_ask(port, Some(&header), &body)?;
+    let (stranger, _, _) = ask(port, &Keys::generate(), "bo@home.e2e.test", "first")?;
+    let unsigned = send_ask(port, None, &serde_json::to_vec(&json!({ "email": "cy@home.e2e.test" }))?)?;
     s.ok(
         "the inviter's signed ask makes a new email's invite at the door; the same ask again, another key's, and an unsigned one make none (401)",
         asked.status == 200 && invite.starts_with(&format!("{door_url}/invite/")) && again.status == 401 && stranger.status == 401 && unsigned.status == 401,
@@ -208,7 +249,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
         me["kind"] == "person" && me["email"] == ada && !id.is_empty(),
         &me,
     );
-    let (has, _, _) = ask(api, port, inviter, ada, "second")?;
+    let (has, _, _) = ask(port, inviter, ada, "second")?;
     s.ok(
         "the inviter's ask for an email that has an account makes no invite: it points to the sign-in",
         has.status == 200 && has.body["invite"].is_null() && has.body["signIn"].as_str().is_some_and(|u| u.starts_with(&door_url)),
@@ -230,10 +271,21 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
         json!({ "said": added, "passkeys on the new device": on_tablet, "me": me }),
     );
 
-    // the device lost: a recovery code makes a new passkey, once
+    // their passkey gets them new recovery codes; the old ones stop
+    let (fresh, renewed, renew_refused) = new_codes(&mut b, &page, &door_url, ada)?;
+    let distinct = fresh.iter().collect::<std::collections::BTreeSet<_>>().len();
+    s.ok(
+        &format!("the person's passkey gets them {RECOVERY_CODES} new recovery codes, none of them the old"),
+        !renew_refused && renewed.contains("New recovery codes") && fresh.len() == RECOVERY_CODES && distinct == RECOVERY_CODES && !fresh.iter().any(|c| codes.contains(c)),
+        json!({ "said": renewed, "codes": fresh.len(), "distinct": distinct }),
+    );
+
+    // the device lost: a recovery code makes a new passkey, once, and the
+    // lost device's passkey goes with it
+    let stolen = b.passkeys_of(&page, &tablet)?;
     b.lose_authenticator(&page, &tablet)?;
     let laptop = b.authenticator(&page)?;
-    let code = codes.first().cloned().unwrap_or_default();
+    let code = fresh.first().cloned().unwrap_or_default();
     let (made, refused) = recover(&mut b, &page, &door_url, ada, &code)?;
     let on_laptop = b.passkeys_on(&page, &laptop)?;
     let back = sign_in(&mut b, &page, api, &door_url, ada)?;
@@ -248,10 +300,11 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     );
     let (spent, spent_refused) = recover(&mut b, &page, &door_url, ada, &code)?;
     let (made_up, made_up_refused) = recover(&mut b, &page, &door_url, ada, "0000-0000-0000-0000-0000")?;
+    let (old, old_refused) = recover(&mut b, &page, &door_url, ada, &codes[1])?;
     s.ok(
-        "a spent recovery code makes no passkey, nor does one never made",
-        spent_refused && made_up_refused && b.passkeys_on(&page, &laptop)? == 1,
-        json!({ "spent": spent, "made up": made_up }),
+        "a spent recovery code makes no passkey, nor does one never made, nor one the new codes replaced",
+        spent_refused && made_up_refused && old_refused && b.passkeys_on(&page, &laptop)? == 1,
+        json!({ "spent": spent, "made up": made_up, "replaced": old }),
     );
 
     // a door restarted keeps its accounts and their passkeys
@@ -263,6 +316,20 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
         None => Value::Null,
     };
     s.ok("a door restarted keeps its accounts: the person signs in again with their passkey", me["id"] == id.as_str(), &me);
+
+    // whoever found the lost device holds its passkey: it signs no one in
+    b.lose_authenticator(&page, &laptop)?;
+    let found = b.authenticator(&page)?;
+    for passkey in &stolen {
+        b.put_passkey(&page, &found, passkey)?;
+    }
+    let (status, error) = stolen_sign_in(&mut b, &page, api, &door_url, ada)?;
+    let session = b.cookies()?.into_iter().any(|c| c["name"] == "fragment_session" && c["value"].as_str().is_some_and(|v| !v.is_empty()));
+    s.ok(
+        "after the recovery, the lost device's passkey (a thief's copy, asked for directly) signs no one in: the door refuses it",
+        stolen.len() == 1 && status == 400 && error.contains("did not answer") && !session,
+        json!({ "status": status, "error": error, "passkeys stolen": stolen.len(), "session": session }),
+    );
     drop(door);
     Ok(())
 }
