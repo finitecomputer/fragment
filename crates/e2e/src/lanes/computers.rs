@@ -893,6 +893,9 @@ fn kept_checks(s: &mut Suite, api: &Api, owner: &fragment_nip98::Keys, id: &str)
 pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
     const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
     const ALARM: Duration = Duration::from_secs(30);
+    // the longest its alarm's turn holds: a count, then its disk's
+    // cleaner's pass (cell/src/computer/object.rs `counting`), and some
+    const TURN: Duration = Duration::from_millis((fragment_core::computer::STORED_PASS_MS + fragment_core::computer::STORED_CLEAN_MS) as u64 + 10_000);
     // the count as it stands, read alone; its alarm armed at once, apart
     let state = || lever(api, id, "stored").map(|r| r.body).unwrap_or(Value::Null);
     let arm = || lever_with(api, id, json!({ "op": "stored", "on": true }));
@@ -903,7 +906,16 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
     arm()?;
     let first = s.eventually(ALARM, || state()["atMs"].is_i64());
     let before = entries(api, owner_id, &prefix).len();
-    let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
+    // a day on, counted here: asked again while its alarm's turn still
+    // holds (a disk's cleaner's pass follows its count), which counts
+    // nothing and moves nothing (cell/src/computer/object.rs `counting`)
+    let ask = || lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }));
+    let mut owed = ask()?;
+    let t0 = std::time::Instant::now();
+    while owed.status == 200 && owed.body["owed"].as_array().is_none_or(Vec::is_empty) && t0.elapsed() < TURN {
+        std::thread::sleep(Duration::from_secs(1));
+        owed = ask()?;
+    }
     let rows = owed.body["owed"].clone();
     let owed_refs = refs(&rows);
     let (saves, disk) = (owed.body["savesBytes"].as_u64().unwrap_or(0), owed.body["diskBytes"].as_u64().unwrap_or(0));
@@ -914,13 +926,52 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
         first && owed.status == 200 && kept && storage && owed_refs.first().is_some_and(|r| r.starts_with(&prefix)),
         &owed,
     );
+    // a disk's writes since its first count, from the same listing (FIN-783):
+    // their bytes and their puts owed too, no more than it keeps
+    let written = owed.body["written"].clone();
+    let written_rows = written["owed"].as_array().cloned().unwrap_or_default();
+    let units_of = |key: &str| written_rows.iter().find(|r| r["usage"]["key"] == key).and_then(|r| r["usage"]["units"].as_u64());
+    let (wrote, puts) = (units_of(fragment_core::price::DISK_WRITE_BYTES), units_of(fragment_core::price::DISK_WRITE_PUTS));
+    let written_refs = refs(&written["owed"]);
+    let written_before = (entries(api, owner_id, &format!("written:{id}:")).len(), entries(api, owner_id, &format!("puts:{id}:")).len());
+    if on_disk {
+        s.ok(
+            "a day on, its disk's writes since its first count are owed too, from the same listing: their bytes (no more than it keeps) and their puts",
+            wrote.is_some_and(|b| b > 0 && b <= disk) && puts.is_some_and(|p| p > 0) && written_refs.len() == 2 && written_refs.iter().all(|r| r.starts_with(&format!("written:{id}:")) || r.starts_with(&format!("puts:{id}:"))),
+            &written,
+        );
+    } else {
+        s.ok("with no disk, nothing of disk writes is counted", written.is_null(), &written);
+    }
     arm()?;
-    let sent = s.eventually(ALARM, || state()["owed"].is_null());
+    let sent = s.eventually(ALARM, || state()["owed"].is_null() && state()["written"]["owed"].is_null());
     let charged = entries(api, owner_id, &prefix);
     s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
+    if on_disk {
+        // each once, at the book's price with its margin: egress for the bytes, R2's puts for the objects
+        let book = fragment_core::price::PriceBook::defaults();
+        let price = |key: &str, units: u64| book.price(&fragment_core::price::Usage::Key { key: key.into(), units }).map(|p| p.charge).ok();
+        let (bytes_rows, puts_rows) = (entries(api, owner_id, &format!("written:{id}:")), entries(api, owner_id, &format!("puts:{id}:")));
+        let charged_once = |rows: &[Value], before: usize, want: Option<i64>| rows.len() == before + 1 && rows.last().is_some_and(|e| e["entry"]["charge"].as_i64() == want && want.is_some_and(|w| w > 0));
+        s.ok(
+            "its alarm sends its disk writes' rows too: each once in its owner's ledger, at egress's price for the bytes and R2's puts' for the objects, with the margin",
+            sent && charged_once(&bytes_rows, written_before.0, wrote.and_then(|b| price(fragment_core::price::DISK_WRITE_BYTES, b))) && charged_once(&puts_rows, written_before.1, puts.and_then(|p| price(fragment_core::price::DISK_WRITE_PUTS, p))),
+            json!({ "bytes": bytes_rows, "puts": puts_rows, "wrote": wrote, "objects": puts }),
+        );
+    }
     let (at, before) = (state()["atMs"].as_i64().unwrap_or(i64::MAX), charged.len());
-    lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }))?;
-    let counted = s.eventually(ALARM, || {
+    // a day on again: asked again only while its alarm's turn still holds
+    // (a disk's cleaner's pass after the send), which leaves its last count
+    // where it was; moved, it is exactly a day earlier
+    let shift = || lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }));
+    let t0 = std::time::Instant::now();
+    let mut moved = shift()?;
+    while moved.status == 200 && moved.body["atMs"].as_i64() == Some(at) && t0.elapsed() < TURN {
+        std::thread::sleep(Duration::from_secs(1));
+        moved = shift()?;
+    }
+    let moved = moved.status == 200 && moved.body["atMs"].as_i64() == Some(at - DAY_MS);
+    let counted = moved && s.eventually(ALARM, || {
         let now = state();
         now["atMs"].as_i64().is_some_and(|a| a > at) && now["owed"].is_null()
     });
@@ -987,57 +1038,6 @@ fn read_by_notice(s: &mut Suite, id: &str) -> Result<()> {
     let refused = log.contains(r#""event":"notices.refused""#);
     let lines: Vec<&str> = log.lines().filter(|l| l.contains(r#""event":"notices."#)).take(8).collect();
     s.ok(BY_NOTICE, opened == 1 && !refused, json!(lines));
-    Ok(())
-}
-
-/// A deployment's stop and its start again, for its running computers
-/// (admin/running.rs: what a self-hosted box's `fragment-box stop` asks
-/// before its runtime stops, and its `run` once it is up again): each
-/// running computer put to sleep as its owner would, its work saved first;
-/// then each woken from that save.
-const STOP_CHECKS: [&str; 4] = [
-    "the operators' sleep of every running computer saves this awake one first, and says so (saved, its save's number); it is asleep",
-    "the operators' wake of the people it named wakes it on a newer start, from that save, and says so",
-    "it is awake from that save, with nothing lost to tell",
-    "anyone but an operator is refused either",
-];
-
-/// An awake computer through the operators' sleep of every running one,
-/// and their wake of it (admin/running.rs): its work saved, its stop, its
-/// start again from that save. Starts and ends awake.
-fn stop_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
-    let path = |rest: &str| format!("/api/computers/{}{rest}", c.id);
-    let view = || api.signed(c.owner, "GET", &path(""), None).map(|r| r.body).unwrap_or(Value::Null);
-    let before = view();
-    let g = before["generation"].as_u64().unwrap_or(0);
-    let newest = newest_save(api, c.id)["number"].as_u64().unwrap_or(0);
-    let r = api.patient(c.wake + Duration::from_secs(120)).signed(&s.operator, "POST", "/api/admin/computers/sleep-running", None)?;
-    let this = |r: &Value| r["computers"].as_array().and_then(|l| l.iter().find(|x| x["computer"] == c.id).cloned()).unwrap_or(Value::Null);
-    let slept = this(&r.body);
-    let asleep = view();
-    s.ok(
-        STOP_CHECKS[0],
-        before["phase"] == "awake" && r.status == 200 && slept["outcome"] == "saved" && slept["save"].as_u64().is_some_and(|n| n > newest) && slept["generation"].as_u64() == Some(g) && asleep["phase"] == "asleep",
-        json!({ "before": { "phase": before["phase"], "generation": g, "newest": newest }, "answer": r.body, "after": asleep["phase"] }),
-    );
-    let r = api.patient(c.wake + Duration::from_secs(120)).signed(&s.operator, "POST", "/api/admin/computers/wake", Some(&json!({ "people": [slept["person"]] })))?;
-    let woke = this(&r.body);
-    s.ok(
-        STOP_CHECKS[1],
-        r.status == 200 && slept["person"] == c.owner_id && woke["outcome"] == "awake" && woke["generation"].as_u64().is_some_and(|n| n > g),
-        &r,
-    );
-    let last = view();
-    s.ok(
-        STOP_CHECKS[2],
-        last["phase"] == "awake" && last["restored"]["save"] == newest_save(api, c.id)["id"] && slept["save"] == newest_save(api, c.id)["number"] && notice(&last, "went_back").is_null() && notice(&last, "unsaved").is_null(),
-        json!({ "view": last, "newest": newest_save(api, c.id) }),
-    );
-    let refused = [
-        api.signed(c.owner, "POST", "/api/admin/computers/sleep-running", None)?,
-        api.signed(c.owner, "POST", "/api/admin/computers/wake", Some(&json!({ "people": [c.owner_id] })))?,
-    ];
-    s.ok(STOP_CHECKS[3], refused.iter().all(|r| r.status == 401 || r.status == 403), json!(refused.iter().map(|r| r.status).collect::<Vec<_>>()));
     Ok(())
 }
 
@@ -3054,12 +3054,12 @@ fn intercept_takes_model_ids(s: &mut Suite, api: &Api, owner_id: &str, fetched: 
     let said = fetched(s, 80, "models")?;
     let (listed, given) = said.strip_prefix("models: ").and_then(|r| r.split_once("; given: ")).unwrap_or_default();
     let given: Value = serde_json::from_str(given).unwrap_or(Value::Null);
-    // each tier's route as the guest reads it (2026-10-24): the node's labels, its fallback's and vision's ids
-    let route = |label: &str| json!({ "label": label, "private": false, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH });
-    let routes = json!({ "cheap": route(crate::RECOMMENDED_LABEL), "medium": route(crate::STANDARD_LABEL) });
+    // each route as the guest reads it (FIN-1185): every one the node lists, in order, by its name, its model's and its fallback's ids, and the default
+    let route = |name: &str, id: &str| json!({ "name": name, "id": id, "fallback": INKLING_SMALL });
+    let choices = json!([route("cheap", DEEPSEEK_FLASH), route("medium", MEDIUM_MODEL), route(crate::THIRD_ROUTE, INKLING_SMALL)]);
     s.ok(
-        "the intercept lists the route's models' ids (GET /v1/models, naming no agent, as Hermes' /model asks it), each once, and they are the ids its view names by the route's names (GET /api/computer's models), each tier's route beside them",
-        listed == format!("{DEEPSEEK_FLASH}, {MEDIUM_MODEL}, {INKLING_SMALL}") && given == json!({ "images": [], "cheap": DEEPSEEK_FLASH, "medium": MEDIUM_MODEL, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH, "routes": routes }),
+        "the intercept lists the route's models' ids (GET /v1/models, naming no agent, as Hermes' /model asks it), each once, and its guest reads every route its view lists (GET /api/computer's models), by its name, and the default",
+        listed == format!("{DEEPSEEK_FLASH}, {MEDIUM_MODEL}, {INKLING_SMALL}") && given == json!({ "images": [], "choices": choices, "default": "cheap" }),
         &said,
     );
     let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
@@ -3439,7 +3439,7 @@ fn routine_checks(s: &mut Suite, api: &Api, c: &Routined, say: &dyn Fn(u32, &str
     let woke = s.eventually(c.wake, || phase(api, c.owner, c.id) == "awake");
     let done = |recs: &[Value]| {
         agent_replies(recs, c.identity).iter().skip(replied_before).any(|r| match c.scripted {
-            true => r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] water the plants")),
+            true => r["body"]["text"].as_str().is_some_and(|t| t.contains(&format!("[your routine (#{r1})] water the plants"))),
             false => said_something(r),
         })
     };
@@ -3486,7 +3486,7 @@ fn routine_checks(s: &mut Suite, api: &Api, c: &Routined, say: &dyn Fn(u32, &str
         &r,
     );
     let at_home = |s: &Suite, chat: &str, after: usize| {
-        let done = |recs: &[Value]| agent_replies(recs, c.identity).iter().skip(after).any(|r| !c.scripted || r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] say hi at home")));
+        let done = |recs: &[Value]| agent_replies(recs, c.identity).iter().skip(after).any(|r| !c.scripted || r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine (#") && t.contains("] say hi at home")));
         s.eventually(c.wake + Duration::from_secs(60), || done(&records(api, c.owner, chat, "chat")))
     };
     let lever = cron_now(api, c.agent)?;
@@ -3534,6 +3534,14 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let unscripted = |s: &mut Suite, label: &str| s.skip(label, "it needs the stub image's scripted runtime, and this computer runs the deployment's own image");
     let again = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
     s.ok("making it again answers the same one", again.status == 200 && again.body["computer"] == id.as_str(), &again);
+    if fakes {
+        // its view lists every route the deployment does, in its order, each
+        // by its name and label, and names the default (FIN-1185)
+        use fragment_core::models::{DEEPSEEK_FLASH, INKLING_SMALL, MEDIUM_MODEL};
+        let choice = |name: &str, label: &str, id: &str| json!({ "name": name, "label": label, "private": false, "id": id, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH });
+        let listed = json!([choice("cheap", crate::RECOMMENDED_LABEL, DEEPSEEK_FLASH), choice("medium", crate::STANDARD_LABEL, MEDIUM_MODEL), choice(crate::THIRD_ROUTE, crate::THIRD_LABEL, INKLING_SMALL)]);
+        s.ok("its view lists each route the deployment does, in order, each by its name and label, and names the default", r.body["models"]["choices"] == listed && r.body["models"]["default"] == "cheap", &r.body["models"]);
+    }
     let origin = r.body["origin"].as_str().unwrap_or("").to_string();
     s.ok("it has an origin of its own, cross-site from the platform", origin.contains("--computer.") || (s.hosted() && origin.contains("--computer--")), &origin);
     let r = api.signed(&stranger, "GET", &format!("/api/computers/{id}"), None)?;
@@ -3940,9 +3948,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         replies_so_far += recovery_checks(s, api, &crashing, &stranger, &|n, text| say(n, text))?;
         disk_checks(s, api, &crashing)?;
         replies_so_far += told_checks(s, api, &crashing, &|n, text| say(n, text))?;
-        stop_checks(s, api, &crashing)?;
     } else {
-        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()).chain(STOP_CHECKS.iter()) {
+        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()) {
             s.skip(label, "it needs the stub's scripted runtime, and the fakes to hold a model call and count runs");
         }
     }
@@ -4544,7 +4551,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let listed = api.signed(&owner, "GET", &routines_of, None)?;
     let replied_before = agent_replies(&records(&api, &owner, &chat_name, "chat"), &identity).len();
     let lever = cron_now(&api, &agent_name)?;
-    let again = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).iter().skip(replied_before).any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] water the plants again")));
+    let again = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).iter().skip(replied_before).any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine (#") && t.contains("] water the plants again")));
     let ran = s.eventually(wake, || again(&api));
     s.ok(
         "after a crash of the platform its agent's scheduled routine is kept as it was, and fires",

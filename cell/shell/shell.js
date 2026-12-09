@@ -2404,7 +2404,7 @@ function applyNotices(told, ticket) {
 async function refreshNotices() {
   if (!state.me) return;
   const ticket = ++reads.noticesAsked;
-  const told = await shellRead("/api/notices?field=1&inbox=1");
+  const told = await shellRead("/api/notices?field=1");
   // Background refreshes (poll, focus, wake, inbox-open) keep the last known
   // notices on transient errors or 503 deploys rather than raising the top
   // error band or discarding an older load() that succeeds afterwards.
@@ -2769,7 +2769,7 @@ async function load(changed = false) {
   const mine = ++reads.asked;
   const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1&inbox=1")]);
+  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1")]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;

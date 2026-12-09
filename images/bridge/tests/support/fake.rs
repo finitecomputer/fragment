@@ -124,6 +124,8 @@ pub struct World {
     /// Catch-up reads of each fragment named here wait until it is let go
     /// (removed): a read under way while notices come.
     pub hold_reads_of: BTreeSet<String>,
+    /// Catch-up reads waiting at `hold_reads_of` now.
+    pub reads_held: u32,
     /// `__live` sockets asked for (a bridge before notices).
     pub live_opens: u32,
     /// Every request, as `METHOD path`.
@@ -723,10 +725,18 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
     }
     if method == Method::GET && path.contains("/channels/") && query(&q, "limit") == [fragment_bridge::limits::CATCHUP_PAGE_RECORDS.to_string()] {
+        let held = |w: &World| w.hold_reads_of.iter().any(|f| path.starts_with(&format!("/api/f/{f}/")));
+        let waits = {
+            let mut w = world.lock().expect("the world");
+            let waits = held(&w);
+            w.reads_held += u32::from(waits);
+            waits
+        };
         // bounded by the test, which lets each held fragment go
-        while world.lock().expect("the world").hold_reads_of.iter().any(|f| path.starts_with(&format!("/api/f/{f}/"))) {
+        while held(&world.lock().expect("the world")) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        world.lock().expect("the world").reads_held -= u32::from(waits);
     }
     let parts: Vec<String> = path.trim_start_matches('/').split('/').map(str::to_string).collect();
     let p: Vec<&str> = parts.iter().map(String::as_str).collect();
