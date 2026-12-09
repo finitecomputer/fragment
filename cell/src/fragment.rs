@@ -492,9 +492,14 @@ pub(crate) enum MetaKey {
     /// Test fleets: a shorter time an ask holds its agent unclaimed here
     /// (asks.rs `ask_unclaimed_ms`, the `unclaimed` lever).
     TestUnclaimedMs,
-    /// The computer this agent fragment runs on (runs_on.rs).
-    Computer,
-    /// The agent identity its own key holds, once it ran on a computer.
+    /// Where this agent fragment's agent runs (`fragment_core::host`):
+    /// one of its owner's computers, or the platform (runs_on.rs).
+    Host,
+    /// The bytes the platform keeps for its agent while that is its host
+    /// (its runtime object's storage), as its last answer said: counted
+    /// with this fragment's own (meter.rs `sample_storage`).
+    HostBytes,
+    /// The agent identity its own key holds, once it ran on a host.
     AgentIdentity,
     /// What this agent may use of its owner's (`fragment_core::grants`):
     /// set by its owner in person, through their computer (runs_on.rs), or
@@ -635,7 +640,8 @@ impl MetaKey {
             MetaKey::TestLiveHeld => "test_live_held",
             MetaKey::TestRefuseTurns => "test_refuse_turns",
             MetaKey::TestUnclaimedMs => "test_unclaimed_ms",
-            MetaKey::Computer => "computer",
+            MetaKey::Host => "host",
+            MetaKey::HostBytes => "host_bytes",
             MetaKey::AgentIdentity => "agent_identity",
             MetaKey::Grants => "grants",
             MetaKey::Door => "door",

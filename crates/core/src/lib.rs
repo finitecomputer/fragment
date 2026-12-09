@@ -40,6 +40,8 @@ pub mod answer_headers;
 pub mod frames;
 pub mod gather;
 pub mod grants;
+pub mod heard;
+pub mod host;
 pub mod held_connections;
 pub mod glance;
 pub mod glob;

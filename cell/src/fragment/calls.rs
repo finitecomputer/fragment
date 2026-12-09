@@ -292,14 +292,17 @@ impl Call for AgentJoined {
     type Answer = JoinedAnswer;
 }
 
-/// A record for agent `identity`, this agent fragment's, posted at `at`
-/// (ms), from the outbox of a fragment it follows (deliveries.rs `wake`):
-/// the computer it runs on is woken (runs_on.rs `agent_wake`). Answers
-/// whether one was: none for an agent that runs on none. 404 for an agent
-/// that is not this fragment's (made again since).
+/// Record `seq` of `channel` in `fragment`, for agent `identity`, this
+/// agent fragment's, posted at `at` (ms), from the outbox of a fragment it
+/// follows (deliveries.rs `wake`): handed to its host (runs_on.rs
+/// `agent_wake`). Answers whether one took it: none for an agent with no
+/// host. 404 for an agent that is not this fragment's (made again since).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AgentWake {
     pub identity: String,
+    pub fragment: String,
+    pub channel: String,
+    pub seq: i64,
     pub at: Option<i64>,
 }
 

@@ -343,7 +343,7 @@ impl FragmentCell {
         match &w.to {
             Waking::Agent(agent) => {
                 let Some((identity, _)) = self.sub_of(w.sub, incarnation)? else { return Ok(false) };
-                let asked = AgentWake { identity, at: w.at };
+                let asked = AgentWake { identity, fragment: fragment.to_string(), channel: w.channel.clone(), seq: w.seq, at: w.at };
                 match agent == fragment {
                     true => self.agent_wake(asked).await,
                     false => crate::fragment::call(&self.env, agent, &asked).await,

@@ -4756,7 +4756,7 @@ impl ComputerCell {
                 full(self)?;
                 // the agent fragment takes the computer first (its owner must
                 // be the computer's), and its key becomes the agent's identity
-                let took = crate::fragment::ask(&self.env, fragment, "computer/assign", &json!({ "computer": self.must(MetaKey::Id)?, "owner": who })).await?;
+                let took = crate::fragment::ask(&self.env, fragment, "computer/assign", &json!({ "host": self.must(MetaKey::Id)?, "owner": who })).await?;
                 let identity = took["identity"].as_str().ok_or_else(|| CellError::host("the agent fragment named no identity"))?;
                 full(self)?;
                 // what it may use is its fragment's (a new agent's every
@@ -4779,7 +4779,7 @@ impl ComputerCell {
                 self.hand_over(fragment).await?;
                 // an agent fragment gone (deleted: its own delete unassigns it,
                 // ended.rs) has nothing to say: its computer runs it no more
-                match crate::fragment::ask(&self.env, fragment, "computer/unassign", &json!({ "computer": self.must(MetaKey::Id)?, "owner": who })).await {
+                match crate::fragment::ask(&self.env, fragment, "computer/unassign", &json!({ "host": self.must(MetaKey::Id)?, "owner": who })).await {
                     Err(e) if e.code != ErrorCode::NotFound => return Err(e),
                     _ => {}
                 }

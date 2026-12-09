@@ -123,7 +123,7 @@ pub mod test_sqlite {
     impl TestSql {
         pub fn in_memory() -> Result<Self> {
             let conn = Connection::open_in_memory()?;
-            conn.execute_batch(crate::SCHEMA_SQL)?;
+            conn.execute_batch(include_str!("../../core/migrations/finiteagent/0001_baseline.sql"))?;
             Ok(Self {
                 conn: Mutex::new(conn),
             })

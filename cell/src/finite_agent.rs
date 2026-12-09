@@ -1,0 +1,161 @@
+//! The platform host (docs/cloudflare-v1.md, decision 15: "The platform
+//! has one runtime of its own, as it has one model route. Images bring the
+//! others."). An agent whose host is the platform (`fragment_core::host`)
+//! runs in its **runtime object**: a `FiniteAgent` Durable Object of its
+//! own for each agent life, named by its identity, called only by its
+//! agent fragment (runs_on.rs), as a search index is called only by its
+//! fragment. Its code is a Wasm module of its own in the cell's Worker
+//! (`--features finite_agent`; lib.rs, "One Worker, several Wasm
+//! modules"), so an isolate that hosts no agent never loads it. Here are
+//! its calls, the egress its requests go through, and the operators' route
+//! that puts an agent on it.
+//!
+//! - **A record for its agent** (`Wake`, from its agent fragment, which a
+//!   wake subscription's record reaches: deliveries.rs) is written as a
+//!   turn keyed by its cause, so a record delivered twice is one turn. It
+//!   is answered at once and run from the object's own alarm, never inside
+//!   another object's request.
+//! - **Its requests** go through the cell's egress in-process
+//!   (`PlatformEgress`, entry.mjs's `FiniteAgent`), as a computer's
+//!   guest's do: signed by its agent fragment, which signs for the
+//!   platform only while that is its host. Its model calls go through the
+//!   agent's model route, metered there.
+//! - **What it keeps** is derived: its turns and a memory index over what
+//!   its agent has read. Its agent's leaving (unassigned, deleted, or its
+//!   person wiped) deletes all of it (`Forget`).
+//! - **Who puts an agent on it**: an operator, of their own agent, while
+//!   the deployment's switch is on (`FRAGMENT_PLATFORM_AGENTS`), by
+//!   `PUT /api/platform/agents/{fragment}`; `DELETE` takes it off.
+
+use fragment_core::host;
+use fragment_proto::{valid_fragment_name, ErrorCode, IdentityKind};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use worker::*;
+
+use crate::config::Config;
+use crate::error::{CellError, CellResult};
+use crate::routed::{Call, Signed};
+
+#[cfg(feature = "finite_agent")]
+mod object;
+#[cfg(feature = "finite_agent")]
+pub use object::FiniteAgentCell;
+
+/// The channel a platform-hosted agent follows in a place, and answers in.
+pub(crate) const CHAT: &str = "chat";
+
+/// Record `seq` of `channel` in `fragment`, for agent `identity` (the
+/// object's own), whose agent fragment is `agent` and whose owner is
+/// `owner`: a turn to run, unless it is one already.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Wake {
+    pub agent: String,
+    pub identity: String,
+    pub owner: String,
+    pub fragment: String,
+    pub channel: String,
+    pub seq: i64,
+}
+
+impl Call for Wake {
+    const PATH: &'static str = "/finite/wake";
+    type Answer = Heard;
+}
+
+/// A wake's answer: the bytes the object keeps (its SQLite), which its agent
+/// fragment counts with its own storage (meter.rs `sample_storage`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Heard {
+    pub bytes: u64,
+}
+
+/// Its agent left the platform, or ended: all it kept goes.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Forget {}
+
+impl Call for Forget {
+    const PATH: &'static str = "/finite/forget";
+    type Answer = bool;
+}
+
+/// A runtime object's calls are its `/finite/…` routes.
+const fn finite_call<C: Call>() {
+    const { assert!(crate::routed::routed_under(C::PATH, "/finite/"), "a FiniteAgent's calls are its /finite/… routes") };
+}
+
+/// Asks the runtime object of agent `identity` `call`.
+pub(crate) fn call<'a, C: Call>(env: &'a Env, identity: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
+where
+    C::Answer: serde::de::DeserializeOwned + 'a,
+{
+    finite_call::<C>();
+    crate::routed::call(env, "FINITE_AGENT", identity, call)
+}
+
+/// `call`, its answer unread.
+pub(crate) fn tell<'a, C: Call>(env: &'a Env, identity: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<()>> + 'a {
+    use futures_util::FutureExt;
+    finite_call::<C>();
+    crate::routed::call_bytes(env, "FINITE_AGENT", identity, call).map(|answered| answered.map(drop))
+}
+
+/// A runtime object's request as its agent (entry.mjs's `FiniteAgent`):
+/// `api`, the platform's API or a fragment's routes, and `model`, the model
+/// route, each as a computer's guest's is (computer/egress.rs `as_agent`),
+/// from the platform. A class with a static method, as `ComputerEgress` is.
+// exported by the cell's build alone (lib.rs, "One Worker, several Wasm modules")
+#[cfg_attr(feature = "cell", wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
+pub struct PlatformEgress;
+
+#[cfg_attr(feature = "cell", wasm_bindgen)]
+impl PlatformEgress {
+    pub async fn handle(request: worker_sys::web_sys::Request, env: Env, ctx: worker_sys::Context, route: String) -> worker_sys::web_sys::Response {
+        let (req, ctx) = (Request::from(request), Context::new(ctx));
+        let answered = match route.as_str() {
+            "api" => crate::computer::egress::as_agent(req, &env, &ctx, host::PLATFORM, false).await,
+            "model" => crate::computer::egress::egress_model(req, &env, &ctx, host::PLATFORM).await,
+            r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
+        };
+        // a refusal keeps its words for the runtime that asked, as a
+        // computer's guest's does
+        let resp = answered.or_else(|e| e.unmarked_response().map_err(CellError::from)).unwrap_or_else(|_| Response::error("egress failed", 500).expect("a plain response"));
+        resp.into()
+    }
+}
+
+/// `PUT|DELETE /api/platform/agents/{fragment}` (the router resolved the
+/// signer `who`): its agent put on the platform, or taken off it, by its
+/// owner, who is one of the deployment's operators, while the deployment
+/// runs agents there. A deployment that does not is 404, as if the route
+/// were none.
+pub(crate) async fn route(env: &Env, who: &Signed, method: Method, rest: &[&str]) -> CellResult<Response> {
+    let cfg = Config::from_env(env);
+    let fragment = match rest {
+        ["agents", fragment] if cfg.platform_agents => *fragment,
+        _ => return Err(CellError::new(ErrorCode::NotFound, "no such route")),
+    };
+    if who.identity.kind != IdentityKind::Person || !fragment_core::permit::operator(cfg.operators()?, Some(&who.identity.id), who.key.as_deref()) {
+        return Err(CellError::new(ErrorCode::Forbidden, "only the deployment's operators run an agent on the platform"));
+    }
+    if !valid_fragment_name(fragment) {
+        return Err(CellError::invalid("name an agent fragment (<label>--<suffix>)"));
+    }
+    // its owner's alone, as their computer's routes are (runs_on.rs `assign`)
+    let asked = json!({ "host": host::PLATFORM, "owner": who.identity.id });
+    match method {
+        Method::Put => {
+            let took = crate::fragment::ask(env, fragment, "computer/assign", &asked).await?;
+            let identity = took["identity"].as_str().ok_or_else(|| CellError::host("the agent fragment named no identity"))?;
+            // it comes in where its person is (decision 64), as an agent
+            // their computer takes does
+            crate::members::agent_made(env, &who.identity.id, identity).await;
+            crate::fragment::json_response(&json!({ "agent": fragment, "host": host::PLATFORM, "identity": fragment_core::npub::display(identity) }))
+        }
+        Method::Delete => {
+            crate::fragment::ask(env, fragment, "computer/unassign", &asked).await?;
+            crate::fragment::json_response(&json!({ "agent": fragment, "host": null }))
+        }
+        _ => Err(CellError::new(ErrorCode::MethodNotAllowed, "PUT puts an agent on the platform; DELETE takes it off")),
+    }
+}
