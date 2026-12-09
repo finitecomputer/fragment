@@ -280,12 +280,19 @@ impl FragmentCell {
         // was decided, and a wake starts a computer its owner pays for
         // (FIN-656); a check that fails is tried again
         let (woken, error) = match self.sub_may_read(w.sub, incarnation).await {
-            Ok(true) => match crate::computer::tell(&self.env, &w.computer, &crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at }).await {
-                Ok(_) => (Woken::Up, None),
-                // one that won't wake, or whose owner cannot pay, is not worth retrying
-                Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => (Woken::Refused(e.message), Some(e.code)),
-                Err(e) => (Woken::Later(e.message), Some(e.code)),
-            },
+            Ok(true) => {
+                // which chat has news, for whom: its subscriber, in the turn
+                // `sub_may_read` decided in (its guest reads it as that agent)
+                let notice = self.sub_of(w.sub, incarnation).ok().flatten().map(|(principal, _)| {
+                    json!({ "type": "posted", "agent": fragment_core::npub::display(&principal), "fragment": fragment, "channel": w.channel, "seq": w.seq }).to_string()
+                });
+                match crate::computer::tell(&self.env, &w.computer, &crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at, notice }).await {
+                    Ok(_) => (Woken::Up, None),
+                    // one that won't wake, or whose owner cannot pay, is not worth retrying
+                    Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => (Woken::Refused(e.message), Some(e.code)),
+                    Err(e) => (Woken::Later(e.message), Some(e.code)),
+                }
+            }
             Ok(false) => (Woken::Withheld, None),
             Err(e) => (Woken::Later(e.message), Some(e.code)),
         };
