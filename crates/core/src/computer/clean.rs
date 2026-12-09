@@ -1,7 +1,7 @@
 //! The cleaner's plan (docs/computers.md, "A disk"; FIN-783): which of a
 //! sleeping disk's objects no head it may open from needs, so the platform
 //! deletes them (finitecomputer/fpac docs/design.md, "The cleaner", at the
-//! v0.1.1 our images pin). Planned from the heads its Computer DO stores,
+//! v0.1.3 our images pin). Planned from the heads its Computer DO stores,
 //! never from a guest's word: a guest that could delete could destroy its
 //! own past, and one that lied could have the platform delete what a kept
 //! checkpoint needs. Pure: the cleaner Worker (cell/src/cleaner.rs) lists,
