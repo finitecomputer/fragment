@@ -681,6 +681,23 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `hermes_tool_workers_start_clean`'s first assertion then fails, saying
   so.
 
+## Hermes' steps are timed by their names
+
+- **Shortcut:** Hermes logs nothing of how long its gateway's start and
+  a turn's steps take, which is most of a wake's wait (FIN-1203). The
+  image's `start_timing.py` (installed at preload) wraps a few of its
+  functions by name, private ones among them (`GatewayRunner`'s start
+  steps, `RelayAdapter.connect`, `AIAgent.__init__`,
+  `_build_system_prompt`), and writes one `hermes.step` line per call,
+  for each step's first three calls in a start.
+- **Risk:** an upstream rename leaves a step untimed; the start says so
+  once (`hermes.timing_missing`), and `a_cold_wake_by_its_steps` fails on
+  it. The wrappers only time: each calls the function it wraps with what
+  it was given.
+- **Delete when:** Hermes logs its own start and turn steps on stderr, or
+  FIN-1203's gateway-start and first-turn wins are settled and nothing
+  reads these lines.
+
 ## Hermes keeps its providers' variable names from its terminal
 
 - **Shortcut:** Hermes withholds its providers' key names
