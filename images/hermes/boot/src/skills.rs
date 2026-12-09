@@ -150,12 +150,14 @@ pub const EXTERNAL_DIRS: [&str; 2] = [MANAGED_DIR, PLATFORM_VIEW];
 const COMPUTER_PAGE: &str = include_str!("computer.md");
 /// The platform skill's description, which Hermes lists in every turn's
 /// prompt (its skills index): what makes an agent load it.
-const PLATFORM_DESCRIPTION: &str = "You are an agent on a Fragment computer: what that is, and the `fragment` CLI in your terminal, which acts as you. Load it before you list, read, make, change, deploy or share your owner's fragments (apps, sites, brains, chats), when asked what you can do here, to ask another of your owner's agents (`fragment ask`), for anything later or recurring (`fragment schedule`), to search past conversations and brains (`fragment search`), and for your owner's connections (Google: GOOGLE_OAUTH_ACCESS_TOKEN) or your desktop.";
+const PLATFORM_DESCRIPTION: &str = "You are an agent on a Fragment computer: what that is, and the `fragment` CLI in your terminal, which acts as you. Load it before you list, read, make, change, deploy or share your owner's fragments (apps, sites, brains, chats), when asked what you can do here, to ask another of your owner's agents (`fragment ask`), for anything later or recurring (`fragment schedule`), to search past conversations and brains (`fragment search`), when you save memory, and for your owner's connections (Google: GOOGLE_OAUTH_ACCESS_TOKEN) or your desktop.";
 /// The platform skill is a page or two, not a manual. 20 KiB since
 /// 2026-10-22: the computer's page's "Files your owner sends you" took it
 /// past 16 KiB, which it had all but reached. 21 KiB since 2026-11-18:
 /// what a sleep ends took it past 20 KiB, which it had reached exactly.
-pub const PLATFORM_MAX_BYTES: usize = 21 * 1024;
+/// 22 KiB since 2026-12-03: "Your memory" (FIN-1046) took it past 21 KiB,
+/// which it had all but reached.
+pub const PLATFORM_MAX_BYTES: usize = 22 * 1024;
 
 /// The platform skill: `cli_skill` (what `fragment skill` prints, a skill
 /// named `fragment`) with the computer's page before its body, and the
@@ -1090,6 +1092,23 @@ mod tests {
             assert!(COMPUTER_PAGE.contains(said), "computer.md says {said}");
         }
         assert!(PLATFORM_DESCRIPTION.contains("to search past conversations and brains (`fragment search`)"));
+    }
+
+    /// Goal (FIN-1046): always-loaded memory stays small and verifiable, with
+    /// each entry carrying a date and source pointer while durable facts go to
+    /// a brain instead.
+    #[test]
+    fn an_agent_is_told_how_to_keep_memory_grounded() {
+        let page = COMPUTER_PAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in [
+            "Keep `MEMORY.md` and `USER.md` for short, frequently needed preferences and corrections",
+            "durable knowledge belongs in a brain instead",
+            "Prefix each entry with the date and where it came from",
+            "replace or remove it when newer feedback contradicts it",
+        ] {
+            assert!(page.contains(said), "computer.md says {said}");
+        }
+        assert!(PLATFORM_DESCRIPTION.contains("when you save memory"), "description triggers skill when saving memory");
     }
 
     /// Goal (P5 of the plan to sandbox per agent): an agent plans
