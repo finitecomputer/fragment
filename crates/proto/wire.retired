@@ -4,3 +4,4 @@
 # the client floor that makes it safe>`. Append only: master's lines stay
 # as they are.
 retire 2026-11-21 value Reason key_paused # the hourly key pause is gone (FIN-616): no server sends it any more, and a client that knows it only never sees it
+retire 2026-12-08 field notices.list.query.inbox optional string # every client is sent quiet notices, which a client keeps out of a banner itself; an older shell that still sends inbox=1 is answered the same list, and iOS, which never sent it, has not shipped

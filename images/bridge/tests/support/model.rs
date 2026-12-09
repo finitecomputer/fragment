@@ -85,20 +85,26 @@ use tokio::sync::watch;
 use fragment_bridge::net::{self, Body};
 
 /// The route's models' ids the image reads in its view (`GET
-/// /api/computer`'s `models`), as Finite's deployment names them: its tiers
-/// on OpenRouter's GLM-5.3 Flash, its fallback and vision on Workers AI's.
+/// /api/computer`'s `models`), as Finite's deployment names them: its two
+/// routes on OpenRouter's GLM-5.3 Flash, a fallback on Workers AI's.
 pub const CHEAP_ID: &str = "z-ai/glm-5.3-flash";
 pub const FALLBACK_ID: &str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
-/// The cheap tier's route's own fallback (2026-10-24): what its agent's
-/// stall falls back to, by its id.
+/// The cheap route's own fallback (2026-10-24): what its agent's stall
+/// falls back to, by its id.
 pub const ROUTE_FALLBACK_ID: &str = "deepseek-v4-1-flash";
 
-/// The view's `models`, by the route's names, and each tier's route: the
-/// cheap tier's falling back to a model of its own (`ROUTE_FALLBACK_ID`),
-/// the medium tier's to the deployment's.
+/// The view's `models` as the cell lists them (FIN-1185): `cheap`, the
+/// default, falling back to a model of its own (`ROUTE_FALLBACK_ID`), and
+/// `medium`, on the same model, falling back to `FALLBACK_ID`; and beside
+/// them the two fixed routes an older image reads, which this image does
+/// not.
 pub fn ids() -> Value {
-    let route = |fallback: &str| json!({ "private": false, "fallback": fallback, "vision": FALLBACK_ID });
-    json!({ "cheap": CHEAP_ID, "medium": CHEAP_ID, "fallback": FALLBACK_ID, "vision": FALLBACK_ID, "routes": { "cheap": route(ROUTE_FALLBACK_ID), "medium": route(FALLBACK_ID) } })
+    let route = |name: &str, fallback: &str| json!({ "name": name, "private": false, "id": CHEAP_ID, "fallback": fallback, "vision": FALLBACK_ID });
+    let older = |fallback: &str| json!({ "private": false, "fallback": fallback, "vision": FALLBACK_ID });
+    json!({
+        "default": "cheap", "choices": [route("cheap", ROUTE_FALLBACK_ID), route("medium", FALLBACK_ID)],
+        "cheap": CHEAP_ID, "medium": CHEAP_ID, "fallback": FALLBACK_ID, "vision": FALLBACK_ID, "routes": { "cheap": older(ROUTE_FALLBACK_ID), "medium": older(FALLBACK_ID) },
+    })
 }
 
 #[derive(Default, Debug, Clone)]
