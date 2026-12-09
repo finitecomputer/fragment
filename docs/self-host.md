@@ -188,8 +188,10 @@ during a start.
   docs/technical-debt-ledger.md). A box keeps them
   (`CELLD_KEEP_CONTAINERS=1`, crates/box `KEEP_VAR`): each agent's
   computer object takes its own back at the next start, and celld reaps
-  one no object claims within 45 minutes; `fragment-box run` removes only
-  an image build its node left (`Engine::remove_orphan_builder`).
+  one no object claims within 45 minutes. `fragment-box run` removes
+  nothing on the engine: a box builds no image, so its node never starts
+  celld's image builder, and celld reaps one a killed celld left when its
+  next build session takes its turn (the fork's krun_build.rs).
 - **Skips on celld,** each a gap of celld's:
   - a turn's keepalive across a deploy: the e2e's reload of `celld dev`
     restarts its node, which reaps its VMs. A deploy to a running celld
