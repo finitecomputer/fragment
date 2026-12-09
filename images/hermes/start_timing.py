@@ -130,17 +130,49 @@ RUNNER_STEPS = [
 ]
 
 
+# Before the runner is made, and between it and its start
+# (gateway/run_bootstrap.py, `_start_gateway_runtime` and
+# `_start_gateway_run_runner`), in the order they run: each by the module the
+# bootstrap reads it from as it runs (an import inside the function, or its
+# own module's global).
+BOOT_STEPS = [
+    ("run", "load_gateway_config_for_runner", "config"),
+    ("bootstrap", "_start_gateway_early_environment_probe", "environment_probe"),
+    ("run", "_host_attach_or_none", "host_attach"),
+    ("bootstrap", "_start_gateway_reserve_profiles", "reserve_profiles"),
+    ("bootstrap", "_start_gateway_claim_pid_file", "pid_file"),
+    ("bootstrap", "_start_gateway_configure_logging", "logging"),
+    ("startup", "recover_left_core_at_gateway_start", "recover_left_core"),
+    ("runtime", "pin_launch_store", "pin_store"),
+    ("runtime", "initialize_gateway_runtime", "runtime"),
+    ("bootstrap", "_start_gateway_start_control_socket", "control_socket"),
+    ("runtime", "start_gateway_runtime_api", "runtime_api"),
+    ("run", "_discover_gateway_mcp_tools", "mcp_tools"),
+]
+
+
 def install():
     """The start's steps, timed from here; the turn's from the warm-up's
     imports (`_warm`)."""
     import gateway.run as run
+    import gateway.run_bootstrap as bootstrap
+    import gateway.run_runtime as runtime
+    import gateway.run_startup as startup
     from agent import turn_api_request
     from gateway.relay import adapter as relay
+    from gateway.relay import inbound_admission
 
     missing = []
+    modules = {"run": run, "bootstrap": bootstrap, "runtime": runtime, "startup": startup}
+    for module, name, step in BOOT_STEPS:
+        _wrap(modules[module], name, step, missing)
     for name, step in RUNNER_STEPS:
         _wrap(run.GatewayRunner, name, step, missing)
     _wrap(relay.RelayAdapter, "connect", "relay_connect", missing)
+    # a message from its Relay: taken, then admitted (a durable row), then
+    # handed to the runner's `_handle_message`
+    _wrap(relay.RelayAdapter, "_on_inbound", "inbound", missing)
+    _wrap(inbound_admission, "admit_relay_delivery", "admission", missing)
     _wrap(run, "_resolve_gateway_model_context", "model_context", missing)
     # the request a turn's model call sends, assembled: the call's start
     _wrap(turn_api_request, "_fire_pre_api_request_hook", "api_request", missing)
@@ -163,17 +195,24 @@ def _warm(fn):
     def warm(*args, **kwargs):
         if not done:
             done.append(True)
-            began = time.monotonic()
-            import model_tools
-            import run_agent
-            say("hermes.step", step="turn_imports", ms=int((time.monotonic() - began) * 1000), n=1)
-            missing = []
-            _wrap(run_agent.AIAgent, "__init__", "agent", missing)
-            _wrap(run_agent.AIAgent, "_build_system_prompt", "system_prompt", missing)
-            _wrap(run_agent.AIAgent, "run_conversation", "conversation", missing)
-            _wrap(model_tools, "get_tool_definitions", "tool_definitions", missing)
-            if missing:
-                say("hermes.timing_missing", steps=missing)
+            # timing only: one that fails leaves Hermes' warm-up to run as
+            # it would (Codex on FIN-1203)
+            try:
+                began = time.monotonic()
+                # in the warm-up's own order: `run_agent` loads the profile's
+                # environment, which `model_tools`' discovery may read
+                import run_agent
+                import model_tools
+                say("hermes.step", step="turn_imports", ms=int((time.monotonic() - began) * 1000), n=1)
+                missing = []
+                _wrap(run_agent.AIAgent, "__init__", "agent", missing)
+                _wrap(run_agent.AIAgent, "_build_system_prompt", "system_prompt", missing)
+                _wrap(run_agent.AIAgent, "run_conversation", "conversation", missing)
+                _wrap(model_tools, "get_tool_definitions", "tool_definitions", missing)
+                if missing:
+                    say("hermes.timing_missing", steps=missing)
+            except Exception:
+                say("hermes.timing_failed")
         return fn(*args, **kwargs)
 
     return _timed("warm_up_sync", warm)

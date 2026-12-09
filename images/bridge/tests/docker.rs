@@ -890,7 +890,7 @@ fn at_event(events: &[serde_json::Value], name: &str, agent: Option<&str>) -> Op
 /// The steps of Hermes' start and first turn each wake in
 /// `a_cold_wake_by_its_steps` times (FIN-1203): from the gateway made to
 /// its first model call.
-const HERMES_STEPS: &[&str] = &["runner", "start", "relay_connect", "warm_up", "finish_startup_restore", "handle_message", "agent", "api_request"];
+const HERMES_STEPS: &[&str] = &["config", "runtime", "mcp_tools", "runner", "start", "relay_connect", "warm_up", "finish_startup_restore", "inbound", "handle_message", "agent", "api_request"];
 
 /// Each call's hop to the platform in `a_cold_wake_by_its_steps`: a guess
 /// (the hop from a container to the cell is not measured), so the boot's
