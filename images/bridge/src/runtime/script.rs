@@ -64,8 +64,9 @@
 //!   save holds it; a container snapshot may): a computer whose restored
 //!   `/data` takes its disk, whose move onto a disk waits for room
 //!   (FIN-1204). It replaces the one before, so more MiB than are free
-//!   takes nothing back. Refused on a disk bigger than a container's own
-//!   (this host's, under Docker). The reply: `crowded <bytes free>`, or
+//!   takes nothing back; it never leaves less than 256 MiB free. Refused
+//!   on a disk bigger than a container's own (this host's, under Docker).
+//!   The reply: `crowded <bytes free>`, or
 //!   `crowd refused: <why>`;
 //! - `write <path> <text>`: the text in the file `<path>` under the data
 //!   root (`/data`), and `read <path>`: that file's text, or `none` (what a
@@ -332,13 +333,15 @@ const CROWD: &str = "/var/tmp/fragment-crowd";
 /// The biggest disk `crowd` takes: a container's own is 20 GB at most
 /// (Containers' most); a bigger one is its host's, never crowded.
 const CROWD_DISK_MAX: u64 = 32_000_000_000;
+/// The least `crowd` leaves free (MiB): never a full disk (Codex on FIN-1204).
+const CROWD_LEFT_MIN_MIB: u64 = 256;
 
 /// `crowd <MiB>`: the disk holding `at` left with at most that many MiB
 /// free by the file `at`, allocated (`fallocate`, at once, no byte
 /// written), replacing any made before; refused on a disk past `disk_max`.
 async fn crowd(at: &std::path::Path, rest: &str, disk_max: u64) -> String {
-    let Some(mib) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).filter(|n| *n <= 1 << 20) else {
-        return "say `crowd <MiB>`".into();
+    let Some(mib) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).filter(|n| (CROWD_LEFT_MIN_MIB..=1 << 20).contains(n)) else {
+        return format!("say `crowd <MiB>`, {CROWD_LEFT_MIN_MIB} at least");
     };
     let at = at.to_path_buf();
     let crowded = tokio::task::spawn_blocking(move || -> Result<u64, String> {
@@ -1511,9 +1514,11 @@ mod tests {
         // crowd: never on a disk bigger than a container's own (this one's,
         // here); where it may, its file takes what is free past the MiB said
         let at = root.join("crowd");
-        assert!(crowd(&at, "1", 1).await.starts_with("crowd refused: a disk of"), "a host's disk is never crowded");
+        assert!(crowd(&at, "512", 1).await.starts_with("crowd refused: a disk of"), "a host's disk is never crowded");
         assert!(!at.exists());
-        assert_eq!(crowd(&at, "many", u64::MAX).await, "say `crowd <MiB>`");
+        assert!(crowd(&at, "many", u64::MAX).await.starts_with("say `crowd <MiB>`"));
+        assert!(crowd(&at, "0", u64::MAX).await.starts_with("say `crowd <MiB>`"), "never a full disk");
+        assert!(!at.exists());
         let free = crowd(&at, &(1 << 20).to_string(), u64::MAX).await;
         assert!(free.starts_with("crowded ") && !at.exists(), "a disk with less free than that: nothing taken ({free})");
         let _ = std::fs::remove_dir_all(&root);
