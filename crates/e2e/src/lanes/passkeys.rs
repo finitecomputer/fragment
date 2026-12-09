@@ -153,12 +153,13 @@ fn new_codes(b: &mut Lease, page: &Page, door: &str, email: &str) -> Result<(Vec
     Ok((codes, text, refused))
 }
 
-/// A thief with a copy of a lost device's passkey tries the platform's
-/// sign-in at the door. The door asks for the account's passkeys as they
-/// are now; the thief's script asks the device for any passkey of the
-/// door's instead (as a page of their own could) and hands its answer to
-/// the door: the door's answer (status, and its error).
-fn stolen_sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str) -> Result<(u64, String)> {
+/// A thief with a copy of a lost device's passkey (`stolen`, its
+/// credential id in base64) tries the platform's sign-in at the door. The
+/// door asks for the account's passkeys as they are now; the thief's
+/// script asks the device for the stolen one instead (as a page of their
+/// own could) and hands its answer to the door: the door's answer (status,
+/// and its error).
+fn stolen_sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str, stolen: &str) -> Result<(u64, String)> {
     b.clear_cookies()?;
     b.navigate(page, &format!("{}/auth/login?return=/x&login_hint={}", api.base, url_enc(email)))?;
     let at_door = b.until(page, &format!("location.origin === '{door}' && document.querySelector('main')?.dataset.ready === '1'"), WAIT);
@@ -166,11 +167,13 @@ fn stolen_sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str
     let steal = format!(
         "(async () => {{ const m = document.querySelector('main'); const post = (p, body) => fetch(m.dataset.base + p, {{ method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: JSON.stringify(body) }}); \
 const begun = await (await post('/passkeys/signin/begin', {{ state: m.dataset.state, email: {} }})).json(); \
-const options = PublicKeyCredential.parseRequestOptionsFromJSON({{ ...begun.options.publicKey, allowCredentials: [] }}); \
+const id = {}.replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, ''); \
+const options = PublicKeyCredential.parseRequestOptionsFromJSON({{ ...begun.options.publicKey, allowCredentials: [{{ type: 'public-key', id }}] }}); \
 const answer = await navigator.credentials.get({{ publicKey: options }}); \
 const r = await post('/passkeys/signin/finish', {{ flow: begun.flow, credential: answer.toJSON() }}); \
 return [r.status, (await r.json()).error || '']; }})()",
-        json!(email)
+        json!(email),
+        json!(stolen)
     );
     let v = b.eval(page, &steal)?;
     Ok((v[0].as_u64().unwrap_or(0), v[1].as_str().unwrap_or("").to_string()))
@@ -323,7 +326,8 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     for passkey in &stolen {
         b.put_passkey(&page, &found, passkey)?;
     }
-    let (status, error) = stolen_sign_in(&mut b, &page, api, &door_url, ada)?;
+    let stolen_id = stolen.first().and_then(|p| p["credentialId"].as_str()).unwrap_or("").to_string();
+    let (status, error) = stolen_sign_in(&mut b, &page, api, &door_url, ada, &stolen_id)?;
     let session = b.cookies()?.into_iter().any(|c| c["name"] == "fragment_session" && c["value"].as_str().is_some_and(|v| !v.is_empty()));
     s.ok(
         "after the recovery, the lost device's passkey (a thief's copy, asked for directly) signs no one in: the door refuses it",
