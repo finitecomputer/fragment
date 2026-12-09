@@ -86,6 +86,7 @@ the ledger queue under a batch id of its own until the ledger has them.
 | An operator key's call the provider answered (under 500) | `key` | `key:<computer>:` | the agent's owner |
 | A computer's awake time | `awake` | `awake:<computer>:` | its owner |
 | What a computer keeps in the bucket (its saves, its disk) | `storage` | `stored:<computer>:` | its owner |
+| What a computer's disk writes to the bucket (its bytes, its puts) | `key` (`disk-writes/byte`, `disk-writes/put`) | `written:<computer>:`, `puts:<computer>:` | its owner |
 | A job's AI step | `tokens`, `neurons` | `step:<step's key>` | the fragment's owner |
 | A fragment's requests, dynamic workers and storage | `requests`, `dynamic_workers`, `storage` | `req:`, `dw:`, `store:` | the fragment's owner |
 | A preview card's shot, stale or failed too | `browser` | `card:` | the fragment's owner |
@@ -138,6 +139,33 @@ next looks at it. A release before it counts nothing; once one that
 counts runs again, its next count charges the hours since the last, the
 release before's included (the bytes were kept then too). Records let go
 of and not deleted yet are the platform's, not counted.
+
+**A computer's disk writes** (FIN-783; Paul, 2026-12-01: "meter GB
+written too", at what the writes cost us with the margin). The same daily
+count lists its disk's objects by life (`e<epoch>/…`: written once, each
+life's fenced to it by its epoch), and charges what its lives put there
+since its last count: their bytes at Containers' egress ($0.025 a GB),
+since every byte its guest ships leaves its container, and their number
+at R2's Class A operations ($4.50 a million), one for each object put;
+with the margin, a GB in 128 objects is $0.038364
+(`price::DEFAULT_DISK_WRITES`, with their sources). They are two keys,
+`disk-writes/byte` and `disk-writes/put`, every book's whatever its
+operator keys (`price::platform_keys`), not a usage kind of their own: a
+release before them refuses the rows as unpriced, charging nothing, where
+a kind it did not know would be a row it could not read. No bill shows
+them grouped, so they read as those two lines. What was charged is kept
+as the newest life counted and how much of it
+(`fragment_core::computer::written::Written`, its own meta row); a count
+charges the lives after it and the rest of that one (a life still
+writing, or one its sleep left part shipped), as one row a key under
+where the count started, kept owed and sent as the storage rows are, so
+each byte is charged once. Its first count charges nothing: nothing
+written before a release that counts it, and nothing the platform writes
+by itself: a move's copy (FIN-851) lands before its computer is on a
+disk and so before its first count, and a disk's compaction writes as a
+life its DO marks the platform's as it mints it (`Written::platform`:
+open at the most there could be, so none of it is ever charged). A life the cleaner has deleted from
+is never a credit.
 
 Not metered: a person's own keys (decisions 37 and 60: their provider
 bills them); a computer's time kept for its failed saves, and a disk's
