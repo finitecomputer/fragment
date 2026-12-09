@@ -1513,7 +1513,8 @@ fn end_previous_life(agents: &[Agent], home: &Path) {
     let out = Command::new("/command/s6-setuidgid").args(["hermes", "/opt/hermes/.venv/bin/python", "-c", hermes::CLEAR_LEASES]).args(&dbs).output();
     match out {
         Ok(o) if o.status.success() => ev!("boot.leases_cleared", { "dbs": dbs.len(), "ms": t.elapsed().as_millis() as u64 }),
-        Ok(o) => ev!("boot.leases_failed", { "status": o.status.code(), "error": String::from_utf8_lossy(&o.stderr).chars().take(300).collect::<String>() }),
+        // its traceback's end, the error: a pool's frames come first (Codex on FIN-1203)
+        Ok(o) => ev!("boot.leases_failed", { "status": o.status.code(), "error": String::from_utf8_lossy(&o.stderr).lines().rev().take(4).collect::<Vec<_>>().join(" | ").chars().take(600).collect::<String>() }),
         Err(e) => ev!("boot.leases_failed", { "error": e.to_string() }),
     }
     // after the leases: a write Hermes guards with them
