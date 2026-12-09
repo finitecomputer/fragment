@@ -5184,14 +5184,16 @@ impl ComputerCell {
     }
 
     /// `frame` sent on each notices socket of the running start: whether
-    /// one was open to take it.
+    /// one was open to take it. None while none runs: asleep, a socket of
+    /// its ended start may not have closed yet, and takes what it never
+    /// hears (Codex on FIN-1203).
     fn to_guest(&self, frame: &str) -> bool {
         let open = self.state.get_websockets_with_tag("notices");
         if open.is_empty() {
             return false;
         }
-        let Ok(life) = self.lifecycle() else { return false };
-        let tag = format!("n{}", life.generation());
+        let Some(running) = self.lifecycle().ok().and_then(|life| life.running()) else { return false };
+        let tag = format!("n{running}");
         let mut sent = false;
         for ws in open.iter().filter(|ws| self.state.get_tags(ws).contains(&tag)) {
             sent |= ws.send_with_str(frame).is_ok();
