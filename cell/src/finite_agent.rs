@@ -31,6 +31,8 @@ use fragment_core::host;
 use fragment_proto::{valid_fragment_name, ErrorCode, IdentityKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+#[cfg(feature = "cell")]
+use worker::wasm_bindgen::prelude::wasm_bindgen;
 use worker::*;
 
 use crate::config::Config;
@@ -46,13 +48,15 @@ pub use object::FiniteAgentCell;
 pub(crate) const CHAT: &str = "chat";
 
 /// Record `seq` of `channel` in `fragment`, for agent `identity` (the
-/// object's own), whose agent fragment is `agent` and whose owner is
-/// `owner`: a turn to run, unless it is one already.
+/// object's own), whose agent fragment is `agent`, whose owner is `owner`
+/// and whose name (its face's title, else none) is `name`: a turn to run,
+/// unless it is one already.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Wake {
     pub agent: String,
     pub identity: String,
     pub owner: String,
+    pub name: String,
     pub fragment: String,
     pub channel: String,
     pub seq: i64,
@@ -156,6 +160,6 @@ pub(crate) async fn route(env: &Env, who: &Signed, method: Method, rest: &[&str]
             crate::fragment::ask(env, fragment, "computer/unassign", &asked).await?;
             crate::fragment::json_response(&json!({ "agent": fragment, "host": null }))
         }
-        _ => Err(CellError::new(ErrorCode::MethodNotAllowed, "PUT puts an agent on the platform; DELETE takes it off")),
+        _ => Err(CellError::invalid("PUT puts an agent on the platform; DELETE takes it off")),
     }
 }

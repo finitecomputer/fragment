@@ -178,7 +178,6 @@ impl ComputerEgress {
 /// token names the code.storage the guest can reach: its egress's, on a
 /// local fleet (`egress_codestorage`).
 async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, epoch: Option<u64>, model_call: bool) -> CellResult<Response> {
-    let cfg = Config::from_env(env);
     let url = req.url()?;
     let path = url.path().to_string();
     match path.as_str() {

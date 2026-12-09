@@ -1,0 +1,615 @@
+//! An agent's runtime object on the platform (finite_agent.rs): its turns,
+//! each a record its agent fragment woke it for, run one at a time from
+//! its alarm on the platform's own engine (crates/finite-agent), and its
+//! memory. Its requests go through the cell's egress as its agent, its
+//! model calls through the deployment's default route; it keeps nothing
+//! but what it derived, and its agent's leaving deletes it all.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use finite_agent::memory::{clip_utf8, AccessScope, ExtractiveCompactor, HybridConfig, MemoryEngine};
+use finite_agent::provider::{ProviderDialect, ProviderErrorReexport, SseLineStream, StreamTransport, StreamingOpenAiProvider, ThinkingEffort};
+use finite_agent::sql::{validate_readonly_sql, Row, Sql, Val};
+use finite_agent::turn::{run_turn, DraftSink, TurnConfig, TurnInput};
+use finite_agent::{anyhow, async_trait, CancellationToken};
+use fragment_core::heard::{self, Me, Member, Message};
+use fragment_core::npub;
+use fragment_proto::ErrorCode;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use worker::wasm_bindgen::{JsCast, JsValue};
+use worker::*;
+
+use super::{Forget, Heard, Wake, CHAT};
+use crate::config::Release;
+use crate::error::{CellError, CellResult};
+use crate::js;
+use crate::routed::Call;
+
+/// The turns one alarm runs, one after another, before the next alarm.
+const TURNS_PER_ALARM: usize = 4;
+/// How long a done turn is kept: a record delivered again within it is
+/// still the one turn.
+const DONE_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
+/// The most turns that wait at once; a wake past them is refused.
+const WAITING_MAX: i64 = 64;
+/// The least time between two drafts of a reply (a chat takes at most 10
+/// a second).
+const DRAFT_EVERY_MS: i64 = 250;
+/// A reply's most bytes (docs/chat-records.md, "An agent's reply").
+const REPLY_MAX_BYTES: usize = 56 * 1024;
+/// A turn's end's error, at most (docs/chat-records.md, `turn.end`).
+const ERROR_MAX_CHARS: usize = 300;
+/// The most of its agent's SOUL.md a turn is told.
+const SOUL_MAX_BYTES: usize = 16 * 1024;
+/// The memory summaries one alarm makes, extractive (no model calls).
+const COMPACT_STEPS: usize = 8;
+/// How soon the alarm comes again while memory has summaries to make.
+const COMPACT_AGAIN_MS: i64 = 2_000;
+/// A turn's end's error when the life that claimed it ended first.
+const LOST: &str = "lost when the platform restarted";
+/// What a turn's model is called: the deployment's default route, which a
+/// call naming no model takes (models.rs `named`).
+const DEFAULT_ROUTE: &str = "default";
+
+/// Its SQLite, as the engine reads and writes it.
+struct DoSql {
+    sql: SqlStorage,
+    raw: JsValue,
+}
+
+fn to_sql(v: &Val) -> SqlStorageValue {
+    match v {
+        Val::Null => SqlStorageValue::Null,
+        Val::Int(i) => SqlStorageValue::Integer(*i),
+        Val::Real(r) => SqlStorageValue::Float(*r),
+        Val::Text(s) => SqlStorageValue::String(s.clone()),
+    }
+}
+
+fn from_sql(v: SqlStorageValue) -> anyhow::Result<Val> {
+    Ok(match v {
+        SqlStorageValue::Null => Val::Null,
+        SqlStorageValue::Boolean(b) => Val::Int(i64::from(b)),
+        SqlStorageValue::Integer(i) => Val::Int(i),
+        SqlStorageValue::Float(f) => Val::Real(f),
+        SqlStorageValue::String(s) => Val::Text(s),
+        SqlStorageValue::Blob(_) => anyhow::bail!("no column of the engine's is a blob"),
+    })
+}
+
+impl Sql for DoSql {
+    fn query(&self, sql: &str, params: &[Val]) -> anyhow::Result<Vec<Row>> {
+        let cursor = self.sql.exec(sql, params.iter().map(to_sql).collect::<Vec<_>>()).map_err(|e| anyhow::anyhow!("{sql}: {e}"))?;
+        cursor.raw().map(|row| row.map_err(|e| anyhow::anyhow!("{e}"))?.into_iter().map(from_sql).collect()).collect()
+    }
+
+    fn query_readonly_json(&self, sql: &str, params: &[Val], max_rows: usize) -> anyhow::Result<Vec<Value>> {
+        let clean = validate_readonly_sql(sql)?;
+        let rows: Vec<Value> = self.sql.exec(&clean, params.iter().map(to_sql).collect::<Vec<_>>()).and_then(|c| c.to_array()).map_err(|e| anyhow::anyhow!("{clean}: {e}"))?;
+        Ok(rows.into_iter().take(max_rows).collect())
+    }
+
+    fn atomically(&self, body: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let f: Box<dyn FnOnce() -> CellResult<()> + '_> = Box::new(move || body().map_err(|e| CellError::host(e.to_string())));
+        // SAFETY: `transaction_sync` runs its callback synchronously, before
+        // it returns, and drops it then (registry/seat_log.rs `transacted`):
+        // `body`, which it borrows, outlives this call.
+        let f: Box<dyn FnOnce() -> CellResult<()> + 'static> = unsafe { std::mem::transmute(f) };
+        js::transaction_sync(&self.raw, f).map_err(|e| anyhow::anyhow!(e.message))
+    }
+}
+
+/// Its requests, as its agent (`x-fragment-agent`), through the cell's
+/// egress (entry.mjs's `FiniteAgent`, `ctx.platform.egress`): `api`, the
+/// platform's API, signed by the agent fragment; `model`, the model route.
+#[derive(Clone)]
+struct Egress {
+    raw: JsValue,
+    agent: String,
+}
+
+impl Egress {
+    async fn send(&self, route: &str, method: Method, url: &str, body: Option<&Value>, accept: Option<&str>) -> CellResult<Response> {
+        let headers = Headers::new();
+        headers.set("x-fragment-agent", &self.agent)?;
+        if let Some(a) = accept {
+            headers.set("accept", a)?;
+        }
+        let mut init = RequestInit::new();
+        if let Some(b) = body {
+            headers.set("content-type", "application/json")?;
+            init.with_body(Some(JsValue::from_str(&b.to_string())));
+        }
+        init.with_method(method).with_headers(headers);
+        js::platform_egress(&self.raw, Request::new_with_init(url, &init)?, route).await
+    }
+
+    /// `method path` of the platform's API, its answer's JSON (null for an
+    /// empty one); one that is not 2xx is an error saying so.
+    async fn api(&self, method: Method, path: &str, body: Option<&Value>) -> CellResult<Value> {
+        let text = self.text(method, path, body).await?;
+        match text.is_empty() {
+            true => Ok(Value::Null),
+            false => crate::json_text(&text).map_err(|e| CellError::host(format!("{path}: {e}"))),
+        }
+    }
+
+    /// `method path`'s answer as text; one that is not 2xx is an error:
+    /// `not_found` for a 404, `conflict` for a 409 (an id posted before
+    /// with another body), else `upstream_failed`, each in its words.
+    async fn text(&self, method: Method, path: &str, body: Option<&Value>) -> CellResult<String> {
+        let mut resp = self.send("api", method.clone(), &format!("http://api.fragment.internal{path}"), body, None).await?;
+        let status = resp.status_code();
+        let text = resp.text().await?;
+        let code = match status {
+            200..=299 => return Ok(text),
+            404 => ErrorCode::NotFound,
+            409 => ErrorCode::Conflict,
+            _ => ErrorCode::UpstreamFailed,
+        };
+        Err(CellError::new(code, format!("{method:?} {path}: {status} {}", clip_utf8(&text, 200))))
+    }
+
+    async fn api_as<T: DeserializeOwned>(&self, path: &str) -> CellResult<T> {
+        let text = self.text(Method::Get, path, None).await?;
+        crate::json_text(&text).map_err(|e| CellError::host(format!("{path}: {e}")))
+    }
+}
+
+/// The model route, streaming (`model`), on the deployment's default route.
+struct ModelRoute(Egress);
+
+#[async_trait(?Send)]
+impl StreamTransport for ModelRoute {
+    async fn open_stream(&self, mut request: Value) -> std::result::Result<SseLineStream, ProviderErrorReexport> {
+        if let Some(o) = request.as_object_mut() {
+            o.remove("model");
+        }
+        let url = "http://model.fragment.internal/v1/chat/completions";
+        let resp = self.0.send("model", Method::Post, url, Some(&request), Some("text/event-stream")).await.map_err(|e| ProviderErrorReexport::RequestFailed(e.message))?;
+        sse_lines(resp).await
+    }
+}
+
+/// A streamed answer's lines (`data: …`), as the engine reads them; one
+/// that is not 200 is the route's refusal, in its words.
+async fn sse_lines(mut resp: Response) -> std::result::Result<SseLineStream, ProviderErrorReexport> {
+    use futures_util::StreamExt;
+    let status = resp.status_code();
+    if status != 200 {
+        let why = resp.text().await.unwrap_or_default();
+        return Err(ProviderErrorReexport::RequestFailed(format!("the model route answered {status}: {}", clip_utf8(&why, 200))));
+    }
+    let bytes = resp.stream().map_err(|e| ProviderErrorReexport::RequestFailed(e.to_string()))?;
+    let lines = futures_util::stream::unfold((bytes, Vec::<u8>::new(), VecDeque::<String>::new(), false), |(mut bytes, mut buf, mut queued, mut eof)| async move {
+        // bounded by the stream: each pass reads a chunk or ends
+        loop {
+            if let Some(line) = queued.pop_front() {
+                return Some((Ok(line), (bytes, buf, queued, eof)));
+            }
+            if eof {
+                return None;
+            }
+            match bytes.next().await {
+                Some(Ok(chunk)) => {
+                    buf.extend_from_slice(&chunk);
+                    while let Some(at) = buf.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=at).collect();
+                        queued.push_back(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string());
+                    }
+                }
+                Some(Err(e)) => {
+                    eof = true;
+                    return Some((Err(anyhow::anyhow!("the model's stream failed: {e}")), (bytes, buf, queued, eof)));
+                }
+                None => {
+                    eof = true;
+                    if !buf.is_empty() {
+                        queued.push_back(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string());
+                        buf.clear();
+                    }
+                }
+            }
+        }
+    });
+    Ok(Box::pin(lines))
+}
+
+/// A reply's text so far, as the chat's draft (`PUT …/channels/chat/draft`),
+/// at most every `DRAFT_EVERY_MS`.
+struct Drafts {
+    egress: Egress,
+    path: String,
+    turn: String,
+    last: Cell<i64>,
+}
+
+#[async_trait(?Send)]
+impl DraftSink for Drafts {
+    async fn on_draft(&self, text: &str) {
+        let now = js::now_ms();
+        if now - self.last.get() < DRAFT_EVERY_MS {
+            return;
+        }
+        self.last.set(now);
+        // a draft is never stored: one lost is the next one's
+        let _ = self.egress.api(Method::Put, &self.path, Some(&json!({ "turn": self.turn, "text": clip_utf8(text, REPLY_MAX_BYTES) }))).await;
+    }
+}
+
+/// A turn as its wake left it.
+#[derive(Deserialize)]
+struct Turn {
+    fragment: String,
+    channel: String,
+    seq: i64,
+    agent: String,
+    identity: String,
+    owner: String,
+    name: String,
+}
+
+/// The record a turn is about, as the chat's page answers it.
+#[derive(Deserialize)]
+struct Record {
+    seq: i64,
+    at: i64,
+    principal: String,
+    #[serde(default)]
+    author: Option<String>,
+    body: Value,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    records: Vec<Record>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberRow {
+    principal: String,
+    #[serde(default)]
+    kind: Option<String>,
+    added_at: i64,
+}
+
+#[derive(Deserialize)]
+struct Members {
+    members: Vec<MemberRow>,
+}
+
+#[derive(Deserialize)]
+struct Status {
+    #[serde(default)]
+    title: Option<String>,
+    owner: String,
+    visibility: String,
+}
+
+/// How a turn ended (`turn.end`'s `outcome`, and `error`'s words).
+enum Outcome {
+    Idle,
+    Stopped,
+    Failed(String),
+}
+
+// exported by FiniteAgent's own module alone (lib.rs, "One Worker, several
+// Wasm modules")
+#[cfg_attr(feature = "finite_agent", durable_object)]
+pub struct FiniteAgentCell {
+    state: State,
+    raw: JsValue,
+    /// What it reads of its deployment (config.rs, `Release`).
+    release: &'static Release,
+    /// Its schema as it started (schema.rs): ready, or refused.
+    schema: crate::schema::Schema,
+    /// This life's id (`turn.start`'s `life`): a turn another life left
+    /// running was lost.
+    life: String,
+    /// The running turn's: its agent's leaving cuts it, and it writes
+    /// nothing more.
+    running: RefCell<Option<CancellationToken>>,
+}
+
+#[cfg(feature = "finite_agent")]
+impl DurableObject for FiniteAgentCell {
+    fn new(state: State, env: Env) -> Self {
+        let raw: JsValue = state._inner().into();
+        let state = State::from(raw.clone().unchecked_into::<worker_sys::DurableObjectState>());
+        let schema = crate::schema::Schema::start(&raw, state.storage().sql(), &fragment_core::migrate::FINITE_AGENT, &state.id().to_string());
+        let release = Release::from_env(&env);
+        FiniteAgentCell { state, raw, release, schema, life: js::random_hex::<16>(), running: RefCell::new(None) }
+    }
+
+    async fn fetch(&self, req: Request) -> Result<Response> {
+        if let Some(refused) = crate::routed::refused(&req, &self.release.deploy_id)? {
+            return Ok(refused);
+        }
+        if let Some(probed) = crate::routed::probed(&req, &self.schema)? {
+            return Ok(probed);
+        }
+        match self.route(req).await {
+            Ok(answer) => Ok(answer),
+            Err(e) => e.response(),
+        }
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        if self.schema.refused_alarm(&self.state, None).await? {
+            return Response::ok("");
+        }
+        if let Err(e) = self.run_waiting().await {
+            console_error!("{}", json!({ "event": "finite.turns_failed", "error": e.message }));
+        }
+        if let Err(e) = self.compact().await {
+            console_error!("{}", json!({ "event": "finite.compact_failed", "error": e.message }));
+        }
+        Response::ok("")
+    }
+}
+
+impl FiniteAgentCell {
+    fn sql(&self) -> SqlStorage {
+        self.state.storage().sql()
+    }
+
+    fn memory(&self) -> Arc<MemoryEngine> {
+        // wasm32 has one thread; the engine shares its API with host builds
+        #[allow(clippy::arc_with_non_send_sync)]
+        let sql: Arc<dyn Sql> = Arc::new(DoSql { sql: self.sql(), raw: self.raw.clone() });
+        #[allow(clippy::arc_with_non_send_sync)]
+        Arc::new(MemoryEngine::new(sql, HybridConfig::default()))
+    }
+
+    fn rows<T: DeserializeOwned>(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<Vec<T>> {
+        Ok(self.sql().exec(q, binds)?.to_array()?)
+    }
+
+    async fn route(&self, mut req: Request) -> CellResult<Response> {
+        self.schema.ready()?;
+        let path = req.path();
+        let body = req.bytes().await?;
+        fn read<T: DeserializeOwned>(path: &str, body: &[u8]) -> CellResult<T> {
+            serde_json::from_slice(body).map_err(|e| CellError::invalid(format!("{path}: {e}")))
+        }
+        if path == Wake::PATH {
+            Ok(Response::from_json(&self.wake(read(&path, &body)?).await?)?)
+        } else if path == Forget::PATH {
+            let _: Forget = read(&path, &body)?;
+            Ok(Response::from_json(&self.forget().await?)?)
+        } else {
+            Err(CellError::new(ErrorCode::NotFound, format!("no route {path}")))
+        }
+    }
+
+    /// A record for its agent: a turn, waiting, unless it is one already;
+    /// answered at once with the bytes it keeps, and run from its alarm.
+    async fn wake(&self, w: Wake) -> CellResult<Heard> {
+        let now = js::now_ms();
+        self.sql().exec("DELETE FROM turns WHERE state = 'done' AND ended_at < ?", vec![SqlStorageValue::Integer(now - DONE_KEPT_MS)])?;
+        #[derive(Deserialize)]
+        struct Count {
+            n: i64,
+        }
+        let cause = || vec![w.fragment.as_str().into(), w.channel.as_str().into(), SqlStorageValue::Integer(w.seq)];
+        let known: Vec<Count> = self.rows("SELECT COUNT(*) AS n FROM turns WHERE fragment = ? AND channel = ? AND seq = ?", cause())?;
+        let waiting: Vec<Count> = self.rows("SELECT COUNT(*) AS n FROM turns WHERE state = 'waiting'", vec![])?;
+        if known[0].n == 0 && waiting[0].n >= WAITING_MAX {
+            return Err(CellError::new(ErrorCode::WontWake, format!("{WAITING_MAX} records already wait for this agent")));
+        }
+        let mut binds = cause();
+        binds.extend([w.agent.as_str().into(), w.identity.as_str().into(), w.owner.as_str().into(), w.name.as_str().into(), SqlStorageValue::Integer(now)]);
+        self.sql().exec("INSERT OR IGNORE INTO turns (fragment, channel, seq, agent, identity, owner, name, state, woken_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?)", binds)?;
+        self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(now as f64)))).await?;
+        Ok(Heard { bytes: self.sql().database_size() as u64 })
+    }
+
+    /// Its agent left the platform, or ended: its running turn is cut and
+    /// all it kept goes (search_index/object.rs `end`, less the mark: a
+    /// wake after is its agent's next time on the platform).
+    async fn forget(&self) -> CellResult<bool> {
+        if let Some(cut) = self.running.borrow_mut().take() {
+            cut.cancel();
+        }
+        self.state.storage().delete_all().await?;
+        self.state.storage().delete_alarm().await?;
+        self.schema.made_again(&self.raw, self.sql(), &fragment_core::migrate::FINITE_AGENT, &self.state.id().to_string())?;
+        Ok(true)
+    }
+
+    /// Turns another life left running end lost; then the waiting ones
+    /// run, oldest first, at most `TURNS_PER_ALARM`, the alarm set again
+    /// for any still waiting.
+    async fn run_waiting(&self) -> CellResult<()> {
+        const COLUMNS: &str = "fragment, channel, seq, agent, identity, owner, name";
+        let lost: Vec<Turn> = self.rows(&format!("SELECT {COLUMNS} FROM turns WHERE state = 'running'"), vec![])?;
+        for t in &lost {
+            let id = turn_id(t);
+            let egress = Egress { raw: self.raw.clone(), agent: t.agent.clone() };
+            let _ = self.end(&egress, &t.fragment, &id, Outcome::Failed(LOST.into())).await;
+            self.done(t)?;
+        }
+        for _ in 0..TURNS_PER_ALARM {
+            let next: Vec<Turn> = self.rows(&format!("SELECT {COLUMNS} FROM turns WHERE state = 'waiting' ORDER BY woken_at, seq LIMIT 1"), vec![])?;
+            let Some(t) = next.into_iter().next() else { return Ok(()) };
+            let cut = CancellationToken::new();
+            self.running.replace(Some(cut.clone()));
+            self.run(&t, &cut).await;
+            self.running.replace(None);
+            // forgotten while it ran: nothing of it is left to write
+            if cut.is_cancelled() {
+                return Ok(());
+            }
+            self.done(&t)?;
+        }
+        let now = js::now_ms();
+        self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(now as f64)))).await?;
+        Ok(())
+    }
+
+    fn done(&self, t: &Turn) -> CellResult<()> {
+        let mut binds = vec![SqlStorageValue::Integer(js::now_ms())];
+        binds.extend(key(t));
+        self.sql().exec("UPDATE turns SET state = 'done', ended_at = ? WHERE fragment = ? AND channel = ? AND seq = ?", binds)?;
+        Ok(())
+    }
+
+    /// One turn: its record read, and, when it is for its agent, its claim
+    /// (`turn.start`), its answer and its end, on the chat's `work`.
+    async fn run(&self, t: &Turn, cut: &CancellationToken) {
+        let egress = Egress { raw: self.raw.clone(), agent: t.agent.clone() };
+        let heard = match self.heard(&egress, t).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return,
+            Err(e) => {
+                console_error!("{}", json!({ "event": "finite.unread", "agent": t.agent, "fragment": t.fragment, "seq": t.seq, "error": e.message }));
+                return;
+            }
+        };
+        let (message, members) = heard;
+        let id = turn_id(t);
+        let mut start = json!({
+            "kind": "turn.start", "turn": id, "asker": message.asker, "agent": npub::display(&t.identity),
+            "cause": { "fragment": t.fragment, "channel": t.channel, "seq": t.seq }, "life": self.life,
+        });
+        if message.code {
+            start["code"] = json!(true);
+        }
+        let work = format!("/api/f/{}/channels/work", t.fragment);
+        let claimed = egress.api(Method::Post, &work, Some(&json!({ "id": format!("wk:{id}:start"), "body": start }))).await;
+        let outcome = match claimed {
+            Ok(_) => {
+                // claimed: a life that ends before its end leaves it lost
+                if let Err(e) = self.sql().exec("UPDATE turns SET state = 'running' WHERE fragment = ? AND channel = ? AND seq = ?", key(t)) {
+                    console_error!("{}", json!({ "event": "finite.unmarked", "turn": id, "error": e.to_string() }));
+                }
+                match self.answer(&egress, t, &id, &message, &members, cut).await {
+                    Ok(o) => o,
+                    Err(e) => Outcome::Failed(e.message),
+                }
+            }
+            // claimed by a life before this one, which ended before its end
+            Err(e) if e.code == ErrorCode::Conflict => Outcome::Failed(LOST.into()),
+            Err(e) => {
+                console_error!("{}", json!({ "event": "finite.unclaimed", "agent": t.agent, "turn": id, "error": e.message }));
+                return;
+            }
+        };
+        if cut.is_cancelled() {
+            return;
+        }
+        if let Err(e) = self.end(&egress, &t.fragment, &id, outcome).await {
+            console_error!("{}", json!({ "event": "finite.unended", "agent": t.agent, "turn": id, "error": e.message }));
+        }
+    }
+
+    /// The record a turn names, as the message its agent answers, with the
+    /// chat's members; none when it is not for its agent.
+    async fn heard(&self, egress: &Egress, t: &Turn) -> CellResult<Option<(Message, Vec<MemberRow>)>> {
+        let page: Page = egress.api_as(&format!("/api/f/{}/channels/{}?after={}&limit=1", t.fragment, t.channel, t.seq - 1)).await?;
+        let Some(record) = page.records.into_iter().find(|r| r.seq == t.seq) else { return Ok(None) };
+        let listed: Members = egress.api_as(&format!("/api/f/{}/members", t.fragment)).await?;
+        let principals: Vec<String> = listed.members.iter().map(|m| npub::display(&m.principal)).collect();
+        let members: Vec<Member<'_>> = listed.members.iter().zip(&principals).map(|(m, p)| Member { principal: p, agent: m.kind.as_deref() == Some("agent"), added_at: m.added_at }).collect();
+        let identity = npub::display(&t.identity);
+        let me = Me { identity: &identity, name: &t.name, label: t.agent.split("--").next().unwrap_or(&t.agent) };
+        let principal = npub::display(&record.principal);
+        let said = heard::Said { principal: &principal, author: record.author.as_deref(), at: record.at, body: &record.body };
+        let message = heard::heard(&me, &members, &said);
+        drop(members);
+        Ok(message.map(|m| (m, listed.members)))
+    }
+
+    /// Its agent's answer to `message`: drafted as it streams, then posted
+    /// whole, both in its memory.
+    async fn answer(&self, egress: &Egress, t: &Turn, id: &str, message: &Message, members: &[MemberRow], cut: &CancellationToken) -> CellResult<Outcome> {
+        let status: Status = egress.api_as(&format!("/api/f/{}/status", t.fragment)).await?;
+        // all its memory only where its owner is the one person, in a chat
+        // no one else may read; elsewhere, this chat's alone
+        let owner = npub::display(&t.owner);
+        let others = members.iter().any(|m| m.kind.as_deref() != Some("agent") && npub::display(&m.principal) != owner);
+        let private = status.visibility == "members" && npub::display(&status.owner) == owner && !others;
+        let (scope, kept_as) = match private {
+            true => (AccessScope::OwnerAll, "private".to_string()),
+            false => (AccessScope::SingleChat(t.fragment.clone()), format!("shared:{}", t.fragment)),
+        };
+        let title = status.title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t.fragment.clone());
+        // its job, in its own fragment's files: none yet is no words
+        let soul = match egress.text(Method::Get, &format!("/api/f/{}/file?path=SOUL.md", t.agent), None).await {
+            Ok(s) => s,
+            Err(e) if e.code == ErrorCode::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let system = format!(
+            "You are {}, an agent on Fragment, answering in a chat. You have no tools: answer in words.\n\n{}",
+            if t.name.is_empty() { &t.agent } else { &t.name },
+            clip_utf8(&soul, SOUL_MAX_BYTES)
+        );
+        let memory = self.memory();
+        let asked_at = js::now_ms();
+        memory.append_log(&t.fragment, &title, &kept_as, "user", &message.text, asked_at).map_err(|e| CellError::host(e.to_string()))?;
+        #[allow(clippy::arc_with_non_send_sync)]
+        let provider = Arc::new(StreamingOpenAiProvider::new("fragment", ProviderDialect::WorkersAi, ThinkingEffort::Low, Arc::new(ModelRoute(egress.clone()))));
+        let draft = format!("/api/f/{}/channels/{CHAT}/draft", t.fragment);
+        #[allow(clippy::arc_with_non_send_sync)]
+        let drafts = Arc::new(Drafts { egress: egress.clone(), path: draft.clone(), turn: id.to_string(), last: Cell::new(0) });
+        let now = String::from(js_sys::Date::new(&JsValue::from_f64(asked_at as f64)).to_iso_string());
+        let input = TurnInput { system: &system, scope: &scope, chat_id: &t.fragment, chat_title: &title, now_iso: &now, user_message: &message.text };
+        let ran = run_turn(input, &TurnConfig::new(DEFAULT_ROUTE), memory.clone(), provider, drafts, cut.clone()).await;
+        if cut.is_cancelled() {
+            return Ok(Outcome::Stopped);
+        }
+        let _ = egress.api(Method::Put, &draft, Some(&json!({ "turn": id, "text": null }))).await;
+        let done = ran.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e.to_string()))?;
+        let text = clip_utf8(done.answer.trim(), REPLY_MAX_BYTES);
+        if !text.is_empty() {
+            let reply = json!({ "id": format!("rp:{id}:1"), "body": { "text": text, "turn": id } });
+            egress.api(Method::Post, &format!("/api/f/{}/channels/{CHAT}", t.fragment), Some(&reply)).await?;
+            memory.append_log(&t.fragment, &title, &kept_as, "assistant", &text, js::now_ms()).map_err(|e| CellError::host(e.to_string()))?;
+        }
+        Ok(if done.stopped { Outcome::Stopped } else { Outcome::Idle })
+    }
+
+    /// A turn's end on `work`.
+    async fn end(&self, egress: &Egress, fragment: &str, id: &str, outcome: Outcome) -> CellResult<()> {
+        let body = match outcome {
+            Outcome::Idle => json!({ "kind": "turn.end", "turn": id, "outcome": "idle" }),
+            Outcome::Stopped => json!({ "kind": "turn.end", "turn": id, "outcome": "stopped" }),
+            Outcome::Failed(why) => json!({ "kind": "turn.end", "turn": id, "outcome": "error", "error": why.chars().take(ERROR_MAX_CHARS).collect::<String>() }),
+        };
+        egress.api(Method::Post, &format!("/api/f/{fragment}/channels/work"), Some(&json!({ "id": format!("wk:{id}:end"), "body": body }))).await.map(drop)
+    }
+
+    /// Its memory's summaries, a few an alarm, the alarm set again while
+    /// some remain.
+    async fn compact(&self) -> CellResult<()> {
+        let memory = self.memory();
+        if !memory.needs_compaction().map_err(|e| CellError::host(e.to_string()))? {
+            return Ok(());
+        }
+        let made = memory.compact_step(&ExtractiveCompactor, COMPACT_STEPS).await.map_err(|e| CellError::host(e.to_string()))?;
+        if made.has_more && self.state.storage().get_alarm().await?.is_none() {
+            let at = js::now_ms() + COMPACT_AGAIN_MS;
+            self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(at as f64)))).await?;
+        }
+        Ok(())
+    }
+}
+
+/// A turn's row's key.
+fn key(t: &Turn) -> Vec<SqlStorageValue> {
+    vec![t.fragment.as_str().into(), t.channel.as_str().into(), SqlStorageValue::Integer(t.seq)]
+}
+
+/// A turn's id (docs/chat-records.md, "Turns"): the first 24 hex digits of
+/// SHA-256 of `<agent fragment>|<fragment>/<channel>/<seq>`.
+fn turn_id(t: &Turn) -> String {
+    let digest = Sha256::digest(format!("{}|{}/{}/{}", t.agent, t.fragment, t.channel, t.seq));
+    hex::encode(&digest[..12])
+}

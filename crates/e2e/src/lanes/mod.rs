@@ -61,6 +61,7 @@ mod offload;
 mod orgs;
 mod seat_history;
 mod plane;
+mod platform_agents;
 mod posts;
 mod public_inbox;
 mod schedules;
@@ -185,6 +186,7 @@ const LANES: &[Lane] = &[
     trials::trial_seats,
     admin::admin,
     admin::admin_page,
+    platform_agents::platform_agents,
     shell::shell_platform,
     computers::computers,
     computers::computer_room,
@@ -256,7 +258,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
-        "public-inbox",
+        "public-inbox", "platform-agents",
     ],
 ];
 

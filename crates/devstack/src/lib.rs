@@ -881,6 +881,8 @@ impl Fleet {
         if let Some(o) = &self.operators {
             vars.push(("FRAGMENT_OPERATORS", o.as_str()));
         }
+        // its operators may run an agent on the platform (cell/src/finite_agent.rs)
+        vars.push(("FRAGMENT_PLATFORM_AGENTS", "on"));
         if let Some((mover, cutoff_ms)) = &self.migrations {
             vars.push(("FRAGMENT_MIGRATIONS_MOVER", mover.as_str()));
             vars.push(("FRAGMENT_MIGRATIONS_CUTOFF_MS", cutoff_ms.as_str()));

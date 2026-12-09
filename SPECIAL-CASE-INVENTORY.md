@@ -56,8 +56,10 @@ These are fragments or computers, or components any fragment may use:
   declared layer; a brain's
   and a notes vault's page, by `files.page`), the browser library
   (`__fragment.js`), the markdown renderer (`__markdown.js`: markdown to
-  DOM, never markup; the files view and the chat use it), and the
-  stylesheet a page may link (`__fragment.css`).
+  DOM, never markup; the files view and the chat use it), the
+  stylesheet a page may link (`__fragment.css`), and the platform's
+  agent: an agent whose host is the platform, a member like any other
+  (docs/cloudflare-v1.md, decision 15).
 
 Which connectors may be linked, and the exact TCP targets a computer's relay carries for them, are the deployment's policy (`connectors`; docs/computers.md, "Connector policy"), never an image's declaration. Relay leases and the computer's pooled quotas stay the platform's.
 

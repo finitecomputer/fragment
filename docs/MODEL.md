@@ -129,7 +129,9 @@ Every change is checked against this table.
 | Which connectors may be linked, and each one's relay targets | the deployment's `connectors` (`FRAGMENT_CONNECTORS`; absent, `connectors::Policy::default`) | none: every door and relay asks `Policy::authorize` at the time |
 | An agent's colour | its identity, through one function (`agent-color.js`) | none: never stored |
 | The model route's models, its routes (name, label, default) and each route's Fast and Deep | the deployment's `models` (`FRAGMENT_MODELS`) | ids only, in each computer's view and its owner's; `GET /v1/models` reads the config |
-| A computer's agents | the Computer DO's `agents` | the agent fragment's `computer` and the registry's `agent_fragments`; a delete unassigns it (cell/src/ended.rs) |
+| A computer's agents | the Computer DO's `agents` | the agent fragment's `host` and the registry's `agent_fragments`; a delete unassigns it (cell/src/ended.rs) |
+| Where an agent runs: one of its owner's computers, or the platform (`fragment_core::host`) | the agent fragment's `meta` `host` (decision 15), set by its owner's assign (an agent on the platform only by an operator, while the deployment's `platform_agents` is on) | a computer's `agents` above; a record for the agent goes to its fragment, which hands the turn to its host and signs only for it |
+| A platform-hosted agent's turns, and its memory index of what it has read | its runtime object, a `FiniteAgent` of its agent life (cell/src/finite_agent.rs) | derived: the agent's self stays in its fragment, its words in the chats; leaving the platform, its fragment's end or its person's wipe deletes all of it (`Forget`); its storage is counted with its agent fragment's (`host_bytes`) |
 | What a person's agents used of each provider, by month | their ledger's `uses` (`fragment_core::ledger::uses`), counted after each swap's answer, best effort | none; a computer's months from before the move (Computer step 7) are owed, taken once by id, then forgotten |
 | What a person's agents' calls on shared keys cost this last hour | their ledger's `spend_slots` (`fragment_core::ledger::uses::spend`), counted with each swap's uses | its `spending` notice, worked out on read, told at each step |
 | A computer's XFTP relays | the Computer DO: leases in memory, the day's bytes in `relay_day` | none |
@@ -213,7 +215,8 @@ its own (`fragment_core::release`).
   step 7, a move waiting for staff; Fragment step 9, an inbox's JSON
   `inbox_secret`, FIN-508; Computer step 5, an agent's grants taken by
   its fragment, #1309; Vault step 5, a value with a space inside,
-  FIN-1144; Fragment step 19, a wake subscription that names its agent).
+  FIN-1144; Fragment step 19, a wake subscription that names its agent;
+  Fragment step 20, an agent's `computer` renamed its `host`).
 
 A deploy is all at once (a gradual deployment would refuse between its
 two versions), and done when every object class answers it within 90 s

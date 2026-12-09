@@ -130,7 +130,7 @@ pub const FRAGMENT: Class = Class {
         step!("asks", "fragment/0017_asks.sql"),
         step!("owner_ask", "fragment/0018_owner_ask.sql"),
         step!("agent_wakes_forward_only", "fragment/0019_agent_wakes_forward_only.sql"),
-        step!("agent_host", "fragment/0020_agent_host.sql"),
+        step!("agent_host_forward_only", "fragment/0020_agent_host_forward_only.sql"),
     ],
     variants: &[Variant {
         name: "members",

@@ -904,6 +904,20 @@ pub fn transaction_sync<T: 'static>(state: &JsValue, f: impl FnOnce() -> CellRes
     }
 }
 
+/// A platform agent's request through the cell's egress, on `route`
+/// (`api` or `model`): its runtime object's `ctx.platform.egress`
+/// (entry.mjs's `FiniteAgent`), which hands it to the cell's module
+/// (finite_agent.rs `PlatformEgress`) in this isolate.
+#[cfg(feature = "finite_agent")]
+pub(crate) async fn platform_egress(state: &JsValue, request: worker::Request, route: &str) -> CellResult<worker::Response> {
+    let platform = get(state, "platform")?;
+    // the same request, handed on (not a copy of its body)
+    let request: JsValue = AsRef::<JsValue>::as_ref(request.inner()).clone();
+    let out = await_js(call(&platform, "egress", &[request, route.into()]), "platform.egress").await?;
+    let resp: worker_sys::web_sys::Response = out.dyn_into().map_err(|_| CellError::host("platform.egress answered no Response"))?;
+    Ok(worker::Response::from(resp))
+}
+
 /// `env.AI.run(model, input, {gateway, returnRawResponse: true})`: the
 /// model's answer as the vendor sent it, through the named AI Gateway
 /// (spike S4: the binding is pre-authenticated, so the Worker holds no

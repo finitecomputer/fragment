@@ -110,6 +110,26 @@ export class SearchIndex extends DurableObject {
   alarm(info) { return this.rs.alarm(info); }
 }
 
+// An agent's runtime on the platform (finite_agent.rs): its agent fragment
+// calls it. Its Rust is a Wasm module of its own (cell/src/lib.rs, "One
+// Worker, several Wasm modules"), imported at the isolate's first one,
+// which holds every event until it is in place. Its requests go through
+// the cell's egress in this isolate (`PlatformEgress`), as its agent.
+let finiteAgentWasm;
+export class FiniteAgent extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    const egress = (request, route) => rs.PlatformEgress.handle(request, env, { waitUntil: (p) => ctx.waitUntil(p) }, route);
+    Object.defineProperty(ctx, "platform", { value: { egress } });
+    ctx.blockConcurrencyWhile(async () => {
+      const wasm = await (finiteAgentWasm ??= import("./build/finite-agent/index.js"));
+      this.rs = new wasm.FiniteAgentCell(ctx, env);
+    });
+  }
+  fetch(request) { return this.rs.fetch(request); }
+  alarm(info) { return this.rs.alarm(info); }
+}
+
 // A person's Vault (vault.rs): their secrets, sealed; the router and the
 // platform's own code call it.
 export class Vault extends DurableObject {

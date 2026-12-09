@@ -1,15 +1,19 @@
-//! A fragment's side of computers (docs/computers.md): an agent fragment
-//! running on one, and a fragment whose channel wakes one.
+//! A fragment's side of an agent's host (docs/computers.md; docs/cloudflare-v1.md,
+//! decision 15): an agent fragment running on one, and a fragment whose
+//! channel wakes its agent.
 //!
-//! - **An agent fragment** is assigned to its owner's computer. Its own
-//!   key becomes the agent's identity (registered to the fragment's owner),
-//!   and it signs the guest's requests (NIP-98) only for the computer it is
-//!   assigned to: the computer's egress asks, naming itself.
+//! - **An agent fragment** is assigned to its host: one of its owner's
+//!   computers, or the platform (finite_agent.rs). Its own key becomes the
+//!   agent's identity (registered to the fragment's owner), and it signs
+//!   its runtime's requests (NIP-98) only for its host: the computer's
+//!   egress, or the platform's, asks, naming itself.
 //! - **A wake subscription** (`{channel, wake: true}` from a computer's
-//!   guest, which only its egress can ask for) is a subscription whose URL
-//!   is `agent:<its agent's fragment>`: each new record on the channel goes
-//!   to that fragment (`AgentWake`), which wakes the computer it runs on,
-//!   and the guest reads the channel itself. Only an agent's own fragment
+//!   guest, which only its egress can ask for, or the platform's agent
+//!   joining a place) is a subscription whose URL is `agent:<its agent's
+//!   fragment>`: each new record on the channel goes to that fragment
+//!   (`AgentWake`), which hands it to its host, the one place the two
+//!   differ: it wakes the computer it runs on, whose guest reads the
+//!   channel itself, or asks its runtime object to run the turn. Only an agent's own fragment
 //!   knows where it runs. A page opening the fragment, or anything its
 //!   presence says, wakes none: a page acts on its own, and only its
 //!   person's shell pre-wakes their computer (docs/computers.md).
@@ -715,7 +719,8 @@ impl FragmentCell {
                 // a call into its runtime object is this fragment's own
                 // request, billed to its owner as any is (docs/ledger.md)
                 self.count_request().await;
-                let asked = finite_agent::Wake { agent: self.name()?, identity: w.identity.clone(), owner: self.must(MetaKey::Owner)?, fragment: w.fragment, channel: w.channel, seq: w.seq };
+                let name = self.face_of()?.title.unwrap_or_default();
+                let asked = finite_agent::Wake { agent: self.name()?, identity: w.identity.clone(), owner: self.must(MetaKey::Owner)?, name, fragment: w.fragment, channel: w.channel, seq: w.seq };
                 let heard = finite_agent::call(&self.env, &w.identity, &asked).await?;
                 // what it keeps for the agent, counted with this
                 // fragment's own storage (meter.rs `sample_storage`)
