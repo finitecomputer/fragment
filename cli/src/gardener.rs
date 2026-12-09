@@ -9,7 +9,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use fragment_proto::{
     AddSchedule, FireSchedule, FragmentKind, FragmentStatus, IdentityKind, Member, MemberList, OpCall, OpResult, Role, ScheduleAdded,
-    ScheduleFired, ScheduleWhen,
+    ScheduleFired, ScheduleList, ScheduleWhen,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -189,7 +189,22 @@ fn call_op(c: &Client, fragment: &str, op: &str, input: Value) -> Result<Value> 
     Ok(v.result)
 }
 
-fn install_schedule(c: &Client, agent: &str, schedule_val: &Value) -> Result<ScheduleAdded> {
+// What a brain's Gardener answer may have the CLI do. Any app may say it is a
+// brain, so its answers are its own code's: the CLI installs only a schedule
+// guarded by this brain's own `gardener_check`, on the agent the person
+// chose; and it removes or fires only a schedule it reads on that agent with
+// that guard, never one the answer merely names (a schedule id on another
+// fragment, or on an agent made again since).
+fn guards_gardener_of(when: Option<&ScheduleWhen>, brain: &str) -> bool {
+    when.is_some_and(|w| w.fragment.as_deref() == Some(brain) && w.op == "gardener_check")
+}
+
+fn gardener_schedule_on(c: &Client, agent: &str, id: i64, brain: &str) -> Result<bool> {
+    let list: ScheduleList = c.call_as(c.get(&format!("/api/f/{agent}/schedules"))?)?;
+    Ok(list.schedules.iter().any(|s| s.id == id && guards_gardener_of(s.when.as_ref(), brain)))
+}
+
+fn install_schedule(c: &Client, agent: &str, brain: &str, schedule_val: &Value) -> Result<ScheduleAdded> {
     let cron = schedule_val["cron"].as_str().ok_or_else(|| anyhow!("gardener schedule missing cron"))?.to_string();
     let channel = schedule_val["channel"].as_str().unwrap_or("tasks").to_string();
     let record = schedule_val["record"].clone();
@@ -198,6 +213,9 @@ fn install_schedule(c: &Client, agent: &str, schedule_val: &Value) -> Result<Sch
     } else {
         Some(serde_json::from_value(schedule_val["when"].clone()).context("decoding gardener schedule when guard")?)
     };
+    if !guards_gardener_of(when.as_ref(), brain) {
+        bail!("{brain} answered with a schedule that is not guarded by its own gardener_check; nothing was installed");
+    }
     c.call_as(c.post_json(&format!("/api/f/{agent}/schedules"), &AddSchedule { cron, channel, record, when })?)
 }
 
@@ -239,7 +257,7 @@ pub fn auto_enable_if_brain(c: &Client, target: &str) -> Option<Value> {
         return None;
     }
     let new_rev = configured["revision"].as_u64()?;
-    let added = match install_schedule(c, &agent, &configured["schedule"]) {
+    let added = match install_schedule(c, &agent, target, &configured["schedule"]) {
         Ok(a) => a,
         Err(_) => {
             let _ = call_op(c, target, "gardener_configure", json!({ "brain": target, "resetAuto": true, "expectedRevision": new_rev }));
@@ -337,8 +355,9 @@ pub fn set(c: &Client, brain_arg: &str, cadence: Option<&str>, agent_arg: Option
     // incomplete health for retry.
     let mut installed: Option<(String, i64)> = None;
     if effective_cadence != "off" {
-        let agent = target_agent.or_else(|| configured["agent"].as_str().map(str::to_string)).ok_or_else(|| anyhow!("no Gardener agent configured"))?;
-        let added = install_schedule(c, &agent, &configured["schedule"])?;
+        // the person's agent (named, their own, or the one the brain showed), never one its answer names
+        let agent = target_agent.ok_or_else(|| anyhow!("no Gardener agent configured"))?;
+        let added = install_schedule(c, &agent, &brain, &configured["schedule"])?;
         match call_op(
             c,
             &brain,
@@ -360,7 +379,7 @@ pub fn set(c: &Client, brain_arg: &str, cadence: Option<&str>, agent_arg: Option
     // explicit off) is committed. Even if removal fails on a teammate's agent,
     // its guard is bound to the superseded revision and will never fire again.
     if let (Some(pa), Some(pid)) = (prev_agent, prev_id) {
-        if installed.as_ref().is_none_or(|(na, nid)| na != &pa || *nid != pid) {
+        if installed.as_ref().is_none_or(|(na, nid)| na != &pa || *nid != pid) && gardener_schedule_on(c, &pa, pid, &brain).unwrap_or(false) {
             remove_schedule_quiet(c, &pa, pid);
         }
     }
@@ -388,6 +407,9 @@ pub fn run(c: &Client, brain_arg: &str, force: bool) -> Result<Value> {
     }
 
     if let (Some(agent), Some(sid)) = (st["agent"].as_str(), st["scheduleId"].as_i64()) {
+        if !gardener_schedule_on(c, agent, sid, &brain)? {
+            bail!("{brain}'s Gardener schedule #{sid} is not on {agent}; run `fragment gardener set {brain}` again");
+        }
         let fired: ScheduleFired = c.call_as(c.post_json(&format!("/api/f/{agent}/schedules/{sid}/fire"), &FireSchedule { force })?)?;
         return Ok(json!({
             "brain": brain,
@@ -504,5 +526,95 @@ mod tests {
         // Off brain never flags needs_gardener.
         let off = json!({ "cadence": "off", "agent": null, "scheduleId": null });
         assert_eq!(assess_health(&off, Some(&[])).state, "off");
+    }
+
+    // Codex on #1765: any app may say it is a brain, so a brain's Gardener
+    // answers are its own code's. The CLI removes or fires only a schedule it
+    // reads on the agent as guarded by that brain's own gardener_check, and
+    // installs only such a schedule, never one the answer merely names.
+    const BRAIN: &str = "garden--a1b2";
+    const AGENT: &str = "wren--k3x9";
+
+    fn schedule(id: i64, when: Option<Value>) -> Value {
+        let mut s = json!({ "id": id, "cron": "0 9 * * *", "said": "Every day at 09:00 UTC", "channel": "tasks", "record": { "kind": "routine", "text": "Water the plants" }, "created_by": "npub1bob", "created_at": 1, "paused": false });
+        if let Some(w) = when {
+            s["when"] = w;
+        }
+        s
+    }
+
+    fn guard(brain: &str) -> Value {
+        json!({ "fragment": brain, "op": "gardener_check", "input": { "agent": AGENT, "revision": 4 }, "field": "due" })
+    }
+
+    /// A fake host: the brain answers `gardener_status` and
+    /// `gardener_configure` as given, the agent lists a routine (#1) and the
+    /// brain's Gardener schedule (#2), and every request is kept.
+    fn host(status: Value, configured: Value) -> (fragment_fakes::http::Server, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use fragment_fakes::http::{Request, Response, Server};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = std::sync::Arc::clone(&seen);
+        let server = Server::start(
+            0,
+            std::sync::Arc::new(move |r: &Request| {
+                kept.lock().unwrap().push(format!("{} {}", r.method, r.path));
+                let op = |name: &str| format!("/api/f/{BRAIN}/ops/{name}");
+                match (r.method.as_str(), r.path.as_str()) {
+                    ("POST", p) if p == op("gardener_status") => Response::json(200, &json!({ "result": status, "replayed": false })),
+                    ("POST", p) if p == op("gardener_configure") => Response::json(200, &json!({ "result": configured, "replayed": false })),
+                    ("GET", p) if p == format!("/api/f/{BRAIN}/members") => Response::json(200, &json!({ "members": [] })),
+                    ("GET", p) if p == format!("/api/f/{AGENT}/schedules") => Response::json(200, &json!({ "schedules": [schedule(1, None), schedule(2, Some(guard(BRAIN)))] })),
+                    ("POST", p) if p.ends_with("/fire") => Response::json(200, &json!({ "fired": true, "skipped": false, "schedule": schedule(2, Some(guard(BRAIN))) })),
+                    ("DELETE", _) => Response::json(200, &json!({ "ok": true, "removed": 1 })),
+                    _ => Response::json(404, &json!({ "code": "not_found", "message": "not here" })),
+                }
+            }),
+        )
+        .unwrap();
+        (server, seen)
+    }
+
+    fn gardened(id: i64) -> Value {
+        json!({ "cadence": "daily", "revision": 4, "agent": AGENT, "agentIdentity": null, "agentOwner": null, "scheduleId": id, "pending": 2 })
+    }
+
+    #[test]
+    fn garden_now_fires_only_the_brains_own_gardener_schedule() {
+        let (server, seen) = host(gardened(1), json!({}));
+        let c = Client::new(&server.url, crate::auth::fixed(7));
+        assert!(run(&c, BRAIN, true).is_err(), "a routine the brain names is not its Gardener's");
+        assert!(!seen.lock().unwrap().iter().any(|r| r.ends_with("/fire")), "{:?}", seen.lock().unwrap());
+
+        let (server, seen) = host(gardened(2), json!({}));
+        let c = Client::new(&server.url, crate::auth::fixed(7));
+        let fired = run(&c, BRAIN, false).unwrap();
+        assert_eq!(fired["fired"], true);
+        assert!(seen.lock().unwrap().contains(&format!("POST /api/f/{AGENT}/schedules/2/fire")));
+    }
+
+    #[test]
+    fn a_brains_answer_removes_only_its_own_gardener_schedule() {
+        for (named, removed) in [(1, None), (2, Some(format!("DELETE /api/f/{AGENT}/schedules/2")))] {
+            let off = json!({ "changed": true, "cadence": "off", "revision": 5, "agent": AGENT, "previousAgent": AGENT, "previousScheduleId": named });
+            let (server, seen) = host(gardened(named), off);
+            let c = Client::new(&server.url, crate::auth::fixed(7));
+            set(&c, BRAIN, Some("off"), None, None, false).unwrap();
+            let deletes: Vec<String> = seen.lock().unwrap().iter().filter(|r| r.starts_with("DELETE")).cloned().collect();
+            assert_eq!(deletes, removed.into_iter().collect::<Vec<_>>(), "schedule #{named}");
+        }
+    }
+
+    #[test]
+    fn a_schedule_not_guarded_by_the_brains_own_check_is_never_installed() {
+        for when in [Some(guard("other--c3d4")), Some(json!({ "fragment": BRAIN, "op": "pending_captures", "field": "count" })), None] {
+            let mut answer = json!({ "changed": true, "cadence": "daily", "revision": 5, "agent": AGENT, "schedule": { "cron": "0 6 * * *", "channel": "tasks", "record": { "kind": "routine", "text": "Garden" } } });
+            if let Some(w) = when.clone() {
+                answer["schedule"]["when"] = w;
+            }
+            let (server, seen) = host(gardened(2), answer);
+            let c = Client::new(&server.url, crate::auth::fixed(7));
+            assert!(set(&c, BRAIN, Some("daily"), None, None, false).is_err(), "{when:?}");
+            assert!(!seen.lock().unwrap().contains(&format!("POST /api/f/{AGENT}/schedules")), "{when:?}: {:?}", seen.lock().unwrap());
+        }
     }
 }

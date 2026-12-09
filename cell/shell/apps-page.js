@@ -142,6 +142,61 @@ export function gardenerSummaryLine(status, health, now = Date.now()) {
   }
   return `${last} · ${pendingText}`;
 }
+
+// What a brain's Gardener answer may have the shell do. Any app may say it
+// is a brain, so its answers are its own code's: the shell installs a
+// schedule only on the agent the person chose, and only one guarded by this
+// brain's own `gardener_check`; and it replaces or fires only a schedule it
+// reads on that agent with that guard, never one the answer merely names (a
+// schedule id on another fragment, or on an agent made again since).
+const opId = (prefix) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+export const guardsGardenerOf = (schedule, brain) => schedule?.when?.fragment === brain && schedule?.when?.op === "gardener_check";
+async function gardenerScheduleOn(api, agent, id, brain) {
+  const list = await api("GET", `/api/f/${seg(agent)}/schedules`);
+  return (list?.schedules ?? []).some((s) => s.id === id && guardsGardenerOf(s, brain));
+}
+
+// After `gardener_configure` answered `out` for `brain`, with `agent` the
+// person's choice: installs and binds the new schedule, then removes the one
+// it replaces. Answers what it installed, if anything.
+export async function applyGardener(api, brain, agent, out) {
+  let installed = null;
+  if (out?.cadence !== "off" && out?.schedule && out?.agent) {
+    if (out.agent !== agent || !guardsGardenerOf(out.schedule, brain)) {
+      throw new Error("This brain answered with a schedule for another agent or brain; nothing was installed.");
+    }
+    // Install and bind the new schedule BEFORE removing the previous one so a
+    // failed install never leaves an active brain without a fallback routine.
+    const added = await api("POST", `/api/f/${seg(agent)}/schedules`, out.schedule);
+    if (!added?.schedule?.id) throw new Error("Gardener schedule did not return an id.");
+    try {
+      await api("POST", `/api/f/${seg(brain)}/ops/gardener_configure`, {
+        id: opId("gsid"),
+        input: { brain, scheduleId: added.schedule.id, expectedRevision: out.revision },
+      });
+      installed = { agent, id: added.schedule.id };
+    } catch (err) {
+      await api("DELETE", `/api/f/${seg(agent)}/schedules/${added.schedule.id}`).catch(() => {});
+      throw err;
+    }
+  }
+  if (out?.previousAgent && out?.previousScheduleId) {
+    const same = installed && installed.agent === out.previousAgent && installed.id === out.previousScheduleId;
+    if (!same && (await gardenerScheduleOn(api, out.previousAgent, out.previousScheduleId, brain).catch(() => false))) {
+      await api("DELETE", `/api/f/${seg(out.previousAgent)}/schedules/${out.previousScheduleId}`).catch(() => {});
+    }
+  }
+  return installed;
+}
+
+// "Garden now": fires the brain's Gardener schedule, once it is read on its
+// agent as this brain's.
+export async function fireGardener(api, brain, agent, id, force) {
+  if (!(await gardenerScheduleOn(api, agent, id, brain))) {
+    throw new Error("This brain's Gardener schedule is not on its agent. Save its Gardener settings again.");
+  }
+  return api("POST", `/api/f/${seg(agent)}/schedules/${id}/fire`, { force });
+}
 // what a row is, said beside it where its page's title does not say so
 const kindWord = (f) => (f.kind === "app" || f.kind === "brain" ? "" : "Other");
 const owns = (f) => f.role === "owner";
@@ -410,7 +465,6 @@ export function createAppsPage(page, h, shelf = "apps") {
       render();
     }
   }
-  const opId = (prefix) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   async function readGardener(f) {
     const [status, members] = await Promise.all([
       h.api("POST", `/api/f/${seg(f.name)}/ops/gardener_status`, { id: opId("gs"), input: { brain: f.name } })
@@ -635,30 +689,8 @@ export function createAppsPage(page, h, shelf = "apps") {
         }
       }
       const res = await h.api("POST", `/api/f/${seg(name)}/ops/gardener_configure`, { id: opId("gc"), input: payload });
-      const out = res.result;
-      // Install and bind the new schedule BEFORE removing the previous one so a
-      // failed install never leaves an active brain without a fallback routine.
-      let installed = null;
-      if (out?.cadence !== "off" && out?.schedule && out?.agent) {
-        const added = await h.api("POST", `/api/f/${seg(out.agent)}/schedules`, out.schedule);
-        if (!added?.schedule?.id) throw new Error("Gardener schedule did not return an id.");
-        try {
-          await h.api("POST", `/api/f/${seg(name)}/ops/gardener_configure`, {
-            id: opId("gsid"),
-            input: { brain: name, scheduleId: added.schedule.id, expectedRevision: out.revision },
-          });
-          installed = { agent: out.agent, id: added.schedule.id };
-        } catch (err) {
-          await h.api("DELETE", `/api/f/${seg(out.agent)}/schedules/${added.schedule.id}`).catch(() => {});
-          throw err;
-        }
-      }
-      if (out?.previousAgent && out?.previousScheduleId) {
-        const same = installed && installed.agent === out.previousAgent && installed.id === out.previousScheduleId;
-        if (!same) {
-          await h.api("DELETE", `/api/f/${seg(out.previousAgent)}/schedules/${out.previousScheduleId}`).catch(() => {});
-        }
-      }
+      // the agent the person chose here, or the one the panel showed them
+      await applyGardener(h.api, name, Object.hasOwn(payload, "agent") ? payload.agent : status.agent, res.result);
       gardenerDrafts.delete(name);
       gardeners.set(name, await readGardener(f));
       say(name, out?.cadence === "off" ? "Gardener turned off." : "Gardener updated.");
@@ -687,7 +719,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     render();
     try {
       if (status.agent && status.scheduleId) {
-        const res = await h.api("POST", `/api/f/${seg(status.agent)}/schedules/${status.scheduleId}/fire`, { force });
+        const res = await fireGardener(h.api, name, status.agent, status.scheduleId, force);
         say(name, res.fired ? "Gardener triggered." : (res.reason ?? "No pending captures to garden."));
       } else {
         const agent = status.agent || gardenerValues(name, status).agent || defaultAgentForGardener();
