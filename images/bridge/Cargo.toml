@@ -56,3 +56,9 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled", 
 # by (simplex/wire.rs, `valid_name`: its `mkValidName`, ported)
 unicode-properties.workspace = true
 webpki-roots.workspace = true
+
+[dev-dependencies]
+# tokio's test clock (`test-util`, no crate more): paused, it moves only
+# while every task waits, so a test steps the load watch's slices one at a
+# time (load.rs)
+tokio = { workspace = true, features = ["test-util"] }
