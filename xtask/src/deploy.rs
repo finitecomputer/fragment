@@ -335,12 +335,9 @@ fn catalog_of(d: &Deployment) -> Result<(fragment_core::catalog::Catalog, Provid
 // a deployment's `models` as the cell reads them: devstack's (models.rs),
 // which a self-hosted box (crates/box) renders the same way
 pub(crate) use devstack::models::{cell as models_cell, SlotKeys, WORKER_VAR_MAX_BYTES};
-#[cfg(test)]
-use devstack::models::TRANSCRIPTION_UNTIL_NAMED;
 
 /// The deployment's models (`models`, `models_cell`): a config naming
-/// none is read as `{}` (the cell's defaults), so it gets the transcription
-/// slot it had (`TRANSCRIPTION_UNTIL_NAMED`) too.
+/// none is read as `{}` (the cell's defaults: no transcription).
 fn models_of(d: &Deployment) -> Result<(Option<Value>, SlotKeys)> {
     let (cell, keys) = models_cell(d.models.as_ref().unwrap_or(&json!({})), false)?;
     Ok((Some(cell), keys))
@@ -3476,8 +3473,8 @@ mod tests {
     /// nowhere in the cell's variable, and its provider routing, which is,
     /// under the ceiling the price book charges; its fallback and vision on
     /// Workers AI's DeepSeek V4.1 Flash. A preview's (deploy/e2e.jsonc) names
-    /// none: its tiers are on Workers AI, and it needs no OpenRouter key to
-    /// deploy.
+    /// its transcription slot alone: its tiers are on Workers AI, and it
+    /// needs no OpenRouter key to deploy.
     #[test]
     fn a_deployments_models_bind_their_keys_and_render_without_them() {
         let rendered = |file: &str| {
@@ -3517,11 +3514,10 @@ mod tests {
         assert!(said.contains("lacks 1 of the secrets") && said.contains("models.cheap.key, models.medium.key  cargo xtask secret set fragment-openrouter-key --config /home/p/prod.jsonc"), "{said}");
 
         // the preview's: every tier on Workers AI, no key named or bound,
-        // and the transcription slot every deployment had (debt)
+        // and the transcription slot it names
         let (cell, b) = rendered("deploy/e2e.jsonc");
         let models: Value = serde_json::from_str(cell["vars"]["FRAGMENT_MODELS"].as_str().unwrap()).unwrap();
-        let until: Value = serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).unwrap();
-        assert_eq!(models, fragment_core::models::legacy(&json!({ "transcription": until })).unwrap(), "unnamed: the cell's defaults, every slot on Workers AI, transcribing on Whisper");
+        assert_eq!(models, fragment_core::models::legacy(&json!({ "transcription": whisper })).unwrap(), "the cell's defaults, every slot on Workers AI, transcribing on the Whisper it names");
         let parsed = fragment_core::models::Models::parse(Some(&models.to_string()), &fragment_core::price::PriceBook::defaults(), false).unwrap();
         assert_eq!(parsed, fragment_core::models::Models { transcription: parsed.transcription.clone(), ..fragment_core::models::Models::defaults() }, "the cell's defaults");
         assert_eq!(parsed.transcription.as_ref().map(|t| t.upstream.model()), Some("@cf/openai/whisper-large-v3-turbo"));
@@ -3599,9 +3595,10 @@ mod tests {
         let d = load(&config_file("models-fallback", &v)).unwrap();
         let n = names(&d, Some("p5")).unwrap();
         let vars = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap()["vars"].clone();
-        let until: Value = serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).unwrap();
-        let alone = json!({ "fallback": { "provider": "workers_ai", "model": "@cf/zai-org/glm-5.3" }, "transcription": until });
-        assert_eq!(vars["FRAGMENT_MODELS"], fragment_core::models::legacy(&alone).unwrap().to_string(), "and the transcription slot it had");
+        let alone = json!({ "fallback": { "provider": "workers_ai", "model": "@cf/zai-org/glm-5.3" } });
+        assert_eq!(vars["FRAGMENT_MODELS"], fragment_core::models::legacy(&alone).unwrap().to_string(), "and no transcription slot: none named");
+        let parsed = fragment_core::models::Models::parse(vars["FRAGMENT_MODELS"].as_str(), &fragment_core::price::PriceBook::defaults(), false).unwrap();
+        assert_eq!(parsed.transcription, None, "a config naming no transcription slot transcribes nothing");
         // Tinfoil's, its price in the cell's variable and its key bound for its slot alone
         v["models"] = tinfoil(listed.clone());
         let d = load(&config_file("models-tinfoil", &v)).unwrap();
