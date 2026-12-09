@@ -1187,15 +1187,15 @@ const TOLD_FILLING: &str = "(told: Your computer is almost full: only 2.4 GB of 
 /// Its agent told to make room: a read that finds its disk filling (the
 /// `disk` lever, as a read after a save: a 20 GB disk with 9 GB free by
 /// `df` whose `/data` restores to 14.2 GB, 2.4 GB of room) reaches its
-/// guest at its next read of its view (the bridge's, a few seconds apart
-/// in the stub: the `saves` lever's `heard`), and its agent's next turn carries
+/// guest at its next read of its view (the bridge's, at the notice the
+/// read sends: the `saves` lever's `heard`), and its agent's next turn carries
 /// the line first in its note, which the stub's scripted runtime says back;
 /// the turn after carries none (once per read). A read with room again,
 /// once its guest read it, tells nothing. Starts and ends awake. Answers
 /// how many replies of its agent it added.
 fn told_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) -> Result<crate::api::Reply>) -> Result<usize> {
-    // its bridge reads its view every few seconds (the stub's
-    // BRIDGE_COMPUTER_EVERY_MS), well within this; an image's, a minute apart
+    // its bridge reads its view at the notice the disk's read sends, well
+    // within this
     let reread = Duration::from_secs(60 + 30);
     let heard = || lever(api, c.id, "saves").ok().and_then(|r| r.body["heard"].as_i64()).unwrap_or(0);
     let replies = || agent_replies(&records(api, c.owner, c.chat, "chat"), c.identity);

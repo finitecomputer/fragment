@@ -7,23 +7,28 @@ unfinished design, not debt. From 2026-12-02, a PR that adds or changes
 an entry for code kept for older releases, moves or rollbacks also names
 the date by which it goes (AGENTS.md, "Rules and approvals").
 
-## A bridge reads every chat every 30 s while notices are refused
+## A bridge reads every chat and its view every 30 s while notices are refused
 
 - **Shortcut:** a bridge that the platform refuses
   `GET /api/computer/notices` (a 4xx: a cell before that route) reads
-  every chat it follows every `NOTICES_REFUSED_SWEEP_MS` (30 s), saying
-  `notices.refused` each time (images/bridge/src/driver.rs, `notices`).
+  every chat it follows, and its computer's view, every
+  `NOTICES_REFUSED_SWEEP_MS` (30 s), saying `notices.refused` each time.
+  One whose socket opens without saying `{"type":"computer"}` (a cell
+  with the route, before it told the view's changes) reads its view at
+  that beat while the socket is open (images/bridge/src/driver.rs,
+  `notices`).
 - **Why:** a computer's image is pinned apart from the cell's release, so
-  a cell rolled back past the route can meet a bridge that follows chats
-  by their notices alone; without this it would hear nothing until it
-  starts again.
+  a cell rolled back past the route, or past the view's notices, can meet
+  a bridge that follows chats and its view by their notices alone;
+  without this it would hear nothing until it starts again.
 - **Risk:** while refused, a message waits up to 30 s for its turn, and
   each awake computer reads every chat it follows every 30 s (200 chats:
-  about seven reads a second).
-- **Delete when:** production has served the route for a week with no
-  rollback target before it, by 2027-01-31: a refused socket is asked
-  again on the backoff, as a failed one is, and
-  `NOTICES_REFUSED_SWEEP_MS` goes.
+  about seven reads a second), and its view. Its view alone, read every
+  30 s against an older cell, is twice what the poll it replaced read.
+- **Delete when:** production has served the route and the view's
+  notices for a week with no rollback target before them, by 2027-01-31:
+  a refused socket is asked again on the backoff, as a failed one is,
+  the view is read only when told, and `NOTICES_REFUSED_SWEEP_MS` goes.
 
 ## A move's chat is a meta row
 

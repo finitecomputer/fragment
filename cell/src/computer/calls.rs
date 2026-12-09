@@ -191,6 +191,22 @@ impl Call for Worked {
     type Answer = Done;
 }
 
+/// What its guest reads of it changed where it is not kept (an agent's
+/// `agent.json`, its owner's Vault or connections): its guest is told to
+/// read its view again (`ComputerCell::view_changed`). With `connections`,
+/// the states it kept of its owner's connections are forgotten first, and
+/// read again from where they are kept as its guest reads.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ViewChanged {
+    #[serde(default)]
+    pub connections: bool,
+}
+
+impl Call for ViewChanged {
+    const PATH: &'static str = "/computer/view-changed";
+    type Answer = Done;
+}
+
 /// Its owner's seat, as the registry pushes it (registry/orgs.rs).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

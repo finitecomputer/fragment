@@ -133,6 +133,11 @@ pub struct Computer {
     /// it cannot take back): none of their cores starts here again.
     #[serde(default, rename = "simplexMoved")]
     pub simplex_moved: Vec<String>,
+    /// A part of it went unread at the platform (its owner's Vault, or
+    /// their connections' states): its credentials may be short, and it is
+    /// read again shortly (`driver::reread`). False from a platform before it.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// A computer's disk, as its view says it: the room it has left before its
