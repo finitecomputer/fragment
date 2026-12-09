@@ -173,6 +173,8 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     let signed_in = until_in_frame(&mut b, &page, &base, SIGNED_IN);
     let me = b.eval_in_frame(&page, &base, "fetch('/api/identities/me', { headers: { 'x-fragment-shell': '1' } }).then((r) => r.json()).then((j) => j.email)").unwrap_or(Value::Null);
     let session = |c: &Value| c["name"] == "fragment_session" && c["value"].as_str().is_some_and(|v| !v.is_empty());
+    // what a FAIL may print of the jar: names and partitions, no values
+    let shown = |jar: &[Value]| jar.iter().map(|c| json!({ "name": c["name"], "domain": c["domain"], "partitionKey": c["partitionKey"] })).collect::<Vec<_>>();
     let jar: Vec<Value> = b.cookies()?.into_iter().filter(session).collect();
     let partitioned = !jar.is_empty() && jar.iter().all(|c| c["partitionKey"]["topLevelSite"] == "http://embedder.localhost");
     let own = b.open(&format!("{base}/"))?;
@@ -181,7 +183,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     s.ok(
         "the person signs in in the frame by their passkey, as anywhere; the session's cookie lives in the embedder's partition alone, and the home's own page stays signed out (401)",
         signed_in && me == ada && partitioned && at_home == json!(401),
-        json!({ "signed in": signed_in, "email": me, "cookies": jar, "home's own page": at_home }),
+        json!({ "signed in": signed_in, "email": me, "cookies": shown(&jar), "home's own page": at_home }),
     );
     let shots = s.dir("embed");
     for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
@@ -190,6 +192,32 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
         let _ = b.screenshot(&page, &shots.join(format!("embedded-{width}.png")));
     }
     b.viewport(&page, 1280, 800, false)?;
+
+    // the shell's own dialogs frame the platform's pages under the
+    // embedder's page too: a new app's share sheet
+    let made = b.eval_in_frame(
+        &page,
+        &base,
+        "(async () => { const r = await fetch('/api/fragments', { method: 'POST', headers: { 'x-fragment-shell': '1', 'content-type': 'application/json' }, body: JSON.stringify({ label: 'embedded-share' }) }); const j = await r.json(); \
+if (!j.name) return `no app: ${r.status}`; const f = document.createElement('iframe'); f.id = 'e2e-share'; f.src = `/share/${encodeURIComponent(j.name)}`; document.body.append(f); return j.name; })()",
+    )?;
+    let sheet = "(() => { try { return document.getElementById('e2e-share').contentDocument.title.startsWith('Share') } catch { return false } })()";
+    let shared = until_in_frame(&mut b, &page, &base, sheet);
+    let _ = b.eval_in_frame(&page, &base, "document.getElementById('e2e-share')?.remove()");
+    s.ok("in the embedder's frame, the shell's share sheet for an app shows (the embedder above it is let frame it)", shared, &made);
+
+    // connecting an account needs the home's own tab: the frame says so,
+    // and opens no window that could not finish it
+    b.eval_in_frame(&page, &base, "location.assign('/settings')")?;
+    let offered = until_in_frame(&mut b, &page, &base, "!!document.querySelector('#settings-connections [data-action=connect]')");
+    let pressed = "(() => { const go = document.querySelector('#settings-connections [data-action=connect]'); go.click(); \
+const said = go.closest('[data-provider]').querySelector('.provider-said'); const a = said?.querySelector('a[target=_blank]'); return [!!said?.textContent.includes(\"this home's own tab\"), a?.href ?? null]; })()";
+    let said = if offered { b.eval_in_frame(&page, &base, pressed)? } else { Value::Null };
+    s.ok(
+        "in the embedder's frame, Connect says connecting works in the home's own tab and links to it, opening no window",
+        offered && said == json!([true, format!("{base}/settings")]),
+        json!({ "offered": offered, "said": said }),
+    );
 
     // the embedder's own page writes nothing as the person: its requests
     // carry the frame's cookie, and the home refuses them by their origin
@@ -208,11 +236,21 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
         json!({ "sent": sent, "answers": answers, "still signed in": still }),
     );
 
+    // another account, in the frame: the switch's pages show there, on to
+    // the door's sign-in, and the person signs in again
+    b.eval_in_frame(&page, &base, "(() => { const f = document.createElement('form'); f.method = 'post'; f.action = '/auth/switch'; document.body.append(f); f.submit(); })()")?;
+    let at_door = until_in_frame(&mut b, &page, &door, "document.querySelector('main')?.dataset.ready === '1'");
+    if at_door {
+        b.eval_in_frame(&page, &door, &fill)?;
+    }
+    let again = at_door && until_in_frame(&mut b, &page, &base, SIGNED_IN);
+    s.ok("\"Use another account\" in the frame goes on there to the door's sign-in (not a page the browser blocks), and signs the person in again", at_door && again, json!({ "at the door": at_door, "signed in again": again }));
+
     // signing out in the frame (the shell's form) ends it
     b.eval_in_frame(&page, &base, "(() => { const f = document.createElement('form'); f.method = 'post'; f.action = '/auth/logout'; document.body.append(f); f.submit(); })()")?;
     let out = until_in_frame(&mut b, &page, &base, &format!("{SIGNED_IN}.then((s) => s === 401)"));
     let left: Vec<Value> = b.cookies()?.into_iter().filter(session).collect();
-    s.ok("signing out in the frame ends the session, and its cookie leaves the embedder's partition", out && left.is_empty(), json!({ "signed out": out, "cookies": left }));
+    s.ok("signing out in the frame ends the session, and its cookie leaves the embedder's partition", out && left.is_empty(), json!({ "signed out": out, "cookies": shown(&left) }));
 
     // top-level, the same platform signs in as it always did: its own cookie
     let top = sign_in(&mut b, &page, api, &door, ada)?;
@@ -220,7 +258,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     s.ok(
         "signed in top-level on the same platform, the session's cookie is the platform's own (no partition), as without an embedder",
         top.is_some() && own.len() == 1 && own[0]["partitionKey"].is_null(),
-        json!(own),
+        json!(shown(&own)),
     );
     Ok(())
 }

@@ -448,7 +448,23 @@ async fn callback(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResu
 }
 
 /// Sign-in's routes on the platform origin (the router sends only these).
-pub async fn platform(mut req: Request, env: &Env, ctx: &Context, cfg: &Config, url: &Url, segments: &[&str]) -> CellResult<Response> {
+/// A page of theirs that no page may frame (`unframed`), asked for by the
+/// embedder's frame (`Jar::Embedder`), may be shown there as the shell is:
+/// a switch, a sign-out or a sign-in that did not finish goes on in the
+/// frame, where a page the browser blocked would leave the person stuck.
+pub async fn platform(req: Request, env: &Env, ctx: &Context, cfg: &Config, url: &Url, segments: &[&str]) -> CellResult<Response> {
+    let jar = Jar::of(&req, cfg)?;
+    let mut resp = routes(req, env, ctx, cfg, url, segments).await?;
+    let unframed = resp.headers().get("content-security-policy")?.as_deref() == Some("frame-ancestors 'none'");
+    if jar == Jar::Embedder && unframed {
+        let h = resp.headers_mut();
+        h.set("content-security-policy", &format!("frame-ancestors {}", cfg.shown().shell()))?;
+        h.delete("x-frame-options")?;
+    }
+    Ok(resp)
+}
+
+async fn routes(mut req: Request, env: &Env, ctx: &Context, cfg: &Config, url: &Url, segments: &[&str]) -> CellResult<Response> {
     let method = req.method();
     let platform = cfg.platform();
     {

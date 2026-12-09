@@ -57,11 +57,51 @@ pub struct Shown {
     embedder: Option<String>,
 }
 
+/// Why `embedder` may not show `platform`'s pages, if it may not (both
+/// origins, `is_origin`):
+///
+/// - Not over https: a CSP's `http:` source admits its `https:` twin
+///   too, another origin. A dev stack's own machine (`localhost`, a
+///   `*.localhost`, a loopback address) is the exception.
+/// - The platform's own site: within one site a browser sends the
+///   platform's top-level cookie into the frame beside the one it keeps
+///   for the embedder, under one name, so the frame could act as another
+///   session. Each host's site is taken as its last two labels (no Public
+///   Suffix List here): that refuses more than a browser's sites would
+///   (`a.co.uk` and `b.co.uk`), never less.
+pub fn embedder_refused(embedder: &str, platform: &str) -> Option<&'static str> {
+    let (Ok(e), Ok(p)) = (url::Url::parse(embedder), url::Url::parse(platform)) else { return Some("an embedder and its platform are origins") };
+    let this_machine = |u: &url::Url| match u.host() {
+        Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let site = |u: &url::Url| {
+        let host = u.host_str().unwrap_or("");
+        let labels: Vec<&str> = host.rsplitn(3, '.').take(2).collect();
+        let parent = match u.host() {
+            Some(url::Host::Domain(_)) => labels.into_iter().rev().collect::<Vec<_>>().join("."),
+            _ => host.to_string(),
+        };
+        (u.scheme().to_string(), parent)
+    };
+    if e.scheme() != "https" && !this_machine(&e) {
+        return Some("an embedder is served over https (a dev stack's own machine aside)");
+    }
+    if site(&e) == site(&p) {
+        return Some("an embedder is another site than the platform's");
+    }
+    None
+}
+
 impl Shown {
     pub fn new(platform: &str, embedder: Option<&str>) -> Shown {
         assert!(is_origin(platform), "the platform is named by its origin: {platform:?}");
         assert!(embedder.is_none_or(is_origin), "an embedder is named by its origin: {embedder:?}");
-        assert!(embedder != Some(platform), "the platform's own origin embeds nothing of its own");
+        if let Some(why) = embedder.and_then(|e| embedder_refused(e, platform)) {
+            panic!("{why}: {embedder:?} for {platform:?}");
+        }
         Shown { platform: platform.to_string(), embedder: embedder.map(str::to_string) }
     }
 
@@ -237,6 +277,33 @@ mod tests {
     #[should_panic(expected = "the platform is named by its origin")]
     fn a_platform_that_is_no_origin_is_never_named() {
         Shown::new("https://fragment.club https://evil.example", None);
+    }
+
+    // Goal: an embedder is https (a dev stack's own machine aside) and
+    // another site than the platform's; its last two labels stand for its
+    // site, so a doubt refuses.
+    #[test]
+    fn an_embedder_is_another_site_over_https() {
+        for (embedder, platform) in [
+            ("https://finite.chat", "https://ada.homes.finite.house"),
+            ("http://embedder.localhost:8791", "http://127.0.0.1:8790"),
+            ("https://finite.chat", "http://h.fragment.localhost:8790"),
+        ] {
+            assert_eq!(embedder_refused(embedder, platform), None, "{embedder} for {platform}");
+        }
+        for (embedder, platform, why) in [
+            ("http://portal.example.com", "https://home.example.com", "https"),
+            ("https://portal.example.com", "https://home.example.com", "another site"),
+            ("https://example.com", "https://home.example.com", "another site"),
+            ("https://a.b.example.com", "https://c.example.com:8443", "another site"),
+            ("https://a.co.uk", "https://b.co.uk", "another site"),
+            ("http://127.0.0.1:9000", "http://127.0.0.1:8790", "another site"),
+            ("https://home.example.com", "https://home.example.com", "another site"),
+        ] {
+            let refused = embedder_refused(embedder, platform);
+            assert!(refused.is_some_and(|r| r.contains(why)), "{embedder} for {platform}: {refused:?}");
+        }
+        assert!(std::panic::catch_unwind(|| Shown::new("https://home.example.com", Some("https://portal.example.com"))).is_err());
     }
 
     #[test]

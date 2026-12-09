@@ -300,6 +300,9 @@ impl Config {
                 if !k.embedded_by.as_deref().is_none_or(fragment_core::frames::is_origin) {
                     return Err(invalid("passkeys.embedded_by", "an origin (scheme://host[:port], lower case, no path): the one page that may frame the sign-in"));
                 }
+                if let Some(why) = k.embedded_by.as_deref().and_then(|e| fragment_core::frames::embedder_refused(e, origin.origin().ascii_serialization().as_str())) {
+                    return Err(invalid("passkeys.embedded_by", why));
+                }
                 let passkeys = crate::passkeys::PasskeysConfig { rp_id: k.rp_id, origin, rp_name: k.rp_name.unwrap_or_else(|| "Fragment".into()), state_dir: k.state_dir, inviter, embedded_by: k.embedded_by };
                 return Config::with_passkeys(raw.listen, &raw.public_url, secret, passkeys, clients);
             }
@@ -528,7 +531,8 @@ mod tests {
         };
         assert_eq!(embedder("").unwrap(), None);
         assert_eq!(embedder(r#","embedded_by":"https://finite.chat""#).unwrap().as_deref(), Some("https://finite.chat"));
-        for bad in ["https://finite.chat/", "https://*.finite.chat", "https://finite.chat https://evil.example", "https://Finite.chat", "'self'", ""] {
+        // and over https, another site than the platform's (frames.rs `embedder_refused`)
+        for bad in ["https://finite.chat/", "https://*.finite.chat", "https://finite.chat https://evil.example", "https://Finite.chat", "'self'", "", "http://finite.chat", "https://portal.example.com"] {
             let refused = embedder(&format!(r#","embedded_by":{bad:?}"#));
             assert!(matches!(refused, Err(ConfigError::Invalid { field: "passkeys.embedded_by", .. })), "{bad}");
         }

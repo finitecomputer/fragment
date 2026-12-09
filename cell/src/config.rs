@@ -504,10 +504,14 @@ fn inbox_url(env: &Env) -> Option<String> {
     Some(url)
 }
 
-/// `FRAGMENT_EMBEDDED_BY`: an origin, as the platform's is, or none.
-fn embedded_by(env: &Env) -> Option<String> {
+/// `FRAGMENT_EMBEDDED_BY`: an origin, as the platform's is, over https and
+/// another site than `platform`'s (`frames::embedder_refused`), or none.
+fn embedded_by(env: &Env, platform: &str) -> Option<String> {
     let url = var(env, "FRAGMENT_EMBEDDED_BY")?.trim_end_matches('/').to_string();
     assert!(fragment_core::frames::is_origin(&url), "FRAGMENT_EMBEDDED_BY is an origin (scheme://host[:port], lower case, no path)");
+    if let Some(why) = fragment_core::frames::embedder_refused(&url, platform) {
+        panic!("FRAGMENT_EMBEDDED_BY: {why}");
+    }
     Some(url)
 }
 
@@ -655,6 +659,7 @@ impl Config {
         let models = models(env, egress_local);
         let levers_fleet = levers_fleet(egress_local, host_label_suffix.is_some());
         let test_secret = test_secret(env, levers_fleet);
+        let embedded_by = embedded_by(env, &platform_url);
         Config {
             connectors: connectors(env),
             codestorage: codestorage(env),
@@ -696,7 +701,7 @@ impl Config {
             }),
             platform_url,
             inbox_url: inbox_url(env),
-            embedded_by: embedded_by(env),
+            embedded_by,
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
                 assert!(id != "default", "AI_GATEWAY_ID names the deployment's own gateway: `default` makes one that logs (spike S4)");
