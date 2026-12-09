@@ -30,19 +30,21 @@ fn asked_in_turn(l: &mut Lifecycle, agent: &str, for_ms: i64, at: i64) -> Step {
 
 /// Its alarms up to `until`, fired as the DO fires them, each awake save
 /// answered (kept): when each was asked, when it began to sleep (if it
-/// did), and what it metered.
-fn alarms(l: &mut Lifecycle, until: i64) -> (Vec<i64>, Option<i64>, Vec<(i64, i64)>) {
-    let (mut saves, mut metered) = (vec![], vec![]);
+/// did), what it metered, and when each reminder came, of whom.
+#[allow(clippy::type_complexity)]
+fn alarms(l: &mut Lifecycle, until: i64) -> (Vec<i64>, Option<i64>, Vec<(i64, i64)>, Vec<(i64, String)>) {
+    let (mut saves, mut metered, mut reminded) = (vec![], vec![], vec![]);
     let meter = |s: &Step, metered: &mut Vec<(i64, i64)>| metered.extend(s.actions.iter().filter_map(|a| if let Action::Meter { from_ms, to_ms } = a { Some((*from_ms, *to_ms)) } else { None }));
     // bounded: a day of alarms, every METER_EVERY_MS at the most
     for _ in 0..1_000 {
-        let Some(at) = l.next_alarm().filter(|at| *at <= until) else { return (saves, None, metered) };
+        let Some(at) = l.next_alarm().filter(|at| *at <= until) else { return (saves, None, metered, reminded) };
         let s = l.apply(Event::Alarm, at);
         meter(&s, &mut metered);
-        if let Some(Action::Sleep { .. }) = s.actions.last() {
-            return (saves, Some(at), metered);
+        reminded.extend(s.actions.iter().filter_map(|a| if let Action::Remind { agent, .. } = a { Some((at, agent.clone())) } else { None }));
+        if s.actions.iter().any(|a| matches!(a, Action::Sleep { .. })) {
+            return (saves, Some(at), metered, reminded);
         }
-        if let Some(Action::Hold { generation }) = s.actions.last().cloned() {
+        if let Some(generation) = s.actions.iter().find_map(|a| if let Action::Hold { generation } = a { Some(*generation) } else { None }) {
             saves.push(at);
             let (_, _, seq) = save_asked(&l.apply(Event::Held { generation, held: true }, at + 100));
             assert_eq!(l.apply(Event::Saved { generation, seq }, at + 200).actions, vec![Action::Unhold { generation }]);
@@ -77,10 +79,11 @@ fn an_awake_hold_keeps_it_awake_to_its_end_and_no_further() {
     assert_eq!(s.refused, None, "asked from a turn: taken");
     let until = T + 11_000 + 3 * HOUR;
     let hold = l.awake_holds().next().cloned().expect("its hold");
-    assert_eq!(hold, AwakeHold { agent: JUNIPER.into(), reason: "an overnight crawl".into(), generation: g, since_ms: T + 11_000, until_ms: until });
+    assert_eq!(hold, AwakeHold { agent: JUNIPER.into(), reason: "an overnight crawl".into(), generation: g, since_ms: T + 11_000, until_ms: until, reminded: false });
     assert_eq!(told(&l), vec![ComputerNotice::Awake { agent: JUNIPER.into(), reason: "an overnight crawl".into(), since: T + 11_000, until }]);
-    let (saves, slept_at, metered) = alarms(&mut l, T + 5 * HOUR);
+    let (saves, slept_at, metered, reminded) = alarms(&mut l, T + 5 * HOUR);
     assert_eq!(slept_at, Some(until), "it sleeps at the hold's end, never before, no idle wait after");
+    assert_eq!(reminded, vec![(until - AWAKE_REMIND_MS, JUNIPER.to_string())], "its agent reminded once, AWAKE_REMIND_MS before its end");
     // saved through its job as through a turn, its turn's end first
     assert!(saves.len() >= 11 && saves.windows(2).all(|w| w[1] - w[0] <= SAVE_EVERY_MS), "saved every SAVE_EVERY_MS while held: {saves:?}");
     // metered as any awake time: one run from its start to its sleep
@@ -167,7 +170,7 @@ fn an_awake_ask_again_moves_its_end_later_never_earlier() {
     // again, sooner: nothing earlier, its words the newest
     let s = l.apply(Event::AwakeAsked { agent: JUNIPER.into(), reason: "the crawl, part two".into(), for_ms: HOUR }, T + 12_000);
     assert_eq!(s.refused, None);
-    let want = AwakeHold { agent: JUNIPER.into(), reason: "the crawl, part two".into(), generation: g, since_ms: T + 11_000, until_ms: T + 11_000 + 3 * HOUR };
+    let want = AwakeHold { agent: JUNIPER.into(), reason: "the crawl, part two".into(), generation: g, since_ms: T + 11_000, until_ms: T + 11_000 + 3 * HOUR, reminded: false };
     assert_eq!(l.awake, vec![want.clone()]);
     // again, later: its end moves, its first ask stays
     ask(&mut l, JUNIPER, AWAKE_FOR_MAX_MS, T + 2 * HOUR);
@@ -217,7 +220,7 @@ fn an_end_or_its_owners_stop_lets_it_sleep_as_it_would_have() {
     l.apply(Event::Wake { why: Wake::Record }, T + HOUR);
     l.apply(Event::AwakeEnded { agent: JUNIPER.into() }, T + HOUR + 1_000);
     assert_eq!(l.save_due_ms(), Some(T + HOUR + 1_000 + SAVE_SETTLE_MS), "its job's end is saved as a turn's end is");
-    let (saves, slept_at, _) = alarms(&mut l, T + 3 * HOUR);
+    let (saves, slept_at, _, _) = alarms(&mut l, T + 3 * HOUR);
     assert_eq!((saves.first().copied(), slept_at), (Some(T + HOUR + 1_000 + SAVE_SETTLE_MS), Some(T + HOUR + IDLE_MS)));
     // a hold that ran out while a wake holds it: saved the same way
     let mut l = Lifecycle::new();
@@ -257,7 +260,7 @@ fn an_awake_hold_never_outlives_its_start() {
     l.apply(Event::Opened { socket: Socket::Keepalive }, T + 10_000);
     ask(&mut l, JUNIPER, AWAKE_FOR_MAX_MS, T + 11_000);
     l.apply(Event::Closed { socket: Socket::Keepalive }, T + 12_000);
-    let (saves, _, _) = alarms(&mut l, T + HOUR);
+    let (saves, _, _, _) = alarms(&mut l, T + HOUR);
     assert!(!saves.is_empty(), "saved while held");
     let s = l.apply(Event::Exited { generation: g }, T + HOUR + 60_000);
     let ended = s.ended.expect("its life ended");
@@ -274,7 +277,7 @@ fn an_awake_hold_never_outlives_its_start() {
     // a hold of another start: nothing kept, nothing told, gone at the next event
     let mut l = Lifecycle::new();
     let g = started(&mut l, T);
-    l.awake.push(AwakeHold { agent: JUNIPER.into(), reason: "a crawl".into(), generation: g - 1, since_ms: T, until_ms: T + HOUR });
+    l.awake.push(AwakeHold { agent: JUNIPER.into(), reason: "a crawl".into(), generation: g - 1, since_ms: T, until_ms: T + HOUR, reminded: false });
     assert!(l.awake_holds().next().is_none() && !l.wanted(T + IDLE_MS) && told(&l).is_empty());
     l.apply(Event::Alarm, T + 60_000);
     assert!(l.awake.is_empty());
@@ -297,4 +300,61 @@ fn its_owner_is_told_of_a_hold_with_stop() {
     let stop = &said.actions[0];
     assert_eq!((stop.label.as_str(), stop.post.as_deref(), stop.body.clone(), stop.done.as_deref()), ("Stop", Some("/api/computers/computer:aa/awake/stop"), Some(json!({ "agent": JUNIPER })), Some("Your computer can sleep now")));
     assert!(!said.must_answer && !said.dismissible && !said.quiet && said.actions.len() == 1);
+}
+
+/// Goal (FIN-1198, approved on 2026-12-09: one reminder a hold): its agent
+/// is reminded of its hold's end `AWAKE_REMIND_MS` before it, once, as a
+/// routine on its own `tasks` keyed by its hold and its end, which says its
+/// reason and how to ask again or end; replayed, the same key. Asked again
+/// later, the new end is reminded of again; asked with no more than
+/// `AWAKE_REMIND_MS` left, or again so, nothing (the asking turn knows).
+/// A hold stored before reminders is reminded once. Method: each event at
+/// the reminder's edge, and the stored text.
+#[test]
+fn its_agent_is_reminded_once_before_its_end() {
+    let mut l = Lifecycle::new();
+    started(&mut l, T);
+    asked_in_turn(&mut l, JUNIPER, 2 * HOUR, T + 10_000);
+    let until = T + 11_000 + 2 * HOUR;
+    let due = until - AWAKE_REMIND_MS;
+    assert!(l.next_alarm().is_some_and(|at| at <= due), "its alarm comes by its reminder");
+    let reminds = |s: &Step| s.actions.iter().filter(|a| matches!(a, Action::Remind { .. })).cloned().collect::<Vec<_>>();
+    assert!(reminds(&l.apply(Event::Alarm, due - 1)).is_empty(), "not a ms before");
+    let at_due = reminds(&l.apply(Event::Alarm, due));
+    let key = format!("awake:{}:{until}", T + 11_000);
+    assert_eq!(at_due, vec![Action::Remind { agent: JUNIPER.into(), key: key.clone(), text: awake_reminder("an overnight crawl") }]);
+    let Action::Remind { text, .. } = &at_due[0] else { unreachable!() };
+    assert!(text.contains("30 more minutes") && text.contains("\"an overnight crawl\"") && text.contains("fragment awake --end") && text.contains("--for <time>"), "{text}");
+    assert!(reminds(&l.apply(Event::Alarm, due + 1)).is_empty() && reminds(&l.apply(Event::Alarm, due + 60_000)).is_empty(), "once");
+    // stored, read again: reminded still, never again
+    let text = serde_json::to_string(&l).unwrap();
+    assert!(text.contains(r#""reminded":true"#), "{text}");
+    let (mut read, _) = Lifecycle::read(&text).unwrap();
+    assert!(reminds(&read.apply(Event::Alarm, due + 120_000)).is_empty());
+    // asked again sooner, from a turn: its end stays, and so does its reminder
+    l.apply(Event::Opened { socket: Socket::Keepalive }, due + 180_000);
+    let s = ask(&mut l, JUNIPER, 20 * 60_000, due + 180_000);
+    assert!(reminds(&s).is_empty() && l.awake[0].until_ms == until && l.awake[0].reminded, "{l:?}");
+    // asked again later: a new end, reminded of again, at its own time
+    let later = due + 240_000 + 2 * HOUR;
+    let s = ask(&mut l, JUNIPER, 2 * HOUR, due + 240_000);
+    l.apply(Event::Closed { socket: Socket::Keepalive }, due + 250_000);
+    assert!(reminds(&s).is_empty() && l.awake[0].until_ms == later && !l.awake[0].reminded, "{l:?}");
+    assert_eq!(reminds(&l.apply(Event::Alarm, later - AWAKE_REMIND_MS)), vec![Action::Remind { agent: JUNIPER.into(), key: format!("awake:{}:{later}", T + 11_000), text: awake_reminder("an overnight crawl") }]);
+    // a hold asked with no more than AWAKE_REMIND_MS left: never reminded
+    let mut l = Lifecycle::new();
+    started(&mut l, T);
+    asked_in_turn(&mut l, FRED, AWAKE_REMIND_MS, T + 10_000);
+    assert!(l.awake[0].reminded && l.awake_reminder_ms().is_none());
+    let (_, slept_at, _, reminded) = alarms(&mut l, T + HOUR);
+    assert_eq!((slept_at, reminded), (Some(T + 11_000 + AWAKE_REMIND_MS), vec![]), "it sleeps at its end, its agent told nothing more");
+    // a hold stored before reminders were kept: reminded once, at its time
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.awake.push(AwakeHold { agent: FRED.into(), reason: "a crawl".into(), generation: g, since_ms: T, until_ms: T + 2 * HOUR, reminded: false });
+    let mut stored: serde_json::Value = serde_json::to_value(&l).unwrap();
+    assert!(stored["awake"][0].get("reminded").is_none(), "false is never written");
+    stored["awake"][0].as_object_mut().unwrap().remove("reminded");
+    let (mut read, _) = Lifecycle::read(&stored.to_string()).unwrap();
+    assert_eq!(reminds(&read.apply(Event::Alarm, T + 2 * HOUR - AWAKE_REMIND_MS)).len(), 1);
 }

@@ -1649,6 +1649,7 @@ impl ComputerCell {
                         reported.extend(self.stop(generation, saved, until_ms).await);
                     }
                 }
+                Action::Remind { agent, key, text } => self.remind(&agent, key, text).await,
                 Action::Meter { from_ms, to_ms } => {
                     // kept until the owner's ledger has it: a flush that fails
                     // is tried again at the next interval, or the next wake
@@ -4725,6 +4726,19 @@ impl ComputerCell {
         let hold = life.awake_holds().find(|h| h.agent == agent);
         self.say(json!({ "computer": id, "awake": hold.is_some(), "forMs": for_ms }), json!({ "agent": agent }));
         Ok(AwakeHeld { since: hold.map(|h| h.since_ms), until: hold.map(|h| h.until_ms), always_on: life.always_on() })
+    }
+
+    /// Its agent reminded of its awake hold's end (FIN-1198): a routine on
+    /// its own `tasks`, as its owner's ask, in their home, posted once by
+    /// its key. One that fails is logged, never tried again: the hold still
+    /// ends at its time, and its owner sees it.
+    async fn remind(&self, agent: &str, key: String, text: String) {
+        let r = crate::fragment::call(&self.env, agent, &crate::fragment::calls::Routine { key, text, chat: None }).await;
+        let id = self.meta(MetaKey::Id).ok().flatten();
+        match r {
+            Ok(()) => self.say(json!({ "computer": id, "awake": "reminded" }), json!({ "agent": agent })),
+            Err(e) => self.say_failed(json!({ "computer": id, "awake": "unreminded", "error": e.code }), json!({ "agent": agent, "message": e.message })),
+        }
     }
 
     /// An agent's awake hold ended (its own end, its owner's Stop, its

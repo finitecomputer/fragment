@@ -427,9 +427,11 @@ impl Call for Whose {
     type Answer = Owned;
 }
 
-/// The finite.computer move's routine (migrations.rs), appended to this
-/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`),
-/// naming the chat its Yes named, if any (FIN-702).
+/// A routine of the platform's for this agent fragment, appended to its own
+/// `tasks` once by its `key` (runs_on.rs `move_routine`), as its owner's
+/// ask: the finite.computer move's (migrations.rs), naming the chat its Yes
+/// named, if any (FIN-702), and an awake hold's reminder (computer
+/// object.rs `remind`, FIN-1198), in its owner's home.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Routine {
     pub key: String,

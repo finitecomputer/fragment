@@ -211,6 +211,10 @@ pub enum Action {
     Look { generation: u64 },
     /// Meter awake time from `from_ms` to `to_ms` to the owner.
     Meter { from_ms: i64, to_ms: i64 },
+    /// Remind `agent` that its awake hold ends soon (`AWAKE_REMIND_MS`): a
+    /// routine on its own `tasks`, `text`, as its owner's ask, its record's
+    /// id `key` (posted once, whoever posts it again).
+    Remind { agent: String, key: String, text: String },
 }
 
 /// What the computer says of its saves in its view (its `why`), as one

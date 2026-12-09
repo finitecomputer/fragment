@@ -1223,6 +1223,11 @@ the debt ledger's ("Awake holds") until long jobs run elsewhere.
   it would have with none, at once if nothing else holds it.
 - **Saved as a turn is** while it holds, every 15 minutes, and once its
   job settles after its end.
+- **Its agent is reminded**, once, 30 minutes before its end (approved
+  on 2026-12-09): a routine on its own `tasks`, as its owner's ask, in
+  their home (docs/chat-records.md, `tasks`), saying its reason and how to
+  ask again or end. A hold asked with no more than that left gets none
+  (its turn knows), and a later end asked again gets its own.
 - **Its owner is told** (`awake`, above): one notice a hold, docked in
   its agent's chat, with Stop.
 

@@ -19,7 +19,7 @@ mod simulation;
 #[cfg(test)]
 mod tests;
 
-pub use awake_hold::{awake_ask_refused, AwakeHold};
+pub use awake_hold::{awake_ask_refused, awake_reminder, AwakeHold};
 pub use event::{Action, Ended, Event, Rules, SaveNote, Socket, Step, Wake};
 pub use saving::Saving;
 pub use starts::{alive, unplanned_start, Alive};
@@ -555,8 +555,9 @@ impl Lifecycle {
                     Some(idle) => meter.min(idle),
                     None => meter,
                 };
-                // an awake hold goes from its owner's notices at its end
-                if let Some(end) = self.awake_ends_ms() {
+                // an awake hold goes from its owner's notices at its end,
+                // its agent reminded before it
+                if let Some(end) = self.awake_ends_ms().into_iter().chain(self.awake_reminder_ms()).min() {
                     at = at.min(end);
                 }
                 match self.saving {
@@ -1137,8 +1138,10 @@ impl Lifecycle {
             }
             (Phase::Failed { .. }, Event::Alarm) => {}
         }
-        // an awake hold is its start's, while awake, until its end
+        // an awake hold is its start's, while awake, until its end, its
+        // agent reminded before it
         self.awake_kept(now_ms);
+        self.awake_reminds(now_ms, &mut step);
         // an export's ask is for a computer that runs: one whose start
         // failed, or whose life ended, has none (its export asks again)
         if self.running().is_none() {
