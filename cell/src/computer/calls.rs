@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use fragment_core::computer::Wake;
 use fragment_core::connection_accounts::Held;
-use fragment_proto::computer::{AwakeHeld, ComputerView, ProviderState};
+use fragment_proto::computer::{AwakeHeld, AwakeStop, ComputerView, ProviderState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -202,14 +202,8 @@ impl Call for Awake {
 }
 
 /// One of its agents ends its awake hold (`fragment awake --end`), held or
-/// not.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AwakeEnd {
-    pub agent: String,
-}
-
-impl Call for AwakeEnd {
+/// not: its owner's Stop's body, naming no hold (one decoder for both).
+impl Call for AwakeStop {
     const PATH: &'static str = "/computer/awake-end";
     type Answer = AwakeHeld;
 }
