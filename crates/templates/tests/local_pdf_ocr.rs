@@ -5,14 +5,12 @@
 //! - Combining selectable text and whole-page OCR preserves each visible line once (no duplicates).
 #![cfg(unix)]
 
-use std::path::PathBuf;
 use std::process::Command;
 
 const HELPER: &str = "../../templates/skills/skills/productivity/pdf-ocr-finite/local_pdf_ocr.py";
 
 #[test]
 fn local_pdf_ocr_recovers_mixed_page_images_above_and_below_300_chars_and_deduplicates_lines() {
-    let helper = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(HELPER);
     let script = r###"
 import contextlib, importlib.util, io, pathlib, subprocess, sys, tempfile, types
 
@@ -66,16 +64,19 @@ assert len(short_note) < 300 and len(long_note) > 300
 # Page 1: mixed page (<300 chars selectable text) + large scanned receipt (60% area)
 # Page 2: mixed page (>300 chars selectable text) + large scanned receipt (60% area)
 # Page 3: short digital receipt (<40 chars) whose text is identical in text layer and OCR
+# Page 4: shared selectable "Receipt" heading + two identical scanned charges ("Bus fare $2.50")
 pages_fixture = [
     FakePage(short_note, [(0, 0, 30, 20)], "PAGE1_SCAN"),
     FakePage(long_note, [(0, 0, 30, 20)], "PAGE2_SCAN"),
     FakePage("Total due: $125.00", [], "PAGE3_SHORT_DIGITAL"),
+    FakePage("Receipt\nApproved by regional controller.", [(0, 0, 30, 20)], "PAGE4_REPEATED_CHARGES"),
 ]
 
 ocr_by_tag = {
     b"PAGE1_SCAN": short_note + "\nTotal due: $125.00\nReceipt ID: RCPT-SHORT-1",
     b"PAGE2_SCAN": long_note + "\nTotal due: $482.50\nReceipt ID: RCPT-LONG-2",
     b"PAGE3_SHORT_DIGITAL": "Total due: $125.00",
+    b"PAGE4_REPEATED_CHARGES": "Receipt\nBus fare $2.50\nBus fare $2.50\nApproved by regional",
 }
 
 fake_pymupdf = types.ModuleType("pymupdf")
@@ -107,10 +108,17 @@ with tempfile.NamedTemporaryFile(suffix=".pdf") as tf:
 
     # Deduplication check: page 3 short digital receipt must NOT print "Total due: $125.00" twice,
     # and page 1/2 notes must not duplicate "Submitted by Finance."
-    page3_section = out.split("## Page 3", 1)[1]
+    page3_section = out.split("## Page 3", 1)[1].split("## Page 4", 1)[0]
     assert page3_section.count("Total due: $125.00") == 1, page3_section
     page2_section = out.split("## Page 2", 1)[1].split("## Page 3", 1)[0]
     assert page2_section.count("Submitted by Finance.") == 1, page2_section
+
+    # Occurrence-based merge check: shared "Receipt" heading appears once, while BOTH identical
+    # scanned "Bus fare $2.50" rows and distinct substring row "Approved by regional" are preserved.
+    page4_section = out.split("## Page 4", 1)[1]
+    assert page4_section.count("Receipt") == 1, page4_section
+    assert page4_section.count("Bus fare $2.50") == 2, page4_section
+    assert "Approved by regional" in page4_section, page4_section
 
     # 2. --search must recover the image-only value on the >300-char mixed page
     buf2 = io.StringIO()
@@ -118,12 +126,12 @@ with tempfile.NamedTemporaryFile(suffix=".pdf") as tf:
         rc2 = mod.main([tf.name, "--search", "$482.50"])
     assert rc2 == 0, rc2
     out2 = buf2.getvalue()
-    assert "Matched pages for ['$482.50']: 1/3" in out2, out2
+    assert "Matched pages for ['$482.50']: 1/4" in out2, out2
     assert "## Page 2 (mixed)" in out2 and "RCPT-LONG-2" in out2, out2
 "###;
 
     let out = Command::new("python3")
-        .args(["-I", "-B", "-c", script, helper.to_str().unwrap()])
+        .args(["-I", "-B", "-c", script, HELPER])
         .output()
         .expect("python3 must run");
     assert!(

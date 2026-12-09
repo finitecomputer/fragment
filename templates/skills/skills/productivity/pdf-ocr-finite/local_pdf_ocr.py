@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
@@ -75,24 +76,28 @@ def _norm_line(line: str) -> str:
 
 
 def _merge_text_and_ocr(existing_text: str, ocr_text: str) -> tuple[str, str]:
-    """Combine selectable text and OCR text, preserving each visible line once."""
+    """Combine selectable text and OCR text by occurrence count.
+
+    Each selectable line cancels at most one matching OCR line; repeated OCR lines
+    not present in the selectable text (e.g. duplicate receipt line items) are preserved.
+    """
     if not existing_text:
         return "ocr", ocr_text
     if not ocr_text:
         return "text", existing_text
 
-    existing_lines = existing_text.splitlines()
-    seen_norms = {_norm_line(line) for line in existing_lines if line.strip()}
-    existing_joined = _norm_line(existing_text)
+    remaining = Counter(
+        norm for line in existing_text.splitlines() if (norm := _norm_line(line))
+    )
 
     extra_lines: list[str] = []
     for raw_line in ocr_text.splitlines():
         norm = _norm_line(raw_line)
         if not norm:
             continue
-        if norm in seen_norms or (len(norm) >= 8 and norm in existing_joined):
+        if remaining[norm] > 0:
+            remaining[norm] -= 1
             continue
-        seen_norms.add(norm)
         extra_lines.append(raw_line.strip())
 
     if not extra_lines:
