@@ -1620,3 +1620,31 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   agents' image built natively for each, pushed to a public registry by
   digest with its provenance attested, and the install steps download it
   from there.
+
+## Wake subscriptions that name a computer
+
+- **Shortcut:** a wake subscription made before wakes went to agents
+  names the computer it wakes (`computer:<id>`), not its agent's
+  fragment (`agent:<name>`). The outbox's drain wakes that computer
+  itself (cell/src/deliveries.rs `Waking::Computer`), and a record one
+  of that computer's agents posts wakes none of its rows
+  (cell/src/subscriptions.rs `outbox_record`'s second clause). Its
+  listing shows it as no wake, with no `url`, so its agent's bridge
+  makes it again as it next follows the channel (images/bridge/src/driver.rs
+  `ensure_wake`), and that subscribe deletes the old row
+  (cell/src/runs_on.rs `subscribe`, `COMPUTER_WAKE_PREFIX`).
+- **Why:** the row names a computer, and a computer runs several agents:
+  only the registry can say which agent fragment it was made for, so no
+  schema step can rewrite it, and the bridge makes a wake subscription
+  only where its listing shows none.
+- **Risk:** until its agent's computer next starts, a record wakes the
+  computer the row names, as it did before; one its agent left since is
+  woken for nothing, as before.
+- **Delete when:** by 2027-01-31. A Fragment step deletes the `computer:`
+  rows left (`DELETE FROM subs WHERE url LIKE 'computer:%'`): their
+  agents' computers have not started since this release, and their
+  bridges make them again when they next do, the first record before
+  that waking none (its owner's shell pre-wakes the computer as they open
+  the chat). `COMPUTER_WAKE_PREFIX`, `Waking::Computer`, that clause, the
+  listing's check, `subscribe`'s delete and the test fleet's `legacy-wake`
+  lever go with it.

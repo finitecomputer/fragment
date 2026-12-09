@@ -7,23 +7,24 @@
 //!   assigned to: the computer's egress asks, naming itself.
 //! - **A wake subscription** (`{channel, wake: true}` from a computer's
 //!   guest, which only its egress can ask for) is a subscription whose URL
-//!   is `computer:<id>`: each new record on the channel wakes it, and the
-//!   guest reads the channel itself. A page opening the fragment, or
-//!   anything its presence says, wakes none: a page acts on its own, and
-//!   only its person's shell pre-wakes their computer (docs/computers.md).
+//!   is `agent:<its agent's fragment>`: each new record on the channel goes
+//!   to that fragment (`AgentWake`), which wakes the computer it runs on,
+//!   and the guest reads the channel itself. Only an agent's own fragment
+//!   knows where it runs. A page opening the fragment, or anything its
+//!   presence says, wakes none: a page acts on its own, and only its
+//!   person's shell pre-wakes their computer (docs/computers.md).
 //! - **An agent added as a member** (Paul, 2026-10-03: agents are woken
 //!   eagerly, and no template must remember a convention): the platform
 //!   tells its agent, and the agent its computer. The membership's write
 //!   keeps a row in this fragment's `joined_outbox` in the same turn;
 //!   delivering it asks the agent's own fragment (the registry names it),
-//!   which posts `{kind: "joined", fragment}` on its `tasks` (keyed by
-//!   this membership, so a retry posts nothing twice) while it runs on a
-//!   computer, and names that computer; this fragment then wakes it
-//!   (`Wake::Joined`) on its own. The computer is found from the agent,
-//!   never from its owner. A row that fails for a passing reason is tried
-//!   again from the alarm; an agent that runs on no computer is told
-//!   nothing.
+//!   which, while it runs on a computer, posts `{kind: "joined", fragment}`
+//!   on its `tasks` (keyed by this membership, so a retry posts nothing
+//!   twice) and wakes that computer (`Wake::Joined`) on its own. A row
+//!   that fails for a passing reason is tried again from the alarm; an
+//!   agent that runs on no computer is told nothing.
 
+use fragment_core::computer::Wake;
 use fragment_core::grants::Grants;
 use fragment_core::mandate::{self, Proof};
 
@@ -34,8 +35,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::*;
 
+use crate::computer::calls::WakeUp;
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::{AgentIdentity, AgentJoined, DoorActor, DoorCheck, JoinedAnswer, Named, PlaceTurn, Reach, Routine, TurnsIn};
+use crate::fragment::calls::{AgentIdentity, AgentJoined, AgentWake, DoorActor, DoorCheck, JoinedAnswer, Named, PlaceTurn, Reach, Routine, TurnsIn};
 use crate::fragment::{FragmentCell, MetaKey};
 use crate::js;
 use crate::registry::calls::{self, By};
@@ -52,7 +54,7 @@ const JOINED_FLUSH_MAX: i64 = 16;
 const JOINED_ATTEMPTS_MAX: i64 = 20;
 
 /// A `joined_outbox` row, as `agent_added` wrote it (its `owner` is no
-/// longer read: the agent names its computer).
+/// longer read: the agent wakes its computer).
 #[derive(Deserialize)]
 struct Notice {
     principal: String,
@@ -119,14 +121,24 @@ fn without_for(url: &url::Url) -> String {
 
 #[derive(Deserialize)]
 struct Subscribe {
-    computer: String,
+    agent: String,
     identity: String,
     channel: String,
 }
 
-/// A wake subscription's URL: no one fetches it.
-pub(crate) fn wake_url(computer: &str) -> String {
-    format!("computer:{}", computer.trim_start_matches("computer:"))
+/// What an agent's wake subscription names in place of a URL: its agent's
+/// fragment, which each record on its channel goes to (deliveries.rs). No
+/// one fetches it.
+pub(crate) const WAKE_PREFIX: &str = "agent:";
+/// What a wake subscription made before wakes went to agents names: the
+/// computer it wakes, by its id. Goes by 2027-01-31, once its agents'
+/// computers have made theirs again (docs/technical-debt-ledger.md, "Wake
+/// subscriptions that name a computer").
+pub(crate) const COMPUTER_WAKE_PREFIX: &str = "computer:";
+
+/// The URL of a wake subscription of agent fragment `agent`'s.
+pub(crate) fn wake_url(agent: &str) -> String {
+    format!("{WAKE_PREFIX}{agent}")
 }
 
 impl FragmentCell {
@@ -503,6 +515,9 @@ impl FragmentCell {
                 if !valid_channel_name(&b.channel) {
                     return Err(CellError::invalid("a channel name must match ^[a-z][a-z0-9_-]{0,63}$"));
                 }
+                if !valid_fragment_name(&b.agent) {
+                    return Err(CellError::invalid("a wake subscription names its agent's fragment"));
+                }
                 if self.member_role(&b.identity)?.is_none() {
                     return Err(CellError::new(ErrorCode::Forbidden, "only a member subscribes to a channel"));
                 }
@@ -510,7 +525,14 @@ impl FragmentCell {
                 if !self.may_read(&b.identity, &b.channel, crate::subscriptions::Hold::Registry).await? {
                     return Err(CellError::new(ErrorCode::Forbidden, format!("that agent's role may not read {}", b.channel)));
                 }
-                let id = self.add_subscription(&b.identity, &b.channel, &wake_url(&b.computer))?;
+                // one made before wakes went to agents, which its listing
+                // shows as none, gives way to this one (until 2027-01-31:
+                // docs/technical-debt-ledger.md)
+                self.exec(
+                    "DELETE FROM subs WHERE principal = ? AND channel = ? AND url LIKE 'computer:%'",
+                    vec![b.identity.as_str().into(), b.channel.as_str().into()],
+                )?;
+                let id = self.add_subscription(&b.identity, &b.channel, &wake_url(&b.agent))?;
                 Ok(json!({ "id": id, "channel": b.channel, "wake": true }))
             }
             r => Err(CellError::new(ErrorCode::NotFound, format!("no route computer/{r}"))),
@@ -610,12 +632,12 @@ impl FragmentCell {
     /// Its agent was added to a fragment (`AgentJoined`, from that
     /// fragment's outbox): while it runs on a computer, its `tasks` say so
     /// (once by the membership: a retry posts nothing twice), so a guest
-    /// that is awake lists its fragments again, and the computer is named
-    /// for its caller to wake (on its own: a member's change never waits
-    /// for a start). An agent that runs on none, or is no longer this
-    /// fragment's (made again since), has nothing to tell; nor does its
-    /// own fragment, which it is made an editor of as it is assigned
-    /// (`assign`), before its computer holds it: its home, never a join.
+    /// that is awake lists its fragments again, and the computer is woken
+    /// on its own (a member's change never waits for a start). An agent
+    /// that runs on none, or is no longer this fragment's (made again
+    /// since), has nothing to tell; nor does its own fragment, which it is
+    /// made an editor of as it is assigned (`assign`), before its computer
+    /// holds it: its home, never a join.
     pub(crate) async fn agent_joined(&self, j: AgentJoined) -> CellResult<JoinedAnswer> {
         self.created()?;
         if !npub::is_identity(&j.identity) || !valid_fragment_name(&j.fragment) || j.at <= 0 {
@@ -626,23 +648,46 @@ impl FragmentCell {
             true => self.meta(MetaKey::Computer)?,
             false => None,
         };
-        let Some(computer) = computer else { return Ok(JoinedAnswer { computer: None, posted: false }) };
-        if self.declared_channel(TASKS)?.is_none_or(|d| d.post.is_none()) {
-            return Ok(JoinedAnswer { computer: Some(computer), posted: false });
-        }
-        let notice = json!({ "kind": "joined", "fragment": j.fragment });
-        let (record, _) = self.append_own(TASKS, &notice, &format!("joined:{}:{}", j.fragment, j.at), None).await?;
-        assert_eq!(record.channel, TASKS, "the notice is on tasks");
-        Ok(JoinedAnswer { computer: Some(computer), posted: true })
+        let Some(computer) = computer else { return Ok(JoinedAnswer { told: false, posted: false }) };
+        let posted = match self.declared_channel(TASKS)?.is_none_or(|d| d.post.is_none()) {
+            true => false,
+            false => {
+                let notice = json!({ "kind": "joined", "fragment": j.fragment });
+                let (record, _) = self.append_own(TASKS, &notice, &format!("joined:{}:{}", j.fragment, j.at), None).await?;
+                assert_eq!(record.channel, TASKS, "the notice is on tasks");
+                true
+            }
+        };
+        let env = self.env.clone();
+        self.state.wait_until(async move {
+            // its join's notice, posted just now on its tasks
+            let asked = WakeUp { why: Wake::Joined, at: Some(js::now_ms()) };
+            if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
+                console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
+            }
+        });
+        Ok(JoinedAnswer { told: true, posted })
     }
 
-    /// An agent became a member here (`set_member`, `join`): its computer
-    /// is to hear so, in the turn of the membership's write (the row is
-    /// sent by `flush_joined`). A deployment without computers tells no one.
-    pub(crate) fn agent_added(&self, identity: &str, owner: Option<&str>, added_at: i64) -> CellResult<()> {
-        if self.cfg.computer_image.is_none() {
-            return Ok(());
+    /// A record for its agent (`AgentWake`, from the outbox of a fragment
+    /// it follows, this one's own among them): the computer it runs on is
+    /// woken, and its guest reads the record itself. Whether one was: none
+    /// for an agent that runs on none. Not this fragment's agent (it was
+    /// made again since), 404.
+    pub(crate) async fn agent_wake(&self, w: AgentWake) -> CellResult<bool> {
+        self.created()?;
+        if self.meta(MetaKey::AgentIdentity)?.as_deref() != Some(w.identity.as_str()) {
+            return Err(CellError::new(ErrorCode::NotFound, "that agent is not this fragment's"));
         }
+        let Some(computer) = self.meta(MetaKey::Computer)? else { return Ok(false) };
+        crate::computer::tell(&self.env, &computer, &WakeUp { why: Wake::Record, at: w.at }).await?;
+        Ok(true)
+    }
+
+    /// An agent became a member here (`set_member`, `join`): it is to hear
+    /// so, in the turn of the membership's write (the row is sent by
+    /// `flush_joined`).
+    pub(crate) fn agent_added(&self, identity: &str, owner: Option<&str>, added_at: i64) -> CellResult<()> {
         let owner = owner.ok_or_else(|| CellError::host(format!("agent {identity} has no owner")))?;
         assert!(npub::is_identity(identity), "a notice names an agent's identity, not {identity:?}");
         assert!(added_at > 0, "a notice names when its agent joined");
@@ -672,13 +717,12 @@ impl FragmentCell {
     }
 
     /// Sends the due notices, oldest first: each agent's own fragment (as
-    /// the registry names it, one ask a flush) posts `joined` and names the
-    /// computer it runs on, which is then woken on its own, so the member's
-    /// change never waits for a start. A row goes
-    /// once the agent answered, or for good when trying again cannot help
-    /// (the agent runs nowhere, or is gone); a passing failure waits,
-    /// doubling, and after its last try goes with an event (never
-    /// silently).
+    /// the registry names it, one ask a flush) posts `joined` and wakes the
+    /// computer it runs on, on its own, so the member's change never waits
+    /// for a start. A row goes once the agent answered, or for good when
+    /// trying again cannot help (the agent runs nowhere, or is gone); a
+    /// passing failure waits, doubling, and after its last try goes with an
+    /// event (never silently).
     pub(crate) async fn flush_joined(&self) {
         let Ok(name) = self.name() else { return };
         // a template still to land: told once it is in (`Stage::joins_wait`)
@@ -694,7 +738,7 @@ impl FragmentCell {
         if due.is_empty() {
             return;
         }
-        // each agent's fragment: the computer is found from the agent, never from its owner
+        // each agent's fragment: only it knows where it runs
         let ids: Vec<String> = due.iter().map(|n| n.principal.clone()).collect();
         let profiles = crate::ask_registry(&self.env, &calls::Profiles { ids, emails_of: vec![] }).await.map(|a| a.profiles);
         let mut waiting = false;
@@ -703,7 +747,7 @@ impl FragmentCell {
                 Err(e) => Err(CellError::new(e.code, e.message.clone())),
                 Ok(profiles) => match profiles.get(&n.principal).and_then(|p| p.fragment.clone()) {
                     // made from no agent fragment, or that fragment gone: it runs nowhere
-                    None => Ok((None, JoinedAnswer { computer: None, posted: false })),
+                    None => Ok((None, JoinedAnswer { told: false, posted: false })),
                     Some(agent) => {
                         let joined = AgentJoined { identity: n.principal.clone(), fragment: name.clone(), at: n.added_at };
                         crate::fragment::call(&self.env, &agent, &joined).await.map(|a| (Some(agent), a))
@@ -715,22 +759,14 @@ impl FragmentCell {
                 let _ = cell.exec("DELETE FROM joined_outbox WHERE principal = ? AND added_at = ?", vec![n.principal.as_str().into(), SqlStorageValue::Integer(n.added_at)]);
             };
             match told {
-                Ok((agent, JoinedAnswer { computer: Some(computer), posted })) => {
+                Ok((agent, JoinedAnswer { told: true, posted })) => {
                     done(self);
                     let heard = if posted { "its tasks say so" } else { "its fragment has no tasks to say so on" };
                     self.event(
                         "agent.told",
-                        &format!("{}'s computer is told it joined, and woken ({heard})", npub::display(&n.principal)),
-                        json!({ "principal": npub::display(&n.principal), "computer": computer, "agent": agent, "posted": posted }),
+                        &format!("{} is told it joined, and woken ({heard})", npub::display(&n.principal)),
+                        json!({ "principal": npub::display(&n.principal), "agent": agent, "posted": posted }),
                     );
-                    let env = self.env.clone();
-                    worker::wasm_bindgen_futures::spawn_local(async move {
-                        // its join's notice, posted just now on its agent's tasks
-                        let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()) };
-                        if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
-                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
-                        }
-                    });
                 }
                 Ok(_) => done(self),
                 Err(e) if !passing(e.code) => {

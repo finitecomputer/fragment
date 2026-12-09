@@ -93,10 +93,6 @@ pub struct Config {
     /// fragments are `<name>--<branch>.<suffix>`, beside the other
     /// branches' in one zone.
     host_label_suffix: Option<String>,
-    /// `FRAGMENT_COMPUTER_IMAGE`: the image a new computer is pinned to (a
-    /// name in wrangler.jsonc's `containers` images). Unset, the deployment
-    /// makes no computers.
-    pub computer_image: Option<String>,
     /// `FRAGMENT_UPLOAD_MAX_BYTES` (the deploy config's `upload_max_bytes`;
     /// default `limits::UPLOAD_MAX_BYTES_DEFAULT`, at most
     /// `limits::BLOB_MAX_BYTES`): the zone's request limit, the most one
@@ -309,7 +305,9 @@ pub struct Computer {
     pub connectors: fragment_core::connectors::Policy,
     pub models: fragment_core::models::Models,
     pub book: fragment_core::price::PriceBook,
-    /// `FRAGMENT_COMPUTER_IMAGE`, as `Config`'s.
+    /// `FRAGMENT_COMPUTER_IMAGE`: the image a new computer is pinned to (a
+    /// name in wrangler.jsonc's `containers` images). Unset, the deployment
+    /// makes no computers.
     pub computer_image: Option<String>,
     /// `FRAGMENT_COMPUTER_SNAPSHOTS=off`: computers sleep without a
     /// container snapshot and wake from their image and backup (local
@@ -646,7 +644,6 @@ impl Config {
             codestorage: codestorage(env),
             host_suffix,
             host_label_suffix,
-            computer_image: var(env, "FRAGMENT_COMPUTER_IMAGE"),
             uploads: {
                 let upload_max_bytes = var(env, "FRAGMENT_UPLOAD_MAX_BYTES")
                     .map(|v| v.parse::<u64>().ok().filter(|n| (1..=limits::BLOB_MAX_BYTES).contains(n)).unwrap_or_else(|| panic!("FRAGMENT_UPLOAD_MAX_BYTES is 1 to {} bytes, not {v:?}", limits::BLOB_MAX_BYTES)))
