@@ -182,64 +182,60 @@ mod tests {
     }
 
     /// Goal (Codex on #1349, FIN-1134): a save's own work says nothing of
-    /// the computer's. Valid: this machine's counters, a thread spinning,
-    /// give slices over the floor. Invalid: a slice the platform's hold
-    /// overlapped says nothing, however busy, nor one the hold ended in;
+    /// the computer's. Valid: a busy computer, a core's CPU time at each
+    /// read, gives slices over the floor. Invalid: a slice the platform's
+    /// hold began in, stood through or ended in says nothing, however busy;
     /// nor one its save's marker stood at either end of (its `/data/work`
     /// copied with the hold let go), nor the one it was removed in. A marker
     /// never removed says nothing past its end (FIN-1176).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    ///
+    /// The slices are the watch's own, on a paused clock that moves only
+    /// while every task waits: so the next slice is read after each step
+    /// here, and none is queued before it. On a running clock a busy runner
+    /// let slices read before a step queue behind it, and a CI run asserted
+    /// "marked" of a slice read before its marker was written.
+    #[tokio::test(start_paused = true)]
     async fn a_slice_under_a_save_is_no_work() {
-        let spin = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let spinning = spin.clone();
-        // bounded by the test: it stops it
-        let spinner = std::thread::spawn(move || {
-            while spinning.load(std::sync::atomic::Ordering::Relaxed) {
-                std::hint::black_box(0u64);
-            }
-        });
         let dir = scratch("slices");
         let marker = dir.join("saving");
         let (tx, mut rx) = mpsc::channel(16);
         let (held_tx, held_rx) = watch::channel(false);
         let (stop_tx, stop_rx) = watch::channel(false);
-        tokio::spawn(watch(tx, |i| i, Duration::from_millis(200), held_rx, marker.clone(), counters, stop_rx));
+        // a busy computer: a core's CPU time for a slice more at each read.
+        // A slice's `ms` is real time, not the paused clock's: over the
+        // floor unless twenty slices of it pass between two reads
+        let reads = std::sync::atomic::AtomicU64::new(0);
+        let busy = move || Some((reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) * S * 1000, 0));
+        tokio::spawn(watch(tx, |i| i, Duration::from_millis(S), held_rx, marker.clone(), busy, stop_rx));
         let over = |i: Option<Input>| match i {
             Some(Input::Slice { over, .. }) => over,
             other => panic!("a slice: {other:?}"),
         };
-        assert_eq!(over(rx.recv().await), Some(true), "a spinning core is over the floor");
+        assert_eq!(over(rx.recv().await), Some(true), "a busy computer is over the floor");
         held_tx.send_replace(true);
-        rx.recv().await;
-        assert_eq!(over(rx.recv().await), None, "under the hold, it says nothing");
+        assert_eq!(over(rx.recv().await), None, "held at its end, it says nothing");
+        assert_eq!(over(rx.recv().await), None, "nor under the hold");
         held_tx.send_replace(false);
         assert_eq!(over(rx.recv().await), None, "nor in the slice the hold ended in");
         assert_eq!(over(rx.recv().await), Some(true), "and after it, work again");
         // the hold let go, its marker standing while its work is copied
         let lasting = |ms: u64| std::fs::write(&marker, format!("{ms}\n")).unwrap();
         lasting(60_000);
-        rx.recv().await;
-        assert_eq!(over(rx.recv().await), None, "marked, it says nothing");
+        assert_eq!(over(rx.recv().await), None, "marked at its end, it says nothing");
         assert_eq!(over(rx.recv().await), None, "still marked");
         std::fs::remove_file(&marker).unwrap();
-        // the one it was removed in says nothing; work again after it
-        let mut after = vec![];
-        while after.last() != Some(&Some(true)) && after.len() < 4 {
-            after.push(over(rx.recv().await));
-        }
-        assert!(after.len() <= 3 && after.last() == Some(&Some(true)) && after[0].is_none(), "{after:?}");
-        // a marker its platform never removed: over at its end
-        lasting(1_500);
-        rx.recv().await;
+        assert_eq!(over(rx.recv().await), None, "nor the one it was removed in");
+        assert_eq!(over(rx.recv().await), Some(true), "work again after it");
+        // a marker its platform never removed: its lifetime passed, as one
+        // written that long ago (its mtime), it says nothing past its end
+        lasting(60_000);
         assert_eq!(over(rx.recv().await), None, "marked");
-        let mut after = vec![];
-        while after.last() != Some(&Some(true)) && after.len() < 12 {
-            after.push(over(rx.recv().await));
-        }
-        assert!(after.len() < 12 && after.last() == Some(&Some(true)), "work again past its end, with no removal: {after:?}");
+        let ago = std::time::SystemTime::now() - Duration::from_millis(60_001);
+        std::fs::File::options().write(true).open(&marker).unwrap().set_modified(ago).unwrap();
+        assert_eq!(over(rx.recv().await), None, "nor the one its end passed in");
+        assert_eq!(over(rx.recv().await), Some(true), "work again past its end");
+        assert!(marker.exists(), "with no removal");
         stop_tx.send_replace(true);
-        spin.store(false, std::sync::atomic::Ordering::Relaxed);
-        spinner.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
