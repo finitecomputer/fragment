@@ -1161,6 +1161,7 @@ impl FragmentCell {
             DoorActor::PATH => reply::<DoorActor>(self.door_actor(decode(body)?)),
             FaceOf::PATH => reply::<FaceOf>(self.face_of()),
             calls::LifeOf::PATH => reply::<calls::LifeOf>(self.life_of()),
+            calls::TargetCheck::PATH => reply::<calls::TargetCheck>(self.target_check(decode(body)?).await),
             calls::LendOf::PATH => reply::<calls::LendOf>(self.lend_here(&decode(body)?)),
             calls::AskFor::PATH => reply::<calls::AskFor>(self.ask_for(decode(body)?).await),
             calls::PostAsk::PATH => reply::<calls::PostAsk>(self.post_ask(decode(body)?).await),
@@ -1225,6 +1226,11 @@ impl FragmentCell {
                 return Err(CellError::new(ErrorCode::NotFound, "the app at this address has ended"));
             }
         }
+        if let Some(expected_life) = req.headers().get(crate::jobs::EXPECTED_LIFE_HEADER)? {
+            if self.meta(MetaKey::Npub)?.as_deref() != Some(expected_life.as_str()) || self.meta(MetaKey::CreatedAt)?.is_none() {
+                return Err(CellError::new(ErrorCode::Forbidden, "this target fragment was recreated since the grant was made; re-grant access to it"));
+            }
+        }
         // a site session the router resolved for another life of the name
         // (one made again since) is nobody's here
         let signed = self.signed_here(signed)?;
@@ -1279,6 +1285,12 @@ impl FragmentCell {
                 self.ask_access(&caller, body).await
             }
             (Method::Get, ["api", "status"]) => self.status(&caller),
+            (Method::Get, ["api", "grants"]) => self.grants_api(&caller),
+            (Method::Put, ["api", "grants"]) => {
+                let body = body_json(&mut req).await?;
+                self.put_grant_api(&caller, body).await
+            }
+            (Method::Delete, ["api", "grants", target, op]) => self.delete_grant_api(&caller, target, op),
             (Method::Get, ["api", "address"]) => self.address(&caller).await,
             (Method::Put, ["api", "address"]) => {
                 let body = body_json(&mut req).await?;
@@ -1391,12 +1403,14 @@ impl FragmentCell {
             (Method::Post, ["api", "ops", op]) => {
                 let body = body_json(&mut req).await?;
                 let op = op.to_string();
-                self.api_op(&caller, &op, body, false).await
+                let hops = req.headers().get(crate::jobs::HOPS_HEADER)?.and_then(|h| h.parse::<u32>().ok()).unwrap_or(0);
+                let internal = req.headers().get(crate::jobs::EXPECTED_LIFE_HEADER)?.is_some();
+                self.api_op(&caller, &op, body, false, hops, internal).await
             }
             (Method::Post, ["api", "reads", op]) => {
                 let body = body_json(&mut req).await?;
                 let op = op.to_string();
-                self.api_op(&caller, &op, body, true).await
+                self.api_op(&caller, &op, body, true, 0, false).await
             }
             (Method::Put, ["api", "blobs", sha]) => {
                 let sha = sha.to_string();

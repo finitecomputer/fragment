@@ -46,6 +46,134 @@
       "kind": "query",
       "role": "viewer",
       "input": { "type": "object", "additionalProperties": false, "properties": { "full": { "type": "boolean" } } }
+    },
+    "ingest": {
+      "kind": "job",
+      "role": "editor",
+      "description": "Batch-capture up to 16 normalized source items into <wiki>/raw/<source>/ in one git commit, deduplicating identical captures and preserving raw/ immutability.",
+      "input": {
+        "type": "object",
+        "required": ["items"],
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": ["source", "externalId", "wiki", "title", "markdown"],
+              "additionalProperties": false,
+              "properties": {
+                "source": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "externalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "wiki": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "title": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "url": { "type": ["string", "null"], "maxLength": 2048 },
+                "occurredAt": { "type": ["string", "null"], "maxLength": 64 },
+                "markdown": { "type": "string", "minLength": 1, "maxLength": 196608 },
+                "origin": { "type": ["string", "null"], "maxLength": 128 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ingest_plan": {
+      "kind": "mutation",
+      "role": "editor",
+      "ephemeral": true,
+      "input": {
+        "type": "object",
+        "required": ["items"],
+        "additionalProperties": false,
+        "properties": {
+          "run": { "type": ["integer", "null"], "minimum": 1 },
+          "items": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": ["index", "wiki", "source", "externalId", "contentHash"],
+              "additionalProperties": false,
+              "properties": {
+                "index": { "type": "integer", "minimum": 0 },
+                "wiki": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "source": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "externalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "contentHash": { "type": "string", "minLength": 64, "maxLength": 64 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ingest_record": {
+      "kind": "mutation",
+      "role": "editor",
+      "ephemeral": true,
+      "input": {
+        "type": "object",
+        "required": ["capturedAt", "items"],
+        "additionalProperties": false,
+        "properties": {
+          "capturedAt": { "type": "integer", "minimum": 0 },
+          "items": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": ["wiki", "source", "externalId", "contentHash", "path", "title", "commit"],
+              "additionalProperties": false,
+              "properties": {
+                "wiki": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "source": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "externalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "contentHash": { "type": "string", "minLength": 64, "maxLength": 64 },
+                "path": { "type": "string", "minLength": 1, "maxLength": 300 },
+                "title": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "url": { "type": ["string", "null"], "maxLength": 2048 },
+                "occurredAt": { "type": ["string", "null"], "maxLength": 64 },
+                "origin": { "type": ["string", "null"], "maxLength": 128 },
+                "commit": { "type": "string", "minLength": 1, "maxLength": 64 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "pending_captures": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "List unsynthesized raw captures ingested into this brain for a Gardener routine to sweep into wiki/, index.md, and log.md.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "wiki": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "source": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "after": { "type": "integer", "minimum": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "includeSynthesized": { "type": "boolean" }
+        }
+      }
+    },
+    "ack_captures": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Mark ingested captures as synthesized (or reset synthesized=false) after the Gardener updates wiki/, index.md, and log.md.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "ids": { "type": "array", "maxItems": 200, "items": { "type": "integer", "minimum": 1 } },
+          "paths": { "type": "array", "maxItems": 200, "items": { "type": "string", "minLength": 1, "maxLength": 300 } },
+          "upToId": { "type": "integer", "minimum": 1 },
+          "wiki": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "source": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "synthesized": { "type": "boolean" }
+        }
+      }
     }
   },
   "triggers": [{ "files": "**", "run": "changed" }, { "installed": true, "run": "changed" }, { "woke": true, "run": "changed" }],

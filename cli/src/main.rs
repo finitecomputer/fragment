@@ -29,8 +29,8 @@ use clap::{Parser, Subcommand};
 use fragment_core::price::{dollars, USD};
 use fragment_proto::ledger::{LedgerStatus, Standing};
 use fragment_proto::{
-    ChannelPage, Created, FragmentList, FragmentStatus, IdentityView, InviteList, Member, MemberList, Shared, OpResult, Posted, PutSecret, Rotated, Run,
-    RunList, SecretList, Visibility,
+    CallGrant, CallGrantList, CallGrantRemoved, ChannelPage, Created, FragmentList, FragmentStatus, IdentityView, InviteList, Member, MemberList, OpResult, Posted, PutCallGrant, PutSecret, Rotated,
+    Run, RunList, SecretList, Shared, Visibility,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -293,6 +293,12 @@ enum Cmd {
     Secret {
         #[command(subcommand)]
         sub: SecretCmd,
+    },
+    /// Manage cross-fragment invoke grants (`job.invoke`): grant an owned
+    /// private app permission to call one operation on another fragment
+    Grant {
+        #[command(subcommand)]
+        sub: GrantCmd,
     },
     /// Your Vault: secrets your agents use without holding them (a token,
     /// a bot's, a Nostr key). A value is read from a hidden prompt or
@@ -1218,6 +1224,17 @@ enum SecretCmd {
     },
     List { name: String },
     Rm { name: String, key: String },
+}
+
+#[derive(Subcommand)]
+enum GrantCmd {
+    /// Grant source fragment `name` permission to call `op` on `target` via
+    /// `job.invoke` (owner in person only; source must be yours alone)
+    Add { name: String, target: String, op: String },
+    /// List cross-fragment call grants held by `name`
+    List { name: String },
+    /// Revoke `name`'s grant to call `op` on `target` (owner in person only)
+    Rm { name: String, target: String, op: String },
 }
 
 #[derive(Subcommand)]
@@ -3111,6 +3128,25 @@ fn run(cli: Cli) -> Result<()> {
                 c.call(c.delete(&format!("/api/f/{name}/secrets/{key}"))?)?;
                 json_exit(j, &json!({ "name": name, "key": key, "removed": true }));
                 println!("secret {key} removed");
+            }
+        },
+        Cmd::Grant { sub } => match sub {
+            GrantCmd::Add { name, target, op } => {
+                let g: CallGrant = c.call_as(c.put_json(&format!("/api/f/{name}/grants"), &PutCallGrant { target, op })?)?;
+                json_exit(j, &g);
+                println!("granted {name} -> {}/{}", g.target, g.op);
+            }
+            GrantCmd::List { name } => {
+                let v: CallGrantList = c.call_as(c.get(&format!("/api/f/{name}/grants"))?)?;
+                json_exit(j, &v);
+                for g in &v.grants {
+                    println!("{}  {}", g.target, g.op);
+                }
+            }
+            GrantCmd::Rm { name, target, op } => {
+                let v: CallGrantRemoved = c.call_as(c.delete(&format!("/api/f/{name}/grants/{target}/{op}"))?)?;
+                json_exit(j, &v);
+                println!("revoked {name} -> {}/{}", v.target, v.op);
             }
         },
         Cmd::Vault { sub } => match sub {

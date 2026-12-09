@@ -97,6 +97,22 @@ impl Call for LifeOf {
     type Answer = Option<String>;
 }
 
+/// Checks whether `principal` (a person acting in person) can currently invoke
+/// `op` on this fragment, and if so returns this fragment's current life
+/// (`npub`). Answers `None` if the fragment does not exist, `principal` lacks
+/// access, or `op` is undeclared — uniform across all failures so granting
+/// never acts as an existence oracle for private fragments.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TargetCheck {
+    pub principal: String,
+    pub op: String,
+}
+
+impl Call for TargetCheck {
+    const PATH: &'static str = "/call/target-check";
+    type Answer = Option<String>;
+}
+
 /// What an agent member's owner lends it here for someone else's ask
 /// (members.rs `lend_here`), asked by that agent's fragment at each use
 /// (runs_on.rs `lent_now`): `place` is the key the ask's mandate names, so
@@ -522,6 +538,15 @@ pub(crate) struct JobEffect {
     /// `attempt`), when it says: a text step's timing reports it.
     #[serde(default, rename = "try")]
     pub tried: Option<u32>,
+    /// How many wait-poll cycles the Workflow has slept through for this step
+    /// (`job.invoke(..., { wait: true })`).
+    #[serde(default)]
+    pub waited: u32,
+    /// Target run id returned by poll 0 of `job.invoke(..., { wait: true })`,
+    /// persisted by the Workflow so subsequent polls read `GET /api/runs/<id>`
+    /// directly instead of re-invoking `POST /api/ops/<op>`.
+    #[serde(default)]
+    pub wait_run: Option<i64>,
 }
 
 impl Call for JobEffect {

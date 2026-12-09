@@ -20,9 +20,8 @@ use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, R
 use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
-    Archived, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, PostsHeld, PostsHeldAsk, Pinned, PostRecord, Posted, PutDraft, SearchAnswer, Seen,
-    SetArchived,
-    SetDock, SetMicrophone, Microphone, SetPinned,
+    Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, Pinned, PostRecord, Posted, PostsHeld,
+    PostsHeldAsk, PutCallGrant, PutDraft, SearchAnswer, Seen, SetArchived, SetDock, SetMicrophone, Microphone, SetPinned,
 };
 use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
 
@@ -350,6 +349,43 @@ pub const ROUTES: &[Route] = &[
         request: None,
         answer: Answer::Json(ty::<FragmentStatus>()),
         errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
+        operation: "fragments.grants",
+        method: Method::Get,
+        path: "/api/f/{name}/grants",
+        summary: "The cross-fragment operation calls (`job.invoke`) granted to this fragment.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<CallGrantList>()),
+        errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
+        operation: "fragments.grant",
+        method: Method::Put,
+        path: "/api/f/{name}/grants",
+        summary: "Grant this fragment permission to invoke one operation on another fragment as its owner; owner in person only, while this fragment is theirs alone.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: Some(Body::Json(ty::<PutCallGrant>())),
+        answer: Answer::Json(ty::<CallGrant>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, BudgetUsedUp],
+    },
+    Route {
+        operation: "fragments.ungrant",
+        method: Method::Delete,
+        path: "/api/f/{name}/grants/{target}/{op}",
+        summary: "Revoke a cross-fragment operation grant; owner in person only.",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param { name: "target", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The target fragment's name, in full." },
+            Param { name: "op", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The target operation's name." },
+        ],
+        request: None,
+        answer: Answer::Json(ty::<CallGrantRemoved>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
     },
     Route {
         operation: "members.list",

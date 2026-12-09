@@ -511,12 +511,17 @@ export class App extends DurableObject {
   through steps. The steps: `job.call(op, input)`, `job.fetch(url,
   init)` (the app's only way out; `{{NAME}}` in a header value is the
   secret `NAME`, filled in outside your code), `job.publish(channel,
-  body)`, `job.sleep("2 hours")`, `job.files.read|list|stat|write|remove`
-  (`write(path, content, {expect: sha})` compares and swaps),
+  body)`, `job.sleep("2 hours")`, `job.files.read|list|stat|write|writeBatch|remove`
+  (`write(path, content, {expect: sha})` and `writeBatch([{path, content, expect}])`
+  compare and swap, up to 16 files in one commit),
   `job.push(who, payload)`, `job.ai.text|decide|image|video(...)`,
   `job.read(fragment, query, input)` (another of your apps' query, read as
   you when you started the run, only while this app is yours alone: no one
-  else in it, no link, and no one else ever wrote its code). A step that
+  else in it, no link, and no one else ever wrote its code), and
+  `job.invoke(fragment, op, input, {wait?})` (another fragment's operation,
+  invoked as this app's owner under an explicit grant set with
+  `fragment grant add <app> <target> <op>`, including from cron runs, while
+  this app stays yours alone; `{wait: true}` waits for a target job's output). A step that
   may pass later (429, 5xx, timeout) is retried with backoff; one that
   cannot throws a `StepError` you may catch. A job that throws is
   **held** until someone replays it.
@@ -1352,6 +1357,8 @@ fragment invites accept|decline <name>   # an agent: its owner's, acting for the
 fragment sync <name> [--dir D] [--watch] [--mode M [--prune] | --live] [--apply-mass-delete]
 fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
+fragment grant add <name> <target> <op>  # grant an owned private app `job.invoke` access to `<target>/<op>` (owner in person)
+fragment grant list <name>               fragment grant rm <name> <target> <op>
 fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault list                      fragment vault rm <secret>
 fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused

@@ -2180,6 +2180,25 @@ steps:
   there, and answers a query alone (`POST /api/f/{name}/reads/{op}`:
   `ops/{op}` for a query, any other kind 403 once the caller may see the
   fragment). Its `result`.
+- `job.invoke(fragment, op, input, { wait? })` (FIN-1121): another
+  fragment's operation `op` (query, mutation, or job), routed directly
+  inside the cell as this fragment's owner under an explicit per-target
+  grant (`PUT /api/f/{name}/grants`, owner in person only; `DELETE
+  /api/f/{name}/grants/{target}/{op}` revokes; `GET /api/f/{name}/grants`
+  lists; at most `CALL_GRANTS_MAX`). Works from background cron and trigger
+  runs (`own_key`) as well as direct editor/owner calls, while the source
+  fragment remains `only_you`, `!others_wrote`, and `!unmade`. Refuses runs
+  acting on someone else's mandated ask or below editor role. Bound to the
+  target's life (`npub`) at grant time and checked against live membership
+  and role on the target on every call, propagating `x-fragment-hops`
+  (`depth + 1`). For queries and mutations, resolves to the operation's
+  `result`. For jobs, resolves to `{ run, status }`, or with `{ wait: true }`
+  waits in the Workflow (without holding a DO) and resolves to the finished
+  job's `output` (throwing `StepError` if held, blocked, or timed out).
+- `job.files.writeBatch([{ path, content, expect? }])`: writes 1 to
+  `FILE_WRITES_MAX` (16) files (total at most `FILE_WRITE_MAX_BYTES`) in
+  one git commit on `main`, checking every entry's optional `expect` before
+  committing, and resolves to `{ commit }`.
 
 `job.principal`, `job.agent`, `job.role`, `job.run`, `job.attempt`, `job.via` (`call`,
 `job`, `cron`, `channel`, `files`, `installed`, `woke`) and `job.fragment` say who and which

@@ -30,6 +30,23 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - Answer: [`Docked`](#docked)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
+#### `fragments.grant`
+
+`PUT /api/f/{name}/grants`: Grant this fragment permission to invoke one operation on another fragment as its owner; owner in person only, while this fragment is theirs alone.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`PutCallGrant`](#putcallgrant)
+- Answer: [`CallGrant`](#callgrant)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.grants`
+
+`GET /api/f/{name}/grants`: The cross-fragment operation calls (`job.invoke`) granted to this fragment.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`CallGrantList`](#callgrantlist)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
 #### `fragments.list`
 
 `GET /api/fragments`: The signer's fragments, a row each.
@@ -72,6 +89,14 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - Credentials: NIP-98, the shell's session
 - Answer: [`FragmentStatus`](#fragmentstatus)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.ungrant`
+
+`DELETE /api/f/{name}/grants/{target}/{op}`: Revoke a cross-fragment operation grant; owner in person only.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`CallGrantRemoved`](#callgrantremoved)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
 #### `fragments.watch`
 
@@ -490,6 +515,35 @@ Values: `waiting`, `saved`, `declined`, `expired`.
 out, open. Who wrote a record, as the platform stamps it as it appends one, never as its caller says (FIN-615): its principal is whom it was written as, and this is what wrote the words. Only a person's or an agent's own post is its principal's own words. Open (`x-fragment-open`, docs/wire): an author this build does not know reads as `Other`.
 
 Values: `person`, `agent`, `code`, `platform`, `door`, `other`.
+
+### `CallGrant`
+
+out. One granted cross-fragment operation call (`GET /api/f/<name>/grants`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `grantedAt` | `integer` | required |  |
+| `grantedBy` | `string` | required |  |
+| `op` | `string` | required |  |
+| `target` | `string` | required |  |
+
+### `CallGrantList`
+
+out. `GET /api/f/<name>/grants` (viewer), ordered by `(target, op)`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `grants` | `array` of [`CallGrant`](#callgrant) | required |  |
+
+### `CallGrantRemoved`
+
+out. `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ok` | `boolean` | required |  |
+| `op` | `string` | required |  |
+| `target` | `string` | required |  |
 
 ### `ChannelNewest`
 
@@ -1230,6 +1284,15 @@ out. One socket's presence (`data` is never `null` in a `hello`).
 | `data` | `any` | required |  |
 | `id` | `string` | required |  |
 | `principal` | `string` | required |  |
+
+### `PutCallGrant`
+
+in, closed. `PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs permission to invoke `op` on `target` as this fragment's owner, while this fragment remains theirs alone (`only_you`, never written by others, not unmade). Checked live at use time.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `op` | `string` | required |  |
+| `target` | `string` | required |  |
 
 ### `PutDraft`
 

@@ -51,6 +51,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use fragment_core::inbox::Answer;
 use fragment_core::manifest::{InboxCheck, InboxDecl};
 use fragment_core::secrets::placeholders;
@@ -58,7 +60,8 @@ use fragment_core::steps::{Fetch, NextStep, Step, StepOutcome, StepResult};
 use fragment_core::{cron::Cron, egress, glob, npub, permit, run_retention};
 use fragment_proto::ledger::Why;
 use fragment_proto::{
-    limits, valid_secret_name, Author, ChannelRecord, ErrorCode, OpKind, Replay, Role, Run, RunList, RunStatus, SetPaused, TriggerDecl, TriggerOn, Via,
+    limits, valid_secret_name, Author, CallGrant, CallGrantList, CallGrantRemoved, ChannelRecord, ErrorCode, Identity, IdentityKind, OpKind, PutCallGrant, Replay, Role, Run, RunList, RunStatus,
+    SetPaused, TriggerDecl, TriggerOn, Via,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -79,6 +82,10 @@ use fragment_core::gather::Gathered;
 
 /// How far a fetch carries the chain it is part of (another fragment's inbox reads it).
 pub const HOPS_HEADER: &str = "x-fragment-hops";
+/// Internal header set by `job.invoke` naming the target life (`npub`) bound at grant time.
+pub const EXPECTED_LIFE_HEADER: &str = "x-fragment-expected-life";
+/// Internal response header set by `api_op` for `job.invoke` callers (`query`, `mutation`, `job`).
+pub const OP_KIND_HEADER: &str = "x-fragment-op-kind";
 /// What a fetch that is not a GET or a HEAD names its step by (`step_fetch`).
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 /// A run whose Workflow could not be started is tried again this soon.
@@ -149,10 +156,13 @@ pub(crate) struct Started {
 }
 
 /// Why a step did not produce a value: for good (the job sees an error it
-/// may catch), or for now (the Workflow retries the step).
+/// may catch), for now (the Workflow retries the step), or waiting on a target
+/// job to finish (the Workflow sleeps without holding a DO and polls that run
+/// directly).
 pub(crate) enum StepFail {
     Permanent(String),
     Retry(String),
+    Wait { ms: u64, run: i64 },
 }
 
 pub(crate) fn permanent(m: impl Into<String>) -> StepFail {
@@ -905,7 +915,7 @@ impl FragmentCell {
         }
         if !self.is_kept(run.id, run.attempt, index)? {
             let out = match Step::from_parts(&call.kind, call.args) {
-                Ok(step) => self.perform(&run, index, step, call.tried).await,
+                Ok(step) => self.perform(&run, index, step, call.tried, call.waited, call.wait_run).await,
                 // the args come from the app's realm: the job sees why, and may catch it
                 Err(why) => Err(permanent(format!("step {index} ({}): {why}", call.kind))),
             };
@@ -918,6 +928,7 @@ impl FragmentCell {
                 Ok(v) => StepOutcome::Value(v),
                 Err(StepFail::Permanent(m)) => StepOutcome::Error(clip(&m)),
                 Err(StepFail::Retry(m)) => return Err(CellError::new(ErrorCode::UpstreamFailed, m)),
+                Err(StepFail::Wait { ms, run }) => return Ok(json!({ "wait_ms": ms, "wait_run": run })),
             };
             let mut answer = StepResult { kind: call.kind, outcome };
             // the job's body reads every answer back at each later step
@@ -934,7 +945,7 @@ impl FragmentCell {
     }
 
     /// Performs one step of `run`, on the Workflow's try `tried` of it.
-    async fn perform(&self, run: &RunRow, index: u32, step: Step, tried: Option<u32>) -> Result<Value, StepFail> {
+    async fn perform(&self, run: &RunRow, index: u32, step: Step, tried: Option<u32>, waited: u32, wait_run: Option<i64>) -> Result<Value, StepFail> {
         match step {
             Step::Call { op, input } => self.step_call(run, index, &op, input).await,
             Step::Fetch(f) => self.step_fetch(run, index, f).await,
@@ -958,6 +969,7 @@ impl FragmentCell {
                 }
                 self.step_write(run, index, &w.path, Some(bytes), w.expect).await
             }
+            Step::FilesWriteBatch { writes } => self.step_write_batch(run, index, writes).await,
             Step::FilesRemove { path, expect } => self.step_write(run, index, &path, None, expect).await,
             ai @ (Step::AiText(_) | Step::AiDecide(_) | Step::AiImage(_) | Step::AiVideo(_)) => {
                 self.step_ai(run, index, &ai, tried).await
@@ -966,6 +978,7 @@ impl FragmentCell {
             // in it, their names, and who is here
             Step::Members {} => self.member_list().map(|l| json!(l)).map_err(|e| StepFail::Retry(e.public_message())),
             Step::Read { fragment, op, input } => self.step_read(run, index, &fragment, &op, input).await,
+            Step::Invoke { fragment, op, input, wait } => self.step_invoke(run, index, &fragment, &op, input, wait, waited, wait_run).await,
             Step::People { ids } => {
                 if ids.len() > fragment_core::steps::PEOPLE_MAX {
                     return Err(permanent(format!("job.people names at most {} identities at once", fragment_core::steps::PEOPLE_MAX)));
@@ -1119,6 +1132,153 @@ impl FragmentCell {
             200..=299 => Ok(answer["result"].clone()),
             429 | 500.. => Err(StepFail::Retry(format!("{fragment} answered {status}"))),
             _ => Err(permanent(format!("{fragment}: {}", answer["message"].as_str().unwrap_or("refused")))),
+        }
+    }
+
+    /// Whether `principal` is currently an editor+ agent member owned by `owner`.
+    fn is_owner_editor_agent(&self, principal: &str, owner: &str) -> CellResult<bool> {
+        #[derive(Deserialize)]
+        struct AgentRow {
+            role: String,
+            owner: Option<String>,
+        }
+        let rows: Vec<AgentRow> = self.typed("SELECT role, owner FROM members WHERE principal = ? AND kind = 'agent'", vec![principal.into()])?;
+        Ok(rows.first().is_some_and(|r| {
+            r.owner.as_deref().is_some_and(|o| npub::display(o) == npub::display(owner)) && Role::parse(&r.role).is_some_and(|role| role >= Role::Editor)
+        }))
+    }
+
+    /// Re-validates that this fragment still satisfies the `only_you` + clean-code
+    /// source invariants for `job.invoke` and returns its owner identity.
+    fn check_invoke_source(&self) -> Result<String, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
+        let owner = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o));
+        let only_you = self.sharing_counts().map_err(retry)?.only_you();
+        let others_wrote = self.meta(MetaKey::OthersWrote).map_err(retry)?.is_some();
+        let unmade = self.meta(MetaKey::Unmade).map_err(retry)?.is_some();
+        fragment_core::call_grants::check_source(owner.is_some(), only_you, others_wrote, unmade).map_err(|e| permanent(e.message()))?;
+        Ok(owner.expect("checked above"))
+    }
+
+    /// Whether `principal` currently holds authority to use this `only_you`
+    /// source fragment's cross-fragment grants: its own background trigger key
+    /// (`own_key`), its current owner, or a current **unheld** editor+ agent
+    /// member owned by `owner`. Prevents a queued/replayed run from a removed
+    /// member or a held agent from exercising grants.
+    async fn invoke_principal_allowed(&self, principal: &str, owner: &str) -> CellResult<bool> {
+        if principal == self.own_key()? || npub::display(principal) == npub::display(owner) {
+            return Ok(true);
+        }
+        if !self.is_owner_editor_agent(principal, owner)? {
+            return Ok(false);
+        }
+        let life = self.life()?;
+        let identity = match crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: principal.to_string() }).await {
+            Ok(id) => id,
+            Err(e) if e.code == ErrorCode::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if identity.kind != fragment_proto::IdentityKind::Agent
+            || identity.held.is_some()
+            || !identity.owner.as_deref().is_some_and(|o| npub::display(o) == npub::display(owner))
+        {
+            return Ok(false);
+        }
+        if self.same_life(life, "checking invoke principal").is_err() {
+            return Ok(false);
+        }
+        self.is_owner_editor_agent(principal, owner)
+    }
+
+    /// `job.invoke(fragment, op, input, { wait? })` (FIN-1121): invokes `op` on
+    /// `fragment` directly inside the cell as this fragment's owner, under an
+    /// explicit per-target grant (`call_grants`). Works from background cron
+    /// and trigger runs (`own_key`) as well as direct calls, while this
+    /// fragment stays `only_you`, never written by others, and not unmade.
+    /// Live membership, role, and target life (`target_life`) are enforced on
+    /// the target fragment on every call. When waiting on a target job, polls
+    /// the originally started `wait_run` directly rather than re-invoking `op`.
+    #[allow(clippy::too_many_arguments)]
+    async fn step_invoke(&self, run: &RunRow, index: u32, fragment: &str, op: &str, input: Value, wait: bool, waited: u32, wait_run: Option<i64>) -> Result<Value, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
+        let name = self.name().map_err(retry)?;
+        fragment_core::call_grants::check_grant_target(&name, fragment, op).map_err(permanent)?;
+        if run.depth >= limits::HOP_DEPTH_MAX {
+            return Err(permanent(format!("{} hops deep: cross-fragment invokes reached the hop budget of {}", run.depth + 1, limits::HOP_DEPTH_MAX)));
+        }
+        fragment_core::call_grants::check_invoke_actor(run.role, run.asker.is_some()).map_err(permanent)?;
+        let owner = self.check_invoke_source()?;
+        if !self.invoke_principal_allowed(&run.principal, &owner).await.map_err(retry)? {
+            return Err(permanent("this run's caller is no longer authorized to use this app's cross-fragment grants"));
+        }
+        // Re-check source invariants after any registry lookup await.
+        let owner = self.check_invoke_source()?;
+        let rows = self
+            .rows("SELECT target_life FROM call_grants WHERE target = ? AND op = ?", vec![fragment.into(), op.into()])
+            .map_err(retry)?;
+        let Some(target_life) = rows.first().and_then(|r| r["target_life"].as_str()).map(str::to_string) else {
+            return Err(permanent(format!("This app is not granted permission to invoke {fragment}/{op}.")));
+        };
+        let cfg = &self.cfg;
+        let identity = Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None };
+        let target_run = match wait_run {
+            Some(recorded) if wait => recorded,
+            _ => {
+                let url = Url::parse(&format!("{}/api/f/{fragment}/ops/{op}", cfg.platform())).map_err(|e| permanent(e.to_string()))?;
+                let routed = crate::routed::Routed { name: fragment.to_string(), url, signed: Some(crate::routed::Signed::new(identity.clone(), None)), credential: None };
+                let call_id = format!("inv:{}:{index}", self.run_key(run.id).map_err(retry)?);
+                let body = json!({ "id": call_id, "input": input }).to_string();
+                let hops = (run.depth + 1).to_string();
+                let extra = [(HOPS_HEADER, hops.as_str()), (EXPECTED_LIFE_HEADER, target_life.as_str())];
+                let mut resp = routed.ask_with(&self.env, Method::Post, &format!("/api/ops/{op}"), Some(&body), None, &extra).await.map_err(retry)?;
+                let status = resp.status_code();
+                let op_kind = resp.headers().get(OP_KIND_HEADER).ok().flatten();
+                let text = resp.text().await.map_err(|e| retry(CellError::from(e)))?;
+                let answer: Value = crate::json_text(&text).unwrap_or(Value::Null);
+                match status {
+                    200..=299 => {}
+                    429 | 500.. => return Err(StepFail::Retry(format!("{fragment} answered {status}"))),
+                    _ => return Err(permanent(format!("{fragment}: {}", answer["message"].as_str().unwrap_or("refused")))),
+                }
+                let result = answer["result"].clone();
+                if !wait || op_kind.as_deref() != Some("job") {
+                    return Ok(result);
+                }
+                let Some(started_run) = result["run"].as_i64() else {
+                    return Err(permanent(format!("{fragment}/{op} returned no run id")));
+                };
+                if matches!(result["status"].as_str().unwrap_or(""), "queued" | "running") {
+                    return match fragment_core::call_grants::invoke_wait_ms(waited) {
+                        Some(ms) => Err(StepFail::Wait { ms, run: started_run }),
+                        None => Err(permanent(format!("{fragment}/{op} run #{started_run} did not finish in time"))),
+                    };
+                }
+                started_run
+            }
+        };
+        let run_url = Url::parse(&format!("{}/api/f/{fragment}/runs/{target_run}", cfg.platform())).map_err(|e| permanent(e.to_string()))?;
+        let run_routed = crate::routed::Routed { name: fragment.to_string(), url: run_url, signed: Some(crate::routed::Signed::new(identity, None)), credential: None };
+        let run_extra = [(EXPECTED_LIFE_HEADER, target_life.as_str())];
+        let mut run_resp = run_routed.ask_with(&self.env, Method::Get, &format!("/api/runs/{target_run}"), None, None, &run_extra).await.map_err(retry)?;
+        let run_code = run_resp.status_code();
+        let run_text = run_resp.text().await.map_err(|e| retry(CellError::from(e)))?;
+        let detail: Value = crate::json_text(&run_text).unwrap_or(Value::Null);
+        match run_code {
+            200..=299 => {}
+            429 | 500.. => return Err(StepFail::Retry(format!("{fragment} answered {run_code}"))),
+            _ => return Err(permanent(format!("{fragment}: {}", detail["message"].as_str().unwrap_or("refused")))),
+        }
+        match detail["status"].as_str() {
+            Some("succeeded") => Ok(detail["output"].clone()),
+            Some("queued" | "running") => match fragment_core::call_grants::invoke_wait_ms(waited) {
+                Some(ms) => Err(StepFail::Wait { ms, run: target_run }),
+                None => Err(permanent(format!("{fragment}/{op} run #{target_run} did not finish in time"))),
+            },
+            Some(other) => {
+                let err = detail["error"].as_str().unwrap_or("failed");
+                Err(permanent(format!("{fragment}/{op} run #{target_run} {other}: {err}")))
+            }
+            None => Err(permanent(format!("{fragment}/{op} run #{target_run} returned no status"))),
         }
     }
 
@@ -1370,6 +1530,169 @@ impl FragmentCell {
             crate::files::Wrote::Commit(sha) => Ok(json!({ "commit": sha })),
             crate::files::Wrote::Conflict(why) => Err(permanent(format!("conflict: {why}"))),
         }
+    }
+
+    /// `job.files.writeBatch(writes)`: up to `FILE_WRITES_MAX` files in one git
+    /// commit, checking each file's optional `expect` before committing.
+    async fn step_write_batch(&self, run: &RunRow, index: u32, writes: Vec<fragment_core::steps::FileWrite>) -> Result<Value, StepFail> {
+        if writes.is_empty() {
+            return Err(permanent("writeBatch requires at least one file"));
+        }
+        if writes.len() > limits::FILE_WRITES_MAX {
+            return Err(permanent(format!("at most {} files per write", limits::FILE_WRITES_MAX)));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut expected = BTreeMap::new();
+        let mut file_writes = Vec::with_capacity(writes.len());
+        let mut total = 0usize;
+        for w in writes {
+            let path = fragment_proto::RepoPath::parse(&w.path).map_err(|not| permanent(not.to_string()))?;
+            if !seen.insert(path.to_string()) {
+                return Err(permanent(format!("duplicate path in writeBatch: {path}")));
+            }
+            let bytes = w.content.into_bytes().map_err(permanent)?;
+            if fragment_core::blob::parse(&bytes).is_some() {
+                return Err(permanent(format!("{path}: an app does not write blob pointers")));
+            }
+            total = total.saturating_add(bytes.len());
+            if total > limits::FILE_WRITE_MAX_BYTES {
+                return Err(permanent(format!("a job step writes at most {} bytes", limits::FILE_WRITE_MAX_BYTES)));
+            }
+            if let Some(e) = w.expect {
+                expected.insert(path.to_string(), e);
+            }
+            file_writes.push(crate::files::FileWrite { path, bytes: Some(bytes) });
+        }
+        // Include a content digest of the batch in the idempotency key so an
+        // explicit replay attempt whose batch changed after an earlier partial
+        // commit never reuses a prior commit's receipt for different files.
+        let mut hasher = Sha256::new();
+        for w in &file_writes {
+            hasher.update(w.path.as_str().as_bytes());
+            hasher.update(b"\0");
+            if let Some(b) = &w.bytes {
+                hasher.update(Sha256::digest(b));
+            }
+            hasher.update(b"\n");
+        }
+        let digest = hex::encode(hasher.finalize());
+        let key = format!("{JOB_ID_PREFIX}{}:{index}:{}", run.id, &digest[..16]);
+        let message = format!("{} run {}: write {} file{}", run.op, run.id, file_writes.len(), if file_writes.len() == 1 { "" } else { "s" });
+        match self.commit_files(&key, &file_writes, &expected, &message, &run.principal, run.acting_for(), run.depth).await.map_err(settle_files)? {
+            crate::files::Wrote::Commit(sha) => Ok(json!({ "commit": sha })),
+            crate::files::Wrote::Conflict(why) => Err(permanent(format!("conflict: {why}"))),
+        }
+    }
+
+    /// `GET /api/f/<name>/grants` (viewer): lists cross-fragment call grants.
+    pub(crate) fn grants_api(&self, caller: &Caller) -> CellResult<Response> {
+        self.require(caller, false, Role::Viewer)?;
+        #[derive(Deserialize)]
+        struct Row {
+            target: String,
+            op: String,
+            granted_by: String,
+            granted_at: i64,
+        }
+        let rows: Vec<Row> = self.typed("SELECT target, op, granted_by, granted_at FROM call_grants ORDER BY target, op", vec![])?;
+        let grants = rows
+            .into_iter()
+            .map(|r| CallGrant { target: r.target, op: r.op, granted_by: npub::display(&r.granted_by), granted_at: r.granted_at })
+            .collect();
+        json_response(&CallGrantList { grants })
+    }
+
+    /// `PUT /api/f/<name>/grants` (owner, in person): grants this fragment
+    /// permission to invoke `body.op` on `body.target`, bound to the target's
+    /// current life (`npub`).
+    pub(crate) async fn put_grant_api(&self, caller: &Caller, body: PutCallGrant) -> CellResult<Response> {
+        self.require(caller, false, Role::Owner)?;
+        let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person && s.acting_for.is_none()) else {
+            return Err(CellError::new(ErrorCode::Forbidden, "cross-fragment grants are its owner's to set, in person"));
+        };
+        let name = self.name()?;
+        fragment_core::call_grants::check_grant_target(&name, &body.target, &body.op).map_err(CellError::invalid)?;
+        let owner = self.meta(MetaKey::Owner)?.filter(|o| npub::is_identity(o));
+        let only_you = self.sharing_counts()?.only_you();
+        let others_wrote = self.meta(MetaKey::OthersWrote)?.is_some();
+        let unmade = self.meta(MetaKey::Unmade)?.is_some();
+        fragment_core::call_grants::check_source(owner.is_some(), only_you, others_wrote, unmade)
+            .map_err(|e| CellError::new(ErrorCode::Forbidden, e.message()))?;
+        self.writable().await?;
+        let exists = !self.rows("SELECT 1 FROM call_grants WHERE target = ? AND op = ?", vec![body.target.as_str().into(), body.op.as_str().into()])?.is_empty();
+        if !exists && self.count_of("SELECT COUNT(*) AS n FROM call_grants", vec![])? >= limits::CALL_GRANTS_MAX as u64 {
+            return Err(CellError::invalid(format!("at most {} cross-fragment grants per fragment", limits::CALL_GRANTS_MAX)));
+        }
+        let life = self.life()?;
+        let check = crate::fragment::calls::TargetCheck { principal: me.id.clone(), op: body.op.clone() };
+        let target_life = crate::fragment::call(&self.env, &body.target, &check)
+            .await?
+            .ok_or_else(|| CellError::new(ErrorCode::Forbidden, format!("cannot grant call to {}/{}: target fragment not found or you lack access to that operation", body.target, body.op)))?;
+        // Re-check source incarnation, owner identity, and eligibility after
+        // the await so a concurrent delete/recreate, share, or code write
+        // cannot land a grant on a different life or shared fragment.
+        self.same_life(life, "while checking the target grant")?;
+        let owner_now = self.meta(MetaKey::Owner)?.filter(|o| npub::is_identity(o));
+        if owner_now.as_deref().map(npub::display) != Some(npub::display(&me.id)) {
+            return Err(CellError::new(ErrorCode::Forbidden, "cross-fragment grants are its owner's to set, in person"));
+        }
+        let only_you = self.sharing_counts()?.only_you();
+        let others_wrote = self.meta(MetaKey::OthersWrote)?.is_some();
+        let unmade = self.meta(MetaKey::Unmade)?.is_some();
+        fragment_core::call_grants::check_source(true, only_you, others_wrote, unmade)
+            .map_err(|e| CellError::new(ErrorCode::Forbidden, e.message()))?;
+        let now = js::now_ms();
+        self.exec(
+            "INSERT INTO call_grants (target, op, target_life, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (target, op) DO UPDATE SET target_life = excluded.target_life, granted_by = excluded.granted_by, granted_at = excluded.granted_at",
+            vec![body.target.as_str().into(), body.op.as_str().into(), target_life.into(), me.id.as_str().into(), SqlStorageValue::Integer(now)],
+        )?;
+        self.event("grant.added", &format!("granted {}/{} by {}", body.target, body.op, npub::display(&me.id)), json!({ "target": body.target, "op": body.op }));
+        json_response(&CallGrant { target: body.target, op: body.op, granted_by: npub::display(&me.id), granted_at: now })
+    }
+
+    /// `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person): revokes
+    /// a cross-fragment call grant. Always allowed even if read-only.
+    pub(crate) fn delete_grant_api(&self, caller: &Caller, target: &str, op: &str) -> CellResult<Response> {
+        self.require(caller, false, Role::Owner)?;
+        let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person && s.acting_for.is_none()) else {
+            return Err(CellError::new(ErrorCode::Forbidden, "cross-fragment grants are its owner's to revoke, in person"));
+        };
+        if !fragment_proto::valid_fragment_name(target) || !fragment_proto::valid_op_name(op) {
+            return Err(CellError::invalid("a grant names a fragment (<label>--<suffix>) and an operation"));
+        }
+        let gone = self.rows("DELETE FROM call_grants WHERE target = ? AND op = ? RETURNING target", vec![target.into(), op.into()])?;
+        if gone.is_empty() {
+            return Err(CellError::new(ErrorCode::NotFound, format!("no grant for {target}/{op}")));
+        }
+        self.event("grant.removed", &format!("revoked {target}/{op} by {}", npub::display(&me.id)), json!({ "target": target, "op": op }));
+        json_response(&CallGrantRemoved { ok: true, target: target.to_string(), op: op.to_string() })
+    }
+
+    /// `calls::TargetCheck`: whether `req.principal` (a person in person) can
+    /// currently invoke `req.op` on this fragment; if so, returns this
+    /// fragment's life (`npub`), else `None` (uniform, no existence oracle).
+    pub(crate) async fn target_check(&self, req: crate::fragment::calls::TargetCheck) -> CellResult<Option<String>> {
+        if self.meta(MetaKey::CreatedAt)?.is_none() {
+            return Ok(None);
+        }
+        let _ = self.blessed_current().await;
+        let Ok(facts) = self.facts() else { return Ok(None) };
+        let Ok(url) = Url::parse(&format!("{}/api/f/{}/ops/{}", self.cfg.platform(), facts.name, req.op)) else {
+            return Ok(None);
+        };
+        let identity = Identity { id: req.principal, kind: IdentityKind::Person, owner: None, held: None };
+        let caller = Caller { signed: Some(crate::routed::Signed::new(identity, None)), unresolved: None, url, site: false };
+        let Ok(standing) = self.standing(&caller, false) else { return Ok(None) };
+        if crate::fragment::decide(facts.visibility, standing, permit::Action::Read(Role::Public)).is_err() {
+            return Ok(None);
+        }
+        let Ok(decl) = self.declared(&req.op) else { return Ok(None) };
+        let action = if decl.kind == OpKind::Query { permit::Action::Read(decl.role) } else { permit::Action::Act(decl.role) };
+        if crate::fragment::decide(facts.visibility, standing, action).is_err() {
+            return Ok(None);
+        }
+        self.meta(MetaKey::Npub)
     }
 
     /// Starts the runs a record on a channel triggers, one for each
