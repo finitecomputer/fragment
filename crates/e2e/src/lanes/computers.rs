@@ -3418,7 +3418,7 @@ fn routine_checks(s: &mut Suite, api: &Api, c: &Routined, say: &dyn Fn(u32, &str
     let woke = s.eventually(c.wake, || phase(api, c.owner, c.id) == "awake");
     let done = |recs: &[Value]| {
         agent_replies(recs, c.identity).iter().skip(replied_before).any(|r| match c.scripted {
-            true => r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] water the plants")),
+            true => r["body"]["text"].as_str().is_some_and(|t| t.contains(&format!("[your routine (#{r1})] water the plants"))),
             false => said_something(r),
         })
     };
@@ -3465,7 +3465,7 @@ fn routine_checks(s: &mut Suite, api: &Api, c: &Routined, say: &dyn Fn(u32, &str
         &r,
     );
     let at_home = |s: &Suite, chat: &str, after: usize| {
-        let done = |recs: &[Value]| agent_replies(recs, c.identity).iter().skip(after).any(|r| !c.scripted || r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] say hi at home")));
+        let done = |recs: &[Value]| agent_replies(recs, c.identity).iter().skip(after).any(|r| !c.scripted || r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine (#") && t.contains("] say hi at home")));
         s.eventually(c.wake + Duration::from_secs(60), || done(&records(api, c.owner, chat, "chat")))
     };
     let lever = cron_now(api, c.agent)?;
@@ -4529,7 +4529,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let listed = api.signed(&owner, "GET", &routines_of, None)?;
     let replied_before = agent_replies(&records(&api, &owner, &chat_name, "chat"), &identity).len();
     let lever = cron_now(&api, &agent_name)?;
-    let again = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).iter().skip(replied_before).any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] water the plants again")));
+    let again = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).iter().skip(replied_before).any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine (#") && t.contains("] water the plants again")));
     let ran = s.eventually(wake, || again(&api));
     s.ok(
         "after a crash of the platform its agent's scheduled routine is kept as it was, and fires",

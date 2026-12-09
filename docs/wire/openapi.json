@@ -267,6 +267,15 @@
             "description": "npub, `anon:…`, or `platform`",
             "type": "string"
           },
+          "schedule": {
+            "default": null,
+            "description": "The schedule id that fired this record (`record_schedules.id`; FIN-1081),\nstamped only on platform-appended schedule fires. Absent on all other records.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "seq": {
             "format": "int64",
             "type": "integer"

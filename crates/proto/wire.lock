@@ -17,6 +17,8 @@ bound ChannelRecord.asker default null
 bound ChannelRecord.at range i64
 bound ChannelRecord.author default null
 bound ChannelRecord.mandate default null
+bound ChannelRecord.schedule default null
+bound ChannelRecord.schedule range i64
 bound ChannelRecord.seq range i64
 bound Command.as default null
 bound Command.attempt range u32
@@ -222,6 +224,7 @@ field ChannelRecord.channel required string
 field ChannelRecord.kind required string
 field ChannelRecord.mandate optional string|null
 field ChannelRecord.principal required string
+field ChannelRecord.schedule optional integer|null
 field ChannelRecord.seq required integer
 field CodeStatus.error required string|null
 field CodeStatus.id required string|null
