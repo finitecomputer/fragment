@@ -754,8 +754,16 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     anyhow::ensure!(visit.status == 200 && visit.body["bound"] == 1, "its owner opens the move, and is bound: {visit}");
     let seat = || api.signed(&owner, "GET", "/api/seat", None).map(|r| r.body["seat"].clone()).unwrap_or(Value::Null);
     let comped = seat();
-    let yes = api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "answer", "old": old, "answer": "yes", "agent": identity })))?;
+    // its Yes names a chat of its owner's the agent is not in (FIN-702):
+    // kept with the move until its routine, which finds it holds no import
+    let apart = s.named(api, &owner, "apart")?;
+    let made = s.create(api, &owner, &apart)?;
+    s.commit(&made, &[("fragment.json", Some(CHAT_JSON))]);
+    let offered = || api.signed(&owner, "GET", "/api/migrations/offers", None).ok().and_then(|r| r.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == old.as_str()).cloned())).unwrap_or_default();
+    let yes = api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "answer", "old": old, "answer": "yes", "agent": identity, "chat": apart })))?;
     anyhow::ensure!(yes.status == 200, "Yes: {yes}");
+    let kept = offered();
+    s.ok("its Yes's chat is kept with the move (the offer's chat)", kept["chat"] == apart.as_str(), &kept);
     let tag = crate::Keys::generate().pubkey_hex()[..16].to_string();
     let (token, key) = (format!("123456:tg-sentinel-{tag}"), format!("sk-or-v1-sentinel-{tag}"));
     const NSEC: &str = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
@@ -816,13 +824,15 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("no value handed off is in any node's log", ![token.as_str(), key.as_str(), NSEC].iter().any(|v| logged.contains(v)), "a value was logged");
     let stage = format!("{old}.p1.1");
     let agent_npub = agent["npub"].as_str().unwrap_or("").to_string();
-    let routine = || records(api, &owner, &agent_name, "tasks").into_iter().find(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(&stage)));
+    let routines = || records(api, &owner, &agent_name, "tasks").into_iter().filter(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(&stage))).collect::<Vec<_>>();
+    let routine = || routines().into_iter().next();
     let landed = s.eventually(Duration::from_secs(30), || routine().is_some());
     let r = routine().unwrap_or_default();
+    let since = offered();
     s.ok(
-        "staged: the import's routine lands on the agent's own tasks, as the agent fragment itself, with no chat, naming its stage and the skill",
-        landed && r["principal"] == agent_npub.as_str() && r["body"]["chat"].is_null() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")),
-        &r,
+        "staged: the import's routine lands on the agent's own tasks, as the agent fragment itself, naming its stage and the skill, and no chat: the one its Yes named holds no import (the agent is not in it), so it runs at home, and the move names none since",
+        landed && r["principal"] == agent_npub.as_str() && r["body"]["chat"].is_null() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")) && since["chat"].is_null(),
+        json!({ "routine": r, "offer": since }),
     );
 
     // the agent reads its stage through its computer's egress, signed as itself
@@ -838,6 +848,26 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let opened = fetched(s, 1, &format!("fetch {base}/open with {agent_name} in x-fragment-agent posting {{}}"))?;
     let zip = fetched(s, 2, &format!("fetch {base}/zip with {agent_name} in x-fragment-agent"))?;
     s.ok("the agent opens its stage and reads its zip through its own egress (NIP-98 as itself)", opened.starts_with("fetched 200:") && opened.contains(STAGE_FORMAT) && zip.starts_with("fetched 200:"), format!("{opened} | {}", zip.chars().take(40).collect::<String>()));
+    // FIN-868: its read is its import's word, so its egress holds its
+    // computer awake while it runs (a copy left running after its turn
+    // ended is held so; the turn's own close holds it here too, so the log
+    // line is what shows the read's hold)
+    let held = format!(r#"{{"computer":"{id}","import":"held"}}"#);
+    let logged = s.eventually(Duration::from_secs(20), || super::vault::logs(s).contains(&held));
+    s.ok("its read of its stage holds its computer awake while it runs, through its own egress", logged && !super::vault::logs(s).contains(r#""import":"hold failed""#), &held);
+    // then nothing reads it for an hour (its agent replied before its copy
+    // ended, or the copy stopped): its routine again, with no one's nudge;
+    // the object's clock put back after
+    let clock = |offset: i64| api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "clock", "offsetMs": offset })));
+    let quiet = clock(HOUR_MS)?;
+    let again = s.eventually(Duration::from_secs(30), || routines().len() == 2);
+    let both = routines();
+    let back = clock(0)?;
+    s.ok(
+        "an import whose stage nothing reads for an hour gets its routine again, under a key of its own, still importing",
+        quiet.status == 200 && back.status == 200 && again && both.iter().all(|r| r["principal"] == agent_npub.as_str() && r["body"]["text"] == both[0]["body"]["text"]) && both[0]["seq"] != both[1]["seq"],
+        json!({ "routines": both }),
+    );
 
     // the old agent's Nostr key, handed off, signs its sites' calls at finite.site (the agent brings them over itself)
     let site = fragment_core::migrations::NOSTR_KEY_HOST;
@@ -845,7 +875,7 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let signer = fragment_core::swap::Placeholder::new(fragment_core::catalog::Kind::Own, &ns_name, &tag).text();
     let given = fetched(s, 5, "credentials")?;
     let before = s.upstream.seen().len();
-    let listed = fetched(s, 6, &format!("fetch http://{site}/api/v1/sites with {signer}"))?;
+    let listed = fetched(s, 6, &format!("fetch https://{site}/api/v1/sites with {signer}"))?;
     let seen = s.upstream.seen().get(before..).and_then(|l| l.last().cloned()).unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
     let old_key = fragment_nip98::Keys::from_secret_hex(&fragment_core::npub::secret_hex(NSEC).context("NIP-19's example key")?).context("a key")?;
@@ -859,7 +889,7 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     // a git remote's own basic auth, as finite.site mints it, carries no placeholder: the Vault signs nothing over it
     let minted = format!("fs-minted-{tag}");
     let before = s.upstream.seen().len();
-    let cloned = fetched(s, 7, &format!("fetch http://{site}/a/b.git/info/refs?service=git-upload-pack with {minted} as basic git"))?;
+    let cloned = fetched(s, 7, &format!("fetch https://{site}/a/b.git/info/refs?service=git-upload-pack with {minted} as basic git"))?;
     let seen = s.upstream.seen().get(before..).and_then(|l| l.last().cloned()).unwrap_or_default();
     let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{minted}")));
     s.ok(
@@ -871,6 +901,69 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let after = fetched(s, 4, &format!("fetch {base}/zip with {agent_name} in x-fragment-agent"))?;
     s.ok("it says it is done: the move waits for staff's retire, and its stage's routes refuse at once", done.starts_with("fetched 200:") && done.contains("retiring") && after.starts_with("fetched 409:"), format!("{done} | {after}"));
     mover.run_once()?;
+
+    // FIN-1136: staff's retry of a finished upgrade (retiring, no command)
+    // sends the repair routine text telling the agent to re-read
+    // import-agent-home and run fragment session import first, and keeps
+    // doing so if that repair fails and is retried again; after done ok and
+    // restart-old + a fresh Yes, the routine returns to the normal text.
+    let op_session = api.sign_in("operator@e2e.test")?;
+    let _ = api.approve(&op_session, &s.operator);
+    let operator = s.operator.clone();
+    let act = |op: &str| api.signed(&operator, "POST", &format!("/api/admin/migrations/{old}"), Some(&json!({ "op": op })));
+    let routine_for = |st: &str| {
+        records(api, &owner, &agent_name, "tasks")
+            .into_iter()
+            .find(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(st)))
+    };
+
+    // 1. retry from retiring -> repair routine
+    let r2 = act("retry")?;
+    anyhow::ensure!(r2.status == 200 && r2.body["attempt"] == 2, "retry from retiring: {r2}");
+    mover.run_once()?;
+    let stage2 = format!("{old}.p1.2");
+    let landed2 = s.eventually(Duration::from_secs(30), || routine_for(&stage2).is_some());
+    let text2 = routine_for(&stage2).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(
+        "staff retry of a finished upgrade sends the repair routine telling the agent to re-read import-agent-home and run fragment session import",
+        landed2 && text2 == fragment_core::migrations::repair_routine_text(&stage2),
+        json!({ "landed": landed2, "text": text2 }),
+    );
+
+    // 2. repair fails (held) -> staff retry again -> still repair routine
+    let base2 = format!("http://api.fragment.internal/api/migrations/stages/{stage2}");
+    let fail2 = fetched(s, 8, &format!("fetch {base2}/done with {agent_name} in x-fragment-agent posting {{\"ok\":false,\"why\":\"chat files: not counted\"}}"))?;
+    anyhow::ensure!(fail2.starts_with("fetched 200:") && fail2.contains("held"), "repair fail -> held: {fail2}");
+    let r3 = act("retry")?;
+    anyhow::ensure!(r3.status == 200 && r3.body["attempt"] == 3, "retry held repair: {r3}");
+    mover.run_once()?;
+    let stage3 = format!("{old}.p1.3");
+    let landed3 = s.eventually(Duration::from_secs(30), || routine_for(&stage3).is_some());
+    let text3 = routine_for(&stage3).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(
+        "retrying a held repair still sends the repair routine text",
+        landed3 && text3 == fragment_core::migrations::repair_routine_text(&stage3),
+        json!({ "landed": landed3, "text": text3 }),
+    );
+
+    // 3. repair succeeds (retiring), then restart-old + fresh Yes -> normal routine text again
+    let base3 = format!("http://api.fragment.internal/api/migrations/stages/{stage3}");
+    let ok3 = fetched(s, 9, &format!("fetch {base3}/done with {agent_name} in x-fragment-agent posting {{\"ok\":true}}"))?;
+    anyhow::ensure!(ok3.starts_with("fetched 200:") && ok3.contains("retiring"), "repair ok -> retiring: {ok3}");
+    let restarted = act("restart-old")?;
+    anyhow::ensure!(restarted.status == 200 && restarted.body["state"] == "open", "restart-old: {restarted}");
+    mover.run_once()?;
+    let yes4 = api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "answer", "old": old, "answer": "yes", "agent": identity })))?;
+    anyhow::ensure!(yes4.status == 200 && yes4.body["attempt"] == 4, "fresh yes after restart-old: {yes4}");
+    mover.run_once()?;
+    let stage4 = format!("{old}.p1.4");
+    let landed4 = s.eventually(Duration::from_secs(30), || routine_for(&stage4).is_some());
+    let text4 = routine_for(&stage4).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(
+        "after restart-old and a fresh Yes, the routine returns to the normal import text",
+        landed4 && text4 == fragment_core::migrations::routine_text(&stage4),
+        json!({ "landed": landed4, "text": text4 }),
+    );
     Ok(())
 }
 
@@ -1001,7 +1094,7 @@ pub fn move_comp(s: &mut Suite, api: &Api) -> Result<()> {
     // a visit cut off at its seat: the next gives it, with no end
     let joy = api.person()?;
     let joy_people = vec![RosterPerson { workos_id: s.workos.user(&Api::email_of(&joy)).id, email: format!("{run}-j1@old.test"), agents: vec![agent(&format!("{run}-j1"))] }];
-    anyhow::ensure!(mover.push(&Roster { snapshot: format!("{run}-s2"), observed_ms: 1_800_000_000_000, people: [people.to_vec(), joy_people].concat() })?.status == 200, "the roster");
+    anyhow::ensure!(mover.push(&Roster { snapshot: format!("{run}-s2"), observed_ms: 1_800_000_000_000, people: [people.to_vec(), joy_people.clone()].concat() })?.status == 200, "the roster");
     let down = api.unsigned("POST", "/api/test/registry", Some(&json!({ "downFor": { "path": "/orgs/comp", "times": 1 } })))?;
     anyhow::ensure!(down.status == 200, "the registry's next comp refused: {down}");
     let cut = visit(api, &joy)?;
@@ -1025,6 +1118,40 @@ pub fn move_comp(s: &mut Suite, api: &Api) -> Result<()> {
     let held = ends(api, &ivy) == json!([soon]) && seat(api, &ivy)["seat"]["kind"] == "seat";
     let ended = s.eventually(Duration::from_secs(30), || seat(api, &ivy)["seat"].is_null());
     s.ok("an operator's comp with an end holds until then, and then ends by itself", r.status == 200 && held && ended, seat(api, &ivy));
+    // invited to an org first (paid by invoice: its admin's offers are
+    // comps), then Upgrade before accepting: the move's comp is their own
+    // seat, the org's offer still waits, and accepting it moves them in
+    let admin = api.person()?;
+    let made = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&admin), "kind": "seat_always_on" })))?;
+    let org = made.body["org"]["id"].as_str().unwrap_or_default().to_string();
+    let marked = api.signed(&s.operator, "PUT", &format!("/api/admin/orgs/{org}/invoiced"), Some(&json!({ "id": format!("{run}-invoiced"), "invoiced": true, "seats": 5 })))?;
+    anyhow::ensure!(made.status == 200 && marked.status == 200, "an org paid by invoice: {made} {marked}");
+    let kim = api.person()?;
+    let made_guest = api.signed(&s.operator, "POST", &format!("/api/ledger/{}/plan", api.identity(&kim)?), Some(&json!({ "id": format!("{run}-kim-guest"), "plan": "guest" })))?;
+    anyhow::ensure!(made_guest.status == 200, "kim a guest: {made_guest}");
+    let kim_people = vec![RosterPerson { workos_id: s.workos.user(&Api::email_of(&kim)).id, email: format!("{run}-k1@old.test"), agents: vec![agent(&format!("{run}-k1"))] }];
+    anyhow::ensure!(mover.push(&Roster { snapshot: format!("{run}-s3"), observed_ms: 1_800_000_000_000, people: [people.to_vec(), joy_people, kim_people].concat() })?.status == 200, "the roster");
+    let offered = api.signed(&admin, "POST", "/api/org/seats", Some(&json!({ "email": Api::email_of(&kim) })))?;
+    let offer = offered.body["seat"]["id"].as_str().unwrap_or_default().to_string();
+    let first = visit(api, &kim)?;
+    let own = s.eventually(crate::lanes::billing::PUSHED, || seat(api, &kim)["guest"] == false && ledger(api, &kim)["plan"] == "seat");
+    let mine = seat(api, &kim);
+    s.ok(
+        "invited to an org first, then Upgrade before accepting: the move's comp is given, a `seat` in an org of their own (not a guest), and the org's offer still waits",
+        offered.status == 200 && offered.body["seat"]["comped"] == true && first.status == 200 && first.body["comp"] == true && own
+            && mine["seat"]["kind"] == "seat" && mine["seat"]["comped"] == true && mine["org"]["id"].is_string() && mine["org"]["id"] != org.as_str()
+            && mine["offered"].as_array().is_some_and(|o| o.iter().any(|o| o["id"] == offer.as_str())) && visit(api, &kim)?.body["comp"] == false,
+        json!({ "offered": offered.body, "visit": [first.status, first.body], "seat": mine, "ledger": ledger(api, &kim) }),
+    );
+    let yes = super::billing::answer(api, &kim, &offer, "accept")?;
+    let moved = s.eventually(crate::lanes::billing::PUSHED, || ledger(api, &kim)["plan"] == "seat_always_on" && ledger(api, &kim)["seat"] == "active");
+    let after = seat(api, &kim);
+    s.ok(
+        "...then they accept the org's offer: in the org, always-on and comped, their own org left; opened again, nothing more is given",
+        yes.status == 200 && moved && after["seat"]["org"]["id"] == org.as_str() && after["seat"]["kind"] == "seat_always_on" && after["seat"]["comped"] == true
+            && after["offered"] == json!([]) && purchased(api, &kim) == 0 && visit(api, &kim)?.body["comp"] == false,
+        json!({ "accepted": [yes.status, yes.body], "seat": after, "ledger": ledger(api, &kim) }),
+    );
     Ok(())
 }
 
@@ -1080,11 +1207,64 @@ fn move_page_ui(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, mover
         json!(picked),
     );
 
-    // Upgrade
+    // the routines on the person's one agent's `tasks` (its hello is one),
+    // and the names of their agents and chats
+    let mine = || -> Result<(Vec<Value>, Vec<String>, Vec<String>)> {
+        let list = super::shell::shell(api, session, "GET", "/api/fragments", None, &[])?;
+        let named = |kind: &str| -> Vec<String> { list.body["fragments"].as_array().into_iter().flatten().filter(|f| f["kind"] == kind).filter_map(|f| f["name"].as_str().map(str::to_string)).collect() };
+        let (agents, chats) = (named("agent"), named("chat"));
+        let routines = match agents.as_slice() {
+            [agent] => {
+                let read = super::shell::shell(api, session, "GET", &format!("/api/f/{agent}/channels/tasks"), None, &[])?;
+                let records = read.body["records"].as_array().filter(|_| read.status == 200).with_context(|| format!("its tasks: {read}"))?;
+                records.iter().filter(|r| r["body"]["kind"] == "routine").cloned().collect()
+            }
+            _ => vec![],
+        };
+        Ok((routines, agents, chats))
+    };
+    let under_way = |r: &Value| r["body"]["text"].as_str().is_some_and(|t| t.contains("your upgrade is under way"));
+
+    // Upgrade, its Yes never landing (the page's own call for it refused,
+    // so the server never hears it; FIN-817): its new agent is made, in its
+    // chat, and nothing tells its person their upgrade is under way
+    b.eval(&page, "(() => { let n = 1; const f = window.fetch; window.fetch = (u, o) => (String(u).endsWith('/yes') && n-- > 0 ? Promise.reject(new TypeError('Failed to fetch')) : f(u, o)); return true; })()")?;
     b.eval(&page, "(document.querySelector('#move-page button.primary').click(), true)")?;
     let making = b.until(&page, &format!("/^Preparing Juniper's upgrade/.test({said})"), agent_wait);
     let _ = b.screenshot(&page, &shots.join("move-making-1280-light.png"));
+    let refused = b.until(&page, &format!("!!document.querySelector('#move-page .form-error') && !document.querySelector('#move-page button.primary').disabled && {row}?.dataset.state === 'open'"), agent_wait);
+    let (routines, agents, chats) = mine()?;
+    s.ok(
+        "Upgrade whose Yes never lands: its new agent is made, in its one chat, the page says so, to try again; the move still open, and its chat says nothing of an upgrade under way (no hello)",
+        refused && agents.len() == 1 && chats.len() == 1 && routines.is_empty(),
+        json!({ "agents": agents, "chats": chats, "routines": routines, "error": b.eval(&page, "document.querySelector('#move-page .form-error')?.textContent")? }),
+    );
+
+    // Upgrade again: the same agent, its Yes, then its hello (asked after
+    // the Yes, never waited for by the page: it may land after the row says
+    // asked)
+    b.eval(&page, "(document.querySelector('#move-page button.primary').click(), true)")?;
     let asked = b.until(&page, &format!("{row}?.dataset.state === 'asked'"), agent_wait);
+    let (mut routines, mut again) = (vec![], vec![]);
+    s.eventually(wait, || {
+        let Ok((r, a, _)) = mine() else { return false };
+        (routines, again) = (r, a);
+        !routines.is_empty()
+    });
+    s.ok(
+        "Upgrade again goes on with that agent, never a second: its Yes lands, and only then its hello, the move's, said once",
+        asked && again == agents && routines.len() == 1 && routines.iter().all(under_way),
+        json!({ "agents": again, "routines": routines }),
+    );
+    // FIN-702: its Yes named the chat its import is to run in, its new
+    // agent's one chat, which the move keeps and its row opens
+    let offers = super::shell::shell(api, session, "GET", "/api/migrations/offers", None, &[])?;
+    let offered = offers.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == old)).cloned().unwrap_or_default();
+    s.ok(
+        "its Yes named its new agent's own chat, as Add made it, for its import to run in: the move keeps it (the offer's chat)",
+        chats.len() == 1 && offered["chat"] == chats[0].as_str(),
+        json!({ "offer": offered, "chats": chats }),
+    );
     let moves = api.signed(&s.operator, "GET", "/api/admin/migrations", None)?;
     let m = moves.body["moves"].as_array().and_then(|ms| ms.iter().find(|m| m["old"] == old)).cloned().unwrap_or_default();
     let ledger = super::shell::shell(api, session, "GET", "/api/ledger", None, &[])?;
@@ -1270,7 +1450,20 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
         json!({ "kept": kept, "pip": after_fail, "move": state(&wren) }),
     );
 
-    // Pip chosen: its Yes alone, nothing made, nothing of it changed
+    // Pip chosen: its Yes alone, nothing made, nothing of it changed. Its
+    // person had archived Pip's chat (FIN-702): the Yes names it for the
+    // import, and it is in their list again once the Yes lands
+    // whether their list has `name` archived (a row says `archived` only
+    // when it is)
+    let archived = |name: &str| -> bool {
+        let list = call("GET", "/api/fragments", None).map(|r| r.body["fragments"].clone()).unwrap_or_default();
+        list.as_array().and_then(|l| l.iter().find(|f| f["name"] == name)).is_some_and(|f| f["archived"] == true)
+    };
+    anyhow::ensure!(call("PUT", &format!("/api/fragments/{chat}/archived"), Some(json!({ "archived": true })))?.status == 200, "Pip's chat archived");
+    let hidden = archived(&chat);
+    // the page read again, its list holding the chat archived
+    b.reload(&page)?;
+    anyhow::ensure!(b.until(&page, &format!("!!{row}?.querySelector('.move-into')"), wait), "the question again");
     b.click(&page, &radio(&pip))?;
     b.click(&page, "#move-page button.primary")?;
     let bound = b.until(&page, &format!("{row}?.dataset.state === 'asked'"), Duration::from_secs(60));
@@ -1278,10 +1471,13 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
     let m = state(&wren);
     let now = pip_is()?;
     let gone = b.eval(&page, &format!("!{row}?.querySelector('.move-into') && !document.querySelector('#move-page button.primary')"))?;
+    let shown_again = s.eventually(wait, || !archived(&chat));
+    let offers = call("GET", "/api/migrations/offers", None)?;
+    let offered = offers.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == wren.as_str())).cloned().unwrap_or_default();
     s.ok(
-        "Pip chosen, Upgrade: Wren's move is bound to Pip (asked), no agent or chat made, Pip's SOUL, memories, skill, agent.json and name as they were; nothing left to ask",
-        bound && m["agent"] == identity.as_str() && m["state"] == "asked" && now == was && gone == true,
-        json!({ "move": m, "pip": now }),
+        "Pip chosen, Upgrade: Wren's move is bound to Pip (asked), no agent or chat made, Pip's SOUL, memories, skill, agent.json and name as they were; nothing left to ask; its Yes named Pip's own chat, archived, which is in their list again",
+        hidden && bound && m["agent"] == identity.as_str() && m["state"] == "asked" && now == was && gone == true && offered["chat"] == chat.as_str() && shown_again,
+        json!({ "move": m, "pip": now, "offer": offered, "archived": archived(&chat) }),
     );
 
     // Pip took in Wren: it is no one else's, ever; another old agent of
@@ -1298,6 +1494,8 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
         shown && finch_asked == false && refused.status == 409 && refused.to_string().contains("that agent took in another upgrade already") && state(&finch)["state"] == "open",
         json!({ "refused": refused.to_string(), "finch": state(&finch) }),
     );
+    // Finch put off (Not now), so its offer covers none of the chats below
+    anyhow::ensure!(call("POST", &format!("/api/migrations/offers/{finch}/later"), Some(json!({})))?.status == 200, "Finch put off");
 
     // the mover stages Wren: its import's routine on Pip's own tasks, and
     // the person, on the page, taken to Pip's own chat
@@ -1315,11 +1513,35 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
     let r = routine().unwrap_or_default();
     let end = pip_is()?;
     s.ok(
-        "staged: Wren's import begins in Pip, its routine on Pip's own tasks as Pip, naming its stage and the skill; the person is taken to Pip's own chat; Pip's self still as it was, and still no other agent",
-        arrived && landed && r["principal"] == pip_npub.as_str() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")) && end == was && state(&wren)["state"] == "importing",
+        "staged: Wren's import begins in Pip, its routine on Pip's own tasks as Pip, naming its stage and the skill, and the chat its Yes named; the person is taken to that chat; Pip's self still as it was, and still no other agent",
+        arrived && landed && r["principal"] == pip_npub.as_str() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")) && r["body"]["chat"] == chat.as_str() && end == was && state(&wren)["state"] == "importing",
         json!({ "routine": r, "pip": end, "move": state(&wren) }),
     );
     b.close(page)?;
+
+    // /move again, at 1280 and 390 px: Wren's row opens the chat its Yes
+    // named, as it imports (FIN-702)
+    let mut opened = vec![];
+    for (width, height, phone) in [(1280, 800, false), (390, 844, true)] {
+        let p = b.open(&format!("{}/move", api.base))?;
+        b.viewport(&p, width, height, phone)?;
+        b.color_scheme(&p, "light")?;
+        let button = format!("[...({row}?.querySelectorAll('button') ?? [])].find((x) => x.textContent === 'Open chat')");
+        let drawn = b.until(&p, &format!("!!{button}"), wait);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&p, &shots.join(format!("into-open-chat-{width}-light.png")));
+        b.eval(&p, &format!("({button}.click(), true)"))?;
+        let there = b.until(&p, &shown_chat, wait);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&p, &shots.join(format!("into-opened-{width}-light.png")));
+        opened.push(json!({ "width": width, "drawn": drawn, "there": there }));
+        b.close(p)?;
+    }
+    s.ok(
+        "at 1280 and 390 px, Wren's row on /move has Open chat, which opens the chat its import runs in, as its Yes named it",
+        opened.iter().all(|o| o["drawn"] == true && o["there"] == true),
+        json!(opened),
+    );
     Ok(())
 }
 
@@ -1353,6 +1575,9 @@ fn check_by_keys(b: &mut crate::browser::Browser, page: &crate::browser::Page, s
 /// The room a move-big computer has: less than its stage, more than what
 /// its import keeps on the disk.
 const BIG_ROOM: u64 = 24 * 1024 * 1024;
+/// A git worktree's `.git` file in the old home: a path git refuses, so
+/// storage does (FIN-863).
+const WORKTREE_GIT: &str = "workspace/candidate-1/.git";
 
 /// A move bigger than its new computer can hold (2026-11-18: an old
 /// agent's 47 GB import failed on a computer with about 10 GB free). The
@@ -1381,18 +1606,27 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
     let pattern = |n: usize, seed: u32| -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(2_654_435_761) ^ seed).rotate_right(11) as u8).collect() };
     let zip_at = s.dir("move-big-stage").join("stage.zip");
     // a file too deep for its own place in storage (FIN-755): an old
-    // export's run logs, past a repo path's 300 bytes where it was
-    let deep = format!("workspace/finite-export-v2/run-1/stage/{}/trace.bin", (0..6).map(|i| format!("{i}{}", "d".repeat(49))).collect::<Vec<_>>().join("/"));
+    // export's run logs, past a repo path's 300 bytes where it was; one
+    // whose name is too long even for the short place (250 bytes); one
+    // named as a note is (FIN-757); and the old agent's own note, kept in
+    // its folder
+    let deep_dir = format!("workspace/finite-export-v2/run-1/stage/{}", (0..6).map(|i| format!("{i}{}", "d".repeat(49))).collect::<Vec<_>>().join("/"));
+    let (deep, deep_long, deep_noted) = (format!("{deep_dir}/trace.bin"), format!("{deep_dir}/{}", "n".repeat(250)), format!("{deep_dir}/log.offloaded.md"));
     let extra = [
         (deep.as_str(), pattern(3 * MIB, 6)),
+        (deep_long.as_str(), pattern(4096, 7)),
+        (deep_noted.as_str(), b"# a run's log, named as a note is\n".to_vec()),
+        ("agent/hermes-home/old.offloaded.md", b"# Moved to storage\n\nthe old agent's own note\n".to_vec()),
         ("workspace/videos/trip.mp4", pattern(40 * MIB, 1)),
         ("workspace/photos/garden.jpg", pattern(3 * MIB, 2)),
         ("workspace/datasets/readings.csv", pattern(6 * MIB, 3)),
         // what the files' pick leaves: weights larger than the computer's
-        // room, a project's history (a hidden folder), a key file
+        // room, a project's history (a hidden folder), a worktree's `.git`
+        // file (each at a path git refuses, FIN-863), a key file
         ("workspace/models/llama.gguf", pattern(30 * MIB, 4)),
         ("workspace/projects/app/.git/HEAD", b"ref: refs/heads/main\n".to_vec()),
         ("workspace/projects/app/.git/objects/ab/cdef", pattern(4096, 5)),
+        (WORKTREE_GIT, b"gitdir: /home/hermes/workspace/projects/app/.git/worktrees/candidate-1\n".to_vec()),
         ("workspace/projects/app/.env", b"TOKEN=not-read".to_vec()),
     ];
     let files = fragment_fakes::old_home::stage(&crate::devstack::repo_root(), &zip_at, &extra)?;
@@ -1455,7 +1689,7 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
     for (path, want) in &files {
         let Some(rel) = path.strip_prefix("workspace/") else { continue };
         // past a repo path in the files too: left for storage, never asked for here
-        if *path == deep {
+        if path.starts_with(&deep_dir) {
             continue;
         }
         match file(&format!("files/{rel}"))? {
@@ -1484,37 +1718,107 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
     let all = store(s)?;
     let stored = &all["stored"];
     let note_of = |p: &str| notes.join(format!("{p}.offloaded.md"));
-    // where a note says its first file is in storage: its record's `at`, and the file's path from it
-    let kept_at = |p: &str| -> Option<String> {
-        let text = std::fs::read_to_string(note_of(p)).ok()?;
+    let record = |note: &std::path::Path| -> Option<Value> {
+        let text = std::fs::read_to_string(note).ok()?;
         let start = text.rfind("\n```json\n")? + "\n```json\n".len();
         let end = text[start..].find("\n```\n")? + start;
-        let r: Value = serde_json::from_str(&text[start..end]).ok()?;
-        Some(format!("{}/{}", r["at"].as_str()?, r["files"][0]["path"].as_str()?))
+        serde_json::from_str(&text[start..end]).ok()
     };
-    let deep_at = kept_at(&deep).unwrap_or_default();
-    // count and hash every file of the stage: each in one place, whole, but those never read
+    // a file's own note, where it was, found by its record (a name too
+    // long for `<name>.offloaded.md` has one named short)
+    let note_for = |p: &str| -> Option<std::path::PathBuf> {
+        let from = format!("/{p}");
+        let dir = notes.join(p.rsplit_once('/').map_or("", |(d, _)| d));
+        std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|n| n.to_string_lossy().ends_with(".offloaded.md") && record(n).is_some_and(|r| r["from"].as_str().is_some_and(|f| f.ends_with(&from))))
+    };
+    // where a note says its first file is in storage: its record's `at`, and
+    // the file's path from it (or the name it is kept by, FIN-863)
+    let kept_at = |p: &str| -> Option<String> {
+        let r = record(&note_for(p)?)?;
+        let f = &r["files"][0];
+        Some(format!("{}/{}", r["at"].as_str()?, f["stored"].as_str().or(f["path"].as_str())?))
+    };
+    let deeps = [deep.as_str(), deep_long.as_str(), deep_noted.as_str()];
+    // at paths git refuses (FIN-863), each kept alone too
+    let refused = [WORKTREE_GIT, "workspace/projects/app/.git/HEAD", "workspace/projects/app/.git/objects/ab/cdef"];
+    let deep_at: std::collections::BTreeMap<&str, String> = deeps.iter().chain(&refused).map(|p| (*p, kept_at(p).unwrap_or_default())).collect();
+    let deep_notes: Vec<Option<std::path::PathBuf>> = deeps.iter().map(|p| note_for(p)).collect();
+    // each file a note keeps, by its path in the stage: where its record
+    // says its bytes are, under the record's `at` by its path (or the name
+    // it is kept by, FIN-863), in parts when past one, each part's length.
+    // Every caller's part is the platform's `storePartBytes` (FIN-758): the
+    // person's upload bound here, under a zone's, so the agent keeps the
+    // weights in parts. A note naming another fragment or part is off.
+    let mut by_note: std::collections::BTreeMap<String, Vec<(String, u64)>> = std::collections::BTreeMap::new();
+    let mut off_notes = vec![];
+    for note in notes_under(&notes) {
+        let (Some(r), Some(dir)) = (record(&note), note.parent().and_then(|d| d.strip_prefix(&notes).ok()).and_then(|d| d.to_str())) else { continue };
+        let (at, part) = (r["at"].as_str().unwrap_or_default(), r["partBytes"].as_u64().unwrap_or(0));
+        if r["fragment"] != storage.as_str() || part != crate::UPLOAD_MAX_BYTES {
+            off_notes.push(json!({ "note": note.display().to_string(), "fragment": r["fragment"], "partBytes": r["partBytes"] }));
+            continue;
+        }
+        for f in r["files"].as_array().into_iter().flatten() {
+            let (Some(rel), Some(size)) = (f["path"].as_str(), f["size"].as_u64()) else { continue };
+            let kept = f["stored"].as_str().unwrap_or(rel);
+            let n = size.div_ceil(part).max(1);
+            let parts = match n {
+                1 => vec![(format!("{at}/{kept}"), size)],
+                _ => (1..=n).map(|i| (format!("{at}/{kept}.part-{i:04}-of-{n:04}"), (size - (i - 1) * part).min(part))).collect(),
+            };
+            by_note.insert(if dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") }, parts);
+        }
+    }
+    // count and hash every file of the stage: each in one place, whole
+    // (in storage, where its note says), but those never read
     let read = |fragment: &str, path: &str| api.signed(&owner, "GET", &format!("/api/f/{fragment}/file?path={}", crate::api::url_enc(path)), None);
-    let (mut here, mut there, mut unread, mut wrong) = (0, 0, 0, vec![]);
+    let (mut here, mut there, mut unread, mut wrong, mut parted) = (0, 0, 0, vec![], vec![]);
     for (path, want) in &files {
         let in_files = match path.strip_prefix("workspace/") {
             Some(rel) => Some(read(&name, &format!("files/{rel}"))?),
             None => None,
         };
-        let in_storage = read(&storage, &if *path == deep { deep_at.clone() } else { format!("home/{path}") })?;
+        // its parts read in order, each its length, and joined; one no
+        // note names is not kept (its own place in storage looked at too)
+        let (storage_status, in_storage) = match by_note.get(path.as_str()) {
+            Some(parts) => {
+                let mut bytes = Vec::new();
+                let mut status = 200;
+                for (part, len) in parts {
+                    let r = read(&storage, part)?;
+                    if r.status != 200 || r.bytes.len() as u64 != *len {
+                        status = if r.status == 200 { 0 } else { r.status };
+                        break;
+                    }
+                    bytes.extend(r.bytes);
+                }
+                if parts.len() > 1 {
+                    parted.push(path.as_str());
+                }
+                (status, (status == 200).then_some(bytes))
+            }
+            None => (read(&storage, &format!("home/{path}"))?.status, None),
+        };
         let files_status = in_files.as_ref().map_or(404, |r| r.status);
-        match (in_files.is_some_and(|r| r.status == 200 && r.bytes == *want), in_storage.status == 200 && in_storage.bytes == *want) {
+        match (in_files.is_some_and(|r| r.status == 200 && r.bytes == *want), in_storage.as_ref() == Some(want)) {
             (true, false) => here += 1,
             (false, true) => there += 1,
-            (false, false) if path.ends_with("/.env") && files_status == 404 && in_storage.status == 404 => unread += 1,
-            _ => wrong.push(format!("{path}: files {files_status} storage {}", in_storage.status)),
+            (false, false) if path.ends_with("/.env") && files_status == 404 && storage_status == 404 => unread += 1,
+            _ => wrong.push(format!("{path}: files {files_status} storage {storage_status}")),
         }
     }
     let manifest = opened.body["manifest"]["files"].as_u64().unwrap_or(0);
     s.ok(
-        "nothing is left behind: every file of the stage, counted against its manifest and hashed, is in the files or kept whole in storage, but a key file, never read",
-        wrong.is_empty() && here + there + unread == manifest as usize && unread == 1 && there >= 10 && stored["files"].as_u64() == Some(there as u64) && all["unread"] == 1,
-        json!({ "here": here, "there": there, "unread": unread, "manifest": manifest, "wrong": wrong, "stored": stored }),
+        "nothing is left behind: every file of the stage, counted against its manifest and hashed, is in the files or kept whole in storage where its note says (the weights, past one part, in parts), but a key file, never read",
+        wrong.is_empty()
+            && off_notes.is_empty()
+            && here + there + unread == manifest as usize
+            && unread == 1
+            && there >= 10
+            && stored["files"].as_u64() == Some(there as u64)
+            && all["unread"] == 1
+            && parted.contains(&"workspace/models/llama.gguf"),
+        json!({ "here": here, "there": there, "unread": unread, "manifest": manifest, "wrong": wrong, "off_notes": off_notes, "parted": parted, "stored": stored }),
     );
     // the work kept is one note (within a note's bounds), larger than the room
     let weights = note_of("workspace");
@@ -1536,12 +1840,33 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
         agent_back.status.success() && std::fs::read(notes.join("agent/hermes-home/SOUL.md")).ok() == Some(soul) && !note_of("agent").exists() && !too_big.status.success() && weights.is_file(),
         format!("{} | {}", String::from_utf8_lossy(&agent_back.stdout), String::from_utf8_lossy(&too_big.stdout)),
     );
-    let deep_want = files.iter().find(|(p, _)| *p == deep).map(|(_, b)| b.clone()).unwrap_or_default();
-    let deep_back = back(s, &note_of(&deep));
+    // each back: trace.bin by its note, the others by where they were
+    let mut deep_backs = Vec::new();
+    for (p, note) in deeps.iter().zip(&deep_notes) {
+        let want = files.iter().find(|(f, _)| f.as_str() == *p).map(|(_, b)| b.clone());
+        let out = back(s, &if *p == deep { note.clone().unwrap_or_default() } else { notes.join(p) });
+        let ok = out.status.success() && want.is_some() && std::fs::read(notes.join(p)).ok() == want && note.as_ref().is_some_and(|n| !n.exists());
+        deep_backs.push(json!({ "ok": ok, "note": note.as_ref().map(|n| n.display().to_string()), "out": String::from_utf8_lossy(&out.stdout), "err": String::from_utf8_lossy(&out.stderr) }));
+    }
+    let short = |p: &str, under: &str, most: usize| deep_at[p].strip_prefix(under).is_some_and(|rest| rest.len() <= most + 1 + p.rsplit('/').next().unwrap_or_default().len());
     s.ok(
-        "a file too deep for its own place is kept whole under a short one, its note where it was, and comes back there, checked against the old one",
-        deep_at.starts_with("home/.long/") && deep_at.len() < 60 && deep_back.status.success() && std::fs::read(notes.join(&deep)).ok() == Some(deep_want) && !note_of(&deep).exists(),
-        format!("{deep_at} | {}", String::from_utf8_lossy(&deep_back.stdout)),
+        "a file too deep for its own place is kept whole under a short one (a shorter one for a long name, its note named short), its note where it was, and comes back there by its own name (one named as a note is too), checked against the old one",
+        short(&deep, "home/.long/", 24) && short(&deep_noted, "home/.long/", 24) && short(&deep_long, ".long/", 16) && deep_backs.iter().all(|b| b["ok"] == true),
+        json!({ "at": deep_at, "backs": deep_backs }),
+    );
+    // each back by where it was
+    let mut git_backs = Vec::new();
+    for p in refused {
+        let want = files.iter().find(|(f, _)| f.as_str() == p).map(|(_, b)| b.clone());
+        let note = note_for(p);
+        let out = back(s, &notes.join(p));
+        let ok = out.status.success() && want.is_some() && std::fs::read(notes.join(p)).ok() == want && note.as_ref().is_some_and(|n| n == &note_of(p) && !n.exists());
+        git_backs.push(json!({ "ok": ok, "at": deep_at[p], "out": String::from_utf8_lossy(&out.stdout), "err": String::from_utf8_lossy(&out.stderr) }));
+    }
+    s.ok(
+        "a file at a path git refuses (a worktree's `.git` file, a project's history) is kept whole under a short place, the `.git` file by another name, its note where it was, and comes back there by its own name, checked against the old one",
+        refused.iter().all(|p| short(p, "home/.long/", 24)) && deep_at[WORKTREE_GIT].ends_with("/~git") && git_backs.iter().all(|b| b["ok"] == true),
+        json!({ "backs": git_backs }),
     );
     let again = store(s)?;
     s.ok(
@@ -1636,6 +1961,19 @@ fn owner_sees(s: &mut Suite, api: &Api, owner: &crate::Keys, pages: &[(&str, &st
 }
 
 /// The bytes the files under `dir` hold.
+/// The notes under `dir`, at any depth.
+fn notes_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(listed) = std::fs::read_dir(dir) else { return vec![] };
+    listed
+        .flatten()
+        .flat_map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => notes_under(&e.path()),
+            Ok(t) if t.is_file() && e.file_name().to_string_lossy().ends_with(".offloaded.md") => vec![e.path()],
+            _ => vec![],
+        })
+        .collect()
+}
+
 fn disk_used(dir: &std::path::Path) -> u64 {
     let Ok(listed) = std::fs::read_dir(dir) else { return 0 };
     listed.flatten().map(|e| match e.file_type() {

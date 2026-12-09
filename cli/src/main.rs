@@ -599,6 +599,27 @@ enum OperatorCmd {
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
+    /// Move an agent's SimpleX link from its person's computer into a
+    /// SimpleX connector of theirs, on a door of its own: the same contact
+    /// in their SimpleX app, its databases carried, nothing for them to
+    /// do; their old SimpleX chat archived. Alone (or --dry-run) it says
+    /// what it would do next and changes nothing; --yes moves it, going on
+    /// where it stopped; --back takes it back to the computer from
+    /// wherever it stopped
+    SimplexMove {
+        /// The person (an npub)
+        npub: String,
+        /// The agent fragment (`<label>--<suffix>`)
+        agent: String,
+        #[arg(long, conflicts_with_all = ["yes", "back"])]
+        dry_run: bool,
+        #[arg(long, conflicts_with = "back")]
+        yes: bool,
+        #[arg(long)]
+        back: bool,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
     /// Start a person's computer from one of the saves it keeps (its
     /// number, as `person` lists them), while it is asleep or won't wake:
     /// its next start restores that save, and the newer are set aside, kept
@@ -617,7 +638,8 @@ enum OperatorCmd {
         key_file: Option<PathBuf>,
     },
     /// Comp a seat for an email: in --org, else the org its person is in,
-    /// else a new org of one (the email is mailed)
+    /// else a new org of one (the email is mailed). Someone in another org
+    /// than --org is offered it, and moves once they accept it
     Comp {
         email: String,
         /// seat (a computer that sleeps) or always-on
@@ -820,9 +842,36 @@ fn operator_client(host: &Option<String>, verbose: bool, key_file: Option<&std::
 /// The ids a wake's failure names (every one, and why, is on stderr).
 const WAKE_NAMED_MAX: usize = 20;
 
+/// What a SimpleX move does next from the step its record stands at
+/// (`operator simplex-move`; the admin Worker says only the step).
+fn simplex_next(step: &str) -> &'static str {
+    match step {
+        "" => "make its connector, hand its link over, connect its door",
+        "making" => "make its connector by the name its record holds (one a stopped move made: --back first), hand its link over, connect its door",
+        "made" => "hand its link over, connect its door",
+        "imported" => "bind its connector and connect its door",
+        "bound" => "connect its door",
+        "connecting" => "wait for its door to link",
+        "offered" => "nothing: its person keeps it, or starts a new chat, on its connector's setup page",
+        "done" => "nothing: moved",
+        _ => "a step this release does not know",
+    }
+}
+
 /// An admin call's answer as JSON, or its refusal.
 fn admin_answer(c: &api::Client, resp: api::Resp) -> Result<Value> {
     c.call_as::<Value>(resp)
+}
+
+/// A SimpleX move's `go` refused because its connector's name is taken:
+/// made by a move that stopped. Its next step is the move's own, never
+/// `name_taken`'s hint to remove the fragment (the move deletes nothing:
+/// `--back` archives it).
+fn stopped_making(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<CodedError>() {
+        Some(ce) if ce.code == Code::NameTaken => anyhow::Error::new(CodedError { code: Code::InvalidRequest, msg: format!("{}: its connector was made by a move that stopped: --back archives it, then --yes", ce.msg) }),
+        _ => e,
+    }
 }
 
 #[derive(Subcommand)]
@@ -886,8 +935,39 @@ enum ScheduleCmd {
         routine: Option<String>,
         /// An agent's routine: the chat it is done in, one the agent is in;
         /// none, its owner's home (where it reaches them as it fires)
-        #[arg(long, requires = "routine")]
+        #[arg(long, requires = "routine", conflicts_with = "new_chat")]
         chat: Option<String>,
+        /// An agent's routine: create a new dedicated chat with this title
+        /// (with the agent added) so recurring runs stay out of your home chat
+        #[arg(long, value_name = "TITLE", requires = "routine", conflicts_with = "chat")]
+        new_chat: Option<String>,
+    },
+    /// Edit one in place: change its cadence, routine text, target chat, or record
+    Edit {
+        /// [FRAGMENT] ID
+        #[arg(num_args = 1..=2, value_names = ["FRAGMENT", "ID"], required = true)]
+        args: Vec<String>,
+        /// New cron expression (five fields in UTC, at most every 15 minutes)
+        #[arg(long)]
+        cron: Option<String>,
+        /// New channel (for non-routine schedules)
+        #[arg(long, conflicts_with_all = ["routine", "chat", "new_chat", "home"])]
+        channel: Option<String>,
+        /// New record body as JSON (for non-routine schedules)
+        #[arg(long, conflicts_with_all = ["routine", "chat", "new_chat", "home"])]
+        record: Option<String>,
+        /// Updated routine instructions (keeps the existing chat unless --chat/--new-chat/--home is given)
+        #[arg(long)]
+        routine: Option<String>,
+        /// Move a routine to this chat (bare label or full name)
+        #[arg(long, conflicts_with_all = ["new_chat", "home"])]
+        chat: Option<String>,
+        /// Create a new dedicated chat with this title and move the routine there
+        #[arg(long, value_name = "TITLE", conflicts_with_all = ["chat", "home"])]
+        new_chat: Option<String>,
+        /// Move a routine back to its owner's home chat (clears its pinned chat)
+        #[arg(long)]
+        home: bool,
     },
     /// List them: each one's id, schedule, channel and record
     List {
@@ -951,11 +1031,53 @@ fn scheduled_record(channel: Option<String>, record: Option<String>, routine: Op
 /// `fragment schedule pause|resume [FRAGMENT] ID`.
 fn set_schedule(c: &api::Client, j: bool, args: Vec<String>, paused: bool) -> Result<()> {
     let (fragment, id) = fragment_and(c.agent(), args, if paused { "pause" } else { "resume" })?;
-    let v = c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &fragment_proto::SetSchedule { paused })?)?;
+    let body = fragment_proto::SetSchedule { paused: Some(paused), ..Default::default() };
+    let v = c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)?)?;
     json_exit(j, &v);
     let s: fragment_proto::Schedule = serde_json::from_value(v["schedule"].clone()).map_err(|e| anyhow!("the platform's schedule: {e}"))?;
     print_schedule(&s);
     Ok(())
+}
+
+/// Derives a valid fragment label from a dedicated routine chat title.
+fn routine_chat_label(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 28 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() { "routine".to_string() } else { trimmed }
+}
+
+/// Creates a dedicated private chat fragment titled `title` with `agent_fragment`'s
+/// identity already added as editor, returning its full fragment name.
+fn create_routine_chat(c: &api::Client, agent_fragment: &str, title: &str) -> Result<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(usage("--new-chat needs a non-empty title"));
+    }
+    let status: FragmentStatus = c.call_as(c.get(&format!("/api/f/{agent_fragment}/status"))?)?;
+    let label = routine_chat_label(title);
+    let req = fragment_proto::CreateFragment {
+        name: String::new(),
+        label: Some(label),
+        visibility: Some(Visibility::Members),
+        template: Some("chat".into()),
+        title: Some(title.to_string()),
+        agent: Some(status.npub),
+    };
+    let created: Created = c.call_as(c.post_json("/api/fragments", &req)?)?;
+    Ok(created.name)
 }
 
 /// A schedule as `fragment schedule` prints it.
@@ -1052,10 +1174,6 @@ enum SecretCmd {
         /// `--host`: that names the fragment host)
         #[arg(long = "to", required = true, value_name = "HOST")]
         hosts: Vec<String>,
-        /// Move this secret of your Vault here instead (`fragment vault
-        /// list`): kept here, gone from your Vault, no value read
-        #[arg(long = "from-vault", value_name = "SECRET", value_parser = vault_name)]
-        from_vault: Option<String>,
     },
     List { name: String },
     Rm { name: String, key: String },
@@ -1064,16 +1182,22 @@ enum SecretCmd {
 #[derive(Subcommand)]
 enum VaultCmd {
     /// Set a secret, whole: its value (from a hidden prompt, or stdin),
-    /// the agents that may use it, the hosts it may go to, and where it
-    /// goes on a request (`Authorization: Bearer` unless named). With
-    /// `--keep-value`, all but its value: one already in your Vault goes
-    /// where this says, its value kept
+    /// the agents and apps that may use it, the hosts it may go to, and
+    /// where it goes on an agent's request (`Authorization: Bearer` unless
+    /// named; an app's code places it itself). With `--keep-value`, all but
+    /// its value: one already in your Vault goes where this says, its value
+    /// kept
     Set {
         #[arg(value_parser = vault_name)]
         name: String,
         /// An agent that may use it, by its fragment's name (repeat for more)
-        #[arg(long = "agent", required = true, value_name = "AGENT")]
+        #[arg(long = "agent", required_unless_present = "apps", value_name = "AGENT")]
         agents: Vec<String>,
+        /// An app of yours that may use it, as `<fragment>=<KEY>`: its code
+        /// fills it as `{{KEY}}` where it holds no secret of its own by that
+        /// name (repeat for more)
+        #[arg(long = "app", value_name = "APP=KEY", value_parser = app_use)]
+        apps: Vec<fragment_proto::vault::AppUse>,
         /// A host it may be sent to (repeat for more): `api.example.com`,
         /// no scheme, port, or path. None: kept, and sent nowhere
         #[arg(long = "to", value_name = "HOST")]
@@ -1105,10 +1229,151 @@ enum VaultCmd {
         #[arg(value_parser = vault_name)]
         name: String,
     },
+    /// As an agent on a computer: ask your person for a secret. They get a
+    /// card on their screen (a link only for Telegram, SimpleX) with a
+    /// masked field for a new secret, or for one they already keep Allow,
+    /// Replace (a new value) and Decline (ask by its name to add a host);
+    /// you never see the value. If a provider refused the one they keep,
+    /// ask again with `--replace`
+    /// Waits for their answer (at most 10 minutes) unless `--no-wait` is
+    /// given, then prints the stand-in to send in its place, toward the
+    /// hosts it works with
+    Ask {
+        #[arg(value_parser = vault_name)]
+        name: String,
+        /// Why you need it, in one line: the card shows it
+        #[arg(long, required = true)]
+        why: String,
+        /// A host it would go to (repeat per host its API uses):
+        /// `api.example.com`, no scheme, port, or path. None: kept, and
+        /// sent nowhere
+        #[arg(long = "to", value_name = "HOST")]
+        hosts: Vec<String>,
+        /// Return immediately after creating the ask, printing its id and
+        /// link (for Telegram, SimpleX: never Finite's own chat, which
+        /// shows the card); wait later with `fragment vault wait <id>`
+        #[arg(long)]
+        no_wait: bool,
+        /// Ask them to replace the value they keep (its provider refused
+        /// it, say): the card leads with a field for the new one. For a
+        /// name they don't keep yet, the same as any ask
+        #[arg(long)]
+        replace: bool,
+    },
+    /// As an agent on a computer: wait for a Vault ask you created with
+    /// `fragment vault ask --no-wait` until your person answers or it
+    /// expires, then print the stand-in
+    Wait {
+        #[arg(value_parser = vault_ask_id)]
+        id: String,
+    },
+}
+
+/// How often `fragment vault ask` / `wait` reads how its ask stands.
+const ASK_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `fragment vault ask`: the ask made, and unless `--no-wait`, followed
+/// until it ends (`finish_vault_ask`).
+fn vault_ask(c: &api::Client, j: bool, ask: fragment_proto::vault::AskSecret, no_wait: bool) -> Result<()> {
+    use fragment_proto::vault::SecretAsk;
+    let Some(me) = c.agent().map(|m| m.agent.clone()) else {
+        return Err(usage("an agent on a computer asks its person for a secret: your own you set with `fragment vault set`"));
+    };
+    let at: SecretAsk = c.call_as(c.post_json("/api/vault/asks", &ask)?)?;
+    if no_wait {
+        json_exit(j, &json!({ "ask": at }));
+        println!("asked your person for {} (id: {}): its card is on their screen in Finite", at.name, at.id);
+        println!("only over Telegram or SimpleX, send them its link: {}", at.url);
+        println!("wait for their answer with: fragment vault wait {}", at.id);
+        return Ok(());
+    }
+    if !j {
+        eprintln!("asked your person for {}: its card is on their screen in Finite; waiting for their answer (at most 10 minutes)\nonly over Telegram or SimpleX, send them its link: {}", at.name, at.url);
+    }
+    finish_vault_ask(c, &me, j, at)
+}
+
+/// `fragment vault wait <id>`: poll an existing ask until it ends, then
+/// fetch this agent's stand-in if saved.
+fn vault_wait(c: &api::Client, j: bool, id: &str) -> Result<()> {
+    use fragment_proto::vault::SecretAsk;
+    let Some(me) = c.agent().map(|m| m.agent.clone()) else {
+        return Err(usage("an agent on a computer waits on its own Vault ask"));
+    };
+    let at: SecretAsk = c.call_as(c.get(&format!("/api/vault/asks/{id}"))?)?;
+    finish_vault_ask(c, &me, j, at)
+}
+
+/// Follows `at` until it leaves `waiting`, and, saved, reads the stand-in
+/// this agent's computer gives it (`GET /api/computer`, which also has its
+/// egress catch the new hosts). Every ending is an answer: `--json` says
+/// which; otherwise one not saved exits 1, saying why.
+fn finish_vault_ask(c: &api::Client, me: &str, j: bool, mut at: fragment_proto::vault::SecretAsk) -> Result<()> {
+    use fragment_proto::vault::AskState;
+    let name = at.name.clone();
+    // the platform ends it in ten minutes; this stops reading a minute
+    // after, whatever it says
+    let reads = (fragment_core::vault::ASK_TTL_MS as u128 + 60_000) / ASK_POLL.as_millis();
+    for _ in 0..reads {
+        if at.state != AskState::Waiting {
+            break;
+        }
+        std::thread::sleep(ASK_POLL);
+        at = c.call_as(c.get(&format!("/api/vault/asks/{}", at.id))?)?;
+    }
+    #[derive(serde::Deserialize)]
+    struct View {
+        agents: Vec<Agent>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Agent {
+        fragment: String,
+        #[serde(default)]
+        credentials: Vec<Credential>,
+    }
+    #[derive(serde::Deserialize, Serialize, Clone)]
+    struct Credential {
+        provider: String,
+        // a Vault secret's is `own`; a connection of the same name's is not
+        kind: String,
+        placeholder: String,
+        #[serde(default)]
+        hosts: Vec<String>,
+    }
+    let given = match at.state {
+        AskState::Saved => {
+            let view: View = c.call_as(c.get("/api/computer")?).context("reading this computer's view for the stand-in")?;
+            view.agents.into_iter().find(|a| a.fragment == me).and_then(|a| a.credentials.into_iter().find(|c| c.provider == name && c.kind == "own"))
+        }
+        _ => None,
+    };
+    json_exit(j, &json!({ "ask": at, "placeholder": given.as_ref().map(|g| &g.placeholder), "hosts": given.as_ref().map(|g| &g.hosts) }));
+    match (at.state, given) {
+        (AskState::Saved, Some(g)) => println!("{name} saved: send {} in its place, toward {}. You never see the secret itself", g.placeholder, g.hosts.join(", ")),
+        (AskState::Saved, None) => println!("{name} saved, and sent nowhere yet: ask your person to say where it goes"),
+        (AskState::Declined, _) => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Forbidden, msg: format!("your person declined {name}") })),
+        _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: nobody answered its card in 10 minutes, or a newer ask by the same name replaced it. Ask your person in chat before asking again, and ask by the same name") })),
+    }
+    Ok(())
+}
+
+/// A Vault ask's id: 32 lower-case hex, checked before it goes into a path.
+fn vault_ask_id(id: &str) -> Result<String, String> {
+    match fragment_core::vault::ask_id_ok(id) {
+        true => Ok(id.to_string()),
+        false => Err(format!("{id:?} is not a Vault ask id (32 lower-case hex characters)")),
+    }
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum ConnectionCmd {
+    /// List the connected accounts this agent may use for a multi-account
+    /// provider (email, nickname, default, access, scopes — never tokens).
+    Accounts {
+        /// The connection's name, as Settings' Connections lists it (e.g. google)
+        provider: String,
+    },
     /// Call the connected service's API: the service's placeholder is
     /// found in the environment and sent as a bearer token, which the
     /// computer swaps for a short-lived one on the way to that service's
@@ -1152,6 +1417,10 @@ enum ConnectionCmd {
         /// computer: any token of the service's)
         #[arg(long)]
         env: Option<String>,
+        /// Target a specific connected account by email, nickname, or id
+        /// when this agent has access to several accounts for `provider`
+        #[arg(long)]
+        account: Option<String>,
         /// Seconds the call may take (default 120; a large file takes more)
         #[arg(long)]
         timeout: Option<u64>,
@@ -1162,6 +1431,12 @@ enum ConnectionCmd {
 /// before it goes in any URL: none chooses another route (`../…`).
 fn vault_name(name: &str) -> Result<String, String> {
     fragment_core::vault::name_form(name).map(|()| name.to_string()).map_err(|e| e.to_string())
+}
+
+/// An app's use of a Vault secret, as `--app <fragment>=<KEY>` names it.
+fn app_use(given: &str) -> Result<fragment_proto::vault::AppUse, String> {
+    let (app, key) = given.split_once('=').ok_or_else(|| format!("{given:?}: an app is <fragment>=<KEY>, KEY the name its code fills"))?;
+    Ok(fragment_proto::vault::AppUse { app: app.to_string(), key: key.to_string() })
 }
 
 /// A Vault secret's value: from a hidden prompt at a terminal, else stdin
@@ -1361,6 +1636,16 @@ fn platform_of(c: &api::Client, status: &FragmentStatus) -> String {
     if named.is_empty() { c.host.clone() } else { named.to_string() }
 }
 
+/// Where an outside sender sends a fragment's webhooks: the origin the
+/// status names for them (a self-hosted box's public inbox, the one route
+/// it opens to the internet), else the platform's (`platform_of`).
+fn inbox_of(c: &api::Client, status: &FragmentStatus) -> String {
+    match status.urls.inbox.as_deref().map(|u| u.trim_end_matches('/')).filter(|u| !u.is_empty()) {
+        Some(named) => named.to_string(),
+        None => platform_of(c, status),
+    }
+}
+
 fn require_client(cli_host: &Option<String>, verbose: bool) -> Result<api::Client> {
     if let Some(mode) = agent_mode()? {
         let host = agent_host(cli_host, std::env::var("FRAGMENT_HOST").ok(), std::env::var("FRAGMENT_API").ok())?;
@@ -1413,6 +1698,13 @@ fn json_exit(j: bool, data: &impl Serialize) {
     if j {
         ok_exit(data);
     }
+}
+
+/// Preserves a `fragment_core::schedule::check` refusal's platform error code
+/// (`invalid_request`, `too_large`, `forbidden`, exit 1) instead of turning it
+/// into `invalid_usage` (exit 2).
+fn schedule_refusal(e: fragment_core::schedule::Refusal) -> anyhow::Error {
+    anyhow::Error::new(CodedError { code: Code::of(e.code()), msg: e.to_string() })
 }
 
 /// A mistake in how the command was called: `invalid_usage`, exit 2.
@@ -1621,8 +1913,12 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         // a connected service's API, never the platform's: no host, no key
-        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, timeout } } => {
-            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, timeout }).map_err(|e| usage(format!("{e:#}")))?;
+        Cmd::Connection { sub: ConnectionCmd::Accounts { provider } } => {
+            let status = connected::run_accounts(&provider).map_err(|e| usage(format!("{e:#}")))?;
+            std::process::exit(status);
+        }
+        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, account, timeout } } => {
+            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, account, timeout }).map_err(|e| usage(format!("{e:#}")))?;
             std::process::exit(status);
         }
         Cmd::Operator { sub: OperatorCmd::Key { path } } => {
@@ -1749,6 +2045,56 @@ fn run(cli: Cli) -> Result<()> {
             let told = if v["notices"].as_array().is_some_and(|n| n.iter().any(|n| n["kind"] == "update")) { "; its owner is told an update is ready" } else { "" };
             println!("pinned {npub}'s computer to {}: {runs}, its next start runs {}{told}", v["image"].as_str().unwrap_or("?"), v["latest"].as_str().unwrap_or("?"));
             return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::SimplexMove { npub, agent, dry_run, yes, back, key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let path = format!("/api/admin/people/{npub}/simplex-move");
+            let ask = |act: &str| -> Result<Value> { admin_answer(&c, c.post_json(&path, &json!({ "agent": agent, "act": act }))?) };
+            if back {
+                let v = ask("back")?;
+                json_exit(j, &v);
+                match v["connector"].as_str() {
+                    Some(c) => println!("{agent}'s SimpleX is on its computer again; {c} unbound and archived, its history kept"),
+                    None => println!("{agent}'s SimpleX is on its computer again; no connector to archive"),
+                }
+                return Ok(());
+            }
+            if dry_run || !yes {
+                let v = ask("plan")?;
+                json_exit(j, &v);
+                println!("{agent}: next, {}", simplex_next(v["record"]["step"].as_str().unwrap_or("")));
+                println!("  its computer {}, its link {}", if v["awake"] == true { "awake" } else { "asleep" }, v["link"]["phase"].as_str().unwrap_or("unread"));
+                if let Some(why) = v["blocked"].as_str() {
+                    println!("  it may not begin: {why}");
+                }
+                if !dry_run {
+                    println!("say --dry-run to only see it, --yes to move it");
+                }
+                return Ok(());
+            }
+            // bounded: a door links within minutes; each ask goes on from its record
+            let t0 = std::time::Instant::now();
+            loop {
+                let v = ask("go").map_err(stopped_making)?;
+                let step = v["record"]["step"].as_str().unwrap_or("?").to_string();
+                if step == "done" || step == "offered" {
+                    json_exit(j, &v);
+                    let into = v["record"]["connector"].as_str().unwrap_or("?");
+                    match step.as_str() {
+                        "done" => println!("{agent}'s SimpleX moved into {into}: the same contact, its old chat archived"),
+                        _ => println!("{agent}'s staged SimpleX chat moved into {into}: its person keeps it, or starts a new chat, on its setup page"),
+                    }
+                    return Ok(());
+                }
+                if !j {
+                    println!("  {step}: {}", simplex_next(&step));
+                }
+                if t0.elapsed() > std::time::Duration::from_secs(15 * 60) {
+                    json_exit(j, &v);
+                    anyhow::bail!("{agent}'s move is at {step} after 15 minutes: --yes again goes on, --back goes back");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
         }
         Cmd::Operator { sub: OperatorCmd::StartFrom { npub, save, key_file } } => {
             let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
@@ -2099,7 +2445,7 @@ fn run(cli: Cli) -> Result<()> {
             if show_tokens {
                 let st: FragmentStatus = c.call_as(c.get(&format!("/api/f/{}/status", v.name))?)?;
                 println!("  share link:   {}", share_link(&v.canonical, &v.view_token));
-                println!("  webhook URL:  {}/api/f/{}/inbox?t={}", platform_of(&c, &st), v.name, v.inbox_token);
+                println!("  webhook URL:  {}/api/f/{}/inbox?t={}", inbox_of(&c, &st), v.name, v.inbox_token);
             } else {
                 println!("  its share link and webhook URL: fragment open {}", v.name);
             }
@@ -2465,7 +2811,7 @@ fn run(cli: Cli) -> Result<()> {
                 (Visibility::Link, Some(tok)) => Some(share_link(&canon, tok)),
                 _ => None,
             };
-            let webhook = st.inbox_token.as_ref().map(|tok| format!("{}/api/f/{}/inbox?t={tok}", platform_of(&c, &st), st.name));
+            let webhook = st.inbox_token.as_ref().map(|tok| format!("{}/api/f/{}/inbox?t={tok}", inbox_of(&c, &st), st.name));
             if j {
                 let mut data = json!({
                     "canonical": canon,
@@ -2632,16 +2978,13 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &v);
             let st: FragmentStatus = c.call_as(c.get(&format!("/api/f/{name}/status"))?)?;
             println!("rotated: {}", v.rotated.join(", "));
-            println!("New webhook URL: {}/api/f/{}/inbox?t={}", platform_of(&c, &st), st.name, v.inbox_token);
+            println!("New webhook URL: {}/api/f/{}/inbox?t={}", inbox_of(&c, &st), st.name, v.inbox_token);
             println!("New share link: {}", share_link(&st.urls.canonical, &v.view_token));
         }
         Cmd::Secret { sub } => match sub {
-            SecretCmd::Set { name, key, hosts, from_vault } => {
-                let value = match &from_vault {
-                    Some(_) => String::new(),
-                    None => from_env_or_stdin(&key, &format!("value for {key}"))?,
-                };
-                let set = c.call(c.put_json(&format!("/api/f/{name}/secrets/{key}"), &PutSecret { value, hosts, from_vault })?)?;
+            SecretCmd::Set { name, key, hosts } => {
+                let value = from_env_or_stdin(&key, &format!("value for {key}"))?;
+                let set = c.call(c.put_json(&format!("/api/f/{name}/secrets/{key}"), &PutSecret { value, hosts })?)?;
                 // names and hosts only — values never travel back
                 json_exit(j, &json!({ "name": name, "key": key, "set": true, "hosts": set["hosts"] }));
                 println!("secret {key} set on {name}, for {}", set["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
@@ -2663,17 +3006,22 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
         Cmd::Vault { sub } => match sub {
-            VaultCmd::Set { name, agents, hosts, header, format, query, basic, sign, keep_value } => {
+            VaultCmd::Set { name, agents, apps, hosts, header, format, query, basic, sign, keep_value } => {
                 use fragment_proto::vault::{Place, PutSecret as PutVault, Secret};
                 let place = Place { header, format, query, basic, sign };
                 let value = if keep_value { None } else { Some(vault_value(&name)?) };
-                let set: Secret = c.call_as(c.put_json(&format!("/api/vault/{name}"), &PutVault { value, hosts, place, agents })?)?;
+                let set: Secret = c.call_as(c.put_json(&format!("/api/vault/{name}"), &PutVault { value, hosts, place, agents, apps, held: None, renew: vec![] })?)?;
                 // what was set, never the value
                 json_exit(j, &set);
                 let kept = if keep_value { ", its value kept" } else { "" };
+                let users = set.agents.iter().cloned().chain(set.apps.iter().map(|a| format!("{} as {}", a.app, a.key))).collect::<Vec<_>>().join(", ");
                 match set.hosts.is_empty() {
-                    true => println!("secret {name} set for {}{kept}: parked, sent to no host", set.agents.join(", ")),
-                    false => println!("secret {name} set for {}{kept}, toward {}", set.agents.join(", "), set.hosts.join(", ")),
+                    true => println!("secret {name} set for {users}{kept}: parked, sent to no host"),
+                    false => println!("secret {name} set for {users}{kept}, toward {}", set.hosts.join(", ")),
+                }
+                // an app's code is its editors' (SHIP IT, 2026-11-26: say so where it is bound)
+                for a in &set.apps {
+                    println!("Anyone who can edit {} can make it use this key.", a.app);
                 }
             }
             VaultCmd::List => {
@@ -2681,7 +3029,8 @@ fn run(cli: Cli) -> Result<()> {
                 json_exit(j, &v);
                 for s in &v.secrets {
                     let to = if s.hosts.is_empty() { "(parked)".to_string() } else { s.hosts.join(" ") };
-                    println!("{}  {}  for {}", s.name, to, s.agents.join(" "));
+                    let users = s.agents.iter().cloned().chain(s.apps.iter().map(|a| format!("{}={}", a.app, a.key))).collect::<Vec<_>>().join(" ");
+                    println!("{}  {}  for {}", s.name, to, users);
                 }
             }
             VaultCmd::Rm { name } => {
@@ -2689,6 +3038,8 @@ fn run(cli: Cli) -> Result<()> {
                 json_exit(j, &v);
                 println!("{}", if v.removed { format!("secret {name} removed") } else { format!("no secret {name}") });
             }
+            VaultCmd::Ask { name, why, hosts, no_wait, replace } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts, replace }, no_wait)?,
+            VaultCmd::Wait { id } => vault_wait(&c, j, &id)?,
         },
         Cmd::Inbox { name, payload, source } => {
             let token = from_env_or_stdin(INBOX_TOKEN_ENV, "inbox token")?;
@@ -2719,7 +3070,7 @@ fn run(cli: Cli) -> Result<()> {
                 (Visibility::Link, Some(token)) => Some(format!("{canon}?view={token}")),
                 (Visibility::Link, None) | (Visibility::Members, _) => None,
             };
-            let webhook = format!("{}/api/f/{}/inbox?t={}", platform_of(&c, &v), v.name, v.inbox_token.as_deref().unwrap_or(""));
+            let webhook = format!("{}/api/f/{}/inbox?t={}", inbox_of(&c, &v), v.name, v.inbox_token.as_deref().unwrap_or(""));
             json_exit(j, &json!({ "canonical": canon, "shareLink": link, "webhookUrl": webhook }));
             println!("address:     {canon}   (opens it for the people in it)");
             match (&link, v.visibility) {
@@ -2766,10 +3117,11 @@ fn run(cli: Cli) -> Result<()> {
                             Shared::Invited(i) => {
                                 json_exit(j, &Shared::Invited(i.clone()));
                                 let expires_s = u64::try_from(i.expires_at / 1000).unwrap_or(0);
-                                println!("invited {email} as {} on {name}: they were mailed a link, and are in once they accept it, signed in as {email}", i.role.as_str());
+                                // mailed, unless the platform sends no mail (a self-hosted box)
+                                println!("invited {email} as {} on {name}: it waits for them, signed in as {email}, and they are in once they accept it", i.role.as_str());
                                 println!("  it waits until {}; `fragment invite revoke {name} {email}` takes it back", chrono_like(expires_s));
                                 if warns {
-                                    println!("  {}", fragment_core::permit::TRUST_WARNING);
+                                    println!("  {}", fragment_core::permit::asked_here("your agent"));
                                 }
                                 return Ok(());
                             }
@@ -3019,15 +3371,143 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Schedule { sub } => match sub {
-            ScheduleCmd::Add { fragment, cron, channel, record, routine, chat } => {
+            ScheduleCmd::Add { fragment, cron, channel, record, routine, chat, new_chat } => {
                 let fragment = schedule_fragment(c.agent(), fragment, "add")?;
-                let (channel, record) = scheduled_record(channel, record, routine, chat)?;
-                let v: fragment_proto::ScheduleAdded = c.call_as(c.post_json(&format!("/api/f/{fragment}/schedules"), &fragment_proto::AddSchedule { cron, channel, record })?)?;
+                let existing_chat = chat.map(|ch| c.fragment(&ch)).transpose()?;
+                // Validate cron/channel/record before creating any `--new-chat`
+                // fragment so invalid arguments never leave orphan chats behind.
+                let preview_chat = existing_chat.clone().or_else(|| new_chat.as_ref().map(|_| "routine-chat--a2b3".to_string()));
+                let (preview_ch, preview_rec) = scheduled_record(channel.clone(), record.clone(), routine.clone(), preview_chat)?;
+                fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                    cron: cron.clone(),
+                    channel: preview_ch,
+                    record: preview_rec,
+                })
+                .map_err(schedule_refusal)?;
+                let created_chat = match new_chat {
+                    Some(title) => Some(create_routine_chat(&c, &fragment, &title)?),
+                    None => None,
+                };
+                let resolved_chat = existing_chat.or_else(|| created_chat.clone());
+                let (channel, record) = scheduled_record(channel, record, routine, resolved_chat.clone())?;
+                let v: fragment_proto::ScheduleAdded = c
+                    .post_json(&format!("/api/f/{fragment}/schedules"), &fragment_proto::AddSchedule { cron, channel, record })
+                    .and_then(|req| c.call_as(req))
+                    .map_err(|e| match &created_chat {
+                        Some(ch) => e.context(format!("created chat {ch}; retry with --chat {ch}")),
+                        None => e,
+                    })?;
                 json_exit(j, &v);
                 println!("{} schedule #{} on {fragment}: {}, on {}", if v.replayed { "already had" } else { "added" }, v.schedule.id, v.schedule.said, v.schedule.channel);
+                if let Some(ch) = resolved_chat {
+                    println!("chat {ch}");
+                }
                 if let Some(at) = v.schedule.next_at {
                     println!("next {}", chrono_like(at.max(0) as u64 / 1000));
                 }
+            }
+            ScheduleCmd::Edit { args, cron, channel, record, routine, chat, new_chat, home } => {
+                let (fragment, id) = fragment_and(c.agent(), args, "edit")?;
+                let routine_edit = routine.is_some() || chat.is_some() || new_chat.is_some() || home;
+                if !routine_edit && cron.is_none() && channel.is_none() && record.is_none() {
+                    return Err(usage("say what to change: --cron, --routine, --chat, --new-chat, --home, --channel, or --record"));
+                }
+                let resolved_existing_chat = chat.map(|ch| c.fragment(&ch)).transpose()?;
+                let mut created_chat: Option<String> = None;
+                let v = if routine_edit {
+                    let numeric_id: i64 = id.parse().map_err(|_| usage(format!("a schedule's id is a number, not {id:?}")))?;
+                    let mut attempts = 0;
+                    let edit_res: Result<Value> = loop {
+                        let list: fragment_proto::ScheduleList = match c.get(&format!("/api/f/{fragment}/schedules")).and_then(|req| c.call_as(req)) {
+                            Ok(l) => l,
+                            Err(e) => break Err(e),
+                        };
+                        let Some(current) = list.schedules.into_iter().find(|s| s.id == numeric_id) else {
+                            break Err(anyhow!("no schedule #{id} on {fragment}"));
+                        };
+                        let original_record = current.record.clone();
+                        let mut obj = match current.record {
+                            Value::Object(map) if map.get("kind").and_then(Value::as_str) == Some("routine") => map,
+                            _ if routine.is_some() => {
+                                let mut map = serde_json::Map::new();
+                                map.insert("kind".into(), json!("routine"));
+                                map
+                            }
+                            _ => break Err(usage(format!("schedule #{id} is not a routine; pass --routine or --record instead"))),
+                        };
+                        if let Some(ref text) = routine {
+                            obj.insert("text".into(), json!(text));
+                        }
+                        let target_channel = if current.channel == "tasks" { None } else { Some("tasks".to_string()) };
+                        // Validate merged schedule before creating `--new-chat`.
+                        let mut preview = obj.clone();
+                        if home {
+                            preview.remove("chat");
+                        } else if let Some(ref ch) = resolved_existing_chat {
+                            preview.insert("chat".into(), json!(ch));
+                        } else if let Some(ref ch) = created_chat {
+                            preview.insert("chat".into(), json!(ch));
+                        } else if new_chat.is_some() {
+                            preview.insert("chat".into(), json!("routine-chat--a2b3"));
+                        }
+                        if let Err(e) = fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                            cron: cron.clone().unwrap_or_else(|| current.cron.clone()),
+                            channel: target_channel.clone().unwrap_or_else(|| current.channel.clone()),
+                            record: Value::Object(preview),
+                        }) {
+                            break Err(schedule_refusal(e));
+                        }
+                        if home {
+                            obj.remove("chat");
+                        } else if let Some(ref ch) = resolved_existing_chat {
+                            obj.insert("chat".into(), json!(ch));
+                        } else if let Some(ref title) = new_chat {
+                            let ch = match &created_chat {
+                                Some(existing) => existing.clone(),
+                                None => match create_routine_chat(&c, &fragment, title) {
+                                    Ok(made) => {
+                                        created_chat = Some(made.clone());
+                                        made
+                                    }
+                                    Err(e) => break Err(e),
+                                },
+                            };
+                            obj.insert("chat".into(), json!(ch));
+                        }
+                        let body = fragment_proto::SetSchedule {
+                            paused: None,
+                            cron: cron.clone(),
+                            channel: target_channel,
+                            record: Some(Value::Object(obj)),
+                            if_record: Some(original_record),
+                        };
+                        let put_res = c
+                            .put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)
+                            .and_then(|req| c.call(req));
+                        match put_res {
+                            Ok(v) => break Ok(v),
+                            Err(e) if attempts < 2 && e.downcast_ref::<CodedError>().is_some_and(|ce| ce.code == Code::Conflict) => {
+                                attempts += 1;
+                                continue;
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    edit_res.map_err(|e| match &created_chat {
+                        Some(ch) => e.context(format!("created chat {ch}; retry with --chat {ch}")),
+                        None => e,
+                    })?
+                } else {
+                    let parsed_record = match record {
+                        Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| usage(format!("--record is the record's body as JSON: {e}")))?),
+                        None => None,
+                    };
+                    let body = fragment_proto::SetSchedule { paused: None, cron, channel, record: parsed_record, if_record: None };
+                    c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)?)?
+                };
+                json_exit(j, &v);
+                let s: fragment_proto::Schedule = serde_json::from_value(v["schedule"].clone()).map_err(|e| anyhow!("the platform's schedule: {e}"))?;
+                print_schedule(&s);
             }
             ScheduleCmd::List { fragment } => {
                 let fragment = schedule_fragment(c.agent(), fragment, "list")?;
@@ -3278,6 +3758,30 @@ mod tests {
         assert_eq!(code_of(scheduled_record(some("pings"), some("{not json"), None, None)), Code::InvalidUsage);
     }
 
+    /// Goal (FIN-1081): local schedule preflight preserves the platform error
+    /// contract (`invalid_request`, `too_large`, `forbidden` with exit status 1)
+    /// rather than downgrading refusals to `invalid_usage` (exit 2).
+    #[test]
+    fn schedule_preflight_preserves_refusal_codes_and_exit_status() {
+        let check_case = |cron: &str, channel: &str, record: Value, want_code: Code, want_json: &str| {
+            let err = fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                cron: cron.into(),
+                channel: channel.into(),
+                record,
+            })
+            .map_err(schedule_refusal)
+            .expect_err("must refuse");
+            let code = classify_err(&err);
+            assert_eq!(code, want_code);
+            assert_eq!(code.as_str(), want_json);
+            assert_eq!(code.exit_status(), 1);
+        };
+        check_case("*/5 * * * *", "tasks", json!({ "kind": "routine", "text": "look again" }), Code::InvalidRequest, "invalid_request");
+        let huge = "x".repeat(fragment_proto::limits::RECORD_SCHEDULE_BODY_MAX_BYTES + 1);
+        check_case("0 9 * * *", "tasks", json!({ "kind": "routine", "text": huge }), Code::TooLarge, "too_large");
+        check_case("0 9 * * *", "chat", json!({ "text": "hi", "relayed": { "via": "telegram" } }), Code::Forbidden, "forbidden");
+    }
+
     /// Goal: the agent mode is on only when the computer names an agent, and
     /// says exactly what is wrong otherwise. Valid: an agent, alone or acting
     /// for an identity. Invalid: a name that is no agent fragment's, a `for`
@@ -3315,18 +3819,29 @@ mod tests {
     /// status says, never the internal host a computer's CLI calls.
     #[test]
     fn links_for_people_name_the_platform() {
-        let status = |platform: &str| -> FragmentStatus {
+        let with = |platform: &str, inbox: Option<&str>| -> FragmentStatus {
+            let mut urls = json!({ "canonical": "https://g--k3x9.fragment.boats/", "platform": platform });
+            if let Some(i) = inbox {
+                urls["inbox"] = json!(i);
+            }
             serde_json::from_value(json!({
                 "name": "g--k3x9", "npub": "n", "owner": "npub1p", "role": "owner", "visibility": "link", "repo": "r",
                 "pins": { "main": null, "live": null }, "counts": { "files": 0, "events": 0, "members": 1 },
                 "code": { "sha": null, "operations": {}, "error": null }, "viewToken": null, "inboxToken": null,
-                "urls": { "canonical": "https://g--k3x9.fragment.boats/", "platform": platform },
+                "urls": urls,
             }))
             .expect("a status")
         };
+        let status = |platform: &str| with(platform, None);
         let agent = api::Client::new("http://api.fragment.internal", api::Signer::Agent(api::AgentMode { agent: "j--k3x9".into(), acting_for: None }));
         assert_eq!(platform_of(&agent, &status("https://fragment.club/")), "https://fragment.club");
         assert_eq!(platform_of(&agent, &status("")), "http://api.fragment.internal", "an older host names none");
+        // a webhook's sender: a box's public inbox where the status names
+        // one, else the platform, as before
+        assert_eq!(inbox_of(&agent, &with("https://chat.example.net", Some("https://inbox.tailnet.ts.net/"))), "https://inbox.tailnet.ts.net");
+        assert_eq!(inbox_of(&agent, &status("https://fragment.club/")), "https://fragment.club");
+        assert_eq!(inbox_of(&agent, &status("")), "http://api.fragment.internal");
+        assert_eq!(platform_of(&agent, &with("https://chat.example.net", Some("https://inbox.tailnet.ts.net"))), "https://chat.example.net", "a join link stays on the platform");
     }
 
     /// Goal: a deploy of a folder mints one storage token, reads main's
@@ -3419,6 +3934,21 @@ mod tests {
         assert!(err.get("id").is_none() && !err["hint"].as_str().unwrap_or("").contains("--id"), "{err}");
     }
 
+    /// Goal: a SimpleX move refused because its connector's name is taken
+    /// (a move that stopped made it) says `--back`, and never hints that
+    /// the fragment be removed. Invalid: any other refusal keeps its own
+    /// code and hint.
+    #[test]
+    fn a_stopped_making_says_back_never_remove() {
+        let taken = anyhow::Error::new(CodedError { code: Code::NameTaken, msg: "its connector's making: 409 already_exists: juniper-simplex--k3x9 exists".into() });
+        let (err, _) = error_body(&stopped_making(taken));
+        let (message, hint) = (err["message"].as_str().unwrap_or(""), err["hint"].as_str().unwrap_or(""));
+        assert!(message.contains("--back archives it, then --yes"), "{err}");
+        assert!(!hint.contains("fragment rm") && !message.contains("fragment rm"), "{err}");
+        let (err, _) = error_body(&stopped_making(coded(Code::Conflict)));
+        assert_eq!((err["code"].as_str(), err["hint"].as_str()), (Some("conflict"), Some(Code::Conflict.hint())));
+    }
+
     /// Goal: `fragment host <url>` changes the host and keeps the config's
     /// other keys (it rewrote the file with `host` and `secret_key` only,
     /// so any other key was lost). Method: the config lives
@@ -3503,7 +4033,10 @@ mod tests {
         assert!(!parses(&["fragment", "secret", "set", "x--k3x9", "API_KEY", "sk-live-value"]));
         assert!(parses(&["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--to", "api.linear.app"]));
         assert!(parses(&["fragment", "vault", "set", "nostr-ada", "--agent", "ada--k3x9", "--to", "finite.site", "--sign", "nip98"]));
-        assert!(!parses(&["fragment", "vault", "set", "linear", "--to", "api.linear.app"]), "a Vault secret names its agents");
+        assert!(!parses(&["fragment", "vault", "set", "linear", "--to", "api.linear.app"]), "a Vault secret names its agents or apps");
+        assert!(parses(&["fragment", "vault", "set", "telegram-ada", "--app", "tg--k3x9=TELEGRAM_BOT_TOKEN", "--to", "api.telegram.org", "--keep-value"]), "an app alone");
+        assert!(parses(&["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--app", "dash--k3x9=LINEAR_KEY", "--to", "api.linear.app"]));
+        assert!(!parses(&["fragment", "vault", "set", "linear", "--app", "dash--k3x9", "--to", "api.linear.app"]), "an app names the key its code fills");
         assert!(!parses(&["fragment", "vault", "set", "linear", "lin_api_value", "--agent", "ada--k3x9"]), "no value on argv");
         // a value kept takes a flag of its own, and still names its agents
         assert!(parses(&["fragment", "vault", "set", "nostr-ada--k3x9", "--agent", "ada--k3x9", "--to", "finite.site", "--sign", "nip98", "--keep-value"]));
@@ -3513,12 +4046,19 @@ mod tests {
         for bad in ["../computers/x", "%2e%2e/delete/nostr", "..%2fdelete%2fnostr", "linear/x", "Linear"] {
             assert!(!parses(&["fragment", "vault", "set", bad, "--agent", "ada--k3x9"]), "vault set {bad}");
             assert!(!parses(&["fragment", "vault", "rm", bad]), "vault rm {bad}");
-            assert!(!parses(&["fragment", "secret", "set", "bot", "TOKEN", "--to", "api.telegram.org", "--from-vault", bad]), "--from-vault {bad}");
         }
-        assert!(parses(&["fragment", "vault", "rm", "linear"]) && parses(&["fragment", "secret", "set", "bot", "TOKEN", "--to", "api.telegram.org", "--from-vault", "telegram-bot"]), "a name of its form");
+        assert!(parses(&["fragment", "vault", "rm", "linear"]), "a name of its form");
+        // a person's secret is lent from their Vault, never moved out of it (FIN-615, PR 13)
+        assert!(!parses(&["fragment", "secret", "set", "bot", "TOKEN", "--to", "api.telegram.org", "--from-vault", "telegram-bot"]), "no --from-vault");
         assert!(!parses(&["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--header", "x-key", "--query", "key"]), "one place");
         assert!(!parses(&["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--format", "Bearer {}"]), "a format is a header's");
         assert!(parses(&["fragment", "vault", "list"]) && parses(&["fragment", "vault", "rm", "linear"]));
+        assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com"]));
+        assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com", "--no-wait"]));
+        assert!(parses(&["fragment", "vault", "ask", "cloudflare", "--replace", "--why", "the API refused the key you gave", "--to", "api.cloudflare.com"]));
+        assert!(!parses(&["fragment", "vault", "ask", "cloudflare", "--replace=yes", "--why", "x"]), "a flag, no value of its own");
+        assert!(parses(&["fragment", "vault", "wait", "0123456789abcdef0123456789abcdef"]));
+        assert!(!parses(&["fragment", "vault", "wait", "not-an-id"]), "vault wait requires 32 lower-case hex");
         assert!(parses(&["fragment", "inbox", "x--k3x9", "--payload", "{}"]));
         assert!(!parses(&["fragment", "inbox", "x--k3x9", "--token", "t0ken", "--payload", "{}"]), "no inbox token on argv");
     }

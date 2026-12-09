@@ -14,10 +14,14 @@ mod board;
 mod brain;
 mod chat;
 mod chat_seed;
+mod codestore;
 mod author;
 mod billing;
 mod checkout;
+mod box_connections;
 mod computers;
+mod disks;
+pub(crate) mod dns;
 mod control;
 mod credentials;
 mod connections;
@@ -39,6 +43,7 @@ mod icons;
 pub mod hermes;
 mod home;
 mod identities;
+mod idor;
 mod isolation;
 pub(crate) mod jobs;
 mod keys;
@@ -50,11 +55,14 @@ mod migrations;
 mod moves;
 mod native;
 mod notes;
+mod phone;
 mod pipe_live;
 mod offload;
 mod orgs;
+mod seat_history;
 mod plane;
 mod posts;
+mod public_inbox;
 mod schedules;
 mod restart;
 mod sessions;
@@ -64,9 +72,11 @@ mod shell;
 mod signin;
 mod simplex_settings;
 pub(crate) mod simplex_setup;
+mod simplex_move;
 mod site;
 mod slides;
 mod sync;
+mod slack;
 mod telegram_settings;
 mod templates;
 mod trials;
@@ -88,10 +98,13 @@ type Lane = fn(&mut Suite, &Api) -> Result<()>;
 const LANES: &[Lane] = &[
     control::auth,
     control::create,
+    codestore::codestore,
     chat_seed::chat_seed,
     control::lockdown,
     keys::keys,
     members::members,
+    idor::idor,
+    public_inbox::public_inbox,
     identities::identities,
     signin::signin,
     door::door,
@@ -106,6 +119,7 @@ const LANES: &[Lane] = &[
     plane::files,
     plane::deploy,
     templates::templates,
+    phone::add_to_phone,
     share::share,
     faces::faces,
     agent_sharing::agent_sharing,
@@ -125,6 +139,8 @@ const LANES: &[Lane] = &[
     limits::capability_cost,
     // by name: its stack builds the door's image
     simplex_door::door,
+    // by name, the real platform alone (a Hermes image with this release's bridge)
+    simplex_move::simplex_move,
     limits::facet_restart,
     limits::lockdown,
     site::site,
@@ -161,6 +177,7 @@ const LANES: &[Lane] = &[
     ledger::transcribe_lane,
     finite_private::finite_private,
     orgs::orgs,
+    seat_history::seat_history,
     billing::billing,
     governance::governance,
     billing::billing_page,
@@ -171,6 +188,9 @@ const LANES: &[Lane] = &[
     shell::shell_platform,
     computers::computers,
     computers::computer_room,
+    computers::computer_damage,
+    disks::disks,
+    box_connections::box_connections,
     export::export,
     search::search,
     search_across::search_across,
@@ -195,13 +215,14 @@ const LANES: &[Lane] = &[
     moves::move_ui,
     moves::move_comp,
     restart::restart,
+    dns::dns,
 ];
 
 /// The suite split for CI (`--shard k/n`): each shard runs on a runner of
 /// its own, with its own build and node, the sections it lists in the
 /// lanes' order. Every section is in exactly one shard (a test below), so
-/// the shards together run what one whole run does. `hermes` runs only by
-/// name, and `agent-smoke`, `agent-ask`, `agent-app`, `agent-restart` and `checkout` only
+/// the shards together run what one whole run does. `hermes` and
+/// `computer-dns` run only by name, and `agent-smoke`, `agent-ask`, `agent-app`, `agent-restart` and `checkout` only
 /// on a preview, so their shard reports each as the whole run does: one
 /// skip.
 ///
@@ -220,21 +241,22 @@ const LANES: &[Lane] = &[
 /// fragment's deploy (after `effects`) up to it, so its first cron minute
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
-    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench"],
-    &["shell-ui", "export", "computer-room", "faces"],
+    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
+    &["shell-ui", "export", "computer-room", "computer-damage", "faces", "disks", "box-connections"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
-        "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "sessions", "native", "reach", "auth", "secrets-page",
+        "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
         "home",
     ],
     &[
-        "facet-cap", "capability-cost", "simplex-door", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
+        "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
         "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "keys", "offload",
+        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "public-inbox",
     ],
 ];
 

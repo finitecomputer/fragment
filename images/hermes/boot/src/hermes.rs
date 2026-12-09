@@ -9,56 +9,37 @@
 use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 
-use fragment_bridge::api::{model_id_ok, Home, ModelIds, TierRoute};
+use fragment_bridge::api::{model_id_ok, route_name_ok, Home, ModelIds, RouteChoice};
 pub use fragment_bridge::api::Reasoning;
 use fragment_bridge::runtime::relay::wire;
 use fragment_bridge::runtime::Agent;
 
-/// A model tier (docs/computers.md, Models): an agent's `agent.json` names
-/// it, and Hermes sends its model's id (`ModelIds`) through the model
-/// intercept, saying its tier (`TIER_HEADER`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tier {
-    Cheap,
-    Medium,
-    High,
-}
+/// The route an agent's owner picked (docs/computers.md, Models): its
+/// `agent.json`'s `tier`, one of the deployment's routes by its name, as
+/// the computer's view lists them (`ModelIds::choices`; FIN-1185). Hermes
+/// sends that route's model's id through the model intercept, saying the
+/// route (`TIER_HEADER`). None: it names none, or names one by no route's
+/// name (`route_name_ok`). The code gives no route's name a meaning (Paul,
+/// 2026-11-17): a name the view does not list, or none, runs on the view's
+/// default (`Route::on`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Picked(pub Option<String>);
 
-/// New agents run on the cheap tier (GLM-5.3 Flash, DeepSeek V4 Flash its
-/// fallback; Paul, 2026-10-09).
-pub const DEFAULT_TIER: Tier = Tier::Cheap;
-
-impl Tier {
-    /// An agent fragment's `agent.json` names its tier (`{"tier": …}`);
-    /// anything else is the default tier. The high tier is off until
-    /// Cloudflare raises its limit (decision 23), so it falls back to the default
-    /// unless `high_on`.
-    pub fn of(agent_json: Option<&[u8]>, high_on: bool) -> Tier {
-        let tier = agent_json.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).and_then(|v| v["tier"].as_str().map(str::to_string));
-        match tier.as_deref() {
-            Some("cheap") => Tier::Cheap,
-            Some("medium") => Tier::Medium,
-            Some("high") if high_on => Tier::High,
-            _ => DEFAULT_TIER,
-        }
+impl Picked {
+    /// The route an agent fragment's `agent.json` names (`{"tier": …}`).
+    pub fn of(agent_json: Option<&[u8]>) -> Picked {
+        let v = agent_json.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
+        Picked(v.and_then(|v| v["tier"].as_str().filter(|n| route_name_ok(n)).map(str::to_string)))
     }
 
-    /// An agent's tier as the platform answered for its fragment's
-    /// `agent.json`: the file's (`of`), or the default tier when it has none
+    /// The route an agent picked as the platform answered for its
+    /// fragment's `agent.json`: the file's (`of`), or none when it has none
     /// (403, 404); `None` when the platform did not answer for it.
-    pub fn read(answer: &Result<bytes::Bytes, fragment_bridge::api::ApiError>, high_on: bool) -> Option<Tier> {
+    pub fn read(answer: &Result<bytes::Bytes, fragment_bridge::api::ApiError>) -> Option<Picked> {
         match answer {
-            Ok(b) => Some(Tier::of(Some(b), high_on)),
-            Err(e) if e.gone() => Some(Tier::of(None, high_on)),
+            Ok(b) => Some(Picked::of(Some(b))),
+            Err(e) if e.gone() => Some(Picked::of(None)),
             Err(_) => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Tier::Cheap => "cheap",
-            Tier::Medium => "medium",
-            Tier::High => "high",
         }
     }
 }
@@ -129,37 +110,38 @@ impl OwnRoute {
 /// thinks at.
 pub const DEFAULT_REASONING: Reasoning = Reasoning::High;
 
-/// What an agent's main model is: a tier through the platform's model
-/// route, or its own (`OwnModel`), sent to its provider's base URL with
-/// the provider's placeholder as its key, which the computer's swap
-/// replaces with its owner's key on the way out (the guest never holds it).
+/// What an agent's main model is: a route of the platform's, through its
+/// model intercept (the route it picked, else the default: `Route::on`),
+/// or its own (`OwnModel`), sent to its provider's base URL with the
+/// provider's placeholder as its key, which the computer's swap replaces
+/// with its owner's key on the way out (the guest never holds it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainModel {
-    Tier(Tier),
+    Route(RouteChoice),
     Own { fast: OwnRoute, deep: Option<Box<(OwnRoute, Reasoning)>> },
 }
 
-impl From<Tier> for MainModel {
-    fn from(t: Tier) -> MainModel {
-        MainModel::Tier(t)
+impl From<RouteChoice> for MainModel {
+    fn from(r: RouteChoice) -> MainModel {
+        MainModel::Route(r)
     }
 }
 
 impl MainModel {
     /// The model `agent` runs on: `own` where its credentials now hold that
     /// provider's placeholder with a model base (its owner connected it and
-    /// did not narrow the agent from it), else `tier`; and, when it names
+    /// did not narrow the agent from it), else `route`; and, when it names
     /// its own and that is not used, why.
-    pub fn of(agent: &Agent, tier: Tier, own: Option<&OwnModel>) -> (MainModel, Option<String>) {
-        let Some(own) = own else { return (MainModel::Tier(tier), None) };
+    pub fn of(agent: &Agent, route: &RouteChoice, own: Option<&OwnModel>) -> (MainModel, Option<String>) {
+        let Some(own) = own else { return (MainModel::Route(route.clone()), None) };
         match OwnRoute::of(agent, own) {
             Ok(fast) => (MainModel::Own { fast, deep: None }, None),
-            Err(why) => (MainModel::Tier(tier), Some(why)),
+            Err(why) => (MainModel::Route(route.clone()), Some(why)),
         }
     }
 
     /// An unavailable Deep choice keeps the working Fast route, never a
-    /// platform fallback. A tier ignores own-mode settings altogether.
+    /// platform fallback. A route ignores own-mode settings altogether.
     pub fn with_deep(self, agent: &Agent, choice: Option<(OwnModel, Reasoning)>) -> (Self, Option<String>) {
         let Self::Own { fast, .. } = self else { return (self, None) };
         let Some((model, reasoning)) = choice else { return (Self::Own { fast, deep: None }, None) };
@@ -169,33 +151,35 @@ impl MainModel {
         }
     }
 
-    /// How events name it: a tier, or `<provider>:<id>`.
+    /// How events name it: a route by its name, or `<provider>:<id>`.
     pub fn name(&self) -> String {
         match self {
-            MainModel::Tier(t) => t.name().into(),
+            MainModel::Route(r) => r.name.clone(),
             MainModel::Own { fast, .. } => format!("{}:{}", fast.provider, fast.id),
         }
     }
 
-    pub fn reasoning(&self, picked: Reasoning, route: &Route) -> Reasoning {
+    /// How hard it thinks: a route's own effort (High from a cell that
+    /// names none), or its owner's pick for its own model.
+    pub fn reasoning(&self, picked: Reasoning) -> Reasoning {
         match self {
-            MainModel::Tier(tier) => route.settings(*tier).and_then(|r| r.reasoning).unwrap_or(DEFAULT_REASONING),
+            MainModel::Route(r) => r.reasoning.unwrap_or(DEFAULT_REASONING),
             MainModel::Own { .. } => picked,
         }
     }
 }
 
 /// The platform's model route as the guest reaches it: the intercept's base
-/// URL (`FRAGMENT_MODEL`), and its models' ids by its names as the
-/// computer's view names them now (`GET /api/computer`'s `models`;
-/// docs/computers.md, "A model by its id"). A tier agent's profile names
-/// its tier's model by its id, and its fallback by the fallback's (Paul,
-/// 2026-10-16: "be able to run `/model` with hermes and see the real
-/// model"), so Hermes knows the model it runs: `/model` shows it, its
-/// prompt's `Model:` line names it, and its model-family guidance (GLM's,
-/// DeepSeek's) is the model's. A change to the deployment's `models` is
-/// read with the view, every 3 s, and rewrites each profile's config (no
-/// new image, nothing restarted).
+/// URL (`FRAGMENT_MODEL`), and the deployment's routes as the computer's
+/// view lists them now (`GET /api/computer`'s `models`; docs/computers.md,
+/// "A model by its id"). A route agent's profile names its route's model
+/// by its id, and its fallback by the fallback's (Paul, 2026-10-16: "be
+/// able to run `/model` with hermes and see the real model"), so Hermes
+/// knows the model it runs: `/model` shows it, its prompt's `Model:` line
+/// names it, and its model-family guidance (GLM's, DeepSeek's) is the
+/// model's. A change to the deployment's `models` is read with the view,
+/// every 3 s, and rewrites each profile's config (no new image, nothing
+/// restarted).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub base: String,
@@ -203,63 +187,53 @@ pub struct Route {
 }
 
 impl Route {
-    /// The route at `base`, its ids the view's (`models`), or the route's
-    /// own names, which it takes as well, from a platform that names none.
+    /// The route at `base`, its routes the view's (`models`), none from a
+    /// platform that names none.
     pub fn new(base: &str, models: Option<&ModelIds>) -> Route {
-        let names = || ModelIds { cheap: Tier::Cheap.name().into(), medium: Tier::Medium.name().into(), fallback: FALLBACK_MODEL.into(), vision: VISION_MODEL.into(), routes: None, images: None };
-        Route { base: base.into(), ids: models.cloned().unwrap_or_else(names) }
+        Route { base: base.into(), ids: models.cloned().unwrap_or_default() }
     }
 
-    /// The model a tier agent's profile names: its tier's id (`high`, off
-    /// and on no slot, by its name).
-    pub fn tier(&self, tier: Tier) -> &str {
-        match tier {
-            Tier::Cheap => &self.ids.cheap,
-            Tier::Medium => &self.ids.medium,
-            Tier::High => Tier::High.name(),
-        }
-    }
-
-    pub fn settings(&self, tier: Tier) -> Option<&TierRoute> {
-        self.ids.routes.as_ref().and_then(|r| match tier {
-            Tier::Cheap => Some(&r.cheap),
-            Tier::Medium => Some(&r.medium),
-            Tier::High => None,
-        })
-    }
-
-    /// The model a tier agent's stall falls back to: its route's fallback
-    /// by its id (Private's private, Standard's Cloudflare), or, from a
-    /// platform that names no routes, the deployment's fallback. None when
-    /// that is the tier's own model (#527): an id is one model at one place
-    /// (`fragment_core::models::Models::parse`), so the switch would only
-    /// ask the same server again.
-    pub fn fallback(&self, tier: Tier) -> Option<&str> {
-        let routed = self.settings(tier).map(|r| &r.fallback);
-        Some(routed.unwrap_or(&self.ids.fallback).as_str()).filter(|id| *id != self.tier(tier))
+    /// The route an agent that `picked` runs on: the one of that name the
+    /// view lists, else the view's default (a route the deployment no
+    /// longer lists, or none picked: Settings says so, the agent is not
+    /// told). None from a view that lists no routes (a cell older than
+    /// the list): its config stays as last written (`write_config`).
+    pub fn on(&self, picked: &Picked) -> Option<&RouteChoice> {
+        let listed = |name: &str| self.ids.choices.iter().find(|r| r.name == name);
+        picked.0.as_deref().and_then(listed).or_else(|| self.ids.default.as_deref().and_then(listed))
     }
 }
 
-/// The header a tier agent's calls say its tier in
+/// The model a route agent's stall falls back to: its route's fallback by
+/// its id (Private's private, Standard's Cloudflare; the cell refuses a
+/// private route whose fallback is not). None when that is the route's own
+/// model (#527): an id is one model at one place
+/// (`fragment_core::models::Models::parse`), so the switch would only ask
+/// the same server again.
+fn stall_fallback(r: &RouteChoice) -> Option<&str> {
+    Some(r.fallback.as_str()).filter(|id| *id != r.id)
+}
+
+/// The header a route agent's calls say its route in
 /// (`fragment_core::models::TIER_HEADER`): of two slots running the id it
-/// names (both tiers on one model), its tier's is the call's.
+/// names (two routes on one model), its route's is the call's, and its
+/// `vision` is its route's.
 pub const TIER_HEADER: &str = "x-fragment-tier";
 /// The model route's name for the deployment's vision model
 /// (`fragment_core::models::VISION`): Hermes' auxiliary vision names it, by
-/// this name and not its model's id. A deployment may run vision on a
-/// tier's model (every preview: GLM-5.3 Flash), and an id names that
-/// tier's slot, whose call falls back to the fallback model, which may read
+/// this name and not its model's id, its route said. A deployment may run
+/// vision on a route's model (every preview: GLM-5.3 Flash), and an id
+/// names that route's slot, whose call falls back to its fallback, which may read
 /// no images (DeepSeek V4 Flash); `vision` has no fallback.
 pub const VISION_MODEL: &str = "vision";
 /// The model route's name for transcription
 /// (`fragment_core::transcribe::WHISPER`): Hermes' speech-to-text names it.
 pub const TRANSCRIBE_MODEL: &str = "whisper";
-/// The model route's name for the deployment's fallback model
-/// (`fragment_core::models::FALLBACK`): a tier agent's `fallback_providers`
-/// names its id (`ModelIds::fallback`), or this name when the platform names
-/// none.
+/// The model route's name for the default route's fallback model
+/// (`fragment_core::models::FALLBACK`): the model the gateway's own
+/// profile names, which runs no turns (`default_config`).
 pub const FALLBACK_MODEL: &str = "fallback";
-/// How long a tier agent's call may stream nothing before Hermes kills it
+/// How long a route agent's call may stream nothing before Hermes kills it
 /// (its `providers.<id>.models.<model>.stale_timeout_seconds`; Paul,
 /// 2026-10-09): a stalled call is tried once more (`HERMES_STREAM_RETRIES`,
 /// `gateway_env`), then the agent switches to `fallback_providers` (its
@@ -276,9 +250,9 @@ fn provider_config(main: &MainModel, route: &Route) -> String {
     let mut models: BTreeMap<&str, (Option<u32>, Option<bool>)> = BTreeMap::new();
     let mut catalog = false;
     match main {
-        MainModel::Tier(tier @ (Tier::Cheap | Tier::Medium)) => {
-            models.insert(route.tier(*tier), (Some(STALE_TIMEOUT_S), None));
-            if let Some(deep) = route.settings(*tier).and_then(|r| r.deep.as_ref()) {
+        MainModel::Route(r) => {
+            models.insert(&r.id, (Some(STALE_TIMEOUT_S), None));
+            if let Some(deep) = &r.deep {
                 models.insert(&deep.id, (Some(DEEP_STALE_TIMEOUT_S), None));
             }
             if let Some(images) = &route.ids.images {
@@ -295,7 +269,6 @@ fn provider_config(main: &MainModel, route: &Route) -> String {
             models.insert(&deep.id, (Some(DEEP_STALE_TIMEOUT_S), None));
             catalog = fast.provider == "openrouter" && deep.provider == "openrouter";
         }
-        MainModel::Tier(Tier::High) => {}
     }
     if models.is_empty() { return String::new(); }
     let mut y = "providers:\n  custom:\n".to_string();
@@ -404,13 +377,30 @@ pub const DELEGATING: &str = "Hand big builds (a new app, a large change, or wid
 /// fills (`disk_filling`; the bridge's disk note at its next turn).
 pub const DISK: &str = "Your computer's disk holds 20 GB, and your files count at their full size there: check with du -sh /data and du -sh --apparent-size /data, the larger, as df -h / shows more room than a restart has. Check before a big download, dataset or build. When told it is almost full, a write fails for lack of space, or your owner says so, load the disk-space-finite skill: it says how much fits and moves big files to storage, safely.";
 
+/// What every agent is told of secrets, after `DISK` on every turn
+/// (Austin, 2026-12-02: asked to connect GitHub on preview, his agent loaded
+/// the bundled `github` skill rather than `fragment`, asked him to paste a
+/// token in chat, and after pushback called Hermes' desktop `browser_vault`
+/// tool and told him to open a Settings page Fragment does not have;
+/// FIN-988). Then (Austin, 2026-12-03, FIN-1057: asked again on preview,
+/// his agent sent the card's link in Finite's own chat, where it only
+/// reloaded the page the card was on; scoped GitHub's token to github.com,
+/// not the api.github.com its calls go to; and, after its same-name ask
+/// for that host went unanswered, asked under a new name for the token to
+/// be pasted again): one --to per host the API uses, the same name for
+/// another host (an Allow), and the link only where no card shows. The
+/// `fragment` skill's first page (`computer.md`, "Connections") says the
+/// same beside the rest of the environment.
+pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m), one --to per host its API uses (GitHub: also api.github.com): they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows.";
+
 /// The relay's hint, appended to every agent's system prompt on every turn
 /// in our chats (Hermes' `platform_hints.relay.append`): how it asks
 /// (`ASKING`), then the files it is sent (`FILES`) and its voice memos
 /// (`VOICE`), then how it sends one (`SENDING`), SimpleX's rule
-/// (`SIMPLEX`), delegation (`DELEGATING`), and its disk (`DISK`).
+/// (`SIMPLEX`), delegation (`DELEGATING`), its disk (`DISK`), and how it
+/// asks for a secret (`SECRETS`).
 pub fn relay_hint() -> String {
-    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}")
+    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}")
 }
 
 /// How long Hermes' janitor leaves a browser browser_exec started and no
@@ -617,8 +607,8 @@ pub fn told(name: &str, role: Option<&str>, agent_fragment: &str, home: Home, te
 
 /// An agent's profile config: its name and its owner's home (`told`), its model, through
 /// the model intercept, as that agent (`x-fragment-agent` on every call,
-/// the main model's and the auxiliary ones'), a tier's by its model's id (`ModelIds`), saying its
-/// tier (`TIER_HEADER`), how hard it thinks (`Reasoning`), and its vision model (the route's `vision`); and what
+/// the main model's and the auxiliary ones'), a route's by its model's id (`ModelIds`), saying its
+/// route (`TIER_HEADER`), how hard it thinks (`Reasoning`), and its vision model (the route's `vision`); and what
 /// its terminal is given: who it is
 /// (`PROFILE_ENV`) and every credential's environment variable the
 /// deployment may give it (`credential_env`, the guest view's: Hermes reads
@@ -632,13 +622,13 @@ pub fn told(name: &str, role: Option<&str>, agent_fragment: &str, home: Home, te
 #[allow(clippy::too_many_arguments)]
 pub fn profile_config(agent: &Agent, name: &str, role: Option<&str>, home: Home, team: &[Teammate], main: &MainModel, reasoning: Reasoning, route: &Route, credential_env: &[String], credentials_file: &Path) -> String {
     let base = route.base.trim_end_matches('/');
-    let reasoning = main.reasoning(reasoning, route);
+    let reasoning = main.reasoning(reasoning);
     let mut y = String::new();
     y.push_str(&format!("# Written by hermes-boot for {} (model {}) at every boot, and when its model, its reasoning, its name, its role or its home changes.\n", agent.fragment, main.name()));
-    // its name, its role and its home, at every turn; a tier's guidance, a text tier's one retry
+    // its name, its role and its home, at every turn; a route's guidance and its one retry
     // and its reasoning (below) beside it, in its one `agent` mapping
     y.push_str(&format!("agent:\n  system_prompt: {}\n", q(&told(name, role, &agent.fragment, home, team))));
-    // A tier agent's prompt is the one its tiers were validated on, named
+    // A route agent's prompt is the one its routes were validated on, named
     // `cheap` and `medium` (canary rounds 1 to 4): Hermes adds guidance for
     // a model's family by a substring of its name, and named by its id a
     // GLM, DeepSeek or Qwen gets two blocks those names never did, its
@@ -652,22 +642,14 @@ pub fn profile_config(agent: &Agent, name: &str, role: Option<&str>, home: Home,
     // (finishing the job, parallel calls) stand. Revisit after launch. An
     // owner's own model was always named by its id: Hermes' choice for it
     // stands.
-    if let MainModel::Tier(tier) = main {
-        y.push_str("  tool_use_enforcement: false\n  execution_guidance: false\n");
-        if matches!(tier, Tier::Cheap | Tier::Medium) {
-            y.push_str("  api_max_retries: 1\n");
-        }
+    if let MainModel::Route(_) = main {
+        y.push_str("  tool_use_enforcement: false\n  execution_guidance: false\n  api_max_retries: 1\n");
     }
     // how hard it thinks, whatever its model: each call's `reasoning_effort`
     y.push_str(&format!("  reasoning_effort: {}\n", q(reasoning.name())));
     match main {
-        MainModel::Tier(tier) => {
-            let (provider, url) = match tier {
-                // The high tier is Anthropic's Messages shape, passed through.
-                Tier::High => ("anthropic", format!("{base}/anthropic")),
-                Tier::Cheap | Tier::Medium => ("custom", format!("{base}/v1")),
-            };
-            y.push_str(&format!("model:\n  provider: {}\n  base_url: {}\n  default: {}\n", q(provider), q(&url), q(route.tier(*tier))));
+        MainModel::Route(r) => {
+            y.push_str(&format!("model:\n  provider: \"custom\"\n  base_url: {}\n  default: {}\n", q(&format!("{base}/v1")), q(&r.id)));
             // The guest holds no credential: the intercept strips auth and adds its own.
             y.push_str("  api_key: \"fragment-model\"\n  context_length: 262144\n");
         }
@@ -682,10 +664,11 @@ pub fn profile_config(agent: &Agent, name: &str, role: Option<&str>, home: Home,
     }
     // On every call, the main model's and the auxiliary ones': the route
     // reads it, and the swap sends no `x-fragment-` header to a provider.
-    // A tier agent's says its tier too: an id both tiers run is its tier's.
+    // A route agent's says its route too: an id two routes run is its
+    // route's, and so are its `vision` and its Deep's slot.
     y.push_str(&format!("  default_headers:\n    x-fragment-agent: {}\n", q(&agent.fragment)));
-    if let MainModel::Tier(tier) = main {
-        y.push_str(&format!("    {TIER_HEADER}: {}\n", q(tier.name())));
+    if let MainModel::Route(r) = main {
+        y.push_str(&format!("    {TIER_HEADER}: {}\n", q(&r.name)));
     }
     // The managed skills and the platform skill's view (skills.rs), below
     // the profile's own `skills/`: an agent's own wins, and a managed one
@@ -716,22 +699,22 @@ pub fn profile_config(agent: &Agent, name: &str, role: Option<&str>, home: Home,
         q(&format!("agent:{}", agent.fragment)),
         q(TRANSCRIBE_MODEL)
     ));
-    // A text tier's stall (Paul, 2026-10-09: a time-based fallback "only if
+    // A route's stall (Paul, 2026-10-09: a time-based fallback "only if
     // time-based fallback is built into hermes"; it is): Hermes' own stale
     // detector kills a call that streams nothing for `STALE_TIMEOUT_S`
     // (this model's alone: `vision`, whose answers are whole and slower,
     // keeps Hermes' default), tries it once more (`STREAM_RETRIES`), then,
     // its one retry spent (`api_max_retries`, in `agent` above), switches to its
-    // `fallback_providers`: its route's fallback, by its id (`Route::fallback`:
-    // the deployment's fallback from a platform naming no routes), through
-    // the intercept as the agent (its key names the agent; this call carries
-    // no header of ours, so its tier is not said: the id names its slot). The next turn starts on its tier again (Hermes'
-    // `restore_primary_runtime`). The route itself falls back when a model
-    // answers 429 or a 5xx (cell/src/models.rs); this is for a call that
-    // answers nothing. An owner's own model and the high tier have none,
-    // and nor has a tier whose fallback is its own model (`Route::fallback`).
-    if let MainModel::Tier(tier @ (Tier::Cheap | Tier::Medium)) = main {
-        if let Some(fallback) = route.fallback(*tier) {
+    // `fallback_providers`: its route's fallback, by its id
+    // (`stall_fallback`), through the intercept as the agent (its key names
+    // the agent; this call carries no header of ours, so its route is not
+    // said: the id names its slot). The next turn starts on its route again
+    // (Hermes' `restore_primary_runtime`). The route itself falls back when
+    // a model answers 429 or a 5xx (cell/src/models.rs); this is for a call
+    // that answers nothing. An owner's own model has none, and nor has a
+    // route whose fallback is its own model.
+    if let MainModel::Route(r) = main {
+        if let Some(fallback) = stall_fallback(r) {
             y.push_str(&format!(
                 "fallback_providers:\n  - provider: \"custom\"\n    base_url: {}\n    model: {}\n    api_key: {}\n",
                 q(&format!("{base}/v1")),
@@ -755,8 +738,8 @@ pub fn profile_config(agent: &Agent, name: &str, role: Option<&str>, home: Home,
     // interim messages off, ours: the turn, its keepalive and its card
     // would wait out the whole child.
     y.push_str("delegation:\n  max_concurrent_children: 3\n  independent_completions: true\n  gateway_mode: \"background\"\n");
-    if let MainModel::Tier(tier) = main {
-        if let Some(deep) = route.settings(*tier).and_then(|r| r.deep.as_ref()) {
+    if let MainModel::Route(r) = main {
+        if let Some(deep) = &r.deep {
             y.push_str(&format!("  model: {}\n  reasoning_effort: {}\n  request_overrides:\n    max_tokens: {DEEP_MAX_TOKENS}\n", q(&deep.id), q(deep.reasoning.unwrap_or(Reasoning::Max).name())));
             if let Some(fallback) = deep.fallback.as_deref().filter(|f| *f != deep.id) {
                 y.push_str(&format!("  fallback_providers:\n    - provider: \"custom\"\n      base_url: {}\n      model: {}\n      api_key: {}\n", q(&format!("{base}/v1")), q(fallback), q(&format!("agent:{}", agent.fragment))));
@@ -878,12 +861,13 @@ pub const SYSTEM_CHROMIUM: &str = "/usr/bin/chromium";
 /// The script at `CHROMIUM`, written at image build: regular distro
 /// Chromium, `full` (no headless shell: the full one runs
 /// headed on a desktop and headless with none, as its caller asks), its
-/// scratch the container's `/tmp` (`CHROMIUM_TMP`).
+/// scratch the container's `/tmp` (`CHROMIUM_TMP`). `full` is Debian's
+/// launcher, which sources `CHROMIUM_HOOK`.
 pub fn chromium_script(full: &Path) -> String {
     let s = full.display().to_string();
     assert!(full.is_absolute() && !s.contains('\''), "a browser's path, absolute, quotable: {s}");
     let flags = CHROMIUM_FLAGS.join(" ");
-    format!("#!/bin/sh\n# Regular Chromium from the pinned desktop image, with its container flags.\n# --test-type suppresses the unsupported --no-sandbox infobar, as Hermes' dock does.\nexport TMPDIR={CHROMIUM_TMP}\n# Distro Chromium 154 puts a headless throwaway profile under XDG_CONFIG_HOME,\n# unlike the testing build's TMPDIR. Keep it out of every saved home too.\nfor arg in \"$@\"; do\n  case \"$arg\" in --headless|--headless=*) export XDG_CONFIG_HOME=\"/tmp/fragment-chromium-$(id -u)\" ;; esac\ndone\nexec '{s}' {flags} --test-type {CHROMIUM_REGULAR} \"$@\"\n")
+    format!("#!/bin/sh\n# Regular Chromium from the pinned desktop image, with its container flags.\n# --test-type suppresses the unsupported --no-sandbox infobar, as Hermes' dock does.\n# A headless one's throwaway profile goes to /tmp by {CHROMIUM_HOOK}.\nexport TMPDIR={CHROMIUM_TMP}\nexec '{s}' {flags} --test-type {CHROMIUM_REGULAR} \"$@\"\n")
 }
 
 /// Chromium's scratch: the container's own `/tmp`, which no save keeps.
@@ -891,13 +875,46 @@ pub fn chromium_script(full: &Path) -> String {
 /// profile's scratch (its work's `tmp_dir`, through a link), Hermes' browser
 /// tool at the gateway's own (`/data/hermes/cache/scratch`).
 /// Chromium keeps there the shared memory `--disable-dev-shm-usage` moves
-/// out of `/dev/shm`; a headless call also gets an XDG_CONFIG_HOME under
-/// /tmp, where distro Chromium 154 puts its throwaway profile when no
-/// user-data directory is named (the testing build 145 used TMPDIR).
-/// This is throwaway state any save would carry, and under the
-/// gateway's scratch a hold while one runs would find its databases under
-/// Hermes' home, locked.
+/// out of `/dev/shm`, and a headless one its throwaway profile and cache
+/// (`CHROMIUM_HOOK`). This is throwaway state any save would carry, and
+/// under the gateway's scratch a hold while one runs would find its
+/// databases under Hermes' home, locked.
 pub const CHROMIUM_TMP: &str = "/tmp";
+
+/// A file Debian's Chromium launcher (`SYSTEM_CHROMIUM`, a shell script)
+/// sources before it starts the browser, as it does every file in
+/// `/etc/chromium.d`, its arguments those the browser gets: so it reaches
+/// every distro Chromium the image starts, however started (the image's
+/// own `CHROMIUM`, which runs it; Playwright's, through that; and
+/// `chromium` from any `PATH`, which `CHROMIUM` is on none of).
+pub const CHROMIUM_HOOK: &str = "/etc/chromium.d/fragment-headless";
+
+/// The hook at `CHROMIUM_HOOK`: a headless call (`--headless`,
+/// `--headless=<mode>`, or either with Chromium's other switch prefix `-`;
+/// never an argument after `--`, which Chromium reads as no switch) gets
+/// its `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in `CHROMIUM_TMP`. Distro Chromium (154 on) started headless with no
+/// profile named makes its throwaway profile in
+/// `$XDG_CONFIG_HOME/chromium-headless/scoped_dir*` and its cache in
+/// `$XDG_CACHE_HOME/chromium-headless/scoped_dir*` (by default the caller's
+/// `~/.config` and `~/.cache`), and removes the profile only when it exits
+/// cleanly, the cache never. Killed, it left both in Hermes' home, and the
+/// profile's three SQLite databases among what a hold copies: a teammate's
+/// computer had 33, and every hold failed past its bound
+/// (held.rs, `THROWAWAY`). Before, `CHROMIUM` moved only the profile, and
+/// only for a caller that ran it. A browser that names its profile
+/// (Hermes', Playwright's) writes neither.
+pub fn chromium_hook() -> String {
+    format!(
+        "# Fragment (images/hermes/boot/src/hermes.rs, CHROMIUM_HOOK): a headless\n# Chromium's throwaway profile and cache go to {CHROMIUM_TMP}, never a saved\n# home. Sourced by /usr/bin/chromium with the browser's arguments.\nfor fragment_arg in \"$@\"; do\n  case \"$fragment_arg\" in\n    --) break ;;\n    --headless|--headless=*|-headless|-headless=*)\n      export XDG_CONFIG_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/config\" XDG_CACHE_HOME=\"{CHROMIUM_TMP}/fragment-chromium-$(id -u)/cache\"\n      break ;;\n  esac\ndone\nunset fragment_arg\n"
+    )
+}
+
+/// Whether `launcher` (Debian's `SYSTEM_CHROMIUM`, its text) sources the
+/// files of `CHROMIUM_HOOK`'s directory: checked at image build, so a base
+/// whose launcher stops doing so fails it rather than leaking again.
+pub fn launcher_sources_hooks(launcher: &str) -> bool {
+    launcher.lines().map(str::trim).any(|l| l == "for file in /etc/chromium.d/*; do") && launcher.contains(". $file")
+}
 
 /// Where `SYSTEM_CHROMIUM` takes the interception CA: Debian Chromium's
 /// managed policy directory, rather than Chrome for Testing's. The CA
@@ -1080,14 +1097,19 @@ pub fn browser_dir(agent_fragment: &str) -> PathBuf {
 }
 
 /// What a profile's terminal knows of the agent it runs (cli/GUIDE.md, "As
-/// an agent"): the agent fragment its computer signs as, and the person it
-/// acts for, its owner. Hermes passes these from the profile's `.env` to its
-/// terminal's commands (`terminal.env_passthrough`, scoped per profile under
-/// one gateway), so each agent's commands act as that agent alone.
-pub const PROFILE_ENV: [&str; 2] = ["FRAGMENT_AS_AGENT", "FRAGMENT_FOR"];
+/// an agent"): the agent fragment its computer signs as, the person it acts
+/// for (its owner), and the path to its multi-account connections catalog.
+/// Hermes passes these from the profile's `.env` to its terminal's commands
+/// (`terminal.env_passthrough`, scoped per profile under one gateway), so
+/// each agent's commands act as that agent alone.
+pub const PROFILE_ENV: [&str; 4] = ["FRAGMENT_AS_AGENT", "FRAGMENT_FOR", "FRAGMENT_CONNECTIONS_FILE", "FRAGMENT_READY_FILE"];
 
 /// The profile's credentials file, which its terminal's shell sources.
 pub const CREDENTIALS_FILE: &str = "credentials.sh";
+
+/// The profile's multi-account connections catalog (placeholders only),
+/// pointed to by `FRAGMENT_CONNECTIONS_FILE`.
+pub const CONNECTIONS_FILE: &str = "connections.json";
 
 /// An environment variable's name a credential may be given in: upper
 /// case, and not one of the profile's own.
@@ -1126,13 +1148,28 @@ pub fn credential_vars(agent: &Agent) -> Vec<(String, String)> {
 /// A profile's `.env`: who the agent is, and its credentials, each a
 /// placeholder (the computer holds no credential: the swap fills them on
 /// the way to their providers).
+#[cfg(test)]
 pub fn profile_env(agent: &Agent) -> String {
+    profile_env_at(agent, None, None)
+}
+
+/// A profile's `.env`, exporting `FRAGMENT_CONNECTIONS_FILE` when
+/// `connections` is given and `FRAGMENT_READY_FILE` when `ready` is given.
+pub fn profile_env_at(agent: &Agent, connections: Option<&Path>, ready: Option<&Path>) -> String {
     let line_safe = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\'' && b != b'\\' && b != b'#');
     assert!(line_safe(&agent.fragment) && line_safe(&agent.owner), "an agent's fragment and owner are names: {agent:?}");
     let mut e = format!(
         "# The profile of {}; the computer holds no credential, only placeholders.\n{}={}\n{}={}\n",
         agent.fragment, PROFILE_ENV[0], agent.fragment, PROFILE_ENV[1], agent.owner
     );
+    if let Some(path) = connections.and_then(|p| p.to_str()) {
+        assert!(line_safe(path), "connections path must be line-safe: {path:?}");
+        e.push_str(&format!("{}={path}\n", PROFILE_ENV[2]));
+    }
+    if let Some(path) = ready.and_then(|p| p.to_str()) {
+        assert!(line_safe(path), "ready path must be line-safe: {path:?}");
+        e.push_str(&format!("{}={path}\n", PROFILE_ENV[3]));
+    }
     for (name, placeholder) in credential_vars(agent) {
         e.push_str(&format!("{name}={placeholder}\n"));
     }
@@ -1141,18 +1178,38 @@ pub fn profile_env(agent: &Agent) -> String {
 
 /// The profile's credentials for its terminal's shell (`CREDENTIALS_FILE`,
 /// sourced as a session's shell starts): each exported under its name.
+#[cfg(test)]
 pub fn credentials_sh(agent: &Agent) -> String {
+    credentials_sh_at(agent, None, None)
+}
+
+/// The profile's credentials for its terminal's shell, exporting
+/// `FRAGMENT_CONNECTIONS_FILE` when `connections` is given and
+/// `FRAGMENT_READY_FILE` when `ready` is given.
+pub fn credentials_sh_at(agent: &Agent, connections: Option<&Path>, ready: Option<&Path>) -> String {
     let mut s = format!("# Written by hermes-boot: {}'s credentials, placeholders the computer's swap fills.\n", agent.fragment);
+    if let Some(path) = connections.and_then(|p| p.to_str()) {
+        assert!(!path.is_empty() && !path.contains('\'') && !path.contains('\n'), "connections path must be shell-safe: {path:?}");
+        s.push_str(&format!("export {}='{path}'\n", PROFILE_ENV[2]));
+    } else {
+        s.push_str(&format!("unset {}\n", PROFILE_ENV[2]));
+    }
+    if let Some(path) = ready.and_then(|p| p.to_str()) {
+        assert!(!path.is_empty() && !path.contains('\'') && !path.contains('\n'), "ready path must be shell-safe: {path:?}");
+        s.push_str(&format!("export {}='{path}'\n", PROFILE_ENV[3]));
+    }
     for (name, placeholder) in credential_vars(agent) {
         s.push_str(&format!("export {name}='{placeholder}'\n"));
     }
     s
 }
 
-/// The default profile (the gateway's own, no agent's): it runs no turns.
+/// The default profile (the gateway's own, no agent's): it runs no turns,
+/// so its model is a name every deployment's route takes, `fallback`, and
+/// a call of it, naming no agent, is refused at the intercept.
 pub fn default_config(model_base: &str) -> String {
     let base = model_base.trim_end_matches('/');
-    format!("# Written by hermes-boot: the gateway's own profile runs no agent's turns.\nmodel:\n  provider: \"custom\"\n  base_url: {}\n  default: {}\n  api_key: \"fragment-model\"\n  context_length: 262144\n", q(&format!("{base}/v1")), q(DEFAULT_TIER.name()))
+    format!("# Written by hermes-boot: the gateway's own profile runs no agent's turns.\nmodel:\n  provider: \"custom\"\n  base_url: {}\n  default: {}\n  api_key: \"fragment-model\"\n  context_length: 262144\n", q(&format!("{base}/v1")), q(FALLBACK_MODEL))
 }
 
 /// The gateway's Relay settings (Hermes' `gateway/relay/__init__.py`): with
@@ -1456,18 +1513,34 @@ mod tests {
         Agent { fragment: "juniper--k3x9".into(), identity: "npub1j".into(), name: "Juniper".into(), owner: "npub1paul".into(), credentials: vec![], key: None, runtime: None, claude: Default::default() }
     }
 
-    /// The tiers' models as Finite's names them, but for a medium tier of
+    /// Two routes' models as Finite's names them, but for a medium route of
     /// its own, so each slot's id is seen where it goes.
     const CHEAP_ID: &str = "z-ai/glm-5.3-flash";
     const MEDIUM_ID: &str = "@cf/zai-org/glm-5.3";
     const FALLBACK_ID: &str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
 
+    /// A route as the view lists it, falling back to `FALLBACK_ID`.
+    fn choice(name: &str, id: &str) -> RouteChoice {
+        RouteChoice { name: name.into(), id: id.into(), fallback: FALLBACK_ID.into(), reasoning: None, deep: None }
+    }
+
+    /// The view's routes: `cheap`, the default, and `medium`.
     fn ids() -> ModelIds {
-        ModelIds { cheap: CHEAP_ID.into(), medium: MEDIUM_ID.into(), fallback: FALLBACK_ID.into(), vision: FALLBACK_ID.into(), routes: None, images: None }
+        ModelIds { images: None, choices: vec![choice("cheap", CHEAP_ID), choice("medium", MEDIUM_ID)], default: Some("cheap".into()) }
     }
 
     fn route(base: &str) -> Route {
         Route::new(base, Some(&ids()))
+    }
+
+    /// The main model of an agent that picked `name` on `route`.
+    fn picked_on(route: &Route, name: &str) -> MainModel {
+        route.on(&Picked(Some(name.into()))).expect("the view lists routes").clone().into()
+    }
+
+    /// The main model of an agent that picked `name` on `ids()`.
+    fn on(name: &str) -> MainModel {
+        picked_on(&route("http://m"), name)
     }
 
     /// Valid, renamed, replay and invalid: an agent's profile config tells
@@ -1479,12 +1552,12 @@ mod tests {
     #[test]
     fn its_config_tells_the_agent_its_name() {
         let creds = Path::new("/c.sh");
-        for main in [Tier::Cheap.into(), Tier::Medium.into(), Tier::High.into()] {
+        for main in [on("cheap"), on("medium")] {
             let c = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &main, DEFAULT_REASONING, &route("http://m"), &[], creds);
             assert!(c.contains("\nagent:\n  system_prompt: \"Your name is Juniper: your agent fragment's title, as it is now. "), "{c}");
             assert_eq!(c.matches("\nagent:\n").count(), 1, "one `agent` mapping: {c}");
         }
-        let named = |name: &str| profile_config(&agent(), name, None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://m"), &[], creds);
+        let named = |name: &str| profile_config(&agent(), name, None, Home::Chat, &[], &on("medium"), DEFAULT_REASONING, &route("http://m"), &[], creds);
         let renamed = named("Frank");
         assert!(renamed.contains("Your name is Frank: ") && renamed.contains("and Frank is your name.") && !renamed.contains("Juniper"), "{renamed}");
         assert_ne!(renamed, named("Juniper"));
@@ -1494,7 +1567,7 @@ mod tests {
         assert!(!told_name("${A}${B}").contains("${"), "{}", told_name("${A}${B}"));
         // its role, beside its name and before its home, followed as it changes;
         // none, no line of it
-        let roled = |role: Option<&str>| profile_config(&agent(), "Juniper", role, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://m"), &[], creds);
+        let roled = |role: Option<&str>| profile_config(&agent(), "Juniper", role, Home::Chat, &[], &on("medium"), DEFAULT_REASONING, &route("http://m"), &[], creds);
         let dev = roled(Some("dev"));
         assert!(dev.contains("and Juniper is your name. Your role is dev: what your owner made you for, as it is now. Your owner's home is"), "{dev}");
         assert_ne!(dev, roled(Some("editor")), "a new role is a new config");
@@ -1502,25 +1575,87 @@ mod tests {
         assert!(!told_role("${A}").contains("${"), "{}", told_role("${A}"));
     }
 
-    /// Goal (Paul, 2026-10-16): a profile names each tier's model by the id
-    /// the computer's view gives; a platform that names none leaves the
-    /// route's names, which it takes too; `high`, on no slot, is its name.
-    #[test]
-    fn the_routes_ids_are_the_views() {
-        let r = route("http://m");
-        assert_eq!((r.tier(Tier::Cheap), r.tier(Tier::Medium), r.tier(Tier::High)), (CHEAP_ID, MEDIUM_ID, "high"), "high has no slot");
-        let named = Route::new("http://m", None);
-        assert_eq!((named.tier(Tier::Cheap), named.tier(Tier::Medium), named.ids.fallback.as_str(), named.ids.vision.as_str()), ("cheap", "medium", "fallback", "vision"));
+    /// The cell's view of a deployment of three routes, as it lists them
+    /// (fragment_core::models::Models::ids_by_name, FIN-1185): two named as
+    /// Finite's are, and a third of any name, its own model, fallback,
+    /// effort and Deep (preview's GLM-5.3 on Tinfoil, 2026-12-08); beside
+    /// them the two fixed routes an older image reads, which this one
+    /// does not.
+    fn three_routes() -> serde_json::Value {
+        let route = |name: &str, label: &str, private: bool, id: &str, fallback: &str| serde_json::json!({ "name": name, "label": label, "private": private, "id": id, "fallback": fallback, "vision": id });
+        let mut glm = route("glm_private", "GLM-5.3 (private)", true, "glm-5-3", "deepseek-v4-1-flash");
+        glm["reasoning"] = serde_json::json!("high");
+        glm["deep"] = serde_json::json!({ "id": "kimi-k3-1-pro", "reasoning": "max", "fallback": "glm-5-3" });
+        let older = |fallback: &str| serde_json::json!({ "private": false, "fallback": fallback, "vision": FALLBACK_ID });
+        serde_json::json!({
+            "images": [], "default": "cheap",
+            "choices": [route("cheap", "Private (recommended)", true, CHEAP_ID, FALLBACK_ID), route("medium", "Standard", false, MEDIUM_ID, FALLBACK_ID), glm],
+            "cheap": CHEAP_ID, "medium": MEDIUM_ID, "fallback": FALLBACK_ID, "vision": FALLBACK_ID,
+            "routes": { "cheap": older(FALLBACK_ID), "medium": older(FALLBACK_ID) },
+        })
     }
 
+    /// Goal (FIN-1185; Paul, 2026-11-17: "we don't want to hardcode what
+    /// they all mean"): an agent whose `agent.json` picks a route of any
+    /// name the view lists runs on it as itself: its profile names that
+    /// route's model by its id, says the route in every call, falls back
+    /// within it, thinks at its effort, and delegates to its Deep. Failed
+    /// before: a third route's agent ran on `cheap`'s model, saying
+    /// `cheap`, the image knowing only two.
     #[test]
-    fn tiers_read_and_fall_back() {
-        assert_eq!(Tier::of(Some(br#"{"tier":"cheap"}"#), false), Tier::Cheap);
-        assert_eq!(Tier::of(Some(br#"{"tier":"medium"}"#), false), Tier::Medium, "medium stays selectable");
-        assert_eq!(Tier::of(Some(br#"{"tier":"high"}"#), false), Tier::Cheap, "the high tier is off until its limit is raised");
-        assert_eq!(Tier::of(Some(br#"{"tier":"high"}"#), true), Tier::High);
-        for setting in [None, Some(b"not json".as_slice()), Some(b"{}".as_slice()), Some(br#"{"tier":"unknown"}"#.as_slice())] {
-            assert_eq!(Tier::of(setting, true), Tier::Cheap, "{setting:?}");
+    fn an_agent_runs_on_the_route_it_picked_whatever_its_name() {
+        let view: ModelIds = serde_json::from_value(three_routes()).unwrap();
+        let r = Route::new("http://model.fragment.internal", Some(&view));
+        let picked = Picked::of(Some(br#"{"tier":"glm_private"}"#));
+        let main: MainModel = r.on(&picked).unwrap().clone().into();
+        assert_eq!(main.name(), "glm_private");
+        let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &main, Reasoning::Low, &r, &[], Path::new("/c.sh"));
+        for want in [
+            "model:\n  provider: \"custom\"\n  base_url: \"http://model.fragment.internal/v1\"\n  default: \"glm-5-3\"\n",
+            "  default_headers:\n    x-fragment-agent: \"juniper--k3x9\"\n    x-fragment-tier: \"glm_private\"\n",
+            "fallback_providers:\n  - provider: \"custom\"\n    base_url: \"http://model.fragment.internal/v1\"\n    model: \"deepseek-v4-1-flash\"\n",
+            "  reasoning_effort: \"high\"\n",
+            "  model: \"kimi-k3-1-pro\"\n  reasoning_effort: \"max\"\n",
+            "      \"glm-5-3\":\n        stale_timeout_seconds: 20\n",
+        ] {
+            assert!(p.contains(want), "its route's own {want:?}: {p}");
+        }
+        assert!(!p.contains(CHEAP_ID) && !p.contains("\"cheap\""), "nothing of the default route's: {p}");
+        // the routes Finite names cheap and medium are routes as any other
+        for (name, id) in [("cheap", CHEAP_ID), ("medium", MEDIUM_ID)] {
+            let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &picked_on(&r, name), DEFAULT_REASONING, &r, &[], Path::new("/c.sh"));
+            assert!(p.contains(&format!("  default: {}\n", q(id))) && p.contains(&format!("    x-fragment-tier: {}\n", q(name))), "{p}");
+        }
+    }
+
+    /// Goal: a route the view does not list (the deployment took it away,
+    /// or a name of no route), or none picked, is the view's default, the
+    /// agent not told; a view that lists none (a cell older than the
+    /// list) gives no route, and the boot keeps the config last written.
+    /// Valid: each route listed, by its name. Invalid: names a route never
+    /// takes (`route_name_ok`) read as none.
+    #[test]
+    fn a_route_not_listed_is_the_default() {
+        let view: ModelIds = serde_json::from_value(three_routes()).unwrap();
+        let r = Route::new("http://m", Some(&view));
+        let runs = |json: Option<&[u8]>| r.on(&Picked::of(json)).map(|c| c.name.clone());
+        for (json, want) in [(&br#"{"tier":"cheap"}"#[..], "cheap"), (br#"{"tier":"medium"}"#, "medium"), (br#"{"tier":"glm_private"}"#, "glm_private")] {
+            assert_eq!(runs(Some(json)).as_deref(), Some(want), "{}", String::from_utf8_lossy(json));
+        }
+        for unlisted in [&br#"{"tier":"high"}"#[..], br#"{"tier":"kimi_private"}"#, br#"{"tier":"Cheap"}"#, br#"{"tier":""}"#, br#"{"tier":3}"#, b"{}", b"not json", br#"{"tier":"a_name_longer_than_24_bytes"}"#] {
+            assert_eq!(runs(Some(unlisted)).as_deref(), Some("cheap"), "the default: {}", String::from_utf8_lossy(unlisted));
+        }
+        assert_eq!(runs(None).as_deref(), Some("cheap"), "no agent.json: the default");
+        assert_eq!(Picked::of(Some(br#"{"tier":"kimi_private"}"#)), Picked(Some("kimi_private".into())), "kept as picked: the boot says it is not listed");
+        assert_eq!(Picked::of(Some(br#"{"tier":"Cheap"}"#)), Picked(None), "no route's name");
+        // the default is the view's, whatever its name
+        let mut other = three_routes();
+        other["default"] = serde_json::json!("glm_private");
+        let other = Route::new("http://m", Some(&serde_json::from_value(other).unwrap()));
+        assert_eq!(other.on(&Picked(None)).map(|c| c.name.as_str()), Some("glm_private"));
+        // a view that lists none: no route
+        for older in [Route::new("http://m", None), Route::new("http://m", Some(&serde_json::from_value(serde_json::json!({ "cheap": CHEAP_ID, "medium": MEDIUM_ID, "fallback": FALLBACK_ID, "vision": FALLBACK_ID })).unwrap()))] {
+            assert_eq!(older.on(&Picked(Some("cheap".into()))), None, "{older:?}");
         }
     }
 
@@ -1540,9 +1675,9 @@ mod tests {
         let creds = Path::new("/c.sh");
         let mut own = agent();
         own.credentials.push(fragment_bridge::runtime::Credential { model_base: Some("https://openrouter.ai/api/v1".into()), ..credential("openrouter", &[], "fcx_openrouter_a1") });
-        let (own_main, _) = MainModel::of(&own, Tier::Cheap, Some(&OwnModel { provider: "openrouter".into(), id: "anthropic/claude-sonnet-5.5".into() }));
+        let (own_main, _) = MainModel::of(&own, &choice("cheap", CHEAP_ID), Some(&OwnModel { provider: "openrouter".into(), id: "anthropic/claude-sonnet-5.5".into() }));
         assert!(matches!(own_main, MainModel::Own { .. }));
-        for (main, a) in [(Tier::Cheap.into(), agent()), (Tier::Medium.into(), agent()), (Tier::High.into(), agent()), (own_main, own)] {
+        for (main, a) in [(on("cheap"), agent()), (on("medium"), agent()), (own_main, own)] {
             let config = |r: Reasoning| profile_config(&a, "Juniper", None, Home::Chat, &[], &main, r, &route("http://m"), &[], creds);
             for r in [Reasoning::Low, Reasoning::High, Reasoning::Max] {
                 let p = config(r);
@@ -1552,43 +1687,46 @@ mod tests {
                 assert_eq!((p.matches("reasoning_effort").count(), p.matches("\nagent:\n").count()), (if matches!(main, MainModel::Own { .. }) { 2 } else { 1 }, 1), "one main effort, and an own model's inherited Deep effort: {p}");
                 assert_eq!(p, config(r), "the same reasoning, the same config: nothing written");
             }
-            assert_eq!(config(Reasoning::Low) == config(Reasoning::High), matches!(main, MainModel::Tier(_)), "only an owner's model follows its personal reasoning setting");
+            assert_eq!(config(Reasoning::Low) == config(Reasoning::High), matches!(main, MainModel::Route(_)), "only an owner's model follows its personal reasoning setting");
         }
-        let fresh = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::of(None, false).into(), Reasoning::of(None), &route("http://m"), &[], creds);
+        let r = route("http://m");
+        let fresh = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &r.on(&Picked::of(None)).unwrap().clone().into(), Reasoning::of(None), &r, &[], creds);
         assert!(fresh.contains("\n  reasoning_effort: \"high\"\n"), "a new agent, with no agent.json, thinks hard: {fresh}");
         let m = managed_config(&[], CARD_TIMEOUT_S);
         assert!(!m.contains("reasoning"), "a profile's own, never the overlay's, which would win over it: {m}");
     }
 
-    /// Goal: a new agent without settings runs on Flash, its config naming
-    /// the cheap tier's model by its id and saying its tier; with no ids
-    /// given, by the tier's name. Method: read no agent.json and check the
-    /// config Hermes consumes at its first turn.
+    /// Goal: a new agent without settings runs on the deployment's default
+    /// route, its config naming that route's model by its id and saying
+    /// the route. Method: read no agent.json and check the config Hermes
+    /// consumes at its first turn, on two views of two defaults.
     #[test]
-    fn a_new_agents_profile_defaults_to_cheap() {
-        let tier = Tier::of(None, false);
-        let config = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &tier.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &[], Path::new("/c.sh"));
+    fn a_new_agents_profile_is_on_the_default_route() {
+        let fresh = |r: &Route| profile_config(&agent(), "Juniper", None, Home::Chat, &[], &r.on(&Picked::of(None)).unwrap().clone().into(), DEFAULT_REASONING, r, &[], Path::new("/c.sh"));
+        let config = fresh(&route("http://model.fragment.internal"));
         assert!(config.contains("  default: \"z-ai/glm-5.3-flash\"\n"), "{config}");
         assert!(config.contains("  default_headers:\n    x-fragment-agent: \"juniper--k3x9\"\n    x-fragment-tier: \"cheap\"\n"), "{config}");
-        let named = Route::new("http://model.fragment.internal", None);
-        let config = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &tier.into(), DEFAULT_REASONING, &named, &[], Path::new("/c.sh"));
-        assert!(config.contains("  default: \"cheap\"\n") && config.contains("    model: \"fallback\"\n"), "{config}");
+        let mut other = ids();
+        other.default = Some("medium".into());
+        let config = fresh(&Route::new("http://model.fragment.internal", Some(&other)));
+        assert!(config.contains(&format!("  default: {}\n", q(MEDIUM_ID))) && config.contains("    x-fragment-tier: \"medium\"\n"), "{config}");
     }
 
-    /// Each tier pins Deep independently of Fast, with a separate fallback
+    /// Each route pins Deep independently of Fast, with a separate fallback
     /// chain, patience and cap. BYO and cells without Deep retain inheritance.
     #[test]
-    fn delegation_uses_each_tiers_deep_route() {
+    fn delegation_uses_each_routes_deep() {
         let mut ids = serde_json::json!({
-            "cheap": CHEAP_ID, "medium": MEDIUM_ID, "fallback": FALLBACK_ID, "vision": FALLBACK_ID,
-            "routes": {
-                "cheap": {"fallback": "deepseek-v4-1-flash", "vision": CHEAP_ID, "reasoning": "high", "deep": {"id": "deepseek-v4-1-flash", "reasoning": "max", "fallback": CHEAP_ID}},
-                "medium": {"fallback": FALLBACK_ID, "vision": FALLBACK_ID, "reasoning": "high", "deep": {"id": "deepseek/deepseek-v4.1-flash", "reasoning": "max", "fallback": FALLBACK_ID}}
-            }
+            "default": "cheap",
+            "choices": [
+                {"name": "cheap", "id": CHEAP_ID, "fallback": "deepseek-v4-1-flash", "reasoning": "high", "deep": {"id": "deepseek-v4-1-flash", "reasoning": "max", "fallback": CHEAP_ID}},
+                {"name": "medium", "id": MEDIUM_ID, "fallback": FALLBACK_ID, "reasoning": "high", "deep": {"id": "deepseek/deepseek-v4.1-flash", "reasoning": "max", "fallback": FALLBACK_ID}}
+            ]
         });
-        let config = |ids: &serde_json::Value, main: MainModel| profile_config(&agent(), "Juniper", None, Home::Chat, &[], &main, Reasoning::Low, &Route::new("http://m", Some(&serde_json::from_value(ids.clone()).unwrap())), &[], Path::new("/c.sh"));
-        for (tier, deep, fallback) in [(Tier::Cheap, "deepseek-v4-1-flash", CHEAP_ID), (Tier::Medium, "deepseek/deepseek-v4.1-flash", FALLBACK_ID)] {
-            let p = config(&ids, tier.into());
+        let routed = |ids: &serde_json::Value| Route::new("http://m", Some(&serde_json::from_value(ids.clone()).unwrap()));
+        let config = |ids: &serde_json::Value, main: MainModel| profile_config(&agent(), "Juniper", None, Home::Chat, &[], &main, Reasoning::Low, &routed(ids), &[], Path::new("/c.sh"));
+        for (name, deep, fallback) in [("cheap", "deepseek-v4-1-flash", CHEAP_ID), ("medium", "deepseek/deepseek-v4.1-flash", FALLBACK_ID)] {
+            let p = config(&ids, picked_on(&routed(&ids), name));
             let delegation = p.split("\ndelegation:\n").nth(1).unwrap().split("\nskills:").next().unwrap();
             assert!(delegation.starts_with(&format!("  max_concurrent_children: 3\n  independent_completions: true\n  gateway_mode: \"background\"\n  model: {}\n  reasoning_effort: \"max\"\n  request_overrides:\n    max_tokens: 32768\n", q(deep))), "{p}");
             assert!(delegation.contains(&format!("      model: {}\n", q(fallback))), "{p}");
@@ -1596,24 +1734,25 @@ mod tests {
             assert!(p.contains("  reasoning_effort: \"high\"\n"), "the old Low pick cannot lower Fast: {p}");
         }
         for fallback in [serde_json::Value::Null, serde_json::json!("deepseek-v4-1-flash")] {
-            ids["routes"]["cheap"]["deep"]["fallback"] = fallback;
-            assert!(config(&ids, Tier::Cheap.into()).contains("  fallback_providers: []\n"), "no child inheritance or self-loop");
+            ids["choices"][0]["deep"]["fallback"] = fallback;
+            assert!(config(&ids, picked_on(&routed(&ids), "cheap")).contains("  fallback_providers: []\n"), "no child inheritance or self-loop");
         }
         let own = MainModel::Own { fast: OwnRoute { provider: "openrouter".into(), base: "https://openrouter.ai/api/v1".into(), id: "someone/model".into(), placeholder: "fck_key".into() }, deep: None };
         let p = config(&ids, own);
         assert!(p.contains("  reasoning_effort: \"low\"\n") && p.contains("delegation:\n  max_concurrent_children: 3\n  independent_completions: true\n  gateway_mode: \"background\"\n"));
         assert!(p.contains("  model: \"someone/model\"\n") && p.contains("  fallback_providers: []\n"), "BYO inherits its own Fast, never the platform's Deep: {p}");
-        let old = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Cheap.into(), Reasoning::Low, &route("http://m"), &[], Path::new("/c.sh"));
-        assert!(!old.contains("  request_overrides:"), "old cells retain parent inheritance: {old}");
+        let old = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &on("cheap"), Reasoning::Low, &route("http://m"), &[], Path::new("/c.sh"));
+        assert!(!old.contains("  request_overrides:"), "a route naming no Deep: its children inherit its Fast: {old}");
     }
 
     #[test]
     fn vision_capabilities_are_per_model_and_old_cells_keep_the_describer() {
         let mut ids = ids();
-        let mut cheap = fragment_bridge::api::TierRoute { label: None, private: false, fallback: FALLBACK_ID.into(), vision: FALLBACK_ID.into(), reasoning: None, deep: None };
-        cheap.deep = Some(fragment_bridge::api::RouteMode { id: "text-only".into(), reasoning: Some(Reasoning::Max), fallback: Some(FALLBACK_ID.into()) });
-        ids.routes = Some(Box::new(fragment_bridge::api::TierRoutes { cheap: cheap.clone(), medium: cheap }));
-        let write = |ids: &ModelIds| provider_config(&Tier::Cheap.into(), &Route::new("http://m", Some(ids)));
+        ids.choices[0].deep = Some(fragment_bridge::api::RouteMode { id: "text-only".into(), reasoning: Some(Reasoning::Max), fallback: Some(FALLBACK_ID.into()) });
+        let write = |ids: &ModelIds| {
+            let r = Route::new("http://m", Some(ids));
+            provider_config(&picked_on(&r, "cheap"), &r)
+        };
         let old = write(&ids);
         assert!(!old.contains("supports_vision") && !old.contains("catalog_provider"));
         ids.images = Some(vec![CHEAP_ID.into(), FALLBACK_ID.into()]);
@@ -1639,14 +1778,14 @@ mod tests {
     fn a_tiers_prompt_is_the_tiers_whatever_its_models_family() {
         let creds = Path::new("/c.sh");
         let off = format!("\nagent:\n  system_prompt: {}\n  tool_use_enforcement: false\n  execution_guidance: false\n", q(&told("Juniper", None, "juniper--k3x9", Home::Chat, &[])));
-        for tier in [Tier::Cheap, Tier::Medium, Tier::High] {
-            let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &tier.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &[], creds);
-            assert!(p.contains(&off), "the {} tier's guidance is its tier's, beside its name: {p}", tier.name());
+        for name in ["cheap", "medium"] {
+            let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &on(name), DEFAULT_REASONING, &route("http://model.fragment.internal"), &[], creds);
+            assert!(p.contains(&off), "the {name} route's guidance is its route's, beside its name: {p}");
             assert_eq!(p.matches("\nagent:\n").count(), 1, "one `agent` mapping: {p}");
         }
         let mut own = agent();
         own.credentials.push(fragment_bridge::runtime::Credential { model_base: Some("https://openrouter.ai/api/v1".into()), ..credential("openrouter", &[], "fcx_openrouter_a1") });
-        let (own_main, _) = MainModel::of(&own, Tier::Cheap, Some(&OwnModel { provider: "openrouter".into(), id: "z-ai/glm-5.3".into() }));
+        let (own_main, _) = MainModel::of(&own, &choice("cheap", CHEAP_ID), Some(&OwnModel { provider: "openrouter".into(), id: "z-ai/glm-5.3".into() }));
         let p = profile_config(&own, "Juniper", None, Home::Chat, &[], &own_main, DEFAULT_REASONING, &route("http://model.fragment.internal"), &[], creds);
         assert!(matches!(own_main, MainModel::Own { .. }) && p.contains("  default: \"z-ai/glm-5.3\"\n"), "{p}");
         assert!(p.contains(&format!("\nagent:\n  system_prompt: {}\n", q(&told("Juniper", None, "juniper--k3x9", Home::Chat, &[])))) && p.matches("\nagent:\n").count() == 1, "its name alone in its `agent` mapping: {p}");
@@ -1655,18 +1794,18 @@ mod tests {
         assert!(!m.contains("tool_use_enforcement") && !m.contains("execution_guidance"), "a profile's own, never the overlay's: {m}");
     }
 
-    /// An `agent.json` the platform answered for is a tier (none there is
-    /// the cheap tier); one it did not answer for is none, never the
-    /// default tier in its place.
+    /// An `agent.json` the platform answered for is a pick (none there
+    /// picks none: the default route); one it did not answer for is no
+    /// answer, never the default route in its place.
     #[test]
-    fn a_tier_unread_is_no_tier() {
+    fn a_pick_unread_is_no_pick() {
         use fragment_bridge::api::ApiError;
         let refused = |status| Err(ApiError::Refused { status, error: String::new(), message: String::new() });
-        assert_eq!(Tier::read(&Ok(bytes::Bytes::from_static(br#"{"tier":"cheap"}"#)), false), Some(Tier::Cheap));
-        assert_eq!(Tier::read(&refused(404), false), Some(Tier::Cheap), "no agent.json");
-        assert_eq!(Tier::read(&refused(403), false), Some(Tier::Cheap));
+        assert_eq!(Picked::read(&Ok(bytes::Bytes::from_static(br#"{"tier":"glm_private"}"#))), Some(Picked(Some("glm_private".into()))));
+        assert_eq!(Picked::read(&refused(404)), Some(Picked(None)), "no agent.json");
+        assert_eq!(Picked::read(&refused(403)), Some(Picked(None)));
         for unread in [refused(500), refused(502), Err(ApiError::Transport("no answer in 15000 ms".into())), Err(ApiError::TooLarge)] {
-            assert_eq!(Tier::read(&unread, false), None, "{unread:?}");
+            assert_eq!(Picked::read(&unread), None, "{unread:?}");
         }
     }
 
@@ -1687,7 +1826,7 @@ mod tests {
         assert!(said.contains("An answer that comes back is not a new question") && said.contains("don't ask it back"), "{said}");
         assert!(!told("Juniper", None, "juniper--k3x9", Home::Chat, &team[..1]).contains("teammates"), "alone, no teammates");
         assert!(!told_team(&[mate("${X}", "x--k3x9", "${Y}")]).contains("${"), "no `${{` Hermes would expand");
-        let c = profile_config(&agent(), "Juniper", None, Home::Chat, &team, &Tier::Cheap.into(), DEFAULT_REASONING, &route("http://m"), &[], Path::new("/c.sh"));
+        let c = profile_config(&agent(), "Juniper", None, Home::Chat, &team, &on("cheap"), DEFAULT_REASONING, &route("http://m"), &[], Path::new("/c.sh"));
         assert!(c.contains(&format!("\nagent:\n  system_prompt: {}\n", q(&said))), "in its ephemeral system prompt, read at every turn: {c}");
     }
 
@@ -1732,61 +1871,53 @@ mod tests {
         assert!(short.contains("\nbrowser:\n  inactivity_timeout: 86400\n"), "its browser left to the desktop's idle stop");
         const _: () = assert!(BROWSER_IDLE_S >= 100 * crate::desktop::IDLE_STOP_MS / 1000, "Hermes' janitor never beats the desktop's idle stop");
         let creds = Path::new("/data/hermes/profiles/juniper--k3x9/credentials.sh");
-        let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://model.fragment.internal/"), &[], creds);
+        let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &on("medium"), DEFAULT_REASONING, &route("http://model.fragment.internal/"), &[], creds);
         assert!(p.contains("base_url: \"http://model.fragment.internal/v1\""), "{p}");
-        assert!(p.contains("default: \"@cf/zai-org/glm-5.3\"") && p.contains("    x-fragment-tier: \"medium\"\n"), "its tier's model by its id, its tier said: {p}");
+        assert!(p.contains("default: \"@cf/zai-org/glm-5.3\"") && p.contains("    x-fragment-tier: \"medium\"\n"), "its route's model by its id, its route said: {p}");
         assert!(p.contains("x-fragment-agent: \"juniper--k3x9\""), "every model call names its agent");
-        let h = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::High.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &[], creds);
-        assert!(h.contains("provider: \"anthropic\"") && h.contains("/anthropic\"") && h.contains("default: \"high\""), "{h}");
-        // its eyes: the route's vision model, OpenAI's shape, whatever its tier
+        let c = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &on("cheap"), DEFAULT_REASONING, &route("http://model.fragment.internal"), &[], creds);
+        // its eyes: the route's vision model, OpenAI's shape, whatever its route
         let vision = "  vision:\n    provider: \"custom\"\n    base_url: \"http://model.fragment.internal/v1\"\n    model: \"vision\"\n    api_key: \"fragment-model\"\n";
-        for (tier, config) in [("medium", &p), ("high", &h), ("cheap", &profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Cheap.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &[], creds))] {
-            assert!(config.contains(vision), "the {tier} tier's screenshots go to the route's vision model: {config}");
-            assert!(config.contains("plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask]\nauxiliary:\n  background_review: { enabled: true }\n"), "the {tier} tier reviews memory, forks external skills, waits for deployment preflight, holds delegated work and asks its teammates: {config}");
+        // its ears: the route's whisper, its key naming the agent, no language forced
+        let ears = "stt:\n  provider: \"openai\"\n  language: \"\"\n  openai:\n    base_url: \"http://model.fragment.internal/v1\"\n    api_key: \"agent:juniper--k3x9\"\n    model: \"whisper\"\n";
+        for (name, config) in [("medium", &p), ("cheap", &c)] {
+            assert!(config.contains(vision), "the {name} route's screenshots go to the route's vision model: {config}");
+            assert!(config.contains(ears), "the {name} route's voice memos go to the route's whisper: {config}");
+            assert!(config.contains("plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask]\nauxiliary:\n  background_review: { enabled: true }\n"), "the {name} route reviews memory, forks external skills, waits for deployment preflight, holds delegated work and asks its teammates: {config}");
             assert!(!config.contains("curator:"), "the separate periodic curator keeps Hermes' defaults: {config}");
         }
         assert!(!m.contains("auxiliary:"), "each profile's own, beside the headers that name its agent: {m}");
-        let ears = "stt:\n  provider: \"openai\"\n  language: \"\"\n  openai:\n    base_url: \"http://model.fragment.internal/v1\"\n    api_key: \"agent:juniper--k3x9\"\n    model: \"whisper\"\n";
-        for (tier, config) in [("medium", &p), ("high", &h)] {
-            assert!(config.contains(ears), "the {tier} tier's voice memos go to the route's whisper, its key naming the agent, no language forced: {config}");
-        }
         assert!(!m.contains("api_key") && !m.contains("openai"), "the overlay names no agent, so a call outside a profile names none either: {m}");
-        // a text tier's stall: Hermes' own stale detector, one retry, then the route's `fallback` as the agent
+        // a route's stall: Hermes' own stale detector, one retry, then the route's `fallback` as the agent
         let fallback = "fallback_providers:\n  - provider: \"custom\"\n    base_url: \"http://model.fragment.internal/v1\"\n    model: \"@cf/deepseek-ai/deepseek-v4.1-flash-1017\"\n    api_key: \"agent:juniper--k3x9\"\n";
-        let c = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Cheap.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &[], creds);
-        for (tier, id, config) in [("cheap", CHEAP_ID, &c), ("medium", MEDIUM_ID, &p)] {
-            assert!(config.contains(fallback), "the {tier} tier falls back to the route's fallback model, by its id: {config}");
+        for (name, id, config) in [("cheap", CHEAP_ID, &c), ("medium", MEDIUM_ID, &p)] {
+            assert!(config.contains(fallback), "the {name} route falls back to its fallback model, by its id: {config}");
             assert!(config.contains(&format!("providers:\n  custom:\n    models:\n      \"{id}\":\n        stale_timeout_seconds: 20\n")), "its own model's stale timeout alone: {config}");
             assert!(config.contains(&format!("\nagent:\n  system_prompt: {}\n  tool_use_enforcement: false\n  execution_guidance: false\n  api_max_retries: 1\n", q(&told("Juniper", None, "juniper--k3x9", Home::Chat, &[])))), "one retry, beside its name and its guidance: {config}");
             assert!(!config.contains("\"vision\":\n        stale_timeout_seconds"), "vision keeps Hermes' default: {config}");
         }
-        // each tier's stall falls back within its route (Paul, 2026-10-24), by its route's fallback's id
+        // each route's stall falls back within it (Paul, 2026-10-24), by its own fallback's id
         let mut routed = route("http://model.fragment.internal");
-        let tier_route = |fallback: &str| fragment_bridge::api::TierRoute { label: None, private: false, fallback: fallback.into(), vision: FALLBACK_ID.into(), reasoning: None, deep: None };
-        routed.ids.routes = Some(Box::new(fragment_bridge::api::TierRoutes { cheap: tier_route("deepseek-v4-1-flash"), medium: tier_route("@cf/example/standard-fallback") }));
-        for (tier, want) in [(Tier::Cheap, "deepseek-v4-1-flash"), (Tier::Medium, "@cf/example/standard-fallback")] {
-            let config = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &tier.into(), DEFAULT_REASONING, &routed, &[], creds);
+        routed.ids.choices[0].fallback = "deepseek-v4-1-flash".into();
+        routed.ids.choices[1].fallback = "@cf/example/standard-fallback".into();
+        for (name, want) in [("cheap", "deepseek-v4-1-flash"), ("medium", "@cf/example/standard-fallback")] {
+            let config = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &picked_on(&routed, name), DEFAULT_REASONING, &routed, &[], creds);
             let stall = format!("fallback_providers:\n  - provider: \"custom\"\n    base_url: \"http://model.fragment.internal/v1\"\n    model: \"{want}\"\n    api_key: \"agent:juniper--k3x9\"\n");
-            assert!(config.contains(&stall), "the {tier:?} tier's stall falls back to its route's fallback: {config}");
-            assert!(config.contains(vision), "its eyes are still the route's `vision`, its tier said: {config}");
+            assert!(config.contains(&stall), "the {name} route's stall falls back to its own fallback: {config}");
+            assert!(config.contains(vision), "its eyes are still the route's `vision`, its route said: {config}");
         }
-        assert_eq!((routed.fallback(Tier::High), route("http://x").fallback(Tier::Medium)), (Some(FALLBACK_ID), Some(FALLBACK_ID)), "none named: the deployment's");
-        // a fallback that is the tier's own model is none (#527): one id, one server, asked again
+        // a fallback that is the route's own model is none (#527): one id, one server, asked again
         let mut own = route("http://model.fragment.internal");
-        own.ids.routes = Some(Box::new(fragment_bridge::api::TierRoutes { cheap: tier_route(CHEAP_ID), medium: tier_route(FALLBACK_ID) }));
-        let (cheap, medium) = (profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Cheap.into(), DEFAULT_REASONING, &own, &[], creds), profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &own, &[], creds));
+        own.ids.choices[0].fallback = CHEAP_ID.into();
+        let (cheap, medium) = (profile_config(&agent(), "Juniper", None, Home::Chat, &[], &picked_on(&own, "cheap"), DEFAULT_REASONING, &own, &[], creds), profile_config(&agent(), "Juniper", None, Home::Chat, &[], &picked_on(&own, "medium"), DEFAULT_REASONING, &own, &[], creds));
         assert!(!cheap.contains("fallback_providers") && cheap.contains("stale_timeout_seconds: 20"), "no switch to its own model, its patience kept: {cheap}");
         assert!(medium.contains(&format!("model: {}\n    api_key", q(FALLBACK_ID))), "another model stays its switch: {medium}");
-        let mut unrouted = route("http://model.fragment.internal");
-        unrouted.ids.fallback = CHEAP_ID.into();
-        assert_eq!(unrouted.fallback(Tier::Cheap), None, "from a platform naming no routes too");
-        assert!(!h.contains("fallback_providers") && !h.contains("stale_timeout_seconds") && !h.contains("api_max_retries"), "the high tier has none: {h}");
         assert!(!m.contains("fallback_providers") && !m.contains("stale_timeout_seconds") && !m.contains("api_max_retries"), "a profile's own, never the overlay's: {m}");
         assert!(p.contains("skills:\n  external_dirs: [\"/data/hermes/managed-skills\", \"/var/lib/fragment-run/platform-skills\"]\n"), "the managed skills and the platform skill's view, after its own: {p}");
         assert!(p.contains("browser:\n  headed: true\n  executable_path: \"/opt/fragment/bin/chromium\"\n"), "Hermes' browser, headed, on the image's Chromium, in the profile's own config: {p}");
         let overlay_browser: Vec<&str> = m.lines().skip_while(|l| *l != "browser:").skip(1).take_while(|l| l.starts_with("  ")).collect();
         assert_eq!(overlay_browser, ["  inactivity_timeout: 86400"], "the overlay's browser setting is its idle bound alone; the rest is each profile's: {m}");
-        assert!(p.contains("terminal:\n  home_mode: \"profile\"\n  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\"]\n"), "its terminal acts as the agent, in its own home: {p}");
+        assert!(p.contains("terminal:\n  home_mode: \"profile\"\n  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\"]\n"), "its terminal acts as the agent, in its own home: {p}");
         assert!(p.contains("\n  cwd: \"/data/work/juniper--k3x9\"\n"), "its terminal works in its work directory: {p}");
         assert_eq!(work_dir("juniper--k3x9"), PathBuf::from("/data/work/juniper--k3x9"));
         assert!(
@@ -1816,7 +1947,7 @@ mod tests {
     #[test]
     fn every_agent_is_told_its_chat_files_are_on_its_computer() {
         let m = managed_config(&[], CARD_TIMEOUT_S);
-        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}"));
+        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}"));
         // its disk, read by itself, and the skill that makes room on it
         assert!(DISK.contains("du -sh /data") && DISK.contains("du -sh --apparent-size /data") && DISK.contains("disk-space-finite") && !DISK.contains(['`', '\n', '$']) && DISK.len() < 450, "{DISK}");
         assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "its files beside how to ask, in the relay's hint: {m}");
@@ -1892,6 +2023,48 @@ mod tests {
         assert!(!SIMPLEX.contains(['`', '\n', '$', '"', '|']) && SIMPLEX.len() < 160, "one short plain line: {SIMPLEX}");
     }
 
+    /// Goal (Austin, 2026-12-02, FIN-988: asked to connect GitHub on preview,
+    /// his agent loaded the bundled `github` skill rather than `fragment` and
+    /// asked him to paste a token in chat, then pointed him to Hermes
+    /// Desktop's settings): every agent is told, on every turn in our chats,
+    /// never to ask for a secret in chat, as a file, or in a desktop app, and
+    /// to run `fragment vault ask` instead; and the `fragment` skill's first
+    /// page says the same. Method: the overlay's relay hint after `DISK`, its
+    /// words, and the page's Connections section.
+    #[test]
+    fn every_agent_is_told_to_ask_for_secrets_through_the_vault() {
+        let m = managed_config(&[], CARD_TIMEOUT_S);
+        assert!(relay_hint().ends_with(&format!("{DISK}\n\n{SECRETS}")), "after disk: {}", relay_hint());
+        assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "in the relay's hint: {m}");
+        for said in [
+            "Never ask your owner to paste a secret, token or API key in chat",
+            "attach it as a file",
+            "save it in a desktop app",
+            "fragment vault ask <name> --why \"<one line>\" --to <host>",
+            "masked card",
+            "placeholder, never the value",
+            "--no-wait",
+            "/vault/ask/<id>",
+            "fragment vault wait <id>",
+            // FIN-1057: every host its API uses, the same name for another
+            // host, and the link never where the card already shows
+            "one --to per host its API uses",
+            "api.github.com",
+            "ask again by the same name: they tap Allow, no second paste",
+            "only over Telegram or SimpleX",
+            "never in Finite's own chat, where the card already shows",
+        ] {
+            assert!(SECRETS.contains(said), "{said}: {SECRETS}");
+        }
+        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 600, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
+        let page = include_str!("computer.md");
+        let section = page.split("\n## ").find(|s| s.starts_with("Connections\n")).expect("computer.md has Connections");
+        let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>", "per host its API uses", "Only over Telegram/SimpleX (not Finite's chat)"] {
+            assert!(section.contains(said), "computer.md, \"Connections\", says {said}: {section}");
+        }
+    }
+
     /// Goal (Paul, 2026-10-26: "it has to be clear obvious and reliable where
     /// notifications will go"): every agent is told, beside its name at every
     /// turn, where its owner's home is (its chat by its label, or their
@@ -1901,7 +2074,7 @@ mod tests {
     #[test]
     fn its_config_tells_the_agent_where_its_owner_is_reached() {
         let creds = Path::new("/c.sh");
-        let config = |home: Home| profile_config(&agent(), "Juniper", None, home, &[], &Tier::Cheap.into(), DEFAULT_REASONING, &route("http://m"), &[], creds);
+        let config = |home: Home| profile_config(&agent(), "Juniper", None, home, &[], &on("cheap"), DEFAULT_REASONING, &route("http://m"), &[], creds);
         assert_eq!(told_home("juniper--k3x9", Home::Chat), "Your owner's home is your chat juniper-chat: a routine you schedule without --chat (a reminder, a check to report on) runs there.");
         assert_eq!(told_home("juniper--k3x9", Home::Simplex), "Your owner's home is their SimpleX, your chat juniper-simplex, which reaches their phone: a routine you schedule without --chat (a reminder, a check to report on) runs there.");
         for home in [Home::Chat, Home::Simplex] {
@@ -1938,15 +2111,15 @@ mod tests {
         let creds = Path::new("/c.sh");
         let mut own = agent();
         own.credentials.push(fragment_bridge::runtime::Credential { model_base: Some("https://openrouter.ai/api/v1".into()), ..credential("openrouter", &[], "fcx_openrouter_a1") });
-        let (own_main, _) = MainModel::of(&own, Tier::Cheap, Some(&OwnModel { provider: "openrouter".into(), id: "anthropic/claude-sonnet-5.5".into() }));
+        let (own_main, _) = MainModel::of(&own, &choice("cheap", CHEAP_ID), Some(&OwnModel { provider: "openrouter".into(), id: "anthropic/claude-sonnet-5.5".into() }));
         assert!(matches!(own_main, MainModel::Own { .. }));
-        for (main, a) in [(Tier::Cheap.into(), agent()), (Tier::Medium.into(), agent()), (Tier::High.into(), agent()), (own_main, own)] {
+        for (main, a) in [(on("cheap"), agent()), (on("medium"), agent()), (own_main, own)] {
             let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &main, DEFAULT_REASONING, &route("http://model.fragment.internal"), &[], creds);
             for overlaid in ["command_allowlist", "approvals:", "security:", "platform_hints:", "clarify_timeout"] {
                 assert!(!p.contains(overlaid), "the overlay's alone, never the {} profile's: {p}", main.name());
             }
-            let falls_back = matches!(main, MainModel::Tier(Tier::Cheap | Tier::Medium));
-            assert_eq!(p.contains("\nfallback_providers:\n"), falls_back, "only a text tier falls back to the route's fallback (an owner's own model is theirs): {p}");
+            let falls_back = matches!(main, MainModel::Route(_));
+            assert_eq!(p.contains("\nfallback_providers:\n"), falls_back, "only a route falls back to its fallback (an owner's own model is theirs): {p}");
         }
         assert!(!default_config("http://model.fragment.internal").contains("approvals"), "the gateway's own profile runs no turns");
     }
@@ -2003,6 +2176,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Goal (a teammate's computer, 2026-12-08: 33 headless Chromium
+    /// profiles left in Hermes' home, and every hold failed): a headless
+    /// call of distro Chromium, however started, gets its config and cache
+    /// homes in `/tmp`, where its throwaway profile and cache go; any other
+    /// call keeps its own. Run here by `sh`, sourced as Debian's launcher
+    /// sources it (a launcher of its shape), whose own check is below.
+    #[test]
+    fn a_headless_chromium_keeps_its_throwaway_profile_in_tmp() {
+        let dir = std::env::temp_dir().join(format!("hermes-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chromium.d")).unwrap();
+        std::fs::write(dir.join("chromium.d/fragment-headless"), chromium_hook()).unwrap();
+        let launcher = format!(
+            "#!/bin/sh\nfor file in {}/chromium.d/*; do\n  . $file\ndone\necho \"config=${{XDG_CONFIG_HOME-unset}} cache=${{XDG_CACHE_HOME-unset}} left=${{fragment_arg-unset}} args=$*\"\n",
+            dir.display()
+        );
+        std::fs::write(dir.join("chromium"), launcher).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("sh").arg(dir.join("chromium")).args(args).env_remove("XDG_CONFIG_HOME").env_remove("XDG_CACHE_HOME").env("HOME", "/data/hermes").output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap().trim().to_string();
+        let moved = format!("config=/tmp/fragment-chromium-{uid}/config cache=/tmp/fragment-chromium-{uid}/cache left=unset");
+        for headless in [&["--headless", "--dump-dom", "about:blank"][..], &["--no-sandbox", "--headless=new", "--print-to-pdf=/tmp/r.pdf", "file:///tmp/r.html"], &["--headless=old", "--headless"], &["-headless", "about:blank"], &["--headless", "--", "report.html"]] {
+            assert_eq!(run(headless), format!("{moved} args={}\n", headless.join(" ")), "{headless:?}");
+        }
+        for headed in [&["--user-data-dir=/p", "https://example.com"][..], &["https://example.com/--headless"], &["--headless-mode", "about:blank"], &["report.html", "--", "--headless"], &[]] {
+            assert_eq!(run(headed), format!("config=unset cache=unset left=unset args={}\n", headed.join(" ")), "{headed:?}");
+        }
+        // Debian's launcher's own lines (trixie's chromium 154 to 156), and one without them
+        let debian = "# Source additional settings\nfor file in /etc/chromium.d/*; do\n  test $file = /etc/chromium.d/README || expr $file : .*\\.dpkg > /dev/null || . $file\ndone\n";
+        assert!(launcher_sources_hooks(debian));
+        assert!(!launcher_sources_hooks("#!/bin/sh\nexec /usr/lib/chromium/chromium \"$@\"\n"));
+        assert_eq!(Path::new(CHROMIUM_HOOK).parent(), Some(Path::new("/etc/chromium.d")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Hermes' container guesses, pinned: each named once, as Hermes reads
     /// it. The home mode is also each profile's config's (Hermes reads a
     /// served profile's from it alone), the same value, and nothing else the
@@ -2017,7 +2227,7 @@ mod tests {
         assert_eq!(pins.get("HERMES_SKIP_CHMOD"), Some(&"1"));
         assert!(PROFILE_DIRS.contains(&"home"), "every profile has its home: {PROFILE_DIRS:?}");
         let creds = Path::new("/data/hermes/profiles/juniper--k3x9/credentials.sh");
-        let profile = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://m"), &[], creds);
+        let profile = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &on("medium"), DEFAULT_REASONING, &route("http://m"), &[], creds);
         let homed: Vec<&str> = profile.lines().filter(|l| l.trim_start().starts_with("home_mode:")).collect();
         assert_eq!(homed, [format!("  home_mode: {}", q(HOME_MODE))], "every profile's terminal, its own home, as the environment says: {profile}");
         let written = [managed_config(&["platforms/discord".into()], CARD_TIMEOUT_S), default_config("http://m"), profile.replace("  home_mode: \"profile\"\n", ""), gateway_env("127.0.0.1:1", "c", &"s".repeat(32))];
@@ -2092,6 +2302,12 @@ mod tests {
             placeholder: placeholder.into(),
             hosts: vec!["api.perplexity.ai".into()],
             model_base: None,
+            account_id: None,
+            account: None,
+            nickname: None,
+            default: false,
+            access: None,
+            granted: vec![],
         }
     }
 
@@ -2108,7 +2324,7 @@ mod tests {
             ("perplexity", "PERPLEXITY_API_KEY", "web:\n  search_backend: \"perplexity\"\n"),
         ] {
             let mut a = agent();
-            let write = |a: &Agent| profile_config(a, "Juniper", None, Home::Chat, &[], &Tier::Cheap.into(), DEFAULT_REASONING, &route("http://m"), &[env.into()], Path::new("/c.sh"));
+            let write = |a: &Agent| profile_config(a, "Juniper", None, Home::Chat, &[], &on("cheap"), DEFAULT_REASONING, &route("http://m"), &[env.into()], Path::new("/c.sh"));
             let absent = write(&a);
             assert!(!absent.contains(selection), "catalog alone never selects {provider}");
             a.credentials.push(credential(provider, &[env], &format!("fck_{provider}_{}", "a".repeat(32))));
@@ -2122,7 +2338,7 @@ mod tests {
         for (provider, env) in [("perplexity", "PERPLEXITY_API_KEY"), ("firecrawl", "FIRECRAWL_API_KEY"), ("xai", "XAI_API_KEY")] {
             a.credentials.push(credential(provider, &[env], &format!("fck_{provider}_{}", "a".repeat(32))));
         }
-        let config = profile_config(&a, "Juniper", None, Home::Chat, &[], &Tier::Cheap.into(), DEFAULT_REASONING, &route("http://m"), &[], Path::new("/c.sh"));
+        let config = profile_config(&a, "Juniper", None, Home::Chat, &[], &on("cheap"), DEFAULT_REASONING, &route("http://m"), &[], Path::new("/c.sh"));
         assert!(config.contains("  search_backend: \"firecrawl\"\n"), "Firecrawl wins over Perplexity");
         assert!(!config.contains("\"xai\""), "X search is a separate native tool, never a web backend");
         assert!(profile_env(&a).contains("XAI_API_KEY=fck_xai_"));
@@ -2145,19 +2361,19 @@ mod tests {
             assert_eq!(OwnModel::of(bad), None, "{}", String::from_utf8_lossy(bad));
         }
         let mut a = agent();
-        let (main, why) = MainModel::of(&a, Tier::Cheap, Some(&own));
-        assert_eq!(main, MainModel::Tier(Tier::Cheap));
+        let (main, why) = MainModel::of(&a, &choice("cheap", CHEAP_ID), Some(&own));
+        assert_eq!(main, on("cheap"));
         assert!(why.unwrap().contains("not connected openrouter"));
         let mut c = credential("openrouter", &["OPENROUTER_API_KEY"], &format!("fck_openrouter_{tag}"));
         a.credentials = vec![c.clone()];
-        let (main, why) = MainModel::of(&a, Tier::Cheap, Some(&own));
-        assert!(main == MainModel::Tier(Tier::Cheap) && why.unwrap().contains("serves no models"), "a provider with no model base");
+        let (main, why) = MainModel::of(&a, &choice("cheap", CHEAP_ID), Some(&own));
+        assert!(main == on("cheap") && why.unwrap().contains("serves no models"), "a provider with no model base");
         c.model_base = Some("https://openrouter.ai/api/v1/".into());
         a.credentials = vec![c];
-        let (main, why) = MainModel::of(&a, Tier::Medium, Some(&own));
+        let (main, why) = MainModel::of(&a, &choice("medium", MEDIUM_ID), Some(&own));
         assert_eq!(why, None);
         assert_eq!(main.name(), "openrouter:anthropic/claude-sonnet-5.5");
-        assert_eq!(MainModel::of(&a, Tier::Medium, None), (MainModel::Tier(Tier::Medium), None), "none named: its tier");
+        assert_eq!(MainModel::of(&a, &choice("medium", MEDIUM_ID), None), (on("medium"), None), "none named: its route");
         let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &main, DEFAULT_REASONING, &route("http://model.fragment.internal"), &["OPENROUTER_API_KEY".into()], Path::new("/c.sh"));
         let want = format!("model:\n  provider: \"custom\"\n  base_url: \"https://openrouter.ai/api/v1\"\n  default: \"anthropic/claude-sonnet-5.5\"\n  api_key: \"fck_openrouter_{tag}\"\n  default_headers:\n    x-fragment-agent: \"juniper--k3x9\"\n");
         assert!(p.contains(&want), "{p}");
@@ -2178,7 +2394,7 @@ mod tests {
         deep.model_base = Some("https://models.example/v1".into());
         a.credentials = vec![fast, deep];
         let write = |a: &Agent, json: &[u8]| {
-            let (main, why) = MainModel::of(a, Tier::Cheap, OwnModel::of(json).as_ref());
+            let (main, why) = MainModel::of(a, &choice("cheap", CHEAP_ID), OwnModel::of(json).as_ref());
             assert_eq!(why, None);
             let (main, unused) = main.with_deep(a, OwnModel::deep_of(json));
             (profile_config(a, "Juniper", None, Home::Chat, &[], &main, Reasoning::of(Some(json)), &route("http://m"), &[], Path::new("/c.sh")), unused)
@@ -2202,10 +2418,10 @@ mod tests {
         let legacy = br#"{"model":{"provider":"openrouter","id":"fast"},"reasoning":"low"}"#;
         assert_eq!(write(&a, legacy), (revoked, None), "old BYO inherits Fast, including Low");
         a.credentials.clear();
-        let (main, why) = MainModel::of(&a, Tier::Cheap, OwnModel::of(json).as_ref());
-        assert_eq!(main, MainModel::Tier(Tier::Cheap));
+        let (main, why) = MainModel::of(&a, &choice("cheap", CHEAP_ID), OwnModel::of(json).as_ref());
+        assert_eq!(main, on("cheap"));
         assert!(why.is_some());
-        assert_eq!(main.with_deep(&a, OwnModel::deep_of(json)), (MainModel::Tier(Tier::Cheap), None));
+        assert_eq!(main.with_deep(&a, OwnModel::deep_of(json)), (on("cheap"), None));
     }
 
     #[test]
@@ -2230,13 +2446,32 @@ mod tests {
             credential("perplexity", &["PERPLEXITY_API_KEY"], &format!("fck_perplexity_{tag}")),
             credential("google", &["GOOGLE_OAUTH_ACCESS_TOKEN"], &format!("fcx_google_{tag}")),
         ];
-        let e = profile_env(&a);
-        assert!(e.contains(&format!("\nPERPLEXITY_API_KEY=fck_perplexity_{tag}\n")) && e.contains(&format!("\nGOOGLE_OAUTH_ACCESS_TOKEN=fcx_google_{tag}\n")), "{e}");
-        let s = credentials_sh(&a);
-        assert!(s.contains(&format!("\nexport PERPLEXITY_API_KEY='fck_perplexity_{tag}'\n")), "{s}");
+        let e = profile_env_at(
+            &a,
+            Some(Path::new("/data/hermes/profiles/juniper--k3x9/connections.json")),
+            Some(Path::new("/var/lib/fragment-run/ready.json")),
+        );
+        assert!(
+            e.contains("\nFRAGMENT_CONNECTIONS_FILE=/data/hermes/profiles/juniper--k3x9/connections.json\n")
+                && e.contains("\nFRAGMENT_READY_FILE=/var/lib/fragment-run/ready.json\n")
+                && e.contains(&format!("\nPERPLEXITY_API_KEY=fck_perplexity_{tag}\n"))
+                && e.contains(&format!("\nGOOGLE_OAUTH_ACCESS_TOKEN=fcx_google_{tag}\n")),
+            "{e}"
+        );
+        let s = credentials_sh_at(
+            &a,
+            Some(Path::new("/data/hermes/profiles/juniper--k3x9/connections.json")),
+            Some(Path::new("/var/lib/fragment-run/ready.json")),
+        );
+        assert!(
+            s.contains("\nexport FRAGMENT_CONNECTIONS_FILE='/data/hermes/profiles/juniper--k3x9/connections.json'\n")
+                && s.contains("\nexport FRAGMENT_READY_FILE='/var/lib/fragment-run/ready.json'\n")
+                && s.contains(&format!("\nexport PERPLEXITY_API_KEY='fck_perplexity_{tag}'\n")),
+            "{s}"
+        );
         let env = ["GOOGLE_OAUTH_ACCESS_TOKEN".to_string(), "PERPLEXITY_API_KEY".to_string(), "XAI_API_KEY".to_string()];
-        let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &env, Path::new("/c.sh"));
-        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"GOOGLE_OAUTH_ACCESS_TOKEN\"]"), "{p}");
+        let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &on("medium"), DEFAULT_REASONING, &route("http://model.fragment.internal"), &env, Path::new("/c.sh"));
+        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\", \"GOOGLE_OAUTH_ACCESS_TOKEN\"]"), "{p}");
     }
 
     /// Every pinned provider name, plus dynamic internal secrets, is
@@ -2246,9 +2481,9 @@ mod tests {
         let mut env: Vec<String> = PROVIDER_ENV_BLOCKLIST.lines().map(str::to_string).collect();
         assert!(env.len() > 300, "the full pinned policy, not just today's offered providers");
         env.extend(["AUXILIARY_TEST_API_KEY", "AUXILIARY_TEST_BASE_URL", "GATEWAY_RELAY_TEST_TOKEN", "GATEWAY_RELAY_TEST_SECRET", "GATEWAY_RELAY_TEST_KEY", "GOOGLE_OAUTH_ACCESS_TOKEN", "X_API_BEARER_TOKEN"].map(str::to_string));
-        let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://model.fragment.internal"), &env, Path::new("/c.sh"));
+        let p = profile_config(&agent(), "Juniper", None, Home::Chat, &[], &on("medium"), DEFAULT_REASONING, &route("http://model.fragment.internal"), &env, Path::new("/c.sh"));
         let passed = p.lines().find(|l| l.starts_with("  env_passthrough:")).unwrap();
-        assert_eq!(passed, "  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"GOOGLE_OAUTH_ACCESS_TOKEN\", \"X_API_BEARER_TOKEN\"]");
+        assert_eq!(passed, "  env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\", \"GOOGLE_OAUTH_ACCESS_TOKEN\", \"X_API_BEARER_TOKEN\"]");
     }
 
     /// Invalid: a credential the platform sent out of shape (a name an image
@@ -2265,8 +2500,8 @@ mod tests {
             credential("d", &["A_KEY"], &format!("fck_d_{tag}")),
         ];
         assert_eq!(credential_vars(&a), vec![("A_KEY".to_string(), format!("fck_a_{tag}"))]);
-        let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &Tier::Medium.into(), DEFAULT_REASONING, &route("http://m"), &["FRAGMENT_FOR".into(), "HERMES_HOME".into(), "A_KEY".into()], Path::new("/c.sh"));
-        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"A_KEY\"]"), "{p}");
+        let p = profile_config(&a, "Juniper", None, Home::Chat, &[], &on("medium"), DEFAULT_REASONING, &route("http://m"), &["FRAGMENT_FOR".into(), "HERMES_HOME".into(), "A_KEY".into()], Path::new("/c.sh"));
+        assert!(p.contains("env_passthrough: [\"FRAGMENT_AS_AGENT\", \"FRAGMENT_FOR\", \"FRAGMENT_CONNECTIONS_FILE\", \"FRAGMENT_READY_FILE\", \"A_KEY\"]"), "{p}");
         assert!(!credentials_sh(&a).contains("rm -rf"));
     }
 

@@ -199,13 +199,19 @@ pub fn create(s: &mut Suite, api: &Api) -> Result<()> {
         &r,
     );
     let repo = c["repo"].as_str().unwrap_or("").to_string();
-    s.ok("create returns the url-form repo identity", repo.len() == 36 && repo.matches('-').count() == 4, &r);
     // the one derivation of a repo's name (crates/core codestorage.rs):
     // `<name>--<12 hex of its life's key>`; a local node has no prefix
     let named = fragment_core::codestorage::repo_name("", &name, c["npub"].as_str().unwrap_or_default()).unwrap_or_default();
+    // the url form: the fake's is a UUID, the service's (and macrofiche's)
+    // the repo's name (macrofiche's contract, section 10)
+    let url_form = match s.store_levers() {
+        true => repo.len() == 36 && repo.matches('-').count() == 4,
+        false => repo == named,
+    };
+    s.ok("create returns the url-form repo identity", url_form, &r);
     s.ok(
         "the repo exists in code.storage as <name>--<its life's key's 12 hex>",
-        named.starts_with(&format!("{name}--")) && s.fake.repo_url(&named).as_deref() == Some(repo.as_str()),
+        named.starts_with(&format!("{name}--")) && s.repo_url(&named).as_deref() == Some(repo.as_str()),
         format!("{repo} ({named})"),
     );
     s.ok("create returns the fragment's own origin", c["canonical"] == api.site_url(&name, ""), &r);
@@ -286,7 +292,7 @@ pub fn create(s: &mut Suite, api: &Api) -> Result<()> {
     let theirs = fragment_core::codestorage::repo_name("", &reused, remade.body["npub"].as_str().unwrap_or_default()).unwrap_or_default();
     s.ok(
         "a name deleted and made again by someone else: a fresh repo, named for its new life",
-        deleted.status == 200 && remade.status == 200 && remade.body["repo"] != first["repo"] && s.fake.repo_url(&theirs).as_deref() == remade.body["repo"].as_str(),
+        deleted.status == 200 && remade.status == 200 && remade.body["repo"] != first["repo"] && s.repo_url(&theirs).as_deref() == remade.body["repo"].as_str(),
         format!("{deleted} {remade} (the earlier maker's repo {})", first["repo"]),
     );
 
@@ -328,7 +334,7 @@ pub fn create(s: &mut Suite, api: &Api) -> Result<()> {
     // its repo goes too, by its alarm, with the rest of its cleanup (Paul,
     // 2026-11-18: a delete is when the files are really gone)
     let (cleaned, last) = s.ended_cleaned(api, &name);
-    s.ok("its repo is deleted at code.storage by its alarm, with the rest of its cleanup", cleaned && s.fake.repo_deleted(&repo), format!("{last} ({repo})"));
+    s.ok("its repo is deleted at code.storage by its alarm, with the rest of its cleanup", cleaned && s.repo_deleted(&repo), format!("{last} ({repo})"));
     // made again once that is done: a fresh, empty repo, never the deleted one
     let r = api.create(&owner, &name)?;
     let second = r.body.clone();
@@ -338,27 +344,33 @@ pub fn create(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("a deleted name can be created again", r.status == 200 && r.body["owner"] == api.identity(&owner)?.as_str(), &r);
     s.ok(
         "made again once its repo is deleted, it has a fresh, empty repo, named for its new life",
-        !second_repo.is_empty() && second_repo != repo && s.fake.repo_url(&named).as_deref() == Some(second_repo.as_str()) && s.fake.paths(&second_repo, "main").is_empty() && files.body["files"] == json!([]),
+        !second_repo.is_empty() && second_repo != repo && s.repo_url(&named).as_deref() == Some(second_repo.as_str()) && s.paths(&second_repo, "main").is_empty() && files.body["files"] == json!([]),
         format!("{r} {files}"),
     );
     s.owned(&second, &owner);
     s.commit(&second, &[("notes.md", Some(b"the second life\n"))]);
+    // both hold a repo delete by the fake's refusal
+    if !s.store_levers() {
+        s.skip_lever("made again while its ended life's repo delete is held: a fresh repo of its own, and the held delete takes the old one alone", "refused repo deletes");
+        s.skip_lever("a delete queues a repo named by its owner as it does one named by its life's key, and its cleanup deletes both", "refused repo deletes");
+        return Ok(());
+    }
     // whatever each checks, code.storage takes repo deletes again after
     let held = made_again_while_its_repo_delete_waits(s, api, &owner, &name, &second_repo);
     s.fake.refuse_repo_deletes(false);
     held?;
-    let kept = a_delete_leaves_an_owner_named_repo(s, api, &owner);
+    let taken = a_delete_takes_an_owner_named_repo(s, api, &owner);
     s.fake.refuse_repo_deletes(false);
-    kept
+    taken
 }
 
 /// A fragment made before repos were named by the life's key has a repo
 /// named by its owner (here the older `<name>` the `repo` lever sets). Its
-/// delete never queues that repo (FIN-538: a release rolled back to would
-/// find it again by name while its delete was still to come); a per-life
-/// repo's delete is queued. Both deleted while code.storage refuses repo
+/// delete queues that repo as a per-life repo's delete queues its own: no
+/// release that names repos so can be rolled back to, so none makes that
+/// name again (FIN-538). Both deleted while code.storage refuses repo
 /// deletes, so what each queued is read before anything is deleted.
-fn a_delete_leaves_an_owner_named_repo(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
+fn a_delete_takes_an_owner_named_repo(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
     let queued = |name: &str| -> Result<(u64, bool)> {
         let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "ended" })))?;
         let lives = r.body["ended"].as_array().cloned().unwrap_or_default();
@@ -372,20 +384,21 @@ fn a_delete_leaves_an_owner_named_repo(s: &mut Suite, api: &Api, owner: &Keys) -
     let set = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": older, "op": "repo", "repo": older })))?;
     s.fake.refuse_repo_deletes(true);
     let gone = [api.signed(owner, "DELETE", &format!("/api/f/{older}"), None)?, api.signed(owner, "DELETE", &format!("/api/f/{newer}"), None)?];
-    let held = s.eventually(Duration::from_secs(30), || queued(&newer).is_ok_and(|q| q == (1, true)));
-    let (older_queued, _) = queued(&older)?;
+    let held = s.eventually(Duration::from_secs(30), || [&older, &newer].iter().all(|name| queued(name).is_ok_and(|q| q == (1, true))));
     s.ok(
-        "deleted, a fragment whose repo is named by its owner (made before repos were named by its life's key) queues no repo delete; one whose repo is named by its life's key queues its repo",
-        set.status == 200 && gone.iter().all(|r| r.status == 200) && older_queued == 0 && held,
-        json!({ "lever": set.body, "olderQueued": older_queued, "newerHeld": held }),
+        "deleted, a fragment whose repo is named by its owner (made before repos were named by its life's key) queues its repo delete, as one whose repo is named by its life's key does",
+        set.status == 200 && gone.iter().all(|r| r.status == 200) && held,
+        json!({ "lever": set.body, "older": queued(&older)?, "newer": queued(&newer)? }),
     );
     s.fake.refuse_repo_deletes(false);
-    api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": newer, "op": "ended-due" })))?;
+    for name in [&older, &newer] {
+        api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "ended-due" })))?;
+    }
     let (older_clean, older_last) = s.ended_cleaned(api, &older);
     let (newer_clean, newer_last) = s.ended_cleaned(api, &newer);
     s.ok(
-        "their cleanups done, the per-life repo is deleted and the owner-named one stays, files and all",
-        older_clean && newer_clean && s.fake.repo_deleted(&newer_repo) && !s.fake.repo_deleted(&older) && s.fake.file_at(&older, "main", "notes.md").as_deref() == Some(&b"an older life's\n"[..]),
+        "their cleanups done, both repos are deleted: the owner-named one and the per-life one",
+        older_clean && newer_clean && s.fake.repo_deleted(&newer_repo) && s.fake.repo_deleted(&older),
         format!("{older_last} / {newer_last}"),
     );
     Ok(())

@@ -14,6 +14,15 @@ pub const STARTS_FAILED_MAX: u32 = 3;
 /// something wants it (2026-11-03: one storage error left a computer
 /// refusing every wake for four days).
 pub const WONT_WAKE_RETRY_MS: i64 = 30 * 60_000;
+/// A Durable Object's alarm runs at most this long (Cloudflare's limits:
+/// "Alarm handler invocations have a maximum wall time of 15 minutes"),
+/// and a save's steps run inside the alarm whose events asked for them
+/// (the cell's `drive_events`): an idle sleep's hold, save and stop, an
+/// awake save's hold, save and unhold, all in one. Each of a computer's
+/// drives is bounded to fit it (cell/src/computer.rs); a request may run
+/// several, one start after another (`STARTS_OWED_MAX`), and a self-hosted
+/// box's runtime gives each handler room for them (crates/box).
+pub const ALARM_WALL_MS: i64 = 15 * 60_000;
 /// A start that has not reported ready by then has failed: a new image's
 /// first pull at a location takes 24–40 s (spike S3b), and a start from a
 /// save restores it whole first, 5.7 GB in 147 s on the production fleet
@@ -33,9 +42,32 @@ pub const SLEEP_DEADLINE_MS: i64 = 6 * 60_000;
 pub const STOP_LOOK_MS: i64 = 60_000;
 /// Awake time is metered at least this often.
 pub const METER_EVERY_MS: i64 = 5 * 60_000;
+/// What a computer keeps in the platform's bucket (its saves, its disk) is
+/// counted this often, asleep or awake (`Stored`): daily, as a fragment's
+/// storage is.
+pub const STORED_EVERY_MS: i64 = 24 * 3_600_000;
+/// A count of what it keeps, its listing and its row's send (a task of its
+/// own, beside its alarm), ends within this, or is given up and tried again.
+pub const STORED_PASS_MS: i64 = 30_000;
+/// Its disk's listing gives up this long into a pass, leaving the pass the
+/// rest for its row's send: a disk not listed whole by then is not counted
+/// this time.
+pub const STORED_LIST_MS: i64 = 20_000;
+const _: () = assert!(STORED_LIST_MS < STORED_PASS_MS && STORED_PASS_MS < STORED_EVERY_MS, "a listing fits its pass, and a pass its day");
+/// Its disk's cleaner's pass (cell/src/cleaner.rs), asked at most every
+/// `STORED_EVERY_MS`, after its count's attempt however that ended, is
+/// waited on this long, apart from the count's `STORED_PASS_MS`: a slow
+/// pass never holds up a count, nor a slow count a pass; one not answered
+/// by then is the next day's (what it deleted is gone; the rest is planned
+/// again).
+pub const STORED_CLEAN_MS: i64 = 60_000;
+/// Its disk's compaction (`computer::compact`), asked with its cleaner's
+/// pass, after it, is waited on this long: one not answered by then posts
+/// nothing (what it put is named by no head, and goes with a later pass).
+pub const STORED_COMPACT_MS: i64 = 60_000;
 /// A running computer is heard from at least every `METER_EVERY_MS` (its
 /// alarm), or each step of a save (`SAVE_DEADLINE_MS`), behind whose run
-/// that alarm can wait (the cell's `ALARM_WALL_MS`). An event that comes
+/// that alarm can wait (`ALARM_WALL_MS`). An event that comes
 /// when nothing was heard of it for longer than this was heard late: its
 /// alarms went unheard (a handler that failed before it asked for
 /// another, or the platform's delay), and nothing shows it ran meanwhile,
@@ -49,6 +81,11 @@ pub const AWAKE_ROW_MAX_MS: i64 = 60 * 60_000;
 /// The pause before a failed start is tried again, doubled for each
 /// failure before it.
 pub const RETRY_PAUSE_MS: i64 = 5_000;
+/// A takeover that failed (the cell's `take_over`: a new isolate's first
+/// look at a container) is tried again by an alarm within this: each try is
+/// one destroy, or one adopt, of a container, never a tight loop past a
+/// deadline already gone.
+pub const TAKE_OVER_RETRY_MS: i64 = 60_000;
 /// After the guest's last keepalive closes, a save is asked for this much
 /// later, unless one opens first: turns back to back save once.
 pub const SAVE_SETTLE_MS: i64 = 30_000;
@@ -65,10 +102,21 @@ pub const SAVE_EVERY_MS: i64 = 15 * 60_000;
 /// The pause before a failed save is tried again, doubled for each failure
 /// in a row before it, up to `SAVE_EVERY_MS`.
 pub const SAVE_RETRY_MS: i64 = 60_000;
+/// The pause before a failed or interrupted final save unmark
+/// (`/run/computer/saving` cleanup after an awake save ends) is retried on
+/// the alarm, so a transient exec/probe failure or isolate restart never
+/// leaves the guest's load watcher suppressed indefinitely (FIN-1134).
+pub const UNMARK_RETRY_MS: i64 = 10_000;
+const _: () = assert!(UNMARK_RETRY_MS > 0 && UNMARK_RETRY_MS < METER_EVERY_MS && UNMARK_RETRY_MS < IDLE_MS, "unmark retry fires well before meter or idle");
 /// How long a computer stays awake for a sleep whose save keeps failing,
 /// by default (`Rules`, the deployment's `computer_unsaved_max_ms`): thirty
 /// minutes, Paul's (2026-10-08; docs/computers.md, Lifecycle).
 pub const UNSAVED_MAX_MS_DEFAULT: i64 = 30 * 60_000;
+
+/// How long its owner lets Finite diagnose it once they switch it on
+/// (`PUT /api/computers/{id}/diagnose`): a day, Paul's (FIN-1108,
+/// 2026-12-05). It ends by itself; they may end it sooner.
+pub const DIAGNOSE_MS: i64 = 24 * 60 * 60_000;
 /// Awake saves that fail in a row before its owner is told (`notices`): one
 /// that fails is tried again a minute later, and a blip need not alarm
 /// anyone. A sleep's that fails is told at once: the bound runs from it.
@@ -81,6 +129,31 @@ pub const HOLD_WAIT_MS: i64 = 20_000;
 /// A hold (the touch, the wait, the answer) reports within this, or it is
 /// asked again.
 pub const HOLD_DEADLINE_MS: i64 = 90_000;
+/// A disk's sleep (docs/computers.md, "A disk") holds as long as this, at
+/// most, for its disk to ship what it holds before its stop (fpac's
+/// unshipped writes, read from `fpac status`): a wake meanwhile cancels the
+/// sleep, as during any hold. One that does not drain keeps it awake and
+/// tries again, as a failed save's sleep does; once drained, the stop, whose
+/// final flush sends what was written since (`fpac::flush_kept`).
+pub const DISK_DRAIN_MS: i64 = 45_000;
+/// A disk's stop waits this long, at most, for its guest to exit after
+/// SIGTERM: its final flush ships what is left, up to FPAC's 4 GiB
+/// unshipped budget, about 85 s at the 50 MB/s a Cloudflare container
+/// ships (Paul, 2026-11-20: after a burst a sleep may take as long as
+/// shipping that takes). One still flushing past it (R2 unreachable: FPAC
+/// tries again) keeps its container, its stop looked at again, within the
+/// unsaved bound (`fpac::flush_kept`); its guest waits longer still
+/// (`fpac::guest_flush_ms`, `FRAGMENT_DISK_FLUSH_MS`).
+pub const DISK_EXIT_WAIT_MS: i64 = 150_000;
+/// A disk's start waits this long, at most, for its guest's first read of
+/// its view, which its boot makes once `/data` is mounted (its open, its
+/// pack's head, a replay after a crash): one unheard by then failed, its
+/// container destroyed. Our images bound their mount under it
+/// (images/hermes/boot: `DISK_MOUNT_MS`).
+pub const DISK_ALIVE_MS: i64 = 120_000;
+const _: () = assert!(DISK_ALIVE_MS < START_DEADLINE_MS, "a disk's wait for its guest fits a start's deadline");
+const _: () = assert!(DISK_DRAIN_MS < HOLD_DEADLINE_MS, "a disk's hold fits a hold's deadline");
+const _: () = assert!(DISK_EXIT_WAIT_MS < SLEEP_DEADLINE_MS, "a disk's stop fits a stop's deadline");
 /// A save reports within this, or it failed, as one that says so did. The
 /// cell's own bounds on a save's steps end it sooner (cell/src/computer.rs,
 /// `SAVE_STEPS_MS`: 12 minutes 10 seconds, its backups what a Durable

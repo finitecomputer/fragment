@@ -11,13 +11,18 @@
 //! (below). So the platform's page reads this one cell and wakes no
 //! fragment. Which keys an identity holds is the registry's (registry.rs).
 //!
-//! Five things here are the person's own, not a fragment's:
+//! Six things here are the person's own, not a fragment's:
 //!
 //! - **Archived**, **on their dock** and **pinned**, flags on their row
 //!   (`PUT /api/fragments/{name}/archived`, `…/dock`, `…/pinned`): their
 //!   view of the fragment, which no fragment's change touches. Each goes
 //!   when they leave the fragment, or it is made again (not archived, on
 //!   the dock, not pinned).
+//! - **The microphone** (`PUT /api/fragments/{name}/microphone`): their yes
+//!   to its page using it, asked once by the shell (FIN-615, PR 11), on its
+//!   row, gone as a pin goes; for a chat of the release's chat template
+//!   (its face says so), their one yes for every such chat (`person_own`).
+//!   A row's list says which is lent (`microphone`), derived, never kept.
 //! - **Seen** (`PUT /api/fragments/{name}/seen`): the place in a chat's
 //!   search entries (below) up to which they have seen its messages, so
 //!   its row counts the rest as `unread` (at most
@@ -83,13 +88,14 @@ use fragment_core::npub;
 use fragment_core::search::{self, Query};
 use fragment_proto::{limits, valid_channel_name, ErrorCode, FragmentKind, FragmentList, ListedFragment, ListedRecord, MessageHit, Role, SearchAnswer, Seen, Sharing};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::*;
 
 use crate::error::{CellError, CellResult};
-use calls::{Call, Changed, ExportDownload, ExportLever, ExportNow, ExportStart, Face, IndexChange, List, ListLever, MarkSeen, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
+use crate::routed::{decode, reply};
+use calls::{Call, Changed, DismissNoticeCall, ExportDownload, ExportLever, ExportNow, ExportStart, Face, ForgetNoticeAcksCall, IndexChange, List, ListLever, MarkNoticesReadCall, MarkSeen, NoticeAcks, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
 
 /// The rows one `WipeView` page lists.
 const WIPE_VIEW_PAGE: i64 = 200;
@@ -110,6 +116,7 @@ const CHANGED: &str = r#"{"type":"changed"}"#;
 /// bound number (`limits::LISTED_UNREAD_MAX`, `listed_binds`). Its
 /// readers order it, and a search narrows it to the rows it names.
 const LISTED: &str = "SELECT fragment AS name, role, sharing, face, archived, dock, pinned,
+  CASE WHEN json_extract(face, '$.chatRelease') THEN COALESCE((SELECT value FROM person_own WHERE name = 'microphone-chats'), 0) ELSE microphone END AS microphone,
   (SELECT records FROM listed l WHERE l.fragment = m.fragment) AS listed,
   CASE WHEN json_extract(face, '$.kind') = 'chat'
     THEN (SELECT text FROM search_entries e WHERE e.fragment = m.fragment ORDER BY e.n DESC LIMIT 1) END AS said,
@@ -121,7 +128,7 @@ const LISTED: &str = "SELECT fragment AS name, role, sharing, face, archived, do
   FROM memberships m WHERE role IS NOT NULL";
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct PrincipalCell {
     pub(crate) state: State,
     /// The state as the runtime handed it (a synchronous transaction's).
@@ -145,6 +152,7 @@ struct Listed {
     sharing: Option<String>,
     face: Option<String>,
     archived: i64,
+    microphone: i64,
     dock: i64,
     pinned: i64,
     listed: Option<String>,
@@ -160,6 +168,7 @@ impl Own {
             Own::Archived => "archived",
             Own::Dock => "dock",
             Own::Pinned => "pinned",
+            Own::Microphone => "microphone",
         }
     }
 }
@@ -174,7 +183,7 @@ struct Hit {
     snippet: Option<String>,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for PrincipalCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -309,6 +318,28 @@ impl PrincipalCell {
                 self.tell();
                 reply::<Changed>(Ok(()))
             }
+            NoticeAcks::PATH => {
+                decode::<NoticeAcks>(&body)?;
+                reply::<NoticeAcks>(self.notice_acks())
+            }
+            MarkNoticesReadCall::PATH => {
+                let changed = self.mark_notices_read(decode(&body)?)?;
+                if changed {
+                    self.tell();
+                }
+                reply::<MarkNoticesReadCall>(Ok(()))
+            }
+            DismissNoticeCall::PATH => {
+                let changed = self.dismiss_notice(decode(&body)?)?;
+                if changed {
+                    self.tell();
+                }
+                reply::<DismissNoticeCall>(Ok(()))
+            }
+            ForgetNoticeAcksCall::PATH => {
+                self.forget_notice_acks(decode(&body)?)?;
+                reply::<ForgetNoticeAcksCall>(Ok(()))
+            }
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}"))),
         }
     }
@@ -367,6 +398,7 @@ impl PrincipalCell {
             List::PATH => reply::<List>(Ok(FragmentList { fragments: vec![], limits: None })),
             SearchBatch::PATH => reply::<SearchBatch>(Ok(SearchApplied { member: false, applied: 0 })),
             Search::PATH => reply::<Search>(Ok(SearchAnswer { fragments: vec![], messages: vec![] })),
+            NoticeAcks::PATH => reply::<NoticeAcks>(Ok(vec![])),
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}: this list's person was wiped"))),
         }
     }
@@ -430,6 +462,109 @@ impl PrincipalCell {
         }
     }
 
+    fn notice_acks(&self) -> CellResult<Vec<fragment_core::notice::NoticeAck>> {
+        self.typed("SELECT id, read_at, dismissed_at FROM notice_acks", vec![])
+    }
+
+    fn prune_notice_acks(&self) -> CellResult<()> {
+        // Bound dismissed and read-only rows independently so historical
+        // dismissals can never starve newly read notices.
+        let max = SqlStorageValue::Integer(fragment_core::notice::NOTICE_ACKS_MAX as i64);
+        self.rows(
+            "DELETE FROM notice_acks
+             WHERE dismissed_at IS NOT NULL
+               AND id NOT IN (
+                 SELECT id FROM notice_acks
+                 WHERE dismissed_at IS NOT NULL
+                 ORDER BY dismissed_at DESC, id DESC
+                 LIMIT ?
+               )",
+            vec![max.clone()],
+        )?;
+        self.rows(
+            "DELETE FROM notice_acks
+             WHERE dismissed_at IS NULL
+               AND id NOT IN (
+                 SELECT id FROM notice_acks
+                 WHERE dismissed_at IS NULL
+                 ORDER BY COALESCE(read_at, 0) DESC, id DESC
+                 LIMIT ?
+               )",
+            vec![max],
+        )?;
+        Ok(())
+    }
+
+    fn forget_notice_acks(&self, call: ForgetNoticeAcksCall) -> CellResult<()> {
+        let max = fragment_core::notice::NOTICE_ACKS_MAX * 2;
+        if call.stale.len() > max {
+            return Err(CellError::invalid(format!("at most {max} stale notice acks to forget at once")));
+        }
+        for ack in &call.stale {
+            if fragment_core::notice::valid_notice_id(&ack.id) {
+                // Guard with both `dismissed_at IS NULL` and observed `read_at`
+                // so a concurrent dismissal or newer mark-read can never be erased.
+                self.rows(
+                    "DELETE FROM notice_acks WHERE id = ? AND dismissed_at IS NULL AND read_at = ?",
+                    vec![ack.id.as_str().into(), SqlStorageValue::Integer(ack.read_at)],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_notices_read(&self, call: MarkNoticesReadCall) -> CellResult<bool> {
+        if call.ids.len() > fragment_core::notice::NOTICE_READ_BATCH_MAX {
+            return Err(CellError::invalid(format!("at most {} notice ids at once", fragment_core::notice::NOTICE_READ_BATCH_MAX)));
+        }
+        for id in &call.ids {
+            if !fragment_core::notice::valid_notice_id(id) {
+                return Err(CellError::invalid(format!("invalid notice id {id:?}")));
+            }
+        }
+        if call.ids.is_empty() {
+            return Ok(false);
+        }
+        let now = crate::js::now_ms();
+        let mut any = false;
+        for id in &call.ids {
+            let rows = self.rows(
+                "INSERT INTO notice_acks (id, read_at, dismissed_at) VALUES (?, ?, NULL)
+                 ON CONFLICT (id) DO UPDATE SET read_at = excluded.read_at
+                 WHERE notice_acks.read_at IS NULL OR notice_acks.read_at < excluded.read_at
+                 RETURNING id",
+                vec![id.as_str().into(), SqlStorageValue::Integer(now)],
+            )?;
+            if !rows.is_empty() {
+                any = true;
+            }
+        }
+        if any {
+            self.prune_notice_acks()?;
+        }
+        Ok(any)
+    }
+
+    fn dismiss_notice(&self, call: DismissNoticeCall) -> CellResult<bool> {
+        if !fragment_core::notice::valid_notice_id(&call.id) {
+            return Err(CellError::invalid(format!("invalid notice id {:?}", call.id)));
+        }
+        let now = crate::js::now_ms();
+        let rows = self.rows(
+            "INSERT INTO notice_acks (id, read_at, dismissed_at) VALUES (?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET
+               read_at = COALESCE(notice_acks.read_at, excluded.read_at),
+               dismissed_at = COALESCE(notice_acks.dismissed_at, excluded.dismissed_at)
+             WHERE notice_acks.dismissed_at IS NULL RETURNING id",
+            vec![call.id.as_str().into(), SqlStorageValue::Integer(now), SqlStorageValue::Integer(now)],
+        )?;
+        if !rows.is_empty() {
+            self.prune_notice_acks()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Applies a fragment's change to its row, when it is newer than the
     /// row's. A change that removes the person, or comes from a new
     /// incarnation, drops what the row held for them: their archiving,
@@ -486,7 +621,8 @@ impl PrincipalCell {
                sharing = excluded.sharing, face = excluded.face, searched = excluded.searched,
                archived = CASE WHEN ? THEN 0 ELSE memberships.archived END,
                dock = CASE WHEN ? THEN 1 ELSE memberships.dock END,
-               pinned = CASE WHEN ? THEN 0 ELSE memberships.pinned END",
+               pinned = CASE WHEN ? THEN 0 ELSE memberships.pinned END,
+               microphone = CASE WHEN ? THEN 0 ELSE memberships.microphone END",
             vec![
                 c.fragment.as_str().into(),
                 role,
@@ -495,6 +631,7 @@ impl PrincipalCell {
                 sharing,
                 face,
                 searched.clone(),
+                SqlStorageValue::Integer(i64::from(gone)),
                 SqlStorageValue::Integer(i64::from(gone)),
                 SqlStorageValue::Integer(i64::from(gone)),
                 SqlStorageValue::Integer(i64::from(gone)),
@@ -535,6 +672,20 @@ impl PrincipalCell {
             return Err(CellError::invalid(format!("{fragment:?} is not a fragment's name (<label>--<suffix>)")));
         }
         let column = own.column();
+        // a release chat's microphone is their one yes for every such chat
+        if let Own::Microphone = own {
+            let rows = self.rows("SELECT json_extract(face, '$.chatRelease') AS chat FROM memberships WHERE fragment = ? AND role IS NOT NULL", vec![fragment.into()])?;
+            let Some(row) = rows.first() else {
+                return Err(CellError::new(ErrorCode::NotFound, format!("no fragment {fragment} of yours")));
+            };
+            if row["chat"].as_i64() == Some(1) {
+                self.rows(
+                    "INSERT INTO person_own (name, value) VALUES ('microphone-chats', ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                    vec![SqlStorageValue::Integer(i64::from(on))],
+                )?;
+                return Ok(());
+            }
+        }
         let changed = self.rows(
             &format!("UPDATE memberships SET {column} = ? WHERE fragment = ? AND role IS NOT NULL RETURNING {column}"),
             vec![SqlStorageValue::Integer(i64::from(on)), fragment.into()],
@@ -706,7 +857,7 @@ pub(crate) fn tell_later(state: &State, env: &Env, people: Vec<String>, event: &
     state.wait_until(async move {
         for person in people {
             if let Err(e) = ask(&env, &person, &Changed {}).await {
-                console_error!("{}", serde_json::json!({ "event": event, "person": person, "failed": e.message }));
+                console_error!("{}", serde_json::json!({ "event": event, "person": person, "failed": e.code }));
             }
         }
     });
@@ -730,6 +881,9 @@ pub(crate) fn pass<'a, C: Call>(env: &'a Env, identity: &'a str, call: &C) -> im
 }
 
 fn body<C: Call>(call: &C) -> CellResult<String> {
+    // a call of another object's (a fragment's `/call/…`, a computer's
+    // `/computer/…`) cannot compile against a list
+    const { assert!(!crate::routed::routed_under(C::PATH, "/call/") && !crate::routed::routed_under(C::PATH, "/computer/"), "a list's calls are its own routes") };
     serde_json::to_string(call).map_err(|e| CellError::host(format!("{}'s body: {e}", C::PATH)))
 }
 
@@ -771,19 +925,6 @@ pub(crate) async fn watch(env: &Env, identity: &str, handshake: &Request) -> Cel
     crate::routed::send(env, "PRINCIPAL", identity, req).await
 }
 
-/// A call's body as the list decodes it: one it cannot is the caller's fault.
-fn decode<C: Call + DeserializeOwned>(body: &[u8]) -> CellResult<C> {
-    serde_json::from_slice(body).map_err(|e| CellError::invalid(format!("{}: {e}", C::PATH)))
-}
-
-/// A call's answer, as its type says.
-fn reply<C: Call>(answer: CellResult<C::Answer>) -> CellResult<Response>
-where
-    C::Answer: Serialize,
-{
-    crate::json_answer(&answer?)
-}
-
 /// `LISTED`'s one bound number: the most unread a row counts.
 fn listed_binds() -> Vec<SqlStorageValue> {
     vec![SqlStorageValue::Integer(i64::from(limits::LISTED_UNREAD_MAX))]
@@ -797,7 +938,7 @@ fn listed(r: Listed) -> CellResult<ListedFragment> {
         None => None,
     };
     let face = r.face.as_deref().and_then(|f| crate::json_text::<Face>(f).ok());
-    let (kind, title, picture, agent_role, agents) = face.map_or((FragmentKind::App, None, None, None, Vec::new()), |f| (f.kind, f.title, f.picture, f.role, f.agents));
+    let (kind, title, picture, agent_role, agents, chat_release) = face.map_or((FragmentKind::App, None, None, None, Vec::new(), false), |f| (f.kind, f.title, f.picture, f.role, f.agents, f.chat_release));
     let preview = r.said.as_deref().map(search::preview).filter(|p| !p.is_empty()).map(str::to_string);
     let preview_at = preview.as_ref().and(r.said_at);
     let unread = u32::try_from(r.unread).ok().filter(|n| *n <= limits::LISTED_UNREAD_MAX);
@@ -808,5 +949,7 @@ fn listed(r: Listed) -> CellResult<ListedFragment> {
         None => vec![],
     };
     assert!(listed.len() <= limits::LISTED_POSTERS_MAX, "a row carries what it took, a bounded number");
-    Ok(ListedFragment { name: r.name, role: r.role, kind, title, picture, agent_role, agents, preview, preview_at, unread, sharing, archived: r.archived != 0, dock: r.dock != 0, pinned: r.pinned != 0, owned: false, listed })
+    // the label, read off the one test as the row is read (FIN-615 PR 18)
+    let only_you = r.role == Role::Owner && sharing.as_ref().is_some_and(Sharing::only_you);
+    Ok(ListedFragment { name: r.name, role: r.role, kind, title, picture, agent_role, agents, preview, preview_at, unread, sharing, archived: r.archived != 0, dock: r.dock != 0, pinned: r.pinned != 0, microphone: r.microphone != 0, chat_release, only_you, owned: false, listed })
 }

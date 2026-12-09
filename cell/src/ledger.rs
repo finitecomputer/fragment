@@ -96,7 +96,7 @@ thread_local! {
 }
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct LedgerCell {
     state: State,
     raw: JsValue,
@@ -124,7 +124,7 @@ pub struct LedgerCell {
     schema: crate::schema::Schema,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for LedgerCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -157,7 +157,7 @@ impl DurableObject for LedgerCell {
             return Response::ok("");
         }
         if let Err(e) = self.swept().await {
-            console_error!("{}", json!({ "event": "ledger.sweep-failed", "message": e.message }));
+            console_error!("{}", json!({ "event": "ledger.sweep-failed", "error": e.code }));
             // tried again within the minute, never spinning
             let at = js::now_ms() + 60_000;
             self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(at as f64)))).await?;
@@ -417,10 +417,21 @@ impl Route for SetFragmentCap {
     type Answer = Done;
 }
 
+/// Internal answer of `LedgerCell`'s `NoticesOf` (`/notices`): the ledger's
+/// notices and durable freshness watermarks (`credit_at`, `spending_at`) so
+/// escalated or recurred notices arrive unread even across transient failures.
+#[derive(Serialize, Deserialize)]
+pub struct LedgerNotices {
+    pub notices: NoticeList,
+    #[serde(default)]
+    pub credit_at: Option<i64>,
+    #[serde(default)]
+    pub spending_at: Option<i64>,
+}
+
 impl Route for NoticesOf {
     const PATH: &'static str = "/notices";
-    /// Joined as bytes with the other owners' (`notices.rs`): read by no one.
-    type Answer = NoticeList;
+    type Answer = LedgerNotices;
 }
 
 impl Route for Status {
@@ -955,11 +966,27 @@ impl LedgerCell {
             return;
         }
         let Ok(Some(payer)) = self.meta("payer") else { return };
-        *self.told.borrow_mut() = Some(said.clone());
         let Some(Payer::Person(person)) = Payer::parse(&payer) else { return };
-        if !core::said::news(self.meta("told").ok().flatten().as_deref(), &said) || self.set_meta("told", &said).is_err() {
+        let prev = self.meta("told").ok().flatten();
+        if !core::said::news(prev.as_deref(), &said) {
+            *self.told.borrow_mut() = Some(said);
             return;
         }
+        // Persist freshness watermarks before `told` (and cache `self.told` only
+        // after all writes succeed) so a failed watermark write always retries.
+        // Compare against `wall_now` because `spending`'s `until.at` is in wall time.
+        let wall_now = js::now_ms();
+        let (credit_fresh, spending_fresh) = core::said::ledger_fresh_notices(prev.as_deref(), &said, wall_now);
+        if credit_fresh && self.set_meta("credit_at", &wall_now.to_string()).is_err() {
+            return;
+        }
+        if spending_fresh && self.set_meta("spending_at", &wall_now.to_string()).is_err() {
+            return;
+        }
+        if self.set_meta("told", &said).is_err() {
+            return;
+        }
+        *self.told.borrow_mut() = Some(said);
         crate::principal::tell_later(&self.state, &self.env, vec![person], "ledger.told-failed");
     }
 
@@ -1093,7 +1120,9 @@ impl LedgerCell {
                     }
                     _ => vec![],
                 };
-                reply(NoticeList { notices })
+                let credit_at = self.meta("credit_at").ok().flatten().and_then(|s| s.parse::<i64>().ok());
+                let spending_at = self.meta("spending_at").ok().flatten().and_then(|s| s.parse::<i64>().ok());
+                reply(LedgerNotices { notices: NoticeList { notices }, credit_at, spending_at })
             }
             OrgStatus::PATH => {
                 let OrgStatus {} = decode(&body)?;
@@ -1430,7 +1459,7 @@ async fn gated(env: &Env, person: &str, path: &'static str, body: String, wait_m
         futures_util::future::Either::Left((Ok(_), _)) => (Some(Ok(())), None),
         futures_util::future::Either::Left((Err(e), _)) if e.refused.is_some() => (e.refused.map(Err), Some(e)),
         futures_util::future::Either::Left((Err(e), _)) => {
-            console_error!("{}", json!({ "event": "ledger.gate-unknown", "path": path, "message": e.message }));
+            console_error!("{}", json!({ "event": "ledger.gate-unknown", "path": path, "error": e.code }));
             (None, None)
         }
         futures_util::future::Either::Right(_) => {

@@ -94,6 +94,8 @@ pub struct World {
     pub log: Vec<String>,
     /// While down every request is 503 and every upgrade refused.
     pub down: bool,
+    /// Each blob read answers this late (a slow download).
+    pub blob_get_delay_ms: u64,
     pub fail_posts: u32,
     /// A blob upload past this many bytes is refused 413, as a computer's
     /// egress that reads a body whole refuses one past 32 MiB.
@@ -126,6 +128,13 @@ pub struct World {
     pub refused_closures: u32,
     /// Fragments whose `GET …/channels` answers 500, every time.
     pub broken: Vec<String>,
+    /// The next this many asks of a channel's `held` answer 503.
+    pub fail_held: u32,
+    /// The next this many tries of relayed posts on this channel, a replay
+    /// or another body under one's id among them: appended once and
+    /// answered 503, as a platform that took a message and went down
+    /// before its poster heard, past its every try.
+    pub lose_relayed: Option<(String, u32)>,
     /// Each post to a `work` channel (a claim, among others) is answered
     /// this much later: a claim held in flight.
     pub work_post_delay_ms: u64,
@@ -218,11 +227,20 @@ impl World {
     /// `append`, its time `ago_ms` before now: a message that waited (an
     /// outage's backlog).
     pub fn append_aged(&mut self, fragment: &str, channel: &str, principal: &str, body: Value, ago_ms: i64) -> Value {
+        self.append_by(fragment, channel, principal, None, body, ago_ms)
+    }
+
+    /// `append_aged`, stamped as the platform stamps who wrote it
+    /// (`author`: docs/chat-records.md, "Who wrote a record").
+    pub fn append_by(&mut self, fragment: &str, channel: &str, principal: &str, author: Option<&str>, body: Value, ago_ms: i64) -> Value {
         let at = self.now() - ago_ms;
         let f = self.fragments.get_mut(fragment).expect("a fragment of the fake");
         let c = f.channels.get_mut(channel).expect("a channel of the fragment");
         let seq = c.records.len() as u64 + 1;
-        let record = json!({ "channel": channel, "seq": seq, "at": at, "principal": principal, "kind": "message", "body": body });
+        let mut record = json!({ "channel": channel, "seq": seq, "at": at, "principal": principal, "kind": "message", "body": body });
+        if let Some(author) = author {
+            record["author"] = json!(author);
+        }
         c.records.push(record.clone());
         self.log.push(format!("record {fragment} {channel} {seq}"));
         let mut frame = record.clone();
@@ -344,9 +362,12 @@ impl Fake {
         let sig = agent_key(label).sign_raw(&t.digest(), &[0u8; 32]).expect("signed");
         t.sig = fragment_bridge::records::hex(&sig.to_bytes());
         self.with(|w| {
-            if act == "link" || act == "adopt" {
+            // a way back opens it again, as a link does
+            if act == "link" || act == "adopt" || act == "back" {
                 w.door_tickets.insert(agent, nonce);
-            } else {
+            } else if act != "handover" {
+                // a handover leaves it open: the platform closes it once the
+                // door holds the link
                 w.door_tickets.remove(&agent);
                 w.doors.remove(&agent);
             }
@@ -464,6 +485,12 @@ impl Fake {
         self.with(|w| w.append(fragment, "chat", principal, body))
     }
 
+    /// `say`, as an open hosted door's own release code publishes it: the
+    /// platform stamps it the door's (`author: door`).
+    pub fn say_as_door(&self, fragment: &str, principal: &str, body: Value) -> Value {
+        self.with(|w| w.append_by(fragment, "chat", principal, Some("door"), body, 0))
+    }
+
     /// `say`, as said `ago` before now: one that waited.
     pub fn say_aged(&self, fragment: &str, principal: &str, body: Value, ago: std::time::Duration) -> Value {
         let ago = i64::try_from(ago.as_millis()).expect("an age");
@@ -567,6 +594,7 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                 Method::POST if path.ends_with("/channels/work") => w.work_post_delay_ms,
                 Method::POST if path.ends_with("/channels/chat") => w.chat_post_delay_ms,
                 Method::GET if path.ends_with("/__people") => w.people_delay_ms,
+                Method::GET if path.contains("/blobs/") => w.blob_get_delay_ms,
                 Method::GET if path.contains("/channels/") && query(&q, "limit") == [fragment_bridge::limits::RECAP_PAGE_RECORDS.to_string()] => w.recap_page_delay_ms,
                 _ => 0,
             }
@@ -855,6 +883,18 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             w.fragments.get_mut(&fragment).unwrap().subscriptions.push(s.clone());
             answer(StatusCode::OK, s)
         }
+        (Method::POST, ["channels", _, "held"]) if w.fail_held > 0 => {
+            w.fail_held -= 1;
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "deploying")
+        }
+        // which of the ids asked it holds as posts (the platform answers of
+        // the asker's own alone; the fake's posts are its agents')
+        (Method::POST, ["channels", channel, "held"]) => {
+            let Some(c) = f.channels.get(*channel) else { return refuse(StatusCode::NOT_FOUND, "no such channel") };
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let held: Vec<Value> = v["ids"].as_array().into_iter().flatten().filter(|id| id.as_str().is_some_and(|id| c.ids.contains_key(id))).cloned().collect();
+            answer(StatusCode::OK, json!({ "held": held }))
+        }
         (Method::GET, ["channels", _]) if w.fail_history_reads > 0 && query(&q, "limit").first().is_some_and(|l| *l == "100") => {
             w.fail_history_reads -= 1;
             refuse(StatusCode::SERVICE_UNAVAILABLE, "deploying")
@@ -887,6 +927,18 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                 if r["agent"] != agent.as_str() || !door::verify(&key, &digest, r["sig"].as_str().unwrap_or("")) {
                     return refuse(StatusCode::FORBIDDEN, "a relayed record is signed by its agent's door");
                 }
+            }
+            if body.get("relayed").is_some() && w.lose_relayed.as_ref().is_some_and(|(on, n)| *on == channel && *n > 0) {
+                let taken = c.ids.contains_key(&id);
+                if let Some((_, n)) = &mut w.lose_relayed {
+                    *n -= 1;
+                }
+                if !taken {
+                    let record = w.append(&fragment, &channel, &me, body.clone());
+                    let seq = record["seq"].as_u64().unwrap();
+                    w.fragments.get_mut(&fragment).unwrap().channels.get_mut(&channel).unwrap().ids.insert(id, (seq, body));
+                }
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, "taken, and its answer lost, as asked");
             }
             if let Some((seq, old)) = c.ids.get(&id) {
                 if *old == body {

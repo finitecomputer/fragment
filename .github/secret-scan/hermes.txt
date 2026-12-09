@@ -1,0 +1,361 @@
+# The Hermes image's secret scan (scan.sh, beside this file; images.yml's
+# Docker lane runs it): its matches, reviewed and found to be no secret.
+# The gate lets a match through only if it is here, as the scan prints one
+# it doesn't:
+#
+#   <detector> <sha256 of the value it matched> <file>
+#
+# A file is folded so one entry holds for both architectures: <arch> for
+# their names (x86_64-linux-gnu, linux-x64, :amd64 and the arm64 ones), and
+# * for uv's random cache directories. No value is ever written here, only
+# its hash, so a new value in a listed file stops the publish as a new
+# file does.
+#
+# To add one: find the file the scan names in the image its run built,
+# see that the value is no secret of ours or anyone's (a test fixture, an
+# example, a checksum, a string in a binary), and add the scan's line
+# under the group that says why, or start a group with its reason. A real
+# secret is taken out of the image and rotated, never listed. An entry the
+# scan no longer matches (its run says how many) can go.
+
+# Debian's packages: dpkg's checksums and package index (a checksum beside a
+# package's name), strings in Debian's libraries and programs (GnuTLS's
+# built-in self-test keys, Chromium's strings), and example URLs in
+# Debian's documentation and its Perl and Python modules.
+Gitlab 096d3b0fd9eeb101c8339c84fa50a3bfa3f16c173f9ee6afed93f93c50f33fa8 /usr/bin/xfce4-panel
+TLy 75b31fb1f8948787605d7b3e4f18631470731c4dd60740bb8ed8108f9e18456f /usr/lib/<arch>-linux-gnu/libgdk-3.so.0.2417.32
+Box 9756474ad1dca77cda335226593e50559ea321f26fb8a2ef91b0643296812070 /usr/lib/<arch>-linux-gnu/libgnutls.so.30.40.3
+PrivateKey d653005e4d23cf91e3572fe8148ab6db2e474924d9711838521d3ba352b193f5 /usr/lib/<arch>-linux-gnu/libgnutls.so.30.40.3
+PrivateKey f4b1de2f94f1df2d588ff6c18290e0f7f5091267b9ef0da8433c622bad3d127a /usr/lib/<arch>-linux-gnu/libgnutls.so.30.40.3
+Aiven a3caa7dff3e6fd48688a81f21b72e9105101d011bf3b8a536eab2aa72c29098b /usr/lib/<arch>-linux-gnu/libicudata.so.76.1
+Box 0e617bd1a7b3b2371100a11a21aeb94562c889edb3ecb7351f28b3170bce511f /usr/lib/chromium/chromium
+Box 1ebad6a85a4f3253addc781d07752590ef95500d4ce59d327550f1bf9459994b /usr/lib/chromium/chromium
+Box 5f3420e96627414b60805aa718c205a40854a654b04a69e621021483073cc69b /usr/lib/chromium/chromium
+Box 6cab8c4ab72f3239a447240ae53eba36fa0180eb1ec8b4914859bb4d98987b0a /usr/lib/chromium/chromium
+Box a3dbc7870ed69ce5a87ed2800ad4295864d1cf9fdd5d6bb3954d939c0b26f0b9 /usr/lib/chromium/chromium
+URI ae7c9f95165aff0b836da5283e9c119d1c8d7ad9d169aba95874044b1b03fd55 /usr/lib/chromium/chromium
+Box 2f9f8adf6b35dfbcf7abca7457383095ee2571eb4f7d76d36544bd8bfc5e3854 /usr/lib/chromium/libVkLayer_khronos_validation.so
+URI 8f2fad8d82532ee3267a29f1f4612bc68d8c248950e89a57ac3415c0548bf275 /usr/lib/python3/dist-packages/urllib3/util/__pycache__/url.cpython-313.pyc
+URI 8f2fad8d82532ee3267a29f1f4612bc68d8c248950e89a57ac3415c0548bf275 /usr/lib/python3/dist-packages/urllib3/util/url.py
+URI a1d786a76ccc8964d77377ab5b6d88e0b89f3e265b2511fd0dffc72a684528e7 /usr/share/doc/git/RelNotes/2.10.0.txt
+URI a1d786a76ccc8964d77377ab5b6d88e0b89f3e265b2511fd0dffc72a684528e7 /usr/share/doc/git/RelNotes/2.9.3.txt
+URI 3ddcb26257b8a0c4434731bd87c34e0c1085ef9f886a82992c83535563a6cb16 /usr/share/perl/5.40.1/HTTP/Tiny.pm
+URI 51af07b5ec195029db96337e0777dd064b8b54e68d4d3a1f9dab915c570a925b /usr/share/perl/5.40.1/HTTP/Tiny.pm
+RedHatPyxis 13532a18f073b84b9799d5d4111e4d479e8a017e00a1fbc9e6bd307d29a63211 /var/lib/dpkg/available
+RedHatPyxis 59a05fb26d9ffd82c19229753a0fde980dbabdb3a226d0b00e04c028481019bd /var/lib/dpkg/available
+RedHatPyxis 863f0d85b3d604a9f24183ada34b2cd19690b8ec8264a71b0afbf840b89f371f /var/lib/dpkg/available
+Box 04bbd2308fe78b3417e830eb1aa6563de0d9f33383f39f434be9ad62b23d9581 /var/lib/dpkg/info/adwaita-icon-theme.md5sums
+Box 09224e02b6bcd3e472edef4857dea76fa87f6aaf83121e79dbe667a7ec104d47 /var/lib/dpkg/info/adwaita-icon-theme.md5sums
+Box 5127713b3153f3ccc2cc4381a803d2d45b75e83a3c912a1ca0fdb54f55d31213 /var/lib/dpkg/info/adwaita-icon-theme.md5sums
+Box 55f1ab5d47e7f59227bb12f5200544fcf55ac950f45d78275b2ee01541094a2f /var/lib/dpkg/info/libc6:<arch>.md5sums
+Box b0761486ed642b8303c261f01e3b867989df908608b850fc3a3aa6d5abde7b29 /var/lib/dpkg/info/libc6:<arch>.md5sums
+Box 294882f28a4037c15295c6d45146de9170729c182d1ccfb8dc0442c0de89c2c4 /var/lib/dpkg/info/libperl5.40:<arch>.md5sums
+Box 03f3f80405a8196ce9768a88bf14d1d65f9acb9f7f720a374d5b6ffc6f501ceb /var/lib/dpkg/info/libpython3.13-stdlib:<arch>.md5sums
+Box 1aa626c06e314cfc66755d90abe1dd970da0e479dd6bf5ac4ac9261fce065e4d /var/lib/dpkg/info/linux-libc-dev.md5sums
+Box 431219a3b2890c26437b5e72e481d0f522e8283814fede438da1cc4f7eb9fcb8 /var/lib/dpkg/info/linux-libc-dev.md5sums
+Box 527e890b30b25aaed5037f5cf7a3fda7770aea13c6de3d91b0e7df9bd5c7421e /var/lib/dpkg/info/linux-libc-dev.md5sums
+Box ad6553b2f8bc4d35acf6694b21ee74c188797334d4982604d3f50a627fd02fc5 /var/lib/dpkg/info/perl-modules-5.40.md5sums
+
+# Debian's Chromium: the API keys Google assigned to Debian's build,
+# published in Debian's package (/etc/chromium.d/apikeys says so).
+GoogleGeminiAPIKey f7026ba153dc0b7d0823c3dfd000864ac47723672d2dee20b49f8690937150c9 /etc/chromium.d/apikeys
+
+# Hermes' Python environment, from PyPI (its pinned base): test vectors
+# (pycryptodome's SelfTest keys, tornado's test key), example URLs with a
+# user and password in libraries' documentation, tests and URL parsers
+# (httpx, urllib3, pydantic, botocore, OpenTelemetry, slack_sdk, Google's
+# discovery documents), and their compiled bytecode.
+PrivateKey 3614a16724a436335327a3fcc150bcf749c55e195246dd76d639d339f5d1feab /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Cipher/__pycache__/test_pkcs1_15.cpython-314.pyc
+PrivateKey 3614a16724a436335327a3fcc150bcf749c55e195246dd76d639d339f5d1feab /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Cipher/test_pkcs1_15.py
+Wit 25e6b74b92e311f8ac757bc21943bc953c2fd71b58c6cf71117e3fa07c3ede3a /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/IO/__pycache__/test_PKCS8.cpython-314.pyc
+Wit e2985479dfb0d1ab15183451064d368f89e4156eb9a9766f16c497907f4c353e /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/IO/__pycache__/test_PKCS8.cpython-314.pyc
+Wit ec9e82b182204e851f07a901943d47997fce94db88a598b817d4c972abed595a /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/IO/__pycache__/test_PKCS8.cpython-314.pyc
+Wit 25e6b74b92e311f8ac757bc21943bc953c2fd71b58c6cf71117e3fa07c3ede3a /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/IO/test_PKCS8.py
+Wit e2985479dfb0d1ab15183451064d368f89e4156eb9a9766f16c497907f4c353e /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/IO/test_PKCS8.py
+Wit ec9e82b182204e851f07a901943d47997fce94db88a598b817d4c972abed595a /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/IO/test_PKCS8.py
+PrivateKey 04df1da055de68c4fdf54cf420e51a1c70fe8eb1a2cbd3230e2abb4e84f9c654 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
+PrivateKey 46cc08406576a28fb17273d7c9f8ba183053d3e471b8394881ea615109ef5dd0 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
+PrivateKey 5d718c4beea8435cc1cc0a4970ca85bd20eeaa52d090a969f691d32281b07ea6 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
+PrivateKey 88e9c392c493b3f7fd569cd8339a4a33a3c2d77e897ed0ab91b2ff4efa341d57 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
+PrivateKey 04df1da055de68c4fdf54cf420e51a1c70fe8eb1a2cbd3230e2abb4e84f9c654 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/test_ecdh.py
+PrivateKey 46cc08406576a28fb17273d7c9f8ba183053d3e471b8394881ea615109ef5dd0 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/test_ecdh.py
+PrivateKey 5d718c4beea8435cc1cc0a4970ca85bd20eeaa52d090a969f691d32281b07ea6 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/test_ecdh.py
+PrivateKey 88e9c392c493b3f7fd569cd8339a4a33a3c2d77e897ed0ab91b2ff4efa341d57 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/test_ecdh.py
+PrivateKey 50cd868e4ead130ab3e0527e925be235ce845c05fdd4941d5efd3bca88136ed3 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_DSA.cpython-314.pyc
+PrivateKey 406dedadf83d8e71d3afc00220c4135ad5fc4dda0a4172bfae148c88486258a4 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 4db62d221de9872feab77ae6f510d1cde6e787aa5ea02c8c454cd2033e37510b /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 4eb38012a32b8def50e7272147fd269bc60d0b10342696aec980e300b978b5b4 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 79d5f34c679ffd6a55803adab3bfd0b71849b44d7a82f7bee5dd4c1ecba1bb85 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 7f138328dd7a5a6708c86b13d46cc1bd3ee60d413b067078f518f89b65c750da /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey a35f78def0453aa13a0e62f1efd3918e7bd5d341a2c3483c8ebaa88192cc0c3c /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey be294d1fe8706d25b19a7c1118e065cd2ac603fb5c4b8971c25bb8660cb264e3 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey bf100ed75dc78c28e2e852b40c4c512197aa1f0e77739b6b16f8059494dd8d08 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey dc3ff4aacf6f348ef45945a88e569acaf5c63067e60276712983583956cd5c93 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 46852ee862d886933283b94f1c831dc64f392f5de58a61ae1de3d3ee21af0883 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
+PrivateKey 9f9e17d3992032cbc462cbf2e9587f6d3eb493146951b89f3c0622878a208b33 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
+PrivateKey a6acd9ab7009c797e538e70867f79da127065e3845b6c3d3ac340822438d2241 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
+PrivateKey 50cd868e4ead130ab3e0527e925be235ce845c05fdd4941d5efd3bca88136ed3 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_DSA.py
+PrivateKey 406dedadf83d8e71d3afc00220c4135ad5fc4dda0a4172bfae148c88486258a4 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_ECC.py
+PrivateKey 4db62d221de9872feab77ae6f510d1cde6e787aa5ea02c8c454cd2033e37510b /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_ECC.py
+PrivateKey 4eb38012a32b8def50e7272147fd269bc60d0b10342696aec980e300b978b5b4 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_ECC.py
+PrivateKey 79d5f34c679ffd6a55803adab3bfd0b71849b44d7a82f7bee5dd4c1ecba1bb85 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_ECC.py
+PrivateKey 7f138328dd7a5a6708c86b13d46cc1bd3ee60d413b067078f518f89b65c750da /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_ECC.py
+PrivateKey a35f78def0453aa13a0e62f1efd3918e7bd5d341a2c3483c8ebaa88192cc0c3c /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_ECC.py
+PrivateKey be294d1fe8706d25b19a7c1118e065cd2ac603fb5c4b8971c25bb8660cb264e3 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_ECC.py
+PrivateKey bf100ed75dc78c28e2e852b40c4c512197aa1f0e77739b6b16f8059494dd8d08 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_ECC.py
+PrivateKey dc3ff4aacf6f348ef45945a88e569acaf5c63067e60276712983583956cd5c93 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_ECC.py
+PrivateKey 46852ee862d886933283b94f1c831dc64f392f5de58a61ae1de3d3ee21af0883 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_RSA.py
+PrivateKey 9f9e17d3992032cbc462cbf2e9587f6d3eb493146951b89f3c0622878a208b33 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_RSA.py
+PrivateKey a6acd9ab7009c797e538e70867f79da127065e3845b6c3d3ac340822438d2241 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/test_import_RSA.py
+PrivateKey a6acd9ab7009c797e538e70867f79da127065e3845b6c3d3ac340822438d2241 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Signature/__pycache__/test_pkcs1_15.cpython-314.pyc
+PrivateKey c0310f34e4f368828f3e5e7cfe13ac8f06002cccf2cd8a9344cc5fa0a7f772c4 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Signature/__pycache__/test_pss.cpython-314.pyc
+PrivateKey a6acd9ab7009c797e538e70867f79da127065e3845b6c3d3ac340822438d2241 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Signature/test_pkcs1_15.py
+PrivateKey c0310f34e4f368828f3e5e7cfe13ac8f06002cccf2cd8a9344cc5fa0a7f772c4 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Signature/test_pss.py
+URI 416ea62e5154e3e635ffd142e230fa33c3d3a1ef08d0a959cbfd313cfd57a67a /opt/hermes/.venv/lib/python3.14/site-packages/aiohttp_socks-0.12.0.dist-info/METADATA
+URI 96bd4525c39219955c0414226782a98b444f518ecb378ed7be8c3da4588c9d88 /opt/hermes/.venv/lib/python3.14/site-packages/botocore/__pycache__/httpsession.cpython-314.pyc
+URI 96bd4525c39219955c0414226782a98b444f518ecb378ed7be8c3da4588c9d88 /opt/hermes/.venv/lib/python3.14/site-packages/botocore/httpsession.py
+URI 9f9e2f97483f9fe3f0e3ce8bbb93af271249ebc9415a920fe82df7bd9259dc94 /opt/hermes/.venv/lib/python3.14/site-packages/googleapiclient/discovery_cache/documents/container.v1.json
+URI 9f9e2f97483f9fe3f0e3ce8bbb93af271249ebc9415a920fe82df7bd9259dc94 /opt/hermes/.venv/lib/python3.14/site-packages/googleapiclient/discovery_cache/documents/container.v1beta1.json
+JDBC 1dfc260b6e3dacbd28ef6228195b7da65a8c826a2c771f58229924f48139e04e /opt/hermes/.venv/lib/python3.14/site-packages/googleapiclient/discovery_cache/documents/oracledatabase.v1.json
+JDBC 4e7cc7bfb34f144eaf91e3200082dca460b46216a8b599481a7b8ca1101b8034 /opt/hermes/.venv/lib/python3.14/site-packages/googleapiclient/discovery_cache/documents/oracledatabase.v1.json
+JDBC 6fdf87636da65cc1310a069f1da2c84a11abf03a5930cfe1f2857c3230008f04 /opt/hermes/.venv/lib/python3.14/site-packages/googleapiclient/discovery_cache/documents/oracledatabase.v1.json
+JDBC a0c3b5120e1bd946bf60e857ef0c81faf06ee92d3c95caea942d5b26615b1528 /opt/hermes/.venv/lib/python3.14/site-packages/googleapiclient/discovery_cache/documents/oracledatabase.v1.json
+JDBC d73fda8cd68bc9b0509e06b0d947f7ae762f8c23a1e81daefc0af1a6db1593c3 /opt/hermes/.venv/lib/python3.14/site-packages/googleapiclient/discovery_cache/documents/oracledatabase.v1.json
+URI 3d6e008451b0edcc8d3524508217185561c5a2851b4379ecaeb228460d0f6f10 /opt/hermes/.venv/lib/python3.14/site-packages/httpx/__pycache__/_urls.cpython-314.pyc
+URI 3d6e008451b0edcc8d3524508217185561c5a2851b4379ecaeb228460d0f6f10 /opt/hermes/.venv/lib/python3.14/site-packages/httpx/_urls.py
+URI 3d6e008451b0edcc8d3524508217185561c5a2851b4379ecaeb228460d0f6f10 /opt/hermes/.venv/lib/python3.14/site-packages/httpx2/__pycache__/_urls.cpython-314.pyc
+URI 3d6e008451b0edcc8d3524508217185561c5a2851b4379ecaeb228460d0f6f10 /opt/hermes/.venv/lib/python3.14/site-packages/httpx2/_urls.py
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/.venv/lib/python3.14/site-packages/opentelemetry/semconv/_incubating/attributes/url_attributes.py
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/.venv/lib/python3.14/site-packages/opentelemetry/semconv/attributes/url_attributes.py
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/.venv/lib/python3.14/site-packages/opentelemetry/semconv/attributes/url_attributes.py
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/.venv/lib/python3.14/site-packages/opentelemetry/semconv/trace/__init__.py
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/.venv/lib/python3.14/site-packages/opentelemetry/semconv/trace/__init__.py
+URI 7f935aceca16787b40d8d192fa7584099f02faf355d8e6046efc816da5936c34 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/__pycache__/networks.cpython-314.pyc
+URI ae7c9f95165aff0b836da5283e9c119d1c8d7ad9d169aba95874044b1b03fd55 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/__pycache__/networks.cpython-314.pyc
+URI ca89328d0d75906f2dab25fd971d5ff2333b6c5115178ceacc537b96d8c080e6 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/__pycache__/networks.cpython-314.pyc
+URI f0302187b30bca782fe0d3350698e95b0ac4d360ba06169abccb6f6ee65a5d50 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/__pycache__/networks.cpython-314.pyc
+URI 7f935aceca16787b40d8d192fa7584099f02faf355d8e6046efc816da5936c34 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/networks.py
+URI ae7c9f95165aff0b836da5283e9c119d1c8d7ad9d169aba95874044b1b03fd55 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/networks.py
+URI ca89328d0d75906f2dab25fd971d5ff2333b6c5115178ceacc537b96d8c080e6 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/networks.py
+URI 1f23f000a41dac59d49efdf591766fcc29cdee74beedbf19455a6fb0519e6390 /opt/hermes/.venv/lib/python3.14/site-packages/slack_sdk/rtm/__init__.py
+URI 1f23f000a41dac59d49efdf591766fcc29cdee74beedbf19455a6fb0519e6390 /opt/hermes/.venv/lib/python3.14/site-packages/slack_sdk/rtm/__pycache__/__init__.cpython-314.pyc
+URI 451bad00e448516f1c283bf06dfe484363eeeb1f7530a14b0eb790feacc41b33 /opt/hermes/.venv/lib/python3.14/site-packages/tornado/test/__pycache__/escape_test.cpython-314.pyc
+URI 70d9cb09535d7ef1a68c59303660e9b66e39934b89929fa101d606db5e8fe5d4 /opt/hermes/.venv/lib/python3.14/site-packages/tornado/test/__pycache__/escape_test.cpython-314.pyc
+URI 96909d1c0121ef21af69ad3ba042feec4fca429c90d98f29c9da1f1906156761 /opt/hermes/.venv/lib/python3.14/site-packages/tornado/test/__pycache__/escape_test.cpython-314.pyc
+URI a97969954a6a0e967e27b13f9d2f85881382b48e2f8c61b55b579223f1cb0ef9 /opt/hermes/.venv/lib/python3.14/site-packages/tornado/test/__pycache__/escape_test.cpython-314.pyc
+URI 70d9cb09535d7ef1a68c59303660e9b66e39934b89929fa101d606db5e8fe5d4 /opt/hermes/.venv/lib/python3.14/site-packages/tornado/test/escape_test.py
+URI 96909d1c0121ef21af69ad3ba042feec4fca429c90d98f29c9da1f1906156761 /opt/hermes/.venv/lib/python3.14/site-packages/tornado/test/escape_test.py
+PrivateKey 2c95ec86909e3299af80778674140159a44c2b8c8422f31a82e81d40572f0c74 /opt/hermes/.venv/lib/python3.14/site-packages/tornado/test/test.key
+URI 8f2fad8d82532ee3267a29f1f4612bc68d8c248950e89a57ac3415c0548bf275 /opt/hermes/.venv/lib/python3.14/site-packages/urllib3/util/__pycache__/url.cpython-314.pyc
+URI 8f2fad8d82532ee3267a29f1f4612bc68d8c248950e89a57ac3415c0548bf275 /opt/hermes/.venv/lib/python3.14/site-packages/urllib3/util/url.py
+URI 5c705d4999c147cf94aad463bff77c732fa452ed9482f1a9ae66b00b6653acfc /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api-1.2.4.dist-info/METADATA
+URI 762b2e546df8a7f13d0532436ae0e61d1beae977ff65363b9b02aed964a71748 /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api-1.2.4.dist-info/METADATA
+URI 83be8f352752f521ab02b2059fc3d3fe5484b850c50141e2e13d7f8e29c94c17 /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api-1.2.4.dist-info/METADATA
+URI d003e7c1b2051e57969c44bb8af065e4c99af1add905ddc124c395f818af8fbf /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api-1.2.4.dist-info/METADATA
+URI 5c705d4999c147cf94aad463bff77c732fa452ed9482f1a9ae66b00b6653acfc /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/__pycache__/test_cli.cpython-314.pyc
+URI 762b2e546df8a7f13d0532436ae0e61d1beae977ff65363b9b02aed964a71748 /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/__pycache__/test_cli.cpython-314.pyc
+URI 8e62d8f1e59059ac44923ad79c902abc95fd3cf0126826dc0b6406facbbc0aff /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/__pycache__/test_proxies.cpython-314.pyc
+GoogleGeminiAPIKey 2069e5dd95e4387126bebff5dab03908eec6b118f74220321b46785f6b8f5d48 /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/assets/youtube.html.static
+GoogleGeminiAPIKey 2ce7d742f199587ae556b9caa71078b942e0c76edb011c5ca633f5a121fb4c0c /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/assets/youtube.html.static
+GoogleGeminiAPIKey 31043aae8be22df7c8159c11f0b029a8a0da56817f00ea996a37cc48db57482c /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/assets/youtube.html.static
+GoogleGeminiAPIKey 3651cf9c6b54a158b3261250d48e317504e8d69f40c07d59c79dcf213f4861d5 /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/assets/youtube.html.static
+GoogleGeminiAPIKey 4e6e9692d76c1c2182fccb3b165c69b1bf1156de2ade7107152f84323928af75 /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/assets/youtube.html.static
+URI 5c705d4999c147cf94aad463bff77c732fa452ed9482f1a9ae66b00b6653acfc /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/test_cli.py
+URI 762b2e546df8a7f13d0532436ae0e61d1beae977ff65363b9b02aed964a71748 /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/test_cli.py
+URI 0e55c2e62017f4e22174114d4bdd362d67760cdd796cf3c3ae5f910cc2946f9c /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/test_proxies.py
+URI b2b940bb902a88c717fe84820922b1efa48aa435833575184cb110fead037096 /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/test_proxies.py
+URI bf766a99a95dc4b5464a4f4e87e3cab9e65f180d725410ae0908d5626c937515 /opt/hermes/.venv/lib/python3.14/site-packages/youtube_transcript_api/test/test_proxies.py
+URI 8f2fad8d82532ee3267a29f1f4612bc68d8c248950e89a57ac3415c0548bf275 /opt/hermes/tools/python-3.14.9+20261021-linux-<arch>/lib/python3.14/site-packages/pip/_vendor/urllib3/util/__pycache__/url.cpython-314.pyc
+URI 8f2fad8d82532ee3267a29f1f4612bc68d8c248950e89a57ac3415c0548bf275 /opt/hermes/tools/python-3.14.9+20261021-linux-<arch>/lib/python3.14/site-packages/pip/_vendor/urllib3/util/url.py
+URI 64100ebc51bb20e8aedd2f0aa79cfb500eedd297f1eed0f92cd01f0f366ebb51 /opt/hermes/tools/python-3.14.9+20261021-linux-<arch>/lib/tcl9/9.0/http-2.10.2.tm
+PrivateKey 3614a16724a436335327a3fcc150bcf749c55e195246dd76d639d339f5d1feab /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Cipher/__pycache__/test_pkcs1_15.cpython-314.pyc
+Wit 25e6b74b92e311f8ac757bc21943bc953c2fd71b58c6cf71117e3fa07c3ede3a /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/IO/__pycache__/test_PKCS8.cpython-314.pyc
+Wit e2985479dfb0d1ab15183451064d368f89e4156eb9a9766f16c497907f4c353e /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/IO/__pycache__/test_PKCS8.cpython-314.pyc
+Wit ec9e82b182204e851f07a901943d47997fce94db88a598b817d4c972abed595a /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/IO/__pycache__/test_PKCS8.cpython-314.pyc
+PrivateKey 04df1da055de68c4fdf54cf420e51a1c70fe8eb1a2cbd3230e2abb4e84f9c654 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
+PrivateKey 46cc08406576a28fb17273d7c9f8ba183053d3e471b8394881ea615109ef5dd0 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
+PrivateKey 5d718c4beea8435cc1cc0a4970ca85bd20eeaa52d090a969f691d32281b07ea6 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
+PrivateKey 88e9c392c493b3f7fd569cd8339a4a33a3c2d77e897ed0ab91b2ff4efa341d57 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
+PrivateKey 50cd868e4ead130ab3e0527e925be235ce845c05fdd4941d5efd3bca88136ed3 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_DSA.cpython-314.pyc
+PrivateKey 406dedadf83d8e71d3afc00220c4135ad5fc4dda0a4172bfae148c88486258a4 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 4db62d221de9872feab77ae6f510d1cde6e787aa5ea02c8c454cd2033e37510b /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 4eb38012a32b8def50e7272147fd269bc60d0b10342696aec980e300b978b5b4 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 79d5f34c679ffd6a55803adab3bfd0b71849b44d7a82f7bee5dd4c1ecba1bb85 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 7f138328dd7a5a6708c86b13d46cc1bd3ee60d413b067078f518f89b65c750da /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey a35f78def0453aa13a0e62f1efd3918e7bd5d341a2c3483c8ebaa88192cc0c3c /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey be294d1fe8706d25b19a7c1118e065cd2ac603fb5c4b8971c25bb8660cb264e3 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey bf100ed75dc78c28e2e852b40c4c512197aa1f0e77739b6b16f8059494dd8d08 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey dc3ff4aacf6f348ef45945a88e569acaf5c63067e60276712983583956cd5c93 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 46852ee862d886933283b94f1c831dc64f392f5de58a61ae1de3d3ee21af0883 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
+PrivateKey 9f9e17d3992032cbc462cbf2e9587f6d3eb493146951b89f3c0622878a208b33 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
+PrivateKey a6acd9ab7009c797e538e70867f79da127065e3845b6c3d3ac340822438d2241 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
+PrivateKey a6acd9ab7009c797e538e70867f79da127065e3845b6c3d3ac340822438d2241 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Signature/__pycache__/test_pkcs1_15.cpython-314.pyc
+PrivateKey c0310f34e4f368828f3e5e7cfe13ac8f06002cccf2cd8a9344cc5fa0a7f772c4 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Signature/__pycache__/test_pss.cpython-314.pyc
+URI 96bd4525c39219955c0414226782a98b444f518ecb378ed7be8c3da4588c9d88 /opt/hermes/uv-cache/archive-v0/*/botocore/__pycache__/httpsession.cpython-314.pyc
+URI 3d6e008451b0edcc8d3524508217185561c5a2851b4379ecaeb228460d0f6f10 /opt/hermes/uv-cache/archive-v0/*/httpx/__pycache__/_urls.cpython-314.pyc
+URI 3d6e008451b0edcc8d3524508217185561c5a2851b4379ecaeb228460d0f6f10 /opt/hermes/uv-cache/archive-v0/*/httpx2/__pycache__/_urls.cpython-314.pyc
+URI 27e9df13fb76130ec4cd3e2137728321961e4820ad4cd685ddff90332e347da4 /opt/hermes/uv-cache/archive-v0/*/pydantic/__pycache__/networks.cpython-314.pyc
+URI 7f935aceca16787b40d8d192fa7584099f02faf355d8e6046efc816da5936c34 /opt/hermes/uv-cache/archive-v0/*/pydantic/__pycache__/networks.cpython-314.pyc
+URI ae7c9f95165aff0b836da5283e9c119d1c8d7ad9d169aba95874044b1b03fd55 /opt/hermes/uv-cache/archive-v0/*/pydantic/__pycache__/networks.cpython-314.pyc
+URI ca89328d0d75906f2dab25fd971d5ff2333b6c5115178ceacc537b96d8c080e6 /opt/hermes/uv-cache/archive-v0/*/pydantic/__pycache__/networks.cpython-314.pyc
+URI 1f23f000a41dac59d49efdf591766fcc29cdee74beedbf19455a6fb0519e6390 /opt/hermes/uv-cache/archive-v0/*/slack_sdk/rtm/__pycache__/__init__.cpython-314.pyc
+URI 451bad00e448516f1c283bf06dfe484363eeeb1f7530a14b0eb790feacc41b33 /opt/hermes/uv-cache/archive-v0/*/tornado/test/__pycache__/escape_test.cpython-314.pyc
+URI 70d9cb09535d7ef1a68c59303660e9b66e39934b89929fa101d606db5e8fe5d4 /opt/hermes/uv-cache/archive-v0/*/tornado/test/__pycache__/escape_test.cpython-314.pyc
+URI 96909d1c0121ef21af69ad3ba042feec4fca429c90d98f29c9da1f1906156761 /opt/hermes/uv-cache/archive-v0/*/tornado/test/__pycache__/escape_test.cpython-314.pyc
+URI a97969954a6a0e967e27b13f9d2f85881382b48e2f8c61b55b579223f1cb0ef9 /opt/hermes/uv-cache/archive-v0/*/tornado/test/__pycache__/escape_test.cpython-314.pyc
+URI 8f2fad8d82532ee3267a29f1f4612bc68d8c248950e89a57ac3415c0548bf275 /opt/hermes/uv-cache/archive-v0/*/urllib3/util/__pycache__/url.cpython-314.pyc
+URI 5c705d4999c147cf94aad463bff77c732fa452ed9482f1a9ae66b00b6653acfc /opt/hermes/uv-cache/archive-v0/*/youtube_transcript_api/test/__pycache__/test_cli.cpython-314.pyc
+URI 762b2e546df8a7f13d0532436ae0e61d1beae977ff65363b9b02aed964a71748 /opt/hermes/uv-cache/archive-v0/*/youtube_transcript_api/test/__pycache__/test_cli.cpython-314.pyc
+URI 8e62d8f1e59059ac44923ad79c902abc95fd3cf0126826dc0b6406facbbc0aff /opt/hermes/uv-cache/archive-v0/*/youtube_transcript_api/test/__pycache__/test_proxies.cpython-314.pyc
+
+# Hermes' photon sidecar's npm packages: OpenTelemetry's semantic
+# conventions' example URLs, and zod's test strings.
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/experimental_attributes.d.ts
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/experimental_attributes.js
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/experimental_attributes.js.map
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/stable_attributes.d.ts
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/stable_attributes.d.ts
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/stable_attributes.js
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/stable_attributes.js
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/stable_attributes.js.map
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/stable_attributes.js.map
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/trace/SemanticAttributes.d.ts
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/trace/SemanticAttributes.js
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esm/trace/SemanticAttributes.js.map
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/experimental_attributes.d.ts
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/experimental_attributes.js
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/experimental_attributes.js.map
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/stable_attributes.d.ts
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/stable_attributes.d.ts
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/stable_attributes.js
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/stable_attributes.js
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/stable_attributes.js.map
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/stable_attributes.js.map
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/trace/SemanticAttributes.d.ts
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/trace/SemanticAttributes.js
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/esnext/trace/SemanticAttributes.js.map
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/experimental_attributes.d.ts
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/experimental_attributes.js
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/experimental_attributes.js.map
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/stable_attributes.d.ts
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/stable_attributes.d.ts
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/stable_attributes.js
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/stable_attributes.js
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/stable_attributes.js.map
+URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/stable_attributes.js.map
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/trace/SemanticAttributes.d.ts
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/trace/SemanticAttributes.js
+URI 799d94be51099a6b3b40c691fbdfea4c40227d7bed8cd612b1168e2248b20ceb /opt/hermes/plugins/platforms/photon/sidecar/node_modules/@opentelemetry/semantic-conventions/build/src/trace/SemanticAttributes.js.map
+URI 20e8161738e7f6c12f8940886a058e4fb5ffd5ef2edcff390e540324c836db42 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/zod/src/v4/classic/tests/string.test.ts
+MongoDB 02dcb805b20da316933d63e8e2b302bf6bb49b978d59b3a587a9992e28f5dcd0 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/zod/src/v4/classic/tests/template-literal.test.ts
+MongoDB 1f6289cb84d249f2e4972e110abb08a622a9901c6ad7e1977fb2aca1fc9f2b9d /opt/hermes/plugins/platforms/photon/sidecar/node_modules/zod/src/v4/classic/tests/template-literal.test.ts
+MongoDB 4307c07d3c8932205277c4b955299b434cd16041eb001fa4625a6f8034cc6fe2 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/zod/src/v4/classic/tests/template-literal.test.ts
+MongoDB 4c8723ffa6f5a6e802def8fe7a0ef391cd304de48e7d6e3bf480c19593197dd3 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/zod/src/v4/classic/tests/template-literal.test.ts
+MongoDB 5e9f8d433c1895a3391fab64fd6cc945e526f258368db6328e682e012fa8bd00 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/zod/src/v4/classic/tests/template-literal.test.ts
+MongoDB aa262e5c6d4b603ea715d4993758d5356f27ae60fc78e11ac0a87dba1cc0b6c3 /opt/hermes/plugins/platforms/photon/sidecar/node_modules/zod/src/v4/classic/tests/template-literal.test.ts
+
+# Hermes' own files, at its pinned release: the plugin catalog's commits,
+# pinned by SHA beside a vendor's name; its redaction helpers' and tests'
+# example connection strings; examples in skills' references.
+SQLServer aa79eb842b75181074b2974b97c50d3a9291887f2f6cf47088550c7d32a43d8c /opt/hermes/agent/redact_connstr.py
+URI 0eab8bb44e2f426e07fda38849d3dab754df7d57b542fb06d2731e1128861f96 /opt/hermes/agent/redact_db_url.py
+URI 81031125fb285313f8beca9de9f772ca707c9ab227c5e23e065e17cde8ff615f /opt/hermes/apps/desktop/electron/native-token-store.test.ts
+URI 24ffea1777587305a1a035392e52e2d316fae24b9587e237cd5df7b3e1bdbab2 /opt/hermes/apps/desktop/electron/updater/app-installer-strategy.test.ts
+URI ed4010b00bb08314bc602e498a262a8c8a823dfba7f7553fa3639b846901fa3a /opt/hermes/apps/desktop/src/components/assistant-ui/markdown-text.media.test.tsx
+URI c6a5271c69474ff8581d9effc54698b90ca95e37e14c04f9487df775d0034bd2 /opt/hermes/evals/__pycache__/cron_error_diagnostics.cpython-314.pyc
+URI c6a5271c69474ff8581d9effc54698b90ca95e37e14c04f9487df775d0034bd2 /opt/hermes/evals/cron_error_diagnostics.py
+URI df5d0c0b6699181dcdecf0b5d53d60b7bc18ad36a9d306faa058306242584253 /opt/hermes/gateway/platforms/__pycache__/base.cpython-314.pyc
+URI df5d0c0b6699181dcdecf0b5d53d60b7bc18ad36a9d306faa058306242584253 /opt/hermes/gateway/platforms/base.py
+Dockerhub 1705e9c660a330470572f8f9f1bc4be0a078670ffb5290307447c2c376b8e1a6 /opt/hermes/optional-skills/mlops/training/unsloth/references/llms-full.md
+Dockerhub 5079c3052054772fbea5d02edc85fe8b9a1a3d662f1bf0e9e3994683cb6fa36b /opt/hermes/optional-skills/mlops/training/unsloth/references/llms-full.md
+Dockerhub 1705e9c660a330470572f8f9f1bc4be0a078670ffb5290307447c2c376b8e1a6 /opt/hermes/optional-skills/mlops/training/unsloth/references/llms-txt.md
+Dockerhub 5079c3052054772fbea5d02edc85fe8b9a1a3d662f1bf0e9e3994683cb6fa36b /opt/hermes/optional-skills/mlops/training/unsloth/references/llms-txt.md
+URI fd73a17568798cf91bb8eb66cac520c44f15018594616b1e19f8342f11deb808 /opt/hermes/optional-skills/research/scrapling/SKILL.md
+CloudflareApiToken 408f6a85560e938e039a1c9e1bc890336b44c9281acf4aec9104fc6c050ddb7d /opt/hermes/plugin-catalog/cloudflare-sandbox.yaml
+CloudflareApiToken 0d75f13afc2b0bccc374512467b5b1db55009e67a2e369cd923f12ea79aec191 /opt/hermes/plugin-catalog/cloudflare-web-search.yaml
+CloudflareApiToken 6c97258fc11e3ac042cb4a65d4e774e940902e5a56f154d2abc9d2548292b5c6 /opt/hermes/plugin-catalog/cloudflare-workers-ai-provider.yaml
+Hunter 1bc813a90dd93ae221187a06b8657dbeb5173449213fd466dcdb444b981ea786 /opt/hermes/plugin-catalog/contract-hunter.yaml
+Circle 8a73c91a8c4dc95510c087e1716ad4e6234c99722d585a4baabf02cd93705616 /opt/hermes/plugin-catalog/datacircle.yaml
+Deepgram 93c29e9a16c60609660924910d3b4c6e72c20708777bebeed29a7828f5e6728b /opt/hermes/plugin-catalog/deepgram-voice.yaml
+GitHubOauth2 f294d741f57f261ef3113a2b7f9234952b190e443ba71e0218a6bdec4db24c9f /opt/hermes/plugin-catalog/soloknuckle.yaml
+URI eb741ce369faae1c3c53abe163fc742c483e1547488a709534c77cbd9377b6a4 /opt/hermes/tests-js/bundle-inputs.test.mjs
+
+# Programs the image downloads, at pinned releases, or builds from public
+# source: gws (Google's Workspace CLI), cua-driver, simplex-chat, and
+# sandbox-shim (Cloudflare's sandbox SDK): strings in the binary a
+# detector reads as a key, such as a 32-character string beside "box" (as
+# in sandbox, inbox, checkbox).
+ProtocolsIO 501787a260f294916c7b493eb198a8c7a52e75b75183f539a59435c6331c2d32 /opt/fragment/bin/simplex-chat
+ProtocolsIO cbb407c553d4df8347de226ae503d31e44acc0991bc6a031a48cfb1f80745c73 /opt/fragment/bin/simplex-chat
+Box 12fa47bafdaa96c54e5a52373de8e19e4a1dbb25176874ae5664b23b916b6929 /opt/gws/gws
+Box 2d45c6344ff9b27e1ec5f7f1c38d3c4a216d80156a237d9650f3bd6bd2728e3a /opt/gws/gws
+Box 39153fa5cdd8129fb9448bc4711f7189636be9566f33b4cc449ed5e319fdc526 /opt/gws/gws
+Box 4058639beabd8cef4aac6240e146c921be512c5ffbda66bca5448525eb3e1811 /opt/gws/gws
+Box 41b7476d6d0823e3d85fb694cc202d4be7cb512bde82eee927fee113171a1c0e /opt/gws/gws
+Box 55ccd76a8b03544c3530c21ddf156422d81654b94258c0861c036990f3c203fc /opt/gws/gws
+Box 579932a53c088af3cdf83b2be0b5e133211afdbe64e7293e87b4bf4529dfdcf3 /opt/gws/gws
+Box 63c16907b6a24c88c8a4386f89c3e7f777cc020c4fe3bc20b327c82a39b79c33 /opt/gws/gws
+Box 6734d612be650849f508e60cdae5a10ca55251375e7a72a8623d272ce1e02b8f /opt/gws/gws
+Box 8c6f883957be42e76a7c702c16dd3023330f4fccf87713960b3b462542031bae /opt/gws/gws
+Box 903af0109586cdd1e38008d4b5f72569f29401026f8414595d842c1238859757 /opt/gws/gws
+Box 910b2fdb56459d8892b643ab4099b060789e00eece7bcaaf51c912d9c7d96333 /opt/gws/gws
+Box 97bd4ab3fe28203db42b34fbcfeb5200271c65f4b5de4a0691938fc8573dcb9a /opt/gws/gws
+Box b0e57b0a7417dba994adcb7a5f01a8ead3e4f60bb9fb4daa5109de26ccc036e1 /opt/gws/gws
+Box c6fdef95004260c995279c5de7e80863472c4ca0f26ec3c8bccbe82acca424f4 /opt/gws/gws
+Box d2e03d4b9528c26fd444cb328d2741c120bd28707c5d5ffef14d5e4f0c14447e /opt/gws/gws
+Box d71e3f20309f01daac091ecea38776b87bfe0e543f60dff80c5220cd8d3d55ce /opt/gws/gws
+Box dee4d6398e851504f8d9ebab2aff7591c7cb0990500940b0a1b6ce9ede2859bd /opt/gws/gws
+Box e594bbc20f4f78072793afcc88306465eb11b5f39d9df2bd3c5f5ab6d03d2afa /opt/gws/gws
+Box e8215c62191fb17aff2beb49d8cd6114d3f6816e8002ab714cde0cc6ca8667c7 /opt/gws/gws
+Box ecb97e08877e73961c61a7cc0ec60fd4d637f61d71557f55fd388dfff9ab55f6 /opt/gws/gws
+Box f2bd3741788bdde0ae4301724671a79eabef862c26eef560dd51f11d65c3fa91 /opt/gws/gws
+Box 1820e2daff0c8669ba3c2cd97d04b98f5a21a8696f5d49cedbe372cf7104ef30 /usr/local/bin/cua-driver
+Box 1b767d7fb53e0a97359f9e215dab9c320e5f89ffc5e6453139f8e17eb56696a4 /usr/local/bin/cua-driver
+Box 1e9cba73a008ff5adec0b4a628063b6fc3049b740590d4a7e309db2a1d5a6266 /usr/local/bin/cua-driver
+Box 5add06a81f072406060cbd9f3a350374bba9daaa609dd80c9d0707bd61f91b35 /usr/local/bin/cua-driver
+Box 5dfa99488db04a0fd98596dc502aa63b13091438fc84e570c84235356fd419b1 /usr/local/bin/cua-driver
+Box 642c4dff6b581bc787e9f7cc506122c27c50b8b2f38c9a4c632d0ae1b7cf9692 /usr/local/bin/cua-driver
+Box 65e717af82d54b6eea12e33083398dd157b36f2989d0f5643b96ddfe1096a992 /usr/local/bin/cua-driver
+Box 713a5b40d07d03164b2e2e51f60e7f78d66bcc321c4b3a586cf234f85c5adb67 /usr/local/bin/cua-driver
+Box 7234eb9ebaad4e87409fe26ac7968c587a60c3b4c3f3b539853ea6dcd65c5a86 /usr/local/bin/cua-driver
+Box 7d196cc068bad3a900d67d8e91cf8eefa783e8e14ed2213e4703f778e491e6b5 /usr/local/bin/cua-driver
+Box 8709ae71464f4457f8f7c72f75d2195b70354056f00b2fe181ca1e4f7b475536 /usr/local/bin/cua-driver
+Box 923b95c56dd89d947d82e977c6f85a599e3a4fcf9e56d1bb91b9ac410ce1b9b0 /usr/local/bin/cua-driver
+Box bd14610ad9cca8abfa1e4f322bcaa766c1ae2f4012848ad019524924bf228d80 /usr/local/bin/cua-driver
+Box c37951e007c6fbc831f6037bff7ff3b6da02d7d9cb39f7f96fa514fca3229e37 /usr/local/bin/cua-driver
+Box cc5ab08a171a073d11bb57ced751c4e953ee30b91aa2e4785d1410a341a77918 /usr/local/bin/cua-driver
+Box da09dd8547607ded21aa6ced2494a905c7b801ef7aa7d2eca6ab9e6231489463 /usr/local/bin/cua-driver
+Box ed3c515074e9fa20f380fcb651bcfb2decfcce0a730ee865a9272b053b6f98ab /usr/local/bin/cua-driver
+BoxOauth 977412bd73db8120fee7e7cbd27acb73575d9ef7e0dc1b1c179419d61f65f37d /usr/local/bin/cua-driver
+BoxOauth fe0805d29f73717e787b737a2aa601da2e502b7a8a2e774c9785181262fa8db8 /usr/local/bin/cua-driver
+Box 06f0bb870adc3f3d6a74331a4145400bc19f62033ec420a0a7424d5170aa5851 /usr/local/bin/sandbox-shim
+Box 095edaa13a31125d1c38271c565876e4abde93c82ec6e949d4987481614cba76 /usr/local/bin/sandbox-shim
+Box 0be8fe77d01bc1358f253474c3d4429cff639e5745944364f00e9a5ad46b80c4 /usr/local/bin/sandbox-shim
+Box 197444d2d94ff0f3de87cce534e1e6ae6ceee2eb621499e7f63f3750d62568bf /usr/local/bin/sandbox-shim
+Box 1a77b11d2b0bcf089914357c0b307deababadff539738ba4b376da69f11f4b56 /usr/local/bin/sandbox-shim
+Box 3c074e9aff2ca91832be918d8c5dfed3e1492df7e675a70f8dac5b83a43885d9 /usr/local/bin/sandbox-shim
+Box 45fd289e045815b8dfaccadc9f8bfff0f44c5cd29002f144ae3bfaa8cf802476 /usr/local/bin/sandbox-shim
+Box 5353927635d5e5891f9b2fb3a00db77ef7eb68da57b6366e55faad257d2e6938 /usr/local/bin/sandbox-shim
+Box 55e96a6520c2d0a158118e2e24b2701bab019029adc3832e98c0db5d47ffdb18 /usr/local/bin/sandbox-shim
+Box 5aa743917fffefae4538e9d0aafe7698505cabf1e859cd728dea6145c3b2858f /usr/local/bin/sandbox-shim
+Box 61dded9d1ccc3763fabb3bbfa48a3b8d9b517fe48fda631d3dadff718b58a69f /usr/local/bin/sandbox-shim
+Box 61e3c0ce31cde5ae9a5b3e71782133ddd50144b9501058db3f2604d7d8fc7e39 /usr/local/bin/sandbox-shim
+Box 63cf05fe3ae095de3f60949238bad261b9b955e97ce690f863416273316cc9f7 /usr/local/bin/sandbox-shim
+Box 6538a19537b4a3a45b006c3d04fa3edafa4f82c5de74d5ecb3b87676d1f010f8 /usr/local/bin/sandbox-shim
+Box 71f4e419ea3b6fdd2ecd29e2a665e30e9a1f9c817e231e07d7dd602d3d306011 /usr/local/bin/sandbox-shim
+Box 766178887c05975bf6c8a7b5ee9e8c97ef7e01c586e121d85796896e6a256031 /usr/local/bin/sandbox-shim
+Box 817009f55740b27eb0e7da7d00e18e65ed776770285ccb85fdf77a2449a894cc /usr/local/bin/sandbox-shim
+Box a09fa9a345612358a9a157395ce50796600b9e5a3420ae1cd8776c0b8f6e972d /usr/local/bin/sandbox-shim
+Box b1a53fef8c45f57839d31b818fd1562e4fabb9470a774a08dacd22fb9a37b941 /usr/local/bin/sandbox-shim
+Box bb9d7ebed13b3c511b823108a0cc08c7e258f1e5731422599aa04c9683937e2c /usr/local/bin/sandbox-shim
+Box d9baa77c227f291fe9441c46f47568a224d6c47462434166db76025dbf1a098f /usr/local/bin/sandbox-shim
+Box e22d31cc3e2c0f54b7bc302020556ce79874c8a58e40d733b45727764d6a0bad /usr/local/bin/sandbox-shim
+Box e6ce26fdd596661c0d96b778aff2f9947dac1a86eee0f541feeeea3776a6b5a0 /usr/local/bin/sandbox-shim
+Box eceb861ce848ca99400fba0829bf41ec1120d72ba9d77f3a9beb31c3975b353c /usr/local/bin/sandbox-shim
+Box f393ea61cef4be42f5cf96496cff117352b897aee0390e3f491b306b2a97cd87 /usr/local/bin/sandbox-shim
+
+# PyPI and npm packages the image installs: Playwright's bundled example
+# URLs, and a checksum beside "box" in pypdfium2's metadata.
+URI 09b3e22d82293fc5750d81df59f974af4e45c6346723ee614016ce9546d5e365 /opt/fragment/python/playwright/driver/package/lib/coreBundle.js
+Box b1af8a98a11de4100bb3094949b068481252d5673d43661f44d4fb363b8f8a4f /opt/fragment/python/pypdfium2-5.13.0.dist-info/METADATA
+URI 09b3e22d82293fc5750d81df59f974af4e45c6346723ee614016ce9546d5e365 /usr/local/lib/node_modules/playwright/node_modules/playwright-core/lib/coreBundle.js

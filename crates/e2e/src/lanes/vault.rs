@@ -3,8 +3,9 @@
 //! that no answer, list or log ever names; an agent, even their own, is
 //! refused every route; another person sees none of them; each refusal of
 //! a bad secret writes nothing; the limit holds; set again with no value,
-//! one keeps its value and goes where it is set to; and a restart keeps
-//! them.
+//! one keeps its value and goes where it is set to; a restart keeps them;
+//! and the CLI lends one to an app (FIN-615, PR 12; its fills are the jobs
+//! lane's, `lent`).
 use anyhow::Result;
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
@@ -123,7 +124,8 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
         ("a host with a scheme", "k1", json!({ "value": "v", "hosts": ["https://api.linear.app"], "agents": agents })),
         ("no agent", "k1", json!({ "value": "v", "hosts": ["api.linear.app"], "agents": [] })),
         ("an agent that is no fragment name", "k1", json!({ "value": "v", "hosts": ["api.linear.app"], "agents": ["ada"] })),
-        ("a value with a space", "k1", json!({ "value": "has space", "hosts": ["api.linear.app"], "agents": agents })),
+        ("a value with a space for a query parameter", "k1", json!({ "value": "has space", "hosts": ["api.linear.app"], "place": { "query": "key" }, "agents": agents })),
+        ("a value with an invisible character", "k1", json!({ "value": "has\u{200b}zwsp", "hosts": ["api.linear.app"], "agents": agents })),
         ("a name of another form", "Linear_1", json!({ "value": "v", "hosts": ["api.linear.app"], "agents": agents })),
         ("a provider's name", crate::SWAP_ROUTER, json!({ "value": "v", "hosts": ["api.linear.app"], "agents": agents })),
         ("two places", "k1", json!({ "value": "v", "hosts": ["api.linear.app"], "place": { "header": "authorization", "query": "key" }, "agents": agents })),
@@ -139,7 +141,73 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
         let after = names(api, &ada)?.1;
         s.ok(&format!("{why} is refused (400), and nothing is written"), r.status == 400 && after == before, &r);
     }
+    // FIN-1144: a paste's ends trimmed, a space inside kept for a header or
+    // basic auth; a refusal says what and where, never the value
+    let dee = api.person()?;
+    let spaced = format!(" {} inside \n", sentinel());
+    let header = put(api, &dee, "spaced-header", &json!({ "value": spaced, "hosts": ["api.example.com"], "place": { "header": "authorization", "format": "Token {}" }, "agents": agents }))?;
+    let basic = put(api, &dee, "spaced-basic", &json!({ "value": spaced, "hosts": ["api.example.com"], "place": { "basic": "password" }, "agents": agents }))?;
+    let again = put(api, &dee, "spaced-header", &json!({ "value": spaced, "hosts": ["api.example.com"], "place": { "header": "authorization", "format": "Token {}" }, "agents": agents }))?;
+    s.ok(
+        "a value with a space inside and spaces at its ends is kept for a header or basic auth, never named in an answer; put again, the same",
+        header.status == 200 && basic.status == 200 && again.status == 200 && again.body["place"] == header.body["place"] && ![&header, &basic, &again].iter().any(|r| r.text.contains(spaced.trim())),
+        format!("{header} {basic} {again}"),
+    );
+    let hidden = sentinel();
+    let pasted = format!("{hidden}\u{200b}");
+    let refused = put(api, &dee, "zwsp", &json!({ "value": pasted, "hosts": ["api.example.com"], "agents": agents }))?;
+    let queried = put(api, &dee, "spaced-query", &json!({ "value": "ab cd", "hosts": ["api.example.com"], "place": { "query": "key" }, "agents": agents }))?;
+    let at = hidden.chars().count();
+    s.ok(
+        "a refused paste says what kind of character and after which, never the value: an invisible one, and a space in a query parameter",
+        refused.status == 400
+            && refused.body["message"].as_str().is_some_and(|m| m.contains(&format!("an invisible character after the {at}th character")) && m.contains("copying from a message app"))
+            && !refused.text.contains(&hidden)
+            && queried.status == 400
+            && queried.body["message"].as_str().is_some_and(|m| m.contains("a space after the 2nd character") && m.contains("query parameter")),
+        format!("{refused} {queried}"),
+    );
     s.ok("refused puts with no value leave the secret each named as it was", held(api, "nostr-kept")? == kept_before && held(api, "linear")?["place"] == json!({ "header": "x-api-key", "format": "{}" }), held(api, "nostr-kept")?);
+
+    // with `held`, a put lands only on the secret as its writer read it
+    // (Settings → Secrets): a new one for `none`
+    let read = held(api, "linear")?;
+    let rev = read["revision"].clone();
+    let place = json!({ "header": "x-api-key" });
+    let wider = json!({ "hosts": ["api.linear.app", "uploads.linear.app"], "place": place, "agents": agents, "held": rev });
+    let stale = put(api, &ada, "linear", &json!({ "hosts": ["api.linear.app", "uploads.linear.app"], "place": place, "agents": agents, "held": "0".repeat(64) }))?;
+    let taken = put(api, &ada, "linear", &json!({ "value": sentinel(), "hosts": [], "agents": agents, "held": "none" }))?;
+    let unchanged = held(api, "linear")? == read;
+    let onto = put(api, &ada, "linear", &wider)?;
+    let behind = put(api, &ada, "linear", &json!({ "hosts": ["api.linear.app"], "place": place, "agents": agents, "held": rev }))?;
+    let widened = held(api, "linear")?;
+    let fresh = put(api, &ada, "k-held", &json!({ "value": "v", "hosts": [], "agents": agents, "held": "none" }))?;
+    s.ok(
+        "a put that names the revision it read lands only on that one: a stale one, or `none` for a name kept, is refused (409) and nothing is written; `none` makes a new one; its answer names the revision a list then reads",
+        rev.as_str().is_some_and(|r| r.len() == 64)
+            && stale.status == 409
+            && taken.status == 409
+            && unchanged
+            && onto.status == 200
+            && behind.status == 409
+            && widened["hosts"] == json!(["api.linear.app", "uploads.linear.app"])
+            && widened["revision"] != rev
+            && onto.body["revision"] == widened["revision"]
+            && fresh.status == 200,
+        format!("{stale} {taken} {onto} {behind} {fresh}"),
+    );
+    // as it was, for the checks after
+    put(api, &ada, "linear", &json!({ "hosts": ["api.linear.app"], "place": place, "agents": agents, "held": widened["revision"] }))?;
+    // a removal that names the revision it read the same
+    let k_rev = held(api, "k-held")?["revision"].as_str().unwrap_or_default().to_string();
+    let stale_rm = api.signed(&ada, "DELETE", &format!("/api/vault/k-held?held={}", "0".repeat(64)), None)?;
+    let kept = names(api, &ada)?.1.iter().any(|n| n == "k-held");
+    let removed = api.signed(&ada, "DELETE", &format!("/api/vault/k-held?held={k_rev}"), None)?;
+    s.ok(
+        "a removal that names the revision it read removes only that one: a stale one is refused (409) and the secret stays",
+        stale_rm.status == 409 && kept && removed.status == 200 && removed.body["removed"] == true && !names(api, &ada)?.1.iter().any(|n| n == "k-held"),
+        format!("{stale_rm} {removed}"),
+    );
 
     // who: their own agent, and another person
     let a = api.signed(&agent, "GET", "/api/vault", None)?;
@@ -159,6 +227,46 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
         format!("{b} {gone}"),
     );
 
+    // a lend: one app's name for a secret, and nothing else of it; advances revision so a concurrent Settings edit cannot wipe it
+    let lend = |keys: &Keys, secret: &str, app: &str, key: &str| api.signed(keys, "PUT", &format!("/api/vault/{secret}/apps/{app}"), Some(&json!({ "key": key })));
+    let linear_before = held(api, "linear")?;
+    let lent = lend(&ada, "linear", "dash--k3x9", "LINEAR")?;
+    let renamed = lend(&ada, "linear", "dash--k3x9", "LINEAR_KEY")?;
+    let linear_after = held(api, "linear")?;
+    let stale_after_lend = put(api, &ada, "linear", &json!({ "hosts": ["api.linear.app"], "place": linear_before["place"], "agents": agents, "held": linear_before["revision"] }))?;
+    let stale_rm_after_lend = api.signed(&ada, "DELETE", &format!("/api/vault/linear?held={}", linear_before["revision"].as_str().unwrap_or_default()), None)?;
+    let still_lent = held(api, "linear")?;
+    let keep_apps = put(
+        api,
+        &ada,
+        "linear",
+        &json!({ "hosts": ["api.linear.app"], "place": linear_after["place"], "agents": agents, "apps": linear_after["apps"], "held": linear_after["revision"] }),
+    )?;
+    let linear_after = held(api, "linear")?;
+    s.ok(
+        "a person lends a secret to an app: its binding alone changes (its hosts, place, agents and setAt as they were), its revision advances so stale puts/deletes are 409, and lent again under another name it is named once",
+        lent.status == 200
+            && lent.body["apps"] == json!([{ "app": "dash--k3x9", "key": "LINEAR" }])
+            && lent.body["revision"].as_str().is_some_and(|r| r.len() == 64 && r != linear_before["revision"].as_str().unwrap_or_default())
+            && renamed.body["apps"] == json!([{ "app": "dash--k3x9", "key": "LINEAR_KEY" }])
+            && renamed.body["revision"] == still_lent["revision"]
+            && renamed.body["revision"] != lent.body["revision"]
+            && stale_after_lend.status == 409
+            && stale_rm_after_lend.status == 409
+            && still_lent["apps"] == json!([{ "app": "dash--k3x9", "key": "LINEAR_KEY" }])
+            && keep_apps.status == 200
+            && linear_after["apps"] == json!([{ "app": "dash--k3x9", "key": "LINEAR_KEY" }])
+            && ["hosts", "place", "agents", "setAt"].iter().all(|f| linear_after[*f] == linear_before[*f])
+            && !lent.text.contains(&rotated),
+        format!("{lent} {renamed} {stale_after_lend} {stale_rm_after_lend} {keep_apps}"),
+    );
+    let (signer, missing, by_agent, bad_app) = (lend(&ada, "nostr-ada", "dash--k3x9", "NOSTR")?, lend(&ada, "nothing-here", "dash--k3x9", "K")?, lend(&agent, "linear", "dash--k3x9", "K")?, lend(&ada, "linear", "dash", "K")?);
+    s.ok(
+        "a lend of a key that signs is refused (400), of a secret not held 404, by their agent 403, to no app's name 400, and none writes anything",
+        signer.status == 400 && missing.status == 404 && by_agent.status == 403 && bad_app.status == 400 && held(api, "linear")? == linear_after && held(api, "nostr-ada")?["apps"].is_null(),
+        format!("{signer} {missing} {by_agent} {bad_app}"),
+    );
+
     // the limit: at most 64, a 65th refused, setting one again still fine
     for i in 0..64 {
         let r = put(api, &bob, &format!("k{i}"), &json!({ "value": "v", "hosts": ["api.example.com"], "agents": agents }))?;
@@ -167,6 +275,40 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
     let over = put(api, &bob, "k64", &json!({ "value": "v", "hosts": ["api.example.com"], "agents": agents }))?;
     let again = put(api, &bob, "k3", &json!({ "value": "w", "hosts": ["api.example.com"], "agents": agents }))?;
     s.ok("a vault keeps at most 64 secrets: a 65th is refused, and one set again is not a new one", over.status == 400 && again.status == 200 && names(api, &bob)?.1.len() == 64, format!("{over} {again}"));
+
+    // its hosts: at most 8, the catalog's counted too, which a computer's
+    // egress has room for (fragment_core::computer::egress)
+    let cy = api.person()?;
+    let to = |hosts: &[&str]| json!({ "value": "v", "hosts": hosts, "agents": agents });
+    for i in 0..8 {
+        let r = put(api, &cy, &format!("site{i}"), &to(&[&format!("h{i}.example.com")]))?;
+        anyhow::ensure!(r.status == 200, "put {i}: {r}");
+    }
+    let ninth = put(api, &cy, "site8", &to(&["h8.example.com"]))?;
+    let placed = put(api, &cy, "site0", &json!({ "hosts": ["h0.example.com", "h8.example.com"], "agents": agents }))?;
+    let (_, listed) = names(api, &cy)?;
+    s.ok(
+        "a vault sends to at most 8 hosts: a ninth is refused (400), set with a value or without, in words that say so, and eight secrets are still listed",
+        ninth.status == 400
+            && ninth.body["message"].as_str().is_some_and(|m| m.contains("at most 8 hosts") && m.contains("would make 9"))
+            && placed.status == 400
+            && placed.body["message"].as_str().is_some_and(|m| m.contains("at most 8 hosts"))
+            && listed.len() == 8,
+        format!("{ninth} {placed}"),
+    );
+    let shared = put(api, &cy, "site8", &to(&["h3.example.com"]))?;
+    let catalogs = put(api, &cy, "site9", &to(&[crate::SWAP_CONNECTION_HOST]))?;
+    let moved = put(api, &cy, "site7", &to(&["h9.example.com"]))?;
+    let gone = api.signed(&cy, "DELETE", "/api/vault/site1", None)?;
+    let freed = put(api, &cy, "site9", &to(&["h10.example.com"]))?;
+    s.ok(
+        "a host another secret goes to costs nothing more, and the catalog's counts as any other; a secret moved to a new host keeps eight; one removed frees its host",
+        shared.status == 200
+            && catalogs.status == 400
+            && catalogs.body["message"].as_str().is_some_and(|m| m.contains("at most 8 hosts") && m.contains("would make 9"))
+            && moved.status == 200 && gone.status == 200 && freed.status == 200,
+        format!("{shared} {catalogs} {moved} {gone} {freed}"),
+    );
 
     // restart: what was put is still there
     s.stop()?;
@@ -238,6 +380,29 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
             && ![&kept_text, &listed, &parked_list, &after].iter().any(|t| t.contains(&cli_key)),
         format!("{kept_text} / {listed} / {parked_list} / {} / {} / {after}", String::from_utf8_lossy(&new.stderr), String::from_utf8_lossy(&to_fill.stderr)),
     );
+    // an app lent one: said plainly where it is bound (SHIP IT, 2026-11-26)
+    let app_value = sentinel();
+    let lent = piped_cli(s, &api, &home, &["vault", "set", "cli-app", "--app", "dash--k3x9=API_KEY", "--to", "api.example.com"], &app_value)?;
+    let lent_text = String::from_utf8_lossy(&lent.stdout).into_owned();
+    let lent_list = String::from_utf8_lossy(&s.cli(&api, &home, &["vault", "list"]).stdout).into_owned();
+    s.ok(
+        "the CLI lends a secret to an app as the name its code fills, says anyone who can edit that app can make it use the key, and lists it so",
+        lent.status.success()
+            && lent_text.contains("secret cli-app set for dash--k3x9 as API_KEY, toward api.example.com")
+            && lent_text.contains("Anyone who can edit dash--k3x9 can make it use this key.")
+            && lent_list.contains("cli-app  api.example.com  for dash--k3x9=API_KEY")
+            && !lent_text.contains(&app_value)
+            && !lent_list.contains(&app_value),
+        format!("{lent_text} / {lent_list} / {}", String::from_utf8_lossy(&lent.stderr)),
+    );
+    let invisible = format!("{}\u{ad}", sentinel());
+    let soft = piped_cli(s, &api, &home, &["vault", "set", "cli-soft", "--agent", "ada--k3x9", "--to", "api.example.com"], &invisible)?;
+    let soft_text = format!("{}{}", String::from_utf8_lossy(&soft.stdout), String::from_utf8_lossy(&soft.stderr));
+    s.ok(
+        "the CLI shows the Vault's words for a refused paste, what kind of character and after which, never the value",
+        !soft.status.success() && soft_text.contains("an invisible character after the 39th character") && !soft_text.contains(invisible.trim_end_matches('\u{ad}')),
+        &soft_text,
+    );
     let empty = piped_cli(s, &api, &home, &["vault", "set", "cli-empty", "--agent", "ada--k3x9"], "")?;
     let argv = s.cli(&api, &home, &["vault", "set", "cli-argv", &piped, "--agent", "ada--k3x9"]);
     let gone = s.cli(&api, &home, &["vault", "rm", "cli-key"]);
@@ -251,7 +416,7 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
     let text = logs(s);
     s.ok(
         "no value put (a token, its rotation, a Nostr key) is in any node log",
-        !text.is_empty() && !text.contains(&value) && !text.contains(&rotated) && !text.contains(&nsec) && !text.contains(&kept_key) && !text.contains(&cli_key) && !text.contains(&piped),
+        !text.is_empty() && !text.contains(&value) && !text.contains(&rotated) && !text.contains(&nsec) && !text.contains(&kept_key) && !text.contains(&cli_key) && !text.contains(&piped) && !text.contains(&app_value),
         format!("{} bytes of logs", text.len()),
     );
     Ok(())

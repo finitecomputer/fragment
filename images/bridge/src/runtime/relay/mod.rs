@@ -72,8 +72,9 @@
 //! - a message quoting another carries Hermes' quoted reply.
 //!
 //! Every inbound is kept until Hermes acks it and handed again on its next
-//! dial (Hermes drops one it saw, by message id). A new dial replaces the
-//! one before.
+//! dial (Hermes drops one it saw, by message id), but a stopped turn's: one
+//! stopped or let go before Hermes took it is never handed again. A new
+//! dial replaces the one before.
 
 pub mod fetch;
 pub mod menu;
@@ -662,7 +663,11 @@ impl Loop {
     async fn command(&mut self, c: Command) {
         match c {
             Command::Start(ts) => self.start(*ts),
-            Command::Stop { turn } => {
+            // A turn let go by the bridge (gone quiet, its agent gone) is
+            // stopped as a Stop stops it, as Claude Code's is: once its
+            // proof is gone it goes on as no one's ask (FIN-720). Its end,
+            // should one come, is stale to the engine, which let it go.
+            Command::Stop { turn } | Command::Forget { turn } => {
                 let Some(f) = self.inflight.get_mut(&turn) else { return };
                 if f.acked || f.sent {
                     // Hermes has it (or may): interrupt it now, and again at
@@ -709,13 +714,14 @@ impl Loop {
                     self.tell(&turn, seq, &by, "owner", &words, &[]);
                 }
             }
-            Command::Forget { turn } => self.forget(&turn),
             Command::Tell { turn, seq, by, by_name, text, files, voice, .. } => self.tell(&turn, seq, &by, &by_name, &text, if voice { &files } else { &[] }),
             Command::Aside { agent, fragment, chat_name, simplex, turn, id, by, by_name, text } => {
                 // in the agent's chat, as it is, kept until Hermes acks it:
                 // Hermes takes a command mid-turn (`/steer` lands in the
                 // running turn after its next tool call) or beside none
-                let chat = wire::chat_id(&fragment, &agent);
+                // into the running turn's own conversation (a room's, too)
+                let running = turn.as_ref().and_then(|t| self.inflight.get(t)).map(|f| f.chat.clone());
+                let chat = running.unwrap_or_else(|| wire::chat_id(&fragment, &agent, None));
                 let profile = wire::profile(&agent);
                 let m = wire::Inbound { chat: &chat, chat_name: &chat_name, profile: &profile, message_id: &id, user_id: &by, user_name: &by_name, text: &text, media: &[], context: None, command: true, quote: None, topic: wire::topic(simplex) };
                 let buffer = format!("x-{id}");
@@ -777,7 +783,7 @@ impl Loop {
     }
 
     fn start(&mut self, ts: TurnStart) {
-        let chat = wire::chat_id(&ts.fragment, &ts.agent.fragment);
+        let chat = wire::chat_id(&ts.fragment, &ts.agent.fragment, ts.room.as_deref());
         let profile = wire::profile(&ts.agent.fragment);
         if let Some(old) = self.by_chat.get(&chat).cloned() {
             // The engine runs one turn of an agent in a chat at a time; a
@@ -893,8 +899,21 @@ impl Loop {
                 if let Some((_, tx)) = &self.conn {
                     let _ = tx.try_send(Message::text(wire::descriptor()));
                 }
-                // Every inbound not acked, in the order handed, then every
-                // answer, then every Stop: Hermes drops what it already saw.
+                // A stopped turn Hermes never took is never handed again:
+                // its proof may be closed, and another's open (FIN-720). It
+                // ends here, its chat interrupted should Hermes have taken
+                // it and its ack been lost (no other turn of ours is in that
+                // chat: `start` replaces one).
+                let stopped: Vec<(String, String)> = self.inflight.iter().filter(|(_, f)| f.stopped && !f.acked).map(|(id, f)| (id.clone(), wire::interrupt(&f.profile, &f.chat))).collect();
+                for (turn, interrupt) in stopped {
+                    let _ = self.send(interrupt);
+                    self.forget(&turn);
+                    crate::ev!("relay.dropped", { "turn": turn, "why": "stopped before Hermes took it" });
+                    self.emit(Event::End { turn, outcome: Outcome::Stopped }).await;
+                }
+                // Every other inbound not acked, in the order handed, then
+                // every answer, then every Stop: Hermes drops what it
+                // already saw.
                 let mut unacked: BTreeMap<u64, (String, String)> = BTreeMap::new();
                 for (id, f) in self.inflight.iter().filter(|(_, f)| !f.acked) {
                     unacked.insert(f.order, (id.clone(), f.frame.clone()));
@@ -975,7 +994,8 @@ impl Loop {
                 let id = self.message_id();
                 let (text, _) = wire::uncursored(content);
                 crate::ev!("relay.aside_answered", { "chat": chat, "answering": reply_to });
-                self.emit(Event::Say { agent, fragment, text: text.to_string(), files: Vec::new() }).await;
+                // the owner's command's answer, theirs: in no room
+                self.emit(Event::Say { agent, fragment, text: text.to_string(), files: Vec::new(), room: None }).await;
                 return json!({ "success": true, "message_id": id });
             }
         }
@@ -996,7 +1016,7 @@ impl Loop {
                     // the turn is done) is still that turn's
                     match wire::notice(&text) {
                         Some((category, text)) => self.emit(Event::Notice { agent, fragment, category, text }).await,
-                        None => self.emit(Event::Say { agent, fragment, text, files: Vec::new() }).await,
+                        None => self.emit(Event::Say { agent, fragment, text, files: Vec::new(), room: wire::room_of_chat_id(&chat).map(str::to_string) }).await,
                     }
                     return json!({ "success": true, "message_id": id });
                 };
@@ -1175,8 +1195,10 @@ impl Loop {
         let Some(turn) = self.by_chat.get(chat).cloned() else {
             let Some((fragment, agent)) = wire::split_chat_id(chat) else { return json!({ "success": false, "error": "no chat by that id" }) };
             // A background completion has no bridge-owned turn, just as
-            // its text send above. Its file is a reply of its own.
-            self.emit(Event::Say { agent: agent.into(), fragment: fragment.into(), text: caption, files: vec![file] }).await;
+            // its text send above. Its file is a reply of its own, in its
+            // conversation's room.
+            let room = wire::room_of_chat_id(chat).map(str::to_string);
+            self.emit(Event::Say { agent: agent.into(), fragment: fragment.into(), text: caption, files: vec![file], room }).await;
             return json!({ "success": true, "message_id": id });
         };
         let f = self.inflight.get_mut(&turn).expect("held");

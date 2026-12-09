@@ -8,7 +8,8 @@
 //!   POST /api/test/ledger   {identity, op, …}: a lever on that person's ledger
 //!   POST /api/test/keys     {fragment, op, …}: seal or open as that fragment
 //!   POST /api/test/fragment {fragment, op, …}: a lever on that fragment
-//!   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on, fail-restore)
+//!   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on, fail-restore, fpac, fpac-head, fpac-saves, fpac-move-fail, clock)
+//!   POST /api/test/vault    {person, op}: a lever on that person's Vault (as-before-lives, bind)
 //!   POST /api/test/registry {…}: a lever on the registry (the whole deployment's)
 //!   POST /api/test/mail     {to, subject, text}: one message, as the platform sends it
 //!
@@ -44,6 +45,7 @@ use worker::*;
 
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
+use crate::computer::calls::{self as computer_calls, ViewOwner};
 use crate::fragment::calls::{Call, FragmentLever, KeysLever, Whose};
 use crate::registry::calls;
 use crate::{ask_registry, check_name, json_answer, ledger, no_route, read_body, ReadJson};
@@ -129,6 +131,31 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             }
             json_answer(&ledger::ask(env, &identity, &hook).await?)
         }
+        (Method::Post, ["vault"]) => {
+            /// `{person, op}`: a lever on that person's Vault: `as-before-lives`
+            /// leaves every grant of its naming no life, as a release before
+            /// lives were kept set them, and `bind` binds them as the
+            /// registry's sweep asks it to (vault.rs `bind_all`), each
+            /// answering how many secrets it changed.
+            #[derive(Deserialize)]
+            struct VaultLever {
+                person: String,
+                op: String,
+            }
+            let lever: VaultLever = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            if !npub::is_identity(&lever.person) {
+                return Err(CellError::invalid("name a person by their npub"));
+            }
+            if cfg.levers_scoped && !is_e2e(env, &lever.person).await? {
+                return Err(CellError::new(ErrorCode::Forbidden, "on a preview, the Vault levers reach e2e people alone"));
+            }
+            let changed: u64 = match lever.op.as_str() {
+                "as-before-lives" => crate::routed::ask_object(env, "VAULT", &lever.person, "vault/as-before-lives", &()).await?,
+                "bind" => crate::vault::bind_all(env, &lever.person).await?,
+                op => return Err(CellError::invalid(format!("no Vault lever {op:?}: as-before-lives, bind"))),
+            };
+            json_answer(&serde_json::json!({ "changed": changed }))
+        }
         (Method::Post, ["list"]) => {
             /// `{identity, op}`: a lever on that identity's list (principal.rs `test_lever`).
             #[derive(Deserialize)]
@@ -200,12 +227,13 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             /// `times` is `fail-saves`', `fail-starts`' and
             /// `fail-takeover-destroys`', `on` is `always-on`'s, `ms` is
             /// `hang-backups`', `alive-check`'s, `slow-tell`'s, `slow-start-tell`'s,
-            /// `stall-failing-start`'s and `alarm-in`'s, `freeze` is `alive-check`'s,
+            /// `stall-failing-start`'s, `alarm-in`'s and `clock`'s, `freeze` is `alive-check`'s,
             /// `generation` is `exit`'s, `agent`
             /// and `row` are `legacy-grants`', `provider` is `legacy-own-key`'s
             /// and `legacy-sign-in`'s, `key` is `legacy-own-key`'s,
             /// `row` and `month` `legacy-uses`', `total`, `free` and `data` are `disk`'s,
-            /// `save` is `fail-restore`'s.
+            /// `save` is `fail-restore`'s, `path` is `damage`'s, `head` is
+            /// `fpac-head`'s.
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct TestComputer {
@@ -241,15 +269,26 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 /// `fail-restore`'s: the number of the save whose restores fail.
                 #[serde(default)]
                 save: Option<u64>,
+                /// `damage`'s: its bridge's path whose next `times` answers come damaged.
+                #[serde(default)]
+                path: Option<String>,
+                /// `fpac-head`'s: a head its disk takes as its newest.
+                #[serde(default)]
+                head: Option<String>,
+                /// `fpac-objects`': the life whose objects it lists.
+                #[serde(default)]
+                epoch: Option<u64>,
+                /// `fpac-move-fail`'s: the step its next move fails at.
+                #[serde(default)]
+                step: Option<String>,
             }
             let t: TestComputer = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
             if !valid_computer_id(&t.computer) {
                 return Err(CellError::invalid("a computer's id is computer:<24 hex>"));
             }
             if cfg.levers_scoped {
-                let view = crate::computer::ask(env, &t.computer, "computer/view", &serde_json::json!({})).await?;
-                let owner = view["owner"].as_str().ok_or_else(|| CellError::host("the computer named no owner"))?;
-                if !is_e2e(env, owner).await? {
+                let view: ViewOwner = crate::computer::call_as(env, &t.computer, &computer_calls::View {}).await?;
+                if !is_e2e(env, &view.owner).await? {
                     return Err(CellError::new(ErrorCode::Forbidden, "on a preview, the computer levers reach e2e people's computers alone"));
                 }
             }
@@ -257,10 +296,10 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 // the runtime's own report that start `generation`'s
                 // container exited (`computer/exited`), sent as it sends it
                 let generation = t.generation.ok_or_else(|| CellError::invalid("exit names its generation"))?;
-                return json_answer(&crate::computer::ask(env, &t.computer, "computer/exited", &serde_json::json!({ "generation": generation })).await?);
+                return crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &computer_calls::Exited { generation }).await?);
             }
-            let asked = serde_json::json!({ "op": t.op, "times": t.times, "on": t.on, "ms": t.ms, "freeze": t.freeze, "agent": t.agent, "row": t.row, "provider": t.provider, "key": t.key, "month": t.month, "total": t.total, "free": t.free, "data": t.data, "save": t.save });
-            json_answer(&crate::computer::ask(env, &t.computer, "computer/test", &asked).await?)
+            let lever = computer_calls::Lever { op: t.op, times: t.times, on: t.on, ms: t.ms, freeze: t.freeze, agent: t.agent, row: t.row, provider: t.provider, key: t.key, month: t.month, path: t.path, total: t.total, free: t.free, data: t.data, save: t.save, head: t.head, epoch: t.epoch, step: t.step };
+            crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &lever).await?)
         }
         // the registry is the whole deployment's: a preview's is everyone's
         (Method::Post, ["registry"]) if cfg.levers_scoped => Err(no_route("/api/test/registry")),
@@ -289,6 +328,30 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             }
             let text = std::str::from_utf8(&body).map_err(|_| CellError::invalid("body: not UTF-8"))?;
             crate::routed::send(env, "SIMPLEX_DOOR", &asked.door, crate::routed::internal_request("door/lever", text)?).await
+        }
+        // the blob store's put (`js::blob_put`) of `text` named by `sha`,
+        // under a test key of its own, and whether anything was kept
+        // there: never, for bytes `sha` does not name, whatever comes of
+        // the step after (Codex's round on 6f714bbde)
+        (Method::Post, ["blob-put"]) if cfg.levers_scoped => Err(no_route("/api/test/blob-put")),
+        (Method::Post, ["blob-put"]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct TestBlobPut {
+                text: String,
+                sha: String,
+            }
+            let t: TestBlobPut = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            if !fragment_core::blob::valid_sha(&t.sha) {
+                return Err(CellError::invalid("sha: a SHA-256 in hex"));
+            }
+            let key = format!("test/blob-put/{}", t.sha);
+            let source = worker::web_sys::Response::new_with_opt_buffer_source(Some(&js_sys::Uint8Array::from(t.text.as_bytes()))).map_err(|_| CellError::host("a body of bytes"))?;
+            let stream = source.body().ok_or_else(|| CellError::host("a body of bytes"))?;
+            let digest = crate::js::blob_put(env, &key, stream, t.text.len() as u64, &t.sha).await?;
+            let kept = crate::js::blob_head(env, &key).await?.is_some();
+            crate::js::blob_delete(env, crate::js::BLOBS, &[key]).await?;
+            json_answer(&serde_json::json!({ "digest": digest, "kept": kept }))
         }
         (Method::Post, ["migrations"]) if cfg.levers_scoped => Err(no_route("/api/test/migrations")),
         (Method::Post, ["migrations"]) => crate::migrations::lever(env, cfg, &body).await,

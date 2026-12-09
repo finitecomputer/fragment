@@ -62,10 +62,77 @@ pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE iss
 /// Whether a person disconnected an account at a provider: (issuer,
 /// subject, provider, account).
 pub const DISCONNECTED: &str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Owner-chosen nickname for one of their connected accounts at a provider:
+/// (issuer, subject, provider, account, nickname, updated_at).
+pub const SET_ACCOUNT_NICKNAME: &str = "INSERT INTO connection_account_nicknames (issuer, subject, provider, account, nickname, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET nickname = excluded.nickname, updated_at = excluded.updated_at";
+/// Keeps at most 64 newest nicknames per (issuer, subject, provider).
+pub const TRIM_ACCOUNT_NICKNAMES: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account NOT IN (SELECT account FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY updated_at DESC LIMIT 64)";
+/// Removes one account's nickname: (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_NICKNAME: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Removes all nicknames at a provider (whole-provider disconnect): (issuer, subject, provider).
+pub const DELETE_PROVIDER_NICKNAMES: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ?";
+/// Reads a user's account nicknames: (issuer, subject) → (provider, account, nickname).
+pub const ACCOUNT_NICKNAMES: &str = "SELECT provider, account, nickname FROM connection_account_nicknames WHERE issuer = ? AND subject = ?";
+/// Owner-chosen default account for a multi-account provider:
+/// (issuer, subject, provider, account, updated_at).
+pub const SET_ACCOUNT_DEFAULT: &str = "INSERT INTO connection_account_defaults (issuer, subject, provider, account, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider) DO UPDATE SET account = excluded.account, updated_at = excluded.updated_at";
+/// Clears a provider's default when it matches a disconnected/cleared account:
+/// (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_DEFAULT: &str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Clears a provider's default whole: (issuer, subject, provider).
+pub const DELETE_PROVIDER_DEFAULT: &str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ?";
+/// Reads a user's chosen default accounts: (issuer, subject) → (provider, account).
+pub const ACCOUNT_DEFAULTS: &str = "SELECT provider, account FROM connection_account_defaults WHERE issuer = ? AND subject = ?";
+/// An import sent to Pipes (FIN-588), written in the turn it is sent,
+/// before it goes: (issuer, subject, until) → its id. `until` is
+/// `IMPORT_HELD_MS` from now, past which it may no longer land. Pipes'
+/// known answer deletes it (`IMPORT_KNOWN`); an unknown one keeps it at
+/// least `UNCERTAIN_HOLD_MS` from then (`IMPORT_UNKNOWN`). A restart of the
+/// Registry, which forgets what `Finishing` held, keeps it too: a wipe
+/// waits while one of the person's is kept (`IMPORTS_HELD`).
+pub const IMPORT_SENT: &str = "INSERT INTO connection_imports (issuer, subject, until) VALUES (?, ?, ?) RETURNING id";
+/// An import Pipes answered with a known outcome (it imported, or was
+/// refused): it lands no later. (id)
+pub const IMPORT_KNOWN: &str = "DELETE FROM connection_imports WHERE id = ?";
+/// An import answered with no known outcome (a timeout, a 5xx, an error):
+/// kept until `UNCERTAIN_HOLD_MS` from its end, or its `until`, the later.
+/// (until, id)
+pub const IMPORT_UNKNOWN: &str = "UPDATE connection_imports SET until = MAX(until, ?) WHERE id = ?";
+/// The imports that may no longer land, gone (now): each import sent
+/// first ends these, so the table holds only the last `IMPORT_HELD_MS`'.
+pub const IMPORTS_PAST: &str = "DELETE FROM connection_imports WHERE until <= ?";
+/// How many imports of a WorkOS user's may still land at Pipes: (issuer,
+/// subject, now).
+pub const IMPORTS_HELD: &str = "SELECT COUNT(*) AS n FROM connection_imports WHERE issuer = ? AND subject = ? AND until > ?";
+/// How many imports of any of a person's WorkOS users may still land at
+/// Pipes: (identity, now).
+pub const IDENTITY_IMPORTS_HELD: &str = "SELECT COUNT(*) AS n FROM connection_imports WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?) AND until > ?";
+/// How long an import sent may land at Pipes, should no answer say: the
+/// longest it is under way (`DECIDE_WAIT_MS`, more than its at most three
+/// calls to Pipes, each within the vendor's 30 s), then the while one
+/// whose outcome is unknown may still land (`UNCERTAIN_HOLD_MS`).
+pub const IMPORT_HELD_MS: i64 = crate::connection_accounts::DECIDE_WAIT_MS + crate::connection_accounts::UNCERTAIN_HOLD_MS;
 const RESERVED: &[&str] = &["client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge", "code_challenge_method", "code", "code_verifier", "client_secret"];
 
 fn token(s: &str, max: usize) -> bool {
     (1..=max).contains(&s.len()) && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Whether `t` is a token a grant may hold (`tokens_of`'s rule):
+/// printable, no space, at most `TOKEN_MAX_BYTES`.
+pub fn token_ok(t: &str) -> bool {
+    token(t, TOKEN_MAX_BYTES)
+}
+
+/// A grant's `scope` as its provider joined it (`joined`, a space or a
+/// comma), held to what a grant may hold and spelled as its row spells
+/// them (`named`: `scopes_named`); none, an unbounded list.
+pub fn granted_scopes(scope: &str, joined: &str, named: &[String]) -> Option<Vec<String>> {
+    if scope.len() > SCOPES_MAX * (SCOPE_MAX_BYTES + 1) {
+        return None;
+    }
+    let split = if joined.is_empty() { " " } else { joined };
+    bounded(scope.split(split).filter(|s| !s.is_empty()).map(str::to_string).collect()).map(|s| spelled_as_asked(s, named))
 }
 
 pub fn check(o: &ConnectionOAuth) -> Result<(), String> {
@@ -76,19 +143,45 @@ pub fn check(o: &ConnectionOAuth) -> Result<(), String> {
     if a.query_pairs().any(|(k, _)| RESERVED.contains(&k.as_ref())) || e.query().is_some() {
         return Err("OAuth endpoints must not supply protocol parameters; exchange has no query".into());
     }
+    // a provider's own spelling: scopes in `scope` or a `*_scope` of its
+    // own, never the authorize URL's, joined by a space or a comma that no
+    // scope holds (one that did would ask for two)
+    if let Some(f) = &o.format {
+        let own = f.scope_param == "scope" || f.scope_param.strip_suffix("_scope").is_some_and(|p| (1..=24).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()));
+        if !own || a.query_pairs().any(|(k, _)| k == f.scope_param.as_str()) {
+            return Err(format!("{:?} is no parameter to ask for scopes in: `scope`, or ^[a-z]{{1,24}}_scope$, and not the authorize URL's own", f.scope_param));
+        }
+        if ![" ", ","].contains(&f.scopes_joined.as_str()) {
+            return Err("scopes are joined by a space or a comma".into());
+        }
+        if f.scopes_joined == "," && o.access.grants().flat_map(|g| &g.scopes).any(|s| s.contains(',')) {
+            return Err("a scope joined by commas holds none".into());
+        }
+        let field = |s: &str, max: usize| (1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+        if !f.grant_at.as_deref().is_none_or(|g| field(g, 64)) || !f.token_type.as_deref().is_none_or(|t| field(t, 32)) {
+            return Err("a grant's field and its token type are each ^[a-z_]+$ (64 and 32 at most)".into());
+        }
+    }
     if let Some(r) = &o.revoke {
         catalog::row_url(r, true)?;
         if url::Url::parse(r).expect("checked").query().is_some() {
             return Err("the revocation endpoint has no query: the token is its form's".into());
         }
     }
-    let bounded = |g: &Grant| (1..=SCOPES_MAX).contains(&g.scopes.len()) && g.scopes.iter().all(|s| token(s, SCOPE_MAX_BYTES) && !s.contains(['"', '\\']));
-    if !token(&o.client_id, 256) || !o.access.read.as_ref().is_none_or(bounded) || !bounded(&o.access.write) {
-        return Err("a connection needs a client id, and 1–32 bounded OAuth scopes for each access it names (write, and read where its provider has a read-only scope)".into());
+    if let Some(i) = &o.install {
+        catalog::row_url(i, true)?;
+        if url::Url::parse(i).expect("checked").query_pairs().any(|(k, _)| k == "client_id") {
+            return Err("the install page names no client_id: it is the deployment's, added to its query".into());
+        }
     }
-    if let Some(read) = &o.access.read {
-        if !o.access.write.scopes.iter().any(|s| !identity(s) && !read.scopes.contains(s)) {
-            return Err("its write access asks for a scope its read access does not: that scope is how a grant of read and write is told from one of read only (a provider with no read-only scope names write alone)".into());
+    let bounded = |g: &Grant| (1..=SCOPES_MAX).contains(&g.scopes.len()) && g.scopes.iter().all(|s| token(s, SCOPE_MAX_BYTES) && !s.contains(['"', '\\']));
+    let any = o.access.read.is_some() || o.access.write.is_some();
+    if !token(&o.client_id, 256) || !any || !o.access.read.as_ref().is_none_or(bounded) || !o.access.write.as_ref().is_none_or(bounded) {
+        return Err("a connection needs a client id, at least one access (read, write, or both), and 1–32 bounded OAuth scopes for each".into());
+    }
+    if let (Some(read), Some(write)) = (&o.access.read, &o.access.write) {
+        if !write.scopes.iter().any(|s| !identity(s) && !read.scopes.contains(s)) {
+            return Err("its write access asks for a scope its read access does not: that scope is how a grant of read and write is told from one of read only (a provider offering one access names it alone)".into());
         }
     }
     Ok(())
@@ -113,13 +206,35 @@ pub fn access_of(o: &ConnectionOAuth, granted: &[String]) -> Option<ConnectionAc
 }
 
 /// The provider's page a person is sent to, asking for what `grant` (the
-/// access they picked, `Access::of`) asks.
+/// access they picked, `Access::of`) asks, as its row says the provider
+/// spells scopes (`format`; RFC 6749's `scope`, a space, else).
 pub fn authorize_url(o: &ConnectionOAuth, grant: &Grant, callback: &str, challenge: &str, state: &str) -> String {
     let mut u = url::Url::parse(&o.authorize).expect("catalog checked");
+    let (param, joined) = o.format.as_ref().map_or(("scope", " "), |f| (f.scope_param.as_str(), f.scopes_joined.as_str()));
     u.query_pairs_mut().append_pair("client_id", &o.client_id).append_pair("redirect_uri", callback)
-        .append_pair("response_type", "code").append_pair("scope", &grant.scopes.join(" "))
+        .append_pair("response_type", "code").append_pair(param, &grant.scopes.join(joined))
         .append_pair("state", state).append_pair("code_challenge", challenge).append_pair("code_challenge_method", "S256");
     u.into()
+}
+
+/// The provider's page where an admin installs the client's app in their
+/// account (its row's `install`), before anyone there connects: its
+/// query with the client's id. None where the row names none.
+pub fn install_url(o: &ConnectionOAuth) -> Option<String> {
+    let mut u = url::Url::parse(o.install.as_deref()?).expect("catalog checked");
+    u.query_pairs_mut().append_pair("client_id", &o.client_id);
+    Some(u.into())
+}
+
+/// What an attempt under way keeps of its row's authorization, hashed
+/// (the cell's `begin_connection`), so a callback after the row changed
+/// under it finishes nothing: its `connection_oauth` as JSON, but for its
+/// install page, which neither the authorization nor the exchange reads.
+/// A row's install page, named or changed by a deploy, leaves an attempt
+/// begun before it to finish, and a row that names none hashes as it did
+/// before the field was.
+pub fn fingerprint(o: &ConnectionOAuth) -> String {
+    serde_json::to_string(&ConnectionOAuth { install: None, ..o.clone() }).expect("OAuth config serializes")
 }
 
 pub fn exchange_form(o: &ConnectionOAuth, callback: &str, code: &str, verifier: &str, secret: &str) -> String {
@@ -164,13 +279,15 @@ pub fn revoke_form(token: &str) -> String {
 /// The scopes that only sign a person in, or keep them signed in: OpenID
 /// Connect's `openid`, `email`, `profile` and `offline_access` (a refresh
 /// token: OpenID Connect Core 11, which Microsoft and Atlassian ask for by
-/// that name), and Google's long names for `email` and `profile`. A
+/// that name), Google's long names for `email` and `profile`, and Slack's
+/// `identify`, which it adds beside any user scope and names in a renewal's
+/// answer (docs.slack.dev, reference/scopes/identify, read 2026-11-29). A
 /// provider grants them beside whatever else the person allows (Google's
 /// granular consent offers no box for them; Microsoft may leave
 /// `offline_access` out of its answer's `scope`), so a grant of these alone
 /// lets an agent do nothing (`tokens_of` refuses it), none is ever missing, and
 /// none tells an access.
-pub const IDENTITY_SCOPES: [&str; 6] = ["openid", "email", "profile", "offline_access", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"];
+pub const IDENTITY_SCOPES: [&str; 7] = ["openid", "email", "profile", "offline_access", "identify", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"];
 
 fn identity(scope: &str) -> bool {
     IDENTITY_SCOPES.contains(&scope)
@@ -210,12 +327,38 @@ pub enum Refused {
 /// read against (`spelled_as_asked`), whichever access was asked for.
 pub fn scopes_named(o: &ConnectionOAuth) -> Vec<String> {
     let mut named: Vec<String> = vec![];
-    for s in o.access.read.iter().chain([&o.access.write]).flat_map(|g| g.scopes.iter()) {
+    for s in o.access.grants().flat_map(|g| g.scopes.iter()) {
         if !named.contains(s) {
             named.push(s.clone());
         }
     }
     named
+}
+
+/// A token endpoint's answer as RFC 6749 §5.1 spells a grant (what
+/// `tokens_of` reads), as its row says its provider answers one
+/// (`format`): the field that holds it, its token type, and its scopes'
+/// joiner. A provider of its own format names what it granted: never RFC
+/// 6749's default of what was asked. None: no such grant (Slack's
+/// `ok: false`, its bot's token alone, or one naming no scope), so
+/// nothing is imported.
+pub fn answered(o: &ConnectionOAuth, answer: &Value) -> Option<Value> {
+    let Some(f) = &o.format else { return Some(answer.clone()) };
+    let mut grant = match &f.grant_at {
+        None => answer.clone(),
+        Some(at) => answer.get(at).filter(|g| g.is_object())?.clone(),
+    };
+    let scope = grant.get("scope")?.as_str()?.to_string();
+    if let Some(t) = &f.token_type {
+        if !grant["token_type"].as_str().is_some_and(|g| g.eq_ignore_ascii_case(t)) {
+            return None;
+        }
+        grant["token_type"] = json!("Bearer");
+    }
+    if f.scopes_joined == "," {
+        grant["scope"] = json!(scope.replace(',', " "));
+    }
+    Some(grant)
 }
 
 /// A token endpoint's answer as the grant to import, or why it is none.
@@ -317,6 +460,21 @@ impl Tokens {
         crate::export::rfc3339(now_ms + i64::from(self.expires_in.unwrap_or(0)) * 1000)
     }
 
+    /// These tokens as a Vault keeps them (a self-hosted box's custody:
+    /// `held_connections`), landed as `import`, labeled `label`, the
+    /// provider's account `identifier`.
+    pub fn held(&self, import: &crate::connection_accounts::Import, label: Option<&str>, identifier: Option<&str>) -> crate::held_connections::HeldImport {
+        crate::held_connections::HeldImport {
+            import: import.into(),
+            grant: crate::held_connections::Grant { access: self.access.clone(), refresh: self.refresh.clone() },
+            expires_in: self.expires_in,
+            scopes: self.scopes.clone(),
+            label: label.map(str::to_string),
+            identifier: identifier.map(str::to_string),
+            metadata: self.metadata.clone(),
+        }
+    }
+
     /// WorkOS's documented connected-account import/update body. `account`
     /// is its label (`account_label`); `null` clears an earlier account's
     /// on an update.
@@ -346,10 +504,14 @@ pub struct Account {
 /// well remove a newer connect's. An import that answered with no known
 /// outcome is no longer under way, and the lasting fence (`FENCE`) holds
 /// against it should it land later.
+/// A wipe (`fence_all`) also waits that import out, by its row
+/// (`IMPORT_SENT`), so a wipe lists the person's accounts only once it
+/// landed or never will (FIN-588).
 /// The Registry keeps it in memory, not a table: each finish runs inside
 /// the Registry and ends with it, so the one a restart starts has none
-/// under way. It holds one entry per finish under way, each gone at its
-/// answer (an exchange and an import, each within its vendor's timeout).
+/// under way; an import it sent before is kept by its row. It holds one
+/// entry per finish under way, each gone at its answer (an exchange and an
+/// import, each within its vendor's timeout).
 #[derive(Debug, Default)]
 pub struct Finishing {
     next: u64,
@@ -416,6 +578,25 @@ impl Finishing {
         for f in self.under_way.iter_mut().filter(|f| f.account == *account && f.step == Step::Exchanging) {
             f.step = Step::Cancelled;
             cancelled += 1;
+        }
+        Ok(cancelled)
+    }
+
+    /// A wipe's fence (FIN-588; `wipe_connections`) of each of a person's
+    /// `accounts` at once, all or none: refused, nothing cancelled, while
+    /// any of them imports, or `held` imports of their WorkOS user's may
+    /// still land at Pipes (`IMPORTS_HELD`: sent, and not known to have
+    /// answered, before a restart too); else each callback exchanging at
+    /// any of them cancelled (how many). Once it answers, no callback begun
+    /// before it lands at Pipes after the wipe lists their accounts there
+    /// (a new one needs a live session, which the wipe's begin ended).
+    pub fn fence_all(&mut self, accounts: &[Account], held: u64) -> Result<usize, Importing> {
+        if held > 0 || self.under_way.iter().any(|f| f.step == Step::Importing && accounts.contains(&f.account)) {
+            return Err(Importing);
+        }
+        let mut cancelled = 0;
+        for a in accounts {
+            cancelled += self.fence(a).expect("none of them imports");
         }
         Ok(cancelled)
     }
@@ -496,8 +677,8 @@ mod tests {
 
     fn config() -> ConnectionOAuth {
         let grant = |scopes: &[&str]| Grant { scopes: scopes.iter().map(|s| s.to_string()).collect() };
-        let access = catalog::Access { read: Some(grant(&["mail.read", "files.read"])), write: grant(&["mail.read", "mail.send", "files.read"]) };
-        ConnectionOAuth { authorize: "https://accounts.example/authorize?access_type=offline&prompt=consent".into(), exchange: "https://accounts.example/token".into(), client_id: "client".into(), access, revoke: None }
+        let access = catalog::Access { read: Some(grant(&["mail.read", "files.read"])), write: Some(grant(&["mail.read", "mail.send", "files.read"])) };
+        ConnectionOAuth { authorize: "https://accounts.example/authorize?access_type=offline&prompt=consent".into(), exchange: "https://accounts.example/token".into(), client_id: "client".into(), access, revoke: None, format: None, install: None }
     }
 
     fn id_token(claims: Value) -> Value {
@@ -747,6 +928,93 @@ mod tests {
         assert_eq!(Finishing::default().fence(&a), Ok(0), "a restarted Registry has none under way");
     }
 
+    /// Goal: a wipe never lists a person's accounts at Pipes while an
+    /// import of theirs may land after (FIN-588): its fence of every
+    /// connection of theirs is refused while one imports at any, and
+    /// changes nothing then (no callback cancelled); once none does, each
+    /// exchanging is cancelled and imports nothing, and another person's
+    /// is untouched. Method: imports and exchanges at two providers.
+    #[test]
+    fn a_wipes_fence_waits_for_every_import_and_cancels_every_exchange() {
+        let (mail, drive, other) = (account("user-a", "mail"), account("user-a", "drive"), account("user-b", "mail"));
+        let theirs = [mail.clone(), drive.clone()];
+        let mut f = Finishing::default();
+        let (importing, exchanging, others) = (f.begin(drive.clone()), f.begin(mail.clone()), f.begin(other.clone()));
+        assert!(f.may_import(importing));
+        assert_eq!(f.fence_all(&theirs, 0), Err(Importing), "an import at drive refuses the wipe's fence");
+        assert!(f.may_import(exchanging), "a refused fence cancelled nothing: mail's exchange still imports");
+        assert_eq!(f.fence_all(&theirs, 0), Err(Importing));
+        f.end(importing);
+        f.end(exchanging);
+        let late = f.begin(mail.clone());
+        assert_eq!(f.fence_all(&theirs, 1), Err(Importing), "none under way, but an import of theirs held (its row) refuses it too, and cancels nothing");
+        assert_eq!(f.fence_all(&theirs, 0), Ok(1), "no import under way nor held: mail's exchange cancelled");
+        assert!(!f.may_import(late), "it imports nothing after the wipe's fence");
+        assert!(f.may_import(others), "another person's callback imports");
+        assert_eq!(f.fence_all(&[], 0), Ok(0), "no connections: nothing fenced");
+        assert_eq!(Finishing::default().fence_all(&theirs, 0), Ok(0), "a restarted Registry has none under way");
+    }
+
+    /// Goal: an import sent to Pipes may land there until Pipes answers it
+    /// with a known outcome, or, unknown (a timeout or a fault after it was
+    /// sent), until its hold runs out, a restart of the Registry between or
+    /// not (FIN-588): a wipe neither fences, lists nor ends the person
+    /// meanwhile, of one account or several; one Pipes answered holds
+    /// nothing; another person's, or another issuer's, holds none of
+    /// theirs; and past ones go. Method: the import rows on the migrated
+    /// Registry schema, asked by a `Finishing` as a restarted Registry's
+    /// (none under way), either side of each hold.
+    #[test]
+    fn a_wipe_waits_out_an_import_sent_even_across_a_restart() {
+        use crate::connection_accounts::UNCERTAIN_HOLD_MS as HOLD;
+        use rusqlite::{Connection, params};
+        let db = Connection::open_in_memory().unwrap();
+        for step in crate::migrate::REGISTRY.steps {
+            db.execute_batch(step.sql).unwrap();
+        }
+        for (identity, issuer, subject) in [("person-a", "issuer", "user-a"), ("person-b", "issuer", "user-b")] {
+            db.execute("INSERT INTO subjects (issuer, subject, identity, linked_at, email, signed_in_at) VALUES (?, ?, ?, 0, '', 0)", params![issuer, subject, identity]).unwrap();
+        }
+        let sent = |issuer: &str, subject: &str, now: i64| -> i64 {
+            db.execute(IMPORTS_PAST, params![now]).unwrap();
+            db.query_row(IMPORT_SENT, params![issuer, subject, now + IMPORT_HELD_MS], |r| r.get(0)).unwrap()
+        };
+        let held = |subject: &str, now: i64| -> u64 { db.query_row(IMPORTS_HELD, params!["issuer", subject, now], |r| r.get::<_, i64>(0)).unwrap() as u64 };
+        let identity_held = |identity: &str, now: i64| -> u64 { db.query_row(IDENTITY_IMPORTS_HELD, params![identity, now], |r| r.get::<_, i64>(0)).unwrap() as u64 };
+        let theirs = [account("user-a", "mail"), account("user-a", "drive")];
+
+        // sent at 1_000; the Registry restarts before Pipes answers
+        sent("issuer", "user-a", 1_000);
+        let mut restarted = Finishing::default();
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", 2_000)), Err(Importing), "an import a restart cut off may still land: the wipe waits");
+        assert_eq!(identity_held("person-a", 2_000), 1, "and its end waits too");
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", 1_000 + IMPORT_HELD_MS - 1)), Err(Importing), "until it may no longer land");
+        assert_eq!((held("user-b", 2_000), identity_held("person-b", 2_000)), (0, 0), "another person's wipe does not wait for it");
+        sent("other-issuer", "user-b", 2_000);
+        assert_eq!(identity_held("person-b", 2_000), 0, "nor for another issuer's user of the same id");
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", 1_000 + IMPORT_HELD_MS)), Ok(0), "its hold out: the wipe fences, then lists again");
+        assert_eq!(identity_held("person-a", 1_000 + IMPORT_HELD_MS), 0);
+
+        // one Pipes answered, either way, holds nothing once it did
+        let known = sent("issuer", "user-a", 300_000);
+        assert_eq!(held("user-a", 300_000), 1, "an import under way is held");
+        db.execute(IMPORT_KNOWN, params![known]).unwrap();
+        assert_eq!((held("user-a", 300_000), identity_held("person-a", 300_000)), (0, 0), "one Pipes answered holds nothing");
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM connection_imports WHERE until <= 300000", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "past ones went as it was sent");
+
+        // one whose answer was unknown: held from its end, or its send's
+        // hold, the later
+        let early = sent("issuer", "user-a", 400_000);
+        db.execute(IMPORT_UNKNOWN, params![400_000 + 1_000 + HOLD, early]).unwrap();
+        assert_eq!(held("user-a", 400_000 + IMPORT_HELD_MS - 1), 1, "an early unknown end keeps its send's hold");
+        assert_eq!(held("user-a", 400_000 + IMPORT_HELD_MS), 0);
+        let slow = sent("issuer", "user-a", 500_000);
+        let end = 500_000 + IMPORT_HELD_MS;
+        db.execute(IMPORT_UNKNOWN, params![end + HOLD, slow]).unwrap();
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", end + HOLD - 1)), Err(Importing), "a slow unknown end is held from it");
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", end + HOLD)), Ok(0));
+    }
+
     #[test]
     #[should_panic(expected = "a callback imports once")]
     fn a_callback_imports_once() {
@@ -782,21 +1050,76 @@ mod tests {
                 bad = o.clone();
                 match access {
                     ConnectionAccess::Read => bad.access.read.as_mut().unwrap().scopes = refused.clone(),
-                    ConnectionAccess::Write => bad.access.write.scopes = refused.clone(),
+                    ConnectionAccess::Write => bad.access.write.as_mut().unwrap().scopes = refused.clone(),
                 }
                 assert!(check(&bad).is_err(), "{access:?}: {refused:?}");
             }
         }
         bad = o.clone();
-        bad.access.write = bad.access.read.clone().unwrap();
+        bad.access.write = bad.access.read.clone();
         assert!(check(&bad).is_err(), "write asks for nothing read does not");
-        bad.access.write.scopes.push("openid".into());
+        bad.access.write.as_mut().unwrap().scopes.push("openid".into());
         assert!(check(&bad).is_err(), "nor only a sign-in scope beside it");
         bad.access.read = None;
         assert!(check(&bad).is_ok(), "write alone, its provider having no read-only scope");
+        bad.access.write = None;
+        assert!(check(&bad).is_err(), "neither read nor write");
+        bad = o.clone();
+        bad.access.write = None;
+        assert!(check(&bad).is_ok(), "read alone, a connection that only reads");
         bad = o;
         bad.authorize = "http://attacker.example/authorize".into();
         assert!(check(&bad).is_err());
+    }
+
+    /// A provider whose app an admin installs in their account before
+    /// anyone there connects (monday.com's, for an app not in its
+    /// marketplace): its install page, with the client's id, is a step of
+    /// its own; the authorization is as any other's, its row's own query
+    /// kept. A row names no client id there, and no install page is any
+    /// other row's.
+    #[test]
+    fn an_install_page_names_the_client_and_leaves_the_authorization_as_it_was() {
+        let mut o = config();
+        assert_eq!(install_url(&o), None, "a row with no install page offers none");
+        o.authorize = "https://auth.monday.com/oauth2/authorize?force_install_if_needed=true".into();
+        o.install = Some("https://auth.monday.com/oauth2/authorize?response_type=install".into());
+        assert!(check(&o).is_ok());
+        assert_eq!(install_url(&o).as_deref(), Some("https://auth.monday.com/oauth2/authorize?response_type=install&client_id=client"));
+        let callback = "https://platform.example/api/connections/monday-com/callback";
+        let u = url::Url::parse(&authorize_url(&o, o.access.write.as_ref().unwrap(), callback, "challenge", "state")).unwrap();
+        let q: Vec<(String, String)> = u.query_pairs().into_owned().collect();
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(q, [pair("force_install_if_needed", "true"), pair("client_id", "client"), pair("redirect_uri", callback), pair("response_type", "code"), pair("scope", "mail.read mail.send files.read"), pair("state", "state"), pair("code_challenge", "challenge"), pair("code_challenge_method", "S256")]);
+        for refused in ["https://auth.monday.com/oauth2/authorize?response_type=install&client_id=another", "http://auth.monday.com/install", "https://auth.monday.com/install#x", "not a url"] {
+            let mut bad = o.clone();
+            bad.install = Some(refused.into());
+            assert!(check(&bad).is_err(), "{refused}");
+        }
+    }
+
+    /// An attempt begun before a deploy that names, or changes, a row's
+    /// install page finishes after it: the fingerprint it keeps is the
+    /// row's authorization as it was before the field was, install page
+    /// aside. One that changes what the authorization asks still finishes
+    /// nothing.
+    #[test]
+    fn an_install_page_leaves_an_attempt_under_way_to_finish() {
+        let o = config();
+        let before = serde_json::to_string(&o).unwrap();
+        assert!(!before.contains("install"), "a row naming none serializes as before the field was: {before}");
+        assert_eq!(fingerprint(&o), before);
+        let mut installs = o.clone();
+        installs.install = Some("https://accounts.example/install".into());
+        assert_eq!(fingerprint(&installs), before, "named");
+        installs.install = Some("https://accounts.example/install?again=1".into());
+        assert_eq!(fingerprint(&installs), before, "changed");
+        let mut asks = o.clone();
+        asks.authorize.push_str("&another=1");
+        assert_ne!(fingerprint(&asks), before);
+        asks = o.clone();
+        asks.access.write.as_mut().unwrap().scopes.push("mail.delete".into());
+        assert_ne!(fingerprint(&asks), before);
     }
 
     #[test]
@@ -805,7 +1128,7 @@ mod tests {
         let callback = "https://platform.example/api/connections/mail/callback";
         let u = url::Url::parse(&authorize_url(&o, o.access.of(ConnectionAccess::Read).unwrap(), callback, "challenge", "state")).unwrap();
         let q: std::collections::BTreeMap<_, _> = u.query_pairs().into_owned().collect();
-        let wrote = url::Url::parse(&authorize_url(&o, &o.access.write, callback, "challenge", "state")).unwrap();
+        let wrote = url::Url::parse(&authorize_url(&o, o.access.write.as_ref().unwrap(), callback, "challenge", "state")).unwrap();
         assert_eq!(wrote.query_pairs().find(|(k, _)| k == "scope").map(|(_, v)| v.into_owned()).as_deref(), Some("mail.read mail.send files.read"), "read and write asks for its own scopes");
         assert_eq!(q["state"], "state");
         assert_eq!(q["code_challenge_method"], "S256");
@@ -935,8 +1258,8 @@ mod tests {
         assert_eq!(import_metadata(&answer, &a), Some(json!({ "instance_url": "https://acme.my.salesforce.com" })));
         assert_eq!(account_label(&answer, "client").as_deref(), Some("ada@acme.com"));
         // no read-only scope: read and write alone, and no access to tell
-        let access = catalog::Access { read: None, write: Grant { scopes: requested.clone() } };
-        let o = ConnectionOAuth { authorize: "https://login.salesforce.com/services/oauth2/authorize?prompt=login%20consent".into(), exchange: "https://login.salesforce.com/services/oauth2/token".into(), client_id: "client".into(), access, revoke: None };
+        let access = catalog::Access { read: None, write: Some(Grant { scopes: requested.clone() }) };
+        let o = ConnectionOAuth { authorize: "https://login.salesforce.com/services/oauth2/authorize?prompt=login%20consent".into(), exchange: "https://login.salesforce.com/services/oauth2/token".into(), client_id: "client".into(), access, revoke: None, format: None, install: None };
         assert!(check(&o).is_ok());
         assert_eq!((o.access.offered(), access_of(&o, &granted.scopes)), (vec![ConnectionAccess::Write], None));
     }
@@ -987,12 +1310,17 @@ mod tests {
         assert_eq!(of(&["mail.read", "admin"]), ConnectionAccess::Write, "a scope the provider granted beside");
         // a sign-in scope only read and write names tells nothing
         let mut signs_in = config();
-        signs_in.access.write.scopes.push("openid".into());
+        signs_in.access.write.as_mut().unwrap().scopes.push("openid".into());
         assert_eq!(access_of(&signs_in, &["openid".to_string(), "mail.read".to_string()]), Some(ConnectionAccess::Read));
         // write alone (no read-only scope at its provider): nothing to tell
         let mut one = config();
         one.access.read = None;
         assert_eq!(access_of(&one, &["mail.read".to_string()]), None);
+        // read alone (the connection only reads): read only while every non-identity scope is read's
+        let mut read_only = config();
+        read_only.access.write = None;
+        assert_eq!(access_of(&read_only, &["openid".to_string(), "mail.read".to_string()]), Some(ConnectionAccess::Read));
+        assert_eq!(access_of(&read_only, &["mail.read".to_string(), "mail.send".to_string()]), Some(ConnectionAccess::Write));
     }
 
     /// Microsoft's documented answer (Microsoft identity platform, the
@@ -1006,8 +1334,8 @@ mod tests {
         let g = |s: &str| format!("https://graph.microsoft.com/{s}");
         let sign = ["openid", "email", "profile", "offline_access"].map(String::from);
         let grant = |scopes: &[&str]| Grant { scopes: sign.iter().cloned().chain(scopes.iter().map(|s| g(s))).collect() };
-        let access = catalog::Access { read: Some(grant(&["User.Read", "Mail.Read", "Calendars.Read", "Files.Read", "Contacts.Read"])), write: grant(&["User.Read", "Mail.ReadWrite", "Mail.Send", "Calendars.ReadWrite", "Files.ReadWrite", "Contacts.ReadWrite"]) };
-        let o = ConnectionOAuth { authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account".into(), exchange: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(), client_id: "client".into(), access, revoke: None };
+        let access = catalog::Access { read: Some(grant(&["User.Read", "Mail.Read", "Calendars.Read", "Files.Read", "Contacts.Read"])), write: Some(grant(&["User.Read", "Mail.ReadWrite", "Mail.Send", "Calendars.ReadWrite", "Files.ReadWrite", "Contacts.ReadWrite"])) };
+        let o = ConnectionOAuth { authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account".into(), exchange: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(), client_id: "client".into(), access, revoke: None, format: None, install: None };
         assert!(check(&o).is_ok());
         let answer = |scopes: &[&str]| {
             let mut a = id_token(json!({ "aud": "client", "sub": "AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ", "email": "ada@contoso.com", "preferred_username": "ada@contoso.com", "name": "Ada" }));
@@ -1026,7 +1354,8 @@ mod tests {
             assert_eq!(account_label(&a, "client").as_deref(), Some("ada@contoso.com"));
         }
         // offline_access with signing in alone is no grant of anything
-        assert_eq!(tokens(&granting("openid offline_access"), &o.access.write.scopes).err(), Some(Refused::NoScopes));
+        let write_scopes = &o.access.write.as_ref().unwrap().scopes;
+        assert_eq!(tokens(&granting("openid offline_access"), write_scopes).err(), Some(Refused::NoScopes));
         // Microsoft may answer its Graph scopes by their short names, or in
         // another case: read in the row's spelling, they connect the same
         let read = &o.access.read.as_ref().unwrap().scopes;
@@ -1041,14 +1370,14 @@ mod tests {
         let named = scopes_named(&o);
         let mut wrote = short.clone();
         wrote["scope"] = json!("openid Mail.Read mail.send");
-        assert_eq!(tokens_of(&wrote, &o.access.write.scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten(), Some(ConnectionAccess::Write), "a write scope by its short name is read and write");
+        assert_eq!(tokens_of(&wrote, write_scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten(), Some(ConnectionAccess::Write), "a write scope by its short name is read and write");
         // read against the row's every scope, whichever access was asked: a
         // read and write connect answered with read only's short names is
         // read only, as their full names are
         let mut read_only = short.clone();
         read_only["scope"] = json!("openid User.Read Mail.Read");
-        let full = tokens_of(&{ let mut a = short.clone(); a["scope"] = json!(format!("openid {} {}", g("User.Read"), g("Mail.Read"))); a }, &o.access.write.scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten();
-        assert_eq!((tokens_of(&read_only, &o.access.write.scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten(), full), (Some(ConnectionAccess::Read), Some(ConnectionAccess::Read)));
+        let full = tokens_of(&{ let mut a = short.clone(); a["scope"] = json!(format!("openid {} {}", g("User.Read"), g("Mail.Read"))); a }, write_scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten();
+        assert_eq!((tokens_of(&read_only, write_scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten(), full), (Some(ConnectionAccess::Read), Some(ConnectionAccess::Read)));
     }
 
     /// A provider's answer spelled another way is read as the row names its
@@ -1078,7 +1407,7 @@ mod tests {
         let mut o = config();
         o.authorize = "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&include_granted_scopes=true&prompt=select_account%20consent".into();
         assert!(check(&o).is_ok());
-        let u = url::Url::parse(&authorize_url(&o, &o.access.write, "https://platform.example/api/connections/google/callback", "challenge", "state")).unwrap();
+        let u = url::Url::parse(&authorize_url(&o, o.access.write.as_ref().unwrap(), "https://platform.example/api/connections/google/callback", "challenge", "state")).unwrap();
         let prompts: Vec<String> = u.query_pairs().filter(|(k, _)| k == "prompt").map(|(_, v)| v.into_owned()).collect();
         assert_eq!(prompts, ["select_account consent"]);
         assert_eq!(u.query_pairs().filter(|(k, v)| k == "include_granted_scopes" && v == "true").count(), 1);
@@ -1094,8 +1423,8 @@ mod tests {
     #[test]
     fn a_grant_of_more_than_was_asked_connects_with_nothing_missing() {
         let linear = |scope: &str| Grant { scopes: vec![scope.into()] };
-        let access = catalog::Access { read: Some(linear("read")), write: linear("write") };
-        let o = ConnectionOAuth { authorize: "https://linear.app/oauth/authorize?actor=user&prompt=consent".into(), exchange: "https://api.linear.app/oauth/token".into(), client_id: "client".into(), access, revoke: Some("https://api.linear.app/oauth/revoke".into()) };
+        let access = catalog::Access { read: Some(linear("read")), write: Some(linear("write")) };
+        let o = ConnectionOAuth { authorize: "https://linear.app/oauth/authorize?actor=user&prompt=consent".into(), exchange: "https://api.linear.app/oauth/token".into(), client_id: "client".into(), access, revoke: Some("https://api.linear.app/oauth/revoke".into()), format: None, install: None };
         assert!(check(&o).is_ok());
         let asked = |access: ConnectionAccess| -> Vec<(String, String)> {
             url::Url::parse(&authorize_url(&o, o.access.of(access).unwrap(), "https://platform.example/api/connections/linear/callback", "challenge", "state")).unwrap().query_pairs().into_owned().collect()
@@ -1105,7 +1434,7 @@ mod tests {
             assert!(query.contains(&("scope".into(), scope.into())) && query.contains(&("actor".into(), "user".into())) && query.contains(&("prompt".into(), "consent".into())), "{access:?}: {query:?}");
         }
         let answer = json!({ "access_token": "mock-access", "token_type": "Bearer", "expires_in": 86399, "scope": "read write", "refresh_token": "mock-refresh" });
-        let requested = &o.access.write.scopes;
+        let requested = &o.access.write.as_ref().unwrap().scopes;
         let granted = tokens(&answer, requested).expect("Linear's documented answer");
         assert_eq!(granted.import_body("2026-11-10T00:00:00Z", None)["scopes"], json!(["read", "write"]), "Pipes holds what Linear granted");
         assert!(missing(requested, &granted.scopes).is_empty());
@@ -1118,5 +1447,75 @@ mod tests {
         let mut listed = answer;
         listed["scope"] = json!(["read", "write"]);
         assert_eq!(tokens(&listed, requested).err(), Some(Refused::Invalid));
+    }
+
+    /// Slack's user token, its person's own (FIN-832): its authorization
+    /// asks for them as `user_scope`, comma-joined (`scope` is its app's
+    /// own, the bot's), and its token endpoint answers the person's grant
+    /// under `authed_user`, `token_type` `user` and its scopes comma-joined,
+    /// beside `ok` and the team (docs.slack.dev, installing-with-oauth,
+    /// oauth.v2.access and using-token-rotation, read 2026-11-29: a refresh
+    /// token, and `expires_in` 43,200, only with rotation on). Valid: read
+    /// only asks for its scopes as `user_scope` and no `scope`; that answer
+    /// is a grant of read only, imported with each scope; read and write's
+    /// is read and write; a renewal's scopes, which add `identify`, are the
+    /// access they were. Invalid: an answer with no `authed_user` (Slack's
+    /// `ok: false`, or its app's token alone), or one with no refresh token
+    /// (rotation off), imports nothing; `identify` alone is no scope to act
+    /// on; a row whose parameter is another
+    /// protocol one, or the authorize URL's own, whose joiner is neither a
+    /// space nor a comma, or whose grant field is no field name, is refused.
+    #[test]
+    fn slacks_user_grant_is_asked_and_read_where_slack_puts_it() {
+        let grant = |scopes: &[&str]| Grant { scopes: scopes.iter().map(|s| s.to_string()).collect() };
+        let read = ["channels:history", "channels:read", "search:read"];
+        let access = catalog::Access { read: Some(grant(&read)), write: None };
+        let o = ConnectionOAuth {
+            authorize: "https://slack.com/oauth/v2/authorize".into(), exchange: "https://slack.com/api/oauth.v2.access".into(), client_id: "1234.5678".into(), access, revoke: None,
+            format: Some(catalog::OAuthFormat { scope_param: "user_scope".into(), scopes_joined: ",".into(), grant_at: Some("authed_user".into()), token_type: Some("user".into()) }),
+            install: None,
+        };
+        assert_eq!(check(&o), Ok(()));
+        assert_eq!(o.access.offered(), [ConnectionAccess::Read]);
+        let query: Vec<(String, String)> = url::Url::parse(&authorize_url(&o, o.access.read.as_ref().unwrap(), "https://platform.example/api/connections/slack/callback", "challenge", "state")).unwrap().query_pairs().into_owned().collect();
+        assert!(query.contains(&("user_scope".into(), "channels:history,channels:read,search:read".into())), "{query:?}");
+        assert!(!query.iter().any(|(k, _)| k == "scope"), "no bot scopes: {query:?}");
+        let answer = |scope: &str| json!({ "ok": true, "app_id": "A0KRD7HC3", "team": { "id": "T9TK3CUKW", "name": "Acme" }, "enterprise": null, "is_enterprise_install": false,
+            "authed_user": { "id": "U1234", "scope": scope, "access_token": "xoxe.xoxp-1-mock", "token_type": "user", "refresh_token": "xoxe-1-mock", "expires_in": 43200 } });
+        let named = scopes_named(&o);
+        let of = |a: &Value, requested: &[String]| answered(&o, a).ok_or(Refused::Invalid).and_then(|g| tokens_of(&g, requested, &named));
+        let read_scopes = &o.access.read.as_ref().unwrap().scopes;
+        let got = of(&answer("channels:history,channels:read,search:read"), read_scopes).expect("Slack's documented answer");
+        assert_eq!((got.access.as_str(), got.refresh.as_str(), got.expires_in), ("xoxe.xoxp-1-mock", "xoxe-1-mock", Some(43200)));
+        assert_eq!(got.import_body("2026-11-29T00:00:00Z", None)["scopes"], json!(read), "Pipes holds each scope Slack granted");
+        assert_eq!((access_of(&o, &got.scopes), missing(read_scopes, &got.scopes)), (Some(ConnectionAccess::Read), vec![]));
+        // a renewal's scopes, as real Slack answered them: `identify` beside
+        // what was granted, which is no access of its own
+        let renewed = |scopes: &[&str]| ["identify"].iter().chain(scopes).map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!((access_of(&o, &renewed(&read)), missing(read_scopes, &renewed(&read))), (Some(ConnectionAccess::Read), vec![]), "renewed, it is still read only");
+        assert_eq!(access_of(&o, &renewed(&["channels:read", "chat:write"])), Some(ConnectionAccess::Write));
+        assert_eq!(of(&answer("identify"), read_scopes).err(), Some(Refused::NoScopes), "who they are alone is nothing to do");
+        let refused = json!({ "ok": false, "error": "invalid_code" });
+        let bots = json!({ "ok": true, "access_token": "xoxb-mock", "token_type": "bot", "scope": "chat:write", "refresh_token": "xoxe-1-bot", "expires_in": 43200 });
+        let mut unrotated = answer("channels:history");
+        unrotated["authed_user"].as_object_mut().unwrap().remove("refresh_token");
+        let mut bot_typed = answer("channels:history");
+        bot_typed["authed_user"]["token_type"] = json!("bot");
+        let mut unscoped = answer("channels:history");
+        unscoped["authed_user"].as_object_mut().unwrap().remove("scope");
+        for (why, a) in [("ok: false", refused), ("its app's token alone", bots), ("rotation off: no refresh token", unrotated), ("a token of another type", bot_typed), ("no scope named: never taken for what was asked", unscoped)] {
+            assert_eq!(of(&a, read_scopes).err(), Some(Refused::Invalid), "{why}");
+        }
+        let with = |f: &dyn Fn(&mut ConnectionOAuth)| { let mut o = o.clone(); f(&mut o); check(&o) };
+        fn f(o: &mut ConnectionOAuth) -> &mut catalog::OAuthFormat { o.format.as_mut().unwrap() }
+        assert!(with(&|o| f(o).scope_param = "state".into()).is_err(), "another protocol parameter");
+        assert!(with(&|o| f(o).scope_param = "response_mode".into()).is_err(), "one that changes how the callback comes back");
+        assert!(with(&|o| o.authorize = "https://slack.com/oauth/v2/authorize?user_scope=admin".into()).is_err(), "the authorize URL's own");
+        assert!(with(&|o| f(o).scope_param = "User_scope".into()).is_err(), "no parameter name");
+        assert!(with(&|o| f(o).scopes_joined = "+".into()).is_err(), "neither a space nor a comma");
+        assert!(with(&|o| o.access.read.as_mut().unwrap().scopes[0] = "channels:history,chat:write".into()).is_err(), "a comma in a scope asks for two");
+        assert!(with(&|o| f(o).grant_at = Some("authed user".into())).is_err(), "no field name");
+        assert!(with(&|o| f(o).token_type = Some("User Token".into())).is_err(), "no token type");
+        assert!(with(&|o| { f(o).scope_param = "scope".into(); f(o).grant_at = None; f(o).token_type = None; }).is_ok(), "`scope` itself, comma-joined, the answer itself (Linear's)");
     }
 }

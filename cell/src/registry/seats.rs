@@ -32,15 +32,22 @@
 //! subscription is canceled in Stripe's portal, at the period's end. A
 //! member's going (leaving, moving, wiped) that leaves none cancels it at
 //! once.
+//!
+//! An org an operator marked invoiced (content.rs `invoiced`; docs/billing.md,
+//! "An org paid by invoice") pays Finite directly: while the mark is set,
+//! its admins offer and remove seats as a paying org's do, but each is a
+//! comp, outside Stripe, within the seats it prepaid for when the mark
+//! names them; removing one ends the comp.
 
 use fragment_core::org::{self, Departure, Seating, Status, Unseated, ADMINS_PER_ORG_MAX, SYNC_BATCH, SYNC_RETRY_MS};
 use fragment_core::stripe::{self as core_stripe, Push, Snapshot, Subscription};
-use fragment_proto::org::{OrgMember, SeatKind};
+use fragment_proto::org::{Invoiced, OrgMember, SeatKind};
 use serde::Serialize;
 
 use super::billing::SubscriptionCopy;
 use super::calls::{By, Call};
 use super::orgs::{not_found, MemberRow};
+use super::seat_log;
 use super::*;
 
 /// `POST /orgs/seats/add`: an admin offers a paid seat to `email`, of the
@@ -154,7 +161,7 @@ impl RegistryCell {
     /// The org `by` admins, and their row.
     fn admin_of(&self, by: &By) -> CellResult<(Identity, MemberRow)> {
         let who = self.person_by(by)?;
-        let m = self.member_of(&who.id)?.filter(|m| m.admin != 0).ok_or_else(|| CellError::new(ErrorCode::Forbidden, "only an org's admins change its seats and admins").because(Reason::NotAdmin))?;
+        let m = self.member_of(&who.id)?.filter(|m| m.admins(None)).ok_or_else(|| CellError::new(ErrorCode::Forbidden, "only an org's admins change its seats and admins").because(Reason::NotAdmin))?;
         Ok((who, m))
     }
 
@@ -172,14 +179,20 @@ impl RegistryCell {
         self.row::<OrgSub>("SELECT subscription, status, items, customer, period_end, trial_end, cancel_at_end FROM orgs WHERE id = ?", vec![org.into()])
     }
 
-    /// An org that pays: its seats and admins may change, and it offers
-    /// them. One that never paid, or lapsed, buys again first; a comped
-    /// org's seats are its operators'.
+    /// An org that pays, by card or by invoice: its seats and admins may
+    /// change, and it offers them. One that never paid, or lapsed, buys
+    /// again first; a comped org's seats are its operators'.
     fn paying(&self, org: &str) -> CellResult<()> {
-        if !self.org_pays(org)? {
+        if !self.pays_now(org)? {
             return Err(CellError::invalid("your org pays for no seats now: buy one first (Checkout), then offer the rest").because(Reason::OrgNotPaying));
         }
         Ok(())
+    }
+
+    /// Whether `org` pays now, by card (`org_pays`) or by invoice: its
+    /// admins' offers are made and taken.
+    pub(super) fn pays_now(&self, org: &str) -> CellResult<bool> {
+        Ok(self.org_pays(org)? || self.invoiced(org)?.is_some())
     }
 
     /// Whether `org` takes a paid seat `how` (`fragment_core::org::seating`):
@@ -260,11 +273,27 @@ impl RegistryCell {
         Ok(())
     }
 
+    /// Whether `org` takes one more seat its admins add: by invoice, within
+    /// its prepaid seats, held or offered (an operator's own comps count, and
+    /// are not held to them); by card, as its subscription allows (`seating`).
+    fn seat_room(&self, org: &str, invoiced: Option<Invoiced>) -> CellResult<()> {
+        let Some(mark) = invoiced else { return self.seating(org, Seating::Add) };
+        let Some(prepaid) = mark.seats else { return Ok(()) };
+        if self.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND seat IS NOT NULL", vec![org.into()])? >= prepaid {
+            return Err(CellError::invalid(format!("your org's {prepaid} prepaid seats are all taken: ask Finite for more")).because(Reason::PrepaidSeatsTaken));
+        }
+        Ok(())
+    }
+
     fn add_seat(&self, b: AddSeat) -> CellResult<Added> {
         let (who, admin) = self.admin_of(&b.by)?;
+        seat_log::by(seat_log::By::Admin, &who.id)?;
         core_stripe::for_sale(b.kind)?;
         let org_row = self.stored_org(&admin.org)?;
         self.paying(&org_row.id)?;
+        // paid by invoice: the seat is a comp, outside Stripe
+        let invoiced = self.invoiced(&org_row.id)?;
+        let comped = i64::from(invoiced.is_some());
         let email = Self::email_arg(&b.email)?;
         let person = self.person_for_offer(&email)?;
         let from = self.email_of(&who.id)?;
@@ -272,12 +301,16 @@ impl RegistryCell {
         // one of its members: the seat is theirs at once, in their own row
         if let Some(m) = self.member_by_email(&org_row.id, person.as_deref())? {
             return match m.seat()? {
-                Some(k) if k == b.kind && m.comped == 0 => added(&m, false),
+                Some(k) if k == b.kind && m.comped == comped => added(&m, false),
                 Some(_) => Err(conflict(format!("{email} holds a seat here already")).because(Reason::AlreadyOffered)),
                 None => {
-                    self.seating(&org_row.id, Seating::Add)?;
+                    self.seat_room(&org_row.id, invoiced)?;
                     self.check_seats_room(&org_row.id)?;
-                    self.exec("UPDATE org_members SET seat = ?, comped = 0 WHERE id = ?", vec![b.kind.as_str().into(), m.id.as_str().into()])?;
+                    self.seat_exec(
+                        &org_row.id,
+                        "UPDATE org_members SET seat = ?, comped = ?, until_ms = NULL WHERE id = ?",
+                        vec![b.kind.as_str().into(), SqlStorageValue::Integer(comped), m.id.as_str().into()],
+                    )?;
                     if let Some(p) = &m.person {
                         self.queue_sync(p)?;
                     }
@@ -292,25 +325,25 @@ impl RegistryCell {
         let offer = match self.offer_in(&org_row.id, &email)? {
             Some(o) if o.seat.is_some() => {
                 // the same offer again is answered again
-                if o.seat()? == Some(b.kind) && o.comped == 0 {
+                if o.seat()? == Some(b.kind) && o.comped == comped {
                     return added(&o, false);
                 }
                 return Err(conflict(format!("{email} is offered a seat here already")).because(Reason::AlreadyOffered));
             }
             Some(o) => {
                 // an admin's place offered: the seat joins it
-                self.seating(&org_row.id, Seating::Add)?;
+                self.seat_room(&org_row.id, invoiced)?;
                 self.check_seats_room(&org_row.id)?;
                 self.offer_mail_room(&org_row.id)?;
-                self.exec("UPDATE org_members SET seat = ?, comped = 0 WHERE id = ?", vec![b.kind.as_str().into(), o.id.as_str().into()])?;
+                self.seat_exec(&org_row.id, "UPDATE org_members SET seat = ?, comped = ? WHERE id = ?", vec![b.kind.as_str().into(), SqlStorageValue::Integer(comped), o.id.as_str().into()])?;
                 self.member(&o.id)?
             }
             None => {
-                self.seating(&org_row.id, Seating::Add)?;
+                self.seat_room(&org_row.id, invoiced)?;
                 self.check_offer_room(&email)?;
                 self.check_seats_room(&org_row.id)?;
                 self.offer_mail_room(&org_row.id)?;
-                self.insert_offer(&org_row.id, &email, false, Some(b.kind), false, &who.id)?
+                self.insert_offer(&org_row.id, &email, false, Some(b.kind), comped != 0, &who.id)?
             }
         };
         assert!(offer.person.is_none(), "an offer is no one's until they accept it");
@@ -319,31 +352,40 @@ impl RegistryCell {
         added(&offer, true)
     }
 
-    /// A paid seat of the org `by` admins, held or offered.
-    fn paid_seat(&self, by: &By, seat: &str) -> CellResult<MemberRow> {
+    /// A seat of the org `by` admins, held or offered, theirs to remove: a
+    /// paid one, or, while it pays by invoice, a comp (its seats are its
+    /// admins'). Answers whether it pays by invoice.
+    fn admins_seat(&self, by: &By, seat: &str) -> CellResult<(MemberRow, bool)> {
         let (_, admin) = self.admin_of(by)?;
         let m = self.member_in(&admin.org, seat)?;
+        let invoiced = self.invoiced(&m.org)?.is_some();
         match m.seat()? {
-            Some(_) if m.comped == 0 => Ok(m),
+            Some(_) if m.comped == 0 || invoiced => Ok((m, invoiced)),
             Some(_) => Err(CellError::invalid(format!("{seat} is comped: an operator changes it"))),
             None => Err(not_found(format!("no seat {seat}")).because(Reason::Gone)),
         }
     }
 
     fn remove_seat(&self, b: RemoveSeat) -> CellResult<OrgMember> {
-        let m = self.paid_seat(&b.by, &b.seat)?;
+        let (m, invoiced) = self.admins_seat(&b.by, &b.seat)?;
         let who = self.person_by(&b.by)?;
+        seat_log::by(seat_log::By::Admin, &who.id)?;
         if self.payers_own(&m, &who.id)? {
             return Err(CellError::new(ErrorCode::Forbidden, format!("{} pays for this org: their seat is theirs to give up", m.email)).because(Reason::PayerOnly));
         }
-        if self.paid_seats(&m.org)? <= 1 {
+        // an org paid by invoice has no live subscription (content.rs
+        // `mark_invoiced`), so no paid seat of it keeps one alive
+        if m.comped == 0 && !invoiced && self.paid_seats(&m.org)? <= 1 {
             return Err(CellError::invalid("this is the org's last paid seat: cancel its subscription in Payment and invoices (it ends with the period)").because(Reason::LastPaidSeat));
+        }
+        if m.comped != 0 {
+            console_log!("{}", json!({ "invoiced-seat-removed": m.id, "org": m.org }));
         }
         if m.admin != 0 {
             // an admin (or an admin's place offered) keeps their place
-            self.exec("UPDATE org_members SET seat = NULL, sleeps = 0 WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "UPDATE org_members SET seat = NULL, comped = 0, sleeps = 0, until_ms = NULL WHERE id = ?", vec![m.id.as_str().into()])?;
         } else {
-            self.exec("DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
         }
         if let Some(p) = &m.person {
             self.queue_sync(p)?;
@@ -354,6 +396,7 @@ impl RegistryCell {
 
     fn add_admin(&self, b: AddAdmin) -> CellResult<Added> {
         let (who, admin) = self.admin_of(&b.by)?;
+        seat_log::by(seat_log::By::Admin, &who.id)?;
         let org_row = self.stored_org(&admin.org)?;
         self.paying(&org_row.id)?;
         let email = Self::email_arg(&b.email)?;
@@ -372,7 +415,7 @@ impl RegistryCell {
             Some(o) => {
                 self.admins_room(&org_row.id)?;
                 self.offer_mail_room(&org_row.id)?;
-                self.exec("UPDATE org_members SET admin = 1 WHERE id = ?", vec![o.id.as_str().into()])?;
+                self.seat_exec(&org_row.id, "UPDATE org_members SET admin = 1 WHERE id = ?", vec![o.id.as_str().into()])?;
                 self.member(&o.id)?
             }
             None => {
@@ -389,6 +432,7 @@ impl RegistryCell {
 
     fn remove_admin(&self, b: RemoveAdmin) -> CellResult<OrgMember> {
         let (who, admin) = self.admin_of(&b.by)?;
+        seat_log::by(seat_log::By::Admin, &who.id)?;
         let m = self.member_in(&admin.org, &b.member)?;
         if m.admin == 0 {
             return Err(not_found(format!("{} is no admin", b.member)).because(Reason::Gone));
@@ -405,9 +449,9 @@ impl RegistryCell {
         }
         // an admin's place offered is withdrawn (a seat offered with it stays)
         if m.seat.is_some() {
-            self.exec("UPDATE org_members SET admin = 0 WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "UPDATE org_members SET admin = 0 WHERE id = ?", vec![m.id.as_str().into()])?;
         } else {
-            self.exec("DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
             self.queue_quantities(&m.org)?;
         }
         m.wire(None)
@@ -450,12 +494,18 @@ impl RegistryCell {
                     let stripe = crate::stripe::client(&self.env, self.cfg).await?;
                     let answered: Subscription = stripe.post(&format!("/v1/subscriptions/{}", snapshot.id), &form, key).await?;
                     let copy: SubscriptionCopy = answered.snapshot().map_err(CellError::host)?.into();
-                    self.apply_subscription_copy(org, &copy, None)?;
+                    self.seats_changed(|| {
+                        seat_log::by(seat_log::By::Stripe, seat_log::STRIPE)?;
+                        self.apply_subscription_copy(org, &copy, None)
+                    })?;
                 }
                 Push::Cancel => self.queue_cancel(&snapshot.id, org, WHY_NO_SEAT)?,
             }
         }
-        self.drop_if_empty(org)
+        self.seats_changed(|| {
+            seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;
+            self.drop_if_empty(org)
+        })
     }
 
     /// An org no one is in or offered goes once nothing of it bills (no
@@ -481,7 +531,7 @@ impl RegistryCell {
                 return Ok(());
             }
         }
-        self.exec("DELETE FROM orgs WHERE id = ?", vec![org.into()])?;
+        self.seat_exec(org, "DELETE FROM orgs WHERE id = ?", vec![org.into()])?;
         self.exec("DELETE FROM org_payers WHERE org = ?", vec![org.into()])?;
         self.content_dropped(org)?;
         self.exec("DELETE FROM quantity_syncs WHERE org = ?", vec![org.into()])?;
@@ -506,7 +556,7 @@ impl RegistryCell {
                 Ok(true)
             }
             Err(e) => {
-                console_error!("{}", json!({ "quantity-sync": r.org, "tries": r.tries + 1, "failed": e.message }));
+                console_error!("{}", json!({ "quantity-sync": r.org, "tries": r.tries + 1, "failed": e.code }));
                 let wait = SYNC_RETRY_MS.saturating_mul(1 << r.tries.clamp(0, 6));
                 self.exec(
                     "UPDATE quantity_syncs SET tries = tries + 1, due = ? WHERE org = ? AND since = ?",
@@ -656,7 +706,8 @@ impl RegistryCell {
     /// it opens that customer's portal or buys on it. Its admins buy again
     /// on a customer of their own.
     fn forget_payer(&self, org: &str, subscription: &str) -> CellResult<()> {
-        self.exec(
+        self.seat_exec(
+            org,
             "UPDATE orgs SET customer = NULL, subscription = NULL, status = NULL, items = NULL, period_end = NULL, trial_end = NULL,
              cancel_at_end = 0, event_at = NULL, synced_at = NULL WHERE id = ? AND subscription = ?",
             vec![org.into(), subscription.into()],
@@ -697,21 +748,27 @@ impl RegistryCell {
             }
             match self.cancel_one(&stripe, &r.subscription).await {
                 Ok(copy) => {
-                    self.exec("DELETE FROM stripe_cancels WHERE subscription = ?", vec![r.subscription.as_str().into()])?;
                     console_log!("{}", json!({ "stripe-cancel": r.subscription, "org": r.org, "why": r.why, "ours": copy.is_some() }));
-                    // read again: its org may have changed across the cancel's awaits
-                    let current = self.org_sub(&r.org)?.and_then(|s| s.subscription);
-                    if let Some(c) = copy.filter(|c| current.as_deref() == Some(c.id.as_str())) {
-                        self.apply_subscription_copy(&r.org, &c, None)?;
-                    }
-                    if r.why == WHY_PAYER_WIPED {
-                        self.forget_payer(&r.org, &r.subscription)?;
-                    }
-                    self.drop_if_empty(&r.org)?;
+                    // its queue row goes in the same transaction as what the
+                    // cancel changes here: one that rolls back keeps it queued
+                    // (a cancel landed is answered as it is, asked again)
+                    self.seats_changed(|| {
+                        seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;
+                        self.exec("DELETE FROM stripe_cancels WHERE subscription = ?", vec![r.subscription.as_str().into()])?;
+                        // read again: its org may have changed across the cancel's awaits
+                        let current = self.org_sub(&r.org)?.and_then(|s| s.subscription);
+                        if let Some(c) = copy.filter(|c| current.as_deref() == Some(c.id.as_str())) {
+                            self.apply_subscription_copy(&r.org, &c, None)?;
+                        }
+                        if r.why == WHY_PAYER_WIPED {
+                            self.forget_payer(&r.org, &r.subscription)?;
+                        }
+                        self.drop_if_empty(&r.org)
+                    })?;
                 }
                 Err(e) => {
                     left = true;
-                    console_error!("{}", json!({ "stripe-cancel": r.subscription, "org": r.org, "tries": r.tries + 1, "failed": e.message }));
+                    console_error!("{}", json!({ "stripe-cancel": r.subscription, "org": r.org, "tries": r.tries + 1, "failed": e.code }));
                     let wait = SYNC_RETRY_MS.saturating_mul(1 << r.tries.clamp(0, 6));
                     self.exec(
                         "UPDATE stripe_cancels SET tries = tries + 1, due = ? WHERE subscription = ? AND since = ?",
@@ -741,8 +798,10 @@ impl RegistryCell {
         })
     }
 
+    /// A change in one turn, its seats logged, then the alarm armed for what
+    /// it queued.
     pub(super) async fn armed_seats<T>(&self, change: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
-        let answer = change()?;
+        let answer = self.seats_changed(change)?;
         self.arm_syncs().await?;
         self.arm_quantities().await?;
         Ok(answer)

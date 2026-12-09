@@ -16,13 +16,16 @@ impl Lifecycle {
 
     /// Whether its owner's restart of start `asked` (0: whatever runs) is
     /// one to make: it names its newest start, the one that runs, starts,
-    /// sleeps, slept or would not start. A restart of an earlier one was
-    /// made already (the same press, asked again): nothing now.
+    /// sleeps, slept or would not start, or a life the platform took
+    /// since it slept (`mint`), which a page may have read instead. A
+    /// restart of an earlier one was made already (the same press, asked
+    /// again): nothing now.
     pub fn restarts(&self, asked: u64) -> bool {
-        asked == 0 || asked == self.generation
+        asked == 0 || asked == self.generation || self.minted_past.is_some_and(|slept| (slept..self.generation).contains(&asked))
     }
 
     pub(super) fn start(&mut self, now_ms: i64, step: &mut Step) {
+        self.minted_past = None;
         self.generation += 1;
         // whatever started it, a start owed or a retry is made (`Asleep`'s
         // `retry` goes with the phase)
@@ -189,7 +192,7 @@ impl Lifecycle {
         // at once by a request: `start_due`), never in what is left of the
         // invocation that saw it go: a Durable Object's alarm runs for 15
         // minutes at most, and a sleep's steps take most of one, as a
-        // failed restore's start does (the cell's `ALARM_WALL_MS`)
+        // failed restore's start does (`limits::ALARM_WALL_MS`)
         if owed || self.wanted(now_ms) {
             self.phase = Phase::Asleep { retry: Some(Retry { at_ms: now_ms, owed: true }) };
         }

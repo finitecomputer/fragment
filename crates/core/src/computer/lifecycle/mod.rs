@@ -4,7 +4,7 @@
 use fragment_proto::computer::LifeEnd;
 use serde::{Deserialize, Serialize};
 
-use crate::computer::limits::{ALARM_LATE_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, SAVES_KEPT, SAVE_EVERY_MS, SAVE_SETTLE_MS, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, WONT_WAKE_RETRY_MS};
+use crate::computer::limits::{ALARM_LATE_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, SAVES_KEPT, SAVE_EVERY_MS, SAVE_SETTLE_MS, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, UNMARK_RETRY_MS, WONT_WAKE_RETRY_MS};
 
 mod event;
 mod legacy;
@@ -105,7 +105,8 @@ impl From<Retry> for (i64, bool) {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lifecycle {
     pub phase: Phase,
-    /// The last start's generation.
+    /// The last start's generation, or a life the platform took since
+    /// (`mint`).
     generation: u64,
     keepalives: u32,
     /// Port tabs open. A tab holds it only by its use (`Event::TabUsed`),
@@ -218,6 +219,54 @@ pub struct Lifecycle {
     /// or as a wake or a restart counts its strikes anew.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked_since_ms: Option<i64>,
+    /// Its `/data` is a disk (docs/computers.md, "A disk"; `fpac`): written
+    /// to R2 as it goes, so it is never saved for itself. A sleep's hold
+    /// waits for the disk to ship what it holds (the cell's), and its stop
+    /// follows at once; no save is due awake but its owner's export's
+    /// (`export_due_ms`). Set as it is made, or as it moves onto one at a
+    /// sleep (`moved_onto_disk`), and cleared only by an operator's choice
+    /// of a save it had before its move (`left_disk`): false in every
+    /// lifecycle stored before it was kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disk: bool,
+    /// A disk's save its owner's export asked for (`Event::ExportAsked`):
+    /// due from then, taken awake under the hold as any awake save; one
+    /// that failed is due again after its pause. None once one is saved,
+    /// as its export gives up, and whenever no start runs (asked asleep, or
+    /// its start or life ended): the export asks again while it waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    export_due_ms: Option<i64>,
+    /// When its last save that landed (`Event::Saved`; a disk's sleep is no
+    /// save) was asked for: an export begun before then takes no second
+    /// (`Event::ExportAsked`). Its ask, never its landing: the save is
+    /// stored before its event, so an export begun between finds it too old
+    /// and asks again, and is heard (Codex on #1552).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_asked_ms: Option<i64>,
+    /// Whether final save cleanup (`/run/computer/saving` and hold markers)
+    /// is still owed for the current awake start (FIN-1134). Persisted when a
+    /// save ends/fails/cancels so an isolate restart (`adopt`) recovers it
+    /// even before `Event::UnmarkFailed` lands; cleared on `Event::Unmarked`,
+    /// a newer save/sleep, or start end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unmark_owed: bool,
+    /// When the next retry alarm for a failed final save cleanup fires
+    /// (`Event::UnmarkFailed`, backed off up to `METER_EVERY_MS`: FIN-1134).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unmark_due_ms: Option<i64>,
+    /// Consecutive final save cleanup failures on this awake start (for backoff).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    unmark_failures: u32,
+    /// The start that slept, while the platform has taken lives past it
+    /// (`mint`): a page that read it before asks a restart of it, still its
+    /// owner's to make (`restarts`). None once a start takes a newer one,
+    /// and in a lifecycle stored before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minted_past: Option<u64>,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Default for Lifecycle {
@@ -226,11 +275,45 @@ impl Default for Lifecycle {
     }
 }
 
+/// Why a disk's sleep did not stop: its wait ended with writes unshipped.
+const DISK_UNSHIPPED: &str = "its disk still had writes to ship when its wait ended";
+
 impl Lifecycle {
     /// Whether it stays awake whatever is open (a `seat_always_on` seat's,
     /// as its owner's seat says: the registry tells it).
     pub fn always_on(&self) -> bool {
         self.always_on
+    }
+
+    /// Whether its `/data` is a disk (`disk`'s doc).
+    pub fn disk(&self) -> bool {
+        self.disk
+    }
+
+    /// It is made on a disk: before its first start (a computer with saves
+    /// moves onto one at a sleep: `moved_onto_disk`).
+    pub fn set_disk(&mut self) {
+        assert!(self.generation == 0 && matches!(self.phase, Phase::Asleep { .. }), "a computer is put on a disk as it is made");
+        self.disk = true;
+    }
+
+    /// It moved onto a disk at the stop of start `generation`, whose save
+    /// worked (docs/computers.md, "A move onto a disk"): a disk computer
+    /// from now on, as one made on one. Its stop goes on as it was (its
+    /// container is the saves' life's), its next start a disk's.
+    pub fn moved_onto_disk(&mut self, generation: u64) {
+        let stop = matches!(self.phase, Phase::Sleeping { generation: g, .. } if g == generation) && matches!(self.saving, Some(Saving::Stop { saved: true, .. }));
+        assert!(!self.disk && stop, "a computer moves at the stop of a sleep whose save worked");
+        self.disk = true;
+    }
+
+    /// An operator chose a save it had before it moved onto its disk
+    /// (docs/computers.md, "A move onto a disk"): asleep, it is off its
+    /// disk, its saves its authority again.
+    pub fn left_disk(&mut self) {
+        assert!(self.disk && self.running().is_none(), "a computer leaves its disk while no start runs");
+        self.disk = false;
+        self.export_due_ms = None;
     }
 
     /// Whether this wake fell back from a snapshot that would not start
@@ -269,6 +352,13 @@ impl Lifecycle {
             tab_used_ms: 0,
             changed_ms: None,
             blocked_since_ms: None,
+            disk: false,
+            export_due_ms: None,
+            saved_asked_ms: None,
+            unmark_owed: false,
+            unmark_due_ms: None,
+            unmark_failures: 0,
+            minted_past: None,
         }
     }
 
@@ -291,6 +381,19 @@ impl Lifecycle {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// A life of the platform's own while it sleeps (its disk's compaction,
+    /// `computer::compact`): the next start's number, taken, so every later
+    /// start's is higher and the head's rules fence it out. Only asleep
+    /// with no start due; none otherwise.
+    pub fn mint(&mut self) -> Option<u64> {
+        if !matches!(self.phase, Phase::Asleep { retry: None }) {
+            return None;
+        }
+        self.minted_past.get_or_insert(self.generation);
+        self.generation += 1;
+        Some(self.generation)
     }
 
     /// The running start, when one is running (starting, awake, or going
@@ -330,6 +433,12 @@ impl Lifecycle {
 
     pub fn held_until_ms(&self) -> i64 {
         self.held_until_ms
+    }
+
+    /// When a save is asked for (`save_due_ms`): the settle after work
+    /// ended, or a failed save's next try.
+    pub fn save_due_ms(&self) -> Option<i64> {
+        self.save_due_ms
     }
 
     fn hold(&mut self, until_ms: i64) {
@@ -389,6 +498,18 @@ impl Lifecycle {
         }
     }
 
+    /// A disk's stop's time is the platform's, never its owner's: its final
+    /// flush awaited, kept while its storage is unreachable (FIN-783), for
+    /// as long as the start that runs was told, whatever the deployment says
+    /// now. Free from its beginning (or its unsaved window's) until it is
+    /// gone, which closes it (`gone`). Off a disk, nothing.
+    pub(super) fn stop_free(&mut self, now_ms: i64) {
+        assert!(matches!(self.saving, Some(Saving::Stop { .. })), "a stop's window opens with its stop");
+        if self.disk {
+            self.unmetered = Some((self.unmetered.map_or(now_ms, |(from, _)| from.min(now_ms)), i64::MAX));
+        }
+    }
+
     /// Awake time `[from, to)`, but what falls in the unsaved window, and
     /// none while always on.
     fn meter_span(&self, from: i64, to: i64, step: &mut Step) {
@@ -415,6 +536,18 @@ impl Lifecycle {
         self.metered_to_ms.max(phase).max(step).max(self.worked_ms)
     }
 
+    /// Whether final save cleanup (`/run/computer/saving`) is still owed for
+    /// the current awake start (FIN-1134).
+    pub fn unmark_owed(&self) -> bool {
+        self.unmark_owed
+    }
+
+    /// When a pending final unmark (`/run/computer/saving` cleanup) will retry,
+    /// if one failed transiently and is armed on the alarm (FIN-1134).
+    pub fn unmark_due_ms(&self) -> Option<i64> {
+        self.unmark_due_ms
+    }
+
     fn next_alarm(&self) -> Option<i64> {
         match &self.phase {
             Phase::Asleep { retry } => retry.map(|r| r.at_ms),
@@ -430,11 +563,21 @@ impl Lifecycle {
                 match self.saving {
                     Some(s) => at = at.min(s.deadline_ms()),
                     None => {
-                        if let Some(due) = self.save_due_ms.filter(|_| self.keepalives == 0) {
+                        if let Some(due) = self.unmark_due_ms {
                             at = at.min(due);
                         }
-                        if let Some(due) = self.busy_save_due_ms() {
-                            at = at.min(due);
+                        // a disk is saved awake only for its owner's export
+                        if self.disk {
+                            if let Some(due) = self.export_due_ms {
+                                at = at.min(due);
+                            }
+                        } else {
+                            if let Some(due) = self.save_due_ms.filter(|_| self.keepalives == 0) {
+                                at = at.min(due);
+                            }
+                            if let Some(due) = self.busy_save_due_ms() {
+                                at = at.min(due);
+                            }
                         }
                     }
                 }
@@ -550,6 +693,16 @@ impl Lifecycle {
                     }
                 }
             }
+            // its owner's export asks a disk for a save: due now, or when
+            // one that failed may go again (asked again meanwhile, it waits
+            // its pause), taken by its alarm once it runs (the export wakes
+            // it), never in the ask's own step: the export only looks. A
+            // computer with saves of its own has its newest, and asks none
+            (_, Event::ExportAsked { since_ms }) if self.disk && self.running().is_some() && self.saved_asked_ms.is_none_or(|at| at < since_ms) => {
+                self.export_due_ms.get_or_insert(now_ms);
+            }
+            (_, Event::ExportAsked { .. }) => {}
+            (_, Event::ExportDropped) => self.export_due_ms = None,
             (Phase::Asleep { .. } | Phase::Failed { .. }, Event::SaveChosen) => {
                 self.failures = 0;
                 self.restore_fallbacks = 0;
@@ -618,7 +771,10 @@ impl Lifecycle {
                 | Event::HomeSaved { .. }
                 | Event::Saved { .. }
                 | Event::SaveFailed { .. }
+                | Event::Unmarked { .. }
+                | Event::UnmarkFailed { .. }
                 | Event::Asleep { .. }
+                | Event::AsleepUnshipped { .. }
                 | Event::Exited { .. }
                 | Event::StartFailing { .. }
                 | Event::StartBlocked { .. },
@@ -633,6 +789,20 @@ impl Lifecycle {
             (Phase::Sleeping { generation, owes_start, .. }, Event::Asleep { generation: g }) if g == generation => {
                 // a sleep that owes no start let go of any wake it held: its
                 // hold ran out, or its owner put it to sleep
+                if !owes_start {
+                    self.owed_ms = None;
+                }
+                self.end_life(LifeEnd::Sleep, now_ms, &mut step);
+                self.gone(now_ms, &mut step);
+            }
+            (Phase::Sleeping { generation, owes_start, .. }, Event::AsleepUnshipped { generation: g }) if g == generation => {
+                // its final flush ended in no clean head: its last moments'
+                // writes may not have shipped, so its life ends unsaved,
+                // saying so, never recorded as saved
+                if let Some(Saving::Stop { since_ms, .. }) = self.saving {
+                    self.saving = Some(Saving::Stop { since_ms, saved: false });
+                }
+                step.note = SaveNote::Says("its sleep's final flush did not finish: what it wrote in its last moments may not have shipped".into());
                 if !owes_start {
                     self.owed_ms = None;
                 }
@@ -693,6 +863,24 @@ impl Lifecycle {
                 self.end_life(LifeEnd::Exit, now_ms, &mut step);
                 self.gone(now_ms, &mut step);
             }
+            (Phase::Sleeping { generation, .. }, Event::Held { generation: g, held }) if g == generation && self.disk && matches!(self.saving, Some(Saving::Hold { .. })) => {
+                if held {
+                    // a disk's hold waited for it to ship what it held:
+                    // nothing to save, its stop now (its final flush sends
+                    // the writes since its last look)
+                    self.saved(now_ms, &mut step);
+                    self.saving = Some(Saving::Stop { since_ms: now_ms, saved: true });
+                    self.stop_free(now_ms);
+                    step.actions.push(Action::Stop { generation, saved: true });
+                } else {
+                    // its wait ended with writes still unshipped, or no word
+                    // of them: it never stops with them in it. As a sleep
+                    // whose save failed, it stays awake on its container and
+                    // its next sleep waits again; past the bound it stops
+                    // unsaved, saying so (Codex on #1552)
+                    self.sleep_save_failed(generation, DISK_UNSHIPPED, now_ms, rules, &mut step);
+                }
+            }
             (Phase::Awake { generation, .. } | Phase::Sleeping { generation, .. }, Event::Held { generation: g, held }) if g == generation && matches!(self.saving, Some(Saving::Hold { .. })) => {
                 self.save(generation, held, now_ms, &mut step);
             }
@@ -701,14 +889,17 @@ impl Lifecycle {
                 // a hold whose sleep was cancelled as it was made: its touch
                 // may have landed after the cancel let go of it, so it is
                 // let go again, and no guest stays held for nothing
-                step.actions.push(Action::Unhold { generation });
+                self.unmark(generation, now_ms, &mut step);
             }
             (Phase::Awake { generation, .. }, Event::Saved { generation: g, seq }) if g == generation && matches!(self.saving, Some(Saving::Save { seq: s, .. }) if s == seq) => {
                 // let go again, though it let go once its home was in: that
-                // unhold's exec may have failed (Codex on #1378)
+                // unhold's exec may have failed, and `/run/computer/saving`
+                // stays until now (FIN-1134)
                 self.saving = None;
+                self.export_due_ms = None;
+                self.saved_asked_ms = Some(self.save_asked_ms);
                 self.saved(now_ms, &mut step);
-                step.actions.push(Action::Unhold { generation });
+                self.unmark(generation, now_ms, &mut step);
             }
             (Phase::Sleeping { generation, .. }, Event::Saved { generation: g, seq }) if g == generation && matches!(self.saving, Some(Saving::Save { seq: s, .. }) if s == seq) => {
                 // its try heard late (its meter passed over the time since,
@@ -724,8 +915,11 @@ impl Lifecycle {
                         self.meter_span(self.save_asked_ms.max(metered_before), since_ms, &mut step);
                     }
                 }
+                self.export_due_ms = None;
+                self.saved_asked_ms = Some(self.save_asked_ms);
                 self.saved(now_ms, &mut step);
                 self.saving = Some(Saving::Stop { since_ms: now_ms, saved: true });
+                self.stop_free(now_ms);
                 step.actions.push(Action::Stop { generation, saved: true });
             }
             (Phase::Awake { generation, .. }, Event::SaveFailed { generation: g, seq, why }) if g == generation && self.answers(seq) => {
@@ -734,6 +928,17 @@ impl Lifecycle {
             }
             (Phase::Sleeping { generation, .. }, Event::SaveFailed { generation: g, seq, why }) if g == generation && self.answers(seq) => {
                 self.sleep_save_failed(generation, &why, now_ms, rules, &mut step);
+            }
+            (Phase::Awake { generation, .. }, Event::Unmarked { generation: g }) if g == generation && self.saving.is_none() => {
+                self.unmark_owed = false;
+                self.unmark_due_ms = None;
+                self.unmark_failures = 0;
+            }
+            (Phase::Awake { generation, .. }, Event::UnmarkFailed { generation: g }) if g == generation && self.saving.is_none() => {
+                self.unmark_owed = true;
+                self.unmark_failures = self.unmark_failures.saturating_add(1);
+                let pause = (crate::computer::limits::UNMARK_RETRY_MS << (self.unmark_failures - 1).min(5)).min(METER_EVERY_MS);
+                self.unmark_due_ms = Some(now_ms + pause);
             }
             (
                 _,
@@ -745,7 +950,10 @@ impl Lifecycle {
                 | Event::HomeSaved { .. }
                 | Event::Saved { .. }
                 | Event::SaveFailed { .. }
+                | Event::Unmarked { .. }
+                | Event::UnmarkFailed { .. }
                 | Event::Asleep { .. }
+                | Event::AsleepUnshipped { .. }
                 | Event::Exited { .. }
                 | Event::StartFailing { .. }
                 | Event::StartBlocked { .. },
@@ -830,6 +1038,12 @@ impl Lifecycle {
                     self.hold(now_ms + IDLE_MS);
                 }
             }
+            (Phase::Awake { .. }, Event::Worked) => {
+                self.worked(now_ms);
+                self.changed(now_ms);
+                self.hold(now_ms + IDLE_MS);
+            }
+            (_, Event::Worked) => {}
             (Phase::Starting { generation, .. } | Phase::Awake { generation, .. }, Event::Sleep) => {
                 // a start that never came up was never metered: its sleep is
                 // metered from here, as a life is from its `Ready` (FIN-511)
@@ -887,12 +1101,23 @@ impl Lifecycle {
                     if now_ms >= s.deadline_ms() {
                         self.overdue(generation, s, now_ms, rules, &mut step);
                     }
-                } else {
+                } else if !self.disk {
                     let settled = self.keepalives == 0 && self.save_due_ms.is_some_and(|due| now_ms >= due);
                     let busy = self.busy_save_due_ms().is_some_and(|due| now_ms >= due);
                     if settled || busy {
                         self.hold_for_save(generation, now_ms, &mut step);
+                    } else if self.unmark_due_ms.is_some_and(|due| now_ms >= due) {
+                        // Keep a fallback retry due until `Event::Unmarked` confirms
+                        // cleanup landed, so a failed `alarm_at()` or mid-exec crash
+                        // never strands `unmark_owed` without a due time (FIN-1134).
+                        self.unmark_due_ms = Some(now_ms + UNMARK_RETRY_MS);
+                        self.unmark(generation, now_ms, &mut step);
                     }
+                } else if self.export_due_ms.is_some_and(|due| now_ms >= due) {
+                    self.hold_for_save(generation, now_ms, &mut step);
+                } else if self.unmark_due_ms.is_some_and(|due| now_ms >= due) {
+                    self.unmark_due_ms = Some(now_ms + UNMARK_RETRY_MS);
+                    self.unmark(generation, now_ms, &mut step);
                 }
             }
             (Phase::Sleeping { generation, since_ms, .. }, Event::Alarm) => {
@@ -904,6 +1129,14 @@ impl Lifecycle {
                 }
             }
             (Phase::Failed { .. }, Event::Alarm) => {}
+        }
+        // an export's ask is for a computer that runs: one whose start
+        // failed, or whose life ended, has none (its export asks again)
+        if self.running().is_none() {
+            self.export_due_ms = None;
+            self.unmark_owed = false;
+            self.unmark_due_ms = None;
+            self.unmark_failures = 0;
         }
         step.alarm_ms = self.next_alarm().map(|at| match self.saving {
             // a stop under way is looked at every `STOP_LOOK_MS` up to its
@@ -952,9 +1185,11 @@ impl Lifecycle {
         }
         assert!(self.restore_fallbacks as usize <= SAVES_KEPT, "each fallback is to an older save");
         // a free window is its unsaved window's (one stored before windows
-        // were free has none: its time is metered as it was)
+        // were free has none: its time is metered as it was), or a disk's
+        // stop's, its final flush awaited (FIN-783)
         if let Some((from, to)) = self.unmetered {
-            assert!(self.unsaved_since_ms.is_some_and(|since| from <= since), "the free window opens with the unsaved one, at the start of the try that failed");
+            let disks_stop = self.disk && matches!(self.saving, Some(Saving::Stop { .. }));
+            assert!(disks_stop || self.unsaved_since_ms.is_some_and(|since| from <= since), "the free window opens with the unsaved one, at the start of the try that failed, or with a disk's stop");
             assert!(from <= to, "a window runs forward");
         }
         // (a lifecycle stored before `failing` was kept may count failures

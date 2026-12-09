@@ -19,23 +19,44 @@ const WAIT: u64 = 8_000;
 /// The scripted agent's pace between drafts, as `support::script`'s.
 const PACE: Duration = Duration::from_millis(15);
 
-/// New modes are optional on the wire; when present, every model id and
-/// effort must be safe before the boot writes a profile from the view.
+/// The view's routes (FIN-1185): its list, in its order, and its default,
+/// read whatever their names; a route's modes optional on the wire. Every
+/// model id, route's name and effort must be safe before the boot writes a
+/// profile from the view, and the default one of the list. A view with no
+/// list (a cell older than it) still reads, listing none.
 #[tokio::test]
-async fn model_modes_accept_old_views_and_reject_invalid_routes() {
-    use fragment_bridge::api::{Api, Reasoning};
+async fn model_routes_read_any_names_and_reject_invalid_ones() {
+    use fragment_bridge::api::{Api, Reasoning, ROUTES_MAX};
     let fake = Fake::start("127.0.0.1:0", &[]).await;
     let api = Api::new(&fake.url()).unwrap();
     let old = api.computer(false).await.unwrap().models.unwrap();
-    assert!(old.routes.as_ref().unwrap().cheap.deep.is_none());
+    assert!(old.choices[0].deep.is_none());
     fake.with(|w| {
-        let cheap = &mut w.computer["models"]["routes"]["cheap"];
+        let models = &mut w.computer["models"];
+        models["choices"].as_array_mut().unwrap().push(json!({ "name": "glm_private", "label": "GLM-5.3 (private)", "private": true, "id": "glm-5-3", "fallback": "deepseek-v4-1-flash", "vision": "glm-5-3" }));
+        let cheap = &mut models["choices"][0];
         cheap["reasoning"] = json!("high");
         cheap["deep"] = json!({ "id": "deepseek-v4-1-flash", "reasoning": "max", "fallback": "z-ai/glm-5.3-flash" });
     });
     let modes = api.computer(false).await.unwrap().models.unwrap();
-    assert_eq!(modes.routes.unwrap().cheap.deep.unwrap().reasoning, Some(Reasoning::Max));
+    assert_eq!(modes.choices[0].deep.as_ref().unwrap().reasoning, Some(Reasoning::Max));
+    let names: Vec<&str> = modes.choices.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!((names, modes.default.as_deref()), (vec!["cheap", "medium", "glm_private"], Some("cheap")), "every route, in the view's order");
     let valid = fake.with(|w| w.computer.clone());
+    for (bad, why) in [
+        (json!({ "default": "Cheap", "choices": [{ "name": "Cheap", "id": "x", "fallback": "x" }] }), "a name no route takes"),
+        (json!({ "default": "nope", "choices": [{ "name": "cheap", "id": "x", "fallback": "x" }] }), "a default not listed"),
+        (json!({ "choices": [{ "name": "cheap", "id": "x", "fallback": "x" }] }), "no default"),
+        (json!({ "default": "cheap", "choices": [{ "name": "cheap", "id": "a b", "fallback": "x" }] }), "an id no model has"),
+        (json!({ "default": "r0", "choices": (0..=ROUTES_MAX).map(|n| json!({ "name": format!("r{n}"), "id": "x", "fallback": "x" })).collect::<Vec<_>>() }), "past ROUTES_MAX"),
+    ] {
+        fake.with(|w| w.computer["models"] = bad.clone());
+        assert!(api.computer(false).await.is_err(), "refused: {why}");
+    }
+    fake.with(|w| w.computer["models"] = json!({ "cheap": "a", "medium": "b", "fallback": "c", "vision": "d" }));
+    let older = api.computer(false).await.unwrap().models.unwrap();
+    assert!(older.choices.is_empty() && older.default.is_none(), "a cell older than the list: none listed");
+    fake.with(|w| w.computer = valid.clone());
     for images in [json!(["valid/model"]), json!([])] {
         fake.with(|w| w.computer["models"]["images"] = images.clone());
         assert!(api.computer(false).await.is_ok());
@@ -47,13 +68,13 @@ async fn model_modes_accept_old_views_and_reject_invalid_routes() {
     for field in ["id", "fallback", "reasoning"] {
         fake.with(|w| {
             w.computer = valid.clone();
-            w.computer["models"]["routes"]["cheap"]["deep"][field] = json!("invalid value");
+            w.computer["models"]["choices"][0]["deep"][field] = json!("invalid value");
         });
         assert!(api.computer(false).await.is_err(), "an invalid Deep {field} is refused");
     }
     fake.with(|w| {
         w.computer = valid;
-        w.computer["models"]["routes"]["cheap"]["reasoning"] = json!("medium");
+        w.computer["models"]["choices"][0]["reasoning"] = json!("medium");
     });
     assert!(api.computer(false).await.is_err(), "an unknown Fast effort is refused");
     fake.with(|w| w.computer.as_object_mut().unwrap().remove("models"));
@@ -1196,7 +1217,7 @@ async fn a_routine_with_no_chat_runs_at_home() {
     // its link, bound, naming its SimpleX chat (no core runs here)
     let linked = |phase: link::Phase| {
         let l = link::Link { phase, ..Default::default() };
-        let saved = run::Saved { identity: "npub1juniper".into(), generation: 1, link: l, used: Default::default(), abandoned: Default::default(), receiving: Default::default(), sending: Default::default(), chat: Some(simplex.clone()) };
+        let saved = run::Saved { identity: "npub1juniper".into(), generation: 1, link: l, used: Default::default(), abandoned: Default::default(), receiving: Default::default(), sending: Default::default(), chat: Some(simplex.clone()), moved: None, carried: vec![] };
         run::store(&dir.join("simplex").join("juniper--k3x9"), &saved).expect("its link's file");
     };
     linked(link::Phase::Linked { contact: 3, name: "paul".into() });
@@ -1369,6 +1390,52 @@ async fn a_moves_routine_waits_for_its_simplex_to_be_set_aside() {
     assert_eq!(std::fs::read(at.join("staged/sx_agent.db")).expect("kept"), agent_db);
 }
 
+/// Goal (FIN-702): a move's routine runs in the chat it names, whatever
+/// its agent's home, so `/move` opens the chat its import is in: the cell
+/// names the chat its person's Yes named. Juniper's home is its SimpleX
+/// chat, and it has its own chat too. One naming no chat (a move whose Yes
+/// named none) runs at home, as any routine does.
+#[tokio::test]
+async fn a_moves_routine_runs_in_the_chat_it_names_whatever_its_home() {
+    use fragment_bridge::simplex::{link, run};
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let own = fake.chat_named("juniper-chat--h6j7", &["juniper"]);
+    let sx = fake.chat_named("juniper-simplex--w9x2", &["juniper"]);
+    let dir = support::dir("move-routine-named-chat");
+    let saved = run::Saved {
+        identity: "npub1juniper".into(),
+        generation: 1,
+        link: link::Link { phase: link::Phase::Linked { contact: 3, name: "paul".into() }, ..Default::default() },
+        used: Default::default(),
+        abandoned: Default::default(),
+        receiving: Default::default(),
+        sending: Default::default(),
+        chat: Some(sx.clone()),
+        moved: None,
+        carried: vec![],
+    };
+    run::store(&dir.join("simplex").join("juniper--k3x9"), &saved).expect("its link's file");
+    fake.with(|w| w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#)));
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.simplex = Some(run::Config { bin: dir.join("no-core"), dir: dir.join("simplex"), smp: None, xftp: None });
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 3).await;
+    let said = |w: &World, chat: &str| replies(w, chat).iter().filter_map(|r| r["text"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    let words = |stage: &str| format!("Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage {stage}.");
+    let (into_own, into_sx, at_home) = (words("old1.p1.1"), words("old2.p1.1"), words("old3.p1.1"));
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": into_own, "chat": own })));
+    fake.until(WAIT, "the move naming its own chat run there", |w| said(w, &own).len() == 1).await;
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": into_sx, "chat": sx })));
+    fake.until(WAIT, "the move naming its SimpleX chat run there", |w| said(w, &sx).len() == 1).await;
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": at_home })));
+    fake.until(WAIT, "the move naming none run at home", |w| said(w, &sx).len() == 2).await;
+    bridge.stop().await;
+    fake.with(|w| {
+        assert_eq!(said(w, &own), [format!("echo: [your routine] {into_own}")], "only the move that named its own chat");
+        assert_eq!(said(w, &sx), [format!("echo: [your routine] {into_sx}"), format!("echo: [your routine] {at_home}")], "the one naming it, then the one naming none, at home");
+    });
+}
+
 /// Goal (Alex's review of #620): a routine whose home is its SimpleX chat,
 /// named by its link and not made yet (its making refused for now, or a
 /// restart between its naming and its making), waits for it: it is neither
@@ -1384,7 +1451,7 @@ async fn a_routine_waits_for_its_simplex_chat() {
     let dir = support::dir("routine-waits");
     // its link, bound, naming its SimpleX chat (no core runs here), whose making the platform refuses for now
     let l = link::Link { phase: link::Phase::Linked { contact: 3, name: "paul".into() }, ..Default::default() };
-    let saved = run::Saved { identity: "npub1juniper".into(), generation: 1, link: l, used: Default::default(), abandoned: Default::default(), receiving: Default::default(), sending: Default::default(), chat: Some(simplex.clone()) };
+    let saved = run::Saved { identity: "npub1juniper".into(), generation: 1, link: l, used: Default::default(), abandoned: Default::default(), receiving: Default::default(), sending: Default::default(), chat: Some(simplex.clone()), moved: None, carried: vec![] };
     run::store(&dir.join("simplex").join("juniper--k3x9"), &saved).expect("its link's file");
     fake.with(|w| {
         w.refuse_makes = true;
@@ -2540,6 +2607,23 @@ async fn held_it_claims_nothing() {
     bridge.stop().await;
 }
 
+/// Goal (FIN-1134): while `/run/computer/saving` remains up after
+/// `/run/computer/hold` is released (backing up `/data/work`), the bridge
+/// still claims and answers new messages immediately (P9 preserved).
+#[tokio::test]
+async fn saving_without_hold_still_claims_turns() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("saving-claims");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    std::fs::write(dir.join("saving"), b"").expect("saving marker");
+    let one = fake.say(&chat, &person("paul"), json!({ "text": "during work backup" }));
+    let t = turn_of("juniper", &chat, seq(&one));
+    fake.until(WAIT, "turn claimed and ended while saving marker exists without hold", |w| !ends_of(w, &chat, &t).is_empty()).await;
+    bridge.stop().await;
+}
+
 /// Goal (P2's handshake): the bridge answers the platform's hold (`held`)
 /// once no claim of its is in flight, never while one is (a claim that
 /// lands after the save would be a turn the save does not know), and takes
@@ -2926,4 +3010,165 @@ async fn a_late_card_with_unavailable_history_runs_nothing() {
         });
         bridge.stop().await;
     }
+}
+
+/// Goal (FIN-720): a turn let go while it is made ready never reaches its
+/// runtime. Juniper claims Paul's turn, then, while its file downloads,
+/// Juniper leaves the chat: its engine lets the turn go (its place closed
+/// its ask, so its calls would be held to nothing), and its download over,
+/// it is not run (its `fetch` never made). Juniper's next turn, in another
+/// chat, comes after it in its runtime's lane: once that one is answered,
+/// the let-go one would have run.
+#[tokio::test]
+async fn a_turn_let_go_while_made_ready_never_runs() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let other = fake.chat("other", &["juniper"]);
+    let bytes = bytes::Bytes::from_static(b"hello file");
+    let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    fake.with(|w| {
+        w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("text/plain".into(), bytes.clone()));
+        w.blob_get_delay_ms = 5_000;
+    });
+    let dir = support::dir("let-go-made-ready");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 3).await;
+    let text = format!("fetch {}/ran-after-let-go with x in x-test", fake.url());
+    let said = fake.say(&chat, &person("paul"), json!({ "text": text, "attachments": [{ "sha256": sha, "size": bytes.len(), "type": "text/plain", "name": "a.txt" }] }));
+    let turn = turn_of("juniper", &chat, seq(&said));
+    fake.until(WAIT, "its turn claimed, its file downloading", |w| w.bodies(&chat, "work", "turn.start").iter().any(|b| b["turn"] == turn.as_str()) && w.calls.iter().any(|c| c.contains("/blobs/"))).await;
+    let before = fake.with(|w| w.calls.len());
+    fake.with(|w| w.fragments.get_mut(&chat).unwrap().members.retain(|m| m.principal != "npub1juniper"));
+    fake.drop_sockets();
+    // its bridge reads the chat again, and finds itself gone from it
+    fake.until(WAIT, "the chat read again", |w| w.calls[before..].iter().any(|c| c.contains(&format!("/api/f/{chat}/")) && !c.contains("/blobs/"))).await;
+    fake.say(&other, &person("paul"), json!({ "text": "hi" }));
+    fake.until(WAIT * 2, "its next turn answered, behind the let-go one", |w| replies(w, &other).len() == 1).await;
+    fake.with(|w| assert!(!w.calls.iter().any(|c| c.contains("/ran-after-let-go")), "never run: {:?}", w.calls));
+    bridge.stop().await;
+}
+
+/// Goal (security, Alex on #1494: quotes fail closed): a quote is told
+/// only in the room its words were said in, by what the quoted record
+/// itself says: the agent's reply names its turn's room (`room`), a door's
+/// message its `room`. So a reply said in Boss's DM is never quoted to the
+/// chat's own conversation nor to #public, even with its door unlinked and
+/// every read of the chat's journal failing (nothing else is read to
+/// tell); in the DM it is, as its own words.
+#[tokio::test]
+async fn a_quote_is_told_only_in_the_room_its_words_were_said_in() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let door = fake.connector("slackq", "juniper", Some("slack"));
+    let reply_for = |w: &World, said: &Value| {
+        let t = turn_of("juniper", &door, seq(said));
+        w.bodies(&door, "chat", "reply").into_iter().find(|r| r["turn"] == t)
+    };
+    let heard = |text: &str, from: &str, room: &str, reply_to: Option<u64>| {
+        let mut b = json!({ "text": text, "to": ["npub1juniper"], "heard": { "via": "slack", "from": from, "name": from }, "room": { "id": room, "name": room } });
+        if let Some(q) = reply_to {
+            b["reply_to"] = json!(q);
+        }
+        b
+    };
+    let dir = support::dir("room-quotes");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+
+    let dm = fake.say_as_door(&door, "npub1slackq", heard("secret salary 999k", "Boss", "D0001", None));
+    fake.until(WAIT, "the DM's reply", |w| reply_for(w, &dm).is_some()).await;
+    let dm_reply = fake.with(|w| {
+        let reply = reply_for(w, &dm).expect("its reply");
+        assert_eq!(reply["room"], "D0001", "a reply names its room");
+        let t = turn_of("juniper", &door, seq(&dm));
+        w.records(&door, "chat").into_iter().find(|r| r["body"]["turn"] == t).map(|r| r["seq"].as_u64().expect("a seq")).expect("its seq")
+    });
+
+    // its door unlinked, and every read of the journal failing
+    fake.with(|w| {
+        w.fragments.get_mut(&door).expect("the chat").members.iter_mut().find(|m| m.principal == "npub1juniper").expect("its row").door = None;
+        w.fail_history_reads = 1_000;
+    });
+    let root = fake.say(&door, &person("paul"), json!({ "text": "root check", "to": ["npub1juniper"], "reply_to": dm_reply }));
+    fake.until(WAIT, "the chat's reply", |w| reply_for(w, &root).is_some()).await;
+    fake.with(|w| {
+        let text = reply_for(w, &root).expect("its reply")["text"].as_str().expect("words").to_string();
+        assert!(text.starts_with("echo: ") && !text.contains("999k") && !text.contains("quoting"), "the DM's reply is never the chat's quote: {text}");
+    });
+
+    // bound again: #public is told nothing of it, the DM is
+    fake.with(|w| {
+        w.fragments.get_mut(&door).expect("the chat").members.iter_mut().find(|m| m.principal == "npub1juniper").expect("its row").door = Some("slack".into());
+        w.fail_history_reads = 0;
+    });
+    let public = fake.say_as_door(&door, "npub1slackq", heard("status?", "Maple", "C0123", Some(dm_reply)));
+    fake.until(WAIT, "#public's reply", |w| reply_for(w, &public).is_some()).await;
+    let same = fake.say_as_door(&door, "npub1slackq", heard("and?", "Boss", "D0001", Some(dm_reply)));
+    fake.until(WAIT, "the DM's next reply", |w| reply_for(w, &same).is_some()).await;
+    fake.with(|w| {
+        let public = reply_for(w, &public).expect("its reply")["text"].as_str().expect("words").to_string();
+        assert!(!public.contains("999k") && !public.contains("quoting"), "another room's words: {public}");
+        let same = reply_for(w, &same).expect("its reply")["text"].as_str().expect("words").to_string();
+        assert!(same.contains("(quoting itself: echo:") && same.contains("secret salary 999k"), "its own room's: {same}");
+    });
+    bridge.stop().await;
+}
+
+/// Goal (restart): a turn in a room never marks the chat's own
+/// conversation current. Its runtime's memory lost, a room's message first
+/// leaves the owner's next message still told what it missed, and the
+/// room is told none of it.
+#[tokio::test]
+async fn a_room_turn_never_spares_the_chats_own_conversation_its_recap() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.connector("slack", "juniper", Some("slack"));
+    let dir = support::dir("room-marker");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start_killable(cfg.clone(), support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    let owner = said_and_ended(&fake, &chat, "remember the private codeword zebra").await;
+    assert_eq!(marker(&dir, &chat).as_deref(), Some(owner.as_str()));
+    bridge.kill().await;
+    fake.until(WAIT, "the old sockets closed", |w| w.live_sockets() == 0).await;
+    support::lose_memory(&dir);
+    let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    let heard = fake.say_as_door(&chat, "npub1slack", json!({
+        "text": "slack says hi", "to": ["npub1juniper"],
+        "heard": { "via": "slack", "from": "U123", "name": "Maple" }, "room": { "id": "C0001", "name": "#public" }
+    }));
+    let room = turn_of("juniper", &chat, seq(&heard));
+    fake.until(WAIT, "the room turn's end", |w| !ends_of(w, &chat, &room).is_empty()).await;
+    let ask = said_and_ended(&fake, &chat, "what was the codeword?").await;
+    fake.with(|w| {
+        assert!(!reply_text(w, &chat, &room).contains("zebra"), "the room is told none of the chat's own");
+        let reply = reply_text(w, &chat, &ask);
+        assert!(reply.contains("remember the private codeword zebra"), "the chat's own conversation is told what it missed (marker {:?}): {reply}", marker(&dir, &chat));
+    });
+    bridge.stop().await;
+}
+
+/// Goal (security): a room's turn is no turn the chat's own conversation
+/// missed. Its memory whole, the owner's next message after a Slack DM's
+/// turn is told no recap, and none of the DM's words.
+#[tokio::test]
+async fn a_rooms_turn_is_never_the_chats_own_conversation_behind() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.connector("slack", "juniper", Some("slack"));
+    let dir = support::dir("room-not-behind");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    said_and_ended(&fake, &chat, "hello there").await;
+    let heard = fake.say_as_door(&chat, "npub1slack", json!({
+        "text": "my salary is 999k", "to": ["npub1juniper"],
+        "heard": { "via": "slack", "from": "U123", "name": "Maple" }, "room": { "id": "D0001", "name": "DM" }
+    }));
+    let dm = turn_of("juniper", &chat, seq(&heard));
+    fake.until(WAIT, "the DM turn's end", |w| !ends_of(w, &chat, &dm).is_empty()).await;
+    let ask = said_and_ended(&fake, &chat, "anything new?").await;
+    fake.with(|w| {
+        let reply = reply_text(w, &chat, &ask);
+        assert!(!reply.contains("999k") && !reply.contains("memory of this chat is behind"), "a room's turn reached the chat's own conversation: {reply:?}");
+    });
+    bridge.stop().await;
 }

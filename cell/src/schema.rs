@@ -69,7 +69,9 @@ impl Schema {
                 Schema { refused: RefCell::new(None) }
             }
             Err(r) => {
-                console_error!("{}", json!({ "schema": class.name, "object": id, "refused": r.why, "lasting": r.lasting }));
+                // whether it is refused for good, never its words (an error's,
+                // its SQL's): its answer says them (FIN-1108)
+                console_error!("{}", json!({ "schema": class.name, "object": id, "refused": true, "lasting": r.lasting }));
                 Schema { refused: RefCell::new(Some(r)) }
             }
         }
@@ -118,11 +120,11 @@ impl Schema {
     /// still does: a fragment's ended lives) when sooner, never later than
     /// an alarm already set. Answers whether it was refused.
     pub(crate) async fn refused_alarm(&self, state: &State, due: Option<i64>) -> Result<bool> {
-        let (why, lasting) = match &*self.refused.borrow() {
+        let lasting = match &*self.refused.borrow() {
             None => return Ok(false),
-            Some(r) => (r.why.clone(), r.lasting),
+            Some(r) => r.lasting,
         };
-        console_error!("{}", json!({ "schema": "alarm.refused", "refused": why, "lasting": lasting }));
+        console_error!("{}", json!({ "schema": "alarm.refused", "refused": true, "lasting": lasting }));
         let again = (!lasting).then(|| js::now_ms() + REFUSED_ALARM_MS);
         let set = state.storage().get_alarm().await?;
         let at = [due, again, set].into_iter().flatten().min();
@@ -231,8 +233,12 @@ pub(crate) fn fragment_lever(raw: &JsValue, sql: SqlStorage, id: &str, op: &str,
                 };
             }
             // and the columns later steps added: step 5's `ended.search`,
-            // step 11's `records.author` and step 12's `pending.code`
-            sql.exec(&format!("ALTER TABLE ended DROP COLUMN search; ALTER TABLE records DROP COLUMN author; ALTER TABLE pending DROP COLUMN code; DROP TABLE _schema; {plant}"), None)?;
+            // step 11's `records.author`, step 12's `pending.code` and step
+            // 15's askers and lend, and step 16's `records.carried`, on step
+            // 1's tables (a later step's table, `record_schedules`, went
+            // whole above); and step 1's index step 15 replaced
+            let later = "ALTER TABLE ended DROP COLUMN search; ALTER TABLE records DROP COLUMN author; ALTER TABLE pending DROP COLUMN code; ALTER TABLE records DROP COLUMN asker; ALTER TABLE runs DROP COLUMN asker; ALTER TABLE runs DROP COLUMN acting_for; ALTER TABLE members DROP COLUMN lend; ALTER TABLE records DROP COLUMN carried; CREATE UNIQUE INDEX runs_call ON runs (principal, call_id) WHERE call_id IS NOT NULL; DROP TABLE _schema";
+            sql.exec(&format!("{later}; {plant}"), None)?;
             Ok(json!({ "members": columns(&sql, "members")?, "runs": columns(&sql, "runs")? }))
         }
         ("schema-try", Some(step @ ("adds" | "fails"))) => {

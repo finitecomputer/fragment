@@ -41,7 +41,8 @@ acts as one of the computer's agents (`x-fragment-agent`), but the
 computer's own:
 
 - the computer's: `GET /api/computer` (`?simplex=1` from an image that
-  names a SimpleX core), `POST /api/computer/door`, and the WebSockets
+  names a SimpleX core; on a disk, what its mount did, until a read has
+  said it: `disk.rs`), `POST /api/computer/door`, and the WebSockets
   `GET /api/computer/keepalive` and `GET /api/computer/relay`;
 - what an agent follows: `GET /api/fragments`, and on each fragment
   `GET …/channels`, `…/channels/{c}`, `…/members` and `…/subscriptions`
@@ -68,12 +69,24 @@ with its default. What an image sets:
 
 - `FRAGMENT_API`, required; `RESTORE_PENDING=1` to wait for
   `BRIDGE_RESTORED` before anything else (docs/computers.md).
-- `BRIDGE_HOLD` and `BRIDGE_HELD`, the platform's hold before a save
-  (docs/computers.md, "The hold"). The bridge claims no turn while the
-  hold exists, and answers it only while no claim is in flight, so a save
-  never misses a claim that lands after it. `BRIDGE_HELD_LEAVE_OUT`: what
-  the save may leave out. An image with more to quiet names another file
-  and answers the platform itself.
+- `BRIDGE_MOUNTS_DISK=1`: the bridge is its image's PID 1 (the stub's),
+  so with `FRAGMENT_DISK=fpac` it mounts `/data` from the computer's disk
+  before anything else and waits for its final flush before it exits, as
+  long as `FRAGMENT_DISK_FLUSH_MS` says (140 s when unset; `disk.rs`;
+  docs/computers.md, "A disk"); a head that will not open it
+  says on its disk's route (`POST /unusable`). An image whose boot mounts it
+  (our Hermes image's) leaves it unset.
+- `BRIDGE_HOLD`, `BRIDGE_HELD`, and `BRIDGE_SAVING`, the platform's hold
+  and save markers (docs/computers.md, "The hold"). The bridge claims no
+  turn while the hold exists, and answers it only while no claim is in
+  flight, so a save never misses a claim that lands after it.
+  `BRIDGE_SAVING` stays up past the hold while `/data/work` and the
+  post-save disk read run, so the load watcher ignores the backup's own
+  CPU and network while new turns still claim normally (ignored once its
+  mtime exceeds `SAVING_MARKER_MAX_AGE_MS`, 15 minutes, so a failed
+  cleanup or cell rollback never strands it).
+  `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out. An image with
+  more to quiet names another file and answers the platform itself.
 - `BRIDGE_RUNTIME`: `relay` (with `BRIDGE_RELAY_SECRET_FILE`, the secret
   Hermes is given too, and `BRIDGE_RELAY_HOME`, Hermes' home, whose
   profiles hold each agent's memory) or `script` (`BRIDGE_SCRIPT_MEMORY`
@@ -127,6 +140,18 @@ mid-append leaves a torn last line, and the log is read up to it.
   once; one whose life ended first is lost, and the chat is told.
 - **A claim waits** for the runtime (`Connected`) and for no hold, so a
   turn waits unclaimed, for whichever life comes next.
+- **Whose ask a turn is is its place's** (FIN-720; docs/api.md, "A place
+  opens its agents' turns"): the chat opens it as it hands the agent the
+  record, before the bridge has it, and the bridge's claim and end there
+  open and close it. Its claim of someone else's ask is answered only
+  once the agent's fragment holds it (a 502 is no answer: the turn is
+  claimed again). The bridge tells the platform nothing of its turns.
+  Its runtimes still name their owner (`FRAGMENT_FOR`) on what is their
+  owner's work; the egress says whose a call may be. A turn the bridge gives up on
+  (gone quiet, or its agent gone from its chat) is interrupted at its
+  runtime as it is forgotten (`Forget`: Claude Code's session and Hermes'
+  relay alike, the relay's again at Hermes' next dial should it be
+  lost).
 - **In the journal's order.** A chat's turns are claimed in the order
   their causes were said (`Turn::said_at`, the platform's time, the same
   in every life), admission breaking ties. A new life that reads an
@@ -269,6 +294,14 @@ sleep before anyone writes in a chat loses nothing, and a profile lost
 alone is noticed. In the end state the agent fragment compares, and the
 marker stays where it is.
 
+- **A turn in a room** of the agent's door is told no recap: a recap
+  is the whole chat's, every room's. Its marker, the chat's own
+  conversation's, stays where it is, so that conversation's next turn
+  is still told what it missed; and that conversation's own reads (what
+  it missed, its recap, a turn cut before it) pass over every room's
+  turns and words. What was said in the room just before
+  is held in memory, never in the state: a turn queued across a
+  restart is told its room and who asks, not that.
 - **A read that failed** (the journal, or the recap, answered too
   slowly or not at all), or one that does not reach back far enough to
   say, leaves the marker as it was, so the next turn asks again.
@@ -485,7 +518,10 @@ own work. An idle server, an idle runtime and its desktop never do
 A person's agents hand work to each other in a chat they share. One
 agent names another with an `@name` in a reply (the bridge stamps its
 `to`), or posts a message naming the other in `to` (`fragment ask`; our
-image's `fragment_ask`). The bridge that answers decides whether this is
+image's `fragment_ask`). In a room of an agent's door (docs/chat-records.md,
+"A message heard in a room") a reply hands off to no one, since the other
+agent is in no room, and `fragment_ask` refuses, saying it asks from a
+chat of the agent's own. The bridge that answers decides whether this is
 a turn:
 
 - **It counts the hop** (`engine.rs`, `hop_of`). A record by an agent of
@@ -558,7 +594,8 @@ never reaches another agent's core.
   sends is posted there as relayed records (docs/chat-records.md, "A
   relayed message"). What the agent says there goes to their app once
   posted: its replies but the interim ones, with their files, and a
-  card's question with its choices. An unlink stops the mirror and keeps
+  card's question with its choices, worded as every connector words one
+  (src/questions.json holds both to the same cases). An unlink stops the mirror and keeps
   the chat; a link again is that chat. The bridge's state holds nothing
   of SimpleX.
 - **Working shows as 🚀 on their message** (Paul, 2026-11-11): SimpleX
@@ -635,6 +672,36 @@ never reaches another agent's core.
   it is gone. Their app is told its new name, and once that it moved. A
   stage that is not whole, or names no contact of that identity as its
   owner, is let go, and Link SimpleX works as before.
+- **A link moves into a door** (D4, FIN-731: the operators' `fragment
+  operator simplex-move`, cell/src/simplex_move.rs), carrying its data:
+  the platform asks the bridge on its screen port with a ticket of its
+  own, `handover` (`POST /simplex/handover`; the platform's alone, never
+  its owner's Settings). The bridge refuses a link that is not bound, one
+  whose agent works in its chat, or whose files or messages are on their
+  way (`busy`: each would be lost or doubled across the move); else it
+  marks the link moved in `link.json` (`moved`), stops its core for good,
+  and answers that door's first save: its stopped databases (each settled
+  first, so a journal is rolled back) and its link as the door's runner
+  keeps it (its cursor, its outbox), checked as the door's restore checks
+  it, with its SHA-256. The same ticket again is answered again, from the
+  same stopped files. A link is moved while its `link.json` says so, or
+  the platform's record does (`simplexMoved` in its view, which a save of
+  this computer's from before the move, restored, cannot take back): no
+  core of it ever starts here then (a release assertion), nothing it holds
+  changes, and its relayed records go nowhere. An owner's staged chat with
+  their old agent (above), never kept here, moves as staged: read once as
+  its adoption would read it, the save holding that read and an unbound
+  link, kept or let go in its door at its owner's word alone. The way back
+  (`back`, `POST /simplex/back`, its ticket in `x-door-ticket`) takes its
+  door key back at the platform, then places its door's newest save as
+  its databases and link (one behind its door's newest effects forces a
+  sync first, as a rollback's does), or, from a door that never ran,
+  nothing: its own databases are its link's still. What its door took and
+  had not sent (its replies' words, and a note for their files, which
+  stay with that door) is kept in `link.json` (`carried`) and sent once
+  its core is next up. A staged chat its door never kept is never placed
+  as its link: its staged copy here stays as it was. Its databases stay
+  here, untouched, until D5.
 - **Another client on its databases** (FIN-483: a core run elsewhere on
   a copy of them, such as an old finite.computer agent started again after
   its conversation moved) takes the contact's queues, and the core says so
@@ -703,9 +770,12 @@ reaches it (`withheld`).
   `SOUL.md`. Claude's auto memory is on, kept per agent under the
   person's `.claude`. The boot syncs `SOUL.md`, `CLAUDE.md` and that
   memory with its agent fragment (docs/computers.md, "Claude Code").
-- **A session per agent and chat**, its id derived from the two and the
-  chat's `/new` count, so every life names the same one. It resumes when
-  its transcript is on disk, and its process stops once idle.
+- **A session per agent and chat**, and per room of a chat, its id
+  derived from the two and the chat's `/new` count, so every life names
+  the same one. It resumes when its transcript is on disk, and its
+  process stops once idle. At most `SESSIONS_MAX` run at once; past it,
+  the least lately used idle one stops for the next turn (a door's rooms
+  are many), and a turn is refused only when none is idle.
 - **A turn** is one user message: its note, quote, asker and files in
   words. Text deltas are the draft, each text block a reply part, each
   `tool_use` its call's intent (`turn.call`: its assistant message the
@@ -820,7 +890,12 @@ How the bridge uses it is `runtime/relay/mod.rs`'s header. Its choices:
 the bridge serves `/relay`, `/relay/media` and `/relay/activity` on
 `BRIDGE_RELAY_LISTEN`. A turn is an `inbound` group message, its chat id
 `<chat fragment>/<agent fragment>`, so two agents in one chat are two
-chats to Hermes. Its message id is the turn's id. A message's files are
+chats to Hermes, and `/<room>` after it for a turn said in a room of the
+agent's door (docs/chat-records.md, "A message heard in a room"): a
+session of its own each. A `/steer` goes into its running turn's,
+a room's too: the owner steers what runs, wherever it runs. What Hermes
+sends from a room's session with no turn running (a background file) is
+a reply in that room. Its message id is the turn's id. A message's files are
 downloaded first to `<BRIDGE_MEDIA_DIR>/<sha256>`, a scratch no save
 keeps, and named after its words (name, type, path); no name from a
 record becomes a path. Only those within Hermes' 25 MiB are also hosted

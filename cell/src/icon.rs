@@ -21,7 +21,7 @@ use base64::Engine;
 use fragment_core::icon::{self, Flaw, Refusal};
 use fragment_core::ledger::Spend;
 use fragment_core::price::Usage;
-use fragment_core::{blob, decide, face};
+use fragment_core::{blob, decide, face, phone};
 use fragment_proto::{ErrorCode, FragmentKind, IdentityKind, Role};
 use fragment_templates::File;
 use serde_json::{json, Value};
@@ -45,10 +45,12 @@ fn refused(r: Refusal) -> CellError {
 }
 
 /// Whether the caller spends here as the fragment's owner: they, or an
-/// agent of theirs. Anyone else's making is held to the fragment's cap,
-/// as a job's AI step is (ai.rs `paying`; docs/ledger.md, Caps).
+/// agent of theirs asked by no one else (FIN-720). Anyone else's making is
+/// held to the fragment's cap, as a job's AI step is (ai.rs `paying`;
+/// docs/ledger.md, Caps).
 fn spends_as_owner(caller: &Caller, owner: &str) -> bool {
-    caller.principal() == Some(owner) || (caller.kind() == Some(IdentityKind::Agent) && caller.owner() == Some(owner))
+    let theirs = caller.signed.as_ref().is_none_or(|s| s.other_asker().is_none());
+    theirs && (caller.principal() == Some(owner) || (caller.kind() == Some(IdentityKind::Agent) && caller.owner() == Some(owner)))
 }
 
 /// A making's or an upload's own name in its meter rows: when it started
@@ -142,7 +144,7 @@ impl FragmentCell {
     fn icon_charge(&self, key: &str, op: &str, call: &str, usage: Usage) {
         let reference = icon::meter_ref(key, op, call);
         if let Err(e) = self.outbox(&reference, usage, js::now_ms(), None) {
-            console_error!("{}", json!({ "event": "ledger.unknown-usage", "ref": reference, "why": e.message }));
+            console_error!("{}", json!({ "event": "ledger.unknown-usage", "ref": reference, "error": e.code }));
         }
     }
 
@@ -204,12 +206,13 @@ impl FragmentCell {
                 }
                 icon::subject_of(&answer)
             }
-            Ok((status, bytes, _)) => {
-                console_error!("{}", json!({ "event": "icon.subject-failed", "status": status, "why": String::from_utf8_lossy(&bytes[..bytes.len().min(300)]) }));
+            // its status, never the model's words, which may echo the title
+            Ok((status, _, _)) => {
+                console_error!("{}", json!({ "event": "icon.subject-failed", "status": status }));
                 None
             }
             Err(e) => {
-                console_error!("{}", json!({ "event": "icon.subject-failed", "why": e.message }));
+                console_error!("{}", json!({ "event": "icon.subject-failed", "error": e.code }));
                 None
             }
         };
@@ -219,20 +222,21 @@ impl FragmentCell {
     /// One candidate (`n` of the making): drawn, cut out, examined, fitted,
     /// flattened and checked; its PNG and score, or its flaw.
     async fn icon_candidate(&self, owner: &str, key: &str, op: &str, n: usize, subject: &str, seed: u32) -> Result<(Vec<u8>, f64), Flaw> {
-        let failed = |step: &str, why: String| {
+        // a reason chosen here, never a model's or an error's words (FIN-1108)
+        let failed = |step: &str, why: &str| {
             console_error!("{}", json!({ "event": "icon.step-failed", "step": step, "n": n, "why": why }));
             Flaw::Failed
         };
-        let (status, bytes, neurons) = crate::models::run_form(&self.env, icon::IMAGE_MODEL, &icon::image_input(subject, seed), owner).await.map_err(|e| failed("draw", e.message))?;
+        let (status, bytes, neurons) = crate::models::run_form(&self.env, icon::IMAGE_MODEL, &icon::image_input(subject, seed), owner).await.map_err(|e| failed("draw", &format!("{:?}", e.code)))?;
         if status != 200 {
-            return Err(failed("draw", format!("{status}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(300)]))));
+            return Err(failed("draw", &format!("status {status}")));
         }
         self.icon_charge(key, op, &format!("draw-{n}"), icon::neurons(neurons.as_deref()));
-        let answer: Value = serde_json::from_slice(&bytes).map_err(|e| failed("draw", format!("not JSON: {e}")))?;
+        let answer: Value = serde_json::from_slice(&bytes).map_err(|_| failed("draw", "not JSON"))?;
         drop(bytes);
-        let drawing = answer["image"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).ok_or_else(|| failed("draw", "no image in its answer".into()))?;
+        let drawing = answer["image"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).ok_or_else(|| failed("draw", "no image in its answer"))?;
         let images = |steps: Vec<Value>, format: &'static str, call: String, from: Vec<u8>| async move {
-            let out = js::images(self.env.as_ref(), &from, &steps, format).await.map_err(|e| failed(&call, e.message))?;
+            let out = js::images(self.env.as_ref(), &from, &steps, format).await.map_err(|e| failed(&call, &format!("{:?}", e.code)))?;
             self.icon_charge(key, op, &call, Usage::Images { count: 1 });
             Ok::<Vec<u8>, Flaw>(out)
         };
@@ -242,22 +246,22 @@ impl FragmentCell {
         drop(alpha);
         let png = images(icon::fit(Some(icon::crop(&shape))), "image/png", format!("fit-{n}"), cut).await?;
         if png.len() > icon::ICON_MAX_BYTES {
-            return Err(failed("fit", format!("{} bytes", png.len())));
+            return Err(failed("fit", &format!("{} bytes", png.len())));
         }
         let flat = images(vec![json!({ "background": icon::BACKDROP })], "image/jpeg", format!("flat-{n}"), png.clone()).await?;
         let url = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&flat));
         let call = decide::bound(&icon::check(subject, &url), decide::Asker::Agent).expect("an icon's check is a decision (icon's tests)");
         let input = call.input(vec![]);
         drop((flat, url));
-        let (status, bytes, _) = crate::models::run(&self.env, call.model.id(), &input, owner, None).await.map_err(|e| failed("check", e.message))?;
+        let (status, bytes, _) = crate::models::run(&self.env, call.model.id(), &input, owner, None).await.map_err(|e| failed("check", &format!("{:?}", e.code)))?;
         if status != 200 {
-            return Err(failed("check", format!("{status}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(300)]))));
+            return Err(failed("check", &format!("status {status}")));
         }
         let response: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if let Some(usage) = call.usage(&response) {
             self.icon_charge(key, op, &format!("check-{n}"), usage);
         }
-        let answer = call.answer(&response).map_err(|e| failed("check", e.message().to_string()))?;
+        let answer = call.answer(&response).map_err(|_| failed("check", "its answer unread"))?;
         Ok((png, icon::judged(&answer)?))
     }
 
@@ -324,6 +328,62 @@ impl FragmentCell {
         let h = resp.headers_mut();
         h.set("content-type", icon::MEDIA_TYPE)?;
         h.set("etag", &etag)?;
+        h.set("cache-control", cache)?;
+        h.set("x-content-type-options", "nosniff")?;
+        Ok(Some(resp))
+    }
+
+    /// What a phone adds the fragment to its home screen by (phone.rs, a
+    /// prototype): the page it is added from, its manifest, and its icon,
+    /// to whoever may open its pages. `None` for any other path.
+    pub(crate) async fn phone(&self, req: &Request, name: &str, path: &str, public: bool) -> CellResult<Option<Response>> {
+        let px = phone::icon_px(path);
+        if !matches!(path, "__add" | "__app.webmanifest") && px.is_none() {
+            return Ok(None);
+        }
+        let shown = self.icon_now()?;
+        let title = self.title()?;
+        let title = face::agent_name(title.as_deref(), name);
+        let label = fragment_proto::split_fragment_name(name).map_or(name, |(label, _)| label);
+        let version = shown.as_ref().map_or("0", |s| &s.sha()[..12]);
+        let cache = match (path, public) {
+            ("__add", _) => "no-store",
+            (_, true) if px.is_some() => "public, no-cache",
+            _ => "private, no-cache",
+        };
+        // an icon's tag names all it is drawn from: the icon, its size, and
+        // the release that draws it (the glyph's colour is its label's, which
+        // never changes). Asked again each time, so who may see it is too
+        let etag = px.map(|px| format!("\"{version}-{px}-{}\"", self.cfg.deploy_id));
+        if let Some(etag) = &etag {
+            if let Some(resp) = crate::serve::not_modified(req, etag, cache)? {
+                return Ok(Some(resp));
+            }
+        }
+        let head = req.method() == Method::Head;
+        // an icon is made each time its bytes are asked for
+        let made = async |px: u32| -> CellResult<Vec<u8>> {
+            let own = match &shown {
+                Some(s) => Some(self.icon_body(s).await?.bytes().await?),
+                None => None,
+            };
+            Ok(phone::icon_png(own.as_deref(), label, px))
+        };
+        let (mime, body) = match (path, px) {
+            (_, Some(px)) => (icon::MEDIA_TYPE, if head { vec![] } else { made(px).await? }),
+            ("__add", _) => {
+                let icon = if head { vec![] } else { made(phone::APPLE_PX).await? };
+                let icon = base64::engine::general_purpose::STANDARD.encode(icon);
+                ("text/html; charset=utf-8", phone::page(name, title, &icon).into_bytes())
+            }
+            _ => ("application/manifest+json", phone::manifest(title, version).to_string().into_bytes()),
+        };
+        let mut resp = if head { Response::empty()? } else { Response::from_bytes(body)? };
+        let h = resp.headers_mut();
+        if let Some(etag) = &etag {
+            h.set("etag", etag)?;
+        }
+        h.set("content-type", mime)?;
         h.set("cache-control", cache)?;
         h.set("x-content-type-options", "nosniff")?;
         Ok(Some(resp))

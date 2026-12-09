@@ -76,7 +76,7 @@ impl RegistryCell {
         }
         let (intent, account) = b.intent.columns();
         self.exec("INSERT INTO connection_signins (state, session, provider, issuer, subject, config, sealed, expires_at, intent, account, access) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            vec![sha(&state).into(), live.hash.into(), b.provider.as_str().into(), issuer.into(), subject.into(), sha(&serde_json::to_string(o).expect("OAuth config serializes")).into(), sealed.into(), (now + roundtrip::TTL_S * 1000).into(), intent.into(), account.map_or(SqlStorageValue::Null, |a| a.into()), b.access.word().into()])?;
+            vec![sha(&state).into(), live.hash.into(), b.provider.as_str().into(), issuer.into(), subject.into(), sha(&connection_signin::fingerprint(o)).into(), sealed.into(), (now + roundtrip::TTL_S * 1000).into(), intent.into(), account.map_or(SqlStorageValue::Null, |a| a.into()), b.access.word().into()])?;
         Ok(ConnectionBegun { state, challenge: own_signin::challenge(&verifier) })
     }
 
@@ -106,7 +106,7 @@ impl RegistryCell {
     async fn finish_taken(&self, b: FinishConnectionIn, o: &ConnectionOAuth, pending: Pending, id: u64) -> CellResult<ConnectionFinished> {
         use ConnectionFinished::*;
         let issuer = keys::workos(&self.env, self.cfg).await?.issuer();
-        if pending.config != sha(&serde_json::to_string(o).expect("OAuth config serializes")) || pending.issuer != issuer { return Ok(NotUnderWay); }
+        if pending.config != sha(&connection_signin::fingerprint(o)) || pending.issuer != issuer { return Ok(NotUnderWay); }
         let Some(code) = b.code.filter(|c| own_signin::valid_code(c)) else { return Ok(Declined) };
         let scope = format!("{}:connection:{}", keys::scope("Registry", &self.state), sha(&b.state));
         let verifier = keys::open(&self.env, &scope, &pending.sealed).await?;
@@ -122,7 +122,9 @@ impl RegistryCell {
         let Some(access) = fragment_proto::computer::ConnectionAccess::of_word(&pending.access) else { return Ok(NotUnderWay) };
         // an access its row no longer offers (read only, gone since) finishes nothing
         let Some(grant) = o.access.of(access) else { return Ok(NotUnderWay) };
-        let tokens = match connection_signin::tokens_of(&answer, &grant.scopes, &connection_signin::scopes_named(o)) {
+        // the person's grant where its row says the provider answers it (Slack's `authed_user`)
+        let Some(granted) = connection_signin::answered(o, &answer) else { return Ok(Failed) };
+        let tokens = match connection_signin::tokens_of(&granted, &grant.scopes, &connection_signin::scopes_named(o)) {
             Ok(tokens) => tokens,
             Err(connection_signin::Refused::NoScopes) => return Ok(NoScopes),
             Err(connection_signin::Refused::Invalid) => return Ok(Failed),
@@ -130,9 +132,14 @@ impl RegistryCell {
         // Logout/wipe or subject/config change while the vendor answered is a
         // refusal too. The consumed attempt is never restored on any failure.
         let live = self.live_session(&b.session, None, false)?;
+        // the person whose Vault keeps the grant, where the deployment keeps
+        // tokens there (`custody`): the one this session signs in, as the
+        // WorkOS user its row names is theirs
+        let person = live.session.identity.id.clone();
         let subject = self.subject_of(SubjectOf { identity: live.session.identity.id, issuer })?.subject;
         if subject.as_deref() != Some(&pending.subject) || pending.expires_at <= js::now_ms() { return Ok(NotUnderWay); }
         let api = &self.cfg.workos()?.api;
+        let whose = crate::custody::Whose { person: &person, user: &pending.subject };
         let label = connection_signin::account_label(&answer, &o.client_id);
         // of several accounts, which import: another, one connected before
         // (the same identifier is never a second), or the first
@@ -152,7 +159,7 @@ impl RegistryCell {
         };
         let import = match several {
             Some(max) => {
-                let listed = accounts::listed(&keys::pipes_accounts(&self.env, api, &pending.subject).await?, &b.provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
+                let listed = accounts::listed(&crate::custody::accounts(&self.env, self.cfg, api, whose).await?, &b.provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
                 // the turn and the list may have outlasted the session or
                 // the attempt (a wait of up to `DECIDE_WAIT_MS`): checked
                 // again, as above, before anything is decided, a refusal
@@ -182,15 +189,44 @@ impl RegistryCell {
         if !self.finishing.borrow_mut().may_import(id) { return Ok(NotUnderWay); }
         // An import that fails, or whose outcome is unknown (a timeout, a
         // 5xx), leaves a disconnect's lasting fence standing: it may yet
-        // land at Pipes, and is never taken for a connection. Of several,
+        // land at Pipes, and is never taken for a connection. A wipe waits
+        // it out by its row, written in this turn before it is sent (the
+        // output gate holds the request until the row is stored) and
+        // deleted only at a known answer, so a restart of this Registry
+        // meanwhile keeps it (`connection_signin::IMPORT_SENT`; FIN-588).
+        // Of several,
         // one whose outcome is unknown keeps its turn a while (no answer, or
         // an error, keeps it too), so no other decides on a list that lacks it.
-        if let Some(t) = &turn {
-            t.uncertain.set(Some(js::now_ms() + accounts::UNCERTAIN_HOLD_MS));
+        let now = js::now_ms();
+        self.exec(connection_signin::IMPORTS_PAST, vec![now.into()])?;
+        #[derive(Deserialize)]
+        struct Sent {
+            id: i64,
         }
-        let imported = keys::pipes_import(&self.env, api, &b.provider, &pending.subject, tokens.keeping(metadata), label.as_deref(), import.as_ref().map(|i: &Import| (i, identifier.as_deref()))).await?;
-        if let Some(t) = turn.as_ref().filter(|_| imported != Imported::Failed) {
-            t.uncertain.set(None);
+        let sent = self.row::<Sent>(connection_signin::IMPORT_SENT, vec![pending.issuer.as_str().into(), pending.subject.as_str().into(), (now + connection_signin::IMPORT_HELD_MS).into()])?
+            .ok_or_else(|| CellError::host("an import's row went unwritten"))?.id;
+        if let Some(t) = &turn {
+            t.uncertain.set(Some(now + accounts::UNCERTAIN_HOLD_MS));
+        }
+        let imported = match crate::custody::in_vaults(self.cfg)? {
+            // kept in the person's Vault: the import as Pipes would land it
+            // (`held_connections::land`), the first account its
+            // compatibility connection
+            true => {
+                let held = tokens.keeping(metadata).held(import.as_ref().unwrap_or(&Import::Compatibility), label.as_deref(), identifier.as_deref());
+                crate::vault::held::import(&self.env, whose.person, &b.provider, &held).await
+            }
+            false => keys::pipes_import(&self.env, api, &b.provider, &pending.subject, tokens.keeping(metadata), label.as_deref(), import.as_ref().map(|i: &Import| (i, identifier.as_deref()))).await,
+        };
+        match &imported {
+            Ok(i) if *i != Imported::Failed => self.exec(connection_signin::IMPORT_KNOWN, vec![sent.into()])?,
+            _ => self.exec(connection_signin::IMPORT_UNKNOWN, vec![(js::now_ms() + accounts::UNCERTAIN_HOLD_MS).into(), sent.into()])?,
+        }
+        let imported = imported?;
+        if imported != Imported::Failed {
+            if let Some(t) = &turn {
+                t.uncertain.set(None);
+            }
         }
         match imported {
             Imported::Done => {}
@@ -266,10 +302,16 @@ impl RegistryCell {
             Lasting::Nothing => {}
         }
         // of several, the account it takes, whatever stays fenced: asked
-        // again once Pipes deleted it, it is the person's own
+        // again once Pipes deleted it, it is the person's own; clear its
+        // nickname and default preference too
         if let Some(id) = &b.account {
             self.exec(connection_signin::DISCONNECTING, [row(), vec![id.as_str().into(), SqlStorageValue::Integer(js::now_ms())]].concat())?;
             self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
+            self.exec(connection_signin::DELETE_ACCOUNT_NICKNAME, [row(), vec![id.as_str().into()]].concat())?;
+            self.exec(connection_signin::DELETE_ACCOUNT_DEFAULT, [row(), vec![id.as_str().into()]].concat())?;
+        } else if matches!(b.lasting, Lasting::Provider) {
+            self.exec(connection_signin::DELETE_PROVIDER_NICKNAMES, row())?;
+            self.exec(connection_signin::DELETE_PROVIDER_DEFAULT, row())?;
         }
         Ok(answer)
     }
@@ -281,14 +323,44 @@ impl RegistryCell {
         Ok(WasDisconnected { disconnected: n > 0 })
     }
 
-    /// The providers an account stands fenced at (`calls::ConnectionFences`).
+    /// Sets or clears an owner's nickname and/or default account preference.
+    pub(super) fn set_connection_account_pref(&self, b: crate::registry::calls::SetConnectionAccountPref) -> CellResult<crate::registry::calls::OkAnswer> {
+        let now = SqlStorageValue::Integer(js::now_ms());
+        let base = || -> Vec<SqlStorageValue> { vec![b.issuer.as_str().into(), b.subject.as_str().into(), b.provider.as_str().into()] };
+        match b.nickname {
+            crate::registry::calls::NicknameOp::Set(nick) => {
+                self.exec(connection_signin::SET_ACCOUNT_NICKNAME, [base(), vec![b.account.as_str().into(), nick.into(), now.clone()]].concat())?;
+                self.exec(connection_signin::TRIM_ACCOUNT_NICKNAMES, base())?;
+            }
+            crate::registry::calls::NicknameOp::Clear => {
+                self.exec(connection_signin::DELETE_ACCOUNT_NICKNAME, [base(), vec![b.account.as_str().into()]].concat())?;
+            }
+            crate::registry::calls::NicknameOp::Keep => {}
+        }
+        match b.default {
+            Some(true) => {
+                self.exec(connection_signin::SET_ACCOUNT_DEFAULT, [base(), vec![b.account.as_str().into(), now]].concat())?;
+            }
+            Some(false) => {
+                self.exec(connection_signin::DELETE_ACCOUNT_DEFAULT, [base(), vec![b.account.as_str().into()]].concat())?;
+            }
+            None => {}
+        }
+        Ok(crate::registry::calls::OkAnswer { ok: true })
+    }
+
+    /// The providers an account stands fenced at (`calls::ConnectionFences`),
+    /// together with the person's account nicknames and defaults.
     pub(super) fn connection_fences(&self, b: ConnectionFences) -> CellResult<FencedProviders> {
         #[derive(Deserialize)]
         struct Row {
             provider: String,
         }
-        let rows = self.rows::<Row>(connection_signin::FENCED, vec![b.issuer.as_str().into(), b.subject.as_str().into()])?;
-        let accounts = self.rows::<FencedAccount>(connection_signin::FENCED_ACCOUNTS, vec![b.issuer.into(), b.subject.into()])?;
-        Ok(FencedProviders { providers: rows.into_iter().map(|r| r.provider).collect(), accounts })
+        let pair = || -> Vec<SqlStorageValue> { vec![b.issuer.as_str().into(), b.subject.as_str().into()] };
+        let rows = self.rows::<Row>(connection_signin::FENCED, pair())?;
+        let accounts = self.rows::<FencedAccount>(connection_signin::FENCED_ACCOUNTS, pair())?;
+        let nicknames = self.rows::<crate::registry::calls::AccountNickname>(connection_signin::ACCOUNT_NICKNAMES, pair())?;
+        let defaults = self.rows::<crate::registry::calls::ProviderDefault>(connection_signin::ACCOUNT_DEFAULTS, pair())?;
+        Ok(FencedProviders { providers: rows.into_iter().map(|r| r.provider).collect(), accounts, nicknames, defaults })
     }
 }

@@ -27,12 +27,9 @@ use crate::deliveries::DeliveryKind;
 
 pub(crate) const HEADER: &str = "x-fragment-call";
 
-/// A call to a fragment: `PATH` names its route, the implementing type is
-/// its body, and `Answer` is what a 200 carries.
-pub(crate) trait Call: Serialize {
-    const PATH: &'static str;
-    type Answer;
-}
+/// A call to a fragment (`routed::Call`): `PATH` names its route, the
+/// implementing type is its body, and `Answer` is what a 200 carries.
+pub(crate) use crate::routed::Call;
 
 /// A record relayed through an agent's door (channels.rs `door_checked`),
 /// checked by that agent's fragment: posted by its agent `identity`,
@@ -86,6 +83,104 @@ pub(crate) struct Named {
 impl Call for FaceOf {
     const PATH: &'static str = "/call/face";
     type Answer = Named;
+}
+
+/// Its life (FIN-678): the identity its agent acts as, else its npub; none
+/// where no life holds the name (never made, or ended). What its person's
+/// Vault binds a grant to as it is set (vault.rs `lives_now`), so a
+/// fragment made again under the name is not granted it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LifeOf {}
+
+impl Call for LifeOf {
+    const PATH: &'static str = "/call/life";
+    type Answer = Option<String>;
+}
+
+/// What an agent member's owner lends it here for someone else's ask
+/// (members.rs `lend_here`), asked by that agent's fragment at each use
+/// (runs_on.rs `lent_now`): `place` is the key the ask's mandate names, so
+/// a fragment made again under its name lends nothing.
+/// `asker`, whose ask it is, with `request`, their record that asked (its
+/// channel and seq): what their owner allowed once is lent to it alone
+/// (owner_ask.rs `lent_once`); none takes nothing allowed once.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LendOf {
+    pub agent: String,
+    pub place: String,
+    pub asker: String,
+    pub request: Option<(String, i64)>,
+}
+
+impl Call for LendOf {
+    const PATH: &'static str = "/call/lend";
+    type Answer = fragment_proto::Lend;
+}
+
+/// What a card asks (owner_ask.rs): `what` as `permit::Ask::what` names it,
+/// about `fragment` (a lend's place, with its `key`; a dangerous action's
+/// fragment, with its `title`, and a cap's `micros`, none the default).
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct Card {
+    pub what: String,
+    pub fragment: String,
+    pub key: Option<String>,
+    pub title: Option<String>,
+    pub micros: Option<i64>,
+}
+
+/// An agent fragment's: a card for `asks` in the chat its asker's newest
+/// turn runs in (a lend's: one of theirs that lends it not), else their own
+/// newest chat with the agent (`asker` none: a lend's, the one other person
+/// whose proven ask is open). Answers the chat it asked in, if any.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AskFor {
+    pub asker: Option<String>,
+    pub asks: String,
+    pub card: Card,
+}
+
+impl Call for AskFor {
+    const PATH: &'static str = "/call/ask";
+    type Answer = Option<String>;
+}
+
+/// A chat's: the card, in `agent`'s `turn`, posted (or the same one still
+/// open kept) while `asks` is in it. Answers whether it is.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PostAsk {
+    pub agent: String,
+    pub asker: String,
+    pub asks: String,
+    pub turn: String,
+    pub card: Card,
+}
+
+impl Call for PostAsk {
+    const PATH: &'static str = "/call/ask/post";
+    type Answer = bool;
+}
+
+/// A lend's place: `by`'s Allow once (`always` false) or Always here of
+/// `what` (`spend`, `accounts`) for `agent` on `asker`'s ask, answered on
+/// its card in another chat. Taken only where `key` is this life's, and
+/// `by` is the agent's owner.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LendAnswer {
+    /// The card that asked (its chat's own key and its seq): what a retry of
+    /// its answer writes again is nothing.
+    pub ask: String,
+    pub agent: String,
+    pub asker: String,
+    pub key: String,
+    pub what: String,
+    pub always: bool,
+    pub by: String,
+}
+
+impl Call for LendAnswer {
+    const PATH: &'static str = "/call/ask/lend";
+    type Answer = ();
 }
 
 /// Its reach, whether its link opens it, and whether it is an agent
@@ -142,6 +237,36 @@ impl Call for AgentMade {
     type Answer = ();
 }
 
+/// The turns place `place` (a fragment's name) holds open for agent
+/// `agent`, this agent fragment's (runs_on.rs `turns_in`): all of them,
+/// one for each asker whose ask of it there is open, as the place's own
+/// records say (asks.rs), its `version` of them. Whose ask a turn is is
+/// the place's to say, never the agent's computer's (FIN-720). An older
+/// version than the one held changes nothing.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TurnsIn {
+    pub agent: String,
+    pub place: String,
+    pub version: i64,
+    pub turns: Vec<PlaceTurn>,
+}
+
+/// One asker's open ask of an agent in its place: the newest of its
+/// turns, the place's mandate for it (none for an agent's own words,
+/// which nothing proves), until when it holds.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlaceTurn {
+    pub turn: String,
+    pub asker: String,
+    pub mandate: Option<String>,
+    pub until: i64,
+}
+
+impl Call for TurnsIn {
+    const PATH: &'static str = "/call/turns-in";
+    type Answer = ();
+}
+
 /// Agent `identity`, this agent fragment's, was added to `fragment`, its
 /// membership made at `at` (runs_on.rs `flush_joined`): when it runs on a
 /// computer, its `tasks` say so (once by the membership: a retry posts
@@ -171,7 +296,8 @@ impl Call for AgentJoined {
 /// it (or, for an invite from before invites waited for a yes, signed in
 /// as it and meet it), and their `agents` come in with them (decision 64),
 /// at most `AGENTS_PER_OWNER_MAX`; no, they decline it. 404 when none
-/// waits. A yes answers the role they hold now; a no, none.
+/// waits. A yes answers the role they hold now, in the life the claim was
+/// made in (`Claimed`); a no, none.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct InviteAnswer {
     pub email: String,
@@ -180,9 +306,18 @@ pub(crate) struct InviteAnswer {
     pub yes: bool,
 }
 
+/// A yes's claim: the role it left its person with, and the life (its
+/// key, runs_on.rs `life_key`) it made them a member of, which their
+/// sign-in after it names (fragment_core::site_signin).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Claimed {
+    pub role: Role,
+    pub life: String,
+}
+
 impl Call for InviteAnswer {
     const PATH: &'static str = "/call/invite";
-    type Answer = Option<Role>;
+    type Answer = Option<Claimed>;
 }
 
 /// A wipe's end of a fragment its person `owner` owns (wipe.rs; ended.rs
@@ -251,6 +386,21 @@ impl Call for Report {
     type Answer = ();
 }
 
+/// What the delivery consumer asks a fragment before it sends a record
+/// delivery, and before each retry (subscriptions.rs `deliverable`):
+/// whether subscription `sub` of its life `incarnation` may still be sent
+/// its channel's records.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Deliverable {
+    pub incarnation: String,
+    pub sub: i64,
+}
+
+impl Call for Deliverable {
+    const PATH: &'static str = "/call/delivery/deliverable";
+    type Answer = bool;
+}
+
 /// What the meter's consumer tells the fragment its batch `seq` came to
 /// (meter.rs `meter_acked`).
 #[derive(Debug, Serialize, Deserialize)]
@@ -288,11 +438,14 @@ impl Call for Whose {
 }
 
 /// The finite.computer move's routine (migrations.rs), appended to this
-/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`).
+/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`),
+/// naming the chat its Yes named, if any (FIN-702).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Routine {
     pub key: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
 }
 
 impl Call for Routine {

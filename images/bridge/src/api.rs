@@ -102,9 +102,9 @@ pub struct Computer {
     /// in, whether its agents hold it now or not.
     #[serde(default, rename = "credentialEnv")]
     pub credential_env: Vec<String>,
-    /// The model route's models' ids by its names, as the deployment names
-    /// them now (docs/computers.md, "A model by its id"); none from a
-    /// platform before them.
+    /// The deployment's model routes as it names them now
+    /// (docs/computers.md, "A model by its id"); none from a platform
+    /// before them.
     #[serde(default)]
     pub models: Option<ModelIds>,
     /// It stays awake whatever is open: its owner's always-on seat
@@ -128,6 +128,11 @@ pub struct Computer {
     /// it, or before its first read.
     #[serde(default)]
     pub disk: Option<Disk>,
+    /// Its agents whose SimpleX link was handed over to a door (the
+    /// platform's record of each move, which a save restored from before
+    /// it cannot take back): none of their cores starts here again.
+    #[serde(default, rename = "simplexMoved")]
+    pub simplex_moved: Vec<String>,
 }
 
 /// A computer's disk, as its view says it: the room it has left before its
@@ -173,50 +178,58 @@ impl Computer {
     }
 }
 
-/// The model route's models' ids, by its names: what a call may name each
-/// slot by besides its name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The deployment's model routes as the computer's view lists them (`GET
+/// /api/computer`'s `models`; docs/computers.md, Models): every route in
+/// its config's order and the default's name (FIN-1185), and the ids of
+/// the models that read images. The two fixed routes the view carries
+/// beside the list for images older than it (`cheap`, `medium`,
+/// `fallback`, `vision`, `routes`) are not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelIds {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
-    pub cheap: String,
-    pub medium: String,
-    pub fallback: String,
-    pub vision: String,
-    /// Each tier's route (2026-10-24; a platform before it names none):
-    /// its fallback's and vision model's ids, which a tier agent's stall
-    /// falls back to (Paul: "a fallback on private should fall back to
-    /// something private, a fallback on normal should fall back to
-    /// something normal").
-    /// Boxed: a computer's view is the bridge's largest message without it.
+    /// Empty from a cell older than the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<RouteChoice>,
+    /// The route an agent naming none, or one not listed, runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routes: Option<Box<TierRoutes>>,
+    pub default: Option<String>,
 }
 
-/// The two tiers' routes (`ModelIds::routes`).
+/// A route as the view lists it: its name (what `agent.json`'s `tier`
+/// stores and its calls say, `x-fragment-tier`), its model's id (its
+/// Fast), its fallback's id, which its agents' stalls fall back to (Paul,
+/// 2026-10-24: "a fallback on private should fall back to something
+/// private, a fallback on normal should fall back to something normal"),
+/// the effort its turns think at, and its Deep. Its label and its vision
+/// are Settings' and the route's own: the image names `vision` by that
+/// alias, its route said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierRoutes {
-    pub cheap: TierRoute,
-    pub medium: TierRoute,
-}
-
-/// A tier's route as the view names it: what Settings calls it, whether it
-/// is private, and its fallback's and vision model's ids.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierRoute {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub private: bool,
+pub struct RouteChoice {
+    pub name: String,
+    pub id: String,
     pub fallback: String,
-    pub vision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Reasoning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep: Option<RouteMode>,
 }
 
-/// A tier's delegated-work route (decision 65). Absent on an older cell.
+/// A deployment's routes, at most (fragment_core::models::ROUTES_MAX).
+pub const ROUTES_MAX: usize = 8;
+/// A route's name's most bytes (fragment_core::models::SLOT_NAME_MAX_BYTES).
+pub const ROUTE_NAME_MAX_BYTES: usize = 24;
+
+/// Whether `name` may name a route: 1 to `ROUTE_NAME_MAX_BYTES` of
+/// lower-case letters, digits and `_`, a letter first, as the platform
+/// names one (fragment_core::models::valid_slot_name).
+pub fn route_name_ok(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=ROUTE_NAME_MAX_BYTES).contains(&b.len()) && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// A route's delegated-work mode, its Deep (decision 65). Absent on an
+/// older cell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteMode {
     pub id: String,
@@ -509,6 +522,22 @@ fn encode(s: &str) -> String {
 }
 
 /// A refusal's answer: its status and `{error, message}`.
+/// A call the platform never answered: counted for its next read of the
+/// view (`reach::failed`), its words its error's and its sources'.
+fn unanswered(e: &(dyn std::error::Error + 'static)) -> ApiError {
+    let words = crate::reach::words(e);
+    crate::reach::failed(&words);
+    ApiError::Transport(words)
+}
+
+/// A call that got no answer within its deadline: counted, as any
+/// unanswered call is (`reach::failed`).
+fn timed_out(path: &str) -> ApiError {
+    let words = format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS);
+    crate::reach::failed(&words);
+    ApiError::Transport(words)
+}
+
 fn refused(status: StatusCode, bytes: &[u8]) -> ApiError {
     let v: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
     ApiError::Refused {
@@ -558,7 +587,7 @@ impl Api {
         };
         let req = req.body(whole(body)).map_err(|e| ApiError::Transport(e.to_string()))?;
         let call = async {
-            let res = self.client.request(req).await.map_err(|e| ApiError::Transport(e.to_string()))?;
+            let res = self.client.request(req).await.map_err(|e| unanswered(&e))?;
             let status = res.status();
             let bytes = Limited::new(res.into_body(), max).collect().await.map_err(|e| {
                 if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
@@ -571,7 +600,7 @@ impl Api {
         };
         let (status, bytes) = match tokio::time::timeout(Duration::from_millis(limits::HTTP_TIMEOUT_MS), call).await {
             Ok(r) => r?,
-            Err(_) => return Err(ApiError::Transport(format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS))),
+            Err(_) => return Err(timed_out(path)),
         };
         if status.is_success() {
             return Ok(bytes);
@@ -584,8 +613,8 @@ impl Api {
     /// `ANSWER_MAX_BYTES`) as `Refused`.
     async fn head_of(&self, req: Request<ReqBody>, path: &str) -> Result<Response<Incoming>, ApiError> {
         let res = match tokio::time::timeout(Duration::from_millis(limits::HTTP_TIMEOUT_MS), self.client.request(req)).await {
-            Ok(r) => r.map_err(|e| ApiError::Transport(e.to_string()))?,
-            Err(_) => return Err(ApiError::Transport(format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS))),
+            Ok(r) => r.map_err(|e| unanswered(&e))?,
+            Err(_) => return Err(timed_out(path)),
         };
         if res.status().is_success() {
             return Ok(res);
@@ -611,9 +640,24 @@ impl Api {
     /// SimpleX (it names its core), which the read says
     /// (`?simplex=1`), so its owner's Settings offer it (docs/bridge.md,
     /// "SimpleX").
+    /// A computer on a disk says what its mount did with it, until one read
+    /// has (`disk::query`: the start line's numbers).
     pub async fn computer(&self, simplex: bool) -> Result<Computer, ApiError> {
-        let path = if simplex { "/api/computer?simplex=1" } else { "/api/computer" };
-        let c: Computer = self.json(Method::GET, path, None, None).await?;
+        let disk = crate::disk::query();
+        let (reach, told) = crate::reach::query();
+        let query: Vec<&str> = [if simplex { "simplex=1" } else { "" }, disk.as_str(), reach.as_str()].into_iter().filter(|q| !q.is_empty()).collect();
+        let path = if query.is_empty() { "/api/computer".to_string() } else { format!("/api/computer?{}", query.join("&")) };
+        let c: Computer = match self.json(Method::GET, &path, None, None).await {
+            Ok(c) => c,
+            Err(e) => {
+                crate::reach::unsaid(told);
+                return Err(e);
+            }
+        };
+        if !disk.is_empty() {
+            crate::disk::said();
+        }
+        crate::reach::said(told);
         if c.agents.len() > limits::AGENTS_MAX {
             return Err(ApiError::Decode(format!("{} agents; a computer runs at most {}", c.agents.len(), limits::AGENTS_MAX)));
         }
@@ -621,14 +665,32 @@ impl Api {
             return Err(ApiError::Decode(format!("more credentials than a deployment offers (at most {})", crate::runtime::CREDENTIALS_MAX)));
         }
         if let Some(m) = &c.models {
-            let routes = m.routes.iter().flat_map(|r| [&r.cheap, &r.medium]);
-            let routed = routes.flat_map(|r| [&r.fallback, &r.vision].into_iter().chain(r.deep.iter().flat_map(|d| [&d.id].into_iter().chain(d.fallback.iter()))));
+            if m.choices.len() > ROUTES_MAX { return Err(ApiError::Decode(format!("models.choices lists at most {ROUTES_MAX} routes"))); }
             if m.images.as_ref().is_some_and(|ids| ids.len() > 8) { return Err(ApiError::Decode("models.images names at most 8 models".into())); }
-            if let Some(bad) = [&m.cheap, &m.medium, &m.fallback, &m.vision].into_iter().chain(routed).chain(m.images.iter().flatten()).find(|id| !model_id_ok(id)) {
+            let routed = m.choices.iter().flat_map(|r| [&r.id, &r.fallback].into_iter().chain(r.deep.iter().flat_map(|d| [&d.id].into_iter().chain(d.fallback.iter()))));
+            if let Some(bad) = routed.chain(m.images.iter().flatten()).find(|id| !model_id_ok(id)) {
                 return Err(ApiError::Decode(format!("models: {bad:?} is no model id")));
+            }
+            if let Some(bad) = m.choices.iter().map(|r| &r.name).chain(m.default.iter()).find(|n| !route_name_ok(n)) {
+                return Err(ApiError::Decode(format!("models: {bad:?} is no route's name")));
+            }
+            let listed = |name: &String| m.choices.iter().any(|r| &r.name == name);
+            if !m.choices.is_empty() && !m.default.as_ref().is_some_and(listed) {
+                return Err(ApiError::Decode("models.default names none of models.choices".into()));
             }
         }
         Ok(c)
+    }
+
+    /// `POST /unusable {why}` on its disk's route (an `Api` of
+    /// `disk::ROUTE`): its boot found the head it was handed would not
+    /// mount (`disk::Unmounted::Unusable`), so that start falls back past it
+    /// (docs/computers.md, "A disk"). The route names its life and the head,
+    /// so the word fails that start alone. Whether the platform took it.
+    pub async fn disk_unusable(&self, why: &str, blank: bool, unmountable: bool) -> Result<bool, ApiError> {
+        let why: String = why.chars().take(500).collect();
+        let v: Value = self.json(Method::POST, "/unusable", None, Some(json!({ "why": why, "blank": blank, "unmountable": unmountable }))).await?;
+        Ok(v["taken"] == true)
     }
 
     /// `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
@@ -760,6 +822,16 @@ impl Api {
     pub async fn post(&self, agent: &str, fragment: &str, channel: &str, id: &str, body: &Value) -> Result<Posted, ApiError> {
         let v: Value = self.json(Method::POST, &format!("/api/f/{}/channels/{}", name(fragment)?, encode(channel)), Some(agent), Some(json!({ "id": id, "body": body }))).await?;
         Ok(Posted { replayed: v["replayed"].as_bool().unwrap_or(false), seq: v["record"]["seq"].as_u64().filter(|s| *s > 0) })
+    }
+
+    /// `POST /api/f/{name}/channels/{channel}/held {ids}` → `{held}`: which
+    /// of `ids` (at most `limits::HELD_IDS_MAX`) the channel holds as this
+    /// agent's own posts.
+    pub async fn held(&self, agent: &str, fragment: &str, channel: &str, ids: &[String]) -> Result<Vec<String>, ApiError> {
+        let path = format!("/api/f/{}/channels/{}/held", name(fragment)?, encode(channel));
+        let v: Value = self.json(Method::POST, &path, Some(agent), Some(json!({ "ids": ids }))).await?;
+        let held = v["held"].as_array().ok_or_else(|| ApiError::Decode(format!("{path}: no held")))?;
+        held.iter().map(|id| id.as_str().map(str::to_string).ok_or_else(|| ApiError::Decode(format!("{path}: a held id is no string")))).collect()
     }
 
     /// `PUT /api/f/{name}/channels/{channel}/draft {turn, text}`.

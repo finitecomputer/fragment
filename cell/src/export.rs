@@ -44,6 +44,7 @@ use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
 
+use crate::computer::calls::{self as computer_calls, ViewOwner};
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::fragment::{json_response, Caller, FragmentCell};
@@ -273,6 +274,10 @@ struct Job {
     frag: Option<Frag>,
     #[serde(default)]
     comp: Option<Comp>,
+    /// When the current computer's export first looked for its disk's save
+    /// and found it on its way (`limits::COMPUTER_WAIT_MAX_MS` from then).
+    #[serde(default)]
+    computer_waited_from: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -363,6 +368,11 @@ struct Frag {
     /// meta costs the cell's Wasm more than its budget leaves.
     meta: Value,
     names: BTreeMap<String, String>,
+    /// Unfiltered membership (`principal -> agent owner`) for transcript
+    /// attribution; `meta["members"]` omits person members' own agents
+    /// (decision 64). Empty in jobs stored before this field existed.
+    #[serde(default)]
+    members: BTreeMap<String, Option<String>>,
     /// Its channels, and the newest record of each as its facts were read.
     channels: Vec<(String, i64)>,
     tables: Option<Vec<String>>,
@@ -405,6 +415,7 @@ impl Job {
             wait_until: 0,
             frag: None,
             comp: None,
+            computer_waited_from: None,
         }
     }
 
@@ -631,22 +642,22 @@ impl PrincipalCell {
         }
         let now = js::now_ms();
         if let Err(e) = self.run_sql("UPDATE exports SET state = 'expired' WHERE state = 'ready' AND expires_at <= ?", vec![SqlStorageValue::Integer(now)]) {
-            console_error!("{}", json!({ "export": "expire", "error": e.message }));
+            console_error!("{}", json!({ "export": "expire", "error": e.code }));
         }
         if let Err(e) = self.clean(now).await {
-            console_error!("{}", json!({ "export": "clean", "error": e.message }));
+            console_error!("{}", json!({ "export": "clean", "error": e.code }));
         }
         match self.newest() {
             Ok(Some(r)) if r.state == "building" => {
                 if let Err(e) = self.slice(&r).await {
-                    console_error!("{}", json!({ "export": r.id, "slice": "failed to keep its place", "error": e.message }));
+                    console_error!("{}", json!({ "export": r.id, "slice": "failed to keep its place", "error": e.code }));
                 }
             }
             Ok(_) => {}
-            Err(e) => console_error!("{}", json!({ "export": "read", "error": e.message })),
+            Err(e) => console_error!("{}", json!({ "export": "read", "error": e.code })),
         }
         if let Err(e) = self.arm_export().await {
-            console_error!("{}", json!({ "export": "alarm", "error": e.message }));
+            console_error!("{}", json!({ "export": "alarm", "error": e.code }));
         }
     }
 
@@ -736,11 +747,11 @@ impl PrincipalCell {
                 true
             }
             Err(e) if e.refused.is_some() => {
-                console_log!("{}", json!({ "export": r.id, "meter": "refused", "why": e.message }));
+                console_log!("{}", json!({ "export": r.id, "meter": "refused", "error": e.code }));
                 true
             }
             Err(e) => {
-                console_error!("{}", json!({ "export": r.id, "meter": "failed", "error": e.message }));
+                console_error!("{}", json!({ "export": r.id, "meter": "failed", "error": e.code }));
                 false
             }
         }
@@ -789,7 +800,7 @@ impl PrincipalCell {
                 // the slice is lost: its place is the last one kept
                 let mut kept: Job = crate::json_text(r.job.as_deref().unwrap_or("null")).map_err(|e| CellError::host(e.to_string()))?;
                 kept.attempt += 1;
-                console_error!("{}", json!({ "export": r.id, "retry": kept.attempt, "why": why }));
+                console_error!("{}", json!({ "export": r.id, "retry": kept.attempt }));
                 if kept.attempt >= limits::ATTEMPTS_MAX {
                     return self.end_failed(r, ExportError { code: ExportFailure::Unavailable, message: format!("a part kept failing ({} tries): {why}", kept.attempt) }).await;
                 }
@@ -803,7 +814,7 @@ impl PrincipalCell {
     /// The export stopped, saying why: nothing of it is kept (the alarm
     /// aborts its upload and deletes what it put aside).
     async fn end_failed(&self, r: &Row, e: ExportError) -> CellResult<()> {
-        console_log!("{}", json!({ "export": r.id, "failed": e.code, "message": e.message }));
+        console_log!("{}", json!({ "export": r.id, "failed": e.code }));
         let error = serde_json::to_string(&e).map_err(|e| CellError::host(e.to_string()))?;
         let requests = r.job.as_deref().and_then(|j| crate::json_text::<Job>(j).ok()).map_or(0, |j| j.requests);
         self.run_sql("UPDATE exports SET state = 'failed', error = ?, job = NULL, requests = ? WHERE id = ?", vec![error.into(), SqlStorageValue::Integer(requests as i64), r.id.as_str().into()])?;
@@ -902,7 +913,7 @@ impl PrincipalCell {
         })?;
         console_log!("{}", json!({ "export": r.id, "ready": size }));
         if let Err(e) = js::blob_delete_under(&self.env, js::BLOBS, &format!("{}spool/", prefix(&r.person, &r.id)), 10).await {
-            console_error!("{}", json!({ "export": r.id, "spool": "left, for its expiry", "error": e.message }));
+            console_error!("{}", json!({ "export": r.id, "spool": "left, for its expiry", "error": e.code }));
         }
         if let Some(to) = job.plan.as_ref().and_then(|p| p.email.clone()) {
             let cfg = Config::from_env(&self.env);
@@ -917,7 +928,7 @@ impl PrincipalCell {
                 ),
             };
             if let Err(e) = crate::mail::send(&self.env, cfg, &mail).await {
-                console_error!("{}", json!({ "export": r.id, "mail": "not sent", "error": e.message }));
+                console_error!("{}", json!({ "export": r.id, "mail": "not sent", "error": e.code }));
             }
         }
         Ok(())
@@ -957,7 +968,13 @@ impl PrincipalCell {
                     };
                 }
                 At::Fragment { i, step } => self.fragment_step(run, i, step, deadline).await?,
-                At::Computer { i, step } => self.computer_step(run, i, step).await?,
+                At::Computer { i, step } => {
+                    self.computer_step(run, i, step).await?;
+                    // its computer's save is on its way: the next slice looks again
+                    if run.job.wait_until > js::now_ms() {
+                        return Ok(Sliced::Paused);
+                    }
+                }
                 At::End => {
                     self.put(run, &core::END, false).await?;
                     run.job.at = At::Complete;
@@ -1124,9 +1141,8 @@ impl PrincipalCell {
                 }
             }
             Source::Save { computer, record } => {
-                let body = json!({ "owner": run.job.person, "record": record, "offset": c.done, "length": length });
-                let req = crate::routed::internal_request("computer/export-read", &body.to_string())?;
-                let mut resp = crate::routed::send(&self.env, "COMPUTER", computer, req).await?;
+                let read = computer_calls::ExportRead { owner: run.job.person.clone(), record: record.clone(), offset: c.done, length };
+                let mut resp = crate::computer::pass(&self.env, computer, &read).await?;
                 match resp.status_code() {
                     200 => resp.bytes().await?,
                     404 => return Err(fail(ExportFailure::SourceChanged, format!("its computer's save went away as it was copied ({}): export again", resp.text().await.unwrap_or_default()))),
@@ -1230,8 +1246,8 @@ impl PrincipalCell {
             return Err(fail(ExportFailure::TooMany, format!("{} fragments are shared with them; an export names at most {}", shared.len(), limits::SHARED_MAX)));
         }
         let computer = fragment_core::computer::default_computer_of(&person);
-        let computers = match crate::computer::ask(&self.env, &computer, "computer/view", &json!({})).await {
-            Ok(v) if v["owner"] == person.as_str() => vec![computer],
+        let computers = match crate::computer::call_as::<_, ViewOwner>(&self.env, &computer, &computer_calls::View {}).await {
+            Ok(v) if v.owner == person => vec![computer],
             Ok(_) => vec![],
             Err(e) if e.code == ErrorCode::NotFound => vec![],
             Err(e) => return Err(e.into()),
@@ -1264,6 +1280,9 @@ impl PrincipalCell {
                     archived: false,
                     dock: true,
                     pinned: false,
+                    microphone: false,
+                    chat_release: false,
+                    only_you: false,
                     owned: false,
                     listed: vec![],
                 })
@@ -1481,9 +1500,27 @@ impl PrincipalCell {
                 let (works, work_more) = if work < work_max { self.page(run, &person, &name, "work", work).await? } else { (vec![], false) };
                 let chat_end = !chat_more || chats.last().is_some_and(|r| r.seq >= chat_max);
                 let work_end = !work_more || works.last().is_some_and(|r| r.seq >= work_max);
-                let parse = |rs: &[Record], max: i64| -> Vec<(i64, i64, String, Value)> { rs.iter().filter(|r| r.seq <= max).map(|r| (r.seq, r.at, r.principal.clone(), crate::json_text(r.body.get()).unwrap_or(Value::Null))).collect() };
+                let parse = |rs: &[Record], max: i64| -> Vec<(i64, i64, String, Option<String>, Value)> {
+                    rs.iter().filter(|r| r.seq <= max).map(|r| (r.seq, r.at, r.principal.clone(), r.author.clone(), crate::json_text(r.body.get()).unwrap_or(Value::Null))).collect()
+                };
                 let (a, b) = (parse(&chats, chat_max), parse(&works, work_max));
-                let names = core::Names(run.job.frag().names.clone());
+                let members: BTreeMap<String, Option<String>> = if !run.job.frag().members.is_empty() {
+                    run.job.frag().members.clone()
+                } else {
+                    run.job
+                        .frag()
+                        .meta["members"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| {
+                            let p = m["principal"].as_str()?.to_string();
+                            let owner = (m["kind"] == "agent").then(|| m["owner"].as_str().map(str::to_string)).flatten();
+                            Some((p, owner))
+                        })
+                        .collect()
+                };
+                let names = core::Names { display: run.job.frag().names.clone(), members };
                 let (mut ai, mut bi, mut out) = (0, 0, String::new());
                 let (mut chat_at, mut work_at) = (chat, work);
                 // A record goes in only once nothing unread of the other
@@ -1491,8 +1528,8 @@ impl PrincipalCell {
                 // channel holds more, the next step reads on from both
                 // cursors. Bounded: each round takes one record of the pages.
                 loop {
-                    let x = a.get(ai).map(|r| core::Said { channel: "chat", seq: r.0, at: r.1, principal: &r.2, body: &r.3 });
-                    let y = b.get(bi).map(|r| core::Said { channel: "work", seq: r.0, at: r.1, principal: &r.2, body: &r.3 });
+                    let x = a.get(ai).map(|r| core::Said { channel: "chat", seq: r.0, at: r.1, principal: &r.2, author: r.3.as_deref(), body: &r.4 });
+                    let y = b.get(bi).map(|r| core::Said { channel: "work", seq: r.0, at: r.1, principal: &r.2, author: r.3.as_deref(), body: &r.4 });
                     let said = match (x, y) {
                         (Some(x), Some(y)) if x.order() <= y.order() => x,
                         (Some(_), Some(y)) => y,
@@ -1577,7 +1614,7 @@ impl PrincipalCell {
             transcript: None,
             skipped: vec![],
         };
-        let mut frag = Frag { meta: Value::Null, names: BTreeMap::new(), channels: vec![], tables: None, schema: None, bytes: 0, counted: 0, blobs: 0 };
+        let mut frag = Frag { meta: Value::Null, names: BTreeMap::new(), members: BTreeMap::new(), channels: vec![], tables: None, schema: None, bytes: 0, counted: 0, blobs: 0 };
         let status = match self.read_json(person, name, "status", "").await? {
             Ok(s) => s,
             Err(e) => {
@@ -1610,6 +1647,14 @@ impl PrincipalCell {
                 vec![]
             }
         };
+        // full membership for transcript attribution (before filtering out
+        // person members' own agents from meta.json per decision 64)
+        for m in &members {
+            if let Some(p) = m["principal"].as_str() {
+                let owner = (m["kind"] == "agent").then(|| m["owner"].as_str().map(str::to_string)).flatten();
+                frag.members.insert(p.to_string(), owner);
+            }
+        }
         // an agent in with its person is no entry of its own (decision 64)
         let people: Vec<String> = members.iter().filter(|m| m["kind"] != "agent" && m["role"] != "owner").filter_map(|m| m["principal"].as_str().map(str::to_string)).collect();
         let members: Vec<Value> = members.into_iter().filter(|m| !(m["kind"] == "agent" && m["owner"].as_str().is_some_and(|o| people.iter().any(|p| p == o)))).collect();
@@ -1730,7 +1775,8 @@ impl PrincipalCell {
         let person = run.job.person.clone();
         match step {
             CompStep::Facts => {
-                let view = crate::computer::ask(&self.env, &id, "computer/view", &json!({})).await?;
+                // kept whole in its run, as it came
+                let view: Value = crate::computer::call_as(&self.env, &id, &computer_calls::View {}).await?;
                 let mut skipped = vec![];
                 // a save as the computer answers it, each record's file
                 // named by `path` (its own, or one set aside)
@@ -1754,10 +1800,32 @@ impl PrincipalCell {
                 };
                 // either may be missing: a save set aside is exported though
                 // none it may restore is usable (Codex on the no-room PR)
-                let v = crate::computer::ask(&self.env, &id, "computer/export", &json!({ "owner": person })).await?;
+                // a disk's save, taken awake for this export: looked for again
+                // after a wait, until its bound from the first look (a cold
+                // wake that look runs counts), the last look waking nothing
+                let waited_from = *run.job.computer_waited_from.get_or_insert(js::now_ms());
+                let open = js::now_ms() - waited_from < limits::COMPUTER_WAIT_MAX_MS;
+                let v = crate::computer::call(&self.env, &id, &computer_calls::Export { owner: person.clone(), since: Some(run.job.made_at), wake: open }).await?;
+                match core::computer_look(v["pending"] == true, js::now_ms() - waited_from, open) {
+                    core::ComputerLook::Again => {
+                        run.job.wait_until = js::now_ms() + limits::COMPUTER_WAIT_MS;
+                        return Ok(());
+                    }
+                    // that look asked it a save: the ask goes, waking nothing
+                    core::ComputerLook::GiveUp { drop: true } => {
+                        crate::computer::call(&self.env, &id, &computer_calls::Export { owner: person.clone(), since: Some(run.job.made_at), wake: false }).await?;
+                    }
+                    core::ComputerLook::GiveUp { drop: false } | core::ComputerLook::Done => {}
+                }
+                run.job.computer_waited_from = None;
+                if v["pending"] == true {
+                    skipped.push(core::Skipped { part: "save".into(), why: format!("its disk's save did not come within {} minutes", limits::COMPUTER_WAIT_MAX_MS / 60_000) });
+                } else if let Some(why) = v["unsaved"].as_str() {
+                    skipped.push(core::Skipped { part: "save".into(), why: why.to_string() });
+                }
                 let save = v["save"].is_object().then(|| exported(&v["save"], core::save_path));
                 let set_aside = v["setAside"].is_object().then(|| exported(&v["setAside"], core::set_aside_path));
-                if save.is_none() && set_aside.is_none() {
+                if save.is_none() && set_aside.is_none() && skipped.is_empty() {
                     skipped.push(core::Skipped { part: "save".into(), why: "it was never saved".into() });
                 }
                 run.job.comp = Some(Comp { id: id.clone(), view, save, set_aside, skipped });
@@ -1795,6 +1863,8 @@ struct Record {
     seq: i64,
     at: i64,
     principal: String,
+    #[serde(default, skip_serializing)]
+    author: Option<String>,
     kind: String,
     body: Box<RawValue>,
 }

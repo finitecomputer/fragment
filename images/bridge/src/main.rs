@@ -6,6 +6,9 @@
 //!                          every agent that names no other runtime), and
 //!                          its screens on BRIDGE_SCREEN_LISTEN
 //! fragment-bridge version
+//! fragment-bridge move copy|check --ms <bound>
+//!                          a move onto a disk's steps (moving.rs), the
+//!                          stub's `computer-move`
 //! ```
 //!
 //! Its settings are environment variables (docs/bridge.md, "Settings");
@@ -154,7 +157,7 @@ fn simplex_config() -> Option<fragment_bridge::simplex::run::Config> {
 
 /// SIGTERM (or SIGINT) turns `stop` true; the process is gone within
 /// `SHUTDOWN_MS_MAX` of it, whatever is left (docs/computers.md).
-fn on_signal(stop: tokio::sync::watch::Sender<bool>) {
+fn on_signal(stop: tokio::sync::watch::Sender<bool>, disk: bool) {
     tokio::spawn(async move {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).expect("a SIGTERM handler");
@@ -169,8 +172,50 @@ fn on_signal(stop: tokio::sync::watch::Sender<bool>) {
         ev!("bridge.forced_exit");
         // no SimpleX core outlives the bridge, even now
         fragment_bridge::simplex::run::kill_cores();
+        // nor is its disk's final flush cut short (`flush_disk`)
+        if disk {
+            flush_disk().await;
+        }
         std::process::exit(0);
     });
+}
+
+/// Its disk mounted on /data before anything reads it (the stub's:
+/// fragment_bridge::disk). A head that will not open is said to the
+/// platform, which destroys this start and starts again from the head
+/// before it; any other failure to mount, the bridge exits.
+async fn mount_disk() {
+    use fragment_bridge::disk::{self, Unmounted};
+    let mounted = tokio::task::spawn_blocking(|| disk::start().map_err(Unmounted::Failed).and_then(disk::Mounting::wait)).await.unwrap_or_else(|e| Err(Unmounted::Failed(e.to_string())));
+    match mounted {
+        Ok(m) => ev!("bridge.disk_mounted", { "ms": m.ms, "misses": m.misses }),
+        Err(e @ (Unmounted::Unusable(_) | Unmounted::Blank(_) | Unmounted::Unmountable(_))) => {
+            let (why, blank, unmountable) = match e {
+                Unmounted::Blank(why) => (why, true, false),
+                Unmounted::Unmountable(why) => (why, false, true),
+                Unmounted::Unusable(why) | Unmounted::Failed(why) => (why, false, false),
+            };
+            ev!("bridge.disk_unusable", { "why": why, "blank": blank, "unmountable": unmountable });
+            match fragment_bridge::api::Api::new(disk::ROUTE) {
+                Ok(a) => match a.disk_unusable(&why, blank, unmountable).await {
+                    // its start destroys it (`disk::TOLD_WAIT_MS`)
+                    Ok(true) => tokio::time::sleep(Duration::from_millis(disk::TOLD_WAIT_MS)).await,
+                    Ok(false) => ev!("bridge.disk_unusable_untold", { "error": "not taken: this life is not the one running" }),
+                    Err(e) => ev!("bridge.disk_unusable_untold", { "error": e.to_string() }),
+                },
+                Err(e) => ev!("bridge.disk_unusable_untold", { "error": e }),
+            }
+            std::process::exit(3);
+        }
+        Err(Unmounted::Failed(why)) => fail(&format!("its disk: {why}")),
+    }
+}
+
+/// Its disk's final flush, waited for (fragment_bridge::disk::flush).
+async fn flush_disk() {
+    if let Some(f) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
+        ev!("bridge.disk_flushed", { "flushed": f.flushed, "unmounted": f.unmounted, "ms": f.ms, "termed": f.ended.termed, "killed": f.ended.killed, "left": f.ended.left });
+    }
 }
 
 #[tokio::main]
@@ -181,9 +226,33 @@ async fn main() {
         "version" => {
             println!("fragment-bridge {}", env!("CARGO_PKG_VERSION"));
         }
+        // the stub copies no database under its hold: nothing held to put
+        "move" => fragment_bridge::moving::main(&std::env::args().skip(2).collect::<Vec<_>>(), &[], &[]),
+        // the start's pin, checked against the runtime's own answer in the
+        // background (fragment_bridge::hosts): an image whose boot pins the
+        // names itself (Hermes') runs it beside, past its exec of s6
+        "pin-check" => {
+            if let Some(pin) = env(fragment_bridge::hosts::PIN_ENV).and_then(|v| fragment_bridge::hosts::address(&v).ok()) {
+                fragment_bridge::hosts::check(pin).await;
+            }
+        }
         "run" => {
-            on_signal(stop_tx);
+            // the stub's PID 1 pins the platform's names first, before
+            // anything looks one up (fragment_bridge::hosts); an image whose
+            // boot does (Hermes') runs its bridge without
+            if env("BRIDGE_PINS_HOSTS").is_some_and(|v| v == "1") {
+                if let Some(pin) = fragment_bridge::hosts::pin_from_env() {
+                    tokio::spawn(fragment_bridge::hosts::check(pin));
+                }
+            }
+            // the stub's PID 1 owns its disk (fragment_bridge::disk); an image
+            // whose boot does (Hermes') runs its bridge without
+            let disk = env("BRIDGE_MOUNTS_DISK").is_some_and(|v| v == "1") && fragment_bridge::disk::wanted();
+            on_signal(stop_tx, disk);
             let api = env("FRAGMENT_API").unwrap_or_else(|| fail("FRAGMENT_API is the fragment API's address"));
+            if disk {
+                mount_disk().await;
+            }
             let cfg = Config {
                 api,
                 state_dir: PathBuf::from(env_or("BRIDGE_STATE_DIR", "/data/bridge")),
@@ -193,6 +262,7 @@ async fn main() {
                 restored: PathBuf::from(env_or("BRIDGE_RESTORED", "/run/computer/restored")),
                 hold: PathBuf::from(env_or("BRIDGE_HOLD", "/run/computer/hold")),
                 held: PathBuf::from(env_or("BRIDGE_HELD", "/run/computer/held")),
+                saving: PathBuf::from(env_or("BRIDGE_SAVING", "/run/computer/saving")),
                 left_out: left_out(),
                 settings: Settings { prompt_ttl_ms: parse_ms("BRIDGE_PROMPT_TTL_MS", limits::PROMPT_TTL_MS_DEFAULT), turn_idle_ms: parse_ms("BRIDGE_TURN_IDLE_MS", limits::TURN_IDLE_MS_MAX) },
                 agents_file: env("BRIDGE_AGENTS_FILE").map(PathBuf::from),
@@ -211,6 +281,12 @@ async fn main() {
             let ran = driver::run(cfg, runtimes(), stop).await;
             // its SimpleX cores stopped and reaped first, within the shutdown's bound
             fragment_bridge::simplex::run::stop_cores(Duration::from_millis(limits::SHUTDOWN_MS_MAX / 2)).await;
+            if disk {
+                // the stub's script's `at-stop` writes, which only this
+                // flush ships (none on any other runtime)
+                fragment_bridge::runtime::script::write_at_stop().await;
+                flush_disk().await;
+            }
             match ran {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
@@ -219,6 +295,6 @@ async fn main() {
                 }
             }
         }
-        other => fail(&format!("{other:?}: run or version")),
+        other => fail(&format!("{other:?}: run, version or move")),
     }
 }

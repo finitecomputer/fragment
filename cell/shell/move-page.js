@@ -5,17 +5,20 @@
 // the move the agent's upgrade: the same agent, in a better home (the
 // server's words say so too, promising only what comes).
 //
-// Upgrade: the person opens the move (`POST /api/migrations/offers`,
-// which binds them and gives its comp once: a comped seat, so a guest
-// may make agents), then, one at a time, a new agent is made as Settings'
-// Add makes one (onboarding.js `addAgent`, its chat not opened) and its
-// Yes posted (`…/offers/{old}/yes {agent}`), which stops the old agent and
-// starts the move. One new agent an old one: the agent keeps which old one
-// it was made for (agent.json `from`), so a Yes that never arrived, or a
-// reload, is gone on with that agent, never a second (`madeFor`). A Never'd one has Ask again. Nothing is drawn ahead of
-// the server: each step shows while its call is out, and every line after
-// is the server's, read again while a move is under way. A refusal is the
-// server's words.
+// Upgrade: the person opens the move (`POST /api/migrations/offers`, which
+// binds them and gives its comp once: a comped seat, so a guest may make
+// agents), then, one at a time, a new agent is made as Settings' Add makes
+// one (onboarding.js `addAgent`, its chat not opened) and its Yes posted
+// (`…/offers/{old}/yes {agent}`), which stops the old agent and starts the
+// move, and only then its hello, which tells its person their upgrade is
+// under way (`hello`, FIN-817: said only once the move names its agent, so
+// no one is promised an import that never began). One new agent an old
+// one: the agent keeps which old one it was made for (agent.json `from`),
+// so a Yes that never arrived, or a reload, is gone on with that agent,
+// never a second (`madeFor`). A Never'd one has Ask again. Nothing is
+// drawn ahead of the server: each step shows while its call is out, and
+// every line after is the server's, read again while a move is under way.
+// A refusal is the server's words.
 //
 // Someone who has an agent here already (one who moved by hand, Paul
 // 11-19) is asked, for each old agent: a new one, or one of theirs
@@ -30,17 +33,30 @@
 //
 // Once its new agent exists, a move is that agent's to tell (FIN-463: the
 // first move's agent asked its person a question in its own chat while
-// this page said it was being brought over): each such row opens its agent's
-// chat, and an import that starts while the page shows takes the person
-// there, the first if several do. One importing when the page opened is
-// left to its person, who came here to see it.
+// this page said it was being brought over): each such row opens the chat
+// its import runs in, and an import that starts while the page shows takes
+// the person there, the first if several do. One importing when the page
+// opened is left to its person, who came here to see it.
+//
+// That chat is the one its Yes names (FIN-702): a new agent's own chat, as
+// Add made it, or for one of theirs its own chat, else its home (`chatOf`).
+// The server keeps it (the offer's `chat`) and names it in the import's
+// routine, so the import runs there whatever its agent's home and whatever
+// its computer's bridge. A move whose Yes named none (one from before, or
+// a page that knew no chat for it) runs where its agent's routines run, its
+// home (`homeOf`). One whose chat its person no longer has opens nothing:
+// never another chat in its place. Its Yes landed, the chat is shown in
+// their list again if they had archived it (`revealChat`).
 //
 // The shell owns the page's place and its helpers (`h`): `api`, `el`,
-// `addAgent`, `setGuest`, `reload` (the list again), `ownAgents` (their
+// `addAgent`, `hello` (a move's new agent's, as Add answered it),
+// `setGuest`, `reload` (the list again), `ownAgents` (their
 // agent fragments' names), `identityOf` (an agent fragment's identity, once
 // its computer has it), `named` (a node named after an agent, following
-// its renames), `chatOf` (an agent identity's own chat, of theirs),
-// `openChat`, and `timers`.
+// its renames), `chatOf` (the chat a Yes into an agent of theirs names, by
+// its identity), `homeOf` (an agent identity's home chat, as its bridge
+// reads it), `hasChat` (whether a chat is in the person's list),
+// `revealChat`, `openChat` (each unarchiving the chat first), and `timers`.
 
 import { platformImage } from "./computer.js";
 
@@ -124,6 +140,10 @@ export function createMovePage(root, h) {
 
   // the agents some move of theirs is bound to: each takes in one, ever
   const bound = () => new Set((offers ?? []).map((x) => x.agent).filter(Boolean));
+
+  // the chat `o`'s import runs in, while its agent is bound and the
+  // person has that chat, or null
+  const ranIn = (o) => (!o.agent ? null : o.chat ? (h.hasChat(o.chat) ? o.chat : null) : h.homeOf(o.agent));
 
   // The agent of theirs made for `o` before (its agent.json's `from`) that
   // no move is bound to, by its fragment's name, or null
@@ -232,11 +252,11 @@ export function createMovePage(root, h) {
       again.disabled = busy;
       again.onclick = () => askAgain(o);
       li.append(again);
-    } else if (o.agent && h.chatOf(o.agent)) {
+    } else if (ranIn(o)) {
       const chat = el("button", null, "Open chat");
       chat.type = "button";
       chat.disabled = busy;
-      chat.onclick = () => h.openChat(h.chatOf(o.agent));
+      chat.onclick = () => h.openChat(ranIn(o));
       li.append(chat);
     }
     return li;
@@ -277,9 +297,9 @@ export function createMovePage(root, h) {
   // until then is an earlier opening's, and no news
   function arrive() {
     if (!shown || busy || !importingAtOpen) return false;
-    const o = offers?.find((x) => x.state === "importing" && !importingAtOpen?.has(x.old) && x.agent && h.chatOf(x.agent));
+    const o = offers?.find((x) => x.state === "importing" && !importingAtOpen?.has(x.old) && ranIn(x));
     if (!o) return false;
-    h.openChat(h.chatOf(o.agent));
+    h.openChat(ranIn(o));
     return true;
   }
 
@@ -313,12 +333,14 @@ export function createMovePage(root, h) {
 
   // a seat of theirs, as their ledger says (the comp's plan reaches it a
   // moment after the registry gives it, and the ledger is what refuses a
-  // guest's making), as the welcome waits (onboarding.js `seated`)
-  async function seated() {
+  // guest's making), as the welcome waits (onboarding.js `seated`); one
+  // that `creates` a new agent, as the ledger decides a create
+  // (`permit::guest`: a seat not canceled), and one into theirs alone, a plan
+  async function seated(creates) {
     const t0 = Date.now();
     for (;;) {
       const ledger = await api("GET", "/api/ledger");
-      if (ledger.plan !== "guest") return h.setGuest(false);
+      if (ledger.plan !== "guest" && (!creates || ledger.seat !== "canceled")) return h.setGuest(false);
       if (Date.now() - t0 > SEAT_WAIT_MS) throw new Error("Your seat isn't ready yet. Try again in a moment.");
       await new Promise((r) => timers.setTimeout(r, 1000));
     }
@@ -369,17 +391,23 @@ export function createMovePage(root, h) {
     // drew (another tab), or gone (withdrawn), is gone on with no further,
     // nothing made for it
     let now = (await api("POST", "/api/migrations/offers", {}))?.offers ?? [];
-    await seated();
+    await seated(picks.some(({ theirs }) => !theirs));
     for (const { o, name, theirs } of picks) {
       if (!ASKABLE.has(now.find((x) => x.old === o.old)?.state)) continue;
       if (theirs) {
-        // one of theirs: its Yes alone, nothing made or written
+        // one of theirs: its Yes alone, naming the chat its import is to
+        // run in, nothing made or written to the agent; once it landed,
+        // the chat the move keeps (another tab's Yes may have landed
+        // first) shown in their list, if they had archived it
         doing = { old: o.old, said: `Starting ${o.name}'s upgrade…` };
         draw();
-        await api("POST", `/api/migrations/offers/${o.old}/yes`, { agent: theirs.identity });
+        const chat = h.chatOf(theirs.identity);
+        await api("POST", `/api/migrations/offers/${o.old}/yes`, chat ? { agent: theirs.identity, chat } : { agent: theirs.identity });
         doing = null;
         await read();
         now = offers ?? [];
+        const kept = now.find((x) => x.old === o.old && x.agent === theirs.identity)?.chat;
+        if (kept) h.revealChat(kept);
         draw();
         continue;
       }
@@ -393,11 +421,19 @@ export function createMovePage(root, h) {
       if (!made?.id) throw new Error(`${name}'s upgrade didn't start. Try again.`);
       doing = { old: o.old, said: `Starting ${o.name}'s upgrade…` };
       draw();
-      await api("POST", `/api/migrations/offers/${o.old}/yes`, { agent: made.id });
+      // naming its own chat, as Add made it, for its import to run in
+      const yes = made.chat ? { agent: made.id, chat: made.chat } : { agent: made.id };
+      const unanswered = await api("POST", `/api/migrations/offers/${o.old}/yes`, yes).then(() => null, (e) => e);
+      // its hello, if the move now says it is due (onboarding.js
+      // `moveHello`): a Yes whose answer was lost may have landed. Never
+      // waited for; one lost is said by the next page opened at home.
+      h.hello(made, o.old).catch(() => {});
       doing = null;
       await read();
       now = offers ?? [];
       draw();
+      // a Yes failed only if the move does not name its agent
+      if (unanswered && !now.some((x) => x.old === o.old && x.agent === made.id)) throw unanswered;
     }
   }
 
@@ -419,5 +455,9 @@ export function createMovePage(root, h) {
     timer = null;
   }
 
-  return { open, close };
+  function redraw() {
+    if (shown) draw();
+  }
+
+  return { open, close, redraw };
 }

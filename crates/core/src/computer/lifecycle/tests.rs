@@ -459,6 +459,48 @@ fn always_on_never_sleeps_nor_meters() {
     }
 }
 
+/// Goal (FIN-868): a move's import reading its stage after its agent's
+/// turn ended (its copy runs on the platform, so nothing else says so)
+/// holds its computer as a port tab's use does: awake, `IDLE_MS` from each
+/// read; once the reads stop, it sleeps as before. Invalid: a read heard
+/// as its owner put it to sleep, or once asleep, starts nothing and
+/// cancels nothing (Codex: a wake there would boot it again). Method: the
+/// reads, then the alarms as the DO fires them.
+#[test]
+fn an_imports_reads_hold_it_awake_while_it_runs() {
+    const MIN: i64 = 60_000;
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
+    l.apply(Event::Closed { socket: Socket::Keepalive }, T + MIN);
+    // the copy reads on, a minute apart: held past its idle wait
+    let mut at = T + 2 * MIN;
+    while at <= T + 3 * 60 * MIN {
+        let (_, slept) = run_alarms(&mut l, at - 1);
+        assert_eq!(slept, None, "held while it reads (at {})", at - T);
+        assert!(l.apply(Event::Worked, at).actions.is_empty());
+        at += MIN;
+    }
+    // the reads stop: asleep IDLE_MS after the last
+    let last = at - MIN;
+    let (_, slept) = run_alarms(&mut l, last + IDLE_MS + MIN);
+    assert_eq!(slept, Some(last + IDLE_MS), "asleep once its reads stopped");
+    // a read heard as it goes to sleep, or asleep, holds and starts nothing
+    let held = l.held_until_ms();
+    let s = l.apply(Event::Worked, last + IDLE_MS + 1_000);
+    assert!(s.actions.is_empty() && l.held_until_ms() == held && matches!(l.phase, Phase::Sleeping { .. }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, last + IDLE_MS + 6_000);
+    let s = l.apply(Event::Worked, last + IDLE_MS + 7_000);
+    assert!(s.actions.is_empty() && l.phase == Phase::ASLEEP && !l.wanted(last + IDLE_MS + 8_000), "asleep, a read starts nothing: {s:?}");
+    // its owner's sleep: a read then cancels nothing, and owes no start
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.apply(Event::Sleep, T + MIN);
+    l.apply(Event::Worked, T + MIN + 1_000);
+    let s = l.apply(Event::Asleep { generation: g }, T + MIN + 6_000);
+    assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && l.phase == Phase::ASLEEP, "its owner's sleep stands: {s:?}");
+}
+
 /// Goal: the state survives a restart of its Durable Object (it is kept
 /// whole as JSON) and answers the same after.
 #[test]
@@ -1216,4 +1258,397 @@ fn a_save_asked_again_after_a_cancel_overtakes_the_one_under_way() {
         assert!(l.running().is_none(), "its sleep ended: {owner:?}");
         assert!(saves.overtaken(g, began) && !saves.overtaken(g, seq), "the cancelled one, asked before it, is overtaken: {owner:?}");
     }
+}
+
+/// Goal (docs/computers.md, "A disk"): a computer on a disk is never saved.
+/// A turn held open for hours asks no awake save, nor does a turn's end;
+/// its sleep's hold (the cell's wait for its disk to ship) leads straight
+/// to its stop, saved, with no save between; a wake during that hold
+/// cancels the sleep as any hold's does; and a lifecycle stored before the
+/// mark reads as no disk. Method: a disk's day of alarms with a keepalive
+/// open, then closed; its sleep, cancelled once, then through.
+#[test]
+fn a_disk_is_never_saved_and_its_sleep_is_its_stop() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    assert!(l.disk());
+    let g = started(&mut l, T);
+    l.apply(Event::Opened { socket: Socket::Keepalive }, T + 1_000);
+    let (saves, slept) = run_alarms(&mut l, T + 6 * 3_600_000);
+    assert!(saves.is_empty() && slept.is_none(), "busy for hours, nothing saved: {saves:?} {slept:?}");
+    let closed = T + 6 * 3_600_000;
+    l.apply(Event::Closed { socket: Socket::Keepalive }, closed);
+    let (saves, slept) = run_alarms(&mut l, closed + 2 * IDLE_MS);
+    assert!(saves.is_empty(), "a turn's end saves nothing: {saves:?}");
+    let slept = slept.expect("it sleeps once idle");
+    assert_eq!(slept, closed + IDLE_MS);
+    // a wake during its hold cancels the sleep: awake on its container
+    let s = l.apply(Event::Wake { why: Wake::Record }, slept + 100);
+    assert!(matches!(l.phase, Phase::Awake { generation, .. } if generation == g), "{s:?}");
+    // its next idle sleep, through: the hold answered, then its stop
+    let (_, slept) = run_alarms(&mut l, slept + 2 * IDLE_MS);
+    let slept = slept.expect("it sleeps again");
+    let s = l.apply(Event::Held { generation: g, held: true }, slept + 500);
+    assert_eq!(s.actions, vec![Action::Stop { generation: g, saved: true }], "no save between its hold and its stop");
+    let ended = l.apply(Event::Asleep { generation: g }, slept + 2_000).ended.expect("its life ends");
+    assert_eq!((ended.by, ended.saved), (LifeEnd::Sleep, true));
+    // stored before the mark: no disk
+    let stored = serde_json::to_value(Lifecycle::new()).unwrap();
+    assert!(stored.get("disk").is_none(), "no disk writes no mark");
+    let read: Lifecycle = serde_json::from_value(stored).unwrap();
+    assert!(!read.disk());
+}
+
+/// Goal (FIN-851): a computer with saves moves onto a disk at the stop of
+/// a sleep whose save worked, never before; that life ends saved as any
+/// sleep's does, and its next life's sleep is a disk's (its hold, then its
+/// stop: no save). An operator's choice of an old save takes it back off
+/// its disk, only while no start runs. Stored and read back, the mark is
+/// kept.
+#[test]
+fn a_computer_moves_onto_a_disk_at_a_saved_stop() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    let (_, slept) = run_alarms(&mut l, T + 2 * IDLE_MS);
+    let slept = slept.expect("it sleeps once idle");
+    let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, slept + 500));
+    let s = l.apply(Event::Saved { generation: g, seq }, slept + 2_000);
+    assert_eq!(s.actions, vec![Action::Stop { generation: g, saved: true }]);
+    l.moved_onto_disk(g);
+    assert!(l.disk());
+    let ended = l.apply(Event::Asleep { generation: g }, slept + 60_000).ended.expect("its life ends");
+    assert_eq!((ended.by, ended.saved), (LifeEnd::Sleep, true), "its sleep saved it");
+    let mut l: Lifecycle = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
+    assert!(l.disk(), "stored, read back: on its disk");
+    let woke = slept + 3_600_000;
+    let g2 = started(&mut l, woke);
+    let (saves, slept) = run_alarms(&mut l, woke + 2 * IDLE_MS);
+    assert!(saves.is_empty(), "a disk is never saved: {saves:?}");
+    let slept = slept.expect("it sleeps once idle");
+    let s = l.apply(Event::Held { generation: g2, held: true }, slept + 500);
+    assert_eq!(s.actions, vec![Action::Stop { generation: g2, saved: true }], "a disk's sleep: its hold, then its stop");
+    l.apply(Event::Asleep { generation: g2 }, slept + 2_000);
+    l.left_disk();
+    assert!(!l.disk(), "an operator's old save takes it off its disk");
+}
+
+/// Goal: a move is only ever at a stop whose save worked.
+#[test]
+#[should_panic(expected = "a computer moves at the stop of a sleep whose save worked")]
+fn a_computer_never_moves_awake() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.moved_onto_disk(g);
+}
+
+/// Goal: a computer leaves its disk only while no start runs.
+#[test]
+#[should_panic(expected = "a computer leaves its disk while no start runs")]
+fn a_computer_never_leaves_its_disk_running() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    started(&mut l, T);
+    l.left_disk();
+}
+
+/// Goal: a disk is saved for its owner's export alone, once, awake under
+/// the hold as any awake save; a failed one is tried again after its
+/// pause; one asked asleep is taken once it runs; a computer with saves of
+/// its own asks none. Method: the export's ask valid (awake), invalid (its
+/// save failed), replayed (asked again while one is under way, and after
+/// it), and across a restart (asked asleep, stored, read back, woken).
+#[test]
+fn an_export_saves_a_disk_once_awake() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    let g = started(&mut l, T);
+    let s = l.apply(Event::ExportAsked { since_ms: T }, T + 5_000);
+    assert!(s.actions.is_empty() && s.alarm_ms == Some(T + 5_000), "the ask only marks it due, its alarm at once: {s:?}");
+    assert_eq!(l.apply(Event::Alarm, T + 5_000).actions.iter().filter(|a| matches!(a, Action::Hold { .. })).count(), 1, "held by its alarm");
+    assert!(l.apply(Event::ExportAsked { since_ms: T }, T + 5_100).actions.is_empty(), "asked again under way: the one save");
+    let (_, held, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, T + 5_500));
+    assert!(held);
+    // its save fails: due again after its pause, not before
+    let failed = T + 6_000;
+    l.apply(Event::SaveFailed { generation: g, seq, why: "a backup failed".into() }, failed);
+    // its first failure's pause
+    let again = failed + SAVE_RETRY_MS;
+    assert!(l.next_alarm().is_some_and(|at| at > failed && at <= again), "an alarm by its retry");
+    let holds = |s: &Step| s.actions.iter().filter(|a| matches!(a, Action::Hold { .. })).count();
+    assert_eq!(holds(&l.apply(Event::Alarm, again - 1)), 0, "not before its pause");
+    assert_eq!(holds(&l.apply(Event::ExportAsked { since_ms: T }, again - 1)), 0, "an ask meanwhile waits its pause too");
+    assert_eq!(holds(&l.apply(Event::Alarm, again)), 1, "held again after it");
+    let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, again + 100));
+    assert_eq!(l.apply(Event::Saved { generation: g, seq }, again + 200).actions, vec![Action::Unhold { generation: g }]);
+    // saved: nothing more is due, however long it runs
+    let (saves, _) = run_alarms(&mut l, again + IDLE_MS / 2);
+    assert!(saves.is_empty(), "{saves:?}");
+    // asked asleep: nothing (its export wakes it, then asks); asked as it
+    // starts: kept across a restart of the object, taken once it runs
+    let mut asleep = Lifecycle::new();
+    asleep.set_disk();
+    asleep.apply(Event::ExportAsked { since_ms: T }, T);
+    assert!(serde_json::to_value(&asleep).unwrap().get("export_due_ms").is_none(), "no ask kept for a computer that does not run");
+    let s = asleep.apply(Event::Wake { why: Wake::Owner }, T + 1_000);
+    let Some(Action::Start { generation: g }) = s.actions.first().cloned() else { panic!("{s:?}") };
+    asleep.apply(Event::ExportAsked { since_ms: T }, T + 1_100);
+    let mut asleep: Lifecycle = serde_json::from_value(serde_json::to_value(&asleep).unwrap()).unwrap();
+    asleep.apply(Event::Ready { generation: g }, T + 4_000);
+    assert!(asleep.apply(Event::Alarm, T + 4_100).actions.contains(&Action::Hold { generation: g }), "taken once it runs");
+    // its export gave up: the ask goes, whatever is due
+    let mut gave_up = Lifecycle::new();
+    gave_up.set_disk();
+    let g = started(&mut gave_up, T);
+    gave_up.apply(Event::ExportAsked { since_ms: T }, T + 5_000);
+    gave_up.apply(Event::ExportDropped, T + 5_001);
+    let (saves, _) = run_alarms(&mut gave_up, T + 5_000 + IDLE_MS / 2);
+    assert!(saves.is_empty(), "nothing taken for an export that gave up: {saves:?}");
+    let _ = g;
+    // asked as a start begins, that start failing: dropped with it
+    let mut failing = Lifecycle::new();
+    failing.set_disk();
+    let s = failing.apply(Event::Wake { why: Wake::Owner }, T);
+    let Some(Action::Start { generation: g }) = s.actions.first().cloned() else { panic!("{s:?}") };
+    failing.apply(Event::ExportAsked { since_ms: T }, T + 100);
+    failing.apply(Event::StartFailed { generation: g, why: "the test".into() }, T + 200);
+    assert!(serde_json::to_value(&failing).unwrap().get("export_due_ms").is_none(), "dropped with the start it was asked in");
+    // a computer with saves of its own asks none
+    let mut saves = Lifecycle::new();
+    started(&mut saves, T);
+    let before = serde_json::to_value(&saves).unwrap();
+    assert!(saves.apply(Event::ExportAsked { since_ms: T }, T + 5_000).actions.is_empty());
+    assert_eq!(serde_json::to_value(&saves).unwrap(), before, "nothing changed");
+}
+
+/// Goal: an export's ask lasts the life it was asked in: a life that ends
+/// before its save forgets it, so a later wake takes no save nobody waits
+/// for (the export asks again while it waits, which wakes it). Method: an
+/// ask awake, a sleep before its alarm (its hold answered, its stop), a
+/// start after; and an ask asleep, kept until the start it brings.
+#[test]
+fn an_exports_ask_ends_with_its_life() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    let g = started(&mut l, T);
+    l.apply(Event::ExportAsked { since_ms: T }, T + 5_000);
+    let s = l.apply(Event::Sleep, T + 5_001);
+    assert_eq!(s.actions, vec![Action::Sleep { generation: g }], "its owner's sleep first");
+    assert_eq!(l.apply(Event::Held { generation: g, held: true }, T + 5_500).actions, vec![Action::Stop { generation: g, saved: true }]);
+    l.apply(Event::Asleep { generation: g }, T + 6_000);
+    let g = started(&mut l, T + 60_000);
+    let (saves, _) = run_alarms(&mut l, T + 60_000 + IDLE_MS / 2);
+    assert!(saves.is_empty(), "no save for an export that stopped asking: {saves:?}");
+    // a crash forgets it as well
+    l.apply(Event::ExportAsked { since_ms: T }, T + 70_000);
+    l.apply(Event::Exited { generation: g }, T + 70_001);
+    assert!(l.next_alarm().is_none_or(|at| at > T + 70_001 + 1_000) || !matches!(l.phase, Phase::Awake { .. }));
+    let ended = serde_json::to_value(&l).unwrap();
+    assert!(ended.get("export_due_ms").is_none(), "nothing due after its life ended: {ended}");
+}
+
+/// Goal: a computer goes on a disk only as it is made, never after its
+/// first start. Method: the mark set on a computer that started.
+#[test]
+#[should_panic(expected = "a computer is put on a disk as it is made")]
+fn a_disk_is_chosen_as_it_is_made() {
+    let mut l = Lifecycle::new();
+    started(&mut l, T);
+    l.set_disk();
+}
+
+/// Goal (Codex on #1552): a disk's sleep never stops with writes still in
+/// it unshipped. A wait that ended with some left (or no word of them)
+/// keeps its container, awake again, and its next sleep waits again, as a
+/// sleep whose save failed does; past the unsaved bound it stops unsaved
+/// and says so. A wait that saw nothing left stops it, saved.
+#[test]
+fn a_disks_sleep_never_stops_with_writes_unshipped() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    let g = started(&mut l, T);
+    let (_, slept) = run_alarms(&mut l, T + 2 * IDLE_MS);
+    let slept = slept.expect("it sleeps once idle");
+    let s = l.apply(Event::Held { generation: g, held: false }, slept + 45_500);
+    assert!(!s.actions.iter().any(|a| matches!(a, Action::Stop { .. })), "no stop with writes unshipped: {s:?}");
+    assert!(matches!(l.phase, Phase::Awake { generation, .. } if generation == g), "awake again on its container: {:?}", l.phase);
+    // its next sleep waits again; one that saw nothing left stops it
+    let (_, again) = run_alarms(&mut l, slept + 45_500 + 2 * IDLE_MS);
+    let again = again.expect("it sleeps again");
+    let s = l.apply(Event::Held { generation: g, held: true }, again + 500);
+    assert_eq!(s.actions, vec![Action::Stop { generation: g, saved: true }]);
+    // past the unsaved bound, a wait still undrained stops it unsaved, saying so
+    let mut late = Lifecycle::new();
+    late.set_disk();
+    let g = started(&mut late, T);
+    let (_, slept) = run_alarms(&mut late, T + 2 * IDLE_MS);
+    let s = late.apply_with(Event::Held { generation: g, held: false }, slept.expect("it sleeps") + 45_500, &Rules { unsaved_max_ms: 0 });
+    assert_eq!(s.actions.iter().filter(|a| matches!(a, Action::Stop { saved: false, .. })).count(), 1, "{s:?}");
+    assert!(matches!(s.note, SaveNote::Says(_)), "it says so: {:?}", s.note);
+}
+
+/// Goal (FIN-783, Codex on #1567): a disk's stop is the platform's time,
+/// never its owner's. Its final flush may be kept for while its storage is
+/// unreachable, up to what its start told its guest: its owner is metered
+/// up to the stop's beginning and not for the stop, however long, nor
+/// after; so too a stop whose drain gave up past the unsaved bound.
+/// Method: a drained sleep's stop looked at each minute (its alarms) for
+/// 15 minutes, under `ALARM_LATE_MS`, then gone; the same after a drain
+/// that gave up; the meters of every step.
+#[test]
+fn a_disks_stop_kept_for_its_final_flush_is_never_its_owners_time() {
+    let meters = |acts: &[Action]| -> Vec<(i64, i64)> { acts.iter().filter_map(|a| if let Action::Meter { from_ms, to_ms } = a { Some((*from_ms, *to_ms)) } else { None }).collect() };
+    // its stop, its minute's looks, then its end: every meter of them
+    let through = |l: &mut Lifecycle, stop: i64, minutes: i64, end: Event| -> Vec<(i64, i64)> {
+        let mut all = vec![];
+        for m in 1..=minutes {
+            all.extend(meters(&l.apply(Event::Alarm, stop + m * 60_000).actions));
+        }
+        let gone = l.apply(end, stop + minutes * 60_000 + 1_000);
+        all.extend(meters(&gone.actions));
+        assert!(matches!(l.phase, Phase::Asleep { .. }), "{:?}", l.phase);
+        assert_eq!(l.unmetered, None, "gone, its window closed");
+        all
+    };
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    let g = started(&mut l, T);
+    let (_, slept) = run_alarms(&mut l, T + 2 * IDLE_MS);
+    let stop = slept.expect("it sleeps once idle") + 500;
+    let s = l.apply(Event::Held { generation: g, held: true }, stop);
+    assert_eq!(s.actions.iter().filter(|a| matches!(a, Action::Stop { saved: true, .. })).count(), 1, "{s:?}");
+    const { assert!(15 * 60_000 < ALARM_LATE_MS, "looked at under the late rule's span") };
+    let mut all = meters(&s.actions);
+    all.extend(through(&mut l, stop, 15, Event::Asleep { generation: g }));
+    assert!(all.iter().all(|(_, to)| *to <= stop), "nothing metered past its stop's beginning: {all:?}");
+    // a stop after its drain gave up past the unsaved bound: free too
+    let mut late = Lifecycle::new();
+    late.set_disk();
+    let g = started(&mut late, T);
+    let (_, slept) = run_alarms(&mut late, T + 2 * IDLE_MS);
+    let stop = slept.expect("it sleeps") + 45_500;
+    let s = late.apply_with(Event::Held { generation: g, held: false }, stop, &Rules { unsaved_max_ms: 0 });
+    assert_eq!(s.actions.iter().filter(|a| matches!(a, Action::Stop { saved: false, .. })).count(), 1, "{s:?}");
+    let mut all = meters(&s.actions);
+    all.extend(through(&mut late, stop, 10, Event::AsleepUnshipped { generation: g }));
+    assert!(all.iter().all(|(_, to)| *to <= stop), "nothing metered past that stop's beginning either: {all:?}");
+}
+
+/// Goal (Codex on #1552): an export's ask that comes once the save it waits
+/// for already landed (its look raced that save) takes no second save.
+#[test]
+fn an_exports_ask_after_its_save_landed_takes_no_second() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    let g = started(&mut l, T);
+    l.apply(Event::ExportAsked { since_ms: T }, T + 5_000);
+    l.apply(Event::Alarm, T + 5_000);
+    let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, T + 5_500));
+    l.apply(Event::Saved { generation: g, seq }, T + 6_000);
+    // the export's look that raced it asks again, its export begun before
+    l.apply(Event::ExportAsked { since_ms: T }, T + 6_100);
+    let (saves, _) = run_alarms(&mut l, T + 6_100 + IDLE_MS / 2);
+    assert!(saves.is_empty(), "no second save: {saves:?}");
+}
+
+/// Goal: a disk's sleep is no save: an export begun before a sleep, its
+/// computer then woken for it, still takes its save.
+#[test]
+fn an_export_begun_before_a_disks_sleep_still_takes_its_save() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    let g = started(&mut l, T);
+    let (_, slept) = run_alarms(&mut l, T + 2 * IDLE_MS);
+    let slept = slept.expect("it sleeps once idle");
+    let began = slept - 1_000;
+    l.apply(Event::Held { generation: g, held: true }, slept + 500);
+    l.apply(Event::Asleep { generation: g }, slept + 2_000);
+    let s = l.apply(Event::Wake { why: Wake::Owner }, slept + 3_000);
+    let Some(Action::Start { generation: g }) = s.actions.first().cloned() else { panic!("{s:?}") };
+    l.apply(Event::Ready { generation: g }, slept + 6_000);
+    l.apply(Event::ExportAsked { since_ms: began }, slept + 6_100);
+    assert!(l.apply(Event::Alarm, slept + 6_100).actions.contains(&Action::Hold { generation: g }), "its save is taken");
+}
+
+/// Goal (Codex on #1552): an export begun as a save is stored but before
+/// its event (its records' cleanup between) finds that save too old, and
+/// its ask is heard: a save is taken for it.
+#[test]
+fn an_export_begun_as_a_save_was_kept_still_takes_its_own() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    let g = started(&mut l, T);
+    l.apply(Event::ExportAsked { since_ms: T }, T + 5_000);
+    l.apply(Event::Alarm, T + 5_000);
+    let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, T + 5_500));
+    // a second export begins after that save was asked, before its event
+    let began = T + 5_800;
+    l.apply(Event::Saved { generation: g, seq }, T + 6_000);
+    l.apply(Event::ExportAsked { since_ms: began }, T + 6_100);
+    assert!(l.apply(Event::Alarm, T + 6_100).actions.contains(&Action::Hold { generation: g }), "its own save is taken");
+}
+
+/// Goal (Codex on #1552): a disk's sleep whose final flush ended in no
+/// clean head ends unsaved, saying so: never recorded as saved.
+#[test]
+fn a_disks_sleep_whose_final_flush_did_not_finish_ends_unsaved() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    let g = started(&mut l, T);
+    let (_, slept) = run_alarms(&mut l, T + 2 * IDLE_MS);
+    let slept = slept.expect("it sleeps once idle");
+    assert_eq!(l.apply(Event::Held { generation: g, held: true }, slept + 500).actions, vec![Action::Stop { generation: g, saved: true }]);
+    let s = l.apply(Event::AsleepUnshipped { generation: g }, slept + 140_000);
+    let ended = s.ended.expect("its life ends");
+    assert_eq!((ended.by, ended.saved), (LifeEnd::Sleep, false), "{s:?}");
+    assert!(matches!(s.note, SaveNote::Says(_)), "it says so: {:?}", s.note);
+    assert!(matches!(l.phase, Phase::Asleep { .. }));
+}
+
+/// Goal: a life of the platform's own (a disk's compaction) is minted only
+/// asleep, and takes the next start's number, so the wake after it starts
+/// a later life (whose head the compaction's can't beat). Method: minted
+/// awake, then asleep, then woken.
+#[test]
+fn a_compaction_is_minted_asleep_and_the_next_wake_starts_after_it() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    assert_eq!(l.mint(), None, "awake: a life runs");
+    let s = l.apply(Event::Alarm, T + 3_000 + IDLE_MS);
+    assert!(s.actions.contains(&Action::Sleep { generation: g }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, T + 9_000 + IDLE_MS);
+    assert_eq!(l.phase, Phase::ASLEEP);
+    let e = l.mint().expect("asleep, no start due");
+    assert_eq!((e, l.generation(), l.running()), (g + 1, g + 1, None));
+    let s = l.apply(Event::Wake { why: Wake::Tab }, T + 2 * IDLE_MS);
+    assert!(s.actions.contains(&Action::Start { generation: e + 1 }), "{s:?}");
+    assert_eq!(l.running(), Some(e + 1));
+}
+
+/// Goal (Codex on #1633's merge): a compaction takes a number while the
+/// computer sleeps, so a page that read it before asks a restart of the
+/// start that slept. That restart is still its owner's to make: it
+/// starts, as any restart asleep does. The same press asked again once
+/// that start is under way is made already, as before. Method: slept,
+/// two compactions minted, a restart of each number read, then of the
+/// slept start once its restart started.
+#[test]
+fn a_restart_read_before_a_compaction_still_starts() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    let s = l.apply(Event::Alarm, T + 3_000 + IDLE_MS);
+    assert!(s.actions.contains(&Action::Sleep { generation: g }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, T + 9_000 + IDLE_MS);
+    let e = l.mint().expect("asleep, no start due");
+    let e2 = l.mint().expect("asleep still");
+    for asked in [g, e, e2] {
+        assert!(l.restarts(asked), "a restart of {asked}, read before or between the compactions {e} and {e2}");
+    }
+    let at = T + 2 * IDLE_MS;
+    let s = l.apply(Event::Restart { generation: g }, at);
+    let s = owed(&mut l, &s, at);
+    assert!(s.actions.contains(&Action::Start { generation: e2 + 1 }), "{s:?}");
+    for asked in [g, e, e2] {
+        assert!(!l.restarts(asked), "the same press asked again once its start is under way: made already ({asked})");
+    }
+    assert!(l.restarts(e2 + 1));
 }

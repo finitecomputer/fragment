@@ -32,10 +32,15 @@ struct Notice: Decodable, Identifiable, Equatable, Sendable {
     /// (`MustAnswerView`), never in the band, until the read after an
     /// answer of it has it no more.
     var mustAnswer: Bool
+    /// For a notifications inbox alone (a low-credit warning), never a
+    /// banner's: the web's inbox lists it (cell/shell/notifications.js) and
+    /// its band leaves it out (cell/shell/computer.js `renderComputer`).
+    /// This app has no inbox, so it shows none (`NoticeItem.all`).
+    var quiet: Bool
 
     var warns: Bool { level == "warn" }
 
-    private enum Keys: String, CodingKey { case id, kind, level, title, text, detail, until, actions, mustAnswer }
+    private enum Keys: String, CodingKey { case id, kind, level, title, text, detail, until, actions, mustAnswer, quiet }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -47,6 +52,7 @@ struct Notice: Decodable, Identifiable, Equatable, Sendable {
         until = try c.decodeIfPresent(Until.self, forKey: .until)
         actions = try c.decodeIfPresent([Action].self, forKey: .actions) ?? []
         mustAnswer = try c.decodeIfPresent(Bool.self, forKey: .mustAnswer) ?? false
+        quiet = try c.decodeIfPresent(Bool.self, forKey: .quiet) ?? false
     }
 
     /// Whether it still tells something at `now` (ms): one whose time
@@ -292,7 +298,8 @@ extension Library {
 }
 
 /// One thing the band tells: a failed read, a notice, or the refusal of an
-/// answer whose notice is gone.
+/// answer whose notice is gone. A quiet notice is none of them: it is an
+/// inbox's, and this app has none (`Notice.quiet`).
 private enum NoticeItem: Identifiable {
     case refresh, notice(Notice), refusal(String, NoticeFailure)
     var id: String {
@@ -300,7 +307,7 @@ private enum NoticeItem: Identifiable {
     }
     @MainActor static func all(_ library: Library, now: Int64) -> [NoticeItem] {
         (library.noticesFailed ? [.refresh] : [])
-            + library.notices.filter { $0.shown(at: now) && !$0.mustAnswer }.map(NoticeItem.notice)
+            + library.notices.filter { $0.shown(at: now) && !$0.mustAnswer && !$0.quiet }.map(NoticeItem.notice)
             + library.refusals(at: now).map { .refusal($0.id, $0.failure) }
     }
 }
@@ -530,6 +537,138 @@ struct MustAnswerView: View {
         } else {
             Button(action: tap) { Text(action.label).frame(maxWidth: .infinity) }
                 .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.large).disabled(pressed)
+        }
+    }
+}
+
+/// Settings' Notices with none: a quiet page on Home's landscape, a meadow
+/// at its foot swaying in a slow breeze, that parts where it's touched.
+struct NoticesEmpty: View {
+    static let meadow: CGFloat = 240
+    var body: some View {
+        VStack(spacing: 6) {
+            Text("Nothing to see right now").font(.title3.weight(.semibold))
+            // darker than secondary: clouds pass behind it
+            Text("Go touch some grass.").foregroundStyle(.primary.opacity(0.72))
+        }
+        .multilineTextAlignment(.center)
+        // centered in the sky above the grass
+        .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, Self.meadow)
+        // down to the screen's very edge, under the home indicator
+        .background(alignment: .bottom) {
+            ZStack(alignment: .bottom) {
+                DesktopWallpaper()
+                Meadow().frame(height: Self.meadow)
+            }.ignoresSafeArea()
+        }
+        .navigationTitle("Notices")
+        .accessibilityIdentifier("noticesEmpty")
+    }
+}
+
+/// Grass in three rows, back to front, each blade a curve whose tip a slow
+/// wave of wind moves; a finger parts the blades around it, and they spring
+/// back as it lifts, with a tap as it lands and a soft tick for each few
+/// blades it brushes. Still with Reduce Motion, though a touch still parts them.
+/// At 30 frames a second in the breeze and 60 under a finger: a breeze
+/// needs no more, and the page costs little left open.
+private struct Meadow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+    /// Where the finger is, or was last; and when it went down and lifted.
+    @State private var point = CGPoint(x: -1000, y: 0)
+    @State private var pressed: Date?
+    @State private var lifted = Date.distantPast
+    /// Springing back once lifted, for the two seconds it takes.
+    @State private var springing = false
+    @State private var touches = 0
+    /// Each few blades the finger brushes past, and where it last ticked.
+    @State private var rustles = 0
+    @State private var ticked: CGFloat = 0
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: moving ? 1 / 60 : 1 / 30, paused: reduceMotion)) { context in
+            let now = reduceMotion ? Date() : context.date
+            let push = strength(now)
+            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
+            Canvas { canvas, size in
+                Self.draw(in: &canvas, size: size, time: t, point: point, push: push, dark: scheme == .dark)
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { drag in
+                if pressed == nil { pressed = .now; touches += 1; ticked = drag.location.x }
+                if abs(drag.location.x - ticked) > 14 { rustles += 1; ticked = drag.location.x }
+                point = drag.location
+            }
+            .onEnded { _ in pressed = nil; lifted = .now; springing = true })
+        // settled: back to the breeze's rate
+        .task(id: lifted) {
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { springing = false }
+        }
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.9), trigger: touches)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.45), trigger: rustles)
+        .accessibilityHidden(true)
+    }
+
+    /// Under a finger, or springing back from one.
+    private var moving: Bool { pressed != nil || springing }
+
+    /// How far the blades part, 0 to 1: easing in under the finger, then
+    /// springing back past upright and settling once it lifts.
+    private func strength(_ now: Date) -> Double {
+        if let pressed { return reduceMotion ? 1 : min(1, now.timeIntervalSince(pressed) / 0.18) }
+        if reduceMotion { return 0 }
+        let gone = now.timeIntervalSince(lifted)
+        return gone > 2 ? 0 : exp(-4.5 * gone) * cos(9 * gone)
+    }
+
+    /// The same every draw for blade `i` and trait `k`, in 0..<1.
+    private static func seeded(_ i: Int, _ k: Int) -> Double {
+        let x = sin(Double(i * 127 + k * 311) * 12.9898) * 43758.5453
+        return x - x.rounded(.down)
+    }
+
+    private static func draw(in canvas: inout GraphicsContext, size: CGSize, time t: Double, point: CGPoint, push: Double, dark: Bool) {
+        // back to front: shorter and paler behind, taller and deeper in front
+        let rows: [(tall: ClosedRange<Double>, light: (Double, Double, Double), night: (Double, Double, Double))] = [
+            (0.35...0.6, (0.66, 0.79, 0.56), (0.17, 0.25, 0.17)),
+            (0.45...0.78, (0.48, 0.68, 0.40), (0.21, 0.33, 0.21)),
+            (0.5...0.92, (0.32, 0.56, 0.30), (0.27, 0.42, 0.26)),
+        ]
+        let gap = 4.0
+        let count = Int(size.width / gap) + 2
+        for (row, look) in rows.enumerated() {
+            let (r, g, b) = dark ? look.night : look.light
+            // a row's blades in three shades, each one path: nine fills a
+            // frame, not one a blade
+            var shades = [Path(), Path(), Path()]
+            for i in 0..<count {
+                let id = row * 1000 + i
+                let x = (Double(i) - 0.5 + seeded(id, 1)) * gap
+                let height = size.height * (look.tall.lowerBound + seeded(id, 2) * (look.tall.upperBound - look.tall.lowerBound))
+                let width = 3 + seeded(id, 3) * 3
+                // the wind, a wave crossing from left to right, and each blade's own flutter
+                let wind = sin(t * 0.8 - x * 0.012 + Double(row)) * 0.7 + sin(t * 1.9 + seeded(id, 4) * 6) * 0.3
+                var lean = wind * height * 0.1
+                // parted: away from the finger, most at it, none 80pt off
+                let off = x - point.x
+                let near = max(0, 1 - abs(off) / 80)
+                lean += (off < 0 ? -1 : 1) * near * near * height * 0.5 * push
+                let tip = CGPoint(x: x + lean, y: size.height - height * (1 - 0.15 * min(1, abs(lean) / height)))
+                let bendY = size.height - height * 0.55
+                let shade = Int(seeded(id, 5) * 3)
+                shades[shade].move(to: CGPoint(x: x - width / 2, y: size.height))
+                shades[shade].addQuadCurve(to: tip, control: CGPoint(x: x - width / 4 + lean * 0.3, y: bendY))
+                shades[shade].addQuadCurve(to: CGPoint(x: x + width / 2, y: size.height), control: CGPoint(x: x + width / 4 + lean * 0.3, y: bendY))
+                shades[shade].closeSubpath()
+            }
+            for (index, blades) in shades.enumerated() {
+                let shade = 0.88 + Double(index) * 0.12
+                canvas.fill(blades, with: .color(Color(red: r * shade, green: g * shade, blue: b * shade)))
+            }
         }
     }
 }

@@ -41,13 +41,13 @@ pub fn blobs(s: &mut Suite, api: &Api) -> Result<()> {
     std::fs::write(dir.join("site/index.html"), "<p>clips</p>")?;
     std::fs::write(dir.join("small.txt"), "small")?;
     let out = s.cli(api, &home, &["sync", &name, "--dir", &dir_of(&dir)]);
-    let in_git = s.fake.file_at(&repo, "main", "site/clip.bin").unwrap_or_default();
+    let in_git = s.file_at(&repo, "main", "site/clip.bin").unwrap_or_default();
     s.ok(
         "a large file is a pointer in git",
         out.status.success() && blob::parse(&in_git) == Some(blob::Pointer { sha256: sha.clone(), size: video.len() as u64 }),
         String::from_utf8_lossy(&in_git),
     );
-    s.ok("a small file stays in git", s.fake.file_at(&repo, "main", "small.txt").as_deref() == Some(&b"small"[..]), "");
+    s.ok("a small file stays in git", s.file_at(&repo, "main", "small.txt").as_deref() == Some(&b"small"[..]), "");
     let r = api.signed(&keys, "GET", &blob_path(&sha), None)?;
     s.ok("the blob store holds the bytes", r.status == 200 && r.bytes == video, format!("{} ({} bytes)", r.status, r.bytes.len()));
     let r = api.signed(&keys, "GET", &format!("/api/f/{name}/files"), None)?;
@@ -56,7 +56,7 @@ pub fn blobs(s: &mut Suite, api: &Api) -> Result<()> {
 
     // another folder pulls the real bytes; a folder that has them adopts them
     let other = s.dir("blobs-pull");
-    let before = s.fake.commit_pack_count();
+    let before = s.mark_global(&repo);
     s.cli(api, &home, &["sync", &name, "--dir", &dir_of(&other)]);
     s.ok("a pull writes the pointer's bytes", std::fs::read(other.join("site/clip.bin")).is_ok_and(|b| b == video), "");
     let out = s.cli(api, &home, &["verify", &name, "--dir", &dir_of(&other), "--json"]);
@@ -66,7 +66,7 @@ pub fn blobs(s: &mut Suite, api: &Api) -> Result<()> {
     std::fs::create_dir_all(fresh.join("site"))?;
     std::fs::write(fresh.join("site/clip.bin"), &video)?;
     s.cli(api, &home, &["sync", &name, "--dir", &dir_of(&fresh)]);
-    s.ok("a folder holding the same bytes adopts them (nothing committed)", s.fake.commit_pack_count() == before, s.fake.commit_pack_count() - before);
+    s.ok("a folder holding the same bytes adopts them (nothing committed)", s.commits_since(&repo, &before) == 0, s.commits_since(&repo, &before));
 
     // the site serves a pointer's bytes, and ranges of them
     let dir_s = dir_of(&dir);
@@ -104,6 +104,16 @@ pub fn blobs(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("bytes that are not what they claim are refused", r.status == 400 && r.message().contains("hash to"), &r);
     let r = api.signed(&keys, "HEAD", &blob_path(&claimed), None)?;
     s.ok("and not kept", r.status == 404, &r);
+    // the store's own put: bytes that are not the hash they're named by are
+    // never kept under it, even for a moment a step could end in (Codex's
+    // round on 6f714bbde); the hash's own bytes are
+    let lever = |text: &str, sha: &str| api.unsigned("POST", "/api/test/blob-put", Some(&json!({ "text": text, "sha": sha })));
+    let (bad, good) = (lever("not these bytes", &sha256_hex(b"other bytes"))?, lever("these bytes", &sha256_hex(b"these bytes"))?);
+    s.ok(
+        "the blob store keeps no bytes under a hash that isn't theirs, as it stores them; its own bytes it keeps",
+        bad.status == 200 && bad.body["kept"] == false && bad.body["digest"] == sha256_hex(b"not these bytes") && good.body["kept"] == true,
+        json!({ "bad": bad.body, "good": good.body }),
+    );
     let tagged = bytes_of(1024, 7);
     let r = put_tagged(Some(&keys), &sha256_hex(&tagged), Some(&sha256_hex(&tagged)), tagged.clone())?;
     let stored = api.signed(&keys, "GET", &blob_path(&sha256_hex(&tagged)), None)?;

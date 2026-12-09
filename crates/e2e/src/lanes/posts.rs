@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use fragment_nip98::Keys;
-use fragment_proto::{limits, ErrorCode};
+use fragment_proto::{limits, ErrorCode, RESERVED_KEY};
 use serde_json::{json, Value};
 
 use super::app::ship;
@@ -138,6 +138,33 @@ pub fn posts(s: &mut Suite, api: &Api) -> Result<()> {
         &r,
     );
 
+    // which of its asker's own posts a channel holds (`channels.held`, a
+    // SimpleX link's move asks it): n1 is the editor's and the owner's, n2
+    // the viewer's, `never` nobody's
+    let held = |keys: &Keys, channel: &str, ids: Value| api.signed(keys, "POST", &format!("/api/f/{name}/channels/{channel}/held"), Some(&json!({ "ids": ids })));
+    let (e, o, v) = (held(&editor, "notes", json!(["never", "n2", "n1"]))?, held(&owner, "notes", json!(["n2", "n1"]))?, held(&viewer, "notes", json!(["n1", "n2"]))?);
+    s.ok(
+        "a channel says which of its asker's own post ids it holds, in the order asked, and never of another poster's",
+        e.status == 200 && e.body["held"] == json!(["n1"]) && o.body["held"] == json!(["n1"]) && v.body["held"] == json!(["n2"]),
+        json!([e.body, o.body, v.body]),
+    );
+    let again = held(&editor, "notes", json!(["never", "n2", "n1"]))?;
+    let elsewhere = held(&editor, "chat", json!(["n1"]))?;
+    s.ok("asked again, the same answer; and of another channel, none held there", again.body == e.body && elsewhere.status == 200 && elsewhere.body["held"] == json!([]), json!([again.body, elsewhere.body]));
+    let most: Vec<String> = (0..limits::HELD_IDS_MAX).map(|i| format!("x{i}")).collect();
+    let (at, past) = (held(&editor, "notes", json!(most))?, held(&editor, "notes", json!([most.clone(), vec!["n1".to_string()]].concat()))?);
+    s.ok(
+        "`HELD_IDS_MAX` ids an ask are answered; one more is 413, answering nothing",
+        at.status == 200 && at.body["held"] == json!([]) && past.status == 413 && past.code() == Some(ErrorCode::TooLarge) && past.body.get("held").is_none(),
+        json!([at.status, past.body]),
+    );
+    let (bad, stranger_asks) = (held(&editor, "notes", json!(["n 1"]))?, held(&stranger, "notes", json!(["n1"]))?);
+    s.ok(
+        "an id no post could have is 400, and a stranger to a channel it can't read is refused",
+        bad.status == 400 && bad.code() == Some(ErrorCode::InvalidRequest) && stranger_asks.status == 403,
+        json!([bad.body, stranger_asks.body]),
+    );
+
     // the size: a string of n characters is n + 2 bytes of JSON
     let edge = limits::RECORD_BODY_MAX_BYTES - 2;
     let r = post(api, &editor, &name, "chat", "edge", json!("x".repeat(edge)))?;
@@ -150,6 +177,18 @@ pub fn posts(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         "a byte over it is 413, and appends nothing",
         r.status == 413 && r.code() == Some(ErrorCode::TooLarge) && records(api, &owner, &name, "chat").len() == 1,
+        &r,
+    );
+    // serde_json's own key (fragment_proto::RESERVED_KEY) in a body, as the
+    // least key of an object, so first once sorted: sent as text, after
+    // another key, as any client may (a `Value` sent here would be written
+    // with it first, which the cell's parser refuses on its own)
+    let text = format!(r#"{{"id":"reserved","body":{{"text":"hi","x":{{"b":1,"{RESERVED_KEY}":2}}}}}}"#);
+    let call = Call { method: "POST", url: format!("{}/api/f/{name}/channels/chat", api.base), body: Some(text.into_bytes()), content_type: Some("application/json"), keys: Some(&editor), ..Call::default() };
+    let r = api.call(call)?;
+    s.ok(
+        "a body naming serde_json's own key is 400, and appends nothing",
+        r.status == 400 && r.code() == Some(ErrorCode::InvalidRequest) && records(api, &owner, &name, "chat").len() == 1,
         &r,
     );
 
@@ -778,13 +817,17 @@ fn newest(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
 
     // live deleted (no code: no channel keeps anything), then deployed again
     // as it was: keeping starts from its next record (Codex on this read)
-    if !s.hosted() {
+    let deleted_live = "with live deleted and deployed again, what was kept before is gone: keeping starts from the next record";
+    if !s.hosted() && !s.store_levers() {
+        // the contract deletes no branch: only the fake's lever does
+        s.skip_lever(deleted_live, "a branch deleted");
+    } else if !s.hosted() {
         s.undeploy(&c);
         let gone = s.eventually(Duration::from_secs(30), || read(&viewer, "wall").is_ok_and(|r| r.status == 404));
         s.deploy(&c);
         let back = s.eventually(Duration::from_secs(30), || read(&viewer, "wall").is_ok_and(|r| r.status == 200));
         let r = read(&viewer, "wall")?;
-        s.ok("with live deleted and deployed again, what was kept before is gone: keeping starts from the next record", gone && back && said(&r).is_empty(), &r);
+        s.ok(deleted_live, gone && back && said(&r).is_empty(), &r);
     }
     Ok(())
 }

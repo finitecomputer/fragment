@@ -211,7 +211,8 @@ pub fn shell_platform(s: &mut Suite, api: &Api) -> Result<()> {
             && row(crate::SWAP_ROUTER)["state"] == "not_set"
             && row(crate::SWAP_ROUTER)["signIn"]["manage"].is_string()
             && row(crate::SWAP_ROUTER)["models"].as_array().is_some_and(|m| !m.is_empty())
-            && rows.len() == crate::SWAP_KEYS.len() + 7,
+            && row(crate::SLACK_SHAPED)["kind"] == "connection"
+            && rows.len() == crate::SWAP_KEYS.len() + 8,
         &r,
     );
     let r = shell(api, &session, "POST", "/api/connections/perplexity/authorize", Some(&json!({})), &[])?;
@@ -1399,8 +1400,8 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let settings = shell(api, &session, "GET", &format!("/api/f/{}/file?path=agent.json", own_named(api, &session, &first_label)?), None, &[])?;
     s.ok(
-        "the shell's first agent names the cheap tier (DeepSeek V4.1 Flash), and no colour: its colour is its identity's",
-        settings.status == 200 && settings.body["tier"] == "cheap" && settings.body.get("color").is_none(),
+        "the shell's first agent names no route, so it runs the deployment's default (FIN-1185: no code names one), and no colour: its colour is its identity's",
+        settings.status == 200 && settings.body.get("tier").is_none() && settings.body.get("color").is_none(),
         &settings,
     );
     // ready is ready: its computer awake, and the agent following its chat
@@ -1492,15 +1493,17 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let desktop = b.until(&page, "document.getElementById('layout').classList.contains('right-open') && document.getElementById('viewer').getBoundingClientRect().width > 0 && !!document.querySelector('#apps #add-app')", wait);
     // its windows (the agents' screens) closed: the desktop itself
     b.eval(&page, "([...document.querySelectorAll('#stack .pane button[aria-label=Close]')].forEach((b) => b.click()), true)")?;
-    let bare = b.until(&page, "document.getElementById('viewer').classList.contains('is-empty') && document.getElementById('desktop-empty').getBoundingClientRect().height > 0", wait);
-    let empty = b.eval(&page, "({ title: document.querySelector('#desktop-empty .desktop-empty-title')?.textContent ?? null, asks: [...document.querySelectorAll('#desktop-empty .desktop-suggestion')].map((b) => b.textContent), die: document.querySelector('#desktop-empty .prompt-dice')?.getAttribute('aria-label') ?? null, apps: document.querySelectorAll('#apps [data-key^=\"app:\"]').length })")?;
+    // no app yet: the dock alone, Add an app over its search, and no words
+    // of its own (the person finds asking for one in Add)
+    let bare = b.until(&page, "document.getElementById('viewer').classList.contains('is-empty') && !!document.querySelector('#desktop-dock .dock-list')?.checkVisibility()", wait);
+    let empty = b.eval(&page, "({ rows: [...document.querySelectorAll('#apps > [data-key]')].filter((r) => r.checkVisibility()).map((r) => r.dataset.key), find: document.getElementById('apps-find').checkVisibility(), words: document.getElementById('viewer').innerText.trim() })")?;
     s.ok(
-        "at a desktop's width the desktop shows beside the chat: no apps yet, it says where they land and offers three ways to ask their agent for one, the first three of the twelve, with a die for three more, and its dock offers Add",
-        desktop && bare && empty["apps"] == 0 && empty["title"] == "Your apps land here" && strings(&empty["asks"]) == APP_PROMPTS[..3] && empty["die"] == DIE_LABEL,
+        "at a desktop's width the desktop shows beside the chat: no apps yet, it is the dock alone, Add an app over its search, saying nothing more",
+        desktop && bare && empty["rows"] == json!(["prompts"]) && empty["find"] == true && empty["words"] == "Add an app",
         &empty,
     );
     let _ = b.screenshot(&page, &shots.join("desktop-empty.png"));
-    let asked_in = app_prompts_ui(s, api, &mut b, &page, &session, &empty["asks"], &shots)?;
+    let asked_in = app_prompts_ui(s, api, &mut b, &page, &session, &shots)?;
     // an app made elsewhere, as the CLI makes one from a template (the
     // shell offers none): in the dock with no reload, its window on a click
     let home = cli_home(s, api, &session, "desktop-cli-home")?;
@@ -1508,7 +1511,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let groceries = made["name"].as_str().unwrap_or("").to_string();
     let docked = b.until(&page, &format!("!!document.querySelector({})", js(&format!("#apps [data-key=\"app:{groceries}\"]"))), wait);
     b.eval(&page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#apps [data-key=\"app:{groceries}\"]"))))?;
-    let window = b.until(&page, "document.querySelectorAll('#apps [data-key^=\"app:\"]').length === 1 && document.querySelector('.viewer iframe') && document.getElementById('desktop-empty').hidden", wait);
+    let window = b.until(&page, "document.querySelectorAll('#apps [data-key^=\"app:\"]').length === 1 && document.querySelector('.viewer iframe')", wait);
     s.ok("an app the CLI makes from a template (`fragment create --template todo`) lands in the dock with no reload, and opens in a window on the desktop", label_of(&groceries) == "groceries" && docked && window, &made);
     // its card, once the platform has shot it: read with the shell's session,
     // shown as a blob URL (the shell's CSP allows `img-src blob:`), larger
@@ -1530,6 +1533,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = b.screenshot(&page, &shots.join("desktop-app-card.png"));
     b.eval(&page, &format!("({icon}?.dispatchEvent(new PointerEvent('pointerleave')), true)"))?;
     let _ = b.screenshot(&page, &shots.join("desktop-app.png"));
+    dock_find_ui(s, api, &mut b, &page, &session, &groceries, &shots)?;
     icon_ui(s, &mut b, &page, &groceries, &shots)?;
     light_dismiss_ui(s, &mut b, &page)?;
     deploying_uploads_ui(s, &mut b, &page, &groceries, &shots)?;
@@ -1642,7 +1646,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && shown["line"] == true
             && shown["folded"] == true
             && shown["install"].as_str().is_some_and(|i| {
-                i.contains("releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz") && i.contains(&format!("fragment login --host {}", api.base))
+                i.contains(&format!("curl -fsSL {}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin", api.base)) && i.contains(&format!("fragment login --host {}", api.base))
             }),
         &shown,
     );
@@ -1702,12 +1706,14 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     add_skills_ui(s, api, &mut b, &page, &session)?;
     skills_ui(s, api, &mut b, &page, &session)?;
     connections_ui(s, api, &mut b, &page, &session, &email, &chat)?;
+    secrets_ui(s, api, &mut b, &page, &session)?;
     settings_race_ui(s, api, &mut b, &page, &session)?;
     settings_read_again_ui(s, &mut b, &page)?;
     notice_ui(s, &mut b, &page, &chat, &shots)?;
+    vault_dock_ui(s, api, &mut b, &page, &session, &chat, &shots)?;
     reasoning_ui(s, api, &mut b, &page, &session, &shots)?;
     home_ui(s, api, &mut b, &page, &me, &shots)?;
-    one_route_ui(s, api, &mut b, &session)?;
+    one_route_ui(s, api, &mut b, &session, &shots)?;
     models_ui(s, api, &mut b, &page, &session, &chat, &shots)?;
     left_and_back_ui(s, api, &mut b, &page, &session, &chat)?;
     computer_ui(s, api, &mut b, &page, &session, &chat, &shots)?;
@@ -1812,6 +1818,8 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     faces_ui(s, api, &mut b, &page, &me, &chat, &shots)?;
     // and a third agent, which none of the checks above counts
     add_agent_ui(s, api, &mut b, &page, &session, &shots)?;
+    screens_row_ui(s, &mut b, &page, &shots)?;
+    diagnose_ui(s, api, &mut b, &page, &session, &shots)?;
     remove_agent_ui(s, api, &mut b, &page, &session, &shots)?;
     b.close(page)?;
     first_chat_release_ui(s, api, &mut b)?;
@@ -2445,7 +2453,7 @@ fn older_release_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str) ->
     let page = b.open_with_script(
         &format!("{}/", api.base),
         r#"{ const fetch = window.fetch.bind(window);
-             window.fetch = (url, options) => String(url).endsWith('/api/notices')
+             window.fetch = (url, options) => String(url).includes('/api/notices')
                ? Promise.resolve(new Response(JSON.stringify({ error: 'not_found', message: 'no route GET /api/notices' }), { status: 404, headers: { 'content-type': 'application/json' } }))
                : fetch(url, options); }"#,
     )?;
@@ -2760,15 +2768,16 @@ fn faces_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person,
     b.eval(page, &format!("(document.querySelector({screen_pane})?.closest('.pane')?.querySelector('button[aria-label=Close]')?.click(), true)"))?;
     b.until(page, &format!("!document.querySelector({screen_pane})"), wait);
     // its page (its chat's ⋯, Its profile): its new name, and no old one
-    // anywhere on it (its job says the new one); the model it runs, its
-    // tier's (agent.json's `cheap`), by its id as their computer's view
-    // names it
+    // anywhere on it (its job says the new one); the model it runs, the
+    // default route's (its agent.json names none), by its id as their
+    // computer's view lists it
     b.click(page, "#chat-options")?;
     let profile = menu_item(b, page, "Its profile")?;
     let mut seen = Value::Null;
     // its own origin's frame (a screen's names it in its address too)
     let its_page = api.site_origin(&agent);
-    let cheap = r.body["computers"][0]["models"]["cheap"].as_str().unwrap_or("").to_string();
+    let models = &r.body["computers"][0]["models"];
+    let cheap = models["choices"].as_array().into_iter().flatten().find(|c| c["name"] == models["default"]).and_then(|c| c["id"].as_str()).unwrap_or("").to_string();
     let named = profile
         && s.eventually(wait, || {
             seen = b.eval_in_frame(page, &its_page, "({ name: document.getElementById('name')?.textContent ?? null, title: document.title, model: document.getElementById('tier')?.textContent ?? null, soul: document.getElementById('soul')?.textContent ?? '', text: document.body.innerText })").unwrap_or(Value::Null);
@@ -2779,7 +2788,7 @@ fn faces_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person,
     let said_frank = soul.split(|c: char| !c.is_alphanumeric()).any(|w| w == "Frank");
     let _ = b.screenshot(page, &shots.join("agent-page-renamed.png"));
     s.ok(
-        "its page shows its new name, and none of the names it had (its job, which named it, says the new one), and the model it runs by its id (its tier's, as their computer's view names it), never a tier's name",
+        "its page shows its new name, and none of the names it had (its job, which named it, says the new one), and the model it runs by its id (the default route's, as their computer's view lists it), never a route's name",
         named && seen["title"] == "Frankie" && !text.contains(me.first_title) && soul.trim() == job_of("Frankie").trim() && !said_frank && !cheap.is_empty() && cheap != "cheap" && !text.contains("cheap model"),
         json!({ "was": me.first_title, "seen": seen, "cheap": cheap }),
     );
@@ -3773,6 +3782,34 @@ fn storage_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &
         made && posted.iter().all(|st| *st == 200) && read && sized.status == 200 && desk && phone && fits["right"] == true && fits["wide"] == true && room_said,
         json!({ "said": said, "posted": posted, "sizes": sizes, "fits": fits, "room": room, "left": left }),
     );
+    // what it keeps in the bucket (its daily count, FIN-783): its Storage's
+    // line, as its owner sees it, at 1280 and 390 px, light and dark; then
+    // less again. No notice, however much (Paul, 2026-12-02)
+    let kept_set = super::computers::lever_with(api, &id, json!({ "op": "stored-disk", "data": 45_200_000_000u64 }))?;
+    let kept_text = view()["kept"]["text"].as_str().unwrap_or("").to_string();
+    let kept_line = format!("{block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_text}")));
+    let mut kept_shown = vec![];
+    for (w, h, mobile) in [(1280, 900, false), (390, 844, true)] {
+        b.viewport(page, w, h, mobile)?;
+        b.reload(page)?;
+        kept_shown.push(b.until(page, &kept_line, wait));
+        for scheme in ["dark", "light"] {
+            b.color_scheme(page, scheme)?;
+            b.eval(page, &format!("({block}?.querySelector('.storage-kept')?.scrollIntoView({{ block: 'center' }}), true)"))?;
+            let _ = b.screenshot(page, &shots.join(format!("computer-storage-kept-{w}-{scheme}.png")));
+        }
+    }
+    let kept_reset = super::computers::lever_with(api, &id, json!({ "op": "stored-disk", "data": 0 }))?;
+    // keeping less: its line as its view says it now ("nothing yet" when
+    // nothing is kept)
+    let kept_after = view()["kept"]["text"].as_str().unwrap_or("").to_string();
+    b.reload(page)?;
+    let quiet = b.until(page, &format!("{block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_after}"))), wait);
+    s.ok(
+        "Storage says what its computer keeps in the bucket and a month of it, on a desktop and a phone, light and dark; keeping less, it says so",
+        kept_set.status == 200 && kept_text.ends_with(" a month") && kept_shown.iter().all(|k| *k) && kept_reset.status == 200 && quiet,
+        json!({ "kept": kept_text, "shown": kept_shown, "reset": kept_reset.status, "after": kept_after, "quiet": quiet }),
+    );
     // no room left (free below a restore's floor): Full, in red; room again after
     let full = super::computers::lever_with(api, &id, json!({ "op": "disk", "total": 20_000_002_048u64, "free": 200_000_000u64 }))?;
     b.reload(page)?;
@@ -4609,6 +4646,103 @@ fn stale_read_after_a_press_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: 
 }
 
 /// The Connections page in settings (decisions 22, 37 and 44): every
+/// Settings → Secrets: add a Vault secret via masked input, edit its hosts
+/// without changing its value, replace its value, and remove it via two-step
+/// confirmation — never exposing any secret value in the page or API.
+fn secrets_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let ready = b.until(page, "!!document.querySelector('#settings-secrets [data-action=add-secret]')", wait);
+    // Add a new secret through the modal form
+    b.click(page, "#settings-secrets [data-action=add-secret]")?;
+    let opened = b.until(page, "!!document.querySelector('#settings-secrets dialog[data-add-secret][open]')", wait);
+    b.eval(
+        page,
+        r#"(() => {
+            const d = document.querySelector('#settings-secrets dialog[data-add-secret][open]');
+            d.querySelector('[data-field=name]').value = 'e2e-ui-secret';
+            d.querySelector('[data-field=value]').value = 'tok_ui_secret_111';
+            d.querySelector('[data-field=hosts]').value = 'api.ui.test';
+            d.querySelector('form').requestSubmit();
+            return true;
+        })()"#,
+    )?;
+    let card_shown = b.until(page, "!!document.querySelector('#settings-secrets [data-secret=\"e2e-ui-secret\"]')", wait);
+    let leaked_add = b.eval(page, "document.getElementById('settings-secrets').innerText.includes('tok_ui_secret_111')")?;
+    let after_add = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let added = after_add.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == "e2e-ui-secret").cloned()).unwrap_or_default();
+    let set_at_1 = added["setAt"].as_i64();
+    s.ok(
+        "Settings → Secrets adds a Vault secret via masked input and shows its card without ever showing its value",
+        ready && opened && card_shown && leaked_add == false && added["hosts"] == json!(["api.ui.test"]) && !after_add.text.contains("tok_ui_secret_111"),
+        json!({ "ready": ready, "opened": opened, "card": card_shown, "leaked": leaked_add, "added": added }),
+    );
+
+    // Open its detail sheet, widen hosts (keeping sealed value), and replace its value
+    sheet_of(b, page, "#settings-secrets [data-secret=\"e2e-ui-secret\"]")?;
+    b.eval(
+        page,
+        r#"(() => {
+            const d = document.querySelector('#settings-secrets dialog[data-secret-sheet="e2e-ui-secret"][open]');
+            d.querySelector('.secret-hosts-form input').value = 'api.ui.test, uploads.ui.test';
+            d.querySelector('.secret-hosts-form').requestSubmit();
+            return true;
+        })()"#,
+    )?;
+    let hosts_updated = b.until(
+        page,
+        "document.querySelector('#settings-secrets [data-secret=\"e2e-ui-secret\"] .provider-sub')?.textContent?.includes('uploads.ui.test') ?? false",
+        wait,
+    );
+    let after_hosts = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let kept = after_hosts.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == "e2e-ui-secret").cloned()).unwrap_or_default();
+
+    // Wait for detail sheet to re-open after reload, then replace value
+    let sheet_back = b.until(page, "!!document.querySelector('#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open]')", wait);
+    b.eval(
+        page,
+        r#"(() => {
+            const d = document.querySelector('#settings-secrets dialog[data-secret-sheet="e2e-ui-secret"][open]');
+            d.querySelector('.secret-replace-form input').value = 'tok_ui_secret_222';
+            d.querySelector('.secret-replace-form').requestSubmit();
+            return true;
+        })()"#,
+    )?;
+    let replaced_ok = b.until(
+        page,
+        "document.querySelector('#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"] .secret-replace-form input')?.value === ''",
+        wait,
+    );
+    let sheet_again = b.until(page, "!!document.querySelector('#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open]')", wait);
+    let after_replace = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let rotated = after_replace.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == "e2e-ui-secret").cloned()).unwrap_or_default();
+    let leaked_rot = b.eval(page, "document.getElementById('settings-secrets').innerText.includes('tok_ui_secret_222')")?;
+    s.ok(
+        "Settings → Secrets edits allowed hosts without changing the value, and replaces a value through a masked input that clears",
+        hosts_updated
+            && kept["hosts"] == json!(["api.ui.test", "uploads.ui.test"])
+            && kept["setAt"].as_i64() == set_at_1
+            && sheet_back
+            && replaced_ok
+            && sheet_again
+            && rotated["setAt"].as_i64().zip(set_at_1).is_some_and(|(a, b)| a >= b)
+            && leaked_rot == false,
+        json!({ "hosts": hosts_updated, "kept": kept, "rotated": rotated, "sheetBack": sheet_back, "sheetAgain": sheet_again }),
+    );
+
+    // Two-step remove
+    b.click(page, "#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open] [data-action=remove-secret]")?;
+    let confirm_shown = b.until(page, "!!document.querySelector('#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open] [data-action=confirm-remove-secret]')", wait);
+    b.click(page, "#settings-secrets dialog[data-secret-sheet=\"e2e-ui-secret\"][open] [data-action=confirm-remove-secret]")?;
+    let removed = b.until(page, "!document.querySelector('#settings-secrets [data-secret=\"e2e-ui-secret\"]')", wait);
+    let after_rm = shell(api, session, "GET", "/api/vault", None, &[])?;
+    s.ok(
+        "Settings → Secrets removes a secret after two-step confirmation",
+        confirm_shown && removed && !after_rm.text.contains("e2e-ui-secret"),
+        json!({ "confirm": confirm_shown, "removed": removed, "vault": after_rm.body }),
+    );
+    Ok(())
+}
+
 /// provider the deployment offers, one row each, with its kind, the
 /// person's state there, which agents may use it (and a press that narrows
 /// one), and this month's calls by agent with an operator key's cost. The
@@ -4649,7 +4783,7 @@ fn connections_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
             .filter(|r| r["principal"] == lead_id.as_str() && r["body"]["text"].as_str().is_some_and(|t| t.starts_with("fetched")))
             .count()
     };
-    let calls = [format!("fetch http://{}/gmail/v1/users/me/profile with ${}", crate::SWAP_CONNECTION_HOST, crate::SWAP_CONNECTION_ENV), "fetch http://api.perplexity.ai/search with $PERPLEXITY_API_KEY".to_string()];
+    let calls = [format!("fetch https://{}/gmail/v1/users/me/profile with ${}", crate::SWAP_CONNECTION_HOST, crate::SWAP_CONNECTION_ENV), "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY".to_string()];
     for (n, text) in calls.iter().enumerate() {
         shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": format!("conn-{n}"), "body": { "text": text } })), &[])?;
         s.eventually(std::time::Duration::from_secs(60), || replies() > n);
@@ -4662,7 +4796,7 @@ fn connections_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     // each row: its provider, kind, state, agents allowed, and uses
     let rows = "[...document.querySelectorAll('#settings-connections [data-provider]')].map((r) => [r.dataset.provider, r.dataset.kind, r.dataset.state, \
                 r.querySelectorAll('[data-agent][aria-pressed=true]').length, [...r.querySelectorAll('[data-use]')].map((u) => [u.dataset.use, Number(u.dataset.calls), Number(u.dataset.micros)])])";
-    let shown = b.until(page, &format!("document.querySelectorAll('#settings-connections [data-provider]').length === {} && !!document.querySelector('{} [data-use]')", crate::SWAP_KEYS.len() + 7, row("perplexity")), wait);
+    let shown = b.until(page, &format!("document.querySelectorAll('#settings-connections [data-provider]').length === {} && !!document.querySelector('{} [data-use]')", crate::SWAP_KEYS.len() + 8, row("perplexity")), wait);
     let got = b.eval(page, rows)?;
     let of = |p: &str| got.as_array().and_then(|l| l.iter().find(|r| r[0] == p)).cloned().unwrap_or(Value::Null);
     let perplexity_charge = 7_500; // $0.005 a call at list, and the margin
@@ -4731,7 +4865,7 @@ fn connections_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     let narrowed = b.until(page, &format!("document.querySelector('{} [data-agent={lead:?}]')?.getAttribute('aria-pressed') === 'false'", row("perplexity")), wait);
     let view = shell(api, session, "GET", &format!("/api/computers/{id}"), None, &[])?;
     let list = view.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == lead.as_str())).map(|a| a["connections"].clone()).unwrap_or(Value::Null);
-    let others: Vec<&str> = std::iter::once(crate::SWAP_CONNECTION).chain(crate::SWAP_KEYS.iter().map(|(k, _, _)| *k).filter(|k| *k != "perplexity")).chain([crate::SWAP_OWN, crate::SWAP_ROUTER, "e2e-oauth", crate::SEVERAL, crate::ORG_CONNECTION, crate::BASIC_CONNECTION]).collect();
+    let others: Vec<&str> = std::iter::once(crate::SWAP_CONNECTION).chain(crate::SWAP_KEYS.iter().map(|(k, _, _)| *k).filter(|k| *k != "perplexity")).chain([crate::SWAP_OWN, crate::SWAP_ROUTER, "e2e-oauth", crate::SEVERAL, crate::ORG_CONNECTION, crate::BASIC_CONNECTION, crate::SLACK_SHAPED]).collect();
     s.ok(
         "pressing an agent takes that provider from it (a narrowing of the rest), and the page says so",
         narrowed && list.as_array().is_some_and(|l| l.len() == others.len() && others.iter().all(|p| l.iter().any(|x| x == p))),
@@ -4841,6 +4975,12 @@ fn access_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let wait = std::time::Duration::from_secs(30);
     let row = format!("#settings-connections [data-provider={provider:?}]");
     let said = b.eval(page, &format!("[document.querySelector('{row} .provider-access')?.textContent ?? null, document.querySelector('{row} [data-action=allow-changes]')?.textContent ?? null, document.querySelector('{row} .provider-access-how')?.textContent ?? null]"))?;
+    // a provider whose app an admin installs first (its row's `install`):
+    // its install page, beside a connect alone, each as [its row, its words
+    // are "Install in <its name>", where it goes, opened apart]
+    const INSTALLS: &str = "[...document.querySelectorAll('#settings-connections [data-action=install]')].map((a) => { const r = a.closest('[data-provider]'); \
+         return [r.dataset.provider, a.textContent === `Install in ${r.querySelector('.provider-name').textContent}`, a.getAttribute('href'), a.target, a.rel]; })";
+    let installs_connected = b.eval(page, INSTALLS)?;
     sheet_of(b, page, &row)?;
     let (came_back, connected) = connected_in_window(s, b, page, &format!("{row} [data-action=allow-changes]"), provider)?;
     b.reload(page)?;
@@ -4862,6 +5002,40 @@ fn access_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         offered && buttons == json!([["read", "Connect read only"], ["write", "Connect read and write"]]),
         &buttons,
     );
+    let installs = b.eval(page, INSTALLS)?;
+    let page_at = format!("{}{}?response_type=install&client_id=mock-connection-client", s.workos.url, fragment_fakes::workos::INSTALL_PATH);
+    s.ok(
+        "a connection whose row names an install page links to it beside its connect, in a window of its own, with the client's id; connected, it shows none, and no other row shows one",
+        installs_connected == json!([]) && installs == json!([[provider, true, page_at, "_blank", "noopener"]]),
+        json!({ "connected": installs_connected, "notConnected": installs }),
+    );
+    // its sheet, the install page beside its connects, at 1280 and 390 px
+    sheet_of(b, page, &row)?;
+    let _ = b.screenshot(page, &s.scratch.join("shell-ui/desktop-connection-install.png"));
+    close_sheets(b, page)?;
+    b.viewport(page, 390, 844, true)?;
+    b.eval(page, &format!("(document.querySelector('{row}').scrollIntoView(), true)"))?;
+    sheet_of(b, page, &row)?;
+    let _ = b.screenshot(page, &s.scratch.join("shell-ui/phone-390-connection-install.png"));
+    close_sheets(b, page)?;
+    b.viewport(page, 1280, 800, false)?;
+    // a read-only-only connection: one Connect button (read), and connected it says Read only with no Allow changes
+    let ro = format!("#settings-connections [data-provider={:?}]", crate::SLACK_SHAPED);
+    let ro_buttons = b.eval(page, &format!("[...document.querySelectorAll('{ro} [data-action=connect]')].map((b) => [b.dataset.access, b.textContent])"))?;
+    sheet_of(b, page, &ro)?;
+    let (ro_back, ro_connected) = connected_in_window(s, b, page, &format!("{ro} [data-action=connect]"), crate::SLACK_SHAPED)?;
+    b.reload(page)?;
+    let ro_done = b.until(page, &format!("document.querySelector('{ro}')?.dataset.state === 'connected'"), wait);
+    let ro_said = b.eval(page, &format!("[document.querySelector('{ro} .provider-access')?.textContent ?? null, document.querySelector('{ro} [data-action=allow-changes]')?.textContent ?? null, document.querySelector('{ro} .provider-access-how')?.textContent ?? null]"))?;
+    s.ok(
+        "a read-only connection offers one Connect button (read), and connected says Read only with no Allow changes",
+        ro_buttons == json!([["read", "Connect"]]) && ro_back && ro_connected && ro_done && ro_said == json!(["Read only", null, null]),
+        json!({ "buttons": ro_buttons, "cameBack": ro_back, "connected": ro_connected, "done": ro_done, "said": ro_said }),
+    );
+    let off = shell(api, session, "DELETE", &format!("/api/connections/{}", crate::SLACK_SHAPED), None, &[])?;
+    anyhow::ensure!(off.status == 200, "disconnect {} after its checks: {off}", crate::SLACK_SHAPED);
+    b.reload(page)?;
+    anyhow::ensure!(b.until(page, &format!("document.querySelector('{ro}')?.dataset.state === 'not_connected'"), wait), "disconnected read-only row");
     Ok(())
 }
 
@@ -4929,10 +5103,87 @@ fn several_accounts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, s
     let choice = b.eval(page, &format!("((p) => [p?.getAttribute('aria-label') ?? null, p?.value ?? null, [...(p?.options ?? [])].map((o) => o.value)])(document.querySelector('{pick}'))"))?;
     s.ok(
         "Add another goes through the provider's page and adds an account; with two, each agent allowed is asked which it uses, Default (the oldest connected) chosen and first, then each account",
-        came_back && connected && two && held.len() == 2 && choice[0].as_str().is_some_and(|l| l.ends_with("'s E2e Several account")) && choice[1] == "" && choice[2] == json!(["", ids[0], ids[1]]),
+        came_back && connected && two && held.len() == 2 && choice[0].as_str().is_some_and(|l| l.ends_with("'s default E2e Several account")) && choice[1] == "" && choice[2] == json!(["", ids[0], ids[1]]),
         json!({ "choice": choice, "held": ids }),
     );
     anyhow::ensure!(ids.len() == 2, "{several} holds two accounts for the checks after: {ids:?}");
+    // FIN-184 UI checks: nicknames, Make default, per-agent account toggle chips
+    // (and allowlist-bounded default dropdown), plus 1280/390 light/dark shots.
+    sheet_of(b, page, &row)?;
+    let set_nick = |b: &mut Browser, page: &Page, id: &str, value: &str| -> Result<bool> {
+        let item = format!("{row} [data-account-id={id:?}]");
+        b.click(page, &format!("{item} [data-action=nickname]"))?;
+        anyhow::ensure!(b.until(page, &format!("!document.querySelector('{item} .provider-nickname-form')?.hidden"), wait), "nickname form opened for {id}");
+        b.eval(
+            page,
+            &format!(
+                "(() => {{ const f = document.querySelector('{item} .provider-nickname-form'); const i = f.querySelector('input'); i.value = {value:?}; f.requestSubmit(); return true; }})()"
+            ),
+        )?;
+        Ok(b.until(page, &format!("document.querySelector('{item} .provider-account-nickname')?.textContent === {value:?}"), wait))
+    };
+    let nick_0 = set_nick(b, page, &ids[0], "Work")?;
+    let nick_1 = set_nick(b, page, &ids[1], "Personal")?;
+    b.click(page, &format!("{row} [data-account-id={:?}] [data-action=set-default]", ids[1]))?;
+    let made_default = b.until(
+        page,
+        &format!("!!document.querySelector('{row} [data-account-id={:?}] [data-default=true]') && !!document.querySelector('{row} [data-account-id={:?}] [data-action=set-default]')", ids[1], ids[0]),
+        wait,
+    );
+    s.ok(
+        "an owner can nickname accounts and pick a default in Settings, and both persist across reload",
+        nick_0 && nick_1 && made_default,
+        json!({ "nick0": nick_0, "nick1": nick_1, "madeDefault": made_default }),
+    );
+    // Capture real 1280px and 390px light/dark screenshots of the multi-account sheet
+    let shots = s.scratch.join("shell-ui");
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(page, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let _ = b.screenshot(page, &shots.join(format!("multi-accounts-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    // Per-agent account toggle chips: narrow to Work only, verify accountSets & hidden single-account dropdown, then restore
+    let agent_sets = || -> Value {
+        shell(api, session, "GET", &format!("/api/computers/{computer}"), None, &[])
+            .ok()
+            .and_then(|v| v.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == lead)).map(|a| a["accountSets"][several].clone()))
+            .unwrap_or(Value::Null)
+    };
+    let chip_1 = format!("{row} button.provider-account-chip[data-agent={lead:?}][data-account-id={:?}]", ids[1]);
+    b.click(page, &chip_1)?;
+    let narrowed_ui = b.until(
+        page,
+        &format!("document.querySelector('{chip_1}')?.getAttribute('aria-pressed') === 'false'"),
+        wait,
+    );
+    let pick_hidden = b.eval(page, &format!("!document.querySelector('{pick}')"))?;
+    let last_chip_disabled = b.eval(page, &format!("!!document.querySelector('{row} button.provider-account-chip[data-agent={lead:?}][data-account-id={:?}]')?.disabled", ids[0]))?;
+    let narrowed_stored = s.eventually(wait, || agent_sets() == json!([ids[0]]));
+    let _ = b.screenshot(page, &shots.join("multi-accounts-narrowed-1280-light.png"));
+    b.click(page, &chip_1)?;
+    let restored_ui = b.until(
+        page,
+        &format!("document.querySelector('{chip_1}')?.getAttribute('aria-pressed') === 'true' && !!document.querySelector('{pick}')"),
+        wait,
+    );
+    let restored_stored = s.eventually(wait, || agent_sets().is_null());
+    s.ok(
+        "per-agent account chips narrow an agent's allowed accounts (hiding the redundant default dropdown and locking the last active chip) and clear back to all accounts when re-enabled",
+        narrowed_ui && narrowed_stored && pick_hidden == json!(true) && last_chip_disabled == json!(true) && restored_ui && restored_stored,
+        json!({ "narrowedUi": narrowed_ui, "pickHidden": pick_hidden, "lastChipDisabled": last_chip_disabled, "restoredUi": restored_ui, "sets": agent_sets() }),
+    );
+    // Reset nicknames and owner default back to ids[0] for the legacy pick checks below
+    let r0 = shell(api, session, "PUT", &format!("/api/connections/{several}/accounts/{}", ids[0]), Some(&json!({ "nickname": null, "default": true })), &[])?;
+    let r1 = shell(api, session, "PUT", &format!("/api/connections/{several}/accounts/{}", ids[1]), Some(&json!({ "nickname": null })), &[])?;
+    anyhow::ensure!(r0.status == 200 && r1.status == 200, "reset multi-account prefs: {r0}; {r1}");
+    b.reload(page)?;
+    anyhow::ensure!(b.until(page, &format!("!!document.querySelector('{pick}')"), wait), "reloaded after resetting multi-account prefs");
     b.eval(page, &format!("((p) => (p.value = {:?}, p.dispatchEvent(new Event('change')), true))(document.querySelector('{pick}'))", ids[1]))?;
     let agent_uses = || -> Value {
         shell(api, session, "GET", &format!("/api/computers/{computer}"), None, &[])
@@ -5140,6 +5391,241 @@ fn notice_ui(s: &mut Suite, b: &mut Browser, page: &Page, chat: &str, shots: &st
     notice_late_ui(s, b, page, chat)
 }
 
+/// A Vault ask from the agent of the chat open (FIN-1056), as its owner
+/// sees it: its card docked over the chat, just above where they type,
+/// never in the band, the chat keeping room for it (`dock-at`, `dock`:
+/// frame-messages.js), in dark, light and a phone's width; Save to Vault
+/// from it says "<name> saved to your Vault" a moment, then the card goes and
+/// the chat's room closes. Then one asked while settings are open: in the
+/// band there, docked once its chat is opened, folded away on Decline.
+/// Starts and ends on settings, nothing asked.
+fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, chat: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let name = "e2e-dock-github";
+    open_row(b, page, chat, wait)?;
+    let posted = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-ask", "body": { "text": format!("vault-ask-nowait {name} api.github.com Read your repos") } })), &[])?;
+    let card = format!("document.querySelector('#ask-dock:not([hidden]) .ask-card')?.innerText.includes({})", js(name));
+    let rose = b.until(page, &card, std::time::Duration::from_secs(120));
+    // where it is: over the chat's frame, its bottom just above the composer,
+    // the room under it as tall as it and its gap
+    let placed = |b: &mut Browser| -> Result<Value> {
+        let shell_side = b.eval(
+            page,
+            "(() => { const d = document.getElementById('ask-dock').getBoundingClientRect(); const f = [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.getBoundingClientRect(); \
+             return { card: { left: d.left, right: d.right, top: d.top, bottom: d.bottom, height: d.height }, frame: f && { left: f.left, right: f.right, top: f.top }, \
+             inBand: !!document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask]') }; })()",
+        )?;
+        let chat_side = b.eval_in_frame(page, chat, "(() => ({ say: document.getElementById('say').getBoundingClientRect().top, room: document.getElementById('dock').getBoundingClientRect().height }))()")?;
+        Ok(json!({ "shell": shell_side, "chat": chat_side }))
+    };
+    let fits = |v: &Value| {
+        let n = |p: &str| v.pointer(p).and_then(Value::as_f64).unwrap_or(f64::NAN);
+        let composer = n("/shell/frame/top") + n("/chat/say");
+        let gap = composer - n("/shell/card/bottom");
+        v.pointer("/shell/inBand") == Some(&Value::Bool(false))
+            && (0.0..=24.0).contains(&gap)
+            && n("/shell/card/left") >= n("/shell/frame/left") - 1.0
+            && n("/shell/card/right") <= n("/shell/frame/right") + 1.0
+            && n("/shell/card/top") >= n("/shell/frame/top")
+            && (n("/chat/room") - n("/shell/card/height")).abs() <= 16.0
+    };
+    // the room's transition runs 240 ms: a moment for it to settle
+    let mut seen = Value::Null;
+    let docked = rose && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); seen = v; ok }).unwrap_or(false));
+    // each theme drawn once its colours' transitions are done
+    let settled = "new Promise((r) => setTimeout(() => r(true), 400))";
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-light.png"));
+    s.ok(
+        "an ask from the open chat's agent docks its card over that chat, just above where they type, never in the band, and the chat keeps room for it",
+        posted.status == 200 && docked,
+        &seen,
+    );
+    b.viewport(page, 390, 844, true)?;
+    let mut phone = Value::Null;
+    let narrow = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); phone = v; ok }).unwrap_or(false));
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-390.png"));
+    s.ok("on a phone (390 px) too, above the composer and inside the chat", narrow, &phone);
+    b.viewport(page, 1280, 800, false)?;
+    // let the desktop layout and the chat's fresh `dock-at` settle after the
+    // phone viewport before clicking Save
+    let _ = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| fits(&v)).unwrap_or(false));
+    // Save from it: said a moment, then gone, the chat's room closed
+    // what the dock showed, each change, and anything the page threw: a
+    // failure says what happened between the press and the card going
+    b.eval(page, "(() => { const box = document.getElementById('ask-dock'); const seen = window.__dock = []; const t0 = performance.now(); \
+                  const note = (what) => seen.push([Math.round(performance.now() - t0), what, box.hidden, box.innerText.slice(0, 50)]); \
+                  new MutationObserver(() => note('dom')).observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class'] }); \
+                  addEventListener('error', (e) => note(`error ${e.message}`)); addEventListener('unhandledrejection', (e) => note(`rejected ${e.reason}`)); return true; })()")?;
+    let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_dock'; i.dispatchEvent(new Event('input', { bubbles: true })); return i.type === 'password'; })()")?;
+    b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Save to Vault')?.click(), true)")?;
+    let said = b.until(page, &format!("document.querySelector('#ask-dock:not([hidden]) .ask-done')?.innerText.includes({})", js(&format!("{name} saved to your Vault"))), wait);
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-saved.png"));
+    let gone = b.until(page, "document.getElementById('ask-dock').hidden", wait);
+    let closed = s.eventually(std::time::Duration::from_secs(5), || b.eval_in_frame(page, chat, "document.getElementById('dock').getBoundingClientRect().height").ok().and_then(|v| v.as_f64()) == Some(0.0));
+    let vault = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let kept = vault.text.contains(name);
+    s.ok(
+        "its field masked, Save to Vault from it says it was saved, by name, a moment, then the card goes and the chat's room closes; the secret is in their Vault",
+        typed == true && said && gone && closed && kept,
+        json!({ "typed": typed, "said": said, "gone": gone, "closed": closed, "vault": vault.body, "dock": b.eval(page, "window.__dock").unwrap_or(Value::Null) }),
+    );
+    // FIN-1144: asked to replace the secret its person keeps (the agent's
+    // call was refused), its card docks leading with the masked field and
+    // Replace; Replace swaps the value and keeps the rest, said a moment
+    let secret = |v: &crate::api::Reply| v.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == name).cloned()).unwrap_or(Value::Null);
+    let was = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-replace", "body": { "text": format!("vault-ask-nowait --replace {name} api.github.com The API refused the token you gave") } })), &[])?;
+    let led = format!(
+        "(() => {{ const c = document.querySelector('#ask-dock:not([hidden]) .ask-card'); return !!c && c.innerText.includes({}) && !!c.querySelector('.ask-field input[type=password]') && [...c.querySelectorAll('.ask-actions button')].map((b) => b.textContent).join() === 'Replace,Decline'; }})()",
+        js(&format!("asks you to replace {name}"))
+    );
+    let rose = b.until(page, &led, std::time::Duration::from_secs(120));
+    let mut seen = Value::Null;
+    let docked = rose && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); seen = v; ok }).unwrap_or(false));
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-light.png"));
+    b.viewport(page, 390, 844, true)?;
+    let mut phone = Value::Null;
+    let narrow = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); phone = v; ok }).unwrap_or(false));
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-390-light.png"));
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-390-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    // docked again at the desktop's width before it is answered there
+    let mut back = Value::Null;
+    let wide = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); back = v; ok }).unwrap_or(false));
+    b.eval(page, settled)?;
+    s.ok(
+        "asked to replace a secret its person keeps (`fragment vault ask --replace`), the agent's card docks over its chat leading with the masked field and Replace, beside Decline, on a desktop and a phone (390 px)",
+        asked.status == 200 && docked && narrow && wide,
+        json!({ "desktop": seen, "phone": phone, "back": back }),
+    );
+    // a paste with an invisible character (FIN-1144's value rule): refused
+    // under its field, in the Vault's words, what and after which, never
+    // the value; nothing replaced, the card still there
+    b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e\\u200b'; [...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Replace')?.click(); return true; })()")?;
+    let refused_line = "document.querySelector('#ask-dock:not([hidden]) .ask-failed')?.innerText ?? ''";
+    let refused = b.until(page, &format!("({refused_line}).includes('an invisible character after the 14th character')"), wait);
+    let refused_said = b.eval(page, refused_line)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-refused-light.png"));
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-refused-dark.png"));
+    b.color_scheme(page, "light")?;
+    let untouched = secret(&shell(api, session, "GET", "/api/vault", None, &[])?)["revision"] == was["revision"];
+    s.ok(
+        "a paste with an invisible character is refused under the card's field in the Vault's words, what and after which character, never the value; nothing is replaced and the card stays",
+        refused && untouched && !refused_said.as_str().unwrap_or_default().contains("github_pat") && b.eval(page, &led)? == true,
+        json!({ "said": refused_said, "untouched": untouched }),
+    );
+    // Enter in its field is Replace, its main answer; what the dock showed
+    // from here on (the Save's watcher above) said if it fails
+    b.eval(page, "(window.__dock && (window.__dock.length = 0), true)")?;
+    let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_replaced'; i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return true; })()")?;
+    let said = b.until(page, &format!("document.querySelector('#ask-dock:not([hidden]) .ask-done')?.innerText.includes({})", js(&format!("{name} replaced in your Vault"))), wait);
+    let _ = b.screenshot(page, &shots.join("vault-replace-docked-replaced.png"));
+    let gone = b.until(page, "document.getElementById('ask-dock').hidden", wait);
+    let now = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    let kept_rest = ["hosts", "place", "agents"].iter().all(|f| now[*f] == was[*f]);
+    let swapped = now["revision"] != was["revision"] && now["setAt"].as_i64() > was["setAt"].as_i64();
+    s.ok(
+        "Replace from it (Enter in its field) says it was replaced, by name, a moment, then the card goes; the secret has a new value (a new revision and setAt) and keeps its hosts, place and agents",
+        typed == true && said && gone && kept_rest && swapped,
+        json!({ "said": said, "gone": gone, "was": was, "now": now, "dock": b.eval(page, "window.__dock").unwrap_or(Value::Null) }),
+    );
+    // in the band too (settings open): the same card, and one the agent
+    // didn't ask to replace offers Replace beside Allow
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    let row = "document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask]')";
+    let answers = |labels: &str| format!("(() => {{ const r = {row}; return !!r && !!r.querySelector('input.notice-field[type=password]') && [...r.querySelectorAll('.notice-actions button')].map((b) => b.textContent).join() === {}; }})()", js(labels));
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-band-replace", "body": { "text": format!("vault-ask-nowait --replace {name} api.github.com The API refused the token you gave") } })), &[])?;
+    let banded = b.until(page, &answers("Replace,Decline"), std::time::Duration::from_secs(120));
+    let mut band_shots = vec![];
+    for (w, h, mobile, scheme) in [(1280, 800, false, "light"), (1280, 800, false, "dark"), (390, 844, true, "light"), (390, 844, true, "dark")] {
+        b.viewport(page, w, h, mobile)?;
+        b.color_scheme(page, scheme)?;
+        b.eval(page, settled)?;
+        b.eval(page, &format!("({row}?.scrollIntoView({{ block: 'center' }}), true)"))?;
+        band_shots.push(b.until(page, &answers("Replace,Decline"), wait));
+        let _ = b.screenshot(page, &shots.join(format!("vault-replace-band-{w}-{scheme}.png")));
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    let was = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    b.eval(page, &format!("(() => {{ const r = {row}; const i = r?.querySelector('input.notice-field'); if (!i) return false; i.value = 'github_pat_e2e_band'; [...r.querySelectorAll('.notice-actions button')].find((x) => x.textContent === 'Replace')?.click(); return true; }})()"))?;
+    let gone = b.until(page, &format!("!{row}"), wait);
+    let now = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    s.ok(
+        "in the band (settings open) the same card leads with the masked field and Replace, at 1280 and 390 px, light and dark; Replace there swaps the value and the card goes",
+        asked.status == 200 && banded && band_shots.iter().all(|x| *x) && gone && now["revision"] != was["revision"] && ["hosts", "place", "agents"].iter().all(|f| now[*f] == was[*f]),
+        json!({ "shots": band_shots, "gone": gone, "was": was, "now": now }),
+    );
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-band-allow", "body": { "text": format!("vault-ask-nowait {name} api.github.com Read your repos again") } })), &[])?;
+    let offered = b.until(page, &answers("Allow,Replace,Decline"), std::time::Duration::from_secs(120));
+    b.eval(page, &format!("({row}?.scrollIntoView({{ block: 'center' }}), true)"))?;
+    let _ = b.screenshot(page, &shots.join("vault-allow-or-replace-band-1280-light.png"));
+    // beside Allow, Enter in the field replaces nothing: Replace is a press of its own
+    let was = secret(&shell(api, session, "GET", "/api/vault", None, &[])?);
+    b.eval(page, &format!("(() => {{ const i = {row}?.querySelector('input.notice-field'); if (!i) return false; i.value = 'github_pat_e2e_enter'; i.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true }})); return true; }})()"))?;
+    b.eval(page, settled)?;
+    let stayed = b.eval(page, &answers("Allow,Replace,Decline"))? == true && secret(&shell(api, session, "GET", "/api/vault", None, &[])?)["revision"] == was["revision"];
+    b.eval(page, &format!("([...({row}?.querySelectorAll('.notice-actions button') ?? [])].find((x) => x.textContent === 'Decline')?.click(), true)"))?;
+    let declined = b.until(page, &format!("!{row}"), wait);
+    s.ok(
+        "asked by a name its person keeps with no --replace, the card offers the field and Replace beside Allow, so they can fix it even when the agent didn't ask; Enter in the field there replaces nothing; Decline takes it away",
+        asked.status == 200 && offered && stayed && declined,
+        json!({ "offered": offered, "stayed": stayed, "declined": declined }),
+    );
+    open_row(b, page, chat, wait)?;
+    shell(api, session, "DELETE", &format!("/api/vault/{name}"), None, &[])?;
+    // asked while settings are open: in the band there, with a way to its
+    // agent's chat, docked once that's taken, and a Decline folds it away
+    let later = "e2e-dock-later";
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-later", "body": { "text": format!("vault-ask-nowait {later} api.github.com Read your issues") } })), &[])?;
+    let banded = b.until(
+        page,
+        &format!("[...document.querySelectorAll('#computer-notices .computer-notice[data-kind=vault_ask]')].some((n) => n.innerText.includes({})) && document.getElementById('ask-dock').hidden", js(later)),
+        std::time::Duration::from_secs(120),
+    );
+    let way = "document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask] .notice-open-chat')";
+    let offered = b.eval(page, &format!("{way}?.innerText ?? null"))?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-band-settings.png"));
+    b.eval(page, &format!("({way}?.click(), true)"))?;
+    let landed = b.until(page, &format!("[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {} && !document.getElementById('frames').hidden", js(chat)), wait);
+    let landed_on = b.eval(page, "[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment ?? null")?;
+    let docked_card = format!("document.querySelector('#ask-dock:not([hidden]) .ask-card')?.innerText.includes({})", js(later));
+    let mut there = Value::Null;
+    let moved = b.until(page, &docked_card, wait) && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); there = v; ok }).unwrap_or(false));
+    let says = offered.as_str().is_some_and(|t| t.starts_with("Open ") && t.contains("chat"));
+    s.ok(
+        "one asked while settings were open waits in the band there, its Open chat takes the person to the agent's chat, and it docks above the composer there",
+        asked.status == 200 && banded && says && landed && moved,
+        json!({ "banded": banded, "offered": offered, "landed": landed, "landed_on": landed_on, "asked_in": chat, "docked": there }),
+    );
+    b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Decline')?.click(), true)")?;
+    let folded = b.until(page, "document.getElementById('ask-dock').hidden", wait)
+        && s.eventually(std::time::Duration::from_secs(5), || b.eval_in_frame(page, chat, "document.getElementById('dock').getBoundingClientRect().height").ok().and_then(|v| v.as_f64()) == Some(0.0));
+    let vault = shell(api, session, "GET", "/api/vault", None, &[])?;
+    s.ok("Decline from it folds the card away and closes the chat's room; nothing kept", folded && !vault.text.contains(later), json!({ "folded": folded, "vault": vault.body }));
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    Ok(())
+}
+
 /// Where a held call waits: before it is sent (the platform has not had
 /// it), or with the platform's answer in (it has done it).
 #[derive(Clone, Copy, PartialEq)]
@@ -5283,14 +5769,14 @@ fn notice_late_ui(s: &mut Suite, b: &mut Browser, page: &Page, chat: &str) -> Re
     Ok(())
 }
 
-/// The shell at Settings, its computers' view with the tiers' labels named
-/// in `drop` taken away from its first document: a deployment that labels
-/// fewer routes than the node's two.
+/// The shell at Settings, its computers' view with the labels of the routes
+/// named in `drop` taken away from its first document: a deployment that
+/// labels fewer routes than the node's three.
 fn open_with_fewer_labels(b: &mut Browser, api: &Api, drop: &[&str]) -> Result<Page> {
     let script = format!(
         "(() => {{ if (window !== window.top) return true; const real = window.fetch.bind(window); const drop = {}; \
          window.fetch = async (url, o) => {{ const r = await real(url, o); if (url !== '/api/computers' || o?.method !== 'GET' || !r.ok) return r; \
-           const v = await r.clone().json(); for (const c of v.computers ?? []) for (const t of drop) if (c.models?.routes?.[t]) delete c.models.routes[t].label; \
+           const v = await r.clone().json(); for (const c of v.computers ?? []) for (const r of c.models?.choices ?? []) if (drop.includes(r.name)) delete r.label; \
            return new Response(JSON.stringify(v), {{ status: r.status, headers: {{ 'content-type': 'application/json' }} }}); }}; return true; }})()",
         serde_json::to_string(drop).expect("names")
     );
@@ -5299,11 +5785,17 @@ fn open_with_fewer_labels(b: &mut Browser, api: &Api, drop: &[&str]) -> Result<P
     Ok(page)
 }
 
-/// Alex's review of #586 (P2): with a single labelled route and no provider
-/// connected, an agent on the other tier still has a choice, its own tier
-/// or the route, so Settings offers it; one on the labelled route's own
-/// tier has none, and no pick is shown; none labelled, none, as before.
-fn one_route_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str) -> Result<()> {
+/// Every route the deployment lists (FIN-1185): with no provider
+/// connected, an agent naming none is shown on the default route, every
+/// labelled route offered in the config's order by its label and its
+/// model's id; a third route, picked, is its agent.json's `tier`, its page
+/// naming that route's model; a name the deployment no longer lists is
+/// shown as picked, saying the default it runs on. Then Alex's review of
+/// #586 (P2): with a single labelled route, an agent on another route
+/// still has a choice, its own route or the labelled one, so Settings
+/// offers it; one on the labelled route has none, and no pick is shown;
+/// none labelled, none, as before.
+fn one_route_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     let ready = "document.querySelector('[data-model-for]')?.dataset.read === '1'";
     let lead_of = "document.querySelector('[data-model-for]')?.dataset.modelFor ?? ''";
@@ -5312,57 +5804,128 @@ fn one_route_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str) -> Res
         b.until(page, &format!("!document.querySelector('[data-model-for={lead:?}]') || document.querySelector('[data-model-for={lead:?}]').dataset.read === '1'"), wait);
         b.eval(page, &format!("(() => {{ const p = document.querySelector('[data-model-for={lead:?}]'); if (!p) return null; if (p.closest('.agent-model-label').hidden) return 'hidden'; return {{ value: p.value, options: [...p.options].map((o) => [o.value, o.textContent]) }}; }})()"))
     };
-    let probe = open_with_fewer_labels(b, api, &["medium"])?;
+    let probe = open_with_fewer_labels(b, api, &[])?;
     b.until(&probe, ready, wait);
     let lead = b.eval(&probe, lead_of)?.as_str().unwrap_or("").to_string();
     let file = format!("/api/f/{lead}/file?path=agent.json");
     let agent_json = || shell(api, session, "GET", &file, None, &[]).map(|r| r.body).unwrap_or(Value::Null);
-    let write_tier = |tier: &str| shell(api, session, "POST", &format!("/api/f/{lead}/files"), Some(&json!({ "message": "the e2e's tier", "files": [{ "path": "agent.json", "text": format!("{:#}\n", json!({ "tier": tier })) }] })), &[]).map(|r| r.status);
+    let write_json = |v: &Value| shell(api, session, "POST", &format!("/api/f/{lead}/files"), Some(&json!({ "message": "the e2e's route", "files": [{ "path": "agent.json", "text": format!("{v:#}\n") }] })), &[]).map(|r| r.status);
+    let write_tier = |tier: &str| write_json(&json!({ "tier": tier }));
     let view = shell(api, session, "GET", "/api/computers", None, &[])?.body["computers"][0]["models"].clone();
-    let (cheap, medium) = (view["cheap"].as_str().unwrap_or("").to_string(), view["medium"].as_str().unwrap_or("").to_string());
+    let id_of = |name: &str| view["choices"].as_array().into_iter().flatten().find(|r| r["name"] == name).and_then(|r| r["id"].as_str()).unwrap_or("").to_string();
+    let (cheap, medium, third) = (id_of("cheap"), id_of("medium"), id_of(crate::THIRD_ROUTE));
     let pick = |b: &mut Browser, page: &Page, value: &str| -> Result<bool> {
         b.eval(page, &format!("(() => {{ const p = document.querySelector('[data-model-for={lead:?}]'); p.value = {value:?}; p.dispatchEvent(new Event('change')); return true; }})()"))?;
         Ok(b.until(page, &format!("document.querySelector('[data-model-for={lead:?}]')?.dataset.saved === {value:?}"), wait))
     };
-    // only the cheap tier labelled: an agent on it has no choice
+    // its pick as a person sees it, in its Edit dialog: wide and on a phone, light and dark
+    let shoot = |b: &mut Browser, page: &Page, name: &str| -> Result<()> {
+        b.eval(page, &format!("(document.querySelector('[data-edit-agent={lead:?}]').click(), true)"))?;
+        anyhow::ensure!(b.until(page, "!!document.getElementById('edit-agent')?.open", wait), "{lead}'s Edit opened");
+        for (width, theme) in [(1280, "light"), (1280, "dark"), (390, "light"), (390, "dark")] {
+            b.viewport(page, width, if width > 390 { 800 } else { 844 }, width == 390)?;
+            b.color_scheme(page, theme)?;
+            b.eval(page, &format!("(document.querySelector('[data-model-for={lead:?}]').scrollIntoView({{ block: 'center' }}), true)"))?;
+            let _ = b.screenshot(page, &shots.join(format!("routes-{name}-{width}-{theme}.png")));
+        }
+        b.eval(page, "(document.getElementById('edit-agent')?.close(), true)")?;
+        b.viewport(page, 1280, 800, false)?;
+        Ok(())
+    };
+    let every = json!([
+        ["route:cheap", format!("{} · {cheap}", crate::RECOMMENDED_LABEL)],
+        ["route:medium", format!("{} · {medium}", crate::STANDARD_LABEL)],
+        [format!("route:{}", crate::THIRD_ROUTE), format!("{} · {third}", crate::THIRD_LABEL)],
+    ]);
+    // an agent naming no route: on the default, every labelled route offered
+    // (a setting of its own beside it, which a pick keeps)
+    let wrote = write_json(&json!({ "kept": "this" }))?;
+    b.reload(&probe)?;
+    b.until(&probe, ready, wait);
+    let fresh = shown(b, &probe, &lead)?;
+    s.ok(
+        "an agent naming no route is shown on the deployment's default, every route it labels offered in its order, each by its label and its model's id",
+        wrote == 200 && !third.is_empty() && fresh == json!({ "value": "route:cheap", "options": every }),
+        json!({ "shown": fresh, "view": view }),
+    );
+    // a third route, picked: its name stored, its page naming its model
+    let took = pick(b, &probe, &format!("route:{}", crate::THIRD_ROUTE))?;
+    let stored = agent_json();
+    shoot(b, &probe, "third-picked")?;
+    let its_page = api.site_origin(&lead);
+    b.eval(&probe, &format!("([...document.querySelectorAll('.agent-setting[data-agent={lead:?}] button.row')].find((b) => b.textContent === 'Open')?.click(), true)"))?;
+    let named = s.eventually(wait, || b.eval_in_frame(&probe, &its_page, "document.getElementById('tier')?.textContent ?? null").ok() == Some(json!(third)));
+    s.ok(
+        "a third route picked in Settings is its agent.json's route, by its name, its other settings kept, and its page names that route's model by its id",
+        took && stored == json!({ "kept": "this", "tier": crate::THIRD_ROUTE }) && named,
+        json!({ "took": took, "stored": stored, "page": b.eval_in_frame(&probe, &its_page, "document.getElementById('tier')?.textContent ?? null").ok() }),
+    );
+    b.close(probe)?;
+    // a route no longer listed: shown as picked, saying the default it runs
+    // on; a tier that is no name at all (a list), shown as none, on the default
+    let probe = open_with_fewer_labels(b, api, &[])?;
+    let odd = write_json(&json!({ "tier": ["medium"] }))?;
+    b.reload(&probe)?;
+    b.until(&probe, ready, wait);
+    let listed_tier = shown(b, &probe, &lead)?;
+    s.ok(
+        "an agent whose tier is no route's name in form (a list) is shown on the default, as its computer runs it",
+        odd == 200 && listed_tier == json!({ "value": "route:cheap", "options": every }),
+        &listed_tier,
+    );
+    let gone = write_tier("retired")?;
+    b.reload(&probe)?;
+    b.until(&probe, ready, wait);
+    let retired = shown(b, &probe, &lead)?;
+    shoot(b, &probe, "retired")?;
+    let mut with_it = every.as_array().cloned().unwrap_or_default();
+    with_it.push(json!(["route:retired", format!("retired: no longer offered, runs on {} · {cheap}", crate::RECOMMENDED_LABEL)]));
+    s.ok(
+        "an agent naming a route the deployment no longer lists is shown on it, saying it runs on the default, every listed route offered",
+        gone == 200 && retired == json!({ "value": "route:retired", "options": with_it }),
+        &retired,
+    );
+    b.close(probe)?;
+    // only the cheap route labelled: an agent on it has no choice
+    let probe = open_with_fewer_labels(b, api, &["medium", crate::THIRD_ROUTE])?;
     let wrote = write_tier("cheap")?;
     b.reload(&probe)?;
     b.until(&probe, ready, wait);
     let on_it = shown(b, &probe, &lead)?;
-    // one on the medium tier may pick the labelled route, its own tier shown as it is
+    // one on the medium route may pick the labelled route, its own shown as it is
     let moved = write_tier("medium")?;
     b.reload(&probe)?;
     b.until(&probe, ready, wait);
     let off_it = shown(b, &probe, &lead)?;
     let took = pick(b, &probe, "route:cheap")? && agent_json()["tier"] == "cheap";
     s.ok(
-        "one labelled route, no provider: an agent on its tier has no choice and no pick; one on the other tier is offered the route and its own tier, and picks the route",
+        "one labelled route, no provider: an agent on it has no choice and no pick; one on another route is offered the labelled one and its own, and picks the labelled one",
         wrote == 200 && moved == 200
             && on_it == "hidden"
-            && off_it == json!({ "value": "route:medium", "options": [["route:cheap", format!("{} · {cheap}", crate::RECOMMENDED_LABEL)], ["route:medium", format!("Medium ({medium})")]] })
+            && off_it == json!({ "value": "route:medium", "options": [["route:cheap", format!("{} · {cheap}", crate::RECOMMENDED_LABEL)], ["route:medium", format!("medium ({medium})")]] })
             && took,
         json!({ "onIt": on_it, "offIt": off_it, "took": took }),
     );
     b.close(probe)?;
-    // only the medium tier labelled: an agent on the cheap tier may pick it
-    let probe = open_with_fewer_labels(b, api, &["cheap"])?;
+    // only the medium route labelled: an agent on the cheap route may pick it
+    let probe = open_with_fewer_labels(b, api, &["cheap", crate::THIRD_ROUTE])?;
     b.until(&probe, ready, wait);
     let offered = shown(b, &probe, &lead)?;
     let took = pick(b, &probe, "route:medium")? && agent_json()["tier"] == "medium";
     s.ok(
-        "only the other route labelled: an agent on the cheap tier is offered it and its own tier, and picks it",
-        offered == json!({ "value": "route:cheap", "options": [["route:medium", format!("{} · {medium}", crate::STANDARD_LABEL)], ["route:cheap", format!("Cheap ({cheap})")]] }) && took,
+        "only another route labelled: an agent on the cheap route is offered it and its own, and picks it",
+        offered == json!({ "value": "route:cheap", "options": [["route:medium", format!("{} · {medium}", crate::STANDARD_LABEL)], ["route:cheap", format!("cheap ({cheap})")]] }) && took,
         json!({ "offered": offered, "took": took }),
     );
     b.close(probe)?;
     // none labelled: no pick without a provider, as before
-    let probe = open_with_fewer_labels(b, api, &["cheap", "medium"])?;
+    let probe = open_with_fewer_labels(b, api, &["cheap", "medium", crate::THIRD_ROUTE])?;
     b.until(&probe, ready, wait);
     let none = shown(b, &probe, &lead)?;
     s.ok("no route labelled, no provider: no model pick, as before", none == "hidden", &none);
     b.close(probe)?;
     let back = write_tier("cheap")?;
-    anyhow::ensure!(back == 200, "the agent back on the cheap tier: {back}");
+    anyhow::ensure!(back == 200, "the agent back on the cheap route: {back}");
     Ok(())
 }
 
@@ -5429,7 +5992,7 @@ fn reasoning_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
     b.eval(page,"(() => {const real=window.fetch;window.fetch=async(u,o)=>{if(o?.method==='GET'&&/\\/file\\?path=agent\\.json$/.test(String(u))){window.fetch=real;return new Response(JSON.stringify({error:'not_found'}),{status:404,headers:{'content-type':'application/json'}});}return real(u,o);};return true;})()")?;
     let fresh = pick(b, &fast_model, "openrouter z-ai/glm-5.3")?;
     let made = agent_json();
-    s.ok("an explicit BYO model pick on a missing file creates Fast and Deep safely", fresh && made == json!({"tier":"cheap","model":{"provider":"openrouter","id":"z-ai/glm-5.3","deep":{"provider":"openrouter","id":"z-ai/glm-5.3","reasoning":"high"}}}), &made);
+    s.ok("an explicit BYO model pick on a missing file creates Fast and Deep safely", fresh && made == json!({"model":{"provider":"openrouter","id":"z-ai/glm-5.3","deep":{"provider":"openrouter","id":"z-ai/glm-5.3","reasoning":"high"}}}), &made);
     let route = pick(b, &fast_model, "route:cheap")?;
     s.ok("returning to a platform tier removes BYO modes and hides personal effort controls", route && agent_json().get("model").is_none() && b.eval(page,&format!("{fast}.hidden && {deep_model}.closest('.agent-model-label').hidden"))? == true, agent_json());
     anyhow::ensure!(write_json(&json!({"tier":"cheap"}))? == 200, "agent.json put back");
@@ -5730,19 +6293,20 @@ fn models_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let view = || shell(api, session, "GET", "/api/computers", None, &[]).map(|r| r.body["computers"][0].clone()).unwrap_or(Value::Null);
     let runs_on = |v: &Value| v["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == lead.as_str())).map(|a| a["modelProviders"].clone()).unwrap_or(Value::Null);
     let connected = view();
-    let cheap = connected["models"]["cheap"].as_str().unwrap_or("").to_string();
-    let medium = connected["models"]["medium"].as_str().unwrap_or("").to_string();
+    let choices = connected["models"]["choices"].as_array().cloned().unwrap_or_default();
+    let routes: Vec<(String, String, String)> = choices.iter().map(|r| (r["name"].as_str().unwrap_or("").into(), r["label"].as_str().unwrap_or("").into(), r["id"].as_str().unwrap_or("").into())).collect();
+    let cheap = routes.first().map(|r| r.2.clone()).unwrap_or_default();
     let vendor = b.eval(page, "document.getElementById('settings-page').innerText.includes('Workers AI') || [...document.querySelectorAll('[data-model-for] option')].some((o) => o.textContent.includes('Workers AI'))")?;
-    let labels = [crate::RECOMMENDED_LABEL, crate::STANDARD_LABEL];
+    let labels = [("cheap", crate::RECOMMENDED_LABEL), ("medium", crate::STANDARD_LABEL), (crate::THIRD_ROUTE, crate::THIRD_LABEL)];
     s.ok(
-        "then each agent offers the deployment's routes, each by its label and its model's id as their computer's view names it (the one it runs on now picked), then the provider's models, and no vendor: no Workers AI anywhere in settings; the view names each route and the providers whose models the agent may run",
+        "then each agent offers every route the deployment lists, in its order, each by its label and its model's id as their computer's view lists it (the one it runs on now picked), then the provider's models, and no vendor: no Workers AI anywhere in settings; the view lists each route and the providers whose models the agent may run",
         read && !lead.is_empty()
             && before["tier"] == "cheap"
-            && !cheap.is_empty() && cheap != "cheap"
-            && ["medium", "fallback", "vision"].iter().all(|n| connected["models"][n].as_str().is_some_and(|id| !id.is_empty()))
-            && connected["models"]["routes"]["cheap"]["label"] == labels[0] && connected["models"]["routes"]["medium"]["label"] == labels[1]
-            && options.first().is_some_and(|o| o[0] == "route:cheap" && o[1] == format!("{} · {cheap}", labels[0]).as_str())
-            && options.get(1).is_some_and(|o| o[0] == "route:medium" && o[1] == format!("{} · {medium}", labels[1]).as_str())
+            && connected["models"]["default"] == "cheap"
+            && routes.len() == labels.len()
+            && routes.iter().zip(labels).all(|((name, label, id), want)| (name.as_str(), label.as_str()) == want && !id.is_empty() && id != name)
+            && options.len() > routes.len()
+            && routes.iter().zip(&options).all(|((name, label, id), o)| o[0] == format!("route:{name}").as_str() && o[1] == format!("{label} · {id}").as_str())
             && options.iter().any(|o| o[0] == "openrouter anthropic/claude-sonnet-5.5" && o[1] == "Claude Sonnet 5.5")
             && vendor == false
             && runs_on(&connected) == json!([crate::SWAP_ROUTER]),
@@ -5811,7 +6375,7 @@ fn models_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let private = pick(b, "route:cheap")?;
     let on_private = agent_json();
     s.ok(
-        "picked, the other route is the agent's tier (medium), no model of its own; picked back, the first again",
+        "picked, the other route is the agent's route (medium), no model of its own; picked back, the first again",
         standard && on_standard["tier"] == "medium" && on_standard.get("model").is_none() && private && on_private["tier"] == "cheap",
         json!({ "standard": on_standard, "private": on_private }),
     );
@@ -7748,7 +8312,8 @@ fn app_policy_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, app: &s
     let opened = b.until(&shell, &format!("!!{pane}?.querySelector('iframe') && !!{pane}.querySelector('button[aria-label=Reload]')"), wait);
     // in the same task as the press: nothing it could have waited for came
     let sent = b.eval(&shell, &format!("(() => {{ {pane}.querySelector('button[aria-label=Reload]').click(); const f = {pane}.querySelector('iframe'); return {{ src: f.hasAttribute('src'), allow: f.allow }}; }})()"))?;
-    let named = sent["src"] == true && sent["allow"] == "clipboard-write";
+    // its clipboard lent at its own origin, the page it lands on (FIN-508)
+    let named = sent["src"] == true && sent["allow"] == json!(format!("clipboard-write {}", api.site_origin(app)));
     let told = s.eventually(wait, || {
         let Ok(frame) = b.frame(app) else { return false };
         let state = b.eval(&frame, "navigator.permissions.query({ name: 'microphone' }).then((p) => p.state)");
@@ -10005,6 +10570,12 @@ fn agents_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         heroes[0]["face"] == main_colour && heroes[1]["face"] == reader_colour && main_colour.is_string() && faceless == true,
         json!({ "heroes": heroes, "main": main_colour, "reader": reader_colour }),
     );
+    // its hello over, as the sidebar says it: its chat's row shows what it
+    // said, no longer Working. Until then its menu starts with "Working in
+    // Reader", and a turn's end reaches the list up to `LISTED_MIN_GAP_MS`
+    // after it ends (cell/src/listed.rs)
+    let row = format!("document.querySelector({})", js(&chat_row(reader_chat)));
+    let rested = b.until(page, &format!("!{row}?.querySelector('.agent-doing') && ({row}?.querySelector('.chat-preview')?.textContent ?? '').startsWith('echo: [your routine] ')"), agent_wait);
     // its hero's New chat: a new chat with it alone, never with the main agent
     b.click(page, &hero(reader))?;
     let menu = b.until(page, "!document.getElementById('menu').hidden && document.getElementById('menu').classList.contains('agent-menu')", wait);
@@ -10016,8 +10587,8 @@ fn agents_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let agents: Vec<Value> = members.body["members"].as_array().into_iter().flatten().filter(|m| m["kind"] == "agent").map(|m| m["principal"].clone()).collect();
     s.ok(
         "the Reader's hero opens its menu (New chat, Rename, Pin to top, its profile, its screen), and its New chat makes a chat with it alone, labelled as its",
-        offered == ["New chat", "Rename…", "Pin to top", "Its profile", "Its screen"] && picked && opened && open_chat(b, page) == made && agents == vec![json!(ids[1])],
-        json!({ "offered": offered, "made": made, "agents": agents }),
+        rested && offered == ["New chat", "Rename…", "Pin to top", "Its profile", "Its screen"] && picked && opened && open_chat(b, page) == made && agents == vec![json!(ids[1])],
+        json!({ "rested": rested, "offered": offered, "made": made, "agents": agents }),
     );
     // let go, so the newest chats below are the ones they make
     let r = shell(api, session, "PUT", &format!("/api/fragments/{made}/archived"), Some(&json!({ "archived": true })), &[])?;
@@ -10151,6 +10722,9 @@ fn add_agent_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
     let wait = std::time::Duration::from_secs(30);
     let agent_wait = std::time::Duration::from_secs(120);
     b.viewport(page, 1280, 900, false)?;
+    // its sidebar drawn again: the page leaves a phone's layout a moment
+    // after the viewport does, and Settings' row has no box until then
+    b.until(page, "!document.getElementById('layout').classList.contains('narrow') && document.getElementById('settings').getBoundingClientRect().width > 0", wait);
     // each agent's settings read (agent.json) held until New agent shows,
     // so the cards are drawn reading, however warm the reads
     b.eval(page, "(() => { const f = window.fetch; window.__settingsReads = []; window.fetch = (u, o) => (String(u).includes('path=agent.json') && !window.__settingsReadsGo) ? new Promise((res) => window.__settingsReads.push(() => res(f(u, o)))) : f(u, o); return true; })()")?;
@@ -10240,6 +10814,90 @@ fn add_agent_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
         "its role edited in Settings is its list row's, with no reload; taken away, the row says none, and its hero stays",
         edited && gone,
         json!({ "role": role() }),
+    );
+    Ok(())
+}
+
+/// Settings' Computer, its Screens row: a button for each agent with a
+/// screen, three here (the first agent, the Reader and Wren). Its words
+/// stay readable however many buttons it has: at a desktop's width the
+/// buttons go under them once they don't fit beside them, never squeezing
+/// them to a letter a line (preview, 2026-11-30: three agents' buttons
+/// did); on a phone they stack under them. Every button stays in the row,
+/// under its words.
+fn screens_row_ui(s: &mut Suite, b: &mut Browser, page: &Page, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    b.viewport(page, 1280, 900, false)?;
+    b.click(page, "#settings")?;
+    // the row: the buttons it shows, its words' width and lines, and
+    // whether each button is inside it and under its words
+    let measure = "(() => { const shown = [...document.querySelectorAll('#settings-page [data-screen-for]')].filter((n) => n.checkVisibility()); \
+        const row = shown[0]?.closest('.settings-line'); const sub = row?.querySelector('.settings-sub'); if (!sub) return null; \
+        const r = row.getBoundingClientRect(), w = sub.getBoundingClientRect(); \
+        return { width: innerWidth, buttons: shown.length, words: Math.round(w.width), lines: Math.round(w.height / parseFloat(getComputedStyle(sub).lineHeight)), \
+          inside: shown.every((n) => { const x = n.getBoundingClientRect(); return x.left >= r.left - 1 && x.right <= r.right + 1 && x.top >= r.top - 1 && x.bottom <= r.bottom + 1; }), \
+          under: shown.every((n) => n.getBoundingClientRect().top >= w.bottom) }; })()";
+    let mut seen = vec![];
+    let mut readable = true;
+    for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+        b.viewport(page, width, height, mobile)?;
+        readable &= b.until(page, &format!("(() => {{ const m = {measure}; return !!m && m.width === {width} && m.buttons === 3 && m.words >= 150 && m.lines <= 3 && m.inside && m.under; }})()"), wait);
+        seen.push(b.eval(page, measure)?);
+        b.eval(page, "(document.querySelector('#settings-page [data-screen-for]')?.closest('.settings-line')?.scrollIntoView({ block: 'center' }), true)")?;
+        let _ = b.screenshot(page, &shots.join(format!("settings-screens-{width}.png")));
+    }
+    b.viewport(page, 1280, 900, false)?;
+    s.ok(
+        "Settings' Screens row with three agents' buttons keeps its words readable, at least 150 px wide in at most three lines, at a desktop's width and a phone's, every button inside the row and under its words",
+        readable,
+        json!(seen),
+    );
+    Ok(())
+}
+
+/// "Let Finite diagnose", in Settings' Agents (FIN-1108): each agent on the
+/// person's computer offers it. Valid: pressed, every agent's row says until
+/// when Finite can see how its calls go, and their computer's view says so,
+/// a day from now. Replay: Turn off ends it at once, every row and the view
+/// saying so. Shown off and on, wide and narrow, light and dark, for review.
+fn diagnose_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let rows = "[...document.querySelectorAll('#settings-page [data-diagnose]')]";
+    let says = |on: bool| {
+        let (words, button) = if on { ("startsWith('Finite can see how ')", "=== 'Turn off'") } else { ("includes('Let Finite see how its calls go for a day')", ".startsWith('Let Finite diagnose ')") };
+        format!("{rows}.length >= 2 && {rows}.every((r) => r.querySelector('span')?.textContent.{words} && !r.querySelector('button')?.hidden && r.querySelector('button').textContent{button})")
+    };
+    let until = || shell(api, session, "GET", "/api/computers", None, &[]).ok().map(|r| r.body["computers"][0]["diagnoseUntil"].clone()).unwrap_or(Value::Null);
+    let press = format!("({rows}[0]?.querySelector('button')?.click(), true)");
+    b.viewport(page, 1280, 900, false)?;
+    let off = b.until(page, &says(false), wait) && until().is_null();
+    // each row, off and on, wide and narrow, light and dark, for review
+    let shoot = |b: &mut Browser, state: &str| -> Result<()> {
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+                b.viewport(page, width, height, mobile)?;
+                b.eval(page, &format!("({rows}[0]?.scrollIntoView({{ block: 'center' }}), true)"))?;
+                let _ = b.screenshot(page, &shots.join(format!("settings-diagnose-{state}-{width}-{scheme}.png")));
+            }
+        }
+        b.color_scheme(page, "light")?;
+        b.viewport(page, 1280, 900, false)
+    };
+    shoot(b, "off")?;
+    let asked = crate::api::now_ms();
+    b.eval(page, &press)?;
+    let on = b.until(page, &says(true), wait);
+    let set = until();
+    let day = set.as_i64().is_some_and(|u| u >= asked + 24 * 3_600_000 - 5_000 && u <= crate::api::now_ms() + 24 * 3_600_000);
+    shoot(b, "on")?;
+    let shown = b.eval(page, &format!("{rows}.map((r) => r.innerText)"))?;
+    b.eval(page, &press)?;
+    let ended = b.until(page, &says(false), wait) && until().is_null();
+    s.ok(
+        "Let Finite diagnose: offered for each agent on the computer; pressed, every agent's row says until when and the computer's view says a day from now; Turn off ends it at once",
+        off && on && day && ended,
+        json!({ "off": off, "on": on, "until": set, "asked": asked, "shown": shown, "ended": ended }),
     );
     Ok(())
 }
@@ -10594,13 +11252,13 @@ fn roster_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person
             js(&first)
         ),
     )?;
-    let dialog = "document.getElementById('add-agent-dialog')";
-    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.agent === {}", js(&first)), wait);
-    let text = b.eval(page, "document.getElementById('add-agent-text').textContent")?;
-    let armed_late = b.eval(page, "document.getElementById('add-agent-go').disabled")? == true;
+    let dialog = "document.getElementById('ask-dialog')";
+    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.ask === {}", js(&first)), wait);
+    let text = b.eval(page, "document.getElementById('ask-text').textContent")?;
+    let armed_late = b.eval(page, "document.getElementById('ask-go').disabled")? == true;
     std::thread::sleep(std::time::Duration::from_secs(2));
     let while_open = agents_in(api);
-    b.click(page, "#add-agent-cancel")?;
+    b.click(page, "#ask-cancel")?;
     let mut answer = Value::Null;
     let _ = s.eventually(wait, || {
         answer = b.eval_in_frame(page, &host, "document.documentElement.dataset.e2eAdded ?? null").unwrap_or(Value::Null);
@@ -10636,11 +11294,11 @@ fn roster_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person
     )?;
     s.ok("typing its name's start narrows @ to it, and Enter picks it", narrowed == only && picked == format!("@{} ", me.first).as_str() && sent == true, json!({ "narrowed": narrowed, "picked": picked }));
     // sending asks the person first, in the shell: they press Add
-    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.agent === {}", js(&first)), wait);
+    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.ask === {}", js(&first)), wait);
     let unsent = agents_in(api) == vec![json!(reader)] && replies(api, me.session, &chat, &first, said) == 0;
     let _ = b.screenshot(page, &shots.join("desktop-roster-confirm.png"));
-    let armed = b.until(page, "!document.getElementById('add-agent-go').disabled", wait);
-    b.click(page, "#add-agent-go")?;
+    let armed = b.until(page, "!document.getElementById('ask-go').disabled", wait);
+    b.click(page, "#ask-go")?;
     let closed = b.until(page, &format!("!{dialog}.open"), wait);
     s.ok("sending asks the person in the shell's dialog first, and nothing is added or sent until they press Add", asked && unsent && armed && closed, json!({ "asked": asked, "unsent": unsent }));
     let mut members = Value::Null;
@@ -10758,31 +11416,18 @@ fn strings(v: &Value) -> Vec<String> {
 
 /// Asking for an app (Paul, 2026-10-14: "rather than spawning generic apps
 /// we teach the user how to prompt for new apps"), on a desktop's width:
-/// the empty desktop's three ways to ask (`asks`) and the dock's Add's,
-/// three at a time (Paul, 2026-10-16), the same three, no templates; one
-/// pressed goes into the open chat's composer (one of theirs), focused, in
-/// place of what was typed and of a quote, its `…` selected, and nothing
-/// is sent (the chat's records stay as they were). The die deals three
-/// more: never one showing, all twelve in four hands before any again,
-/// the empty desktop's the same hand; one it dealt goes into the composer
-/// as the first did. The chat it went to.
-fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, asks: &Value, shots: &std::path::Path) -> Result<String> {
+/// the dock's Add's ways to ask, three at a time (Paul, 2026-10-16), no
+/// templates; one pressed goes into the open chat's composer (one of
+/// theirs), focused, in place of a quote, its `…` selected, and nothing is
+/// sent (the chat's records stay as they were). The die deals three more:
+/// never one showing, all twelve in four hands before any again; one it
+/// dealt goes into the composer as the first did. The chat it went to.
+fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, shots: &std::path::Path) -> Result<String> {
     let wait = std::time::Duration::from_secs(30);
     let open = open_chat(b, page);
     anyhow::ensure!(own_named(api, session, label_of(&open)).is_ok_and(|n| n == open), "the open chat is theirs: {open}");
     let chat = open.as_str();
     let _ = s.eventually(wait, || b.eval_in_frame(page, chat, "!!document.getElementById('text') && !document.getElementById('text').disabled").ok() == Some(Value::Bool(true)));
-    let before = chat_count(api, session, chat);
-    let first = asks[0].as_str().unwrap_or("").to_string();
-    b.eval(page, "(document.querySelector('#desktop-empty .desktop-suggestion')?.click(), true)")?;
-    let filled = s.eventually(wait, || b.eval_in_frame(page, chat, COMPOSER).ok().is_some_and(|v| v["value"] == first.as_str() && v["focused"] == true));
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let after = chat_count(api, session, chat);
-    s.ok(
-        "a way to ask on the empty desktop goes into the open chat's composer, focused, and nothing is sent",
-        !first.is_empty() && filled && after == before,
-        json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after] }),
-    );
 
     // the dock's Add
     b.click(page, "#add-app")?;
@@ -10792,16 +11437,17 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     let listed = b.until(page, &three, wait);
     let shown = b.eval(
         page,
-        &format!("({{ title: document.querySelector('{pane} .pane-title')?.textContent ?? null, prompts: {hand}, die: document.querySelector('{pane} .prompt-dice')?.getAttribute('aria-label') ?? null, templates: !!document.querySelector('{pane} form, {pane} input, .catalog') }})"),
+        &format!("({{ title: document.querySelector('{pane} .pane-title')?.textContent ?? null, prompts: {hand}, die: document.querySelector('{pane} .prompt-dice')?.getAttribute('aria-label') ?? null, templates: !!document.querySelector('{pane} form:not(.app-ask), {pane} input, .catalog'), ask: document.querySelector('{pane} .app-ask-words')?.placeholder ?? null, focused: document.activeElement === document.querySelector('{pane} .app-ask-words') }})"),
     )?;
     let prompts = strings(&shown["prompts"]);
     s.ok(
-        "the dock's Add opens ways to ask their agent for an app, in a window on the desktop, and no templates: three at a time, the first three of the twelve (the empty desktop's), some with a … to make theirs, and a die for three more",
+        "the dock's Add opens a window on the desktop asking for their own words first, in a field it focuses, then ways to ask their agent for an app, and no templates: three at a time, the first three of the twelve, some with a … to make theirs, and a die for three more",
         listed
             && shown["title"] == "Ask for an app"
+            && shown["ask"] == "Describe the app you want…"
+            && shown["focused"] == true
             && shown["templates"] == false
             && prompts == APP_PROMPTS[..3]
-            && strings(asks) == prompts
             && prompts.iter().any(|p| p.contains('…'))
             && shown["die"] == DIE_LABEL,
         &shown,
@@ -10825,7 +11471,7 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     let after = chat_count(api, session, chat);
     let _ = b.screenshot(page, &shots.join("desktop-prompt-composed.png"));
     s.ok(
-        "one pressed goes into the open chat's composer in place of what was typed, and clears the reply's quote set just before (a request is no reply), focused, its … selected to type over; the window closes, and nothing is sent",
+        "one pressed goes into the open chat's composer, and clears the reply's quote set just before (a request is no reply), focused, its … selected to type over; the window closes, and nothing is sent",
         quoted && composed && closed && framed && after == before,
         json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after], "quoted": quoted, "framed": framed }),
     );
@@ -10841,16 +11487,15 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
         hands.push(strings(&b.eval(page, &hand)?));
     }
     let focused = b.eval(page, &format!("document.activeElement === document.querySelector('{pane} .prompt-dice')"))? == true;
-    let desktop = strings(&b.eval(page, "[...document.querySelectorAll('#desktop-empty .desktop-suggestion')].map((b) => b.textContent)")?);
     let fresh = hands.windows(2).all(|w| {
         let dealt: std::collections::BTreeSet<&String> = w[1].iter().collect();
         dealt.len() == 3 && w[1].iter().all(|p| APP_PROMPTS.contains(&p.as_str()) && !w[0].contains(p))
     });
     let cycled: std::collections::BTreeSet<&String> = hands[..4].iter().flatten().collect();
     s.ok(
-        "its die deals three more each time, none of the three showing: the first hand and three deals show all twelve, none twice, and the next deal none of the last; the empty desktop's is the same hand, and the die keeps the focus",
-        reopened && hands[0] == APP_PROMPTS[..3] && fresh && cycled.len() == 12 && desktop == hands[4] && focused,
-        json!({ "hands": hands, "desktop": desktop, "focused": focused }),
+        "its die deals three more each time, none of the three showing: the first hand and three deals show all twelve, none twice, and the next deal none of the last; and the die keeps the focus",
+        reopened && hands[0] == APP_PROMPTS[..3] && fresh && cycled.len() == 12 && focused,
+        json!({ "hands": hands, "focused": focused }),
     );
     b.until(page, "document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)", wait);
     let _ = b.screenshot(page, &shots.join("desktop-prompts-dealt.png"));
@@ -10868,7 +11513,155 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
         composed && closed && after == before,
         json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after] }),
     );
+
+    // their own words (Paul, 2026-12-01: asking for an app of one's own was
+    // not obvious), typed in the field the window opens on and sent with
+    // Enter as the launcher sends them: the first message of a new chat
+    // with the agent the window names, the open chat's. The window closes.
+    // That chat is deleted after, so the checks after find theirs as before.
+    b.click(page, "#add-app")?;
+    let field = format!("{pane} .app-ask-words");
+    let ready = b.until(page, &format!("document.activeElement === document.querySelector({})", js(&field)), wait);
+    let lede = b.eval(page, &format!("document.querySelector('{pane} .app-prompts-lede')?.textContent ?? ''"))?;
+    let words = "A page where my book club votes on next month's book";
+    // their fragments before, so only a chat the send made is deleted after
+    let names = || -> Vec<Value> {
+        shell(api, session, "GET", "/api/fragments", None, &[]).ok().and_then(|r| r.body["fragments"].as_array().map(|fs| fs.iter().map(|f| f["name"].clone()).collect())).unwrap_or_default()
+    };
+    let had = names();
+    b.type_text(page, words)?;
+    b.press(page, "Enter", false)?;
+    let moved = b.until(page, &format!("!document.querySelector('{pane}') && (() => {{ const f = [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment; return !!f && f !== {}; }})()", js(&open)), wait);
+    let asked = open_chat(b, page);
+    let sent = s.eventually(wait, || {
+        shell(api, session, "GET", &format!("/api/f/{asked}/channels/chat?after=0&limit=20"), None, &[]).ok().is_some_and(|r| r.body["records"].as_array().is_some_and(|rs| rs.iter().any(|x| x["body"]["text"] == words)))
+    });
+    // its lead agent, one of the open chat's (the one the window named)
+    let agents_of = |name: &str| -> Value {
+        shell(api, session, "GET", "/api/fragments", None, &[]).ok().and_then(|r| r.body["fragments"].as_array().and_then(|fs| fs.iter().find(|f| f["name"] == name)).map(|f| f["agents"].clone())).unwrap_or(Value::Null)
+    };
+    let lead = s.eventually(wait, || agents_of(&asked)[0].is_string());
+    let (made, was) = (agents_of(&asked), agents_of(&open));
+    let same = lead && was.as_array().is_some_and(|a| a.contains(&made[0]));
+    let _ = b.screenshot(page, &shots.join("desktop-prompt-asked.png"));
+    s.ok(
+        "their own words in its field, sent with Enter, are the first message of a new chat with the agent it names (the open chat's), which opens; the window closes",
+        ready && lede.as_str().is_some_and(|l| l.ends_with("builds it in a new chat.")) && moved && asked != open && sent && same,
+        json!({ "lede": lede, "asked": asked, "agents": made, "open": was }),
+    );
+    click_chat(b, page, &open)?;
+    anyhow::ensure!(b.until(page, &format!("location.pathname === '/' && [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {}", js(&open)), wait), "{open} open again");
+    // only a chat this check made: never the open one the checks after use
+    if moved && !asked.is_empty() && asked != open && !had.contains(&Value::from(asked.as_str())) {
+        let gone = shell(api, session, "DELETE", &format!("/api/f/{asked}"), None, &[])?;
+        anyhow::ensure!(gone.status < 300, "the asked chat deleted: {}", gone.status);
+    }
     Ok(open)
+}
+
+/// The dock's search, always at its foot, and an app's settings from its
+/// row (Paul, 2026-12-01: past a handful of apps the dock overflowed with no
+/// way to find one). With a window open, the list shows over it while the
+/// search is in use; with none, the list is the desktop. "Add an app" stays
+/// its last row, a search that finds nothing too. `app`, their one app, its
+/// window open; open again at the end.
+fn dock_find_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, app: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let key = format!("app:{app}");
+    // the dock's rows a person sees, the one Enter opens starred; its list and search seen
+    let seen = "({ rows: [...document.querySelectorAll('#apps > [data-key]')].filter((r) => r.checkVisibility()).map((r) => r.dataset.key + (r.classList.contains('picked') ? '*' : '')), list: document.querySelector('#desktop-dock .dock-list').checkVisibility(), find: document.getElementById('apps-find').checkVisibility(), none: document.getElementById('apps-none').checkVisibility() ? document.getElementById('apps-none').textContent : null, value: document.getElementById('apps-find').value, focused: document.activeElement === document.getElementById('apps-find') })";
+    let window = format!("!!document.querySelector({})", js(&format!("#stack .pane[data-key={}]", js(&key))));
+    let hidden = b.eval(page, seen)?;
+    b.click(page, "#apps-find")?;
+    let over = b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    b.eval(page, &fill("#apps-find", "zz"))?;
+    let none = b.eval(page, seen)?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-no-match.png"));
+    b.press(page, "Escape", false)?;
+    let emptied = b.eval(page, seen)?;
+    b.press(page, "Escape", false)?;
+    let left = b.eval(page, seen)?;
+    s.ok(
+        "with a window open the dock is its search alone; pressed, its list shows over the window, and a search that finds none says so above Add an app, its last row; Escape empties it, and again leaves it",
+        b.eval(page, &window)? == true
+            && hidden["list"] == false
+            && hidden["find"] == true
+            && over
+            && none["none"] == "No apps match “zz”."
+            && none["rows"] == json!(["prompts"])
+            && emptied["value"] == ""
+            && emptied["focused"] == true
+            && emptied["list"] == true
+            && left["list"] == false
+            && left["focused"] == false,
+        json!({ "hidden": hidden, "none": none, "emptied": emptied, "left": left }),
+    );
+
+    // its window closed: the list is the desktop, Add last, the search at its foot
+    b.eval(page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#stack .pane[data-key={}] button[aria-label=Close]", js(&key)))))?;
+    let home = b.until(page, "document.getElementById('viewer').classList.contains('is-empty') && document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    let listed = b.eval(page, &format!("({{ seen: {seen}, below: document.getElementById('apps-find').getBoundingClientRect().top >= document.getElementById('add-app').getBoundingClientRect().bottom }})"))?;
+    b.click(page, "#apps-find")?;
+    b.type_text(page, "GROC")?;
+    let found = b.eval(page, seen)?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-find.png"));
+    b.press(page, "Enter", false)?;
+    let opened = b.until(page, &window, wait);
+    let after = b.eval(page, seen)?;
+    s.ok(
+        "with no window the dock's list is the desktop, Add an app its last row and the search under it; a search, any case, shows the apps whose title has its words with Add still last, and Enter opens the first and empties it",
+        home && listed["seen"]["rows"] == json!([key.as_str(), "prompts"])
+            && listed["below"] == true
+            && found["rows"] == json!([format!("{key}*"), "prompts"])
+            && opened
+            && after["value"] == ""
+            && after["list"] == false,
+        json!({ "listed": listed, "found": found, "after": after }),
+    );
+
+    // taken off the dock (the Apps page's switch): with no search it leaves
+    // the dock, and a search still finds it, saying so
+    let off = shell(api, session, "PUT", &format!("/api/fragments/{app}/dock"), Some(&json!({ "dock": false })), &[])?;
+    let marked = b.until(page, &format!("!document.querySelector({})", js(&format!("#apps [data-key={}]", js(&key)))), wait);
+    b.click(page, "#apps-find")?;
+    b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    let unsearched = b.eval(page, seen)?;
+    b.type_text(page, "groc")?;
+    let searched = b.eval(page, &format!("({{ seen: {seen}, meta: document.querySelector({})?.textContent ?? null }})", js(&format!("#apps [data-key={}].off-dock .dock-meta", js(&key)))))?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-find-hidden.png"));
+    b.press(page, "Escape", false)?;
+    b.press(page, "Escape", false)?;
+    let back = shell(api, session, "PUT", &format!("/api/fragments/{app}/dock"), Some(&json!({ "dock": true })), &[])?;
+    let docked = b.until(page, &format!("!!document.querySelector({}) && !document.querySelector({})", js(&format!("#apps [data-key={}]", js(&key))), js(&format!("#apps [data-key={}].off-dock", js(&key)))), wait);
+    s.ok(
+        "an app taken off the dock leaves it with no search, and a search finds it, saying it is hidden from the dock; put back, it is listed again",
+        off.status < 300
+            && marked
+            && unsearched["rows"] == json!(["prompts"])
+            && searched["seen"]["rows"] == json!([format!("{key}*"), "prompts"])
+            && searched["meta"] == "Hidden from dock"
+            && back.status < 300
+            && docked,
+        json!({ "unsearched": unsearched, "searched": searched }),
+    );
+
+    // its row's settings: the Apps page at its row, its Appearance open, focused there
+    b.click(page, "#apps-find")?;
+    b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    b.click(page, &format!("#apps [data-key={}] .dock-settings", js(&key)))?;
+    let row = format!("document.querySelector({})", js(&format!("#apps-page .app-row[data-fragment={}]", js(app))));
+    let aimed = b.until(page, &format!("location.pathname === '/apps' && {row}?.querySelector('[data-action=appearance]')?.getAttribute('aria-expanded') === 'true' && !!{row}?.querySelector('.icon-editor') && {row}.contains(document.activeElement)"), wait);
+    let at = b.eval(page, &format!("({{ path: location.pathname, top: {row}?.getBoundingClientRect().top ?? null, focused: document.activeElement?.className ?? null }})"))?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-settings.png"));
+    s.ok(
+        "an app's settings in the dock open the Apps page at its row, its Appearance (icon) open and the row focused, where its name and dock are changed",
+        aimed,
+        &at,
+    );
+    // back to the desktop, its window as it was
+    b.eval(page, "(history.back(), true)")?;
+    anyhow::ensure!(b.until(page, &format!("location.pathname === '/' && document.getElementById('viewer').checkVisibility() && {window}"), wait), "back on the desktop with {app}'s window");
+    Ok(())
 }
 
 /// A `compose` from any page but the shell's does nothing: from an app's

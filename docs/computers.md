@@ -1,6 +1,6 @@
 # Computers: the platform's contract with an image
 
-The platform side is the Computer Durable Object (`cell/src/computer.rs`),
+The platform side is the Computer Durable Object (`cell/src/computer/object.rs`),
 whose lifecycle is the pure state machine `fragment_core::computer`; the
 wire types are `fragment_proto::computer`, and its owner's routes are
 docs/api.md, Computers. The image side is any image: ours runs Hermes
@@ -52,7 +52,9 @@ an image may rely on this:
   A port tab merely open holds nothing (Paul, 2026-11-18: "an open tab,
   without any action touching the agent, should not keep the agent awake
   indefinitely"). An always-on seat's computer never sleeps (decision 25;
-  docs/billing.md).
+  docs/billing.md). A move's import reading its stage holds it awake, as
+  a port tab's use does, a minute apart at most (docs/migrations.md,
+  "Kept awake while it imports").
 - **It is saved** when its work ends (its last keepalive or its last
   port tab closes, and 30 s pass with no keepalive opened again), every
   15 minutes while a keepalive stays open or a port tab is in use
@@ -316,6 +318,12 @@ with its actions' routes (Restart, OK `…/notices/seen`, Later
 `…/notices/later`, Get help), and the shell
 draws them over every chat and Settings with no code of its own for any.
 
+What it keeps in the bucket is no notice, however much: its owner's
+Storage says it all the time (`kept`: its saves and its disk together, as
+its last daily count found, and a month of them at the deployment's
+price; docs/ledger.md, "A computer's storage"). Paul, 2026-12-02: "too
+minimal to bother the user about".
+
 - **One way back: Restart** (`POST /api/computers/{id}/restart`): the
   sleep and fresh start above. It names the start its owner saw, so
   pressed twice it restarts once, and the ledger is asked first, as for a
@@ -429,6 +437,9 @@ What every image may rely on, and must do.
 | `FRAGMENT_MODEL` | `http://model.fragment.internal` |
 | `FRAGMENT_IMAGE` | the pinned image's name and digest |
 | `RESTORE_PENDING` | `1` when `/data` is being restored |
+| `FRAGMENT_DISK` | `fpac` when it mounts `/data` from its disk (below, "A disk") |
+| `FRAGMENT_DISK_FLUSH_MS` | on a disk, how long its boot waits for its final flush at its stop: past the platform's own wait (below, "A disk") |
+| `FRAGMENT_INTERNAL_PIN` | where its runtime takes the platform's names, an IPv4 address: the image pins them there at once (below, "The platform's names"); absent on celld |
 
 The guest holds no credential. Every request to those hosts, and to a
 provider's host (below, "Connections and operator keys"), goes through
@@ -441,11 +452,89 @@ its owner's Vault: beside the container's start when the start holds its
 guest until it lets it go (a restore's gate; a snapshot's hold, when its
 save was held), and caught before that; before the start when its guest
 runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
-no guest runs with one uncaught. HTTPS to an intercepted host is
+no guest runs with one uncaught. A container takes 128 intercept
+entries, and one past them fails its start: a host costs 2 on each scheme
+it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
+catalog and Vault host on HTTPS alone. An intercept is never taken back
+while its container runs, so a Vault host moved, or a catalog host a
+deploy adds (a takeover's), is registered beside the old one until it
+stops. So a deployment's catalog is held to the room the platform's
+hosts, a person's Vault (8 hosts, which each secret's put holds it to:
+docs/secrets.md) and 8 more such gains leave, 43 hosts: its config's
+check refuses one past it, naming how many it catches
+(`fragment_core::computer::egress`). So a start has room, unless its
+Vault was over 8 hosts from before the cap. Past the gains, a new host
+goes uncaught until the next start (FIN-612), and a takeover that can't
+register one fails until its container stops.
+
+Catalog and Vault hosts were caught on plain HTTP too until 2026-12-01,
+so that a call to `http://` was swapped and sent on over HTTPS, and
+FIN-812's first design (#1427) kept that, weighing HTTPS alone and
+setting it aside. It is reversed: at 4 entries a host, every catalog host
+caught by every computer, the connection rollout's 32 hosts alone took all
+128, with no room for a Vault. On HTTPS alone a host costs 2. A container
+started before the change keeps its plain-HTTP entries through a
+takeover, so a deploy that adds catalog hosts waits until those have
+stopped (each computer's next sleep or wake starts fresh). A guest's
+SDK calls its provider over HTTPS; a plain-HTTP call to a provider's host
+now goes out uncaught, carrying its placeholder, and fails at the
+provider. No credential crosses the internet either way: a guest holds
+none, only placeholders, and the swap sends a credential over HTTPS
+alone. HTTPS to an intercepted host is
 signed by Cloudflare's containers CA, which the runtime puts at
 `/etc/cloudflare/certs/cloudflare-containers-ca.crt`: an image trusts it
 wherever its tools read trust (our Hermes image: the system bundle,
 Node's, and its Chromium's policy).
+
+### The platform's names
+
+A guest reaches the platform at names that are not in public DNS
+(`api.`, `model.`, `fpac.` and `codestorage.fragment.internal`, and the
+Sandbox SDK's `backups.sandbox.internal`). On Cloudflare a container's
+`resolv.conf` names public resolvers alone (1.1.1.1, 9.9.9.9,
+2606:4700:4700::1111), and its network sends them even a lookup of an
+intercepted name first, answering that name itself (`11.9.0.1`) only once
+they reply: a resolver that does not answer from its location fails the
+lookup (EAI_AGAIN), though the platform is up. On 2026-12-04 that stopped
+two production computers' model calls and saves for most of an hour
+(FIN-1065). Its intercepts match a request's Host, or its TLS server name,
+at any address: measured on preview that day, at the placeholder, at an
+address no one routes, and at 1.1.1.1 (local workerd's sidecar,
+proxy-everything, works the same way at `11.0.0.1`).
+
+So a start names that address (`FRAGMENT_INTERNAL_PIN`, from the
+deployment's `FRAGMENT_COMPUTER_PIN`), and the image's first program
+writes it for every one of those names in `/etc/hosts` at once, before
+anything looks one up (`fragment_bridge::hosts`: Hermes' pre-init, the
+stub's PID 1): no lookup of a platform name then asks anyone. Cloudflare
+mounts that file read-only (its PID 1 holds CAP_SYS_ADMIN): the pinned
+copy, `/run/fragment-hosts`, is bound over it. A hosts
+file that already names one of them (Docker's `--add-host`, an operator's)
+is left as it is. In the background the guest then asks the resolvers for
+the runtime's own answer, once one answers: one that differs is pinned
+instead, and said. celld's engine names none: it answers each name itself,
+at an address of its own that its egress takes the name from, and asks
+no one. What still asks public DNS: that background check, and every
+public name the guest reaches (the agent's own web, and a connection's or
+operator key's provider, whose credential the swap adds by the TLS server
+name).
+
+The check runs again every 5 minutes, all its life
+(`BRIDGE_DNS_CHECK_MS`; the stub's every 5 s). The guest tells its
+Computer what came of it on its next read of its view
+(`fragment_bridge::reach`): the pin; its check (`failing` from the round
+that went unanswered, until one answers); and its bridge's own calls to
+the platform that got no answer since its last read, from when. Its
+owner is told, not Finite (Paul, 2026-12-05; FIN-1108). The Computer keeps
+one row (`fragment_core::computer::reach`) and says it as a notice:
+- "Your computer can't look up web addresses" while public DNS fails and
+  it is awake;
+- "Your computer couldn't reach Finite" for a day after its calls went
+  unanswered 5 minutes or more.
+
+The route's line of it names no computer or agent: a count for the
+fleet's. On 2026-12-04 a guest that could not reach the platform said so
+only to itself.
 
 ### Its process
 
@@ -461,7 +550,9 @@ Node's, and its Chromium's policy).
 - A snapshot keeps the files, not the processes: a start from one runs
   the entrypoint again.
 - SIGTERM means stop now: flush and exit within 5 s. `/data` was saved
-  before the signal; whatever is written after it may be lost.
+  before the signal; whatever is written after it may be lost. On a disk
+  it ends with its disk's final flush, which the DO waits for
+  (`DISK_EXIT_WAIT_MS`, 150 s; below, "A disk").
 
 ### What every image carries
 
@@ -475,18 +566,25 @@ Node's, and its Chromium's policy).
 ### The hold
 
 A handshake before every save. The DO removes `/run/computer/held`,
-touches `/run/computer/hold`, and waits up to `HOLD_WAIT_MS` (20 s) for
-the guest to touch `/run/computer/held`: its answer that it claims
-nothing now (no claim in flight, none new while the hold exists) and has
-copied what a hot copy would tear. Then the DO saves. An awake save lets
-go (it removes the files) once its home's record is taken, the rest of
-`/data` with the copies in it, and takes its work's while its guest
-works: the hold never made the work whole (what the guest already claimed
-writes to it during any save, and nothing in it is copied under the
-hold). A sleep keeps the hold until its container is gone. A guest that
-never answers is saved anyway, the save recorded as not `held`. What the
-guest already claimed may run on. A fresh container never has the files:
-the DO removes them from one started from a snapshot.
+touches `/run/computer/hold` and `/run/computer/saving`, and waits up to
+`HOLD_WAIT_MS` (20 s) for the guest to touch `/run/computer/held`: its
+answer that it claims nothing now (no claim in flight, none new while the
+hold exists) and has copied what a hot copy would tear. Then the DO
+saves. An awake save lets go of the hold (it removes `hold`, `held`, and
+`unheld`) once its home's record is taken, the rest of `/data` with the
+copies in it, and takes its work's while its guest works: the hold never
+made the work whole (what the guest already claimed writes to it during
+any save, and nothing in it is copied under the hold). `/run/computer/saving`
+stays in place until `/data/work` and the post-save disk read finish, so
+the guest's load watcher ignores the backup's own CPU and network without
+blocking new claims; the DO removes it when the save ends or fails, and
+retries via the lifecycle alarm if that cleanup fails transiently or an
+isolate restarts mid-cleanup (never touching a newer save's marker), while
+the bridge also ignores a marker older than 15 minutes (`SAVING_MARKER_MAX_AGE_MS`). A
+sleep keeps both until its container is gone. A guest that never answers
+is saved anyway, the save recorded as not `held`. What the guest already
+claimed may run on. A fresh container never has the files: the DO removes
+them from one started from a snapshot.
 
 - **What the save leaves out.** `held` may name, one per line, what the
   save of `/data` leaves out: gitignore patterns relative to `/data`, the
@@ -524,6 +622,268 @@ the DO removes them from one started from a snapshot.
   save is unusable, and the DO starts again at once from the save before
   it. Any other: the check failed, a failed start like any.
 
+### A disk
+
+A computer made while its image is one its deployment puts on disks
+(`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
+production's off) is on a disk for good: its `/data` is ext4 on a lazy
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.3 our
+images pin by its SHA-256), whose bytes are objects in the platform's
+bucket under `disks/<its id's hex>/`. A computer with saves moves onto
+one at a sleep (below, "A move onto a disk"). Its pin refuses an image
+the deployment does not put on disks.
+
+- **What it keeps.** Its Computer DO keeps the disk's head (Computer
+  step 10, `disk`): the newest checkpoint its daemon posted, whether that
+  life ended clean, and the head before its newest life's, the one a
+  start falls back to. The head moves only by
+  `fragment_core::computer::fpac::decide`, FPAC's own rules, and only
+  from the life that runs. Everything else is files: objects named by
+  life, put once, never overwritten.
+- **Its route.** Each start registers `fpac.fragment.internal` beside
+  the platform's hosts (`cell/fpac.mjs`), by FPAC's contract: `GET
+  /open` names the disk, that life's epoch (its generation), its volume
+  (20,000 MiB) and its head; `GET` and `PUT /o/<name>` read and put
+  objects (bodies streamed, a put checked against its SHA-256 and refused
+  over an existing name, only under its own epoch); `POST /head` goes to
+  the DO's rules.
+  Beside the contract, the platform's own `POST /unusable {why, blank,
+  unmountable}`: its boot's word that the head it was handed will not
+  open, which the route sends on with that life's epoch and that head.
+  A post's body is read within its bound as it comes. The guest names no
+  disk and holds no credential.
+- **Its start.** No restore, no gate, no snapshot: `FRAGMENT_DISK=fpac`,
+  and the image's boot mounts `/data` before anything reads it, its
+  daemon's log and status on a tmpfs at `/run/fpac` (never on the disk
+  its cache fills). The DO waits for its guest's first read of its view
+  (`DISK_ALIVE_MS`, 2 minutes): that read says what its mount did. A head
+  that will not open, its boot says (`POST /unusable` on its disk's
+  route) and then waits to be destroyed; the DO takes it from the life
+  that runs alone, the start fails as `unusable`, and, while the head
+  stored is still the one that start was handed, the head falls back to
+  the one before it, and it starts again at once, no strike (that life's
+  writes since lost, and logged). With none before it, a strike as any
+  failed start. A disk none of whose lives came up (its guest never ran:
+  a new disk's first boot ships its format before its first read, so one
+  that came up was whole; a guest's read keeps its disk as come up before
+  the read is heard or answered, the running life's alone: a disk start's
+  API route names its life) holds nothing of anyone's: whatever its boot
+  found (its device blank, `blank`; its filesystem unmountable, a format
+  cut short, `unmountable`), it starts again as a new disk. So does a
+  blank device none of whose heads names a checkpoint. A head that will
+  not open on a disk that came up keeps what shipped, for an operator,
+  never started over; a filesystem that will not mount there is tried
+  again as it is (a mount's error may pass), never rolled back past.
+- **Its sleep is a signal and a wait.** Its port tabs close; the DO
+  reads its owner's Storage from its `/data`'s own filesystem (one `df`,
+  its used bytes its data: nothing in a sleep grows with its files, and a
+  walk of them would); what takes it, folder by folder, is the walk an
+  export's save or a file's delete makes; it reads its
+  daemon's status (`fpac status`) until nothing is unshipped, at most
+  `DISK_DRAIN_MS` (45 s), and a wake meanwhile cancels the sleep
+  as a hold's wake does. It never stops with writes in it unshipped: a
+  wait that ends with some left, or no word of them, keeps its container,
+  awake again, as a sleep whose save failed does, and its next sleep waits
+  again; past the unsaved bound it stops anyway, saying what was lost.
+  Drained, SIGTERM; its image's boot stops its own
+  programs, then ends every other process in its container (all but its
+  init's own: `fragment_bridge::disk::end_others`), so its daemon's final
+  flush unmounts `/data`, ships what is left and posts a clean head. A
+  process left holding `/data` made FPAC freeze it instead, and that
+  process's next write waited beyond any signal, so its container never
+  exited (FIN-1175). The DO waits for the container to exit
+  (`DISK_EXIT_WAIT_MS`), destroys it, and logs its sleep's line. A final
+  flush that cannot land (its store unreachable: FPAC tries again) keeps
+  the container (FIN-783): signalled once (its runtime's idle stop moved
+  past its guest's wait first, so that safety net doesn't cut it short),
+  each wait for its exit never past what it keeps, its stop looked at
+  every minute, until the flush lands and it exits, or what it keeps
+  passes from that signal: the unsaved bound its start told its guest
+  (`fpac::flush_kept_ms`: never under its exit wait, at most five
+  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), and its
+  daemon asks its storage again until it answers (FPAC v0.1.1: its final
+  checkpoint's map page loads too), so the platform's destroy, not the
+  guest, ends one that never lands; a destroy
+  that fails keeps the stop on while its guest's own wait lasts, then its
+  life ends and the next start waits for that container to go, as any
+  start after a failed destroy does. That one, or any final
+  flush that posted no clean head, ends its life unsaved, saying its last
+  moments' writes may not have shipped. A wake meanwhile starts once the
+  stop has ended. A disk's stop is never its owner's time: its awake
+  time is metered to its stop's beginning (docs/ledger.md). A crash loses at most what its daemon had not shipped, about a
+  second of synced writes: the next mount replays the life's segments
+  past its last checkpoint, up to the last flush that shipped whole. The
+  packs a wake fetches only fill its cache where the disk's map agrees
+  (FPAC v0.1.3; v0.1.2 could hand a crash's next wake a file block as it
+  stood before the crash, FIN-933, and a page it then wrote keeps that).
+- **No saves of its own.** A disk is saved only for its owner's export:
+  the export asks its computer for a save taken after it began, which is
+  taken awake under the hold as any awake save (waking it, so an export
+  costs its awake time; one it may not wake has none to give), and looks
+  again every 20 s for at most 20 minutes from its first look, then goes on
+  without it, saying so. The ask is for a computer that runs (one whose
+  start or life ended has none) and the export's last look drops it; the
+  export asks again while it waits, and one that asks once a save landed
+  since its export began takes no second. On a disk, Hermes' boot never puts a hold's
+  copies back: the live databases are newer. Its view lists those
+  saves; no start restores one; `restored.from` is `disk`.
+- **What an image does.** It carries `/usr/local/bin/fpac` and `mke2fs`
+  1.47 or later (a new disk's ext4), and on `FRAGMENT_DISK=fpac` mounts
+  `/data` with it, waits for the mount (on a new disk, until its format
+  has shipped), says what it did with its first read of its view, tells
+  a head that will not open, a blank device or an unmountable filesystem
+  apart in its word, and on SIGTERM ends every other process in its
+  container, then waits for its daemon's final flush, before it exits
+  (`fragment_bridge::disk`: our Hermes image's boot, and the stub's
+  bridge as its PID 1). The runtime gives its container FUSE
+  and a loop device: Cloudflare's does, and krun's on a self-hosted box;
+  workerd's Docker does not.
+- **The cleaner** (FIN-783): what no head its start may open from needs
+  leaves the bucket, by FPAC's own rule (finitecomputer/fpac
+  docs/design.md, "The cleaner"), planned from the heads its DO stores,
+  never from a guest's word. It is a Worker of its own
+  (cell/src/cleaner.rs, `--no-default-features --features cleaner`;
+  Paul, 2026-12-01: like the
+  admin split), bound to the bucket alone, which a sleeping computer's
+  alarm asks for a pass at most once a day, after its daily count of what
+  it keeps has had its try, however that ended (each on a bound of its
+  own, so neither holds up the other, and nothing is deleted while the
+  count lists): on a disk, asleep (no life writes beside it), its head a
+  clean sleep's. A pass lists the
+  disk's prefix whole (`cleaner::LIST_PAGES`) or plans nothing; reads the
+  head's checkpoint and the two before it (FPAC's three) and the checkpoint
+  of the head it falls back to (`back`, which a life that checkpointed
+  often may have pushed out of those three), each checked against the sum
+  its head names or R2's own, and against its name; and keeps everything each names, the
+  segments a replay from any of them reads, every object of the older of
+  those two heads' lives and of every later life, and every object
+  younger than a day (`clean::CLEAN_AGE_MS_MIN`). The rest goes, at most a
+  thousand a pass (`clean::DELETES_MAX`); the next day's pass takes what is
+  left. The DO gives each pass a turn (its count lists nothing meanwhile),
+  and the pass deletes only well within it (`clean::may_delete`), however
+  long the cleaner runs on after the DO stops waiting. A wake meanwhile is
+  safe: nothing a head it may open needs is
+  planned, and the DO commits nothing from a pass. A deployment deletes
+  only when its config says `computers.disk_cleaner: "delete"`
+  (`FRAGMENT_DISK_CLEANER`); otherwise the cleaner plans alone and logs
+  what it would delete (Paul, 2026-12-01: plan-only until he flips it).
+- **Compaction** (FIN-783): a disk that rewrites its files keeps
+  segments mostly dead, which no delete pass can take while a kept
+  checkpoint names what lives in them. After a pass, in the same turn and
+  only where the cleaner deletes, the DO mints a life of the platform's
+  own (`Lifecycle::mint`: the next start's number, so any later wake's is
+  higher), marks it the one compacting, and makes it never charged for
+  its writes (`Written::platform`). The cleaner Worker runs FPAC's own
+  `clean::compact` as that life (`fragment_core::computer::compact`),
+  taken in rounds of reads from the bucket: it writes the live extents of
+  the segments under half live, the emptiest first, `compact::PASS_BYTES`
+  a pass, into new objects under its own epoch (put only where none is),
+  and a checkpoint naming them. Before its head is answered, every extent
+  it moved is read back from the bucket through the new head and checked
+  against the bytes the old head named; any other answer posts nothing.
+  The DO takes that head by the head's one rule (`take_head`,
+  `fpac::poster`): while no life runs and no start came since its epoch,
+  so a wake meanwhile wins and the compaction's head is refused. Taken,
+  its head's `back` is the one before, which a start falls back to; not
+  taken, what it put is named by no head and goes with a later pass.
+- **A wipe** deletes its disk's objects with its saves', and is done only
+  with a list begun `WIPE_SETTLE_MS` (2 minutes) after its container was
+  gone: a put its route took before then, landing after an earlier list,
+  or one whose delete failed, goes too (R2 promises no bound for a put in
+  flight; two minutes is past what it takes in practice). Each of the
+  wipe's calls waits that out within its own time, so an operator's
+  `fragment operator wipe --yes` goes on through it.
+
+### A move onto a disk
+
+A computer with saves whose image its deployment puts on disks (preview's
+setting; production's is empty, so no computer there moves) moves onto a
+disk at a sleep (FIN-851). Before the switch its saves are its only
+authority; after it, its disk is, as a computer made on one.
+
+- **When.** At the stop of a sleep whose save worked (an idle sleep, its
+  owner's, a Restart's, an image update's), while its container still
+  runs, before any snapshot. Not with an image that has no
+  `/usr/local/bin/computer-move`, nor once three tries failed; neither
+  spends a try. Each wait says why on its line (`"move": "not now"`).
+- **Its stop stays open while it moves,** as a disk's final flush keeps
+  it (FIN-783). Each step runs as a job of its own in the guest (`setsid`,
+  its output and pid under `/run/fpac-move`); the stop's pass reads its
+  status every `moving::POLL_MS` (2 s) within its drive's time, then
+  leaves it to the stop's next look (`STOP_LOOK_MS`) or an overdue stop,
+  in whatever isolate runs it: the step is meta (`move_step`). Its
+  container is armed to idle past the move's bound
+  (`moving::MOVE_MAX_MS`, 60 minutes from its beginning, which fails it);
+  each job is told to end 30 s before that.
+- **A wake gives way.** A wake asked as it moves (anything but its
+  owner's Restart, whose start waits for it) kills the step's job (`kill
+  -KILL -<pid>`, its whole group, seen gone; dash takes no `--` there) and
+  ends that sleep's move, no try spent, unless its check is done (its
+  switch is at once); its start follows. A wake between passes asks for
+  its stop's look at once. A kill not seen to end its job leaves the stop
+  no snapshot.
+- **Room.** Each step's daemon gets a cache sized to what the container's
+  disk has free once FPAC's unshipped budget (4 GiB), its headroom (2
+  GiB) and 512 MiB more are left: at most 2 GiB, at least 256 MiB
+  (`--cache-max`, so FPAC's own floor of three budgets free, 14 GiB, is
+  not asked); the copy leaves its 512 MiB for what it writes beside its
+  disk, which its check, after it, may use. With less, either step waits
+  for a later sleep, no try spent.
+  On a container of about 17.4 GB free under Hermes' image, a `/data` up
+  to about 10 GB moves.
+- **The copy** (`computer-move copy`, `fragment_bridge::moving`): its
+  route armed for a new disk under its own prefix (that life's epoch, no
+  head), a second FPAC daemon mounts it beside `/data` with its own state
+  and cache, and `/data` is copied onto it: everything but what the hold's
+  answer left out of the save, read as the save reads it (`/data`'s record
+  leaves out every pattern; its work's, only those under `/work/`), each
+  file hashed as it is read, its owner, mode and times kept. An entry gone
+  as the copy reaches it (deleted, or moved to a path it had passed) makes
+  the copy wait for a later sleep, no try spent; a `/data` holding
+  `lost+found`, or another filesystem under it, fails the move rather
+  than leaving a hole.
+  Our Hermes image puts its hold's database copies where a restore's check
+  puts them back, their live files and sidecars never copied, so the disk
+  starts as a restore of that save would; while a database that check
+  reads has no copy this hold (kept live, locked by its owner), the copy
+  waits for a later sleep, no try spent. Its daemon's final flush ships it
+  all and posts a clean head, which the DO keeps apart from any disk row
+  (`move_head`).
+- **The check** (`computer-move check`): its route armed again, handed
+  that head, as the life after it; FPAC's read-only mount (since v0.1.2), its
+  own cache, so every byte comes from storage, reads every file back
+  against the copy's manifest: every entry, its kind, size, mode, owner,
+  times and SHA-256 (a link: its target). Anything else fails the move.
+- **The switch** is one transaction: its disk's row with that head, come
+  up (a disk with someone's files, never started over), its lifecycle a
+  disk's, its saves set aside from then (kept apart from the rotation its
+  exports' saves make on its disk; the newest six), its move's state gone; refused if a pin as it
+  moved named an image that mounts no disk. The stop goes on, no
+  snapshot; its next start mounts the disk.
+- **A failed move** (a step's error, its bound passed, a head not clean,
+  the check's difference, its stop ended another way, its container gone)
+  spends a try and changes nothing of its saves; its stop goes on as
+  a saves computer's. What the try put under its prefix is deleted at the
+  next try, before anything is put again, and by a wipe. Each line says
+  why (`"move": "failed"`), and the third says its tries are spent.
+- **Its saves** stay a week after it moved (`moving::SAVES_KEPT_MS`), then
+  go at a sleep, their records deleted. In that week an operator's start
+  from one of them takes it back off its disk, in one transaction with
+  the choice (one refused changes nothing): its next wake restores that
+  save, it never moves again by itself, and what its disk holds stays in
+  the bucket until its wipe. A start from any other save, on a disk, is
+  refused: no start would restore it.
+- **What it keeps** is meta its releases before ignore, never a row of
+  `disk` before the switch (`moving.rs`): the start whose stop runs a move,
+  its step and when it began, its disk's head, its tries, that a try may
+  have left objects, and when it moved. A release before this one finds
+  a move under way in none of it: its stop goes on as a saves
+  computer's, and the move's leftovers are deleted at the next try.
+- **What an image does.** It carries `/usr/local/bin/computer-move`, with
+  `copy` and `check --ms <bound>`, each printing one JSON line last
+  (`copied`, `checked`, `waits` or `failed`) and exiting 0 only when it
+  did all it says; the steps run as root.
+
 ### Saves and what a wake restores
 
 - A computer keeps its newest three saves (`SAVES_KEPT`), and the one its
@@ -532,13 +892,27 @@ the DO removes them from one started from a snapshot.
   under the hold; its view lists them (`saves`), newest first, each
   saying whether its guest answered (`held`).
 - **A wake restores the current save**, the newest not set aside nor found
-  unusable. A
-  start whose save will never restore (its archive gone or altered)
-  marks it unusable and starts again at once from the one before, with no
-  strike against the computer. A read of its archive that storage failed
-  (R2 answered an error) is asked again a few times within the restore
-  (`cell/backup-reads.mjs`), since the SDK's shim would fail the whole
-  start on one.
+  unusable. (A computer on a disk restores no save: its start mounts its
+  disk, whose blocks FPAC checks, and a head that will not open falls back
+  by "A disk"'s rule. Neither the restore's retry below nor a save found
+  unusable applies to it.) A
+  start whose save will never restore (its archive gone, or R2's own copy
+  not its record) marks it unusable and starts again at once from the one
+  before, with no strike against the computer. A read of its archive that
+  storage failed (R2 answered an error) is asked again a few times within
+  the restore (`cell/backups.mjs`), since the SDK's shim would fail the
+  whole start on one.
+- **A restore whose bytes came damaged is asked again** (FIN-784): bytes
+  have come the right length with the wrong contents on their way into a
+  container (FIN-775). The SDK's shim checks what a restore downloads
+  against its record's size and SHA-256 (the shim's own hash of what it
+  made) and reports a mismatch as `BACKUP_INTEGRITY`. Such a restore is
+  asked again at once, three tries in all within its own bound
+  (`cell/backups.mjs`), and a save is found unusable, as above, only once
+  every try came damaged, or a try after a damaged one failed otherwise.
+  Damage on the way in is rare enough that three in a row say the copy
+  itself is bad. A save is still checked for length alone as it reaches
+  R2; FPAC's checksummed blocks replace saves (FIN-744).
 - **A save too big for its disk is set aside** (Paul, 2026-11-20:
   "rollback is preferred to being stuck"). A restore can need a little
   more room than the life that saved it used: the sandbox runtime stops
@@ -790,7 +1164,7 @@ minute), or its life ends, whichever is first.
   crash, an always-on start, or an ask an earlier isolate heard). A wake's
   fallback and retries carry its first ask.
 - `path`: `snapshot`, `restore` (the image, then the save whole), `fresh`
-  (no save yet).
+  (no save yet), `disk` (its disk mounted: "A disk").
 - `why`, for a restore, the first that holds: `off` (no snapshots here),
   `restart`, `aside` (its newer saves were set aside: an operator's
   choice, or too big for its disk), `unusable`
@@ -812,14 +1186,36 @@ minute), or its life ends, whichever is first.
   When its bridge follows its chats is not visible to the DO, so it is
   left out.
 
+- `disk`, a start on a disk: `mountMs` (its daemon's start to its
+  mount, as its boot saw it), `misses` (extents a read fetched by its
+  first view read), `refetches` (its fetches made again: a checksum that
+  did not match, or the remote unavailable), and `sleptUnshipped` (the
+  bytes its last sleep's wait left for the final flush), each left out
+  when unknown. A start whose head would not open fails `unusable`.
+
 The line is in memory until it is written: a deploy or a crash of the
 platform during a start, or before its first turn, loses that start's line.
+
+### The sleep line
+
+A disk's sleep logs one line too (`start_line::sleep_line`), as its stop
+ends, at most 512 bytes:
+
+```json
+{"sleep":{"generation":7,"unshipped":0,"misses":41,"refetches":0,"drainMs":180,"stopMs":2900,"exited":true,"clean":true},"computer":"computer:17c33cdf88c6d1d8f58b7a0f"}
+```
+
+`unshipped`, `misses` and `refetches` are its daemon's as its wait last
+read them (left out when unread); `drainMs` the wait, `stopMs` the
+signal to the container gone; `exited`, its guest exited within
+`DISK_EXIT_WAIT_MS`; `clean`, its head after it is that life's and marks
+a clean sleep (the next mount replays nothing).
 
 ### Bounds
 
 Every step the DO takes in a container ends within a bound, and one past
 it fails (the Sandbox SDK times out nothing): the consts beside
-`SLEEP_STEPS_MS` in cell/src/computer.rs, each within the lifecycle's
+`SLEEP_STEPS_MS` in cell/src/computer/object.rs, each within the lifecycle's
 deadline for its phase, checked as the cell compiles. A save's steps run
 in the Durable Object alarm whose events asked for them, which Cloudflare
 ends at 15 minutes: a sleep's hold, save and stop fit one alarm, and its
@@ -856,7 +1252,10 @@ sleep answers within 14 minutes.
   sign its hash, at most 32 MiB, but a blob's upload (`PUT
   /api/f/{name}/blobs/{sha256}`): that streams through with its declared
   length and no payload hash, as from the internet (the signature binds
-  the URL, which names the hash), at most `BLOB_MAX_BYTES`.
+  the URL, which names the hash), at most `BLOB_MAX_BYTES`. A request
+  `for` its owner is signed as whose ask the agent's open turns prove
+  (below; docs/api.md, "An agent's computer proves who asked"): its `for`
+  traded for their mandate, or for none where it acts as itself, or 403.
 - Without the header only the computer's own routes answer:
   - `GET /api/computer`: its own view, proto's `ComputerView` without
     `notices` and with what only the guest is given: each agent's
@@ -879,6 +1278,21 @@ sleep answers within 14 minutes.
     redeemed with its door's public key (docs/api.md, "An agent's
     doors").
   - `GET /api/computer/relay?host=&port=`: the XFTP relay, below.
+  - On a disk (below, "A disk"): `GET /api/computer` with
+    `diskMountMs`, `diskMisses` and `diskRefetches` (each a number, any
+    left out), what its mount did, which the start's line takes from its
+    first read.
+  - `GET /api/computer` with:
+    - `pin` (`pinned`, `theirs` or `unpinned`) and `dns` (`ok`,
+      `repinned` or `failing`, with `dnsSince` in ms while failing), when
+      either changed;
+    - `failed`, `lookups` and `failedSince` (numbers) when its own calls
+      to the platform got no answer since its last read, a lookup's
+      failure among them.
+    
+    It's what it says of reaching what its agents need (above, "The
+    platform's names"). Its owner is told (its `unreached` notice). The
+    route logs one line of it naming no computer (`"guest": "reach"`).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
   sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
   computer on each new record from anyone but that computer's own agents.
@@ -922,8 +1336,8 @@ The deployment's `connectors` (`FRAGMENT_CONNECTORS`;
 and the exact endpoints a computer's relay carries for each: `[{id,
 relayTargets: [{host, port}]}]`, each an exact public DNS name on a
 nonzero port. Absent, the cell's default: `simplex`, with `relay::HOSTS`
-on 443, and `telegram` (a hosted connector, templates/telegram: no
-relay). `[]` is the kill switch: no door is linked, redeemed or checked,
+on 443, `telegram` (a hosted connector, templates/telegram: no
+relay) and `slack` (another, templates/slack). `[]` is the kill switch: no door is linked, redeemed or checked,
 and no relay opens; an owner may still unlink. A computer's relay offer
 and admission read the same policy, for the connectors its agents are
 allowed; the relay's bounds stay the computer's.
@@ -964,10 +1378,15 @@ Any other path is 404, unmetered.
   models by those ids and reads them again while awake: a change of the
   deployment's `models` is a deploy, no new image, and an id no slot runs
   is refused (400). The route's names keep working.
-- **Each route.** The view's `models.routes` names the routes `cheap` and
-  `medium` (each the route of that name, else the deployment's default:
-  what an image older than the list reads): its label, whether it is
-  private, and its fallback's and vision model's ids.
+- **Each route.** The view's `models.choices` lists every route of the
+  deployment's, in its config's order (FIN-1185): its `name` (what
+  `agent.json`'s `tier` stores and `x-fragment-tier` says), its `label`,
+  whether it is `private`, and the ids of its model, its fallback and its
+  vision model; `models.default` names the default route, which an agent
+  naming no route, or one not listed, runs on. Beside them, for an image
+  older than the list, `cheap`, `medium`, `fallback`, `vision` and
+  `routes.{cheap,medium}` (each the route of that name, else the
+  default; docs/technical-debt-ledger.md).
 - **A slot's own fallback.** A call that fails before answering is made
   once more on its slot's fallback, however it named the slot, and never
   a third time. A call that streams nothing is the runtime's own to give
@@ -981,7 +1400,7 @@ Any other path is 404, unmetered.
   tools call (web search, `x_search`, image generation), and an owner's
   own model.
 - **Fast and Deep** (decision 65). Each route runs Fast, its own slot, for
-  its agents' turns, and Deep for their delegates. `models.routes` carries
+  its agents' turns, and Deep for their delegates. `models.choices` carries
   each route's `reasoning` (Fast's effort) and `deep` (`{id, reasoning?,
   fallback?}`), absent when the deployment names none; an image copies
   them into each profile, and one that reads neither runs delegates on
@@ -1011,8 +1430,10 @@ any SDK or CLI works unmodified, with no header of ours. The real
 credential is added only at the computer's egress, and only toward the
 provider's own hosts.
 
-- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`;
-  `fragment_core::catalog`): each row a provider, its kind (a
+- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`,
+  then `FRAGMENT_PROVIDERS_2` and on: each Worker variable a list of whole
+  rows within Cloudflare's 5 KB a variable; `fragment_core::catalog`):
+  each row a provider, its kind (a
   `connection` through WorkOS Pipes, as the person; an `operator` key,
   metered to the agent's owner at its row's `price`, else the price
   book's; or an `own` key the person gives), its
@@ -1047,8 +1468,9 @@ provider's own hosts.
   its guest's request), and the Vault takes one only where its person said
   nothing since. Until then its views list the keys it still owes. A
   sign-in begun there finishes from there.
-- **The intercept** catches the catalog's hosts on HTTPS and HTTP, sends
-  on over HTTPS, and swaps each placeholder where its row says it goes
+- **The intercept** catches the catalog's hosts on HTTPS (a plain-HTTP
+  call goes out uncaught: "Environment", above), sends on over HTTPS, and
+  swaps each placeholder where its row says it goes
   (`swap::Plan`). It refuses the request, reaching no provider, for a
   placeholder sent to a host not its provider's, in a place its row does
   not name, forged or naming an agent not on this computer now, of a
@@ -1095,8 +1517,11 @@ provider's own hosts.
 - **Who may use what.** An agent may use every provider its owner has
   (decision 44); its owner may narrow it to a list, a specialization
   rather than a wall. Where a connection takes several accounts, each
-  agent uses the one its owner picked, else the oldest connected; its
-  placeholder is the same. Both are the agent fragment's (`meta`
+  agent may use every connected account by default or a subset its owner
+  allows (`account_sets`), with one provider-level placeholder for its
+  default account (its owner's per-agent pick, else the owner's chosen
+  default, else oldest connected) and an account-bound placeholder per
+  allowed connected account for explicit selection. Both are the agent fragment's (`meta`
   `grants`, `fragment_core::grants`), changed only by its owner in
   person through their computer's routes. The computer asks the agent's
   fragment for them at each request it swaps and each read of a view,
@@ -1106,6 +1531,13 @@ provider's own hosts.
   (`grants::Owed`): an agent's next ask carries its row, taken whole by a
   fragment holding none of its own and ignored by one that does
   (`grants::answered`), then forgotten.
+- **Someone else's ask** (FIN-720). While a turn of anyone but its owner
+  is open, the agent uses what its owner lends that place (docs/api.md,
+  "An agent's lend"), asked of the place by its agent's fragment with its
+  grants at each request: an operator key by `spend`, a connection or a
+  Vault secret by `accounts`. One not
+  lent is refused before any provider (403, saying the owner hasn't lent
+  it), and a Vault's fill is never asked for.
 - Each call a provider answered is counted as its agent's in the owner's
   ledger (docs/ledger.md, "Usage"), after the answer; an operator key's
   is charged to its agent's owner too. A computer from before kept its
@@ -1124,7 +1556,10 @@ provider's own hosts.
   The intercept asks the Vault for it per
   request, plans it beside the catalog's rows, and names each value it
   filled in the answer (`{{name}}`); a Nostr key's is a signature the
-  Vault makes. A Vault's calls are not counted in usage.
+  Vault makes. A Vault's calls are not counted in usage. An agent asks
+  its person for one (`fragment vault ask`; docs/secrets.md, "An agent
+  asks"); once saved, its CLI reads the view, which arms the new hosts,
+  and prints the placeholder.
 
 ### An agent's own model
 
@@ -1139,13 +1574,13 @@ agent; their account pays.
   Fast model of such a provider, and `reasoning` its effort; `model.deep`
   (`{provider?, id, reasoning?}`) its delegates', inheriting Fast's
   provider and effort when unnamed. It runs on them while its credentials
-  hold that provider with a `modelBase`; otherwise on its tier. A Deep it
+  hold that provider with a `modelBase`; otherwise on its route. A Deep it
   cannot use leaves its delegates on its own Fast, never on a platform
   Deep.
 - Its owner is shown the same rule: the view's `modelProviders`, per
   agent, are the providers whose models it may run now, and the agent's
   page shows `agent.json`'s model only while its provider is one of them,
-  else its tier's model id. An image that does not follow this rule is
+  else its route's model id. An image that does not follow this rule is
   not shown truly.
 - The platform holds no runtime code for it: the catalog row says what a
   provider offers, and the view says where its models are.
@@ -1213,19 +1648,23 @@ What our Hermes image guarantees beyond the contract:
   the computer runs loses its desktop within 10 s, its profile retired at
   the next start; switched back, its profile is written again.
 - **Its `agent.json`**, read at boot and every 10 s while awake (a change
-  is the next turn's, nothing restarted): `tier` (`cheap` unless it says
-  `medium`; `high` only with `FRAGMENT_HIGH_TIER=on`, decision 23),
+  is the next turn's, nothing restarted): `tier`, the name of the route
+  it runs on (the view's `models.default` when it names none the view
+  lists, said in its log as `profile.route_unknown`, never to the agent),
   `model` and `reasoning` (above, "An agent's own model"), and `home`
   (docs/api.md, "An agent's home"), which its system prompt tells it. Its
   bridge reads `runtime` (docs/bridge.md, "Which runtime runs an agent").
-- **Its models by their ids**, from the view: its tier's Fast as its
-  profile's model and its Deep as Hermes' `delegation.model`, each with
-  its own effort and fallback (none is Fast's chain). A stalled call
-  switches to its route's fallback after Hermes' own stale detector and
-  one retry; the next turn starts on its tier again. Every call names its
-  agent (`x-fragment-agent`, or the key `agent:<agent fragment>` where a
-  client takes no header)
-  and a tier agent's tier.
+- **Its models by their ids**, from the view's `models.choices`: its
+  route's Fast as its profile's model and its Deep as Hermes'
+  `delegation.model`, each with its own effort and fallback (none is
+  Fast's chain). A stalled call switches to its route's fallback after
+  Hermes' own stale detector and one retry; the next turn starts on its
+  route again. Every call names its agent (`x-fragment-agent`, or the key
+  `agent:<agent fragment>` where a client takes no header) and a route
+  agent's route (`x-fragment-tier`). A view that lists no routes (a cell
+  older than the list, only after a rollback past it) leaves each profile
+  as it was last written, and a new one with no model until a view lists
+  them, said as `profile.routes_unlisted`.
 - **Its work** is `/data/work/<profile>`: its terminal's working
   directory, its `~`, its temp files and its browser's profile are all
   there, so what its tools write is never Hermes' home. Its Chromium
@@ -1235,10 +1674,16 @@ What our Hermes image guarantees beyond the contract:
   online backup, and names exactly those as left out; a database it
   cannot copy (made after the copy, or held locked) is saved hot. Its
   `computer-check` puts the copies back and checks each. It also names
-  the caches a save leaves out (`held::caches`: package managers'
+  what a save leaves out whole, which it never copies nor checks: the
+  throwaway browser profiles (`held::THROWAWAY`: headless Chromium's
+  `scoped_dir*` and Hermes' launcher's own, each one browser's for its
+  life alone), then the caches (`held::caches`: package managers'
   downloads under Hermes' home and each agent's, a browser profile's
-  caches, never a person's own folder) and Claude Code's versions but the
-  one it runs, as many as fit beside its copies.
+  caches, never a person's own folder), then Claude Code's versions but
+  the one it runs, as many as fit beside its copies. Each start removes
+  the throwaway profiles the lives before left (`desktop::remove_throwaway`),
+  and a headless Chromium keeps its own in `/tmp` however it is started
+  (`hermes::CHROMIUM_HOOK`).
 - **What changes under the hold.** Hermes' gateway still writes on its
   own timers while held, each file replaced whole or appended, so a save
   holds a whole version of it; nothing else under `/data` changes (the
@@ -1262,7 +1707,12 @@ What our Hermes image guarantees beyond the contract:
   `browser_exec` share one regular Chromium and one saved profile per
   agent, which shows pages `navigator.webdriver` false, as a person's own
   browser does. It stays up as long as its desktop, whose idle stop closes
-  it first, as a person would, its cookies written. A link opened on the
+  it first, as a person would, its cookies written. A computer saved or
+  stopped with it up keeps Chromium's lock in that profile, naming a
+  browser of its last life, which kept every later browser from starting
+  (FIN-1054): each start, before anything can start a browser, removes
+  such a lock from every browser profile a save keeps
+  (`desktop::unlock_saved`). A link opened on the
   desktop (a terminal's sign-in, `xdg-open`) opens there too: it is the
   desktop's default web browser, so no dialog asks which (FIN-351).
 
@@ -1355,6 +1805,14 @@ own Bot Mode protocol is off in every profile
   placeholders an agent holds.
 - Hermes' own scheduler is off (decision 38): `hermes cron` refuses,
   pointing at `fragment schedule add --routine`.
+- Tunnels and port forwarding are not allowed (FIN-980): what a tunnel
+  exposes runs beside the agent, with its owner's connections and credit
+  behind the computer's swaps. The image ships no tunnel: `cloudflared`
+  and `ngrok` are a stand-in (`images/hermes/no-tunnel`) that exits 1
+  saying so, and to publish with `fragment deploy` instead. An agent
+  learns the rule there, when it runs one as a skill told it to;
+  `apps-finite` says the same. It is a nudge, not a wall: root can still
+  install a real one.
 
 ### Root in our Hermes image
 
@@ -1364,7 +1822,13 @@ and their agents are not fenced from each other (decisions 13, 43, 44).
 An install outside `/data` lasts until the next start from the image (a
 crash, an update, a restart; a snapshot's wake keeps it). Nothing is
 installed under `/data` at run time but what its agents install into its
-Python environment (next) and the person's own Claude Code (below). The
+Python environment (next) and the person's own Claude Code (below). On a
+disk ("A disk"), what a language's own tool installs is kept too: a login
+shell's npm global prefix, pipx's and uv's tools, and cargo's and Go's
+homes are under `/data/work` (`/etc/profile.d/fragment-disk.sh`), their
+programs first on its PATH. apt's installs are still the image's, and the
+image keeps no package lists: apt fetches them itself the first time
+root asks it for a package from Debian's archive. The
 bridge runs as root and keeps SimpleX's state from the agent's user,
 though not from its sudo.
 
@@ -1480,8 +1944,11 @@ gates it.
 
 ## Billing
 
-Awake time, operator keys' calls and model calls are metered to the
-computer's owner, and its saves are not (docs/ledger.md, "Who pays").
+Awake time, operator keys' calls, model calls, what it keeps in the
+platform's bucket (its saves and its disk, counted daily), and what its
+disk writes there (its bytes and its puts, from the same count) are
+metered to the computer's owner (docs/ledger.md, "Who pays", "A
+computer's storage" and "A computer's disk writes").
 Awake time is time the computer was shown up: from its start's `Ready`
 (or, for a start put to sleep before it, that sleep), in the intervals
 the DO hears, each alarm's at least every five minutes and each step of

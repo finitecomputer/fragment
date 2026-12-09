@@ -7,13 +7,16 @@
 // decision is Rust's (jobs.rs, computer.rs).
 import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint } from "cloudflare:workers";
 import { DirectoryBackup, DirectoryBackupGateway as SandboxGateway, SandboxBackupError, SandboxFileError } from "@cloudflare/sandbox";
-import { readAgain } from "./backup-reads.mjs";
+import { readAgain, restoreChecked } from "./backups.mjs";
+import { REAL_CLOCK, after, movedClock } from "./clock.mjs";
 import { intercept, interceptSwap, settled, startIntercepted } from "./intercepts.mjs";
+import { fpacRoute } from "./fpac.mjs";
 import { relay } from "./relay.mjs";
 import * as rs from "./build/index.js";
 // A SimpleX door's object and its container's egress: JavaScript of its
 // own (door.mjs), no Rust in the cell's Wasm
 import { DoorEgress as DoorCalls } from "./door.mjs";
+import { flipped } from "./door-rules.mjs";
 export { SimplexDoor } from "./door.mjs";
 
 // Every call a door's container makes to `door.fragment.internal` goes to
@@ -28,7 +31,7 @@ export class DoorEgress extends DoorCalls {
     if (request.method !== "GET" || (request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") return Response.json({ error: "invalid", message: "a relay is a WebSocket" }, { status: 400 });
     const target = rs.DoorRelay.target(this.env, url.searchParams.get("host") ?? "", url.searchParams.get("port") ?? "");
     if (target.error) {
-      console.log(JSON.stringify({ relay: "refused", door: this.ctx.props.door, message: target.message }));
+      console.log(JSON.stringify({ relay: "refused", door: this.ctx.props.door, error: target.error }));
       return Response.json(target, { status: 403 });
     }
     return relay(this.ctx, target, { door: this.ctx.props.door }, async () => {});
@@ -37,12 +40,24 @@ export class DoorEgress extends DoorCalls {
 
 // The Sandbox SDK's gateway between a computer's container and its saves in
 // R2, whose ranged reads (a restore's) that storage failed are asked again
-// (backup-reads.mjs); every other request is the SDK's own, once.
+// (backups.mjs); every other request is the SDK's own, once. A read grant
+// the lever `damage-restores` marks (`ContainerHost`'s `#damage`) has one
+// byte of its first range flipped on its way, its length kept.
 export class DirectoryBackupGateway extends SandboxGateway {
   fetch(request) {
     if (request.method !== "GET") return super.fetch(request);
+    const damage = this.ctx.props?.damage === true;
     const again = (tried, status) => console.log(JSON.stringify({ backup: "read again", status, tried, key: this.ctx.props?.key }));
-    return readAgain(() => super.fetch(request), again);
+    const read = async () => {
+      const answer = await super.fetch(request);
+      const range = damage && answer.status === 206 && /^bytes 0-([0-9]+)\//.exec(answer.headers.get("content-range") ?? "");
+      if (!range || !answer.body) return answer;
+      // answered at its length, as the SDK's own answer is
+      const fixed = new FixedLengthStream(Number(range[1]) + 1);
+      flipped(answer.body).pipeTo(fixed.writable).catch(() => {});
+      return new Response(fixed.readable, answer);
+    };
+    return readAgain(read, again);
   }
 }
 
@@ -79,10 +94,17 @@ export class Ledger extends DurableObject {
 }
 
 // A fragment life's search index (search_index.rs): its supervisor calls it.
+// Its Rust is a Wasm module of its own (cell/src/lib.rs, "One Worker,
+// several Wasm modules"), imported at the isolate's first index, which
+// holds every event until it is in place.
+let searchIndexWasm;
 export class SearchIndex extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.rs = new rs.SearchIndexCell(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      const wasm = await (searchIndexWasm ??= import("./build/search-index/index.js"));
+      this.rs = new wasm.SearchIndexCell(ctx, env);
+    });
   }
   fetch(request) { return this.rs.fetch(request); }
   alarm(info) { return this.rs.alarm(info); }
@@ -117,6 +139,21 @@ export class Registry extends DurableObject {
   alarm(info) { return this.rs.alarm(info); }
 }
 
+// A refusal the fragment answered one of its app's capabilities (`Files`,
+// `Search`), as the app's code reads it: its body, but the platform's own
+// failure (`host_failed`) says a fixed sentence and a reference in place
+// of its message (error.rs `app_said`), since the app may pass it on to
+// anyone, a visitor of its pages among them.
+async function refusal(resp) {
+  const text = await resp.text().catch(() => "");
+  let body = {};
+  try {
+    body = JSON.parse(text) ?? {};
+  } catch {}
+  const said = rs.InternalRoute.refused(resp.headers, text);
+  return said === undefined ? body : { ...body, message: said };
+}
+
 // The app's read access to its files (files.rs), handed to its facet as
 // `env.FILES` bound to one fragment by `props`: the app cannot name another.
 // It, `Search` and the job driver make the fragment's typed calls
@@ -134,7 +171,7 @@ export class Files extends WorkerEntrypoint {
     const resp = await this.#ask(op, body);
     if (resp.status === 404 && op === "read") return null;
     if (!resp.ok) {
-      const e = await resp.json().catch(() => ({}));
+      const e = await refusal(resp);
       throw new Error(e.message || `files.${op} answered ${resp.status}`);
     }
     return op === "read" ? new Uint8Array(await resp.arrayBuffer()) : resp.json();
@@ -155,8 +192,8 @@ export class Search extends WorkerEntrypoint {
   async #answer(op, body) {
     const { fragment } = this.ctx.props;
     const resp = await this.env.FRAGMENT.getByName(fragment).fetch(rs.InternalRoute.request(this.env, `call/search/${op}`, JSON.stringify(body)));
-    const answer = await resp.json().catch(() => ({}));
-    if (resp.ok) return { answer };
+    if (resp.ok) return { answer: await resp.json().catch(() => ({})) };
+    const answer = await refusal(resp);
     return {
       error: {
         message: answer.message || `search.${op} answered ${resp.status}`,
@@ -249,6 +286,9 @@ async function tail(stream, keep) {
   return new TextDecoder().decode(last);
 }
 
+// The bucket a computer's saves are in (computer.rs's `js::BLOBS`).
+const BACKUPS_BINDING = "BLOBS";
+
 // A container step that answered nothing within its bound: its name
 // (`step`) and the bound (`ms`) say which, in its message too, so the
 // Rust side's failure (a save's, a start's, a stop's) says it.
@@ -269,23 +309,25 @@ class Overdue extends Error {
 // runtime's snapshot nor its destroy takes a signal; a sick container
 // answers none of them (r4, r6). A late answer, or a late failure, is no
 // one's to hear.
-async function bounded(step, ms, run) {
+// `clock` is the computer's (`ContainerHost`'s `#clock`): its bound is
+// `ms` on it.
+async function bounded(step, ms, run, clock = REAL_CLOCK) {
   if (!(ms > 0)) throw new Error(`${step}: a step is bounded`);
   const abort = new AbortController();
   const running = Promise.resolve().then(() => run(abort.signal));
   running.catch(() => {});
-  let timer;
+  let cancel;
   const late = new Promise((_, reject) => {
-    timer = setTimeout(() => {
+    cancel = after(ms, clock, () => {
       const overdue = new Overdue(step, ms);
       abort.abort(overdue);
       reject(overdue);
-    }, ms);
+    });
   });
   try {
     return await Promise.race([running, late]);
   } finally {
-    clearTimeout(timer);
+    cancel();
   }
 }
 
@@ -300,6 +342,10 @@ class ContainerHost {
   #env;
   #report;
   #generation = 0;
+  // Until when its owner lets Finite diagnose it (FIN-1108, ms; 0: not):
+  // each egress intercept's props carry it (`#egress`), set by a start and
+  // by every arm, the owner's switch's included
+  #diagnose = 0;
   #backups;
   // A message from a tab's page is its person's use (an open tab holds
   // the computer only by its use, IDLE_MS after the last: fragment_core's
@@ -320,19 +366,65 @@ class ContainerHost {
   #sleptWhy = "asleep";
   // Until when the lever's `slow-snapshot` holds the container, as the
   // runtime's own snapshot does: a signal or a destroy lands once it ends.
+  // On its clock.
   #heldUntil = 0;
+  // The computer's clock (computer.rs `clock`): real time, which a local
+  // test fleet's lever moves on by `#offset` ms. Its Rust side tells it
+  // (`clock`) before each call where the lever can move it, so its bounds
+  // (`bounded`, `exec`'s) and its waits here read it, and the lever's move
+  // ends a wait on it.
+  #clock = REAL_CLOCK;
+  #offset = 0;
   // The destroys begun of whatever runs or of the start that runs: a start
   // that sees one begin while it registers its intercepts starts nothing.
   #destroys = 0;
+  // The e2e's levers on its bridge's paths through `port` (cell/src/
+  // computer.rs): `damage`, the next `n` answers on one damaged on their way
+  // out of its container, as FIN-775's handover was; `fail`, the next `n`
+  // answered 500 once its container answered (a handover's answer lost
+  // after its bridge packed, its core stopped).
+  #portDamage = null;
+  #portFail = null;
+  // The e2e's lever `damage-restores` (computer.rs): how many of the next
+  // restores' grants the gateway damages, one each.
+  #damage = 0;
+
+  // Its clock, `offsetMs` on from real time, which only moves on: a call
+  // that names less (its Rust side's read of it failed, and read it as 0)
+  // keeps the most it was told.
+  clock(offsetMs) {
+    if (!(Number.isSafeInteger(offsetMs) && offsetMs >= 0)) throw new Error(`a clock's offset is whole ms, never less than none: ${offsetMs}`);
+    this.#offset = Math.max(this.#offset, offsetMs);
+    if (this.#clock === REAL_CLOCK) this.#clock = movedClock(() => this.#offset);
+  }
 
   constructor(ctx, env, report) {
     this.#ctx = ctx;
     this.#env = env;
     this.#report = report;
-    this.#backups = new DirectoryBackup(ctx.container, ctx.exports.DirectoryBackupGateway, {
-      binding: "BLOBS",
-      prefix: `computers/${ctx.id}/backups/`,
+    const gateway = ctx.exports.DirectoryBackupGateway;
+    this.#backups = new DirectoryBackup(ctx.container, ({ props }) => gateway({ props: this.#damaged(props) }), {
+      binding: BACKUPS_BINDING,
+      prefix: this.#prefix,
     });
+  }
+
+  get #prefix() {
+    return `computers/${this.#ctx.id}/backups/`;
+  }
+
+  // Where R2 keeps `record`'s archive: the SDK's own name for it
+  // (`DirectoryBackup`'s key; computer.rs's export reads it so too).
+  #key(record) {
+    return `${this.#prefix}${record.id}.tar.zst`;
+  }
+
+  // `props` of a grant, a restore's marked for the gateway to damage while
+  // the lever asks for it (one grant is one restore tried)
+  #damaged(props) {
+    if (props.mode !== "read" || !(this.#damage > 0)) return props;
+    this.#damage--;
+    return { ...props, damage: true };
   }
 
   get #c() {
@@ -386,8 +478,9 @@ class ContainerHost {
   // overtaken meanwhile (a start after it, or a destroy begun: a sleep's
   // or a wipe's) starts nothing, answering false, and one overtaken by the
   // time its idle stop is set answers false too (that destroy ends it).
-  async start(generation, image, snapshot, env, instance, computer, swapHosts, codestorage, idleMs) {
+  async start(generation, image, snapshot, env, instance, computer, swapHosts, codestorage, idleMs, disk, diagnose) {
     this.#generation = generation;
+    this.#diagnose = diagnose || 0;
     const destroys = this.#destroys;
     // `FRAGMENT_COMPUTER_INTERNET=off` (the e2e's fleet): a run must not
     // depend on public DNS, which local workerd's sidecar asks first for
@@ -397,7 +490,7 @@ class ContainerHost {
     if (snapshot) opts.containerSnapshot = { id: snapshot };
     else if (this.#c.images && this.#c.images[image]) opts.image = this.#c.images[image];
     const overtaken = () => generation !== this.#generation || destroys !== this.#destroys;
-    if (!(await startIntercepted(this.#c, opts, () => this.#intercept(computer, swapHosts, codestorage), overtaken))) return false;
+    if (!(await startIntercepted(this.#c, opts, () => this.#intercept(computer, swapHosts, codestorage, disk), overtaken))) return false;
     this.#c.monitor().then(
       () => this.#report("computer/exited", { generation }),
       (e) => this.#report("computer/exited", { generation, why: String((e && e.message) || e) }),
@@ -422,20 +515,25 @@ class ContainerHost {
   // intercept, which a computer has none of. One registered late (a
   // start's that was overtaken) would replace the grant of a restore under
   // way.
-  #intercept(computer, swapHosts, codestorage) {
-    return intercept(this.#c, this.#egress(computer), swapHosts, codestorage);
+  // A start on a disk (`disk`: its prefix, name, epoch, volume and the
+  // head it opens from) also routes fpac.fragment.internal, with the disk
+  // in its props (fpac.mjs).
+  #intercept(computer, swapHosts, codestorage, disk) {
+    return intercept(this.#c, this.#egress(computer), swapHosts, codestorage, disk);
   }
 
   #egress(computer) {
-    return (route) => this.#ctx.exports.ComputerEgress({ props: { computer, route } });
+    const diagnose = this.#diagnose;
+    return (route, disk) => this.#ctx.exports.ComputerEgress({ props: disk ? { computer, route, disk, diagnose } : { computer, route, diagnose } });
   }
 
   // Its running start `generation`'s intercepts again (a new isolate's),
   // and the runtime's idle stop, the safety net under the Computer DO's
   // own sleep.
-  async arm(generation, computer, idleMs, swapHosts, codestorage) {
+  async arm(generation, computer, idleMs, swapHosts, codestorage, disk, diagnose) {
     if (generation !== this.#generation) return false;
-    await this.#intercept(computer, swapHosts, codestorage);
+    this.#diagnose = diagnose || 0;
+    await this.#intercept(computer, swapHosts, codestorage, disk);
     await settled(() => this.#c.setInactivityTimeout(idleMs));
     return generation === this.#generation;
   }
@@ -459,17 +557,17 @@ class ContainerHost {
   // last run's answer (`{exitCode}`, or `{error}`). The guest's answer to a
   // hold (`held`) is read so.
   async execUntil(generation, argv, ms) {
-    const t0 = Date.now();
+    const t0 = this.#clock.now();
     let tries = 0;
     let last = null;
-    while (generation === this.#generation && Date.now() - t0 < ms) {
+    while (generation === this.#generation && this.#clock.now() - t0 < ms) {
       tries++;
       try {
-        const out = await this.exec(generation, argv, Math.max(1, ms - (Date.now() - t0)));
-        last = { exitCode: out.exitCode, ms: Date.now() - t0 };
+        const out = await this.exec(generation, argv, Math.max(1, ms - (this.#clock.now() - t0)));
+        last = { exitCode: out.exitCode, ms: this.#clock.now() - t0 };
         if (out.exitCode === 0) return { ok: true, tries, last };
       } catch (e) {
-        last = { error: String((e && e.message) || e).slice(0, 300), ms: Date.now() - t0 };
+        last = { error: String((e && e.message) || e).slice(0, 300), ms: this.#clock.now() - t0 };
       }
       await new Promise((r) => setTimeout(r, 100));
     }
@@ -495,17 +593,17 @@ class ContainerHost {
     })();
     // a late failure, once the bound answered, is no one's to hear
     run.catch(() => {});
-    let timer;
+    let cancel;
     const late = new Promise((_, reject) => {
-      timer = setTimeout(() => {
+      cancel = after(ms, this.#clock, () => {
         if (!exited) kill.abort();
         reject(new Error(`${argv.join(" ")}: no answer within ${ms} ms`));
-      }, ms);
+      });
     });
     try {
       return await Promise.race([run, late]);
     } finally {
-      clearTimeout(timer);
+      cancel();
     }
   }
 
@@ -514,22 +612,37 @@ class ContainerHost {
   async backup(generation, dir, exclude, ms) {
     if (generation !== this.#generation) throw new Error(`start ${generation} is not the running one`);
     const options = { dir, name: `generation ${generation}`, exclude: exclude || [] };
-    return bounded(`the backup of ${dir}`, ms, (signal) => this.#backups.backup({ ...options, signal }));
+    return bounded(`the backup of ${dir}`, ms, (signal) => this.#backups.backup({ ...options, signal }), this.#clock);
   }
 
-  // Restores `record` into its directory within `ms` (`Overdue` past it):
-  // null once it is in place, `{unusable}` when the save itself will never
-  // restore (its archive gone or altered: the SDK's BACKUP_NOT_FOUND and
-  // BACKUP_INTEGRITY), or `{noRoom}` when it found no room on the disk (a
-  // restore's SandboxFileError ENOSPC), which the Rust side tells from a
-  // failure that may pass (it throws).
+  // Restores `record` into its directory within `ms` (`Overdue` past it),
+  // asked again while its bytes come damaged (backups.mjs
+  // `restoreChecked`): null once it is in place, `{unusable}` when the
+  // save itself will never restore (its archive gone, the SDK's
+  // BACKUP_NOT_FOUND, or its bytes damaged at every try: BACKUP_INTEGRITY),
+  // or `{noRoom}` when it found no room on the disk (a restore's
+  // SandboxFileError ENOSPC), which the Rust side tells from a failure that
+  // may pass (it throws).
   async restore(generation, record, ms) {
-    if (generation !== this.#generation) throw new Error(`start ${generation} is not the running one`);
+    const until = this.#clock.now() + ms;
+    const left = () => Math.max(1, until - this.#clock.now());
+    const restore = async () => {
+      if (generation !== this.#generation) throw new Error(`start ${generation} is not the running one`);
+      try {
+        await bounded(`the restore of ${record.dir}`, left(), (signal) => this.#backups.restore(record, { signal }), this.#clock);
+        return null;
+      } catch (e) {
+        if (SandboxBackupError.is(e) && e.code === "BACKUP_INTEGRITY") return `${e.code}: ${e.detail || e.message}`;
+        throw e;
+      }
+    };
     try {
-      await bounded(`the restore of ${record.dir}`, ms, (signal) => this.#backups.restore(record, { signal }));
-      return null;
+      return await restoreChecked({
+        restore,
+        again: (tried) => console.log(JSON.stringify({ restore: "asked again", tried, dir: record.dir, key: this.#key(record) })),
+      });
     } catch (e) {
-      if (SandboxBackupError.is(e) && (e.code === "BACKUP_NOT_FOUND" || e.code === "BACKUP_INTEGRITY")) {
+      if (SandboxBackupError.is(e) && e.code === "BACKUP_NOT_FOUND") {
         return { unusable: `${e.code}: ${e.detail || e.message}` };
       }
       if (SandboxFileError.is(e) && e.operation === "restore" && e.code === "ENOSPC") {
@@ -541,7 +654,27 @@ class ContainerHost {
 
   // Deletes `record`'s archive within `ms` (`Overdue` past it).
   async forget(record, ms) {
-    await bounded(`the delete of record ${record.id}`, ms, (signal) => this.#backups.delete(record, { signal }));
+    await bounded(`the delete of record ${record.id}`, ms, (signal) => this.#backups.delete(record, { signal }), this.#clock);
+  }
+
+  // The lever `damage-restores`: the next `times` restores each come
+  // damaged once. Answers how many the last pull left unspent.
+  damage(times) {
+    const unspent = this.#damage;
+    this.#damage = times;
+    return unspent;
+  }
+
+  // The lever `damage-stored`: R2's copy of `record` with one byte flipped,
+  // its length kept, a stored copy really bad (a test fleet's saves are
+  // small, so read whole).
+  async damageStored(record) {
+    const bucket = this.#env[BACKUPS_BINDING];
+    const object = await bucket.get(this.#key(record));
+    if (object === null) throw new Error(`record ${record.id} is not in R2`);
+    const bytes = new Uint8Array(await object.arrayBuffer());
+    bytes[bytes.length >> 1] ^= 0xff;
+    await bucket.put(this.#key(record), bytes, { httpMetadata: object.httpMetadata, customMetadata: object.customMetadata });
   }
 
   // A snapshot of the container within `ms` (`Overdue` past it): its id.
@@ -550,17 +683,25 @@ class ContainerHost {
   async snapshot(generation, name, ms, slowMs) {
     if (generation !== this.#generation) throw new Error(`start ${generation} is not the running one`);
     if (slowMs > 0) {
-      this.#heldUntil = Date.now() + slowMs;
-      return bounded("the snapshot", ms, () => this.#unheld().then(() => `lever-${name}`));
+      // the made-up one ends at its hold's end or its bound, whichever
+      // comes first on its clock: known now, so a move past both ends it
+      // as that much time would
+      this.#heldUntil = this.#clock.now() + slowMs;
+      if (slowMs <= ms) {
+        await this.#unheld();
+        return `lever-${name}`;
+      }
+      await new Promise((r) => after(ms, this.#clock, r));
+      throw new Overdue("the snapshot", ms);
     }
-    const s = await bounded("the snapshot", ms, () => this.#c.snapshotContainer({ name }));
+    const s = await bounded("the snapshot", ms, () => this.#c.snapshotContainer({ name }), this.#clock);
     return s.id;
   }
 
   // Sends signal `n` to the guest's PID 1 (from outside its PID namespace,
   // so SIGKILL lands as a crash's would). Answers whether it was sent.
   signal(generation, n) {
-    if (generation !== this.#generation || !this.#runs || Date.now() < this.#heldUntil) return false;
+    if (generation !== this.#generation || !this.#runs || this.#clock.now() < this.#heldUntil) return false;
     this.#c.signal(n);
     return true;
   }
@@ -573,21 +714,41 @@ class ContainerHost {
     if (generation !== 0 && generation !== this.#generation) return false;
     if (!(ms > 0)) throw new Error("a destroy is bounded");
     this.#destroys++;
-    const t0 = Date.now();
-    if (this.#runs) await bounded("the destroy", ms, () => this.#unheld().then(() => this.#c.destroy(reason))).catch(() => {});
-    while (this.#runs && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
+    const t0 = this.#clock.now();
+    if (this.#runs && this.#heldUntil - t0 >= ms) {
+      // the lever's snapshot holds it past this bound (known now, on its
+      // clock): it outlives this destroy, which never reaches the runtime,
+      // so no destroy of it is left running into a start after (a move
+      // past both the hold and the bound ends it as that much time would)
+      await new Promise((r) => after(ms, this.#clock, r));
+      return !this.#runs;
+    }
+    if (this.#runs) await bounded("the destroy", ms, () => this.#unheld().then(() => this.#c.destroy(reason)), this.#clock).catch(() => {});
+    while (this.#runs && this.#clock.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
     return !this.#runs;
   }
 
-  // Once the lever's snapshot no longer holds the container (at once if none does).
+  // Once the lever's snapshot no longer holds the container (a timer's
+  // turn on, if none does), on its clock (`after`: one timer where no
+  // lever moves it).
   #unheld() {
-    return new Promise((r) => setTimeout(r, Math.max(0, this.#heldUntil - Date.now())));
+    return new Promise((r) => after(Math.max(0, this.#heldUntil - this.#clock.now()), this.#clock, r));
+  }
+
+  // The runtime's idle stop put `ms` past its last use, start `generation`'s
+  // container alone: a disk's sleep keeps it that long for its final flush
+  // (FIN-783), which its idle stop would otherwise cut short. Answers
+  // whether it was set.
+  async idleFor(generation, ms) {
+    if (generation !== this.#generation || !this.#runs) return false;
+    await settled(() => this.#c.setInactivityTimeout(ms));
+    return true;
   }
 
   // Waits up to `ms` for the container to exit on its own (after a signal).
   async exited(ms) {
-    const t0 = Date.now();
-    while (this.#runs && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
+    const t0 = this.#clock.now();
+    while (this.#runs && this.#clock.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
     return !this.#runs;
   }
 
@@ -616,9 +777,16 @@ class ContainerHost {
   async port(port, request, usedEvery) {
     if (usedEvery > 0) this.#usedEvery = usedEvery;
     const sleeps = this.#sleeps;
+    const path = (this.#portDamage || this.#portFail) && new URL(request.url).pathname;
+    const damaged = !!this.#portDamage && this.#portDamage.path === path && this.#portDamage.n-- > 0;
+    const failed = !!this.#portFail && this.#portFail.path === path && this.#portFail.n-- > 0;
     const resp = await this.#c.getTcpPort(port).fetch(request);
+    if (failed) {
+      await resp.body?.cancel();
+      return new Response("the test lever's failure, once its container answered", { status: 500 });
+    }
     const upstream = resp.webSocket;
-    if (!upstream) return resp;
+    if (!upstream) return damaged && resp.body ? new Response(flipped(resp.body), resp) : resp;
     const [client, server] = Object.values(new WebSocketPair());
     if (this.#sleeps !== sleeps) {
       // a sleep began as its upgrade waited: closed with its why, as the
@@ -680,6 +848,15 @@ class ContainerHost {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  // The levers `damage` and `fail` on its bridge's `path` (computer.rs).
+  damagePort(path, n) {
+    this.#portDamage = { path, n };
+  }
+
+  failPort(path, n) {
+    this.#portFail = { path, n };
+  }
+
   // A sleep (or a restart's) begins, before its hold: each open port tab
   // closes with 4000 and `why` ("asleep" or "restarting"), so nothing its
   // page sends after reaches the container the sleep saves, and its page
@@ -708,16 +885,24 @@ class ContainerHost {
 
   #tellUsed() {
     this.#usedAt = Date.now();
-    this.#report("computer/tab", { open: true, used: true }).catch((e) => console.error(JSON.stringify({ tab: "used", error: String((e && e.message) || e) })));
+    this.#report("computer/tab", { open: true, used: true }).catch(() => console.error(JSON.stringify({ tab: "used", failed: true })));
   }
 }
 
+// Its Rust is a Wasm module of its own (cell/src/lib.rs, "One Worker,
+// several Wasm modules"), imported at the isolate's first computer, which
+// holds every event until it is in place. Its container host and its egress
+// stay here: the class, its containers and its storage are the cell's.
+let computerWasm;
 export class Computer extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     const report = (path, body) => this.rs.fetch(rs.InternalRoute.request(env, path, JSON.stringify(body)));
     Object.defineProperty(ctx, "computerHost", { value: new ContainerHost(ctx, env, report) });
-    this.rs = new rs.ComputerCell(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      const wasm = await (computerWasm ??= import("./build/computer/index.js"));
+      this.rs = new wasm.ComputerCell(ctx, env);
+    });
   }
   fetch(request) { return this.rs.fetch(request); }
   alarm(info) { return this.rs.alarm(info); }
@@ -734,10 +919,25 @@ export class Computer extends DurableObject {
 export class ComputerEgress extends WorkerEntrypoint {
   async fetch(request) {
     const { computer, route } = this.ctx.props;
+    // a disk's own route (fpac.mjs): its bytes R2's, streamed through, its
+    // head the Computer DO's (Rust carries the post to it)
+    if (route === "fpac") {
+      const E = rs.ComputerEgress;
+      const rules = { nameEpoch: (n) => E.fpac_name_epoch(n) ?? null, objectBytesMax: E.fpac_object_bytes_max(), headLineMax: E.fpac_head_line_max() };
+      return fpacRoute(
+        request,
+        this.env.BLOBS,
+        this.ctx.props.disk,
+        rules,
+        (epoch, line) => E.disk_head(this.env, computer, epoch, line),
+        (epoch, head, why, blank, unmountable) => E.disk_unusable(this.env, computer, epoch, head, why, blank, unmountable),
+      );
+    }
     // a relay only where one was asked for: its route, a GET that upgrades
     // (Rust strips the relay's headers from every other answer besides)
     const asked = route === "api" && request.method === "GET" && new URL(request.url).pathname === "/api/computer/relay" && (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
-    const answer = await rs.ComputerEgress.handle(request, this.env, this.ctx, computer, route);
+    // a disk start's API names its life (`disk.epoch`): its guest's reads say whose
+    const answer = await rs.ComputerEgress.handle(request, this.env, this.ctx, computer, route, this.ctx.props.disk?.epoch ?? null, this.ctx.props.diagnose || null);
     const lease = asked ? answer.headers.get("x-fragment-relay") : null;
     if (!lease) return answer;
     const h = answer.headers;

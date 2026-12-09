@@ -11,12 +11,9 @@ use fragment_proto::export::{ExportStatus, ExportView};
 use fragment_proto::{FragmentKind, FragmentList, ListedRecord, Role, SearchAnswer, Seen, Sharing};
 use serde::{Deserialize, Serialize};
 
-/// A call to a list: `PATH` names its route, the implementing type is its
-/// body, and `Answer` is what a 200 carries.
-pub(crate) trait Call: Serialize {
-    const PATH: &'static str;
-    type Answer;
-}
+/// A call to a list (`routed::Call`): `PATH` names its route, the
+/// implementing type is its body, and `Answer` is what a 200 carries.
+pub(crate) use crate::routed::Call;
 
 /// A fragment's change to this identity's row (members.rs `flush_index`,
 /// ended.rs `tell_ended`). `incarnation` is the fragment's creation time
@@ -70,6 +67,9 @@ pub(crate) struct Face {
     /// Its agent members, the first added first (`limits::LISTED_AGENTS_MAX`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<String>,
+    /// It runs the release's chat template: its page is the platform's.
+    #[serde(default, rename = "chatRelease", skip_serializing_if = "std::ops::Not::not")]
+    pub chat_release: bool,
 }
 
 /// `GET /api/fragments`'s answer, whole: the router passes it on. An
@@ -101,6 +101,9 @@ pub(crate) enum Own {
     Archived,
     Dock,
     Pinned,
+    /// Their yes to its page's use of their microphone: a release chat's is
+    /// their one for every such chat (principal.rs `set_own`).
+    Microphone,
 }
 
 impl Call for SetOwn {
@@ -292,4 +295,47 @@ pub(crate) struct ExportLever {
 impl Call for ExportLever {
     const PATH: &'static str = "/test/export";
     type Answer = serde_json::Value;
+}
+
+/// `POST /notices/acks`: this person's read and dismiss acks for notices.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NoticeAcks {}
+
+impl Call for NoticeAcks {
+    const PATH: &'static str = "/notices/acks";
+    type Answer = Vec<fragment_core::notice::NoticeAck>;
+}
+
+/// `POST /notices/read`: mark these notice IDs read in this person's inbox.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct MarkNoticesReadCall {
+    pub ids: Vec<String>,
+}
+
+impl Call for MarkNoticesReadCall {
+    const PATH: &'static str = "/notices/read";
+    type Answer = ();
+}
+
+/// `POST /notices/dismiss`: dismiss a dismissible notice for this person.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DismissNoticeCall {
+    pub id: String,
+}
+
+impl Call for DismissNoticeCall {
+    const PATH: &'static str = "/notices/dismiss";
+    type Answer = ();
+}
+
+/// `POST /notices/forget`: silently drop stale read-only notice acknowledgements
+/// matching their observed `read_at` (never touching dismissals or newer reads).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ForgetNoticeAcksCall {
+    pub stale: Vec<fragment_core::notice::StaleAck>,
+}
+
+impl Call for ForgetNoticeAcksCall {
+    const PATH: &'static str = "/notices/forget";
+    type Answer = ();
 }

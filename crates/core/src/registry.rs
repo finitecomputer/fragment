@@ -2,6 +2,7 @@
 //! the cell is `cell/src/registry.rs`). Who may change an identity's keys,
 //! and who may look at it.
 
+pub mod asks;
 pub mod said;
 
 use fragment_proto::IdentityKind;

@@ -24,13 +24,14 @@
 //! the buyer whose Checkout made the subscription it has (`org_payers`).
 
 use fragment_core::org::{self, Status};
-use fragment_core::stripe::Snapshot;
-use fragment_proto::org::SeatKind;
+use fragment_core::stripe::{self as core_stripe, Snapshot, Subscription};
+use fragment_proto::org::{OrgView, SeatKind, SetTrialEnd};
 use serde::Serialize;
 
 use super::calls::{By, Call};
 use super::offers::Yes;
-use super::orgs::{fresh_id, not_found, MemberRow, MEMBER_COLUMNS};
+use super::orgs::{fresh_id, not_found, MemberRow, OrgOf, MEMBER_COLUMNS};
+use super::seat_log;
 use super::*;
 
 /// Orgs one run of the alarm reconciles.
@@ -165,6 +166,24 @@ pub(crate) struct ApplySubscription {
     pub at: Option<i64>,
 }
 
+/// `POST /billing/trial-end`: an operator (the router checked them) moves
+/// the end of an org's running trial, earlier or later (FIN-898;
+/// docs/billing.md, "Trials"). Its subscription is fetched from Stripe and
+/// its trial's end set there; the registry's copy is written by the
+/// webhook that change sends, as any change of Stripe's is. Answers the
+/// org as its operators see it, its trial's end as Stripe answered.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TrialEnd {
+    pub operator: String,
+    pub org: String,
+    pub set: SetTrialEnd,
+}
+
+impl Call for TrialEnd {
+    const PATH: &'static str = "/billing/trial-end";
+    type Answer = OrgView;
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Applied {
     pub applied: bool,
@@ -232,8 +251,13 @@ impl RegistryCell {
     }
 
     /// Who pays for `org`: the buyer whose Checkout made the subscription
-    /// it has now, if one did (`None`: never paid, or comped only).
+    /// it has now, if one did (`None`: never paid, comped only, or paid by
+    /// invoice: no card pays for it, so its old buyer opens nothing of its
+    /// billing, nor takes a payer's place in it).
     pub(super) fn payer_of(&self, org: &str) -> CellResult<Option<String>> {
+        if self.invoiced(org)?.is_some() {
+            return Ok(None);
+        }
         #[derive(Deserialize)]
         struct Row {
             person: String,
@@ -309,8 +333,9 @@ impl RegistryCell {
             Some(m) if m.comped != 0 => return Err(conflict("you hold a seat already").because(Reason::HoldsSeat)),
             Some(m) => {
                 let o = self.stored_org(&m.org)?;
-                let paying = good(self.billing_row(&o.id)?.and_then(|r| r.status).as_deref());
-                match (paying, m.admin != 0) {
+                // an org paid by invoice pays for its seats: no card starts paying for it
+                let paying = good(self.billing_row(&o.id)?.and_then(|r| r.status).as_deref()) || self.invoiced(&o.id)?.is_some();
+                match (paying, m.admins(None)) {
                     (true, _) if m.seat.is_some() => return Err(conflict("you hold a seat already").because(Reason::HoldsSeat)),
                     (true, true) => return Err(conflict(format!("{} pays for its seats already: add yours on its page", o.name)).because(Reason::OrgPays)),
                     (true, false) | (false, false) => return Err(conflict(format!("you are in {}: its admins give you a seat", o.name))),
@@ -350,7 +375,7 @@ impl RegistryCell {
         let (org, person) = match (&b.member, mine) {
             (None, Some(m)) if m.seat.is_some() => (m.org, who.id.clone()),
             (None, _) => return Err(CellError::invalid("credit packs are for a seat's holder: you hold none").because(Reason::NoSeat)),
-            (Some(id), Some(m)) if m.admin != 0 => {
+            (Some(id), Some(m)) if m.admins(None) => {
                 let member = self.member(id)?;
                 match (member.org == m.org, member.person, member.seat) {
                     (true, Some(p), Some(_)) => (m.org, p),
@@ -389,6 +414,12 @@ impl RegistryCell {
     pub(super) fn apply_subscription_copy(&self, org: &str, s: &SubscriptionCopy, at: Option<i64>) -> CellResult<bool> {
         let Some(row) = self.billing_row(org)? else { return Ok(false) };
         let status = Status::parse(&s.status).ok_or_else(|| CellError::invalid(format!("a subscription's status is Stripe's, not {:?}", s.status)))?;
+        // an org paid by invoice takes no card's subscription, not even one
+        // a Checkout opened before its mark made: that Checkout is a stray,
+        // canceled at once (`apply_checkout`); its own, ended, is still kept
+        if row.subscription.as_deref() != Some(s.id.as_str()) && self.invoiced(org)?.is_some() {
+            return Ok(false);
+        }
         match row.subscription.as_deref() {
             // an org with none takes only one that pays: a late event of one
             // canceled and forgotten (its payer went) never comes back
@@ -415,7 +446,8 @@ impl RegistryCell {
             (Some(at), Some(last)) => Some(at.max(last)),
             (at, last) => at.or(last),
         };
-        self.exec(
+        self.seat_exec(
+            org,
             "UPDATE orgs SET customer = ?, subscription = ?, status = ?, items = ?, period_end = ?, trial_end = ?, cancel_at_end = ?, event_at = ?, synced_at = ? WHERE id = ?",
             vec![
                 s.customer.as_str().into(),
@@ -478,8 +510,55 @@ impl RegistryCell {
     }
 
     fn apply_subscription(&self, b: ApplySubscription) -> CellResult<Applied> {
+        seat_log::by(seat_log::By::Stripe, seat_log::STRIPE)?;
         let orphan = org::valid_org_id(&b.org) && self.org_row(&b.org)?.is_none();
-        Ok(Applied { applied: self.apply_subscription_copy(&b.org, &b.subscription, b.at)?, orphan })
+        let applied = self.apply_subscription_copy(&b.org, &b.subscription, b.at)?;
+        // a card's an org paid by invoice refused (a Checkout opened before
+        // its mark) is an orphan's too: its Checkout is found and applied, a
+        // stray, so it is canceled though its completion never comes
+        let refused = !applied && !orphan && self.billing_row(&b.org)?.is_some_and(|r| r.subscription.as_deref() != Some(b.subscription.id.as_str())) && self.invoiced(&b.org)?.is_some();
+        Ok(Applied { applied, orphan: orphan || refused })
+    }
+
+    /// `TrialEnd`: Stripe's subscription, not the registry's copy, says
+    /// whether the org is in a trial and when it ends. A second ask of the
+    /// end it has asks Stripe nothing. Each ask has an idempotency key of
+    /// its own: setting an end is the same however often it lands, and a
+    /// key shared with an earlier move (A to B, back, then B again) would
+    /// be answered by Stripe's saved reply and change nothing. Each ask
+    /// that passes the checks is in the operators' log before Stripe is
+    /// asked, so a move whose answer was lost is still someone's.
+    ///
+    /// Stripe's answer is not written here: one that arrives late would
+    /// overwrite whatever its webhooks wrote meanwhile (a cancel), out of
+    /// their order. The `customer.subscription.updated` this change sends
+    /// fetches it again and writes it in order (docs/billing.md, "Stripe").
+    async fn trial_end(&self, b: TrialEnd) -> CellResult<OrgView> {
+        let row = self.billing_row(&b.org)?.ok_or_else(|| not_found(format!("no org {}", b.org)))?;
+        let id = row.subscription.ok_or_else(|| CellError::invalid(format!("{} has no subscription: it is in no trial", b.org)))?;
+        let path = format!("/v1/subscriptions/{id}");
+        let stripe = crate::stripe::client(&self.env, self.cfg).await?;
+        let sub: Subscription = stripe.get(&path).await?;
+        if !core_stripe::ours(&sub.metadata, self.cfg.stripe_deployment()) {
+            return Err(CellError::host(format!("{}'s subscription {id} is not this deployment's", b.org)));
+        }
+        let was = sub.snapshot().map_err(CellError::host)?;
+        let at = b.set.trial_end;
+        let now = js::now_ms();
+        let form = core_stripe::trial_end_form(&was, sub.cancel_at, at, now / 1000).map_err(|e| CellError::invalid(e.message()))?;
+        let detail = match &form {
+            None => format!("{at} (seconds), as it was already"),
+            Some(_) => format!("from {} to {at} (seconds)", was.trial_end.unwrap_or(0)),
+        };
+        self.log_admin(&b.operator, "trial-end", &b.org, &detail)?;
+        let trial_end = match form {
+            None => was.trial_end,
+            Some(form) => stripe.post::<Subscription>(&path, &form, &format!("trial-end:{id}:{at}:{now}")).await?.trial_end,
+        };
+        if trial_end != Some(at) {
+            return Err(CellError::host(format!("Stripe answered {id}'s trial end {at} with {trial_end:?}")));
+        }
+        Ok(OrgView { trial_end, ..self.org_of(OrgOf { by: None, org: Some(b.org) })? })
     }
 
     /// The seat a completed Checkout bought its buyer, once by its session:
@@ -490,6 +569,8 @@ impl RegistryCell {
     /// another subscription pays already) seats no one, and its
     /// subscription is canceled at once.
     fn apply_checkout(&self, b: ApplyCheckout) -> CellResult<Applied> {
+        // the buyer's own yes: Stripe's copy of what they bought comes with it
+        seat_log::by(seat_log::By::Person, &b.person)?;
         if self.count("SELECT COUNT(*) AS n FROM checkouts WHERE session = ?", vec![b.session.as_str().into()])? > 0 {
             return Ok(Applied { applied: false, orphan: false });
         }
@@ -537,9 +618,14 @@ impl RegistryCell {
                     return Err(CellError::host(format!("a new org {} refused its first subscription {}", b.org, b.subscription.id)));
                 }
             }
-            // their org buying again: its admin still, and nothing else pays
+            // their org buying again: its admin still, and nothing else pays,
+            // by card or by invoice (an org marked since its Checkout opened,
+            // its subscription's event come first, takes it no more: a stray)
             Some(_) => {
-                let Some(m) = mine.filter(|m| m.org == b.org && m.admin != 0) else { return Ok(false) };
+                let Some(m) = mine.filter(|m| m.admins(Some(&b.org))) else { return Ok(false) };
+                if self.invoiced(&b.org)?.is_some() {
+                    return Ok(false);
+                }
                 self.apply_subscription_copy(&b.org, &b.subscription, None)?;
                 if self.billing_row(&b.org)?.and_then(|r| r.subscription).as_deref() != Some(b.subscription.id.as_str()) {
                     return Ok(false);
@@ -547,7 +633,7 @@ impl RegistryCell {
                 // their seat is the kind bought (a lapsed paid one of theirs,
                 // or none), unless they came to hold a comped one meanwhile
                 if m.comped == 0 {
-                    self.exec("UPDATE org_members SET seat = ?, comped = 0 WHERE id = ?", vec![b.kind.as_str().into(), m.id.as_str().into()])?;
+                    self.seat_exec(&b.org, "UPDATE org_members SET seat = ?, comped = 0 WHERE id = ?", vec![b.kind.as_str().into(), m.id.as_str().into()])?;
                     self.queue_sync(&b.person)?;
                     self.queue_quantities(&b.org)?;
                 }
@@ -583,13 +669,19 @@ impl RegistryCell {
         for d in due {
             let fetched = stripe.get::<fragment_core::stripe::Subscription>(&format!("/v1/subscriptions/{}", d.subscription)).await;
             let copy = fetched.and_then(|s| s.snapshot().map_err(CellError::host)).map(SubscriptionCopy::from);
-            match copy.and_then(|c| self.apply_subscription_copy(&d.id, &c, None)) {
-                Ok(_) => {}
-                Err(e) => {
-                    console_error!("{}", json!({ "reconcile": d.id, "failed": e.message }));
-                    // tried again at the next run, not at once
-                    self.exec("UPDATE orgs SET synced_at = ? WHERE id = ?", vec![SqlStorageValue::Integer(js::now_ms() - RECONCILE_EVERY_MS + 3600 * 1000), d.id.as_str().into()])?;
-                }
+            let applied = copy.and_then(|c| {
+                self.seats_changed(|| {
+                    seat_log::by(seat_log::By::Stripe, seat_log::STRIPE)?;
+                    self.apply_subscription_copy(&d.id, &c, None)
+                })
+            });
+            if let Err(e) = applied {
+                console_error!("{}", json!({ "reconcile": d.id, "failed": e.code }));
+                // tried again at the next run, not at once
+                self.seats_changed(|| {
+                    seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;
+                    self.seat_exec(&d.id, "UPDATE orgs SET synced_at = ? WHERE id = ?", vec![SqlStorageValue::Integer(js::now_ms() - RECONCILE_EVERY_MS + 3600 * 1000), d.id.as_str().into()])
+                })?;
             }
         }
         Ok(())
@@ -604,12 +696,13 @@ impl RegistryCell {
             ApplyCheckout::PATH => reply::<ApplyCheckout>(self.armed_billing(|| self.apply_checkout(body(bytes)?)).await),
             ApplySubscription::PATH => reply::<ApplySubscription>(self.armed_billing(|| self.apply_subscription(body(bytes)?)).await),
             CancelOrphan::PATH => reply::<CancelOrphan>(self.armed_billing(|| self.cancel_orphan(body(bytes)?)).await),
+            TrialEnd::PATH => reply::<TrialEnd>(async { self.trial_end(body(bytes)?).await }.await),
             _ => return None,
         })
     }
 
     async fn armed_billing<T>(&self, change: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
-        let answer = change()?;
+        let answer = self.seats_changed(change)?;
         self.arm_syncs().await?;
         self.arm_quantities().await?;
         self.arm_reconcile().await?;

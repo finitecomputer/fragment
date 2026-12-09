@@ -81,7 +81,9 @@ impl Call for NoticesOf {
 
 /// `POST /invites/answer`: the asker's yes (`yes`) or no to `fragment`'s
 /// invite waiting on an email of theirs. Answers the role they hold there
-/// after a yes, none after a no; 404 when none waits (taken back,
+/// after a yes, and the life the fragment claimed it in (its npub, which a
+/// member's mint after it names: calls.rs `Mint::life`); none after a no;
+/// 404 when none waits (taken back,
 /// answered, run out). One call for both: the cell's Wasm carries one
 /// round trip, not two.
 #[derive(Serialize, Deserialize)]
@@ -92,9 +94,16 @@ pub(crate) struct AnswerInvite {
     pub yes: bool,
 }
 
+/// `AnswerInvite`'s answer.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InviteAnswered {
+    pub role: Option<Role>,
+    pub life: Option<String>,
+}
+
 impl Call for AnswerInvite {
     const PATH: &'static str = "/invites/answer";
-    type Answer = Option<Role>;
+    type Answer = InviteAnswered;
 }
 
 /// `POST /invites/forget`: `fragment`'s owner took back its invite waiting
@@ -105,6 +114,10 @@ impl Call for AnswerInvite {
 pub(crate) struct ForgetInvite {
     pub email: Option<String>,
     pub fragment: String,
+    /// The ended life (its npub), whose requests for access go with it
+    /// (registry/asks.rs `asks_met`); none, the requests stay.
+    #[serde(default)]
+    pub life: Option<String>,
 }
 
 impl Call for ForgetInvite {
@@ -141,8 +154,9 @@ struct DueRow {
 impl RegistryCell {
     /// `/invite`: the invite kept against the email, for its person's yes,
     /// and mailed. The row is written before the mail goes, so a list read
-    /// meanwhile shows it, and taken back when the mail is not sent. Whoever
-    /// holds the email now has their open pages told.
+    /// meanwhile shows it, and taken back when the mail is not sent. On a
+    /// deployment that sends no mail it waits unmailed. Whoever holds the
+    /// email now has their open pages told.
     pub(super) async fn invite(&self, i: InviteEmail) -> CellResult<()> {
         if !mail::valid_address(&i.email) || i.email != i.email.to_ascii_lowercase() {
             return Err(CellError::invalid(format!("{:?} is not a lower-case email", i.email)));
@@ -177,26 +191,32 @@ impl RegistryCell {
                 i.sharer.as_str().into(),
             ],
         )?;
-        // the platform's own page, where its person accepts it, then opens
-        // the fragment (auth.rs `/auth/fragment`, FIN-502): never the
-        // fragment's address, which is no one's to open until they do
-        let link = format!("{}/auth/fragment?name={}", self.cfg.platform(), i.fragment);
-        let days = limits::INVITE_TTL_S / (24 * 3600);
-        let invite = mail::invite(&i.email, &from, &i.title, i.role == Role::Editor, &link, days);
-        let sent = crate::mail::send(&self.env, self.cfg, &invite).await;
-        if let Err(e) = sent {
-            self.exec(
-                "DELETE FROM invites_waiting WHERE email = ? AND fragment = ? AND expires_at = ?",
-                vec![i.email.as_str().into(), i.fragment.as_str().into(), SqlStorageValue::Integer(i.expires_at)],
-            )?;
-            return Err(e);
+        // a deployment that sends no mail (a self-hosted box) still shares:
+        // the invite waits unmailed, and its person sees it among their
+        // notices (`NoticesOf`), as an org's offer is when its mail fails
+        if self.cfg.mail_from.is_some() {
+            // the platform's own page, where its person accepts it, then
+            // opens the fragment (auth.rs `/auth/fragment`, FIN-502): never
+            // the fragment's address, which is no one's to open until they do
+            let link = format!("{}/auth/fragment?name={}", self.cfg.platform(), i.fragment);
+            let days = limits::INVITE_TTL_S / (24 * 3600);
+            let invite = mail::invite(&i.email, &from, &i.title, i.role == Role::Editor, &link, days);
+            if let Err(e) = crate::mail::send(&self.env, self.cfg, &invite).await {
+                self.exec(
+                    "DELETE FROM invites_waiting WHERE email = ? AND fragment = ? AND expires_at = ?",
+                    vec![i.email.as_str().into(), i.fragment.as_str().into(), SqlStorageValue::Integer(i.expires_at)],
+                )?;
+                return Err(e);
+            }
         }
         self.tell_invitee(&i.email).await;
-        Ok(())
+        // a request for access from whoever signs in as the email is answered
+        self.asks_met(&i.fragment, super::asks::Met::Invited(&i.email)).await
     }
 
-    /// Counts a mail in `sharer`'s day, or refuses it (429), counting
-    /// nothing. Days before yesterday are forgotten.
+    /// Counts an invite in `sharer`'s day, mailed or not (a deployment
+    /// that sends no mail holds its invites to the same cap), or refuses it
+    /// (429), counting nothing. Days before yesterday are forgotten.
     fn count_mail(&self, sharer: &str, now: i64) -> CellResult<()> {
         let day = now / DAY_MS;
         let mailed = self.count(
@@ -206,7 +226,7 @@ impl RegistryCell {
         if mailed >= u64::from(limits::INVITE_MAILS_DAILY_MAX) {
             return Err(CellError::new(
                 ErrorCode::RateLimited,
-                format!("you have had {} invites mailed today, the most a day: invite more tomorrow", limits::INVITE_MAILS_DAILY_MAX),
+                format!("you have sent {} invites today, the most a day: invite more tomorrow", limits::INVITE_MAILS_DAILY_MAX),
             ));
         }
         self.exec(
@@ -235,10 +255,10 @@ impl RegistryCell {
         }
     }
 
-    async fn tell_person(&self, person: &str) {
+    pub(super) async fn tell_person(&self, person: &str) {
         // their notices changed (the one frame: `GET /api/notices` again)
         if let Err(e) = crate::principal::ask(&self.env, person, &crate::principal::calls::Changed {}).await {
-            console_error!("{}", serde_json::json!({ "invites-told": person, "failed": e.message, "code": e.code }));
+            console_error!("{}", serde_json::json!({ "invites-told": person, "code": e.code }));
         }
     }
 
@@ -249,7 +269,7 @@ impl RegistryCell {
     /// me to edit a fragment, do you see it?'"), as an agent shares for its
     /// owner (`permit::agent_shares`). Any other agent is 403; a person
     /// naming `for`, 400.
-    fn invitee_by(&self, by: &By, acting_for: Option<&str>) -> CellResult<Identity> {
+    pub(super) fn invitee_by(&self, by: &By, acting_for: Option<&str>) -> CellResult<Identity> {
         let who = self.by(by)?;
         match (who.kind, who.owner.as_deref()) {
             (IdentityKind::Person, _) if acting_for.is_none() => Ok(who),
@@ -298,7 +318,8 @@ impl RegistryCell {
     /// seat, lapsed or ending by itself soon (Pay again for its admin, and
     /// Payment and invoices for whoever pays, where seats are sold), then
     /// their invites; on a local fleet, one to a `must-answer…` fragment as
-    /// one that must be answered (`fragment_core::levers::must_answer_invite`).
+    /// one that must be answered (`fragment_core::levers::must_answer_invite`);
+    /// then the requests for access to their fragments, the newest first.
     /// A seat's lapse and its return are told their pages by their ledger,
     /// whose standing follows the seat (`ledger.rs` `told`).
     fn notices_of(&self, b: NoticesOf) -> CellResult<fragment_proto::notice::NoticeList> {
@@ -318,7 +339,9 @@ impl RegistryCell {
             n.must_answer = levers::must_answer_invite(fleet, s("fragment"));
             n
         });
-        Ok(fragment_proto::notice::NoticeList { notices: seat.into_iter().chain(invites).collect() })
+        // the requests for access to their fragments (asks.rs)
+        let asked = self.asked_of(&b.person)?;
+        Ok(fragment_proto::notice::NoticeList { notices: seat.into_iter().chain(invites).chain(asked).collect() })
     }
 
     /// The email of `person`'s that `fragment`'s invite waits on for their
@@ -350,7 +373,7 @@ impl RegistryCell {
     /// fragment deleted) is forgotten, a yes to it 404; one it cannot take
     /// or be told of now (full, or unreachable) is kept, and its refusal
     /// answered.
-    async fn answer_invite(&self, b: AnswerInvite) -> CellResult<Option<Role>> {
+    async fn answer_invite(&self, b: AnswerInvite) -> CellResult<InviteAnswered> {
         let who = self.invitee_by(&b.by, b.acting_for.as_deref())?;
         let email = self.invite_to(&who.id, &b.fragment)?;
         let answer = InviteAnswer { email: email.clone(), identity: who.id.clone(), agents: self.agents_of(&who.id)?, yes: b.yes };
@@ -365,8 +388,11 @@ impl RegistryCell {
         self.forget(&email, &b.fragment)?;
         self.tell_person(&who.id).await;
         match (b.yes, met) {
-            (false, _) => Ok(None),
-            (true, Some(met)) => met.map(Some).ok_or_else(|| CellError::host(format!("{}'s claim named no role", b.fragment))),
+            (false, _) => Ok(InviteAnswered { role: None, life: None }),
+            (true, Some(met)) => {
+                let claimed = met.ok_or_else(|| CellError::host(format!("{}'s claim named no role", b.fragment)))?;
+                Ok(InviteAnswered { role: Some(claimed.role), life: Some(claimed.life) })
+            }
             (true, None) => Err(CellError::new(ErrorCode::NotFound, format!("the invite to {} is gone: it was taken back, or it was deleted", b.fragment)).because(Reason::Gone)),
         }
     }
@@ -380,6 +406,11 @@ impl RegistryCell {
             None => {
                 self.exec("DELETE FROM invite_claims WHERE fragment = ?", vec![f.fragment.as_str().into()])?;
                 let gone = self.rows::<EmailRow>("DELETE FROM invites_waiting WHERE fragment = ? RETURNING email", vec![f.fragment.as_str().into()])?;
+                // its life ended: no request for access to that life waits
+                // either (a newer life's stays: `fragment_core::registry::asks`)
+                if let Some(life) = &f.life {
+                    self.asks_met(&f.fragment, super::asks::Met::Ended(life)).await?;
+                }
                 gone.into_iter().take(limits::INVITES_MAX).map(|r| r.email).collect()
             }
         };
@@ -427,7 +458,7 @@ impl RegistryCell {
     /// met, or none waiting there, its invite is forgotten here, and its
     /// kept claim with it; failed, its claim is kept, due after its
     /// backoff, or, past its tries, left to its person's next sign-in.
-    fn claimed(&self, email: &str, fragment: &str, failed: i64, answer: CellResult<Option<Role>>) -> CellResult<()> {
+    fn claimed<T>(&self, email: &str, fragment: &str, failed: i64, answer: CellResult<T>) -> CellResult<()> {
         let failure = match answer {
             Ok(_) => None,
             Err(e) if e.code == ErrorCode::NotFound => None,
@@ -435,7 +466,7 @@ impl RegistryCell {
         };
         if let Some(e) = failure {
             let failed = failed.saturating_add(1);
-            console_error!("{}", serde_json::json!({ "invite-claim": fragment, "tries": failed, "failed": e.message, "code": e.code }));
+            console_error!("{}", serde_json::json!({ "invite-claim": fragment, "tries": failed, "code": e.code }));
             return match backoff::claim_retry_ms(failed) {
                 Some(wait) => self.exec(
                     "INSERT INTO invite_claims (email, fragment, due, failed) VALUES (?, ?, ?, ?)

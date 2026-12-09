@@ -92,6 +92,14 @@ pub enum Event {
     /// screen backs off to silence when no one touches it), and a computer
     /// under it sleeps as under no tab (Paul, 2026-11-18).
     TabUsed,
+    /// Its guest worked where no socket of its says so: a move's import
+    /// read its stage, which the platform copies from (docs/migrations.md,
+    /// "Kept awake while it imports"), a minute apart at most. Awake, it is
+    /// held `IDLE_MS`, as a port tab's use holds it; in any other phase it
+    /// is nothing: it starts no computer, and cancels no sleep (one heard
+    /// after its container went, or as its owner put it to sleep, is none
+    /// of a running life's).
+    Worked,
     /// The DO touched the hold of start `generation` and waited: whether
     /// the guest answered `held` in time.
     Held { generation: u64, held: bool },
@@ -104,8 +112,20 @@ pub enum Event {
     /// Save `seq` of start `generation` failed (`seq` 0: its hold found no
     /// container to save).
     SaveFailed { generation: u64, seq: u64, why: String },
+    /// The DO's final unmark (`SAVE_UNMARK`) succeeded on start `generation`,
+    /// removing `/run/computer/saving` and any hold markers (FIN-1134).
+    Unmarked { generation: u64 },
+    /// The DO's final unmark (`SAVE_UNMARK`) failed transiently (or the
+    /// container probe failed) on start `generation`: retry via alarm with
+    /// backoff without starting another save (FIN-1134).
+    UnmarkFailed { generation: u64 },
     /// The sleep `generation` finished: the container is gone.
     Asleep { generation: u64 },
+    /// A disk's sleep `generation` finished, its final flush not ending in
+    /// a clean head: what its guest wrote since its wait's last look may
+    /// not have shipped (FPAC's crash bound, about a second). Its life ends
+    /// unsaved, saying so (Codex on #1552).
+    AsleepUnshipped { generation: u64 },
     /// The container stopped on its own (a crash, the runtime's idle stop).
     /// Heard during a sleep's stop, which signalled it, it is nothing: that
     /// stop reports its end itself (`Asleep`).
@@ -142,6 +162,15 @@ pub enum Event {
     /// starts it. Nothing else: no start is made, and one begun since (a
     /// wake as it was chosen) restores the save chosen already.
     SaveChosen,
+    /// Its owner's export, begun at `since_ms`, asks for a save of its disk
+    /// (which keeps none of its own: docs/computers.md, "A disk"), taken
+    /// awake under the hold as any awake save; the export wakes it. Nothing
+    /// for a computer with saves of its own, nor once a save landed since
+    /// (the export's look raced it: Codex on #1552).
+    ExportAsked { since_ms: i64 },
+    /// Its owner's export stopped waiting for that save (its wait ran out):
+    /// the ask goes, so no later moment takes a save nobody waits for.
+    ExportDropped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

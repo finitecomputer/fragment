@@ -23,7 +23,7 @@
 //! - SimpleX, when the image names its core (simplex/run.rs): told each
 //!   read of the computer, and waited for by the answer to a hold.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,10 @@ pub struct Config {
     /// (docs/computers.md, "The hold"). An image with more to quiet than the
     /// bridge names another file, and answers the platform itself.
     pub held: PathBuf,
+    /// `BRIDGE_SAVING`: while this file (or `hold`) exists, a platform backup
+    /// is running (including `/data/work` after the claim hold is released),
+    /// so the load watcher ignores backup CPU/network spikes (FIN-1134).
+    pub saving: PathBuf,
     /// `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out, written into
     /// the answer one per line (gitignore patterns relative to `/data`):
     /// files the image keeps another way. None by default.
@@ -268,8 +272,11 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     // yet, and no SimpleX core runs: `quiet` is false only while one does)
     let claims_in_flight = Arc::new(AtomicUsize::new(0));
     let quiet = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    // the hold as the runtimes see it, and what of theirs it waits on
+    // the hold as the runtimes see it, and what of theirs it waits on;
+    // `saving_rx` stays true through `/data/work` too so `load::watch` ignores
+    // the backup's own CPU and network after the claim hold is released (FIN-1134)
     let (held_tx, held_rx) = watch::channel(false);
+    let (saving_tx, saving_rx) = watch::channel(false);
     let runtimes_unquiet = Arc::new(AtomicUsize::new(0));
     // and the state's log, written into its snapshot before the answer
     // (store.rs, `Gate`): unknown until the store opens, so no answer
@@ -280,7 +287,20 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     if let Some(sc) = &cfg.simplex {
         crate::simplex::run::kill_strays(sc).await;
     }
-    tokio::spawn(answer_holds(cfg.hold.clone(), cfg.held.clone(), answer, claims_in_flight.clone(), quiet.clone(), held_tx, runtimes_unquiet.clone(), gate.clone(), stop.clone()));
+    tokio::spawn(answer_holds(
+        cfg.hold.clone(),
+        cfg.held.clone(),
+        cfg.saving.clone(),
+        Duration::from_millis(limits::SAVING_MARKER_MAX_AGE_MS),
+        answer,
+        claims_in_flight.clone(),
+        quiet.clone(),
+        held_tx,
+        saving_tx,
+        runtimes_unquiet.clone(),
+        gate.clone(),
+        stop.clone(),
+    ));
     // SimpleX, when the image names its core: told of the computer at each
     // read; it says which agents' links are bound (`relaying`), whose
     // relayed records alone the engine honors, each with its SimpleX chat
@@ -363,9 +383,10 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     crate::ev!("bridge.start", { "computer": computer.computer, "agents": computer.agents.len(), "listed": listed, "gated": ready.is_some(), "runtimes": runs, "boot": engine.state().boot + 1, "life": life });
 
     let lanes = Lanes::new(api.clone(), stop.clone(), Claims { inbox: inbox_tx.clone(), hold: cfg.hold.clone(), in_flight: claims_in_flight, simplex: simplex.clone() });
-    let runtime_lanes: BTreeMap<String, RuntimeLane> = to_runtime.into_iter().map(|(serves, (tx, memory))| (serves, RuntimeLane::spawn(api.clone(), tx, memory, marks.clone(), scratch.clone(), turn_files.clone()))).collect();
+    let held = Held::default();
+    let runtime_lanes: BTreeMap<String, RuntimeLane> = to_runtime.into_iter().map(|(serves, (tx, memory))| (serves.clone(), RuntimeLane::spawn(&serves, api.clone(), tx, memory, marks.clone(), scratch.clone(), turn_files.clone(), held.clone(), inbox_tx.clone()))).collect();
     tokio::spawn(keepalive(api.clone(), keep_rx, cfg.keepalive_ping, stop.clone()));
-    tokio::spawn(crate::load::watch(inbox_tx.clone(), Msg::Input, Duration::from_millis(limits::LOAD_SLICE_MS), held_rx.clone(), stop.clone()));
+    tokio::spawn(crate::load::watch(inbox_tx.clone(), Msg::Input, Duration::from_millis(limits::LOAD_SLICE_MS), saving_rx, stop.clone()));
     let follows = Follows { api: api.clone(), inbox: inbox_tx.clone(), shared: shared.clone(), stop: stop.clone(), running: Arc::new(Mutex::new(HashMap::new())), discovering: Mutex::new(HashMap::new()), last: Mutex::new(HashMap::new()) };
 
     // what each agent linked to SimpleX works on in its SimpleX chat, as its
@@ -388,6 +409,7 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
             }
         }
         if step.dirty {
+            held.ended(|t| engine.state().turns.get(t).is_none_or(|t| t.phase == engine::Phase::Ended));
             store.lock().expect("store").write(engine.state())?;
             // a turn over lets its files go (bounded: the turns open)
             turn_files.lock().expect("turn files").retain(|t, _| engine.state().turns.get(t).is_some_and(|t| t.phase != engine::Phase::Ended));
@@ -405,7 +427,12 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                     let answers = !files.is_empty() && body["turn"].as_str().and_then(|t| engine.state().turns.get(t)).is_some_and(|t| t.ret.is_some());
                     lanes.push(&fragment, Job::Post { agent, channel, id, body, files, relay, answers })
                 }
-                Effect::Claim { agent, fragment, turn, id, body } => lanes.push(&fragment, Job::Claim { agent, turn, id, body }),
+                Effect::Claim { agent, fragment, turn, id, body } => {
+                    // held from its claim, in the step that makes it: let go
+                    // only as the engine lets it go (`Held::ended`)
+                    held.claimed(&turn);
+                    lanes.push(&fragment, Job::Claim { agent, turn, id, body })
+                }
                 Effect::Fence { agent, fragment, turn, prompt, id, body } => lanes.push(&fragment, Job::Fence { agent, turn, prompt, id, body }),
                 Effect::Owed { agent, fragment, channel, turn, id, body } => match engine.state().turns.get(&turn).map(|t| t.fragment.clone()) {
                     // an answer goes from its question's chat's lane, after
@@ -1133,9 +1160,10 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
         // a writer the view has no name for (a person or another agent past
         // the last read's bound, or new): read again, with it first
         let unknown = records::is_identity(&record.principal) && record.principal != agent.identity && !view.view.names.contains_key(&record.principal);
-        // its owner's words carried by another key: whether this chat is a
-        // door of the agent's, as its row says now (the engine takes them
-        // as its owner's only through that door: `relayed_for`), read again
+        // its owner's words carried by another key, or someone's its door
+        // heard in a room: whether this chat is a door of the agent's, as
+        // its row says now (the engine takes them as its owner's, or as
+        // their speaker's, only through that door: `whose`), read again
         // whenever its view names none, so a door bound since it was read
         // (an unlink and a link again, its agent a member throughout, which
         // no join announces) is seen at its first record. One read a
@@ -1143,7 +1171,7 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
         // failing in a way asking again may pass ends the follow, which
         // reads the record again from the cursor, so an owner's message is
         // never taken for its carrier's for a blip.
-        let relays = record.at >= view.since && record.principal != agent.identity && records::relayed(&record.body).is_some_and(|r| r.for_ == agent.owner && r.agent == agent.fragment);
+        let relays = record.at >= view.since && record.principal != agent.identity && (records::relayed(&record.body).is_some_and(|r| r.for_ == agent.owner && r.agent == agent.fragment) || records::heard(&record.body).is_some());
         let door = relays && view.view.door.is_none();
         if !view.fresh(shared.joined_at(fragment)) || unknown || door {
             match view.read(api, agent, fragment, Some(&record.principal)).await {
@@ -1188,7 +1216,7 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
         if let Err(Unavailable::Read) = history {
             return Some(Ended::Again(format!("a late card answer's journal did not read (seq {})", record.seq)));
         }
-        Input::CardRecord { agent: agent.fragment.clone(), fragment: fragment.to_string(), record, view: input_view, since, history }
+        Input::CardRecord { agent: agent.fragment.clone(), fragment: fragment.to_string(), record, view: input_view, since, history: Box::new(history) }
     } else {
         Input::Record { agent: agent.fragment.clone(), fragment: fragment.to_string(), record, view: input_view, since }
     };
@@ -1264,12 +1292,25 @@ async fn ensure_wake(api: &Api, agent: &Agent, fragment: &str, channel: &str) ->
 /// question, its choices named, since a card shows only in the chat.
 /// Nothing else (a relayed message, the owner's own, is the phone's
 /// already).
+/// What their app is told of a card answered on the agent's computer
+/// (`for_simplex`), in place of its words.
+const COMPUTER_CARD: &str = "I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone.";
+
 fn for_simplex(channel: &str, body: &Value, files: usize) -> Option<String> {
     let text = body["text"].as_str().unwrap_or("");
     match channel {
         records::CHAT if body["interim"] != true && body.get("relayed").is_none() => (!text.trim().is_empty() || files > 0).then(|| text.to_string()),
         records::WORK if body["kind"] == "turn.prompt" => {
             let options = body["options"].as_array()?;
+            // an option answered on the agent's computer (a sign-in's code)
+            // is never asked for in their app, nor the card's words sent
+            // (written for the card, they say to paste it "here"): typed
+            // there, it would be a message kept in the chat and no answer
+            // (`Prompt::words` leaves it out), so they are told to answer
+            // it on its card in the chat, which sends it to the computer alone
+            if options.iter().any(|o| o["computer"] == true) {
+                return Some(COMPUTER_CARD.to_string());
+            }
             let words = options.iter().any(|o| o["words"] == true);
             let labels: Vec<&str> = options.iter().filter(|o| o["words"] != true).filter_map(|o| o["label"].as_str()).collect();
             // the owner's next message answers a card that takes words (engine.rs `told`)
@@ -1755,6 +1796,40 @@ async fn upload(api: &Api, fragment: &str, agent: &str, files: &[LocalFile]) -> 
 
 // ---- the runtime's commands ----
 
+/// The turns this life holds, from their claim (`claimed`) until the
+/// engine runs them no more (`ended`): one let go while it was made ready
+/// (its agent gone from its chat, whose place closed its ask, so its calls
+/// would be held to nothing) never reaches its runtime (`send_held`), one
+/// lock deciding each.
+#[derive(Clone, Default)]
+struct Held {
+    open: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Held {
+    fn claimed(&self, turn: &str) {
+        self.open.lock().expect("held").insert(turn.to_string());
+    }
+
+    /// Those `gone` says the engine runs no more, let go (bounded: the
+    /// turns open).
+    fn ended(&self, gone: impl Fn(&str) -> bool) {
+        self.open.lock().expect("held").retain(|t| !gone(t));
+    }
+
+    /// `send`, while `turn` is held: under the lock `ended` takes, so it is
+    /// not let go between the look and the send. False, nothing sent, once
+    /// it is not.
+    fn send_held(&self, turn: &str, send: impl FnOnce()) -> bool {
+        let open = self.open.lock().expect("held");
+        if !open.contains(turn) {
+            return false;
+        }
+        send();
+        true
+    }
+}
+
 /// Commands to the runtime in order; a turn's attachments are downloaded,
 /// and its note read from its chat's journal, before it is handed (so a Stop
 /// never overtakes its Start), as an answer's are before it is. A turn
@@ -1767,7 +1842,9 @@ impl RuntimeLane {
     /// One runtime's lane: a turn's commands all go to one runtime, so they
     /// keep the engine's order, and a runtime slow to read its commands
     /// holds no other's.
-    fn spawn(api: Api, to_runtime: mpsc::Sender<Command>, memory: Option<Memory>, marks: Marks, scratch: Arc<Scratch>, turn_files: TurnFiles) -> RuntimeLane {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(serves: &str, api: Api, to_runtime: mpsc::Sender<Command>, memory: Option<Memory>, marks: Marks, scratch: Arc<Scratch>, turn_files: TurnFiles, held: Held, inbox: mpsc::Sender<Msg>) -> RuntimeLane {
+        let serves = serves.to_string();
         let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
         tokio::spawn(async move {
             // bounded by the engine: ends when it drops its sender
@@ -1822,15 +1899,30 @@ impl RuntimeLane {
                     ts.files = files;
                     // its disk first (filling: make room), its age (a late
                     // message's), then a late card answer's turn's own note
-                    // (engine.rs `hand`)
-                    let notes: Vec<String> = [ts.disk.take(), ts.age.take(), ts.note.take(), note].into_iter().flatten().collect();
+                    // (engine.rs `hand`), then its room (where, and what was
+                    // said there just before), then the journal's
+                    let notes: Vec<String> = [ts.disk.take(), ts.age.take(), ts.note.take(), ts.place.take(), note].into_iter().flatten().collect();
                     ts.note = (!notes.is_empty()).then(|| notes.join("\n\n"));
-                    // (its own, a card's turn, in the cut note's place: `note_for`)
-                    assert!(ts.note.as_ref().is_none_or(|n| n.len() <= limits::DISK_NOTE_MAX_BYTES + limits::AGE_NOTE_MAX_BYTES + limits::HISTORY_NOTE_MAX_BYTES + limits::NOTE_MAX_BYTES + 6), "a turn's notes are bounded");
+                    // (its own, a card's turn, in the cut note's place; a
+                    // room's in a history's or a recap's: `note_for`)
+                    assert!(ts.note.as_ref().is_none_or(|n| n.len() <= limits::DISK_NOTE_MAX_BYTES + limits::AGE_NOTE_MAX_BYTES + limits::HISTORY_NOTE_MAX_BYTES + limits::NOTE_MAX_BYTES + 8), "a turn's notes are bounded");
                     ts.quote = quote;
                 }
-                if to_runtime.send(c).await.is_err() {
-                    return;
+                // room for it first, then at once to its runtime while its
+                // engine still holds it: nothing waits between the two
+                let Ok(room) = to_runtime.reserve().await else { return };
+                let Command::Start(ts) = &c else {
+                    room.send(c);
+                    continue;
+                };
+                let turn = ts.turn.clone();
+                if !held.send_held(&turn, move || room.send(c)) {
+                    // let go while it was made ready (its agent gone from
+                    // its chat, whose place closed its ask): it never runs
+                    // (FIN-720). Its end is stale to the engine, which let it go.
+                    crate::ev!("turn.discarded", { "turn": turn, "why": "let go before it reached its runtime" });
+                    let end = Event::End { turn, outcome: records::Outcome::Stopped };
+                    let _ = inbox.send(Msg::Input(Input::Runtime { runtime: serves.clone(), event: end })).await;
                 }
             }
         });
@@ -1967,8 +2059,29 @@ async fn quote_of(api: &Api, ts: &TurnStart, seq: u64) -> Option<Quote> {
         crate::ev!("quote.none", { "turn": ts.turn, "seq": seq, "why": "it quotes no message" });
         return None;
     }
+    // a room's words are told only in it, and the chat's only outside any
+    // room: what the record itself says, so nothing else need be read
+    if room_of(&r, &ts.agent) != ts.room {
+        crate::ev!("quote.none", { "turn": ts.turn, "seq": seq, "why": "it quotes another room's words" });
+        return None;
+    }
     let id = records::turn_id(&ts.agent.fragment, &ts.fragment, records::CHAT, seq);
     Some(Quote { id, text: records::cut_bytes(&text, limits::QUOTE_TEXT_MAX_BYTES), own: own_words(&r.principal, &r.body, &ts.agent) })
+}
+
+/// The room of the agent's door a `chat` record was said in, as the record
+/// itself says (docs/chat-records.md, "A message heard in a room"): the
+/// agent's own reply names its turn's (`room`), and a record the platform
+/// stamped a door's names its `room`. Any other record is the chat's own,
+/// in no room, whatever it claims.
+fn room_of(r: &Record, agent: &crate::runtime::Agent) -> Option<String> {
+    if r.by(&agent.identity) {
+        return r.body.get("room").and_then(Value::as_str).filter(|id| records::valid_token(id, 64)).map(str::to_string);
+    }
+    match records::said(&r.body) {
+        records::Said::Message(m) if r.by_door() => m.room.map(|room| room.id),
+        _ => None,
+    }
 }
 
 /// Whether a record `principal` posted is `agent`'s own words (a quote of
@@ -2097,6 +2210,18 @@ async fn card_history(api: &Api, agent: &Agent, fragment: &str, record: &Record)
 /// far enough to say, or what it missed did not read: its marker stays, and
 /// the next turn is asked again.
 async fn note_for(api: &Api, ts: &TurnStart, seen: Option<Option<String>>) -> (Option<String>, Option<bool>) {
+    // a turn in a room (`TurnStart::room`) is told its room alone (`place`):
+    // never the chat's history or recap, nor another turn's cut, which may
+    // be another room's talk; only, continuing its own cut turn, that turn.
+    // Its marker (the chat's own conversation's) stays as it is: a room's
+    // turn says nothing of what that conversation holds
+    if ts.room.is_some() {
+        let cut = match ts.continues {
+            Some(_) => cut_note(api, ts, None).await,
+            None => None,
+        };
+        return (cut, None);
+    }
     let (before, history) = tokio::join!(before(api, ts, seen.as_ref().map(Option::as_deref)), history_note(api, ts));
     let (before, behind) = before.map_or((None, None), |(b, behind)| (Some(b), behind));
     if behind == Some(true) {
@@ -2291,6 +2416,20 @@ async fn cut_note(api: &Api, ts: &TurnStart, before: Option<&note::Before>) -> O
 // ---- the hold ----
 // ---- the hold ----
 
+/// Whether `/run/computer/saving` exists and its mtime is still within
+/// `max_age` of now (FIN-1134). Bounds load suppression if a cleanup alarm
+/// fails or the cell rolls back to an older Worker that does not remove
+/// `saving`; a newer save refreshes its mtime via `touch`.
+fn saving_fresh(path: &Path, max_age: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    match meta.modified().and_then(|m| m.elapsed().map_err(std::io::Error::other)) {
+        Ok(age) => age < max_age,
+        // Clock skew (mtime slightly in the future) or unsupported mtime:
+        // treat as fresh rather than dropping suppression during a live save.
+        Err(_) => true,
+    }
+}
+
 /// The bridge's answer to the platform's hold (docs/computers.md, "The
 /// hold"): `held` exists while `hold` does, no claim is in flight (a claim
 /// looks at the hold before each try, so none starts once it holds), and no
@@ -2305,15 +2444,17 @@ async fn cut_note(api: &Api, ts: &TurnStart, before: Option<&note::Before>) -> O
 /// save may leave out, one per line (none, empty). Looked at every
 /// `HOLD_POLL_MS`, for the bridge's life.
 #[allow(clippy::too_many_arguments)]
-async fn answer_holds(hold: PathBuf, held: PathBuf, answer: String, in_flight: Arc<AtomicUsize>, cores_quiet: Arc<std::sync::atomic::AtomicBool>, runtimes_held: watch::Sender<bool>, runtimes_unquiet: Arc<AtomicUsize>, gate: Arc<Gate>, mut stop: watch::Receiver<bool>) {
+async fn answer_holds(hold: PathBuf, held: PathBuf, saving: PathBuf, saving_max_age: Duration, answer: String, in_flight: Arc<AtomicUsize>, cores_quiet: Arc<std::sync::atomic::AtomicBool>, runtimes_held: watch::Sender<bool>, load_saving: watch::Sender<bool>, runtimes_unquiet: Arc<AtomicUsize>, gate: Arc<Gate>, mut stop: watch::Receiver<bool>) {
     assert!(hold != held, "a hold and its answer are two files");
     assert!(answer.len() <= limits::HELD_ANSWER_MAX_BYTES, "an answer the platform reads whole");
     // bounded by the bridge's life: one look per `HOLD_POLL_MS`, ended by `stop`
     loop {
         let holding = hold.exists();
+        let is_saving = holding || saving_fresh(&saving, saving_max_age);
         // stored before the log is looked at (store.rs, `Gate`)
         gate.holding.store(holding, Ordering::SeqCst);
         runtimes_held.send_if_modified(|was| std::mem::replace(was, holding) != holding);
+        load_saving.send_if_modified(|was| std::mem::replace(was, is_saving) != is_saving);
         let quiet = holding && in_flight.load(Ordering::SeqCst) == 0 && cores_quiet.load(Ordering::SeqCst) && runtimes_unquiet.load(Ordering::SeqCst) == 0;
         match (quiet, held.exists()) {
             // written whole, then renamed: the platform never reads half.
@@ -2506,7 +2647,25 @@ mod tests {
         assert_eq!(for_simplex(records::WORK, &card, 0).as_deref(), Some("What should I plant?\n\n(Answer with one of: Basil, Mint, or in your own words.)"));
         let buttons = records::turn_prompt("t1", "p-1", "Run it?", &[option("once", "Allow once", false)], "npub1paul", 1);
         assert!(for_simplex(records::WORK, &buttons, 0).is_some_and(|t| t.ends_with("answer it in our chat.)")));
+        // Claude's sign-in: its code is answered on the computer, never here
+        let code = records::turn_prompt("t1", "s-1", &crate::runtime::claude::sign_in_ask("https://claude.example/sign-in", false), &[records::PromptOption { id: "code".into(), label: "Paste the code".into(), style: None, words: true, computer: true }], "npub1paul", 1);
+        assert_eq!(for_simplex(records::WORK, &code, 0).as_deref(), Some(COMPUTER_CARD), "never its words, which say to paste it here");
         assert_eq!(for_simplex(records::WORK, &json!({ "kind": "turn.start", "turn": "t1" }), 0), None, "a turn's work records stay");
+    }
+
+    /// Goal (FIN-747): every door words an agent's question as this one
+    /// does, so a person's app shows it one way whichever door they use.
+    /// Method: the cases the connectors' module is held to
+    /// (templates/simplex/applib/question.mjs, its test beside the
+    /// templates), here too, each as `for_simplex` words it on `work`.
+    #[test]
+    fn a_question_is_worded_as_every_door_words_it() {
+        let cases: Value = serde_json::from_str(include_str!("questions.json")).expect("the cases parse");
+        let cases = cases["cases"].as_array().expect("its cases");
+        assert!(cases.len() >= 8, "{} cases", cases.len());
+        for c in cases {
+            assert_eq!(for_simplex(records::WORK, &c["body"], 0), c["said"].as_str().map(str::to_string), "{}", c["of"]);
+        }
     }
 
     /// Goal (Alex's review of #548): a post says how it ended, so what goes
@@ -2565,5 +2724,125 @@ mod tests {
         .join();
         assert!(ended.is_err());
         assert!(one.begin().is_some(), "a panicked read lets the next begin");
+    }
+
+    /// Goal (FIN-1134): releasing `/run/computer/hold` after home is copied
+    /// lets runtimes and claims proceed, while keeping `/run/computer/saving`
+    /// keeps `load_saving` true so `load::watch` ignores `/data/work` backup
+    /// CPU and network until the full save finishes. Backwards-compatible
+    /// with an older cell that only touches `hold`.
+    #[tokio::test]
+    async fn saving_marker_keeps_load_suppressed_after_hold_is_released() {
+        let dir = std::env::temp_dir().join(format!("bridge-saving-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let hold = dir.join("hold");
+        let held = dir.join("held");
+        let saving = dir.join("saving");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let quiet = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let runtimes_unquiet = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Gate::default());
+        let (held_tx, mut held_rx) = watch::channel(false);
+        let (saving_tx, mut saving_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(answer_holds(
+            hold.clone(),
+            held.clone(),
+            saving.clone(),
+            Duration::from_millis(limits::SAVING_MARKER_MAX_AGE_MS),
+            String::new(),
+            in_flight,
+            quiet,
+            held_tx,
+            saving_tx,
+            runtimes_unquiet,
+            gate,
+            stop_rx,
+        ));
+
+        // 1. Hold + saving both set (start of awake save).
+        std::fs::write(&hold, b"").unwrap();
+        std::fs::write(&saving, b"").unwrap();
+        held_rx.changed().await.unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(*held_rx.borrow(), "runtimes held while hold exists");
+        assert!(*saving_rx.borrow(), "load suppressed while hold+saving exist");
+
+        // 2. Home saved: `hold` removed, `saving` kept for `/data/work`.
+        std::fs::remove_file(&hold).unwrap();
+        held_rx.changed().await.unwrap();
+        assert!(!*held_rx.borrow(), "runtimes unheld once hold is removed");
+        assert!(!held.exists(), "held answer removed once hold is gone");
+        assert!(*saving_rx.borrow(), "load stays suppressed while saving exists");
+
+        // 3. Full save finished: `saving` removed.
+        std::fs::remove_file(&saving).unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(!*saving_rx.borrow(), "load resumes once saving is removed");
+
+        // 4. Older cell without `saving`: `hold` alone still suppresses load.
+        std::fs::write(&hold, b"").unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(*saving_rx.borrow(), "hold alone suppresses load");
+        std::fs::remove_file(&hold).unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(!*saving_rx.borrow(), "load resumes once hold is removed");
+
+        stop_tx.send_replace(true);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Goal (FIN-1134): a stranded `/run/computer/saving` marker (e.g. from a
+    /// failed cleanup alarm or rolling the cell back to an older Worker) stops
+    /// suppressing `load::watch` once its mtime exceeds `saving_max_age`, and a
+    /// fresh `touch` for a newer save suppresses it again.
+    #[tokio::test]
+    async fn saving_marker_expires_past_max_age() {
+        let dir = std::env::temp_dir().join(format!("bridge-saving-ttl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let hold = dir.join("hold");
+        let held = dir.join("held");
+        let saving = dir.join("saving");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let quiet = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let runtimes_unquiet = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Gate::default());
+        let (held_tx, _held_rx) = watch::channel(false);
+        let (saving_tx, mut saving_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(answer_holds(
+            hold,
+            held,
+            saving.clone(),
+            Duration::from_millis(250),
+            String::new(),
+            in_flight,
+            quiet,
+            held_tx,
+            saving_tx,
+            runtimes_unquiet,
+            gate,
+            stop_rx,
+        ));
+
+        std::fs::write(&saving, b"").unwrap();
+        saving_rx.changed().await.unwrap();
+        assert!(*saving_rx.borrow(), "fresh saving marker suppresses load");
+
+        // Without removing `saving`, wait past `saving_max_age` (250ms).
+        tokio::time::timeout(Duration::from_secs(2), saving_rx.changed()).await.expect("stale marker expires").unwrap();
+        assert!(!*saving_rx.borrow(), "stale saving marker stops suppressing load once older than max_age");
+
+        // Touching `saving` again for a newer save refreshes its mtime and re-suppresses load.
+        std::fs::write(&saving, b"").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), saving_rx.changed()).await.expect("fresh touch re-suppresses").unwrap();
+        assert!(*saving_rx.borrow(), "refreshed saving marker suppresses load again");
+
+        stop_tx.send_replace(true);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

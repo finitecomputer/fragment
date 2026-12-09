@@ -49,6 +49,23 @@ pub const MESSAGE_TEXT_MAX_BYTES: usize = 32 * 1024;
 /// past it.
 pub const QUOTE_TEXT_MAX_BYTES: usize = 4096;
 
+/// A room's context (docs/chat-records.md, "A message heard in a room"):
+/// what was said there just before a message, as the agent's door sends
+/// it. Its newest lines are read, at most this many, each one's text cut
+/// to `ROOM_CONTEXT_LINE_MAX_BYTES`: a turn in a room is told them all
+/// (note.rs, `place`), within `PLACE_NOTE_MAX_BYTES`.
+pub const ROOM_CONTEXT_LINES_MAX: usize = 20;
+pub const ROOM_CONTEXT_LINE_MAX_BYTES: usize = 640;
+/// A name a door gives (a room's, a speaker's), at most this many
+/// characters, on one line.
+pub const ROOM_NAME_MAX_CHARS: usize = 60;
+/// What a turn in a room is told of it (note.rs, `place`), at most: where
+/// it is, whose words they are, and the room's context.
+pub const PLACE_NOTE_MAX_BYTES: usize = 20 * 1024;
+/// Where it is and whose words they are, at most: the line a queued turn
+/// keeps in the state (engine.rs, `Turn::place`; its context it does not).
+pub const PLACE_LINE_MAX_BYTES: usize = 1024;
+
 /// A reply's text posted as one record, at most: under the platform's
 /// 64 KiB body cap with room for the turn, attachments, and `to`.
 pub const REPLY_TEXT_MAX_BYTES: usize = 56 * 1024;
@@ -315,6 +332,12 @@ pub const MEDIA_REDIRECTS_MAX: usize = 3;
 /// The bridge looks at the platform's hold this often, to answer it (the
 /// platform waits 20 s for the answer: docs/computers.md).
 pub const HOLD_POLL_MS: u64 = 100;
+/// Maximum age of `/run/computer/saving` (`BRIDGE_SAVING`) that still
+/// suppresses `load::watch` (FIN-1134): `HOLD_DEADLINE_MS` (90 s) +
+/// `SAVE_DEADLINE_MS` (13 m) + `SIZES_READ_MS` (30 s) = 15 minutes
+/// (`ALARM_WALL_MS`). Bounds the marker's effect if a cleanup alarm fails or
+/// the cell rolls back to an older release that does not remove `saving`.
+pub const SAVING_MARKER_MAX_AGE_MS: u64 = 15 * 60 * 1000;
 /// An answer to the hold (what the save may leave out) is at most this
 /// long: the platform reads it whole, and refuses a longer one.
 pub const HELD_ANSWER_MAX_BYTES: usize = 2048;
@@ -352,6 +375,10 @@ pub const LOAD_NET_FLOOR_BYTES_PER_S: u64 = 50_000;
 /// A post the platform did not take is tried this many times, waiting a
 /// jittered backoff between (ids make every retry the same record).
 pub const POST_TRIES_MAX: u32 = 10;
+
+/// Post ids one ask of a chat's `held` names, at most: the platform's
+/// `fragment_proto::limits::HELD_IDS_MAX` (xtask's guards hold it so).
+pub const HELD_IDS_MAX: usize = 256;
 
 /// A catch-up reads at most this many pages (1000 records each) before it
 /// goes live; `__live`'s own paging reads the rest.
@@ -441,6 +468,12 @@ const _: () = assert!(RECAP_PAGE_RECORDS <= NOTE_PAGE_RECORDS && RECAP_PAGE_RECO
 const _: () = assert!(RECAP_SCAN_RECORDS.div_ceil(RECAP_PAGE_RECORDS as usize) + NOTE_SCAN_RECORDS_MAX / (NOTE_PAGE_RECORDS as usize) < HISTORY_PAGES_MAX, "a recap's reads (the chat, `work`, and the channel list's one page) are one budget");
 const _: () = assert!(NAMES_READ_MS_MAX < NOTE_READ_MS_MAX && RECAP_SPARE_MS < NOTE_READ_MS_MAX, "names are a note's detail");
 const _: () = assert!(HISTORY_NOTE_MAX_BYTES <= MESSAGE_TEXT_MAX_BYTES, "a chat's history is told in no more than a message holds");
+// a line: "> ", its name (at most 4 bytes a character, and a mark of
+// 11: note.rs `sayer`), ": ", its text, a newline; and its header
+const _: () = assert!(ROOM_CONTEXT_LINES_MAX * (ROOM_CONTEXT_LINE_MAX_BYTES + 4 * ROOM_NAME_MAX_CHARS + 20) + 1024 <= PLACE_NOTE_MAX_BYTES, "a room's context is told whole");
+const _: () = assert!(2 * 4 * ROOM_NAME_MAX_CHARS + 4 * 32 + 160 <= PLACE_LINE_MAX_BYTES, "a room's line holds both names and a door's at their bound");
+const _: () = assert!(TURNS_OPEN_MAX * PLACE_LINE_MAX_BYTES <= STATE_FILE_MAX_BYTES / 8, "every open turn's room line is a small part of the state");
+const _: () = assert!(PLACE_NOTE_MAX_BYTES <= HISTORY_NOTE_MAX_BYTES, "a turn in a room is told its room in place of a chat's history or recap (driver.rs, `note_for`)");
 const _: () = assert!(NOTE_PAGE_RECORDS as usize <= NOTE_SCAN_RECORDS_MAX && NOTE_PAGE_RECORDS <= CATCHUP_PAGE_RECORDS);
 const _: () = assert!(2 * NOTE_SCAN_RECORDS_MAX <= HISTORY_RECORDS_MAX && 2 * NOTE_SCAN_RECORDS_MAX / NOTE_PAGE_RECORDS as usize + 2 <= HISTORY_PAGES_MAX, "a read's bounds hold both scans");
 const _: () = assert!(HOPS_MAX >= 1, "an agent's record is one hop at least");

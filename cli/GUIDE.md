@@ -18,7 +18,7 @@ You drive fragments with the `fragment` CLI. On macOS or Linux, with no
 sudo (on Windows, in WSL; the same command updates it):
 
 ```
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 ```
 
 If `fragment` is then not found, run it as `~/.local/bin/fragment`, or
@@ -157,8 +157,9 @@ agent's own fragment unless another is named, and `--routine` builds the
 routine record:
 
 ```
-fragment schedule add --routine "Check the shelf; tell me once it is in stock" --cron "0 * * * *"
+fragment schedule add --routine "Check the shelf; tell me once it is in stock" --cron "0 * * * *" [--new-chat "Shelf Watch"]
 fragment schedule list
+fragment schedule edit 3 --routine "Check the shelf; group by store" [--cron …] [--chat C | --new-chat T | --home]
 fragment schedule pause 3        # it fires no more until resumed
 fragment schedule resume 3       # from its next minute, none it missed
 fragment schedule rm 3
@@ -240,7 +241,7 @@ lists their templates:
 folder, from the platform's own templates: one of `blank`, `todo`,
 `inbox`, `calories`, `doc` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
-`skills`, `sessions`, `telegram`, `simplex`, runs the platform's current release and is named in its
+`skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
 template's: its name, set by `fragment rename` after. Any other is
 refused, naming them.
@@ -512,7 +513,10 @@ export class App extends DurableObject {
   secret `NAME`, filled in outside your code), `job.publish(channel,
   body)`, `job.sleep("2 hours")`, `job.files.read|list|stat|write|remove`
   (`write(path, content, {expect: sha})` compares and swaps),
-  `job.push(who, payload)`, `job.ai.text|decide|image|video(...)`. A step that
+  `job.push(who, payload)`, `job.ai.text|decide|image|video(...)`,
+  `job.read(fragment, query, input)` (another of your apps' query, read as
+  you when you started the run, only while this app is yours alone: no one
+  else in it, no link, and no one else ever wrote its code). A step that
   may pass later (429, 5xx, timeout) is retried with backoff; one that
   cannot throws a `StepError` you may catch. A job that throws is
   **held** until someone replays it.
@@ -1068,9 +1072,14 @@ copied there on the platform, never through your disk. Each folder or
 file kept gets a note under `--notes`, laid out as the home, as
 `fragment offload` leaves one (`<name>.offloaded.md`, a folder's at most
 10,000 files and 1 GB): `fragment offload --back <note>` brings it back,
-checked against the old file's CRC-32. A storage fragment holds at most
-19,984 files: one that fills says what is left; run it again with
-`--store` naming another, and it goes on. Cut off, run it again: it
+checked against the old file's CRC-32. A file storage can't hold where
+it was (a path past 300 bytes, or one git refuses, such as a worktree's
+`.git` file) is kept alone under `.long/`, by another name if git refuses
+its own; its note is still where it was. A storage fragment holds at most
+19,984 files and 15 GiB (a blob at its own size), what a person's export
+takes of one fragment: one that fills says what is left; run it again
+with `--store` naming another, and it goes on. A single file past 15 GiB
+is refused, by its name, before anything is written. Cut off, run it again: it
 keeps only what no note names yet. A file its notes keep counts only as
 the same bytes; a home that differs from them (another copy of it) is
 refused before anything is written: keep it beside, with `--notes`
@@ -1107,7 +1116,9 @@ brain), or that you only view; a link, a folder holding one, a folder
 of more than 10,000 files, a file whose name says it may hold a
 password or key (`.env`, a private key) or a folder holding one, and
 anything in the runtime's own home (`$HERMES_HOME`: its memory, skills
-and sessions) or holding it. One move or back works in a folder at a
+and sessions) or holding it. A fragment holds at most 19,984 files and
+15 GiB, what a person's export takes of one: a move past that is refused
+before anything is written; make another and move it there. One move or back works in a folder at a
 time. A file that changes after its copy is made stays where it is. What
 is stored is paid from the fragment's owner's ledger, as any fragment's
 blobs are (Your ledger).
@@ -1155,7 +1166,9 @@ yourself; its page lists them:
 
 ```
 fragment schedule add juniper--k3x9 --routine "Summarize my calendar" --chat juniper-chat--k3x9 --cron "0 8 * * mon-fri"
+fragment schedule add juniper--k3x9 --routine "Watch inventory" --new-chat "Inventory Watch" --cron "0 * * * *"
 fragment schedule list juniper--k3x9            # each one's id, when in words, its channel and record
+fragment schedule edit juniper--k3x9 <id> --routine "…" [--cron …] [--chat C | --new-chat T | --home]
 fragment schedule pause|resume|rm juniper--k3x9 <id>
 ```
 
@@ -1214,6 +1227,42 @@ made public (403 `private_while_reaching`; a secret on one its link
 opens is 403 `unshare_first`). People you add by name, at any role, are
 fine, and they can use its keys.
 
+A key that is its owner's, not the app's (their API key, their bot's
+token), stays in their Vault: they lend it to the app themselves
+(`fragment vault set <secret> --app my-thing--k3x9=API_KEY --to
+api.example.com`; an agent can't), and `{{API_KEY}}` fills from there
+wherever the app holds no `API_KEY` of its own. Its own comes first.
+Anyone who can edit the app can make it use the key, toward its hosts
+alone; it is lent nothing while its link opens it. Until it is lent, the
+fetch fails saying the app needs it.
+
+### Asking your person for a secret
+
+On a computer, when a task needs a key or token your person has (a
+GitHub token, an API key), ask for it; never ask them to paste it in the
+chat, where it lands in records and in your context:
+
+```
+fragment vault ask github --why "To push your shop's code" --to api.github.com
+```
+
+They get a card on their page (who asks, your why, where it goes), also at
+its own link (`{{platform}}/vault/ask/<id>`). For a new secret, the card
+has a masked field; what they paste goes into their Vault, never to you.
+For one they already keep, it offers Allow, Replace or Decline: Allow
+shares the saved secret (and any new hosts) without asking for it again,
+and Replace swaps its value. If its provider refuses the secret they gave
+(a 401, "invalid token"), don't ask again the same way: ask with
+`--replace` and say why, and the card leads with a field for the new
+value. The command
+waits (at most 10 minutes) and prints the stand-in to
+send in the secret's place (`fck_github_…`, as a bearer token unless they set
+it otherwise), which works only toward the hosts named. Pass `--no-wait` to
+return the ask id and link right away so you can send the link in chat and
+later run `fragment vault wait <id>`. Declined or unanswered, it exits 1
+saying so: tell them, and go on without it. Name a secret in `a-z0-9-`, and
+name every host it must reach.
+
 ## Rules of the road
 
 1. **The event log is truth.** Read `fragment events` before and after
@@ -1234,11 +1283,18 @@ a key's of the same name (`fck_`). Each connection's skill says its
 addresses and quirks; the command is the same for all of them:
 
 ```
+fragment connection accounts google
 fragment connection call linear POST https://api.linear.app/graphql --query 'query { viewer { name } }'
-fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10
+fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10 --account Work
 fragment connection call hubspot POST https://api.hubapi.com/crm/v3/objects/contacts --body '{"properties": {"email": "ada@example.com"}}'
 fragment connection call dropbox POST https://content.dropboxapi.com/2/files/download --header 'Dropbox-API-Arg: {"path": "/plan.pdf"}' --out plan.pdf
 ```
+
+When an owner connects several accounts for one provider (such as Google),
+`fragment connection accounts <provider>` lists the accounts this agent may
+use (email, nickname, default, access, scopes — never tokens), and
+`--account <email|nickname|id>` (or `FRAGMENT_CONNECTION_ACCOUNT`) targets
+a specific account without falling back to the default on a miss.
 
 A refusal is one line of JSON on stderr, `{error, status, message, hint,
 body}`, and exit 1. `body` is what the service answered, as it came: read
@@ -1275,7 +1331,8 @@ fragment new <dir> [--template T]        fragment triggers <name>
 fragment new --list                      fragment pause|unpause <name> <op>
 fragment create <name> [--visibility V] [--template T [--title T]] [--show-tokens]
 fragment inbox <name> --payload JSON [--source S]   # the token from $FRAGMENT_INBOX_TOKEN, else stdin
-fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR]   # a connected service's API, as an agent
+fragment connection accounts <connection>   # list connected accounts this agent may use (multi-account providers)
+fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR] [--account SELECTOR]   # a connected service's API, as an agent
 fragment list                            fragment rotate <name> [--inbox] [--view]
 fragment status <name>                   fragment visibility <name> [V]
 fragment open <name>                     fragment members list|rm|leave ...
@@ -1294,9 +1351,11 @@ fragment invites                         # the invites waiting for your yes
 fragment invites accept|decline <name>   # an agent: its owner's, acting for them
 fragment sync <name> [--dir D] [--watch] [--mode M [--prune] | --live] [--apply-mass-delete]
 fragment verify <name> [--dir D]         fragment secret list|rm ...
-fragment secret set <name> <KEY> --to HOST [--to HOST] [--from-vault SECRET]   # the value from $KEY, else stdin; or moved from your Vault
-fragment vault set <secret> --agent A [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held
+fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
+fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault list                      fragment vault rm <secret>
+fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused
+fragment vault wait <id>                 # wait for an ask created with --no-wait and print its stand-in
 fragment deploy <name> [--dir D] [--note N]
 fragment read <name> <path>              # one file at main, as a viewer may
 fragment write <name> <path> --text T | --from FILE|- [--message M]
@@ -1313,7 +1372,8 @@ fragment mcp <name> [--write]            # its described operations as an MCP se
 fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON
-fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C]   # an agent's routine, on its tasks; no --chat: its owner's home
+fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C | --new-chat TITLE]   # an agent's routine, on its tasks; no --chat: its owner's home
+fragment schedule edit [<name>] <id> [--cron C] [--channel CH] [--record JSON] [--routine TEXT] [--chat C | --new-chat TITLE | --home]
 fragment schedule list [<name>]          fragment schedule pause|resume|rm [<name>] <id>
 fragment operator key <file>
 fragment operator wipe <email|npub> [--dry-run | --yes] [--key-file F]
@@ -1322,6 +1382,7 @@ fragment operator reach [--key-file F]      # FIN-352: fragments with a key or a
 fragment operator person <npub> [--key-file F]
 fragment operator pin <npub> <image> [--key-file F]
 fragment operator start-from <npub> <save> [--key-file F]   # asleep or won't wake: its next start restores that save; the newer are set aside
+fragment operator simplex-move <npub> <agent> [--dry-run | --yes | --back] [--key-file F]   # its SimpleX link from its computer into a connector of its person's own, its data carried: alone (or --dry-run) says what is next; --yes moves it, going on where it stopped; --back goes back
 fragment operator orgs [--after A] [--key-file F]
 fragment operator comp <email> [--kind seat|always-on] [--org O] [--key-file F]
 fragment operator uncomp <seat> [--key-file F]

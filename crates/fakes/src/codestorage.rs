@@ -13,7 +13,10 @@
 //!   capped at 4 MiB, every upsert's stream ending in `eof: true`, and
 //!   expected-parent CAS (409 `precondition_failed`). A pack that would
 //!   change nothing is refused (412 `precondition_failed`, "no changes to
-//!   commit"), as the real service refuses it: no empty commit.
+//!   commit"), as the real service refuses it: no empty commit. A pack
+//!   naming a path git refuses (`.git` and Windows' names for it,
+//!   `codestorage::git_takes`) is refused whole, as the service refused a
+//!   `.git` file (FIN-863).
 //! - Each commit has its own tree. Merges are git's: nothing when the
 //!   target holds the source, a fast-forward when they can, and otherwise
 //!   a three-way merge from the merge base, a file whole (409
@@ -51,7 +54,7 @@ use serde_json::{json, Value};
 use sha1::{Digest as _, Sha1};
 
 use crate::http::{Request, Response, Server};
-use fragment_core::codestorage::{Claims, OrgKey, CHUNK_MAX};
+use fragment_core::codestorage::{git_takes, Claims, OrgKey, CHUNK_MAX};
 
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
@@ -217,6 +220,10 @@ struct State {
     /// (`advertise_upload_max`); none, as an older platform's.
     #[serde(skip)]
     upload_max: Option<u64>,
+    /// Omit `storePartBytes` from `limits` (`omit_store_part_bytes`), simulating
+    /// an older platform that advertises `uploadMaxBytes` without it.
+    #[serde(skip)]
+    omit_store_part: bool,
     /// The host's blob store once a test keeps one (`keep_blobs`, with
     /// `host_routes`): a fragment's status then answers (its threshold
     /// 1 MiB), and `PUT`, `HEAD` and `GET /api/f/{name}/blobs/{sha}` keep
@@ -251,6 +258,10 @@ struct State {
     /// (`fail_stage_copies`): (worked first, then failing).
     #[serde(skip)]
     stage_copies_failing: (u32, u32),
+    /// Fragments whose listing (`GET /api/f/{name}/files`) is of a pin
+    /// that has not followed main (`listing_lags`).
+    #[serde(skip)]
+    listing_lags: BTreeSet<String>,
 }
 
 struct Inner {
@@ -634,8 +645,18 @@ impl Inner {
             // owner's, so a bare label resolves (`Client::fragment`)
             if path == "/api/fragments" && m == "GET" {
                 let fragments: Vec<Value> = st.repos.values().map(|r| json!({ "name": r.name, "role": "owner" })).collect();
+                let is_agent = req.header("x-fragment-agent").is_some();
                 return Response::json(200, &match st.upload_max {
-                    Some(n) => json!({ "fragments": fragments, "limits": { "uploadMaxBytes": n, "filesPerMessage": 8 } }),
+                    Some(n) => {
+                        let upload_max = if is_agent { fragment_proto::limits::BLOB_MAX_BYTES } else { n };
+                        let limits = if st.omit_store_part {
+                            json!({ "uploadMaxBytes": upload_max, "filesPerMessage": 8 })
+                        } else {
+                            let store_part = n.min(fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT);
+                            json!({ "uploadMaxBytes": upload_max, "filesPerMessage": 8, "storePartBytes": store_part })
+                        };
+                        json!({ "fragments": fragments, "limits": limits })
+                    }
                     None => json!({ "fragments": fragments }),
                 });
             }
@@ -867,6 +888,9 @@ impl Inner {
         let mut changes = Vec::new();
         for f in &files {
             let (Some(path), Some(op)) = (f["path"].as_str(), f["operation"].as_str()) else { return problem(400, "a file needs path and operation") };
+            if !git_takes(path) {
+                return invalid(&format!("invalid path {path:?}: git refuses it"));
+            }
             if op == "delete" {
                 changes.push((path.to_string(), None));
                 continue;
@@ -940,6 +964,25 @@ impl Inner {
                     "urls": { "canonical": format!("http://{name}.fragment.localhost"), "platform": self.url }, "blobMinBytes": fragment_core::blob::BLOB_MIN_BYTES,
                 }),
             ));
+        }
+        // its files at main, as the cell lists them (`files`): a pointer's
+        // at its blob's size; a pin behind main (`listing_lags`), none yet
+        if (m, rest) == ("GET", "files") {
+            let Some(url) = st.url_of(name) else { return Some(problem(404, &format!("no fragment {name}"))) };
+            let repo = &st.repos[&url];
+            let main = repo.branches.get("main").cloned().filter(|_| !st.listing_lags.contains(name));
+            let tree = main.as_ref().map(|sha| repo.commits[sha].tree.clone()).unwrap_or_default();
+            let files: Vec<Value> = tree
+                .iter()
+                .map(|(path, e)| {
+                    let bytes = repo.blobs.get(&e.blob).map(Vec::as_slice).unwrap_or_default();
+                    match fragment_core::blob::parse(bytes) {
+                        Some(p) => json!({ "path": path, "size": p.size, "blob": true, "sha256": p.sha256 }),
+                        None => json!({ "path": path, "size": bytes.len() }),
+                    }
+                })
+                .collect();
+            return Some(Response::json(200, &json!({ "ref": main, "files": files })));
         }
         let sha = rest.strip_prefix("blobs/")?;
         let key = (name.to_string(), sha.to_string());
@@ -1557,6 +1600,11 @@ impl CodeStorage {
         self.with(|st| st.upload_max = bytes);
     }
 
+    /// Omit `storePartBytes` from advertised `limits` (an older platform).
+    pub fn omit_store_part_bytes(&self, omit: bool) {
+        self.with(|st| st.omit_store_part = omit);
+    }
+
     /// The host routes keep a blob store from now on: a fragment's status
     /// answers (members, an app, its threshold 1 MiB), and its blobs are
     /// kept and served (`host_blob_route`).
@@ -1610,6 +1658,12 @@ impl CodeStorage {
     /// What `name`'s status says it is: its visibility and its kind.
     pub fn describe(&self, name: &str, visibility: &str, kind: &str) {
         self.with(|st| st.described.insert(name.to_string(), (visibility.to_string(), kind.to_string())));
+    }
+
+    /// `name`'s listing is of a pin that has not followed main (true), as
+    /// a refresh racing another writer leaves it, or of main.
+    pub fn listing_lags(&self, name: &str, on: bool) {
+        self.with(|st| if on { st.listing_lags.insert(name.to_string()) } else { st.listing_lags.remove(name) });
     }
 
     /// Turns on the search write API for fragment `name` (with

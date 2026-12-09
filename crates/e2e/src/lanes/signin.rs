@@ -17,6 +17,7 @@ use fragment_proto::{limits, ErrorCode};
 use serde_json::{json, Value};
 
 use super::app::ship;
+use super::isolation::as_browser;
 use crate::api::{url_enc, Api, Call, Reply, Socket};
 use crate::{Suite, SIGNINS_PENDING_MAX};
 
@@ -106,19 +107,181 @@ pub(super) fn site_cookie(api: &Api, session: &str, name: &str) -> Result<String
 
 /// The yes to "Continue to <name>?", posted from `origin` with the page's
 /// form token (made for `session`'s own cookie, as its page would hold it,
-/// long enough ago that its button has armed).
+/// long enough ago that its button has armed) and the life the page asked
+/// about, read from the page.
 pub(super) fn consent(api: &Api, session: &str, name: &str, origin: &str) -> Result<Reply> {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let token = form::issue(session, &format!("consent:{name}"), now_ms - form::DELAY_MS - 50);
+    let page = with_session(api, "GET", &format!("/auth/fragment?name={name}&return=/"), session)?;
+    let life = page.text.split_once("name=\"life\" value=\"").and_then(|(_, rest)| rest.split('"').next()).unwrap_or("").to_string();
     api.call(Call {
         method: "POST",
         url: format!("{}/auth/fragment?name={name}&return=/", api.base),
-        body: Some(format!("form={}", url_enc(&token)).into_bytes()),
+        body: Some(format!("form={}&life={}", url_enc(&token), url_enc(&life)).into_bytes()),
         content_type: Some("application/x-www-form-urlencoded"),
         cookie: Some(format!("fragment_session={session}")),
         extra: vec![("origin", origin.to_string())],
         ..Call::default()
     })
+}
+
+/// A yes on "Continue to X?" asked before the name was deleted and made
+/// again by someone else holds for no life: nothing is kept, and the new
+/// fragment learns nothing of them (FIN-678; Codex on #1548). The page
+/// names the life it asked about, and the yes is refused (409) once that
+/// is not the name's; asked again, they see the page again.
+fn yes_to_a_name_made_again(s: &mut Suite, api: &Api) -> Result<()> {
+    let (owner, _) = super::templates::person(api)?;
+    let (_, visitor) = super::templates::person(api)?;
+    let name = api.qualified(&owner, &s.name("yesagain"))?;
+    let made = api.create(&owner, &name)?;
+    anyhow::ensure!(made.status == 200, "making {name}: {made}");
+    let at = format!("/auth/fragment?name={name}&return=/");
+    let page = with_session(api, "GET", &at, &visitor)?;
+    let field = |attr: &str| -> String {
+        let at = page.text.find(attr).map(|i| i + attr.len());
+        at.and_then(|i| page.text[i..].split_once("value=\"")).and_then(|(_, rest)| rest.split('"').next()).unwrap_or("").replace("&amp;", "&")
+    };
+    let (token, life) = (field("name=\"form\""), field("name=\"life\""));
+    std::thread::sleep(Duration::from_millis(form::DELAY_MS as u64 + 100));
+    let deleted = api.signed(&owner, "DELETE", &format!("/api/f/{name}"), None)?;
+    let (stranger, _) = super::templates::person(api)?;
+    let remade = api.create(&stranger, &name)?;
+    let yes = api.call(Call {
+        method: "POST",
+        url: format!("{}{at}", api.base),
+        body: Some(format!("form={}&life={}", url_enc(&token), url_enc(&life)).into_bytes()),
+        content_type: Some("application/x-www-form-urlencoded"),
+        cookie: Some(format!("fragment_session={visitor}")),
+        extra: vec![("origin", api.base.clone())],
+        ..Call::default()
+    })?;
+    let again = with_session(api, "GET", &at, &visitor)?;
+    s.ok(
+        "a yes on a page asked before its name was deleted and made again by someone else is refused (409), and asked again they see the page again, nothing kept",
+        page.status == 200 && page.text.contains("Continue as") && npub::is_identity(&life) && deleted.status == 200 && remade.status == 200 && yes.status == 409 && again.status == 200 && again.text.contains("Continue as"),
+        format!("page {} life {life:?} deleted {} remade {} yes {yes} again {}", page.status, deleted.status, remade.status, again.status),
+    );
+    Ok(())
+}
+
+/// A members-only fragment its owner holds a site cookie and a frame
+/// cookie on, and a visitor said yes to: what a name made again must not
+/// carry over.
+struct Held {
+    name: String,
+    owner: Keys,
+    owner_session: String,
+    visitor: String,
+    site: String,
+    frame: String,
+}
+
+/// Whether a page answered as one its reader may read (not 401: no one,
+/// nor 403: no member).
+fn reads(status: u16) -> bool {
+    status != 401 && status != 403
+}
+
+fn members_only(api: &Api, keys: &Keys, name: &str) -> Result<()> {
+    let r = api.signed(keys, "PUT", &format!("/api/f/{name}/visibility"), Some(&json!({ "visibility": "members" })))?;
+    anyhow::ensure!(r.status == 200, "{name} members only: {r}");
+    Ok(())
+}
+
+impl Held {
+    fn new(s: &mut Suite, api: &Api, label: &str) -> Result<Held> {
+        let (owner, owner_session) = super::templates::person(api)?;
+        let (_, visitor) = super::templates::person(api)?;
+        let name = api.qualified(&owner, &s.name(label))?;
+        let made = api.create(&owner, &name)?;
+        anyhow::ensure!(made.status == 200, "making {name}: {made}");
+        members_only(api, &owner, &name)?;
+        let site = site_cookie(api, &owner_session, &name)?;
+        let mint = as_browser(api, "GET", format!("{}/auth/frame?name={name}&return=/", api.base), "iframe", "same-origin", &format!("fragment_session={owner_session}"))?;
+        let redeemed = as_browser(api, "GET", mint.header("location"), "iframe", "cross-site", "")?;
+        let frame = redeemed.cookies().into_iter().find_map(|c| c.strip_prefix("fragment_frame=").map(str::to_string)).context("a frame cookie")?;
+        let yes = consent(api, &visitor, &name, &api.base)?;
+        anyhow::ensure!(matches!(yes.status, 302 | 303), "the visitor's yes to {name}: {yes}");
+        Ok(Held { name, owner, owner_session, visitor, site, frame })
+    }
+
+    /// How the name answers each now: the owner's site cookie and frame
+    /// cookie on its page, and the visitor's sign-in to it (302 on a yes
+    /// remembered, 200 asked again) and whether that asked "Continue as".
+    fn answers(&self, api: &Api) -> Result<(u16, u16, u16, bool)> {
+        let site = api.page(&self.name, "", Some(&format!("fragment_site={}", self.site)))?.status;
+        let frame = as_browser(api, "GET", api.site_url(&self.name, ""), "iframe", "cross-site", &format!("fragment_frame={}", self.frame))?.status;
+        let asked = with_session(api, "GET", &format!("/auth/fragment?name={}&return=/", self.name), &self.visitor)?;
+        Ok((site, frame, asked.status, asked.text.contains("Continue as")))
+    }
+
+    /// Deleted by its owner, made again members-only by a stranger who
+    /// lets the owner in: whether each step answered 200.
+    fn made_again(&self, api: &Api) -> Result<bool> {
+        let deleted = api.signed(&self.owner, "DELETE", &format!("/api/f/{}", self.name), None)?;
+        let (stranger, _) = super::templates::person(api)?;
+        let remade = api.create(&stranger, &self.name)?;
+        members_only(api, &stranger, &self.name)?;
+        let shared = api.share(&self.name, self.owner.pubkey_hex(), "viewer")?;
+        Ok(deleted.status == 200 && remade.status == 200 && shared.status == 200)
+    }
+}
+
+/// A name deleted and made again is another life, its npub another: a
+/// browser's site session, frame session and yes on the old one carry
+/// nothing over, even for someone the new one lets in (docs/MODEL.md,
+/// "Which life of a name a thing is").
+fn a_name_made_again_inherits_nothing(s: &mut Suite, api: &Api) -> Result<()> {
+    let held = Held::new(s, api, "madeagain")?;
+    let before = held.answers(api)?;
+    let remade = held.made_again(api)?;
+    let after = held.answers(api)?;
+    let let_in = api.page(&held.name, "", Some(&format!("fragment_site={}", site_cookie(api, &held.owner_session, &held.name)?)))?.status;
+    s.ok(
+        "a name deleted and made again by someone else inherits nothing of its old life: the old owner's site and frame cookies read as no one (401) though the new one lets them in, and a visitor's yes is asked again",
+        reads(before.0) && reads(before.1) && before.2 == 302 && remade && after.0 == 401 && after.1 == 401 && after.2 == 200 && after.3 && reads(let_in),
+        format!("before {before:?} remade {remade} after {after:?} let in {let_in}"),
+    );
+    Ok(())
+}
+
+/// Sign-in rows from before lives were kept name none (a test hook leaves
+/// a fragment's so): their people stay signed in, and said yes, across the
+/// deploy, taken for the life holding the name until the registry's alarm
+/// binds each to it; and a name deleted and made again inherits none of
+/// them all the same (docs/technical-debt-ledger.md, "Sign-in rows from
+/// before lives were kept").
+fn rows_from_before_lives(s: &mut Suite, api: &Api) -> Result<()> {
+    let held = Held::new(s, api, "beforelives")?;
+    let as_before = || -> Result<Value> {
+        let r = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": { "asBeforeLives": held.name } })))?;
+        anyhow::ensure!(r.status == 200, "the hook leaving {}'s rows as before lives: {r}", held.name);
+        Ok(r.body)
+    };
+    let unbound = as_before()?;
+    let during = held.answers(api)?;
+    signins(api, "sweep")?;
+    let mut last = Value::Null;
+    let bound = s.eventually(Duration::from_secs(10), || {
+        last = signins(api, "count").unwrap_or(Value::Null);
+        last["unbound"] == 0
+    });
+    let after = held.answers(api)?;
+    s.ok(
+        "rows from before lives were kept (a site and a frame session, a yes) keep their people signed in, and said yes, until the registry's alarm binds each to the life holding the name, and after",
+        unbound["unbound"].as_u64() >= Some(3) && reads(during.0) && reads(during.1) && during.2 == 302 && bound && reads(after.0) && reads(after.1) && after.2 == 302,
+        format!("unbound {} during {during:?} bound {bound} ({last}) after {after:?}", unbound["unbound"]),
+    );
+    as_before()?;
+    let remade = held.made_again(api)?;
+    let again = held.answers(api)?;
+    s.ok(
+        "and a name deleted and made again inherits none of them: they read as no one (401), and the yes is asked again",
+        remade && again.0 == 401 && again.1 == 401 && again.2 == 200 && again.3,
+        format!("remade {remade} after {again:?}"),
+    );
+    Ok(())
 }
 
 /// `__signout`, posted from the fragment's own page with its cookies.
@@ -559,7 +722,7 @@ pub fn signin(s: &mut Suite, api: &Api) -> Result<()> {
             && theirs.body["fragments"].as_array().is_some_and(|f| f.is_empty())
             && script.text.contains("Build with Claude Code or Codex")
             && script.text.contains("/llms.txt and help me build: ")
-            && script.text.contains("releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz")
+            && script.text.contains("/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin")
             && script.text.contains("fragment login --host ${location.origin}")
             && script.text.contains("fragment skill > ~/.claude/skills/fragment/SKILL.md"),
         format!("{settings} / {theirs}"),
@@ -1190,6 +1353,9 @@ pub fn signin(s: &mut Suite, api: &Api) -> Result<()> {
         );
     }
     browser_logout(s, api)?;
+    yes_to_a_name_made_again(s, api)?;
+    a_name_made_again_inherits_nothing(s, api)?;
+    rows_from_before_lives(s, api)?;
 
     // sign-in's rows: bounded, and swept on the registry's alarm, never on a request
     // (paul is not in f: he says yes to it once, and its redemptions follow)

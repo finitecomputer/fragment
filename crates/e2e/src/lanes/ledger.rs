@@ -84,7 +84,7 @@ const MEMO_SECONDS: (f64, f64) = (1.9, 2.2);
 /// `lo..=hi` seconds of audio (fragment_core::transcribe::usage_of), on
 /// Workers AI's Whisper at its price (`crate::whisper_slot`).
 fn charged_for(milli: u64, (lo, hi): (f64, f64)) -> bool {
-    let at = |seconds: f64| fragment_core::transcribe::usage_of(&whisper(), &json!({ "transcription_info": { "duration": seconds } }));
+    let at = |seconds: f64| fragment_core::transcribe::usage_of(&whisper(), &json!({ "text": "", "transcription_info": { "duration": seconds } }));
     match (at(lo), at(hi)) {
         (Some(Usage::Neurons { milli: lo }), Some(Usage::Neurons { milli: hi })) => (lo..=hi).contains(&milli),
         _ => false,
@@ -452,6 +452,28 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         skipped,
         json!({ "cards": super::site::cards(api, &guest_app), "events": super::site::event_kinds(api, &guest, &guest_app), "skipsBefore": skips_before }),
     );
+    // a canceled seat makes no new fragment (`permit::guest`), but an app
+    // made before is written to and shot as before: its card is a write's
+    if s.shoots_cards() {
+        let lapsed = api.person()?;
+        let comped = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&lapsed), "kind": "seat" })))?;
+        let seat = comped.body["seat"]["id"].as_str().unwrap_or("").to_string();
+        anyhow::ensure!(comped.status == 200 && s.eventually(wait, || ledger(api, &lapsed)["seat"] == "active"), "a comped seat: {comped}");
+        let app = s.named(api, &lapsed, "ledger-lapsed")?;
+        let c = s.create(api, &lapsed, &app)?;
+        ship(s, &c, LEDGER_APP, LEDGER_JSON);
+        landed(s, api, &lapsed, &app, wait);
+        let ended = api.signed(&s.operator, "DELETE", &format!("/api/admin/seats/{seat}"), None)?;
+        anyhow::ensure!(ended.status == 200 && s.eventually(wait, || ledger(api, &lapsed)["seat"] == "canceled"), "its comp ended: {ended}");
+        s.commit(&c, &[("notes/lapsed.md", Some(b"a canceled seat deploys"))]);
+        let live = s.deploy(&c);
+        let card = super::site::card_showing(s, api, &lapsed, &app, &live);
+        s.ok(
+            "a canceled seat's app, made before, still gets its deploy's preview card (a write's, not a new fragment's)",
+            card.is_some(),
+            json!({ "ledger": ledger(api, &lapsed), "events": super::site::event_kinds(api, &lapsed, &app) }),
+        );
+    }
 
     // ---- an AI step: gated, then charged after it from the usage it reported
     let name = s.named(api, &owner, "ledger")?;
@@ -545,7 +567,7 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         "an image step whose commit failed after it was paid commits from its kept bytes: one image bought (bug 2), charged its 4 tiles and 4 steps in neurons",
         run["status"] == "succeeded"
-            && s.fake.file_at(c["repo"].as_str().unwrap_or(""), "main", "art/lighthouse.jpg") == Some(image_bytes("a lighthouse"))
+            && s.file_at(c["repo"].as_str().unwrap_or(""), "main", "art/lighthouse.jpg") == Some(image_bytes("a lighthouse"))
             && images() == drawn + 1
             && billed,
         json!({ "run": run, "images": images() - drawn }),
@@ -583,6 +605,57 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         "a receipt the release before kept is never charged again: the replay charges the other step alone, and the run's cost counts the first once",
         before.status == 200 && before.body["receipts"] == 1 && second && step(1).is_some_and(|two| done["costMicros"].as_i64() == held["costMicros"].as_i64().map(|one| one + two)),
         json!({ "held": held["costMicros"], "done": done["costMicros"], "rows": rows }),
+    );
+
+    // ---- FIN-1112: quiet 20% low-credit warning (every client is told it, its own `quiet: true` keeping it to an inbox; clears on top-up)
+    let v = ledger(api, &owner);
+    let included = m(&v, "includedGrantedMicros");
+    let target_spend = (m(&v, "balanceMicros") - included / 10).max(USD);
+    let n_low = tokens_costing(GLM, 10, target_spend);
+    s.ai.set_usage(&[Used { prompt: 10, cached: 0, completion: n_low }]);
+    let r = api.op(&owner, &name, "summarize", "t-low-credit", json!({ "text": "near twenty percent", "tier": "medium" }))?;
+    let run_low = settle(api, &owner, &name, started(&r), &["succeeded", "held"], wait);
+    s.eventually(wait, || {
+        let b = m(&ledger(api, &owner), "balanceMicros");
+        b > 0 && b <= included / 5
+    });
+    // the shell's read, and a client's that asks nothing more (iOS's): one
+    // answer, the quiet notice in both (`?inbox=1` gated it until 2026-12-08)
+    let shell_low = api.signed(&owner, "GET", "/api/notices?field=1", None)?;
+    let plain_low = api.signed(&owner, "GET", "/api/notices", None)?;
+    let low_of = |r: &crate::api::Reply| r.body["notices"].as_array().into_iter().flatten().find(|n| n["kind"] == "credit_low").cloned().unwrap_or(Value::Null);
+    let low_hit = low_of(&shell_low);
+    let plain_hit = low_of(&plain_low);
+    let low_billing_ok = low_hit["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|a| a["label"] == "Billing" && a["open"].as_str().is_some_and(|u| u.ends_with("/settings#settings-billing")));
+    // each read answered with its list: an error has none, and would pass
+    // an absence check by saying nothing
+    let listed = |r: &crate::api::Reply| r.status == 200 && r.body["notices"].is_array();
+    command(&owner_id, "grant", json!({ "id": "g-low-clear", "micros": included / 2, "by": op_id, "why": "above 20% again" }))?;
+    let after_topup = api.signed(&owner, "GET", "/api/notices?field=1", None)?;
+    let cleared_after_topup = !after_topup.body["notices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|n| n["kind"] == "credit_low");
+    s.ok(
+        "crossing at or below 20% of monthly credit surfaces a quiet, dismissible credit_low notice with a #settings-billing link, the same to a client that asks with no parameter, and clears after top-up",
+        run_low["status"] == "succeeded"
+            && low_hit["id"].as_str().is_some_and(|id| id.starts_with("credit_low:"))
+            && low_hit["level"] == "warn"
+            && low_hit["quiet"] == true
+            && low_hit["dismissible"] == true
+            && !low_hit["read"].as_bool().unwrap_or(false)
+            && low_billing_ok
+            && listed(&shell_low)
+            && listed(&plain_low)
+            && plain_hit == low_hit
+            && listed(&after_topup)
+            && cleared_after_topup,
+        json!({ "low_hit": low_hit, "plain_hit": plain_hit, "statuses": [shell_low.status, plain_low.status, after_topup.status], "after_topup": after_topup.body }),
     );
 
     // ---- zero credit: agents and AI steps stop; fragments keep taking writes
@@ -1008,6 +1081,17 @@ fn by_id(s: &mut Suite, api: &Api, hand: &Keys, owner: &Keys, owner_id: &str, wa
         r.status == 200 && tried(s, calls) == [CHEAP, FALLBACK] && settled,
         json!({ "status": r.status, "tried": tried(s, calls), "entries": aig().len() - before }),
     );
+    // a third route (FIN-1185), by its name, a name no code knows, its route said: its slot's model, at its price
+    let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
+    s.ai.set_usage(&[Used { prompt: 12, cached: 0, completion: 5 }]);
+    let r = api.call(Call { method: "POST", url: format!("{}{MODEL_ROUTE}", api.base), body: Some(say(crate::THIRD_ROUTE).to_string().into_bytes()), content_type: Some("application/json"), keys: Some(hand), extra: vec![("x-fragment-tier", crate::THIRD_ROUTE.into())], ..Call::default() })?;
+    let priced = charge(&tokens(FALLBACK, 12, 0, 5));
+    let settled = s.eventually(wait, || aig().len() == before + 1 && settled_at(priced, FALLBACK));
+    s.ok(
+        "a call naming a third route by its name, its route said, runs on that route's model, charged at its price",
+        r.status == 200 && tried(s, calls) == [FALLBACK] && settled,
+        json!({ "status": r.status, "tried": tried(s, calls), "entries": aig().len() - before }),
+    );
     let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
     let r = api.signed(hand, "POST", MODEL_ROUTE, Some(&say("gpt-4o")))?;
     let said = r.message().to_string();
@@ -1017,7 +1101,7 @@ fn by_id(s: &mut Suite, api: &Api, hand: &Keys, owner: &Keys, owner_id: &str, wa
         &r,
     );
     let r = api.call(Call { method: "POST", url: format!("{}{MODEL_ROUTE}", api.base), body: Some(say(GLM).to_string().into_bytes()), content_type: Some("application/json"), keys: Some(hand), extra: vec![("x-fragment-tier", "cheapest".into())], ..Call::default() })?;
-    s.ok("a route said that is none is refused, naming the routes (400)", r.status == 400 && r.message().contains("x-fragment-tier names one of this deployment's routes: cheap, medium"), &r);
+    s.ok("a route said that is none is refused, naming the routes (400)", r.status == 400 && r.message().contains(&format!("x-fragment-tier names one of this deployment's routes: cheap, medium, {}", crate::THIRD_ROUTE)), &r);
     let r = api.signed(hand, "GET", MODELS_ROUTE, None)?;
     let listed: Vec<&str> = r.body["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
     s.ok(
@@ -1752,7 +1836,10 @@ fn meters(s: &mut Suite, api: &Api, wait: Duration) -> Result<()> {
 /// (`BROWSER_MEMOS`: WebM/Opus, MP4/AAC fragmented and plain, Ogg/Opus),
 /// which the route sends on as it came, printing what it heard, each
 /// charged at its length (`MEMO_SECONDS`; on the fakes, which decode no
-/// audio, its bytes at 16 kbps). Five paid calls.
+/// audio, its bytes at 16 kbps). Five paid calls. A deployment whose slot
+/// is an OpenAI-compatible API's (preview's, Tinfoil's Whisper) is charged
+/// at that slot's own price (`transcribe::COST`), which the lane does not
+/// know: it checks the charge was made, and prints it.
 pub fn transcribe_lane(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("transcribe", &[crate::Need::Models, crate::Need::Levers]) {
         return Ok(());
@@ -1768,14 +1855,17 @@ pub fn transcribe_lane(s: &mut Suite, api: &Api) -> Result<()> {
     let r = transcription_call(api, hand, &[("model", "whisper"), ("response_format", "json")], &memo)?;
     let shape = r.headers.get("x-fragment-answer-shape").and_then(|v| v.to_str().ok()).unwrap_or("(none)").to_string();
     println!("      (transcribed: {} {}; Whisper's answer: {shape})", r.status, r.text.chars().take(200).collect::<String>());
-    let heard = |e: &Value| charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| (1_400..=1_700).contains(&m));
+    // Workers AI's Whisper at its neurons a minute, or an
+    // OpenAI-compatible slot at its own price
+    let own_price = |e: &Value| charged(e).is_some_and(|c| c > 0) && usage(e)["kind"] == "key" && usage(e)["key"] == fragment_core::transcribe::COST;
+    let heard = |e: &Value| own_price(e) || (charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| (1_400..=1_700).contains(&m)));
     s.eventually(Duration::from_secs(60), || !entries(api, &owner_id, "aig:").is_empty());
     let aig = entries(api, &owner_id, "aig:");
     for e in &aig {
         println!("      (its charge: usage {} charge {:?})", usage(e), charged(e));
     }
     s.ok(
-        "the model route transcribes a memo on the deployment's Whisper, answered in OpenAI's shape and charged at the 2 s it heard, in neurons",
+        "the model route transcribes a memo on the deployment's Whisper, answered in OpenAI's shape and charged at the 2 s it heard in neurons, or at its slot's own price",
         r.status == 200 && r.body["text"].is_string() && aig.len() == 1 && aig.iter().all(heard),
         json!({ "status": r.status, "answer": r.text.chars().take(300).collect::<String>(), "shape": shape, "entries": aig }),
     );
@@ -1797,7 +1887,7 @@ pub fn transcribe_lane(s: &mut Suite, api: &Api) -> Result<()> {
             false => MEMO_SECONDS,
         };
         let newest = aig.iter().find(|e| !earlier.contains(e));
-        let charged_its_length = newest.is_some_and(|e| charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| charged_for(m, seconds)));
+        let charged_its_length = newest.is_some_and(|e| own_price(e) || (charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| charged_for(m, seconds))));
         s.ok(
             &format!("a memo in {browser} is heard on the deployment's Whisper, and charged at its length ({:.2} to {:.2} s)", seconds.0, seconds.1),
             r.status == 200 && r.body["text"].is_string() && aig.len() == before + 1 && charged_its_length,
@@ -1817,7 +1907,7 @@ mod tests {
     /// on the fakes, Whisper's 2 s.
     #[test]
     fn a_memo_is_charged_at_its_length() {
-        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&whisper(), &json!({ "transcription_info": { "duration": seconds } })) {
+        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&whisper(), &json!({ "text": "", "transcription_info": { "duration": seconds } })) {
             Some(Usage::Neurons { milli }) => milli,
             other => panic!("{seconds} s is {other:?}"),
         };

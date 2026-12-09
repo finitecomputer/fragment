@@ -22,25 +22,31 @@ export async function settled(f) {
   }
 }
 
-// Each of `hosts` caught by the swap, on HTTPS and on plain HTTP alike:
-// the swap always sends on over HTTPS, so a credential never crosses the
-// internet in the clear.
+// Each of `hosts` caught by the swap, on HTTPS alone, as a provider's SDK
+// calls it: 2 of a container's 128 entries a host, where HTTP beside it
+// took 4 (fragment_core::computer::egress). A plain-HTTP call to one goes
+// out as it came, carrying its placeholder, never a credential.
 function swapped(c, egress, hosts) {
-  return hosts.flatMap((host) => [() => c.interceptOutboundHttp(host, egress("swap")), () => c.interceptOutboundHttps(host, egress("swap"))]);
+  return hosts.map((host) => () => c.interceptOutboundHttps(host, egress("swap")));
 }
 
 // Registers every egress intercept of a computer's guest on container `c`,
 // all at once (one round trip, not one each): the platform's hosts, a
 // local fleet's code.storage (`codestorage`: at a loopback address the
-// container cannot reach), each of `swapHosts` (`swapped`), each
-// `ComputerEgress` with its route as `egress(route)` makes it. None
+// container cannot reach), a disk's route (`disk`: a start on one), each of
+// `swapHosts` (`swapped`), each `ComputerEgress` with its route as
+// `egress(route)` makes it (`egress("fpac", disk)` for the disk's). None
 // survives a stop: each start registers them again.
-export function intercept(c, egress, swapHosts, codestorage) {
+export function intercept(c, egress, swapHosts, codestorage, disk) {
   const each = [
-    () => c.interceptOutboundHttp("api.fragment.internal", egress("api")),
+    // a disk's too: its guest's reads name its life (`epoch`), so one in
+    // flight from a start that ended counts for none after it
+    () => c.interceptOutboundHttp("api.fragment.internal", egress("api", disk)),
     () => c.interceptOutboundHttp("model.fragment.internal", egress("model")),
   ];
   if (codestorage) each.push(() => c.interceptOutboundHttp("codestorage.fragment.internal", egress("codestorage")));
+  // a start on a disk: its daemon's route (fpac.mjs), the disk in its props
+  if (disk) each.push(() => c.interceptOutboundHttp("fpac.fragment.internal", egress("fpac", disk)));
   each.push(...swapped(c, egress, swapHosts));
   return landed(each);
 }

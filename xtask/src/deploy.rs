@@ -85,6 +85,12 @@ struct Deployment {
     /// glance shows the registry's numbers and says the logs' are not
     /// configured.
     observability_read: Option<String>,
+    /// Whether the Workers keep Cloudflare's own record of each request
+    /// (its invocation log: the URL, the headers, a container's id) beside
+    /// our own lines. Off unless asked: a preview asks, to debug its hosted
+    /// runs; production keeps no record of what each person did.
+    #[serde(default)]
+    request_logs: bool,
     /// Who may grant credit, set plans, and wipe a
     /// person (npubs, or identities). The hosted e2e's `wipe` signs with an
     /// operator key among them, its file named on its command line
@@ -184,10 +190,29 @@ struct Computers {
     /// minutes when unset: docs/computers.md).
     #[serde(default)]
     unsaved_max_ms: Option<u64>,
+    /// The images whose new computers go on a disk (docs/computers.md, "A
+    /// disk"; `FRAGMENT_COMPUTER_DISKS`): each one of `images`, its image
+    /// one that mounts `/data` from FPAC. None: no disks, as production's.
+    #[serde(default)]
+    disks: Vec<String>,
+    /// What the disks' cleaner does (docs/computers.md, "A disk";
+    /// `FRAGMENT_DISK_CLEANER`): `delete` deletes what its plan names;
+    /// `plan`, or unset, plans alone and says what it would delete (Paul,
+    /// 2026-12-01: plan-only until he flips it).
+    #[serde(default)]
+    disk_cleaner: Option<DiskCleaner>,
     // No size here: a Durable Object's container is sized as it starts, at
     // the instance its awake time is priced at (fragment_core::price
     // `instance_size`; decision 13's 2 vCPU and 6 GiB), and wrangler
     // refuses `instance_type` for one.
+}
+
+/// What the disks' cleaner does (`Computers::disk_cleaner`).
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum DiskCleaner {
+    Plan,
+    Delete,
 }
 
 /// One image computers may be pinned to, as wrangler takes a Durable
@@ -212,6 +237,15 @@ struct Doors {
 
 /// The SimpleX door's container class in cell/wrangler.jsonc.
 const DOOR_CLASS: &str = "SimplexDoor";
+/// The address Cloudflare's container network answers every intercepted
+/// name with (measured on preview, 2026-12-04: `11.9.0.1`; AAAA
+/// `fd00::119:1`), where its intercepts take a request by its Host or TLS
+/// server name, at that address or any other: a computer's guest pins the
+/// platform's names to it (`FRAGMENT_COMPUTER_PIN`; docs/computers.md,
+/// "The platform's names"), so none of their lookups asks public DNS,
+/// which that network asks first (FIN-1065). Each guest checks it against
+/// the network's own answer, and pins that one instead if it differs.
+const CLOUDFLARE_PIN: &str = "11.9.0.1";
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -292,84 +326,22 @@ fn catalog_of(d: &Deployment) -> Result<(fragment_core::catalog::Catalog, Provid
         rows.push(serde_json::from_value(row).with_context(|| format!("providers: {name}"))?);
     }
     let catalog = fragment_core::catalog::Catalog::of(rows).map_err(|e| anyhow::anyhow!("providers: {e}"))?;
+    // every computer registers each host it catches: one past the egress's
+    // room fails every start (fragment_core::computer::egress)
+    fragment_core::computer::egress::catalog_fits(catalog.intercepts().len()).map_err(|e| anyhow::anyhow!("providers: {e}"))?;
     Ok((catalog, keys))
 }
 
-/// Each slot of the model route on an OpenAI-compatible API, and its key's
-/// name in the store.
-pub(crate) type SlotKeys = Vec<(String, String)>;
+// a deployment's `models` as the cell reads them: devstack's (models.rs),
+// which a self-hosted box (crates/box) renders the same way
+pub(crate) use devstack::models::{cell as models_cell, SlotKeys, WORKER_VAR_MAX_BYTES};
 
 /// The deployment's models (`models`, `models_cell`): a config naming
-/// none is read as `{}` (the cell's defaults), so it gets the transcription
-/// slot it had (`TRANSCRIPTION_UNTIL_NAMED`) too.
+/// none is read as `{}` (the cell's defaults: no transcription).
 fn models_of(d: &Deployment) -> Result<(Option<Value>, SlotKeys)> {
     let (cell, keys) = models_cell(d.models.as_ref().unwrap_or(&json!({})), false)?;
     Ok((Some(cell), keys))
 }
-
-/// The transcription slot a deployment's `models` is given when it names
-/// none (`models_cell`): Workers AI's Whisper large v3 turbo, at its 46.63
-/// neurons a minute (developers.cloudflare.com/workers-ai/platform/pricing,
-/// read 2026-10-07), where every deployment transcribed before its slot was
-/// its config's. Debt (docs/technical-debt-ledger.md): gone once
-/// fragment-deploy's configs name `models.transcription`.
-pub(crate) const TRANSCRIPTION_UNTIL_NAMED: &str = r#"{"provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": {"neurons_a_minute": 46.63}}"#;
-
-/// A deployment config's `models`: the cell's (`FRAGMENT_MODELS`, its
-/// routes over its slots, each slot's upstream less its key) and the store
-/// secret each slot on an OpenAI-compatible API names for its key. Such a
-/// slot names one; a Workers AI slot names none. A config naming the four
-/// slots of before 2026-11-17 is read as the routes it meant
-/// (`fragment_core::models::legacy`: debt, docs/technical-debt-ledger.md),
-/// and one naming no `transcription` slot is given
-/// `TRANSCRIPTION_UNTIL_NAMED` (debt too).
-/// Checked as the cell checks them (`fragment_core::models::Models::parse`),
-/// on no local address unless `local` (a local fleet's models file, whose
-/// egress reaches this machine). `cargo xtask dev --real-agent` reads one
-/// too (dev_agent.rs).
-pub(crate) fn models_cell(models: &Value, local: bool) -> Result<(Value, SlotKeys)> {
-    let mut cell = fragment_core::models::legacy(models).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut keys = vec![];
-    let Some(top) = cell.as_object_mut() else { bail!("models is an object: its default, routes and slots") };
-    let transcription = fragment_core::transcribe::TRANSCRIPTION;
-    if !top.contains_key(transcription) {
-        top.insert(transcription.into(), serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).expect("the slot is JSON"));
-    }
-    let mut rows: Vec<(String, String, &mut Value)> = vec![];
-    for (key, value) in top.iter_mut() {
-        if key == fragment_core::embed::EMBEDDINGS || key == transcription {
-            rows.push((key.clone(), key.clone(), value));
-        } else if let Some(slots) = value.as_object_mut().filter(|_| key == "slots") {
-            rows.extend(slots.iter_mut().map(|(name, row)| (format!("slots.{name}"), name.clone(), row)));
-        }
-    }
-    for (at, slot, row) in rows {
-        let key = row.as_object_mut().and_then(|o| o.remove("key"));
-        match (row["provider"].as_str(), key) {
-            (Some("openai"), Some(Value::String(k))) => keys.push((slot, k)),
-            (Some("openai"), Some(_)) => bail!("models.{at}: its key is its secret's name in the store, a string"),
-            (Some("openai"), None) => bail!("models.{at}: an OpenAI-compatible API names its key: its secret's name in the store (cargo xtask secret set <name> --config <file>)"),
-            (Some("workers_ai"), Some(_)) => bail!("models.{at}: only an OpenAI-compatible API (provider openai) names a key"),
-            (Some("workers_ai"), None) => {}
-            (other, _) => bail!(
-                "models.{at}: its provider is workers_ai (a Workers AI model, through the gateway) or openai (an OpenAI-compatible API), not {}",
-                other.map_or("none".to_string(), |p| format!("{p:?}"))
-            ),
-        }
-    }
-    // the order a config's object named them in before (each slot's binding is its name's)
-    keys.sort();
-    let text = cell.to_string();
-    fragment_core::models::Models::parse(Some(&text), &fragment_core::price::PriceBook::defaults(), local).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if text.len() > WORKER_VAR_MAX_BYTES {
-        bail!("models is {} bytes as the cell's FRAGMENT_MODELS, past a Workers variable's {WORKER_VAR_MAX_BYTES}: shorten the slots' bodies", text.len());
-    }
-    Ok((cell, keys))
-}
-
-/// A Workers variable's largest value: 5 KB (developers.cloudflare.com/
-/// workers/platform/limits, Environment variables), taken as 5,000 bytes.
-const WORKER_VAR_MAX_BYTES: usize = 5_000;
 
 /// Fields a hard cut took out of the config, and what replaced each: a
 /// config naming one is refused, saying so.
@@ -619,6 +591,9 @@ struct Names {
     /// The operators' admin Worker's (cell/src/admin.rs), which the cell's
     /// `ADMIN` binding names: the cell's and `--admin` (`admin_of`).
     admin: String,
+    /// The disks' cleaner Worker's (cell/src/cleaner.rs), which the cell's
+    /// `CLEANER` binding names: the cell's and `--cleaner`.
+    cleaner: String,
     jobs: String,
     deliveries: String,
     dead: String,
@@ -654,6 +629,7 @@ fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
             Ok(Names {
                 cell: format!("fragment-{b}"),
                 admin: admin_of(&format!("fragment-{b}")),
+                cleaner: cleaner_of(&format!("fragment-{b}")),
                 jobs: format!("fragment-jobs-{b}"),
                 deliveries: format!("fragment-deliveries-{b}"),
                 dead: format!("fragment-deliveries-dead-{b}"),
@@ -673,9 +649,22 @@ fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
             if let Some(zone) = &d.zone {
                 bail!("zone ({zone}) is a branch deployment's: a deployment of its own is on its hosts' zones, platform_host's and fragment_suffix's. Remove it");
             }
+            // each host a zone's own name: its route is in that zone. A
+            // wildcard never matches its apex, so the suffix's own name
+            // (which the cell redirects to the platform) is routed apart,
+            // unless it is the platform's too.
+            let mut routes = vec![Route { pattern: format!("{platform}/*"), zone: platform.clone() }];
+            let mut dns = vec![crate::dns::Wanted { zone: platform.clone(), name: platform.clone() }];
+            if suffix != platform {
+                routes.push(Route { pattern: format!("{suffix}/*"), zone: suffix.clone() });
+                dns.push(crate::dns::Wanted { zone: suffix.clone(), name: suffix.clone() });
+            }
+            routes.push(Route { pattern: format!("*.{suffix}/*"), zone: suffix.clone() });
+            dns.push(crate::dns::Wanted { zone: suffix.clone(), name: format!("*.{suffix}") });
             Ok(Names {
                 cell: "fragment".into(),
                 admin: admin_of("fragment"),
+                cleaner: cleaner_of("fragment"),
                 jobs: "fragment-jobs".into(),
                 deliveries: "fragment-deliveries".into(),
                 dead: "fragment-deliveries-dead".into(),
@@ -685,12 +674,8 @@ fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
                 platform_host: platform.clone(),
                 suffix: suffix.clone(),
                 label_suffix: None,
-                // each host a zone's own name: its route is in that zone
-                routes: vec![Route { pattern: format!("{platform}/*"), zone: platform.clone() }, Route { pattern: format!("*.{suffix}/*"), zone: suffix.clone() }],
-                dns: vec![
-                    crate::dns::Wanted { zone: platform.clone(), name: platform.clone() },
-                    crate::dns::Wanted { zone: suffix.clone(), name: format!("*.{suffix}") },
-                ],
+                routes,
+                dns,
                 repo_prefix: None,
             })
         }
@@ -707,6 +692,13 @@ fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
 fn admin_of(cell: &str) -> String {
     assert!(!cell.contains("--"), "a cell's name holds no `--`: {cell}");
     format!("{cell}--admin")
+}
+
+/// The disks' cleaner Worker's name beside the cell named `cell`, as the
+/// admin's (`admin_of`): `<cell>--cleaner`.
+fn cleaner_of(cell: &str) -> String {
+    assert!(!cell.contains("--"), "a cell's name holds no `--`: {cell}");
+    format!("{cell}--cleaner")
 }
 
 /// The test secret's file a deploy of `branch` takes, if the config names
@@ -780,12 +772,17 @@ fn container_classes(cell: &Value) -> Vec<String> {
 
 /// What the cell would refuse at its first request, refused before a
 /// deploy: the provider catalog, a default image it has, its store
-/// secrets' names, and its models (`models_of`, through `bound`).
+/// secrets' names, and its models (`models_of`, through `bound`); and a
+/// variable Cloudflare would refuse at the upload (`config_vars`).
 fn checked(d: Deployment) -> Result<Deployment> {
     check_names(&bound(&d)?)?;
+    config_vars(&d)?;
     if let Some(c) = &d.computers {
         if !c.images.contains_key(&c.default_image) {
             bail!("computers: the default image {:?} is not one of its images", c.default_image);
+        }
+        if let Some(d) = c.disks.iter().find(|d| !c.images.contains_key(*d)) {
+            bail!("computers: the disk image {d:?} is not one of its images");
         }
         if c.images.len() + usize::from(d.doors.is_some()) > crate::prepare::IMAGES_MAX {
             bail!("computers: {} images (and the doors' {}), more than the {} a deploy prepares", c.images.len(), usize::from(d.doors.is_some()), crate::prepare::IMAGES_MAX);
@@ -836,17 +833,21 @@ struct Args {
     /// CI's preview-only, input-resolved images, by name (image.rs,
     /// `IMAGES`), each at most once; never applied to production.
     preview_images: Vec<(String, String)>,
+    /// `--no-build` (`Shipped::Built`): CI's deploy ships the build its
+    /// e2e ran, as it was made, and builds nothing.
+    no_build: bool,
 }
 
 fn args(rest: &[String]) -> Result<Args> {
-    let usage = || anyhow::anyhow!("usage: cargo xtask deploy --config <file> [--branch <name>] [--pinned-only] [--preview-image <image>=<sha256:…>]… | teardown --config <file> --branch <name>");
-    let (mut config, mut branch, mut pinned_only, mut preview_images) = (None, None, false, Vec::<(String, String)>::new());
+    let usage = || anyhow::anyhow!("usage: cargo xtask deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] [--preview-image <image>=<sha256:…>]… | teardown --config <file> --branch <name>");
+    let (mut config, mut branch, mut pinned_only, mut no_build, mut preview_images) = (None, None, false, false, Vec::<(String, String)>::new());
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--branch" => branch = Some(it.next().ok_or_else(usage)?.clone()),
             "--pinned-only" => pinned_only = true,
+            "--no-build" => no_build = true,
             "--preview-image" => {
                 let (name, digest) = it.next().ok_or_else(usage)?.split_once('=').ok_or_else(usage)?;
                 anyhow::ensure!(crate::image::by_name(name).is_some(), "--preview-image {name:?}: preview follows {}", crate::image::IMAGES.map(|i| i.name).join(", "));
@@ -857,7 +858,73 @@ fn args(rest: &[String]) -> Result<Args> {
         }
     }
     anyhow::ensure!(preview_images.is_empty() || (branch.as_deref() == Some("preview") && pinned_only), "--preview-image requires --branch preview --pinned-only; production uses its config's pins");
-    Ok(Args { config: config.ok_or_else(usage)?, branch, pinned_only, preview_images })
+    Ok(Args { config: config.ok_or_else(usage)?, branch, pinned_only, preview_images, no_build })
+}
+
+/// The cell a deploy uploads, from `cell/build`: the release's it builds
+/// first, or (`--no-build`) the one built already, of this very commit.
+enum Shipped {
+    Builds,
+    /// CI's: the release's build its e2e ran (ci.yml, `e2e-build`'s
+    /// artifact), shipped as it was made. A build of another commit, or of
+    /// a tree with changes, is refused (built.rs, `release_from`): its
+    /// bytes would deploy under this commit's release.
+    Built { commit: String },
+}
+
+impl Shipped {
+    /// What the deploy of the checkout at `root` ships, built already
+    /// (`--no-build`) and checked before anything is read or made, so
+    /// another commit's build stops it at once.
+    fn of(no_build: bool, root: &Path, build: &Path) -> Result<Shipped> {
+        if !no_build {
+            return Ok(Shipped::Builds);
+        }
+        let commit = crate::build::checkout_commit_at(root).context("--no-build ships a commit's build, and this checkout is none's (its tree has changes, or it is no git checkout): commit them, or deploy without --no-build")?;
+        let shipped = Shipped::Built { commit };
+        let mark = shipped.check(root, build)?;
+        println!(
+            "deploy: ships {} as it was built, from {}, and builds nothing: its {} files, each as {} lists it (SHA-256 {})",
+            build.display(),
+            mark.made_from.as_deref().unwrap_or_default(),
+            mark.files,
+            devstack::built::FILES,
+            mark.files_sha256
+        );
+        Ok(shipped)
+    }
+
+    /// That `build` holds what this deploy uploads: the release's finished
+    /// build, every file as it wrote it; built already, this commit's, and
+    /// the checkout at `root` still that commit and nothing else (one
+    /// switched meanwhile would render another commit's config around it).
+    fn check(&self, root: &Path, build: &Path) -> Result<devstack::built::Mark> {
+        Ok(match self {
+            Shipped::Builds => devstack::built::release(build)?,
+            Shipped::Built { commit } => {
+                let now = crate::build::checkout_commit_at(root);
+                anyhow::ensure!(
+                    now.as_deref() == Some(commit.as_str()),
+                    "deploy: the checkout was {commit}, whose build this deploy ships, and is now {}: it changed under the deploy, which stops here, before the Worker is deployed; deploy again from one commit",
+                    now.as_deref().unwrap_or("none's (its tree has changes)")
+                );
+                devstack::built::release_from(build, commit)?
+            }
+        })
+    }
+
+    /// The release this deploy deploys as: the commit of the build it
+    /// ships, checked again now, never HEAD read anew; or, building, the
+    /// checkout's.
+    fn release(&self, root: &Path, build: &Path) -> Result<Release> {
+        match self {
+            Shipped::Builds => release_at(root),
+            Shipped::Built { commit } => {
+                self.check(root, build)?;
+                release_of(&short_commit(root, commit)?, false)
+            }
+        }
+    }
 }
 
 /// Override, in memory, the preview's pin of image `name` with master's
@@ -948,6 +1015,51 @@ const PUSH_TIMEOUT: &str = "timeout awaiting response headers";
 /// ready" for longer than wrangler asks: 2026-10-24); its next sentence
 /// says to run the same `wrangler deploy` again.
 const SETTINGS_UNAPPLIED: &str = "The Worker version was deployed, but Wrangler could not finish applying its Durable Object-managed Container application settings.";
+
+/// Wrangler's (4.145), when it uploaded a Worker it had just made and then
+/// read it back (`GET …/workers/workers/<name>`, for its triggers) before
+/// Cloudflare's API answered for it: a 404 (`[code: 10007]`) for the
+/// Worker it made. Seen
+/// 2026-12-01 on the cleaner's first deploy to a branch copy (the admin's
+/// first on preview, 2026-11-21, was read back in time). The upload
+/// landed, so the same deploy run again finishes it (`deploy_whole`): a
+/// second version of the same Worker, the same script and config, which
+/// for one that binds no object changes nothing but the version's id (the
+/// cell's own rollout runs its deploy again the same way).
+const NEW_WORKER_UNSEEN: &str = "This Worker does not exist on your account.";
+
+/// Tries of a Worker's whole `wrangler deploy` (`deploy_whole`): again
+/// only after `NEW_WORKER_UNSEEN`, a little later each time.
+const WHOLE_TRIES: u32 = 3;
+
+/// Whether a failed `wrangler deploy` of the Worker `name` uploaded it and
+/// then found it not yet answered for (`NEW_WORKER_UNSEEN`): worth running
+/// again, and only then.
+fn new_worker_unseen(output: &str, name: &str) -> bool {
+    let plain = without_ansi(output);
+    let uploaded = format!("Uploaded {name} (");
+    let read_back = format!("/workers/workers/{name})");
+    plain.lines().any(|l| l.trim_start().starts_with(&uploaded)) && plain.contains(&read_back) && plain.contains(NEW_WORKER_UNSEEN) && plain.contains("[code: 10007]")
+}
+
+/// A Worker's whole `wrangler deploy` on `config`, one that binds no object
+/// (the disks' cleaner; the admin's bare first upload), run again when it
+/// uploaded a new Worker Cloudflare did not yet answer for
+/// (`new_worker_unseen`), `WHOLE_TRIES` at most; any other failure at once.
+fn deploy_whole(tools: &devstack::Tools, account: &str, config: &Path, name: &str) -> Result<()> {
+    for tried in 1..=WHOLE_TRIES {
+        let (status, output) = run_teed(wrangler(tools, account)?.arg("deploy").arg("-c").arg(config)).with_context(|| format!("could not start wrangler deploy for {name}"))?;
+        if status.success() {
+            return Ok(());
+        }
+        if tried == WHOLE_TRIES || !new_worker_unseen(&output, name) {
+            bail!("{name} could not be deployed ({status})");
+        }
+        println!("deploy: {name} was uploaded, and Cloudflare did not yet answer for it (try {tried} of {WHOLE_TRIES}): deploying it again");
+        std::thread::sleep(Duration::from_secs(5 * u64::from(tried)));
+    }
+    unreachable!("the last try returns")
+}
 
 /// How a `wrangler deploy` that ended with `status` and printed `output`
 /// ended (rollout.rs): done; an image's push that timed out (Docker's words
@@ -1142,7 +1254,7 @@ impl Cloudflare<'_> {
 /// same (rollout.rs): an object that ran a newer step refuses older code
 /// (docs/MODEL.md, Schemas), and older code has no class a newer migration
 /// made.
-fn schema_id(cell: &Value) -> Result<String> {
+pub(crate) fn schema_id(cell: &Value) -> Result<String> {
     let lock = fragment_core::migrate::host::platform_lock().map_err(|e| anyhow::anyhow!("the Durable Objects' steps do not apply to a new object: {e}"))?;
     let tag = cell["migrations"].as_array().and_then(|m| m.last()).and_then(|m| m["tag"].as_str()).context("cell/wrangler.jsonc's migrations end with a tag")?;
     Ok(fragment_core::blob::sha256_hex(format!("{lock}migration {tag}\n").as_bytes())[..16].to_string())
@@ -1182,10 +1294,15 @@ fn tee(mut from: impl Read, mut to: impl Write) -> std::io::Result<Vec<u8>> {
     }
 }
 
+/// The waits before asking finite.chat again for the CLI release it
+/// names, after a failed ask (`cli_release::shipped`, 15 s each at most).
+const CLI_LOOKUP_AGAIN_AFTER_S: [u64; 2] = [5, 20];
+
 /// The release a deploy makes: its id and when it was made.
 struct Release {
-    /// A verified published CLI for these inputs, supplied by CI. Missing
-    /// after a failed release, so production promises no download yet.
+    /// The published CLI release it names (`FRAGMENT_CLI_VERSION`): the one
+    /// CI verified for these inputs, else the one finite.chat names as it
+    /// deploys (`cli_release::shipped`), else none.
     cli_version: Option<String>,
     /// `FRAGMENT_DEPLOY_ID`: its commit, which is also its release, the one
     /// id every call between its Worker and its objects carries
@@ -1200,14 +1317,24 @@ struct Release {
     deployed_at: u64,
 }
 
-/// This deploy's release, from the tree's commit and the clock.
-fn this_release() -> Result<Release> {
-    let out = Command::new("git").args(["rev-parse", "--short=12", "HEAD"]).current_dir(devstack::repo_root()).output()?;
-    anyhow::ensure!(out.status.success(), "git rev-parse HEAD");
-    let dirty = Command::new("git").args(["status", "--porcelain"]).current_dir(devstack::repo_root()).output()?;
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+/// The release of the checkout at `root`, from its commit and the clock.
+fn release_at(root: &Path) -> Result<Release> {
+    let sha = short_commit(root, "HEAD")?;
+    let dirty = Command::new("git").args(["status", "--porcelain"]).current_dir(root).output()?;
+    release_of(&sha, !dirty.stdout.is_empty())
+}
+
+/// `rev`'s commit as a release names it: `git rev-parse --short=12`.
+fn short_commit(root: &Path, rev: &str) -> Result<String> {
+    let out = Command::new("git").args(["rev-parse", "--short=12", rev]).current_dir(root).output()?;
+    anyhow::ensure!(out.status.success(), "git rev-parse {rev}");
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A release of commit `sha` (whether its tree has changes too), now.
+fn release_of(sha: &str, dirty: bool) -> Result<Release> {
     let at_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-    let id = deploy_id(&sha, !dirty.stdout.is_empty(), at_s);
+    let id = deploy_id(sha, dirty, at_s);
     anyhow::ensure!(fragment_core::release::valid(&id), "the deploy's id {id:?} is a release's (fragment_core::release::valid)");
     anyhow::ensure!(fragment_core::release::deployed(&at_s.to_string()) == Some(at_s), "the deploy's second {at_s} is a deploy time (fragment_core::release::deployed)");
     let cli_version = std::env::var("FRAGMENT_RELEASED_CLI_VERSION").ok().filter(|v| !v.is_empty());
@@ -1302,7 +1429,10 @@ pub fn stripe(rest: &[String]) -> Result<()> {
 }
 
 pub fn deploy(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only: pinned, preview_images } = args(rest)?;
+    let Args { config, branch, pinned_only: pinned, preview_images, no_build } = args(rest)?;
+    let root = devstack::repo_root();
+    let build = devstack::cell_dir().join("build");
+    let shipped = Shipped::of(no_build, &root, &build)?;
     let mut d = load(&config)?;
     for (name, digest) in &preview_images {
         preview_image(&mut d, name, digest)?;
@@ -1335,8 +1465,33 @@ pub fn deploy(rest: &[String]) -> Result<()> {
         crate::prepare::until_ready(&mut api, &mut crate::prepare::Wall::new(), &pinned, crate::prepare::DEPLOY_LIMIT)
             .context("deploy: refused before anything was built or changed; deploy again once the image is ready")?;
     }
-    crate::build()?;
-    let release = this_release()?;
+    if let Shipped::Builds = shipped {
+        crate::build()?;
+    }
+    // before the config is rendered and anything remote changes
+    let mut release = shipped.release(&root, &build)?;
+    // CI released no CLI for these inputs: the one finite.chat ships now,
+    // so this deployment's `/cli/` install still fetches an exact published
+    // release (a production deploy whose release failed keeps the one
+    // before). Asked again after a failure, as none named holds until the
+    // next deploy: then that install answers 404, which the run says.
+    if release.cli_version.is_none() {
+        let mut named = crate::cli_release::shipped();
+        for wait_s in CLI_LOOKUP_AGAIN_AFTER_S {
+            if named.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(wait_s));
+            named = crate::cli_release::shipped();
+        }
+        match named {
+            Ok(v) => {
+                println!("deploy: CLI {v}, the release finite.chat names (CI released none for these inputs)");
+                release.cli_version = Some(v);
+            }
+            Err(e) => println!("::warning title=No CLI release named::this deployment names no CLI release, so its /cli/ install answers 404 until the next deploy: {e:#}"),
+        }
+    }
     let deploy_id = &release.id;
     let dir = devstack::repo_root().join("target/deploy").join(&n.cell);
     fs::create_dir_all(&dir)?;
@@ -1347,6 +1502,9 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     let admin_config = dir.join("admin.json");
     fs::write(&admin_config, serde_json::to_string_pretty(&admin)?)?;
     let admin_made = script_exists(&api, &n.admin)?;
+    let cleaner = cleaner_config(&cell, &n, &devstack::repo_root())?;
+    let cleaner_config = dir.join("cleaner.json");
+    fs::write(&cleaner_config, serde_json::to_string_pretty(&cleaner)?)?;
     let platform_url = format!("https://{}", n.platform_host);
 
     println!("deploying {} ({deploy_id}) to {platform_url}", n.cell);
@@ -1368,6 +1526,16 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     for q in [&n.dead, &n.deliveries, &n.ledger] {
         ensure(wrangler(&tools, &d.account_id)?.args(["queues", "create", q]), "a queue")?;
     }
+    // the release's build, finished, as wrangler reads it: never one a
+    // `cargo xtask dev` rebuilt meanwhile, and none rebuilds it until every
+    // try has read it (devstack's built.rs)
+    let reading = devstack::built::reading(&build)?;
+    shipped.check(&root, &build)?;
+    // the disks' cleaner Worker first, whole, before anything the release
+    // before can't undo (a branch's Stripe endpoint made anew, below): it
+    // binds the bucket alone, and the cell binds it. An older cell calls it
+    // as a newer, the same pass (cleaner.rs `Clean`)
+    deploy_whole(&tools, &d.account_id, &cleaner_config, &n.cleaner).map_err(|e| anyhow::anyhow!("deploy: the cleaner Worker: {e:#}; the cell binds it, so the cell was not deployed: nothing of it changed"))?;
     let mut deploy_cell = wrangler(&tools, &d.account_id)?;
     deploy_cell.arg("deploy").arg("-c").arg(&cell_config);
     // a branch's own Stripe webhook endpoint, made anew (decision 58): its
@@ -1402,18 +1570,11 @@ pub fn deploy(rest: &[String]) -> Result<()> {
         }
         true => None,
     };
-    // the release's build, finished, as wrangler reads it: never one a
-    // `cargo xtask dev` rebuilt meanwhile, and none rebuilds it until every
-    // try has read it (devstack's built.rs)
-    let build = devstack::cell_dir().join("build");
-    let reading = devstack::built::reading(&build)?;
-    devstack::built::release(&build)?;
     if !admin_made {
         let bare = dir.join("admin-bare.json");
         fs::write(&bare, serde_json::to_string_pretty(&admin_bare(&admin))?)?;
         println!("deploy: no admin Worker {} yet: making it with no object binding first, so the cell may bind it", n.admin);
-        let (status, _) = run_teed(wrangler(&tools, &d.account_id)?.arg("deploy").arg("-c").arg(&bare)).context("could not start wrangler deploy for the admin Worker")?;
-        anyhow::ensure!(status.success(), "deploy: the admin Worker {} could not be made ({status}), and the cell binds it, so the cell was not deployed: nothing of it changed", n.admin);
+        deploy_whole(&tools, &d.account_id, &bare, &n.admin).map_err(|e| anyhow::anyhow!("deploy: the admin Worker could not be made: {e:#}; the cell binds it, so the cell was not deployed: nothing of it changed"))?;
     }
     // `wrangler deploy` on: finished, verified at every object class, or
     // the release before back (rollout.rs)
@@ -1466,6 +1627,7 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     println!("  fragments     https://<name>{}.{}/", n.label_suffix.as_deref().unwrap_or(""), n.suffix);
     println!("  objects       curl -s {platform_url}/healthz/objects");
     println!("  admin         {platform_url}/admin  (its Worker {}: curl -s {platform_url}/healthz/admin)", n.admin);
+    println!("  cleaner       its Worker {}, the disks' (no route)", n.cleaner);
     Ok(())
 }
 
@@ -1474,7 +1636,6 @@ pub fn deploy(rest: &[String]) -> Result<()> {
 /// the store `store_id`. No value of a secret is in it.
 fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, root: &Path) -> Result<Value> {
     let bound = bound_for(d, n.label_suffix.as_deref())?;
-    let (catalog, _) = catalog_of(d)?;
     let platform_url = format!("https://{}", n.platform_host);
     let mut cell = devstack::read_config(&root.join("cell"))?;
     let schema = schema_id(&cell)?;
@@ -1494,8 +1655,10 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     // (Cloudflare's spans and attributes), and a job's fetch carries a
     // secret filled into its URL (docs/secrets.md). Pinned off, so a
     // compatibility date that turns tracing on with `enabled` (Cloudflare's
-    // stated plan) cannot start keeping them (#814).
-    c.insert("observability".into(), json!({ "enabled": true, "traces": { "enabled": false } }));
+    // stated plan) cannot start keeping them (#814). Cloudflare's own
+    // record of each request only where the deployment asks for it
+    // (`request_logs`); our own lines always.
+    c.insert("observability".into(), json!({ "enabled": true, "logs": { "enabled": true, "invocation_logs": d.request_logs }, "traces": { "enabled": false } }));
     c.insert("routes".into(), json!(n.routes.iter().map(|r| json!({ "pattern": r.pattern, "zone_name": r.zone })).collect::<Vec<_>>()));
     c.insert("workflows".into(), json!([{ "name": n.jobs, "binding": "JOBS", "class_name": "Job" }]));
     let mut buckets = vec![json!({ "binding": "BLOBS", "bucket_name": n.bucket })];
@@ -1589,6 +1752,32 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     if let Some(api) = &d.codestorage.api {
         v.insert("CODESTORAGE_API_URL".into(), json!(api));
     }
+    v.extend(config_vars(d)?);
+    if let Some(allow) = egress_allow(d, n)? {
+        v.insert("FRAGMENT_EGRESS_ALLOW".into(), json!(allow));
+    }
+    // the account whose logs the glance reads, with the key bound beside
+    // it, and this deployment's Worker, whose lines alone it counts
+    if d.observability_read.is_some() {
+        v.insert("FRAGMENT_ACCOUNT_ID".into(), json!(d.account_id));
+        v.insert("FRAGMENT_WORKER_NAME".into(), json!(n.cell));
+    }
+    vars_fit(v)?;
+    c.insert("vars".into(), vars);
+    anyhow::ensure!(!c.contains_key("secrets_store_secrets"), "cell/wrangler.jsonc binds no secrets of its own: a deployment's are bound here");
+    c.insert("secrets_store_secrets".into(), devstack::store::bindings_json(store_id, &bound.cell()));
+    // its `ADMIN` and `CLEANER` bindings name this deployment's Workers, never another's
+    devstack::pair_admin(&mut cell, &mut devstack::read_admin_config(&root.join("cell"))?, &n.admin)?;
+    devstack::pair_cleaner(&mut cell, &mut devstack::read_cleaner_config(&root.join("cell"))?, &n.cleaner)?;
+    Ok(cell)
+}
+
+/// The cell's variables its deployment's config alone says: all but its
+/// release's, its names' (`Names`), its egress allowlist (checked against
+/// them) and its logs' account. `checked` writes them too, so a config
+/// whose variable Cloudflare would refuse is refused before it merges.
+fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
+    let mut v = serde_json::Map::new();
     if !d.operators.is_empty() {
         v.insert("FRAGMENT_OPERATORS".into(), json!(d.operators.join(",")));
     }
@@ -1612,9 +1801,6 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     if let Some(n) = d.upload_max_bytes {
         v.insert("FRAGMENT_UPLOAD_MAX_BYTES".into(), json!(n.to_string()));
     }
-    if let Some(allow) = egress_allow(d, n)? {
-        v.insert("FRAGMENT_EGRESS_ALLOW".into(), json!(allow));
-    }
     if let Some(f) = &d.mail_from {
         v.insert("FRAGMENT_MAIL_FROM".into(), json!(f.trim()));
     }
@@ -1631,31 +1817,45 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     }
     if let Some(computers) = &d.computers {
         v.insert("FRAGMENT_COMPUTER_IMAGE".into(), json!(computers.default_image));
+        v.insert("FRAGMENT_COMPUTER_PIN".into(), json!(CLOUDFLARE_PIN));
         if let Some(ms) = computers.unsaved_max_ms {
             v.insert("FRAGMENT_COMPUTER_UNSAVED_MAX_MS".into(), json!(ms.to_string()));
         }
+        if !computers.disks.is_empty() {
+            v.insert("FRAGMENT_COMPUTER_DISKS".into(), json!(computers.disks.join(",")));
+        }
+        if computers.disk_cleaner == Some(DiskCleaner::Delete) {
+            v.insert("FRAGMENT_DISK_CLEANER".into(), json!("delete"));
+        }
     }
-    if !catalog.is_empty() {
-        v.insert("FRAGMENT_PROVIDERS".into(), Value::String(serde_json::to_string(&catalog.as_configured())?));
+    // the catalog in parts, each a variable's (`catalog::part_var`)
+    let (catalog, _) = catalog_of(d)?;
+    for (i, part) in catalog.parts(WORKER_VAR_MAX_BYTES).map_err(|e| anyhow::anyhow!("providers: {e}"))?.into_iter().enumerate() {
+        v.insert(fragment_core::catalog::part_var(i + 1), Value::String(part));
     }
     if let Some(version) = d.price_book_version {
         v.insert("FRAGMENT_PRICE_BOOK_VERSION".into(), json!(version.to_string()));
     }
-    // the account whose logs the glance reads, with the key bound beside
-    // it, and this deployment's Worker, whose lines alone it counts
-    if d.observability_read.is_some() {
-        v.insert("FRAGMENT_ACCOUNT_ID".into(), json!(d.account_id));
-        v.insert("FRAGMENT_WORKER_NAME".into(), json!(n.cell));
-    }
     if let Some(c) = &d.connectors {
         v.insert("FRAGMENT_CONNECTORS".into(), json!(serde_json::to_string(c)?));
     }
-    c.insert("vars".into(), vars);
-    anyhow::ensure!(!c.contains_key("secrets_store_secrets"), "cell/wrangler.jsonc binds no secrets of its own: a deployment's are bound here");
-    c.insert("secrets_store_secrets".into(), devstack::store::bindings_json(store_id, &bound.cell()));
-    // its `ADMIN` binding names this deployment's admin Worker, never another's
-    devstack::pair_admin(&mut cell, &mut devstack::read_admin_config(&root.join("cell"))?, &n.admin)?;
-    Ok(cell)
+    vars_fit(&v)?;
+    Ok(v)
+}
+
+/// Each of a Worker's variables within `WORKER_VAR_MAX_BYTES`, or the first
+/// past it refused, named: Cloudflare refuses the upload (code 10054).
+fn vars_fit(vars: &serde_json::Map<String, Value>) -> Result<()> {
+    for (name, value) in vars {
+        let bytes = match value {
+            Value::String(s) => s.len(),
+            other => other.to_string().len(),
+        };
+        if bytes > WORKER_VAR_MAX_BYTES {
+            bail!("the Worker variable {name} is {bytes} bytes, past the {WORKER_VAR_MAX_BYTES} one may hold (Cloudflare's limit is 5 KB a variable: developers.cloudflare.com/workers/platform/limits)");
+        }
+    }
+    Ok(())
 }
 
 /// The admin Worker's config (cell/wrangler.admin.jsonc), rendered beside
@@ -1683,6 +1883,24 @@ fn admin_config(d: &Deployment, cell: &Value, n: &Names, store_id: &str, root: &
         a.insert("secrets_store_secrets".into(), devstack::store::bindings_json(store_id, &bound.admin()));
     }
     Ok(admin)
+}
+
+/// The disks' cleaner Worker's config (cell/wrangler.cleaner.jsonc), rendered
+/// beside the cell's (`cell`, rendered first): the cell's compatibility date
+/// and its blobs' bucket alone (devstack `pair_cleaner`), and its logs as
+/// the cell's. No route, variable or secret: it reads none.
+fn cleaner_config(cell: &Value, n: &Names, root: &Path) -> Result<Value> {
+    let mut cell = cell.clone();
+    let mut cleaner = devstack::read_cleaner_config(&root.join("cell"))?;
+    devstack::pair_cleaner(&mut cell, &mut cleaner, &n.cleaner)?;
+    let c = cleaner.as_object_mut().context("cell/wrangler.cleaner.jsonc is an object")?;
+    let main = c.get("main").and_then(Value::as_str).context("cell/wrangler.cleaner.jsonc names its main")?;
+    c.insert("main".into(), json!(root.join("cell").join(main)));
+    c.insert("workers_dev".into(), json!(false));
+    c.insert("preview_urls".into(), json!(false));
+    c.insert("observability".into(), cell["observability"].clone());
+    anyhow::ensure!(c.get("observability").is_some_and(Value::is_object), "the cell's config is rendered first");
+    Ok(cleaner)
 }
 
 /// The admin Worker as a first deploy uploads it, before the cell binds
@@ -1772,7 +1990,9 @@ pub fn hosted_e2e_args(rest: &[String]) -> Result<Vec<String>> {
         anyhow::ensure!(!d.operators.is_empty(), "--operator-key-file names a key the deployment's operators list: its config's operators are empty");
         args.extend(["--operator-key-file".to_string(), expand(file).to_string_lossy().into_owned(), "--operators".into(), d.operators.join(",")]);
     }
-    let offers: Vec<&str> = [(d.computers.is_some(), "computers"), (d.doors.is_some(), "doors"), (d.ai_gateway.is_some(), "models")].into_iter().filter(|(on, _)| *on).map(|(_, o)| o).collect();
+    // its new computers on disks: the default image's are (`disks`)
+    let disks = d.computers.as_ref().is_some_and(|c| c.disks.contains(&c.default_image));
+    let offers: Vec<&str> = [(d.computers.is_some(), "computers"), (disks, "disks"), (d.doors.is_some(), "doors"), (d.ai_gateway.is_some(), "models")].into_iter().filter(|(on, _)| *on).map(|(_, o)| o).collect();
     if !offers.is_empty() {
         args.extend(["--offers".to_string(), offers.join(",")]);
     }
@@ -1793,8 +2013,8 @@ pub fn hosted_e2e_args(rest: &[String]) -> Result<Vec<String>> {
 /// the deployment's own blob grace and left: R2 refuses to delete a bucket
 /// with objects in it. Irreversible: ask before running it.
 pub fn teardown(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only, preview_images } = args(rest)?;
-    anyhow::ensure!(!pinned_only, "--pinned-only is a deploy's: a teardown builds nothing");
+    let Args { config, branch, pinned_only, preview_images, no_build } = args(rest)?;
+    anyhow::ensure!(!pinned_only && !no_build, "--pinned-only and --no-build are a deploy's: a teardown builds nothing");
     anyhow::ensure!(preview_images.is_empty(), "--preview-image is a deploy's");
     let d = load(&config)?;
     anyhow::ensure!(branch.is_some(), "teardown removes a branch deployment: name its --branch");
@@ -1813,11 +2033,15 @@ pub fn teardown(rest: &[String]) -> Result<()> {
         ensure(wrangler(&tools, &d.account_id)?.args(["queues", "consumer", "remove", q, &n.cell]), "a queue's consumer")?;
     }
     ensure(wrangler(&tools, &d.account_id)?.args(["delete", "--name", &n.cell, "--force"]), "the Worker")?;
+    // the cleaner once the cell that binds it is gone (one deployed before it has none)
+    if script_exists(&crate::cloudflare::Api::from_env(&d.account_id)?, &n.cleaner)? {
+        ensure(wrangler(&tools, &d.account_id)?.args(["delete", "--name", &n.cleaner, "--force"]), "the cleaner Worker")?;
+    }
     ensure(wrangler(&tools, &d.account_id)?.args(["workflows", "delete", &n.jobs]), "the Workflow")?;
     for q in [&n.deliveries, &n.dead, &n.ledger] {
         ensure(wrangler(&tools, &d.account_id)?.args(["queues", "delete", q]), "a queue")?;
     }
-    println!("removed {} and {}; its bucket {} stays (empty it, then `wrangler r2 bucket delete {}`)", n.admin, n.cell, n.bucket, n.bucket);
+    println!("removed {}, {} and {}; its bucket {} stays (empty it, then `wrangler r2 bucket delete {}`)", n.admin, n.cell, n.cleaner, n.bucket, n.bucket);
     if d.migrations.is_some() {
         println!("its move's stage bucket {} stays too (its lifecycle rules empty it)", n.stage);
     }
@@ -1929,6 +2153,22 @@ mod tests {
         assert!(schema_id(&none).is_err(), "a Worker config with no migration names no schema");
     }
 
+    /// A new Worker's upload that Cloudflare did not yet answer for is
+    /// deployed again; any other failure, or that error with no upload
+    /// before it (another Worker's, or none), is not. The output is the
+    /// cleaner's first deploy's, 2026-12-01, as wrangler printed it.
+    #[test]
+    fn a_new_workers_upload_not_yet_answered_for_is_deployed_again() {
+        let raced = "Total Upload: 385.93 KiB / gzip: 157.57 KiB\nWorker Startup Time: 2 ms\nUploaded fragment-cleanpr2--cleaner (1.49 sec)\n\x1b[31m✘ \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m \x1b[1mA request to the Cloudflare API (/accounts/5ae8/workers/workers/fragment-cleanpr2--cleaner) failed.\x1b[0m\n  This Worker does not exist on your account. [code: 10007]\n";
+        assert!(new_worker_unseen(raced, "fragment-cleanpr2--cleaner"));
+        assert!(!new_worker_unseen(raced, "fragment-cleanpr2--admin"), "another Worker's upload");
+        assert!(!new_worker_unseen(&raced.replace("Uploaded fragment-cleanpr2--cleaner (1.49 sec)\n", ""), "fragment-cleanpr2--cleaner"), "nothing uploaded");
+        let refused = "Uploaded fragment-cleanpr2--cleaner (1.49 sec)\n✘ [ERROR] A request to the Cloudflare API failed.\n  Authentication error [code: 10000]\n";
+        assert!(!new_worker_unseen(refused, "fragment-cleanpr2--cleaner"), "any other error");
+        let elsewhere = raced.replace("/workers/workers/fragment-cleanpr2--cleaner)", "/workers/scripts/fragment-cleanpr2--cleaner/settings)");
+        assert!(!new_worker_unseen(&elsewhere, "fragment-cleanpr2--cleaner"), "a 404 from another of its reads");
+    }
+
     /// A try's output is passed through whole, and only its end is kept
     /// to classify it, at most twice DEPLOY_KEPT_BYTES.
     #[test]
@@ -1984,7 +2224,7 @@ mod tests {
         with_cli.cli_version = Some("0.15.10".into());
         let named = worker_config(&deployment(None, None), &n, "0f0e0d0c", &with_cli, &devstack::repo_root()).unwrap();
         assert_eq!(named["vars"]["FRAGMENT_CLI_VERSION"], "0.15.10");
-        let release = this_release().unwrap();
+        let release = release_at(&devstack::repo_root()).unwrap();
         assert!(fragment_core::release::valid(&release.id) && release.deployed_at > 1_792_615_843, "this tree's, made now");
     }
 
@@ -2003,6 +2243,7 @@ mod tests {
             workos: WorkOs { client_id: "fragment-workos-client-id".into(), api_key: "fragment-workos-api-key".into() },
             stripe: None,
             observability_read: None,
+            request_logs: false,
             operators: vec![],
             migrations: None,
             ai_gateway: None,
@@ -2205,7 +2446,16 @@ mod tests {
             assert_eq!((n.cell.as_str(), n.admin.as_str()), (cell_name, admin_name));
             let root = devstack::repo_root();
             let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &root).unwrap();
-            assert_eq!(cell["services"], json!([{ "binding": "ADMIN", "service": admin_name }]), "the cell hands its admin's routes to this deployment's");
+            let cleaner_name = format!("{cell_name}--cleaner");
+            assert_eq!(cell["services"], json!([{ "binding": "ADMIN", "service": admin_name }, { "binding": "CLEANER", "service": cleaner_name }]), "the cell hands its admin's routes, and its disks' passes, to this deployment's");
+            let cleaner = cleaner_config(&cell, &n, &root).unwrap();
+            assert_eq!((&cleaner["name"], &cleaner["main"]), (&json!(cleaner_name), &json!(root.join("cell/build/cleaner/index.js"))));
+            let bucket = if branch.is_some() { "fragment-blobs-p5" } else { "fragment-blobs" };
+            assert_eq!(cleaner["r2_buckets"], json!([{ "binding": "BLOBS", "bucket_name": bucket }]), "this deployment's blobs, alone");
+            assert_eq!((&cleaner["workers_dev"], &cleaner["preview_urls"], &cleaner["compatibility_date"]), (&json!(false), &json!(false), &cell["compatibility_date"]));
+            for absent in ["routes", "vars", "durable_objects", "secrets_store_secrets", "services", "containers", "queues", "assets"] {
+                assert!(cleaner.get(absent).is_none(), "the cleaner has no {absent}");
+            }
             let admin = admin_config(&d, &cell, &n, "0f0e0d0c", &root).unwrap();
             assert_eq!(admin["name"], admin_name);
             assert_eq!(admin["main"], json!(root.join("cell/build/admin/index.js")));
@@ -2213,7 +2463,7 @@ mod tests {
             assert_eq!(admin["vars"]["FRAGMENT_DEPLOY_ID"], "abc123");
             assert_eq!(admin["compatibility_date"], cell["compatibility_date"]);
             assert_eq!((&admin["workers_dev"], &admin["preview_urls"]), (&json!(false), &json!(false)));
-            assert_eq!(admin["observability"], cell["observability"], "logs, never traces, as the cell's");
+            assert_eq!(admin["observability"], cell["observability"], "our logs, no request's record, never traces, as the cell's");
             for absent in ["routes", "migrations", "secrets_store_secrets", "services", "containers", "queues", "workflows", "ai", "images", "browser"] {
                 assert!(admin.get(absent).is_none(), "the admin has no {absent}");
             }
@@ -2304,28 +2554,39 @@ mod tests {
     }
 
     /// A deployment of its own is on two zones: the platform's route and
-    /// record in the platform's, the fragments' in the suffix's. It names
-    /// no zone of its own, takes no branch, and names both hosts.
+    /// record in the platform's, the fragments' in the suffix's, with the
+    /// suffix's own name (a wildcard never matches its apex) routed and
+    /// proxied too, so its redirect to the platform answers. It names no
+    /// zone of its own, takes no branch, and names both hosts.
     #[test]
     fn a_deployment_of_its_own_routes_each_host_in_its_zone() {
         let d = deployment(Some("finite.chat"), Some("finite.place"));
         let n = names(&d, None).unwrap();
         assert_eq!((n.platform_host.as_str(), n.suffix.as_str()), ("finite.chat", "finite.place"));
         let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
-        assert_eq!(cell["routes"], json!([{ "pattern": "finite.chat/*", "zone_name": "finite.chat" }, { "pattern": "*.finite.place/*", "zone_name": "finite.place" }]));
+        assert_eq!(
+            cell["routes"],
+            json!([
+                { "pattern": "finite.chat/*", "zone_name": "finite.chat" },
+                { "pattern": "finite.place/*", "zone_name": "finite.place" },
+                { "pattern": "*.finite.place/*", "zone_name": "finite.place" },
+            ])
+        );
         assert_eq!((cell["vars"]["FRAGMENT_PLATFORM_URL"].as_str(), cell["vars"]["FRAGMENT_HOST_SUFFIX"].as_str()), (Some("https://finite.chat"), Some("finite.place")));
         assert!(cell["vars"].get("FRAGMENT_HOST_LABEL_SUFFIX").is_none() && cell["vars"].get("CODESTORAGE_REPO_PREFIX").is_none());
         assert_eq!(
             n.dns,
             [
                 crate::dns::Wanted { zone: "finite.chat".into(), name: "finite.chat".into() },
+                crate::dns::Wanted { zone: "finite.place".into(), name: "finite.place".into() },
                 crate::dns::Wanted { zone: "finite.place".into(), name: "*.finite.place".into() },
             ]
         );
         assert_eq!((n.label_suffix, n.repo_prefix), (None, None));
-        // one zone for both: each route in it
+        // one zone for both: its apex is the platform's, routed once
         let one = deployment(Some("example.dev"), Some("example.dev"));
         let n = names(&one, None).unwrap();
+        assert_eq!(n.dns, [crate::dns::Wanted { zone: "example.dev".into(), name: "example.dev".into() }, crate::dns::Wanted { zone: "example.dev".into(), name: "*.example.dev".into() }]);
         assert_eq!(n.routes, [Route { pattern: "example.dev/*".into(), zone: "example.dev".into() }, Route { pattern: "*.example.dev/*".into(), zone: "example.dev".into() }]);
         // a zone beside its hosts is a branch config's: refused, never ignored
         let mut zoned = deployment(Some("finite.chat"), Some("finite.place"));
@@ -2439,7 +2700,7 @@ mod tests {
             let o = p.connection_oauth.as_ref().unwrap_or_else(|| panic!("{said}: a connection, connected through the browser"));
             assert!(p.kind == fragment_core::catalog::Kind::Connection && p.title.is_some(), "{said}: a connection, with what people call it (title)");
             assert!(bound(&d).unwrap().cell().iter().any(|(_, named)| *named == secret), "{said}: its client secret is bound from the store");
-            let asked: Vec<&String> = o.access.read.iter().flat_map(|g| &g.scopes).chain(&o.access.write.scopes).collect();
+            let asked: Vec<&String> = o.access.grants().flat_map(|g| &g.scopes).collect();
             for scope in &asked {
                 assert!(fragment_core::connection_signin::IDENTITY_SCOPES.contains(&scope.as_str()) || p.scope_names.contains_key(*scope), "{said}: scope_names names {scope} for people");
             }
@@ -2455,6 +2716,85 @@ mod tests {
         for (connection, folders) in &skills {
             assert!(rows.contains(connection), "{} is for {connection}, which has no row ({}/{connection}.jsonc)", folders[0].display(), devstack::rows::DIR);
         }
+    }
+
+    /// A config naming every connection's row, each with its deployment's
+    /// facts, beside the example's keys; and those rows' names.
+    fn every_connection_row() -> (Value, Vec<String>) {
+        let root = devstack::repo_root();
+        let mut config = read_json(&root.join("deploy/example.jsonc")).unwrap();
+        let mut rows: Vec<String> = fs::read_dir(root.join(devstack::rows::DIR)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "jsonc")).map(|p| p.file_stem().unwrap().to_str().unwrap().to_string()).collect();
+        rows.sort();
+        assert!(rows.len() >= 9, "every connection: {rows:?}");
+        let providers = config["providers"].as_array_mut().unwrap();
+        providers.retain(|p| p.get("row").is_none());
+        providers.extend(rows.iter().map(|name| json!({ "row": name, "key": format!("fragment-{name}-oauth-secret"), "client_id": format!("{name}-client") })));
+        (config, rows)
+    }
+
+    /// Goal: monday.com's connect, from its row as a deployment names it.
+    /// Its install page, with the client's id, is a step of its own: an
+    /// app in no marketplace is installed in an account from there alone,
+    /// by an admin, and comes back to nothing. Its authorization is any
+    /// row's, its own query (`force_install_if_needed`) first.
+    #[test]
+    fn monday_coms_connect_offers_its_install_page_beside_its_authorization() {
+        use fragment_core::connection_signin::{authorize_url, install_url};
+        let (config, _) = every_connection_row();
+        let d = load(&config_file("monday-com-connect", &config)).unwrap();
+        let (catalog, _) = catalog_of(&d).unwrap();
+        let o = catalog.get("monday-com").and_then(|p| p.connection_oauth.as_ref()).unwrap();
+        assert_eq!(install_url(o).as_deref(), Some("https://auth.monday.com/oauth2/authorize?response_type=install&client_id=monday-com-client"));
+        let callback = "https://finite.example/api/connections/monday-com/callback";
+        let asked = |scopes: &str| {
+            format!("https://auth.monday.com/oauth2/authorize?force_install_if_needed=true&client_id=monday-com-client&redirect_uri=https%3A%2F%2Ffinite.example%2Fapi%2Fconnections%2Fmonday-com%2Fcallback&response_type=code&scope={scopes}&state=state&code_challenge=challenge&code_challenge_method=S256")
+        };
+        assert_eq!(authorize_url(o, o.access.read.as_ref().unwrap(), callback, "challenge", "state"), asked("me%3Aread+boards%3Aread+updates%3Aread+users%3Aread"));
+        assert_eq!(authorize_url(o, o.access.write.as_ref().unwrap(), callback, "challenge", "state"), asked("me%3Aread+boards%3Aread+boards%3Awrite+updates%3Aread+updates%3Awrite+users%3Aread"));
+        let others: Vec<&String> = catalog.providers().iter().filter(|p| p.connection_oauth.as_ref().is_some_and(|o| o.install.is_some())).map(|p| &p.name).collect();
+        assert_eq!(others, ["monday-com"], "no other row has an install page");
+    }
+
+    /// Goal: a deployment naming every connection's row, each with its
+    /// deployment's facts, beside the example's keys, deploys: within a
+    /// computer's egress room (fragment_core::computer::egress), each of its
+    /// Worker's variables within what Cloudflare takes (it refused
+    /// preview's catalog, code 10054, once it named Linear's beside
+    /// Google's), and the catalog read back from them as the cell reads it
+    /// (cell/src/config.rs `providers`) the deployment's whole.
+    #[test]
+    fn every_connection_row_deploys_within_a_workers_variable() {
+        use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+        let (config, rows) = every_connection_row();
+        let root = devstack::repo_root();
+        let d = load(&config_file("every-connection-row", &config)).unwrap();
+        let cell = worker_config(&d, &names(&d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &root).unwrap();
+        let vars = cell["vars"].as_object().unwrap();
+        for (name, value) in vars {
+            let bytes = value.as_str().map_or_else(|| value.to_string().len(), str::len);
+            assert!(bytes <= WORKER_VAR_MAX_BYTES, "{name} is {bytes} bytes, past a Workers variable's {WORKER_VAR_MAX_BYTES}");
+        }
+        let parts: Vec<&str> = (1..=PROVIDERS_MAX).map_while(|n| vars.get(&part_var(n)).and_then(Value::as_str)).collect();
+        assert!(parts.len() > 1, "more than one variable holds: {} part(s)", parts.len());
+        let (catalog, _) = catalog_of(&d).unwrap();
+        assert!(rows.iter().all(|r| catalog.get(r).is_some_and(|p| p.connection_oauth.is_some())), "every connection, connected through the browser");
+        assert_eq!(Catalog::parse_parts(parts).unwrap(), catalog, "the cell reads the catalog whole, in order");
+    }
+
+    /// Goal: a config one of whose Worker variables Cloudflare would refuse
+    /// is refused by the check every load runs (`secret list --config` too,
+    /// so before it merges), naming the variable; one just within loads.
+    #[test]
+    fn a_variable_cloudflare_would_refuse_is_refused_at_load() {
+        let mut config = read_json(&devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        let npub = format!("npub1{}", "q".repeat(58));
+        // 80 of 63 characters and 79 commas: 5,119 bytes
+        config["operators"] = json!(vec![npub.clone(); 80]);
+        let refused = load(&config_file("variable-too-long", &config)).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(refused.contains("the Worker variable FRAGMENT_OPERATORS is 5119 bytes, past the 5000"), "{refused}");
+        // 78: 4,991 bytes
+        config["operators"] = json!(vec![npub; 78]);
+        assert!(load(&config_file("variable-within", &config)).is_ok());
     }
 
     /// A provider's note: the example's (its google row's, commented out)
@@ -2581,8 +2921,36 @@ mod tests {
             let v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
             let d = load(&config_file("traces", &v)).unwrap();
             let cell = worker_config(&d, &names(&d, Some("p5")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
-            assert_eq!(cell["observability"], json!({ "enabled": true, "traces": { "enabled": false } }), "{file}");
+            assert_eq!((&cell["observability"]["enabled"], &cell["observability"]["traces"]), (&json!(true), &json!({ "enabled": false })), "{file}");
         }
+    }
+
+    /// Goal (2026-12-07): Cloudflare's own record of each request (its
+    /// invocation log: the URL, the headers, a container's id) is kept
+    /// only by a deployment that asks for it (`request_logs`: a preview's,
+    /// whose hosted runs are debugged with them); our own lines are kept
+    /// either way, and the admin Worker keeps what the cell does.
+    /// Method: the example config rendered without the field, and with it
+    /// false and true.
+    #[test]
+    fn a_deploy_keeps_request_logs_only_when_asked() {
+        let text = fs::read_to_string(devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        let mut v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
+        let root = devstack::repo_root();
+        for (asked, kept) in [(None, false), (Some(false), false), (Some(true), true)] {
+            match asked {
+                Some(a) => v["request_logs"] = json!(a),
+                None => assert!(v.get("request_logs").is_none(), "the example asks for none"),
+            }
+            let d = load(&config_file("request-logs", &v)).unwrap();
+            let n = names(&d, Some("p5")).unwrap();
+            let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &root).unwrap();
+            assert_eq!(cell["observability"], json!({ "enabled": true, "logs": { "enabled": true, "invocation_logs": kept }, "traces": { "enabled": false } }), "{asked:?}");
+            let admin = admin_config(&d, &cell, &n, "0f0e0d0c", &root).unwrap();
+            assert_eq!(admin["observability"], cell["observability"], "{asked:?}");
+        }
+        v["request_logs"] = json!("yes");
+        assert!(load(&config_file("request-logs", &v)).is_err(), "a boolean or nothing");
     }
 
     #[test]
@@ -2694,9 +3062,29 @@ mod tests {
         let google = json!({ "name": "google", "kind": "connection", "hosts": ["www.googleapis.com"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["GOOGLE_OAUTH_ACCESS_TOKEN"], "key": "k" });
         assert!(checked(with(vec![google])).is_err(), "a connection has no key");
         let mut d = deployment(None, None);
-        d.computers = Some(Computers { default_image: "hermes".into(), images: BTreeMap::new(), unsaved_max_ms: None });
+        d.computers = Some(Computers { default_image: "hermes".into(), images: BTreeMap::new(), unsaved_max_ms: None, disks: vec![], disk_cleaner: None });
         assert!(checked(d).is_err());
         assert!(checked(deployment(None, None)).is_ok());
+    }
+
+    /// Goal: a deployment whose catalog would leave a computer's egress no
+    /// room for the platform's hosts and a full Vault's is refused by the
+    /// check every load runs (`secret list --config` too), naming how many
+    /// it catches; one at the most loads. A host two rows name counts once,
+    /// as a computer registers it once.
+    #[test]
+    fn a_catalog_past_the_egress_room_is_refused_at_load() {
+        use fragment_core::computer::egress::CATALOG_HOSTS_MAX;
+        let caught = |n: usize| -> Vec<Value> { (0..n).map(|i| json!({ "name": format!("p{i}"), "kind": "operator", "key": format!("k{i}"), "hosts": [format!("h{i}.test"), "shared.test"], "placements": [{ "header": "x-api-key" }], "env": [format!("P{i}_KEY")] })).collect() };
+        let with = |rows: Vec<Value>| {
+            let mut d = deployment(None, None);
+            d.providers = rows;
+            d
+        };
+        // n rows, n hosts of their own and one they share
+        assert!(checked(with(caught(CATALOG_HOSTS_MAX - 1))).is_ok());
+        let refused = checked(with(caught(CATALOG_HOSTS_MAX))).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains(&format!("providers: they catch {} hosts, and a computer's egress has room for at most {CATALOG_HOSTS_MAX}", CATALOG_HOSTS_MAX + 1)), "{refused}");
     }
 
     /// A deployment's SimpleX doors (cell/door.mjs): none named, no door
@@ -2736,7 +3124,7 @@ mod tests {
         // a deploy prepares at most IMAGES_MAX images, the door's among them
         let mut full = deployment(None, None);
         let image = |i: usize| (format!("i{i}"), Image::Pinned(Pinned { image: format!("registry.cloudflare.com/acct/fragment-preview-{i}@sha256:{digest}") }));
-        let computers = || Some(Computers { default_image: "i0".into(), images: (0..crate::prepare::IMAGES_MAX).map(image).collect(), unsaved_max_ms: None });
+        let computers = || Some(Computers { default_image: "i0".into(), images: (0..crate::prepare::IMAGES_MAX).map(image).collect(), unsaved_max_ms: None, disks: vec![], disk_cleaner: None });
         full.computers = computers();
         let mut with_door = deployment(None, None);
         with_door.computers = computers();
@@ -2768,6 +3156,29 @@ mod tests {
         assert_eq!(images["next"]["dockerfile"], json!(devstack::repo_root().join("images/hermes/Dockerfile")));
         assert_eq!(images["next"]["build_context"], json!(devstack::repo_root().join(".")));
         assert_eq!(cell["vars"]["FRAGMENT_COMPUTER_IMAGE"], "hermes", "new computers start on stable");
+        assert_eq!(cell["vars"]["FRAGMENT_COMPUTER_PIN"], "11.9.0.1", "its computers pin the platform's names to Cloudflare's address for them");
+        assert!(cell["vars"].get("FRAGMENT_COMPUTER_DISKS").is_none(), "no disks unless named");
+        assert!(cell["vars"].get("FRAGMENT_DISK_CLEANER").is_none(), "the cleaner plans alone unless told to delete");
+        // new computers of an image named go on disks; a name not among
+        // its images is refused
+        let mut on = v.clone();
+        on["computers"]["disks"] = json!(["next"]);
+        let d_on = load(&config_file("disks-on", &on)).unwrap();
+        let cell_on = worker_config(&d_on, &names(&d_on, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
+        assert_eq!(cell_on["vars"]["FRAGMENT_COMPUTER_DISKS"], "next");
+        // the cleaner deletes only when the config says so (Paul: plan-only until he flips it)
+        for (cleaner, var) in [(json!("plan"), None), (json!("delete"), Some("delete"))] {
+            let mut c = on.clone();
+            c["computers"]["disk_cleaner"] = cleaner.clone();
+            let d_c = load(&config_file(&format!("cleaner-{cleaner}"), &c)).unwrap();
+            let cell_c = worker_config(&d_c, &names(&d_c, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
+            assert_eq!(cell_c["vars"].get("FRAGMENT_DISK_CLEANER").and_then(Value::as_str), var, "{cleaner}");
+        }
+        let mut wrong = on.clone();
+        wrong["computers"]["disk_cleaner"] = json!("yes");
+        assert!(load(&config_file("cleaner-wrong", &wrong)).is_err(), "only plan or delete");
+        on["computers"]["disks"] = json!(["stub"]);
+        assert!(load(&config_file("disks-unknown", &on)).err().is_some_and(|e| format!("{e:#}").contains("the disk image \"stub\" is not one of its images")));
         assert_eq!(pinned_images(&d), vec![stable.as_str()], "the deploy waits for the pinned image alone: wrangler prepares the one it builds");
         assert!(pinned_images(&deployment(None, None)).is_empty(), "no computers, no image to wait for");
 
@@ -2828,8 +3239,102 @@ mod tests {
         assert!(deploy_with(&v, "pinned-only-no-computers", &["--pinned-only"]).contains(read_the_token), "no computers, no image");
 
         let path = config_file("pinned-only-teardown", &v);
-        let refused = teardown(&["--config", path.to_str().unwrap(), "--branch", "preview", "--pinned-only"].map(String::from)).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(refused.contains("--pinned-only is a deploy's"), "{refused}");
+        for flag in ["--pinned-only", "--no-build"] {
+            let refused = teardown(&["--config", path.to_str().unwrap(), "--branch", "preview", flag].map(String::from)).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(refused.contains("--pinned-only and --no-build are a deploy's"), "{flag}: {refused}");
+        }
+    }
+
+    /// A scratch checkout of one commit, and a build directory beside it
+    /// (outside it, as `cell/build` is ignored), under target/xtask-tests:
+    /// (the checkout, the build, its commit).
+    fn scratch_checkout(name: &str) -> (PathBuf, PathBuf, String) {
+        let base = devstack::repo_root().join("target/xtask-tests").join(name);
+        let _ = fs::remove_dir_all(&base);
+        let (repo, build) = (base.join("repo"), base.join("build"));
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        fs::write(repo.join("file"), "a").unwrap();
+        git_in(&repo, &["add", "file"]);
+        git_in(&repo, &["commit", "-q", "-m", "A"]);
+        let commit = git_in(&repo, &["rev-parse", "HEAD"]);
+        (repo, build, commit)
+    }
+
+    fn git_in(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]).args(args).current_dir(repo).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A finished release build in `build`, made from `made_from`.
+    fn mark_build(build: &Path, made_from: Option<&str>) {
+        fs::create_dir_all(build.join("assets")).unwrap();
+        fs::write(build.join(devstack::built::WASM), b"\0asm release").unwrap();
+        fs::write(build.join("assets/shell.3f9a2c1b4d5e.js"), b"shell").unwrap();
+        devstack::built::building(build, devstack::built::RELEASE).unwrap().finish(made_from).unwrap();
+    }
+
+    /// Goal: CI's deploy (`--no-build`) ships the build its e2e ran, and
+    /// only when that build is of the commit it deploys: its release is
+    /// that commit's, and nothing else may run under it. Valid: the
+    /// release's build of this commit, checked as the deploy starts and
+    /// again as wrangler reads it (a replay). Invalid: another commit's
+    /// build (an artifact of another run), and a build of a tree with
+    /// changes. A deploy that builds takes the release's build it made,
+    /// whatever its commit, as before.
+    #[test]
+    fn a_deploy_that_builds_nothing_ships_its_own_commits_build() {
+        let parse = |args: &[&str]| super::args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert!(parse(&["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--no-build"]).no_build);
+        assert!(!parse(&["--config", "preview.jsonc", "--branch", "preview", "--pinned-only"]).no_build);
+        let nowhere = Path::new("/nonexistent");
+        assert!(matches!(Shipped::of(false, nowhere, nowhere).unwrap(), Shipped::Builds), "a deploy that builds checks its build once built");
+
+        let (repo, build, this) = scratch_checkout("no-build");
+        let other = "d".repeat(40);
+        mark_build(&build, Some(&this));
+        let built = Shipped::of(true, &repo, &build).unwrap();
+        assert!(matches!(&built, Shipped::Built { commit } if *commit == this));
+        assert_eq!(built.check(&repo, &build).unwrap(), built.check(&repo, &build).unwrap());
+        mark_build(&build, Some(&other));
+        let refused = format!("{:#}", built.check(&repo, &build).unwrap_err());
+        assert!(refused.contains(&format!("build of {other}, not of {this}")), "{refused}");
+        assert!(Shipped::of(true, &repo, &build).is_err(), "nor does one start");
+        Shipped::Builds.check(&repo, &build).unwrap();
+        mark_build(&build, None);
+        let refused = format!("{:#}", built.check(&repo, &build).unwrap_err());
+        assert!(refused.contains("no commit (its tree had changes)"), "{refused}");
+        fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+    }
+
+    /// Goal: a deploy that builds nothing deploys as the commit whose build
+    /// it checked, never as one HEAD names later (Codex review of #1640: a
+    /// checkout switched while the deploy waits for its images would ship
+    /// A's bytes as release B). Valid: the release is the checked commit's,
+    /// asked again (a replay). Invalid: the checkout moved to another
+    /// commit, or back at it with changes not committed: refused before the
+    /// config is rendered, and as wrangler reads the build. Restart: the
+    /// checkout clean at that commit again deploys as it.
+    #[test]
+    fn a_deploy_that_builds_nothing_deploys_as_the_commit_it_checked() {
+        let (repo, build, a) = scratch_checkout("no-build-release");
+        mark_build(&build, Some(&a));
+        let shipped = Shipped::of(true, &repo, &build).unwrap();
+        assert_eq!(shipped.release(&repo, &build).unwrap().id, a[..12]);
+        assert_eq!(shipped.release(&repo, &build).unwrap().id, a[..12]);
+
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "B"]);
+        let moved = shipped.release(&repo, &build);
+        assert!(moved.is_err(), "A's build deployed as {:?}", moved.map(|r| r.id));
+        assert!(shipped.check(&repo, &build).is_err(), "nor read by wrangler");
+
+        git_in(&repo, &["checkout", "-q", &a]);
+        fs::write(repo.join("file"), "changed").unwrap();
+        assert!(shipped.release(&repo, &build).is_err(), "A with changes is not A");
+        git_in(&repo, &["checkout", "-q", "--", "file"]);
+        assert_eq!(shipped.release(&repo, &build).unwrap().id, a[..12]);
+        fs::remove_dir_all(repo.parent().unwrap()).unwrap();
     }
 
     /// Only a pinned preview deploy may override its images, each named
@@ -2968,8 +3473,8 @@ mod tests {
     /// nowhere in the cell's variable, and its provider routing, which is,
     /// under the ceiling the price book charges; its fallback and vision on
     /// Workers AI's DeepSeek V4.1 Flash. A preview's (deploy/e2e.jsonc) names
-    /// none: its tiers are on Workers AI, and it needs no OpenRouter key to
-    /// deploy.
+    /// its transcription slot alone: its tiers are on Workers AI, and it
+    /// needs no OpenRouter key to deploy.
     #[test]
     fn a_deployments_models_bind_their_keys_and_render_without_them() {
         let rendered = |file: &str| {
@@ -3009,11 +3514,10 @@ mod tests {
         assert!(said.contains("lacks 1 of the secrets") && said.contains("models.cheap.key, models.medium.key  cargo xtask secret set fragment-openrouter-key --config /home/p/prod.jsonc"), "{said}");
 
         // the preview's: every tier on Workers AI, no key named or bound,
-        // and the transcription slot every deployment had (debt)
+        // and the transcription slot it names
         let (cell, b) = rendered("deploy/e2e.jsonc");
         let models: Value = serde_json::from_str(cell["vars"]["FRAGMENT_MODELS"].as_str().unwrap()).unwrap();
-        let until: Value = serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).unwrap();
-        assert_eq!(models, fragment_core::models::legacy(&json!({ "transcription": until })).unwrap(), "unnamed: the cell's defaults, every slot on Workers AI, transcribing on Whisper");
+        assert_eq!(models, fragment_core::models::legacy(&json!({ "transcription": whisper })).unwrap(), "the cell's defaults, every slot on Workers AI, transcribing on the Whisper it names");
         let parsed = fragment_core::models::Models::parse(Some(&models.to_string()), &fragment_core::price::PriceBook::defaults(), false).unwrap();
         assert_eq!(parsed, fragment_core::models::Models { transcription: parsed.transcription.clone(), ..fragment_core::models::Models::defaults() }, "the cell's defaults");
         assert_eq!(parsed.transcription.as_ref().map(|t| t.upstream.model()), Some("@cf/openai/whisper-large-v3-turbo"));
@@ -3091,9 +3595,10 @@ mod tests {
         let d = load(&config_file("models-fallback", &v)).unwrap();
         let n = names(&d, Some("p5")).unwrap();
         let vars = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap()["vars"].clone();
-        let until: Value = serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).unwrap();
-        let alone = json!({ "fallback": { "provider": "workers_ai", "model": "@cf/zai-org/glm-5.3" }, "transcription": until });
-        assert_eq!(vars["FRAGMENT_MODELS"], fragment_core::models::legacy(&alone).unwrap().to_string(), "and the transcription slot it had");
+        let alone = json!({ "fallback": { "provider": "workers_ai", "model": "@cf/zai-org/glm-5.3" } });
+        assert_eq!(vars["FRAGMENT_MODELS"], fragment_core::models::legacy(&alone).unwrap().to_string(), "and no transcription slot: none named");
+        let parsed = fragment_core::models::Models::parse(vars["FRAGMENT_MODELS"].as_str(), &fragment_core::price::PriceBook::defaults(), false).unwrap();
+        assert_eq!(parsed.transcription, None, "a config naming no transcription slot transcribes nothing");
         // Tinfoil's, its price in the cell's variable and its key bound for its slot alone
         v["models"] = tinfoil(listed.clone());
         let d = load(&config_file("models-tinfoil", &v)).unwrap();
@@ -3118,6 +3623,11 @@ mod tests {
         refused(json!({ "transcription": plain }), "models.transcription: base_url:");
         refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo" } }), "models.transcription: price is {\"neurons_a_minute\"");
         refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 }, "key": "k" } }), "models.transcription: only an OpenAI-compatible API (provider openai) names a key");
+        refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 }, "private": true } }), "models.transcription: Workers AI and OpenRouter are not private");
+        // Tinfoil's Whisper, private, at its price a request: as preview names it
+        let mut ears = json!({ "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "model": "whisper-large-v3-turbo", "price": { "request": 0.01 }, "private": true });
+        ears["key"] = json!("fragment-tinfoil-api-key");
+        assert_eq!(with(json!({ "transcription": ears })), "", "a private slot on a confidential API");
         // a private tier whose fallback is not private is refused before anything is made (Paul, 2026-10-22)
         let mut private = row(json!({ "private": true }));
         private["vision"] = private["cheap"].clone();

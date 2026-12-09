@@ -1,7 +1,7 @@
 //! A deployment's provider catalog (decisions 22 and 37; docs/computers.md,
 //! "Connections and operator keys"): every credential its computers'
 //! guests may use, one typed row per provider, from the deployment's
-//! configuration (`FRAGMENT_PROVIDERS`). A row says
+//! configuration (`FRAGMENT_PROVIDERS`, in parts: `part_var`). A row says
 //!
 //! - what the provider is: a `connection` (WorkOS Pipes, acting as the
 //!   person), an `operator` key (the operator's, metered at its price), or
@@ -39,6 +39,20 @@ use serde::{Deserialize, Serialize};
 
 /// The most providers a deployment offers.
 pub const PROVIDERS_MAX: usize = 64;
+
+/// The Worker variable holding the `n`th part of a deployment's catalog
+/// (`Catalog::parts`, from 1): `FRAGMENT_PROVIDERS`, then
+/// `FRAGMENT_PROVIDERS_2`, `FRAGMENT_PROVIDERS_3`, … A Workers variable
+/// holds 5 KB (developers.cloudflare.com/workers/platform/limits), and one
+/// list of every connection's row is longer: Cloudflare refused preview's
+/// once it named Linear's (code 10054, 2026-11-30).
+pub fn part_var(n: usize) -> String {
+    assert!(n >= 1, "parts count from 1");
+    match n {
+        1 => "FRAGMENT_PROVIDERS".into(),
+        n => format!("FRAGMENT_PROVIDERS_{n}"),
+    }
+}
 /// The most hosts one provider names.
 pub const HOSTS_MAX: usize = 16;
 /// The most places one provider's credential may go.
@@ -364,6 +378,44 @@ pub struct ConnectionOAuth {
     /// deletes the account at Pipes and the grant stays at the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke: Option<String>,
+    /// How its provider spells an authorization's scopes and answers its
+    /// grant, where not as RFC 6749 does (`scope`, joined by a space; the
+    /// answer itself, a bearer token): Slack's user token,
+    /// `{"scope_param": "user_scope", "scopes_joined": ",",
+    /// "grant_at": "authed_user", "token_type": "user"}`
+    /// (`connection_signin::answered`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<OAuthFormat>,
+    /// The provider's page where an admin installs the client's app in
+    /// their account, for a provider that authorizes no one in an account
+    /// its app is not installed in and whose authorization cannot install
+    /// it (monday.com, for an app not in its marketplace: its
+    /// `response_type=install` link). It returns nowhere, so settings
+    /// offers it as a step of its own beside Connect
+    /// (`connection_signin::install_url`, which adds `client_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
+}
+
+/// A provider's own OAuth spelling (`ConnectionOAuth::format`), each fact
+/// its row's, read by the one sign-in that names no provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthFormat {
+    /// The query parameter its authorization reads scopes in: `scope`, or
+    /// one of its own ending `_scope` (Slack's `user_scope`; its `scope` is
+    /// its bot's).
+    pub scope_param: String,
+    /// What joins its scopes there and in its answer: a space or a comma.
+    pub scopes_joined: String,
+    /// The field of its token answer that holds the grant (Slack's
+    /// `authed_user`, beside its app's own); none, the answer itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_at: Option<String>,
+    /// The grant's `token_type`, where not `bearer` (Slack's `user`): its
+    /// token is sent as a bearer token all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
 }
 
 /// A connection whose accounts each live at a host of their own under its
@@ -431,20 +483,21 @@ pub enum Takes<'a> {
     Account(&'a AccountHost),
 }
 
-/// A connection's accesses, each what its authorization asks for: read and
-/// write, and, where its provider's OAuth has a read-only scope, read only.
-/// Read and write then asks for at least one scope read only does not
-/// (`connection_signin::check`), which is how a grant is told apart
-/// (`connection_signin::access_of`). Where it has none (Salesforce's `api`
-/// is all its user may do), the row names read and write alone: there is
-/// nothing to pick, and what an account may do is its provider user's
-/// permissions (docs/pipes-browser-binding.md, Access).
+/// A connection's accesses, each what its authorization asks for: read only,
+/// read and write, or both (at least one, `connection_signin::check`). Where
+/// a row offers both, read and write asks for at least one scope read only
+/// does not, which is how a grant is told apart (`connection_signin::access_of`).
+/// Where its provider has no read-only scope (Salesforce's `api` is all its
+/// user may do), the row names write alone; where the platform only reads
+/// (Slack's `slack-user`, whose door handles sending), the row names read
+/// alone: there is nothing to pick.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Access {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<Grant>,
-    pub write: Grant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<Grant>,
 }
 
 impl Access {
@@ -452,13 +505,18 @@ impl Access {
     pub fn of(&self, access: ConnectionAccess) -> Option<&Grant> {
         match access {
             ConnectionAccess::Read => self.read.as_ref(),
-            ConnectionAccess::Write => Some(&self.write),
+            ConnectionAccess::Write => self.write.as_ref(),
         }
     }
 
     /// The accesses a person may pick as they connect, read only first.
     pub fn offered(&self) -> Vec<ConnectionAccess> {
-        self.read.iter().map(|_| ConnectionAccess::Read).chain([ConnectionAccess::Write]).collect()
+        self.read.iter().map(|_| ConnectionAccess::Read).chain(self.write.iter().map(|_| ConnectionAccess::Write)).collect()
+    }
+
+    /// Each grant the row names, read first.
+    pub fn grants(&self) -> impl Iterator<Item = &Grant> {
+        self.read.iter().chain(self.write.iter())
     }
 }
 
@@ -694,6 +752,9 @@ pub enum CatalogError {
     Deny { provider: String, why: String },
     /// Charges on a row that is no operator key, too many, or one malformed.
     Charges { provider: String, why: String },
+    /// A row longer, as configured, than a part of the catalog holds
+    /// (`Catalog::parts`).
+    TooLong { provider: String, bytes: usize, max: usize },
 }
 
 impl std::fmt::Display for CatalogError {
@@ -717,6 +778,7 @@ impl std::fmt::Display for CatalogError {
             CatalogError::Names { provider, why } => write!(f, "{provider}'s names: {why}"),
             CatalogError::Deny { provider, why } => write!(f, "{provider}'s deny: {why}"),
             CatalogError::Charges { provider, why } => write!(f, "{provider}'s charges: {why}"),
+            CatalogError::TooLong { provider, bytes, max } => write!(f, "{provider}'s row is {bytes} bytes, past the {max} a Workers variable holds: shorten it"),
         }
     }
 }
@@ -932,10 +994,49 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The catalog `json` (`FRAGMENT_PROVIDERS`) names: a list of rows.
+    /// The catalog `json` names: a list of rows.
     pub fn parse(json: &str) -> Result<Catalog, CatalogError> {
-        let rows: Vec<Provider> = serde_json::from_slice(json.as_bytes()).map_err(|e| CatalogError::Shape(e.to_string()))?;
+        Catalog::parse_parts([json])
+    }
+
+    /// The catalog its `parts` (`part_var`'s, in order) name together: each
+    /// a list of rows, their rows one catalog's, checked as one.
+    pub fn parse_parts<'a>(parts: impl IntoIterator<Item = &'a str>) -> Result<Catalog, CatalogError> {
+        let mut rows: Vec<Provider> = vec![];
+        for json in parts {
+            let part: Vec<Provider> = serde_json::from_slice(json.as_bytes()).map_err(|e| CatalogError::Shape(e.to_string()))?;
+            rows.extend(part);
+        }
         Catalog::of(rows)
+    }
+
+    /// The rows as a deployment names them (`as_configured`), in order, as
+    /// the fewest JSON lists of at most `max_bytes` each that hold them,
+    /// every row whole in one: the values of `part_var(1)`, `part_var(2)`,
+    /// … (`parse_parts` reads them back). None for an empty catalog. A row
+    /// longer alone than `max_bytes` is refused, naming it.
+    pub fn parts(&self, max_bytes: usize) -> Result<Vec<String>, CatalogError> {
+        let mut parts: Vec<String> = vec![];
+        let mut part = String::new();
+        for p in self.as_configured() {
+            let row = serde_json::to_string(&p).expect("a row serializes");
+            // `[row]` alone, or `,row]` after the part's rows
+            if row.len() + 2 > max_bytes {
+                return Err(CatalogError::TooLong { provider: p.name, bytes: row.len() + 2, max: max_bytes });
+            }
+            if !part.is_empty() && part.len() + 1 + row.len() + 1 > max_bytes {
+                part.push(']');
+                parts.push(std::mem::take(&mut part));
+            }
+            part.push(if part.is_empty() { '[' } else { ',' });
+            part.push_str(&row);
+        }
+        if !part.is_empty() {
+            part.push(']');
+            parts.push(part);
+        }
+        assert!(parts.iter().all(|p| p.len() <= max_bytes), "each part fits");
+        Ok(parts)
     }
 
     /// `rows`, checked, each operator key with its price (its own, or the
@@ -1079,7 +1180,8 @@ impl Catalog {
     }
 
     /// Each name the book prices for this catalog has one price, and the
-    /// book holds them all (`price::PRICES_MAX`): a charge's unit at
+    /// book holds them all with its own keys beside them
+    /// (`price::PRICES_MAX`, less `price::KEYS_RESERVED`): a charge's unit at
     /// another price than a name already priced (a part's, another
     /// charge's) is refused, never priced as whichever came first.
     fn priced_once(&self) -> Result<(), CatalogError> {
@@ -1094,13 +1196,13 @@ impl Catalog {
                 None => seen.push((key, micros, per)),
             }
         }
-        match seen.len() <= crate::price::PRICES_MAX {
+        match seen.len() + crate::price::KEYS_RESERVED <= crate::price::PRICES_MAX {
             true => Ok(()),
             false => Err(CatalogError::TooMany(seen.len())),
         }
     }
 
-    /// The rows as a deployment names them (its Worker's `FRAGMENT_PROVIDERS`):
+    /// The rows as a deployment names them (its Worker's, in `parts`):
     /// each default left out (a row's charges and calls an hour, as the
     /// book's for its name), so the variable stays the size of its config
     /// and the cell's parse fills them in again.
@@ -1591,8 +1693,13 @@ mod tests {
         let o = one.get("google").unwrap().connection_oauth.as_ref().unwrap();
         assert_eq!((o.access.of(ConnectionAccess::Read), o.access.offered()), (None, vec![ConnectionAccess::Write]));
         assert_eq!(Catalog::parse(&serde_json::to_string(one.providers()).unwrap()).unwrap(), one, "it reads back, naming no read");
+        // a connection that only reads: read only alone
+        let read_only = oauth(json!({ "read": { "scopes": ["mail.read"] } })).unwrap();
+        let o = read_only.get("google").unwrap().connection_oauth.as_ref().unwrap();
+        assert_eq!((o.access.of(ConnectionAccess::Write), o.access.offered()), (None, vec![ConnectionAccess::Read]));
+        assert_eq!(Catalog::parse(&serde_json::to_string(read_only.providers()).unwrap()).unwrap(), read_only, "it reads back, naming no write");
         assert_eq!(Catalog::parse(&serde_json::to_string(c.providers()).unwrap()).unwrap(), c, "the wire form reads back");
-        for bad in [json!({ "read": { "scopes": ["mail.read"] } }), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.read"] } }), json!({ "read": { "scopes": [] }, "write": { "scopes": ["mail.send"] } }), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.send"] }, "admin": { "scopes": ["all"] } }), json!({ "read": { "scopes": ["mail.read"], "extra": 1 }, "write": { "scopes": ["mail.send"] } })] {
+        for bad in [json!({}), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.read"] } }), json!({ "read": { "scopes": [] }, "write": { "scopes": ["mail.send"] } }), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.send"] }, "admin": { "scopes": ["all"] } }), json!({ "read": { "scopes": ["mail.read"], "extra": 1 }, "write": { "scopes": ["mail.send"] } })] {
             assert!(matches!(oauth(bad.clone()), Err(CatalogError::OAuth { .. }) | Err(CatalogError::Shape(_))), "{bad}");
         }
         let mut g = google();
@@ -1868,4 +1975,35 @@ mod tests {
         assert!(matches!(parse(row("operator", json!([charge(json!({ "calls": ["FETCH /x"] }))]))), Err(CatalogError::Shape(_))), "a call is one a deny could name");
     }
 
+    /// Goal: a catalog longer than a Workers variable holds is written in
+    /// parts, each within it and every row whole in one, and reads back as
+    /// the catalog it was; one that fits is the one list it always was.
+    /// Invalid: a row longer alone than a part holds, named; and a row in
+    /// two parts, which are one catalog.
+    #[test]
+    fn a_catalog_is_written_in_parts_each_within_a_variable() {
+        let rows: Vec<serde_json::Value> = (0..12)
+            .map(|i| json!({ "name": format!("own-{i}"), "kind": "own", "hosts": [format!("api.own-{i}.test")], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [format!("OWN_{i}_KEY")] }))
+            .collect();
+        let c = parse(json!(rows)).unwrap();
+        let whole = serde_json::to_string(&c.as_configured()).unwrap();
+        assert_eq!(c.parts(whole.len()).unwrap(), vec![whole.clone()], "one that fits is one list, as it was");
+        assert_eq!(Catalog::parse(&whole).unwrap(), c);
+        let max = whole.len() / 3;
+        let parts = c.parts(max).unwrap();
+        assert!(parts.len() > 3 && parts.iter().all(|p| p.len() <= max), "{} parts of at most {max} bytes", parts.len());
+        for p in &parts {
+            assert!(!serde_json::from_str::<Vec<Provider>>(p).unwrap().is_empty(), "each a list of whole rows: {p}");
+        }
+        assert_eq!(Catalog::parse_parts(parts.iter().map(String::as_str)).unwrap(), c, "read back whole, in order");
+        assert!(Catalog::default().parts(max).unwrap().is_empty() && Catalog::parse_parts([]).unwrap().is_empty(), "none for none");
+        // a part holds `[row]` at least: the longest row alone, or refused
+        let longest = c.as_configured().iter().map(|p| serde_json::to_string(p).unwrap().len()).max().unwrap();
+        assert_eq!(c.parts(longest + 2).unwrap().len(), 12, "one row a part");
+        let refused = c.parts(longest + 1).unwrap_err();
+        assert!(matches!(&refused, CatalogError::TooLong { provider, bytes, max } if provider == "own-10" && *bytes == longest + 2 && *max == longest + 1), "{refused}");
+        assert!(matches!(Catalog::parse_parts([parts[0].as_str(), parts[0].as_str()]), Err(CatalogError::Duplicate(_))), "a row in two parts is named twice");
+        assert!(matches!(Catalog::parse_parts([parts[0].as_str(), "{}"]), Err(CatalogError::Shape(_))), "each part is a list");
+        assert_eq!((part_var(1), part_var(2), part_var(12)), ("FRAGMENT_PROVIDERS".to_string(), "FRAGMENT_PROVIDERS_2".to_string(), "FRAGMENT_PROVIDERS_12".to_string()));
+    }
 }

@@ -48,14 +48,6 @@ pub fn model_not_dispatched(code: fragment_proto::ErrorCode, refused_by: Option<
     code == fragment_proto::ErrorCode::Deploying && refused_by.is_some_and(valid)
 }
 
-/// The header a call into a platform object carries when its caller's
-/// release was deployed in (`FRAGMENT_DEPLOYED_AT`, whole seconds since
-/// 1970, set by `cargo xtask deploy`), beside `HEADER`. No release reads it
-/// now: one before this restarted an object onto a newer caller's release
-/// by it, so it stays on every call, and is never renamed, until no such
-/// release can be live (docs/technical-debt-ledger.md).
-pub const DEPLOYED: &str = "x-fragment-release-deployed";
-
 /// A deploy time's most digits: seconds since 1970 until the year 33658.
 pub const DEPLOYED_MAX_DIGITS: usize = 12;
 
@@ -74,6 +66,27 @@ pub fn cli_version(text: &str) -> Option<[u64; 3]> {
         *n = part.parse().ok()?;
     }
     parts.next().is_none().then_some(version)
+}
+
+/// Where each published CLI's files are, under its tag (`v<version>/`):
+/// .github/workflows/release.yml's. Never GitHub's `latest`, one flag per
+/// repository that any release there can take: every install names the
+/// exact version it fetches (`cargo xtask check` refuses `latest`).
+pub const CLI_DOWNLOADS: &str = "https://github.com/finitecomputer/fragment/releases/download/";
+
+/// Each CLI build's file name between `fragment-` and `.tar.gz`: the
+/// `uname -s` and `uname -m` of the machines it runs on, which the
+/// one-line install names (cli/SKILL.md). The release builds exactly these
+/// (`cargo xtask check`).
+pub const CLI_ASSETS: [&str; 4] = ["Darwin-arm64", "Darwin-x86_64", "Linux-x86_64", "Linux-aarch64"];
+
+/// Where `file` (`fragment-<uname -s>-<uname -m>.tar.gz`) of the CLI
+/// release `version` is: `None` for a file no release holds, or a version
+/// that is not one.
+pub fn cli_download(version: &str, file: &str) -> Option<String> {
+    cli_version(version)?;
+    let asset = file.strip_prefix("fragment-")?.strip_suffix(".tar.gz")?;
+    CLI_ASSETS.contains(&asset).then(|| format!("{CLI_DOWNLOADS}v{version}/{file}"))
 }
 
 /// Whether `id` can name a release: 1 to `ID_MAX_BYTES` of ASCII letters,
@@ -100,9 +113,9 @@ impl Skew {
     }
 }
 
-/// A deploy time as a call or a deployment names it (`DEPLOYED`,
-/// `FRAGMENT_DEPLOYED_AT`): 1 to `DEPLOYED_MAX_DIGITS` ASCII digits, or
-/// `None`, as a call from before deploy times were named carries none.
+/// A deploy time as a deployment names it (`FRAGMENT_DEPLOYED_AT`, whole
+/// seconds since 1970, set by `cargo xtask deploy`): 1 to
+/// `DEPLOYED_MAX_DIGITS` ASCII digits, else `None`.
 pub fn deployed(v: &str) -> Option<u64> {
     if v.is_empty() || v.len() > DEPLOYED_MAX_DIGITS || !v.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -197,7 +210,6 @@ mod tests {
     fn the_refusal_between_releases_keeps_its_names() {
         assert_eq!(HEADER, "x-fragment-release");
         assert_eq!(REFUSED, "x-fragment-release-refused");
-        assert_eq!(DEPLOYED, "x-fragment-release-deployed");
         assert_eq!(fragment_proto::ErrorCode::Deploying.status(), 503);
         assert_eq!(serde_json::to_value(fragment_proto::ErrorCode::Deploying).unwrap(), "deploying");
     }
@@ -254,6 +266,22 @@ mod tests {
         assert_eq!(deployed(&"9".repeat(DEPLOYED_MAX_DIGITS)), Some(999_999_999_999));
         for bad in ["", " 1792616138", "1792616138 ", "-1", "+1", "1.5", "17926e3", "0x10", &"9".repeat(DEPLOYED_MAX_DIGITS + 1), "١٢"] {
             assert_eq!(deployed(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Valid and invalid: each build's file of an exact release, and
+    /// nothing for another file, another path or a version that is not one.
+    #[test]
+    fn a_cli_download_names_its_exact_release() {
+        for asset in CLI_ASSETS {
+            let file = format!("fragment-{asset}.tar.gz");
+            assert_eq!(cli_download("0.15.26", &file), Some(format!("https://github.com/finitecomputer/fragment/releases/download/v0.15.26/{file}")));
+        }
+        for file in ["fragment-Windows-x86_64.tar.gz", "fragment-Linux-x86_64.zip", "fragment-Linux-x86_64", "Linux-x86_64.tar.gz", "fragment-.tar.gz", "fragment-Linux-x86_64.tar.gz/../x", "fragment-linux-x86_64.tar.gz", ""] {
+            assert_eq!(cli_download("0.15.26", file), None, "{file:?}");
+        }
+        for version in ["", "latest", "v0.15.26", "0.15", "0.15.26-rc1", "0.15.26/../x"] {
+            assert_eq!(cli_download(version, "fragment-Linux-x86_64.tar.gz"), None, "{version:?}");
         }
     }
 }

@@ -167,21 +167,27 @@ pub fn delegation(s: &mut Suite, api: &Api) -> Result<()> {
     );
     sharing(s, api)?;
     own_membership(s, api)?;
-    mandates(s, api)
+    mandates(s, api)?;
+    carried_asks(s, api)
 }
 
-/// Goal: proof of who asked (FIN-615 PR 6a; docs/api.md, "Who asked:
+/// Goal: proof of who asked (FIN-615, FIN-720; docs/api.md, "Who asked:
 /// mandates"). A place gives its agent members, reading it as themselves,
-/// a mandate beside each record their own owner wrote there; with it the
-/// agent's calls act for its owner exactly as `for` does, now proven.
-/// Method: Ana's room, where Ana's agent Juniper and Ben's agent Fred are
-/// members with Ben, and Ana and Ben each say something. Valid: Juniper's
-/// read gives a mandate beside Ana's record alone, Fred's beside Ben's
-/// alone, a person's read none; with Ana's, Juniper acts for Ana in Ana's
-/// private app (the app told Ana, at Juniper's editor cap) and in the
-/// list, as `for` would; the same mandate again acts the same (a replay).
-/// Invalid: an altered mandate, another agent carrying Juniper's, one
-/// beside `for`, and one where `for` is not honored are refused.
+/// a mandate beside each person's own words there to them; with its
+/// owner's, the agent's calls act for its owner exactly as `for` does, now
+/// proven; with anyone
+/// else's, for them, held to their role. Method: Ana's room, where Ana's
+/// agent Juniper and Ben's agent Fred are members with Ben, and Ana, Ben
+/// and Juniper each say something. Valid: each agent's read gives a
+/// mandate beside Ana's and Ben's records and none beside Juniper's, a
+/// person's read none; with Ana's, Juniper acts for
+/// Ana in Ana's private app (the app told Ana, at Juniper's editor cap) and
+/// in the list, as `for` would; the same mandate again acts the same (a
+/// replay). With Ben's, Juniper acts as Ben in Ana's shared app, at Ben's
+/// viewer role, the same op id as Ana's another run of his own. Invalid:
+/// an altered mandate, another agent carrying Juniper's, one beside `for`,
+/// and one where `for` is not honored are refused; with Ben's, Juniper
+/// reaches nothing of Ana's he cannot, makes no fragment, and never leaves.
 fn mandates(s: &mut Suite, api: &Api) -> Result<()> {
     let (ana, ben) = (api.person()?, api.person()?);
     let (ana_id, ben_id) = (api.identity(&ana)?, api.identity(&ben)?);
@@ -207,12 +213,14 @@ fn mandates(s: &mut Suite, api: &Api) -> Result<()> {
     // who wrote each record a reader is given a mandate beside
     let mandated = |records: &[Value]| -> Vec<String> { records.iter().filter(|r| r["mandate"].as_str().is_some_and(|m| m.starts_with("fm1."))).map(|r| r["principal"].as_str().unwrap_or_default().to_string()).collect() };
     let (juniper_reads, fred_reads, ben_reads) = (read(&juniper)?, read(&fred)?, read(&ben)?);
+    let both = vec![ben_id.clone(), ana_id.clone()];
     s.ok(
-        "an agent member reading its place as itself is given a mandate beside each record its own owner wrote and no other; a person's read carries none",
-        juniper_reads.len() == 3 && mandated(&juniper_reads) == vec![ana_id.clone()] && mandated(&fred_reads) == vec![ben_id.clone()] && mandated(&ben_reads).is_empty() && ben_reads.iter().all(|r| r.get("mandate").is_none()),
+        "an agent member reading its place as itself is given a mandate beside each person's own words to it, its owner's and anyone else's, and none beside an agent's; a person's read carries none",
+        juniper_reads.len() == 3 && mandated(&juniper_reads) == both && mandated(&fred_reads) == both && mandated(&ben_reads).is_empty() && ben_reads.iter().all(|r| r.get("mandate").is_none()),
         json!({ "juniper": mandated(&juniper_reads), "fred": mandated(&fred_reads), "ben": mandated(&ben_reads) }),
     );
-    let anas = juniper_reads.iter().find(|r| r["principal"] == ana_id.as_str()).and_then(|r| r["mandate"].as_str()).unwrap_or_default().to_string();
+    let mandate_of = |records: &[Value], by: &str| records.iter().find(|r| r["principal"] == by).and_then(|r| r["mandate"].as_str()).unwrap_or_default().to_string();
+    let (anas, bens) = (mandate_of(&juniper_reads, &ana_id), mandate_of(&juniper_reads, &ben_id));
 
     let private = s.named(api, &ana, "private")?;
     let c = s.create(api, &ana, &private)?;
@@ -251,10 +259,144 @@ fn mandates(s: &mut Suite, api: &Api) -> Result<()> {
     // where `for` is refused, a mandate is too, never dropped: a route
     // acting as its signer alone, the registry's own, and the invites
     let unhonored: Vec<Reply> = ["/api/notices", "/api/identities/me", "/api/invites"].iter().map(|path| carrying(&juniper, &anas, "GET", path, None)).collect::<Result<_>>()?;
+    // nor on a fragment's site, which takes its signer's word alone
+    let site = api.call(crate::api::Call {
+        method: "POST",
+        url: api.site_url(&private, "__op/whoami"),
+        body: Some(json!({ "id": "w5", "input": {} }).to_string().into_bytes()),
+        content_type: Some("application/json"),
+        keys: Some(&juniper),
+        extra: vec![("x-fragment-mandate", anas.clone())],
+        ..crate::api::Call::default()
+    })?;
     s.ok(
-        "an altered mandate (403), another agent carrying Juniper's (403), one beside `for` (400), and one where `for` is not honored (400, the identities and invites too) are refused",
-        forged.status == 403 && freds.status == 403 && freds.message().contains("only by the agent it names") && both.status == 400 && unhonored.iter().all(|r| r.status == 400),
-        format!("{forged} {freds} {both} {:?}", unhonored.iter().map(|r| r.status).collect::<Vec<_>>()),
+        "an altered mandate (403), another agent carrying Juniper's (403), one beside `for` (400), and one where `for` is not honored (400, the identities, the invites and a fragment's site too) are refused",
+        forged.status == 403 && freds.status == 403 && freds.message().contains("only by the agent it names") && both.status == 400 && unhonored.iter().all(|r| r.status == 400) && site.status == 400,
+        format!("{forged} {freds} {both} {:?} site {}", unhonored.iter().map(|r| r.status).collect::<Vec<_>>(), site.status),
+    );
+
+    // ---- someone else's ask: Juniper for Ben
+    let shared = s.named(api, &ana, "shared")?;
+    let c = s.create(api, &ana, &shared)?;
+    s.commit(&c, &[("applib/format.mjs", Some(FORMAT_MJS))]);
+    ship(s, &c, CHAT_APP, CHAT_JSON);
+    api.signed(&ana, "PUT", &format!("/api/f/{shared}/visibility"), Some(&json!({ "visibility": "members" })))?;
+    for (who, role) in [(&juniper_id, "editor"), (&ben_id, "viewer")] {
+        let r = api.share(&shared, who, role)?;
+        anyhow::ensure!(r.status == 200, "{who} in Ana's shared app: {r}");
+    }
+    let asked = |mandate: &str, id: &str| carrying(&juniper, mandate, "POST", &format!("/api/f/{shared}/ops/whoami"), Some(json!({ "id": id, "input": {} })));
+    let (anas_run, bens_run, bens_again) = (asked(&anas, "s1")?, asked(&bens, "s1")?, asked(&bens, "s1")?);
+    s.ok(
+        "with Ben's mandate, Juniper acts as Ben in Ana's shared app: the app is told Ben, at his viewer role (below Juniper's editor cap); the op id Ana's ask used is another run, his own, the same again the same",
+        anas_run.body["result"] == json!({ "principal": ana_id, "role": "editor" })
+            && bens_run.status == 200
+            && bens_run.body["result"] == json!({ "principal": ben_id, "role": "viewer" })
+            && bens_again.body["result"] == bens_run.body["result"],
+        format!("{anas_run} {bens_run} {bens_again}"),
+    );
+    let unreached = whoami(&juniper, &bens, "w5")?;
+    let made = carrying(&juniper, &bens, "POST", "/api/fragments", Some(json!({ "name": s.named(api, &ben, "made")?, "template": "blank" })))?;
+    let left = carrying(&juniper, &bens, "DELETE", &format!("/api/f/{shared}/members/me"), None)?;
+    let still = api.signed(&ana, "GET", &format!("/api/f/{shared}/members"), None)?;
+    let stays = still.body["members"].as_array().is_some_and(|l| l.iter().any(|m| m["principal"] == juniper_id.as_str()));
+    s.ok(
+        "with Ben's, Juniper reaches nothing of Ana's that Ben can't (her private app, 403), makes no fragment for him (403), and never leaves on his word (403)",
+        unreached.status == 403 && made.status == 403 && left.status == 403 && stays,
+        format!("{unreached} {made} {left} {stays}"),
+    );
+    Ok(())
+}
+
+/// Goal (FIN-615, PR 16a; `fragment ask`, a hand-off): an agent on its
+/// owner's own proven ask that asks another agent of its owner's carries
+/// that ask on: the agent asked is given a mandate beside the words naming
+/// the same asker, place, record and day, and with it acts for its owner,
+/// proven. Anyone else's ask is carried to no one (it is lent and capped per
+/// agent: SHIP IT, 2026-11-26), and no other owner's agent is given one.
+/// Method: Ana's room, Ben a viewer, Ana's agents Juniper and Rowan and
+/// Carl's agent Fred its editors; Ana asks Juniper, and so does Ben;
+/// Juniper says "over to you" to Rowan and Fred on each of their mandates,
+/// and once on none. Valid: Rowan's read gives a mandate beside Juniper's
+/// words on Ana's ask: hers, the same place, record and day, for Rowan; with
+/// it Rowan acts for Ana in her private app, at its editor role. Invalid:
+/// Juniper's words on Ben's ask carry nothing to Rowan; Fred, another
+/// owner's agent, is given none; words on no mandate carry nothing; Juniper
+/// carrying the mandate made for Rowan is refused (403).
+fn carried_asks(s: &mut Suite, api: &Api) -> Result<()> {
+    let (ana, ben, carl) = (api.person()?, api.person()?, api.person()?);
+    let (ana_id, ben_id) = (api.identity(&ana)?, api.identity(&ben)?);
+    let ((juniper, juniper_id), (rowan, rowan_id), (fred, fred_id)) = (agent_of(api, &ana)?, agent_of(api, &ana)?, agent_of(api, &carl)?);
+    let room = s.named(api, &ana, "carry")?;
+    let c = s.create(api, &ana, &room)?;
+    s.commit(&c, &[("fragment.json", Some(br#"{"channels":{"chat":{"read":"viewer","post":"viewer"}}}"#))]);
+    s.deploy(&c);
+    for (who, role) in [(&ben_id, "viewer"), (&juniper_id, "editor"), (&rowan_id, "editor"), (&fred_id, "editor")] {
+        let r = api.share(&room, who, role)?;
+        anyhow::ensure!(r.status == 200, "{who} in the room: {r}");
+    }
+    let carrying = |keys: &Keys, mandate: Option<&str>, method: &'static str, path: &str, body: Option<Value>| {
+        api.call(crate::api::Call {
+            method,
+            url: format!("{}{path}", api.base),
+            body: body.map(|b| b.to_string().into_bytes()),
+            content_type: Some("application/json"),
+            keys: Some(keys),
+            extra: mandate.map(|m| vec![("x-fragment-mandate", m.to_string())]).unwrap_or_default(),
+            ..crate::api::Call::default()
+        })
+    };
+    let say = |keys: &Keys, mandate: Option<&str>, id: &str, body: Value| -> Result<()> {
+        let r = carrying(keys, mandate, "POST", &format!("/api/f/{room}/channels/chat"), Some(json!({ "id": id, "body": body })))?;
+        anyhow::ensure!(r.status == 200, "{id} in the room: {r}");
+        Ok(())
+    };
+    let read = |keys: &Keys| -> Result<Vec<Value>> {
+        let r = api.signed(keys, "GET", &format!("/api/f/{room}/channels/chat?after=0"), None)?;
+        anyhow::ensure!(r.status == 200, "reading the room: {r}");
+        Ok(r.body["records"].as_array().cloned().unwrap_or_default())
+    };
+    let beside = |records: &[Value], text: &str| records.iter().find(|r| r["body"]["text"] == text).and_then(|r| r["mandate"].as_str()).map(str::to_string);
+    say(&ana, None, "a1", json!({ "text": "Juniper, ask Rowan for me", "to": [juniper_id] }))?;
+    say(&ben, None, "b1", json!({ "text": "Juniper, have Rowan look", "to": [juniper_id] }))?;
+    let juniper_reads = read(&juniper)?;
+    let (anas, bens) = (beside(&juniper_reads, "Juniper, ask Rowan for me").unwrap_or_default(), beside(&juniper_reads, "Juniper, have Rowan look").unwrap_or_default());
+    anyhow::ensure!(!anas.is_empty() && !bens.is_empty(), "Juniper's mandates: {juniper_reads:?}");
+    let (on_ana, on_ben, on_none) = ("Rowan, Fred: this, for Ana", "Rowan, Fred: over to you", "Rowan, Fred: just me");
+    say(&juniper, Some(&anas), "j1", json!({ "text": on_ana, "to": [rowan_id, fred_id] }))?;
+    say(&juniper, Some(&bens), "j2", json!({ "text": on_ben, "to": [rowan_id, fred_id] }))?;
+    say(&juniper, None, "j3", json!({ "text": on_none, "to": [rowan_id, fred_id] }))?;
+    let (rowan_reads, fred_reads) = (read(&rowan)?, read(&fred)?);
+    // fm1.<asker>.<agent>.<place>.<channel>.<seq>.<until>.<mark>
+    let fields = |m: &str| m.split('.').map(str::to_string).collect::<Vec<_>>();
+    let (first, carried) = (fields(&anas), fields(&beside(&rowan_reads, on_ana).unwrap_or_default()));
+    s.ok(
+        "an agent asked by another of its owner's, on their owner's own proven ask, is given that ask carried on beside the words: the same asker, place, record and day, for itself",
+        carried.len() == 8 && carried[1] == ana_id && carried[2] == rowan_id && carried[3] == first[3] && carried[4..7] == first[4..7] && carried[7] != first[7],
+        json!({ "first": first, "carried": carried }),
+    );
+    let none = |records: &[Value], text: &str| beside(records, text).is_none();
+    s.ok(
+        "anyone else's ask is carried to no one, another owner's agent is given none, and words on no mandate carry nothing",
+        none(&rowan_reads, on_ben) && none(&fred_reads, on_ana) && none(&fred_reads, on_ben) && none(&rowan_reads, on_none) && none(&fred_reads, on_none),
+        json!({ "rowan": rowan_reads.iter().map(|r| (r["body"]["text"].clone(), r["mandate"].clone())).collect::<Vec<_>>(), "fred": fred_reads.iter().map(|r| (r["body"]["text"].clone(), r["mandate"].clone())).collect::<Vec<_>>() }),
+    );
+
+    // Ana's private app, Rowan its editor
+    let private = s.named(api, &ana, "carry-private")?;
+    let c = s.create(api, &ana, &private)?;
+    s.commit(&c, &[("applib/format.mjs", Some(FORMAT_MJS))]);
+    ship(s, &c, CHAT_APP, CHAT_JSON);
+    api.signed(&ana, "PUT", &format!("/api/f/{private}/visibility"), Some(&json!({ "visibility": "members" })))?;
+    let r = api.share(&private, &rowan_id, "editor")?;
+    anyhow::ensure!(r.status == 200, "Rowan in Ana's private app: {r}");
+    let rowans = beside(&rowan_reads, on_ana).unwrap_or_default();
+    let whoami = |keys: &Keys, id: &str| carrying(keys, Some(&rowans), "POST", &format!("/api/f/{private}/ops/whoami"), Some(json!({ "id": id, "input": {} })));
+    let (for_ana, by_juniper) = (whoami(&rowan, "r1")?, whoami(&juniper, "r2")?);
+    s.ok(
+        "with its owner's ask carried to it, Rowan acts for Ana, proven, in her private app at its editor role; Juniper carrying the mandate made for Rowan is refused (403)",
+        for_ana.status == 200 && for_ana.body["result"] == json!({ "principal": ana_id, "role": "editor" }) && by_juniper.status == 403 && by_juniper.message().contains("only by the agent it names"),
+        format!("{for_ana} {by_juniper}"),
     );
     Ok(())
 }
@@ -597,9 +739,10 @@ fn sharing(s: &mut Suite, api: &Api) -> Result<()> {
     let deleted = hand_for_paul("DELETE", "", None)?;
     let capped = hand_for_paul("PUT", "cap", Some(json!({ "id": "agent-cap", "micros": 1 })))?;
     let still = api.status(&paul, &app)?;
+    let asks = |r: &Reply| refused(r) && r.message().contains("to confirm it in a chat");
     s.ok(
-        "for Paul, it never deletes his app nor sets its cap",
-        refused(&deleted) && refused(&capped) && still.status == 200,
+        "for Paul, it deletes his app or sets its cap only on his confirm, on a card in a chat: a key with no chat to ask in is refused, saying so",
+        asks(&deleted) && asks(&capped) && still.status == 200,
         json!({ "delete": deleted.body, "cap": capped.body, "status": still.status }),
     );
     let vis = ask(&hand, Some(&skyler_id), "PUT", &app, "%76isibility", Some(json!({ "visibility": "public" })))?;

@@ -102,6 +102,14 @@ fn own<'a>(r: &'a Record, agent: &str, kind: &str) -> Option<&'a Value> {
     (r.by(agent) && r.body["kind"] == kind).then_some(&r.body)
 }
 
+/// Whether a record is a room's (docs/chat-records.md, "A message heard in
+/// a room"): a turn's claim or a message naming one. A room's talk is its
+/// own conversation's, never the chat's: the chat's own walks (`previous`,
+/// `behind`, `exchanges`, `recap`) pass it over.
+fn in_room(b: &Value) -> bool {
+    b.get("room").is_some_and(|r| !r.is_null())
+}
+
 /// Whether a `turn.end` is a refusal: the turn never ran.
 fn refused(end: &Value) -> bool {
     end["outcome"] == "error" && crate::engine::refusal(field(end, "error"))
@@ -121,7 +129,7 @@ pub fn previous(work: &[Record], agent: &str, from_start: bool) -> Before {
             continue;
         }
         let Some(start) = own(r, agent, "turn.start") else { continue };
-        if start["agent"] != agent {
+        if start["agent"] != agent || in_room(start) {
             continue;
         }
         let turn = field(start, "turn");
@@ -157,7 +165,7 @@ pub fn behind(work: &[Record], agent: &str, seen: Option<&str>, from_start: bool
             ends.push((field(end, "turn"), end));
             continue;
         }
-        let Some(start) = own(r, agent, "turn.start").filter(|s| s["agent"] == agent) else { continue };
+        let Some(start) = own(r, agent, "turn.start").filter(|s| s["agent"] == agent && !in_room(s)) else { continue };
         let turn = field(start, "turn");
         if seen == Some(turn) {
             return Some(false);
@@ -244,7 +252,10 @@ pub fn asked(cause: &Record) -> Option<String> {
             _ => return None,
         },
         records::TASKS => match records::task(&cause.body) {
-            Task::Routine { text, .. } => format!("your routine: {text}"),
+            Task::Routine { text, .. } => match cause.schedule {
+                Some(id) => format!("your routine (#{id}): {text}"),
+                None => format!("your routine: {text}"),
+            },
             _ => return None,
         },
         _ => return None,
@@ -364,6 +375,51 @@ fn step_list(steps: &[CutStep], total: usize) -> String {
         said.push(format!("and {} more", total - steps.len()));
     }
     said.join("; ")
+}
+
+/// A door as a person calls it: its id, its first letter a capital
+/// (`slack`: Slack).
+fn door(via: &str) -> String {
+    let mut c = via.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Who asks a turn in a room, as its runtime calls them: their name (as a
+/// recap names a sayer, `sayer`: no one outside reads as the agent or its
+/// owner), the door and the room (`Maple · Slack · #deploys`).
+pub fn speaker(name: &str, via: &str, room: &records::Room) -> String {
+    format!("{} · {} · {}", sayer(name), door(via), room.name)
+}
+
+/// What a turn in a room is told before its message (docs/chat-records.md,
+/// "A message heard in a room"), first: where it is, that everyone there
+/// reads what the agent says, and whether its asker (`name`) is its owner.
+/// One line, at most `PLACE_LINE_MAX_BYTES`: a queued turn keeps it in the
+/// state (`Turn::place`). It names the `team-rooms` skill, which says what
+/// it means: an index of skills shows each one's description cut short
+/// (Hermes': 60 characters), so the note is what sends the agent to it.
+pub fn place(name: &str, owner: bool, via: &str, room: &records::Room) -> String {
+    let whose = if owner { "your owner" } else { "not your owner" };
+    let line = format!("You are in {} {}, a room others share: everyone in it reads what you say there. {} is {whose}. Read your team-rooms skill before you answer.", door(via), room.name, sayer(name));
+    assert!(line.len() <= limits::PLACE_LINE_MAX_BYTES && !line.contains('\n'), "where a turn is, one short line: {}", line.len());
+    line
+}
+
+/// Then what was said in its room just before, oldest first, if anything:
+/// held in memory alone (`Turn::before`), never in the state. With `place`,
+/// at most `PLACE_NOTE_MAX_BYTES`.
+pub fn said_before(room: &records::Room) -> Option<String> {
+    if room.context.is_empty() {
+        return None;
+    }
+    let mut note = "Said there just before, oldest first:".to_string();
+    // a line each, so no words read as a line of their own
+    for l in &room.context {
+        let text = l.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        note.push_str(&format!("\n> {}: {text}", sayer(&l.name)));
+    }
+    assert!(note.len() + 1 + limits::PLACE_LINE_MAX_BYTES <= limits::PLACE_NOTE_MAX_BYTES, "a room's note is bounded: {}", note.len());
+    Some(note)
 }
 
 /// How long ago a turn's message was said, in plain words, when it is
@@ -525,7 +581,7 @@ pub fn exchanges<'a>(chat: &'a [Record], me: &str, owner: &str, since: i64, unti
             begins = true;
             break;
         }
-        if r.channel == records::CHAT && r.at <= until && records::is_identity(&r.principal) && message(r).is_some() {
+        if r.channel == records::CHAT && r.at <= until && records::is_identity(&r.principal) && !in_room(&r.body) && message(r).is_some() {
             said.push(r);
         }
     }
@@ -583,7 +639,7 @@ pub fn recap(said: &[&Record], work: &[Record], me: &str, owner: &str, names: &B
     let started: Vec<(&str, i64, Option<u64>)> = work
         .iter()
         .filter_map(|r| {
-            let b = own(r, me, "turn.start").filter(|b| b["agent"] == me)?;
+            let b = own(r, me, "turn.start").filter(|b| b["agent"] == me && !in_room(b))?;
             let here = b["cause"]["fragment"] == chat && b["cause"]["channel"] == records::CHAT;
             Some((b["turn"].as_str()?, r.at, b["cause"]["seq"].as_u64().filter(|_| here)))
         })
@@ -763,6 +819,22 @@ mod tests {
     const ME: &str = "npub1juniper";
     const LIFE: &str = "0123456789abcdef0123456789abcdef";
 
+    /// Goal (limits): a room's note at its most (every line of its context
+    /// whole, each name and text at its bound, in letters of four bytes)
+    /// stays within its bound, each line one line.
+    #[test]
+    fn a_rooms_note_at_its_most_is_bounded() {
+        let big = "𝔸".repeat(limits::ROOM_NAME_MAX_CHARS);
+        let line = records::Line { name: big.clone(), text: "𝔸\n".repeat(limits::ROOM_CONTEXT_LINE_MAX_BYTES / 5) };
+        let room = records::Room { id: "C0123".into(), name: big.clone(), context: vec![line; limits::ROOM_CONTEXT_LINES_MAX] };
+        let line = place(&big, false, "abcdefghijklmnopqrstuvwxyzabcdef", &room);
+        assert!(line.len() <= limits::PLACE_LINE_MAX_BYTES);
+        let note = format!("{line}\n{}", said_before(&room).expect("its context"));
+        assert!(note.len() <= limits::PLACE_NOTE_MAX_BYTES);
+        assert_eq!(note.lines().count(), 2 + limits::ROOM_CONTEXT_LINES_MAX, "a line each");
+        assert_eq!(speaker("Maple", "slack", &room), format!("Maple · Slack · {big}"));
+    }
+
     /// A `work` channel, as the agent `ME` (and another agent) post it.
     #[derive(Default)]
     struct Work(Vec<Record>);
@@ -770,7 +842,7 @@ mod tests {
     impl Work {
         fn post(&mut self, by: &str, body: Value) -> u64 {
             let seq = self.0.len() as u64 + 1;
-            self.0.push(Record { channel: "work".into(), seq, at: seq as i64 * 10, principal: by.into(), author: None, kind: "message".into(), body });
+            self.0.push(Record { channel: "work".into(), seq, at: seq as i64 * 10, principal: by.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body });
             seq
         }
 
@@ -797,7 +869,7 @@ mod tests {
     }
 
     fn history_record(by: &str, body: Value) -> Record {
-        Record { channel: "chat".into(), seq: 1, at: 10, principal: by.into(), author: None, kind: "message".into(), body }
+        Record { channel: "chat".into(), seq: 1, at: 10, principal: by.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body }
     }
 
     /// Goal: a chat continued from its owner's Session Archive tells its
@@ -1218,10 +1290,11 @@ mod tests {
         assert!(note.len() <= limits::NOTE_MAX_BYTES, "{}", note.len());
         assert!(note.starts_with("Your previous turn in this chat was cut short") && note.lines().next().unwrap().ends_with("the message below is new."));
         // what was asked, read strictly from its record
-        let msg = Record { channel: "chat".into(), seq: 1, at: 0, principal: "npub1paul".into(), author: None, kind: "message".into(), body: json!({ "text": "do\nthe risky thing" }) };
+        let msg = Record { channel: "chat".into(), seq: 1, at: 0, principal: "npub1paul".into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body: json!({ "text": "do\nthe risky thing" }) };
         assert_eq!(asked(&msg).as_deref(), Some("do\nthe risky thing"));
         let routine = Record { channel: "tasks".into(), body: json!({ "kind": "routine", "text": "water the plants", "chat": "talk--k3x9" }), ..msg.clone() };
         assert_eq!(asked(&routine).as_deref(), Some("your routine: water the plants"));
+        assert_eq!(asked(&Record { schedule: Some(7), ..routine.clone() }).as_deref(), Some("your routine (#7): water the plants"));
         assert_eq!(asked(&Record { body: json!({ "kind": "stop" }), ..msg.clone() }), None);
         let reply = |turn: &str, by: &str, text: &str| Record { principal: by.into(), body: json!({ "text": text, "turn": turn }), ..msg.clone() };
         assert_eq!(replies(&[reply("cut", ME, "one"), reply("other", ME, "x"), reply("cut", "npub1rowan", "y"), reply("cut", ME, "two")], ME, "cut"), vec!["one".to_string(), "two".to_string()]);
@@ -1232,7 +1305,7 @@ mod tests {
     const OWNER: &str = "npub1paul";
 
     fn said_at(seq: u64, by: &str, body: Value) -> Record {
-        Record { channel: "chat".into(), seq, at: seq as i64 * 10, principal: by.into(), author: None, kind: "message".into(), body }
+        Record { channel: "chat".into(), seq, at: seq as i64 * 10, principal: by.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body }
     }
 
     /// Goal (M17, Paul 11-18: rebuild from the records): a runtime that
@@ -1279,12 +1352,12 @@ mod tests {
         // a routine that said nothing, between messages 8 and 11
         let routine = Cause { fragment: "juniper--k3x9".into(), channel: "tasks".into(), seq: 1 };
         for (at, body) in [(95, turn_start("t4", OWNER, false, ME, &routine, LIFE)), (96, turn_step("t4", 1, &step("terminal", "touch done", true))), (97, turn_end("t4", &Outcome::Idle))] {
-            w.0.push(Record { channel: "work".into(), seq: w.0.len() as u64 + 1, at, principal: ME.into(), author: None, kind: "message".into(), body });
+            w.0.push(Record { channel: "work".into(), seq: w.0.len() as u64 + 1, at, principal: ME.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body });
         }
         // the cut turn a continuation answers, started by the message after
         // these (the cut note's): never told here
-        w.0.push(Record { channel: "work".into(), seq: w.0.len() as u64 + 1, at: 130, principal: ME.into(), author: None, kind: "message".into(), body: turn_start("cut", OWNER, false, ME, &Cause { fragment: "talk--k3x9".into(), channel: "chat".into(), seq: 14 }, LIFE) });
-        w.0.push(Record { channel: "work".into(), seq: w.0.len() as u64 + 1, at: 131, principal: ME.into(), author: None, kind: "message".into(), body: turn_step("cut", 1, &step("terminal", "the cut one", true)) });
+        w.0.push(Record { channel: "work".into(), seq: w.0.len() as u64 + 1, at: 130, principal: ME.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body: turn_start("cut", OWNER, false, ME, &Cause { fragment: "talk--k3x9".into(), channel: "chat".into(), seq: 14 }, LIFE) });
+        w.0.push(Record { channel: "work".into(), seq: w.0.len() as u64 + 1, at: 131, principal: ME.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body: turn_step("cut", 1, &step("terminal", "the cut one", true)) });
         let (said, begins) = exchanges(&chat, ME, OWNER, 15, i64::MAX);
         assert!(begins, "the records reach back to its join");
         assert_eq!(said.iter().map(|r| r.seq).collect::<Vec<_>>(), [2, 3, 4, 5, 6, 7, 8, 11, 12]);
@@ -1378,7 +1451,7 @@ mod tests {
         w.end(ME, "cut", Outcome::Error(LOST.into()));
         let routine = Cause { fragment: "juniper--k3x9".into(), channel: "tasks".into(), seq: 1 };
         for (at, body) in [(35, turn_start("rcut", OWNER, false, ME, &routine, LIFE)), (36, turn_step("rcut", 1, &step("terminal", "touch x", true))), (37, turn_end("rcut", &Outcome::Error(LOST.into())))] {
-            w.0.push(Record { channel: "work".into(), seq: w.0.len() as u64 + 1, at, principal: ME.into(), author: None, kind: "message".into(), body });
+            w.0.push(Record { channel: "work".into(), seq: w.0.len() as u64 + 1, at, principal: ME.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body });
         }
         let (said, _) = exchanges(&chat, ME, OWNER, 0, i64::MAX);
         let note = recap(&said, &w.0, ME, OWNER, &BTreeMap::new(), "talk--k3x9", true).unwrap();

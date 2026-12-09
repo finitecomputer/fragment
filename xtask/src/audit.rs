@@ -38,7 +38,7 @@ pub const CARGO_DENY_VERSION: &str = "0.20.2";
 
 /// Each Rust workspace with a Cargo.lock of its own, by its directory; each
 /// has its deny.toml there. A test holds this to the locks git tracks.
-pub const RUST_WORKSPACES: [&str; 4] = [".", "cell", "images", "bench/search"];
+pub const RUST_WORKSPACES: [&str; 5] = [".", "cell", "images", "bench/search", "bench/memory"];
 
 /// Each directory with a package-lock.json. A test holds this to the locks
 /// git tracks.
@@ -74,12 +74,6 @@ pub const NPM_IGNORED: &[Ignored] = &[
         id: "GHSA-mrhx-c7xc-m3w5",
         reason: "zod 4.5.4 under @cloudflare/sandbox 1.0.0, in the cell's bundle: an oversized collection can exhaust one isolate's memory, no disclosure; \
                  sandbox 1.0.3 fixes it and needs the computers' e2e (FIN-639)",
-    },
-    Ignored {
-        lock: "templates/slides",
-        id: "GHSA-g3hv-75wg-m249",
-        reason: "minimatch 10 under shadcn's ts-morph, in the slides template's build: only a hostile glob pattern costs time, and the build's are its own; \
-                 no release of @open-slide/core takes a fixed one yet",
     },
 ];
 

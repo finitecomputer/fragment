@@ -25,14 +25,17 @@
 //!   nothing.
 
 use fragment_core::grants::Grants;
+use fragment_core::mandate::{self, Proof};
+
+use crate::fragment::calls::LendOf;
 use fragment_core::{connectors::Action, door, npub};
-use fragment_proto::{valid_channel_name, valid_fragment_name, ErrorCode, IdentityKind, Role};
+use fragment_proto::{limits, valid_channel_name, valid_fragment_name, ErrorCode, IdentityKind, Lend, Role};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::*;
 
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::{AgentIdentity, AgentJoined, DoorActor, DoorCheck, JoinedAnswer, Named, Reach, Routine};
+use crate::fragment::calls::{AgentIdentity, AgentJoined, DoorActor, DoorCheck, JoinedAnswer, Named, PlaceTurn, Reach, Routine, TurnsIn};
 use crate::fragment::{FragmentCell, MetaKey};
 use crate::js;
 use crate::registry::calls::{self, By};
@@ -77,6 +80,41 @@ struct Sign {
     method: String,
     url: String,
     payload: Option<String>,
+    /// The fragment it goes to, when it goes to one (its `/api/f/…` or
+    /// `/f/…`): where an agent asked by no one proven still works.
+    fragment: Option<String>,
+}
+
+/// The `life` of a turn its place told (`turns_in`): the rows the egress
+/// reads. A row a bridge told before place-opened turns is no one's word,
+/// and is never read.
+pub(crate) const PLACE_OPENED: &str = "";
+
+/// An open turn as its row holds it (`turns`, Fragment step 15).
+#[derive(Deserialize)]
+struct TurnRow {
+    place: String,
+    asker: String,
+    mandate: Option<String>,
+}
+
+/// A turn's row read as `mandate::proof` reads one: its mandate only while
+/// that holds (a day from its words), the turn itself while its row does.
+fn turn_of(r: &TurnRow, now: i64) -> mandate::Turn<'_> {
+    let mandate = r.mandate.as_deref().and_then(|text| Some(mandate::Held { text, until: mandate::until_of(text)?, place: mandate::place_of(text)? })).filter(|m| m.until >= now);
+    mandate::Turn { place: &r.place, asker: &r.asker, mandate }
+}
+
+/// `url` without its `for`.
+fn without_for(url: &url::Url) -> String {
+    let mut out = url.clone();
+    let kept: Vec<(String, String)> = url.query_pairs().filter(|(k, _)| k != "for").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    if kept.is_empty() {
+        out.set_query(None);
+    } else {
+        out.query_pairs_mut().clear().extend_pairs(kept);
+    }
+    out.to_string()
 }
 
 #[derive(Deserialize)]
@@ -131,7 +169,7 @@ impl FragmentCell {
     /// with `provider` and `account`: their computer's routes, which a
     /// signed person alone reaches). Read field by field, as this file's
     /// other bodies are (the cell's Wasm budget).
-    pub(crate) fn grants(&self, body: &[u8]) -> CellResult<Grants> {
+    pub(crate) async fn grants(&self, body: &[u8]) -> CellResult<Grants> {
         use fragment_core::grants::{answered, Change, Row};
         self.must(MetaKey::CreatedAt).map_err(|_| CellError::new(ErrorCode::NotFound, "no such fragment"))?;
         let body: Value = crate::json_body(body)?;
@@ -153,7 +191,14 @@ impl FragmentCell {
             (None, None) => None,
             (Some(Value::Null), _) => Some(Change::Connections(None)),
             (Some(Value::Array(list)), _) => Some(Change::Connections(Some(list.iter().map(|p| p.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().ok_or_else(invalid)?))),
-            (None, Some(provider)) => Some(Change::Account { provider: provider.to_string(), account: body["account"].as_str().map(str::to_string) }),
+            (None, Some(provider)) => {
+                let accounts = match body.get("accounts") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(list)) => Some(list.iter().map(|a| a.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().ok_or_else(invalid)?),
+                    Some(_) => return Err(invalid()),
+                };
+                Some(Change::Account { provider: provider.to_string(), account: body["account"].as_str().map(str::to_string), accounts })
+            }
             _ => return Err(invalid()),
         };
         let changed = change.is_some();
@@ -171,7 +216,153 @@ impl FragmentCell {
             let by = if changed { "changed by its owner" } else { "taken from its computer's row" };
             self.event("agent.grants", &format!("what it may use of its owner's, {by}"), json!({ "grants": grants, "moved": !changed }));
         }
-        Ok(grants)
+        // narrowed, at this use, by someone else's open ask (FIN-720)
+        Ok(Grants { lend: self.lent_now().await?, ..grants })
+    }
+
+    /// Its open turns' rows, as its places told them (`turns_in`), not yet
+    /// past `limits::TURN_HELD_MS`.
+    fn turn_rows(&self, now: i64) -> CellResult<Vec<TurnRow>> {
+        self.typed(
+            "SELECT place, asker, mandate FROM turns WHERE life = ? AND at >= ? AND until > ? ORDER BY turn LIMIT ?",
+            vec![PLACE_OPENED.into(), SqlStorageValue::Integer(now - limits::TURN_HELD_MS), SqlStorageValue::Integer(now), SqlStorageValue::Integer(limits::TURNS_HELD_MAX)],
+        )
+    }
+
+    /// The places of the turns it holds now (`turn_rows`), each once: what
+    /// the `turns` test lever reads (ops.rs `test_fragment`).
+    pub(crate) fn turn_places_held(&self) -> CellResult<Vec<String>> {
+        let mut places: Vec<String> = self.turn_rows(js::now_ms())?.into_iter().map(|r| r.place).collect();
+        places.sort_unstable();
+        places.dedup();
+        Ok(places)
+    }
+
+    /// The turns a place holds open for this agent (`TurnsIn`): the one
+    /// word on them, its place's own (FIN-720), replacing what it said
+    /// before; an older version than the one held changes nothing. Its
+    /// rows and every other place's past `TURNS_HELD_MAX`, it holds as one
+    /// ask no one proves: the agent acts as itself there alone
+    /// (`Proof::Itself`), narrower than any, never refused.
+    pub(crate) fn turns_in(&self, t: TurnsIn) -> CellResult<()> {
+        if self.meta(MetaKey::AgentIdentity)?.as_deref() != Some(t.agent.as_str()) {
+            return Err(CellError::new(ErrorCode::NotFound, "no such agent here: this fragment was made again since"));
+        }
+        if self.cfg.test_hooks && self.meta(MetaKey::TestRefuseTurns)?.is_some() {
+            return Err(CellError::new(ErrorCode::HostFailed, "refused by a test hook (`refuse-turns`)"));
+        }
+        let well_formed = |p: &PlaceTurn| fragment_proto::valid_op_id(&p.turn) && npub::is_identity(&p.asker) && p.mandate.as_ref().is_none_or(|m| m.len() <= limits::MANDATE_MAX_BYTES);
+        if !valid_fragment_name(&t.place) || t.version <= 0 || !t.turns.iter().all(well_formed) {
+            return Err(CellError::invalid("a place's turns are its name, their version, and each its id, asker and mandate"));
+        }
+        let held = self.rows("SELECT version FROM turn_places WHERE place = ?", vec![t.place.as_str().into()])?.first().and_then(|r| r["version"].as_i64());
+        if held.is_some_and(|v| v >= t.version) {
+            return Ok(());
+        }
+        let now = js::now_ms();
+        self.exec(
+            "DELETE FROM turns WHERE at < ? OR until <= ? OR life != ?",
+            vec![SqlStorageValue::Integer(now - limits::TURN_HELD_MS), SqlStorageValue::Integer(now), PLACE_OPENED.into()],
+        )?;
+        self.exec("DELETE FROM turns WHERE place = ?", vec![t.place.as_str().into()])?;
+        let others = self.count_of("SELECT COUNT(*) AS n FROM turns", vec![])?;
+        let mut turns = t.turns;
+        if others + turns.len() as u64 > limits::TURNS_HELD_MAX as u64 {
+            let until = turns.iter().map(|p| p.until).max().unwrap_or(now);
+            turns = vec![PlaceTurn { turn: turns[0].turn.clone(), asker: String::new(), mandate: None, until }];
+            self.event("turns.crowded", &format!("{} holds more open asks than it may: it acts as itself in {} until they end", npub::display(&t.agent), t.place), json!({ "place": t.place, "others": others }));
+        }
+        for p in turns {
+            self.exec(
+                "INSERT INTO turns (turn, place, asker, mandate, until, life, at) VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (turn) DO UPDATE SET place = excluded.place, asker = excluded.asker, mandate = excluded.mandate, until = excluded.until, life = excluded.life, at = excluded.at",
+                vec![p.turn.as_str().into(), t.place.as_str().into(), p.asker.as_str().into(), p.mandate.map_or(SqlStorageValue::Null, Into::into), SqlStorageValue::Integer(p.until), PLACE_OPENED.into(), SqlStorageValue::Integer(now)],
+            )?;
+        }
+        self.exec(
+            "INSERT INTO turn_places (place, version) VALUES (?, ?) ON CONFLICT (place) DO UPDATE SET version = excluded.version",
+            vec![t.place.as_str().into(), SqlStorageValue::Integer(t.version)],
+        )
+    }
+
+    /// The request its computer's egress signs for this agent (FIN-720,
+    /// FIN-615): its computer says what a call is for (`for=<its owner>`,
+    /// its owner's work; none, its own), and the turns its places opened
+    /// say whose it may be (`mandate::signs`, the one rule): someone
+    /// else's open turn holds it to them; with none, its owner's work goes
+    /// for its owner (their mandate on their own turn), and its own as
+    /// itself. Answers its URL and the mandate it carries.
+    fn asked(&self, method: &str, at: &str, fragment: Option<&str>) -> CellResult<(String, Option<String>)> {
+        let url = url::Url::parse(at).map_err(|e| CellError::invalid(format!("url: {e}")))?;
+        // a fragment's site is signed at its own origin (its app's `/api/…`
+        // too): its path as the guest asked for it, `/f/<fragment>/…`, is
+        // what the rules read
+        let site = fragment.filter(|_| !url.host_str().is_some_and(|h| self.cfg.is_platform_host(h)));
+        let path = site.map_or_else(|| url.path().to_string(), |f| format!("/f/{f}{}", url.path()));
+        let owner = npub::display(&self.must(MetaKey::Owner)?);
+        let named: Vec<String> = url.query_pairs().filter(|(k, _)| k == "for").map(|(_, v)| npub::display(&v)).collect();
+        if named.iter().any(|n| *n != owner) {
+            // as the router refuses it (`permit::may_act_for`)
+            return Err(CellError::new(ErrorCode::Forbidden, fragment_core::permit::ForRefusal::NotItsOwner.message()));
+        }
+        let for_owner = !named.is_empty();
+        // what it sent, but the `for` it named, which the rule writes
+        let bare = if for_owner { without_for(&url) } else { at.to_string() };
+        let presence = mandate::presence(method, &path, &self.name()?);
+        if presence && !for_owner {
+            return Ok((bare, None));
+        }
+        let now = js::now_ms();
+        let rows = self.turn_rows(now)?;
+        let turns: Vec<mandate::Turn> = rows.iter().map(|r| turn_of(r, now)).collect();
+        let proof = mandate::proof(&owner, &turns);
+        let invites = site.is_none() && fragment.is_none() && (path == "/api/invites" || path.starts_with("/api/invites/"));
+        // what only its owner does by its route: sharing (the router's own
+        // list, `permit::reserved`), and answering their invites
+        let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let shares = site.is_none() && matches!(parts.as_slice(), ["api", "f", _, rest @ ..] if fragment_core::permit::reserved(method, rest).is_some());
+        let call = mandate::Call { for_owner, presence, fragment, site: site.is_some(), honors_for: mandate::honors_for(method, &path), invites, reserved: invites || shares };
+        match mandate::signs(&proof, call) {
+            mandate::Signs::Itself => Ok((bare, None)),
+            mandate::Signs::ForOwner => {
+                let mut out = url::Url::parse(&bare).map_err(|e| CellError::host(format!("url: {e}")))?;
+                out.query_pairs_mut().append_pair("for", &owner);
+                Ok((out.to_string(), None))
+            }
+            mandate::Signs::Mandate(m) => Ok((bare, Some(m.text.to_string()))),
+            mandate::Signs::Refused(why) => Err(CellError::new(ErrorCode::Forbidden, why)),
+        }
+    }
+
+    /// What of its owner's its open turns lend it now: `None` while only
+    /// its owner's own ask is open (or none is), everything of theirs; one
+    /// other person's, the narrowest of what each place their turns are in
+    /// lends it now, read there (`LendOf`: a lend is kept on its member row
+    /// alone, so a switch turned off holds from the next use); no one
+    /// proven's, nothing. A place that does not answer lends nothing.
+    async fn lent_now(&self) -> CellResult<Option<Lend>> {
+        let now = js::now_ms();
+        let rows = self.turn_rows(now)?;
+        let turns: Vec<mandate::Turn> = rows.iter().map(|r| turn_of(r, now)).collect();
+        let owner = npub::display(&self.must(MetaKey::Owner)?);
+        let at = match mandate::proof(&owner, &turns) {
+            Proof::Bare | Proof::Owner(_) => return Ok(None),
+            Proof::Itself(_) => return Ok(Some(Lend::NONE)),
+            Proof::Asker { at, .. } => at,
+        };
+        let agent = self.must(MetaKey::AgentIdentity)?;
+        let asker = turns.iter().map(|t| t.asker).find(|a| npub::display(a) != owner).expect("someone else's ask is open").to_string();
+        // the request each place's turn is: its newest mandate's record there,
+        // to which what its owner allowed once is lent
+        let request = |place: &str| turns.iter().filter_map(|t| t.mandate).filter(|m| m.place == place).filter_map(|m| mandate::record_of(m.text)).max_by_key(|r| r.1).map(|(c, s)| (c.to_string(), s));
+        // bounded: the places of its open turns, at most `TURNS_HELD_MAX`
+        let calls: Vec<(&str, LendOf)> = at.iter().map(|(name, place)| (*name, LendOf { agent: agent.clone(), place: place.to_string(), asker: asker.clone(), request: request(place) })).collect();
+        let asked = calls.iter().map(|(name, call)| crate::fragment::call(&self.env, name, call));
+        let lent = futures_util::future::join_all(asked).await.into_iter().fold(Lend::OWNER, |lent, here| {
+            let here = here.unwrap_or(Lend::NONE);
+            Lend { spend: lent.spend && here.spend, accounts: lent.accounts && here.accounts }
+        });
+        Ok(Some(lent))
     }
 
     /// `computer/…`: the internal calls a computer's routes and egress make.
@@ -230,8 +421,9 @@ impl FragmentCell {
             "sign" => {
                 let b: Sign = crate::json_body(body)?;
                 self.assigned_to(&b.computer)?;
-                let header = self.own_keys().await?.header_for_payload(&b.method, &b.url, b.payload.as_deref(), crate::js::now_ms() / 1000);
-                Ok(json!({ "header": header }))
+                let (url, mandate) = self.asked(&b.method, &b.url, b.fragment.as_deref())?;
+                let header = self.own_keys().await?.header_for_payload(&b.method, &url, b.payload.as_deref(), crate::js::now_ms() / 1000);
+                Ok(json!({ "header": header, "url": url, "mandate": mandate }))
             }
             // an agent's door (fragment_core::door): its owner's ticket, and
             // the guest's redeeming of a link's (a relayed record's check is
@@ -258,23 +450,29 @@ impl FragmentCell {
                 if act.opens() {
                     self.reach_while_private()?;
                 }
-                let nonce = hex::encode(js::random_bytes::<16>());
-                let ticket = door::Ticket { door: text("door").into(), act, agent: self.name()?, computer: text("computer").into(), nonce, exp: js::now_ms() + door::TICKET_MS, sig: String::new() };
-                assert!(ticket.well_formed(), "a ticket the platform makes is well formed");
-                match act {
-                    door::Act::Link | door::Act::Adopt => self.set_meta(MetaKey::DoorTicket, &format!("{} {} {}", ticket.door, ticket.nonce, ticket.exp))?,
-                    // closed the moment its owner asks: its door signs nothing more
-                    door::Act::Unlink => {
-                        self.del_meta(MetaKey::DoorTicket)?;
-                        if self.meta(MetaKey::Door)?.is_some() {
-                            self.del_meta(MetaKey::Door)?;
-                            self.event("door.closed", "its door closed by its owner", json!({ "door": ticket.door }));
-                            self.sharing_changed()?;
-                        }
-                    }
+                self.door_ticket(text("door"), act, text("computer")).await
+            }
+            // the operators' move of its computer's SimpleX link into its
+            // connector's door (docs/bridge.md, "SimpleX"), its Computer
+            // object's alone to ask: a handover's ticket while its computer's
+            // link holds its door open, the way back's (it opens again, as a
+            // link's does), and its door closed once its connector's door
+            // holds the link
+            "simplex-move" => {
+                let body: Value = crate::json_body(body)?;
+                let text = |k: &str| body[k].as_str().unwrap_or("");
+                self.assigned_to(text("computer"))?;
+                let act = match text("act") {
+                    "handover" => door::Act::Handover,
+                    "back" => door::Act::Back,
+                    "closed" => return Ok(json!({ "closed": self.close_door(door::SIMPLEX, "its SimpleX link moved into its own chat's door")? })),
+                    _ => return Err(CellError::invalid("act: handover, back or closed")),
+                };
+                self.door_allowed(door::SIMPLEX, if act.opens() { Action::Link } else { Action::Unlink })?;
+                if act.opens() {
+                    self.reach_while_private()?;
                 }
-                let sig = self.own_keys().await?.sign_digest(&ticket.digest());
-                Ok(json!({ "door": ticket.door, "act": act.as_str(), "agent": ticket.agent, "computer": ticket.computer, "nonce": ticket.nonce, "exp": ticket.exp, "sig": sig }))
+                self.door_ticket(door::SIMPLEX, act, text("computer")).await
             }
             "door-key" => {
                 let body: Value = crate::json_body(body)?;
@@ -305,10 +503,11 @@ impl FragmentCell {
                 if !valid_channel_name(&b.channel) {
                     return Err(CellError::invalid("a channel name must match ^[a-z][a-z0-9_-]{0,63}$"));
                 }
-                let Some(role) = self.member_role(&b.identity)? else {
+                if self.member_role(&b.identity)?.is_none() {
                     return Err(CellError::new(ErrorCode::Forbidden, "only a member subscribes to a channel"));
-                };
-                if role < self.channel_read_role(&b.channel)? {
+                }
+                self.channel_read_role(&b.channel)?;
+                if !self.may_read(&b.identity, &b.channel, crate::subscriptions::Hold::Registry).await? {
                     return Err(CellError::new(ErrorCode::Forbidden, format!("that agent's role may not read {}", b.channel)));
                 }
                 let id = self.add_subscription(&b.identity, &b.channel, &wake_url(&b.computer))?;
@@ -318,7 +517,7 @@ impl FragmentCell {
         }
     }
 
-    fn created(&self) -> CellResult<()> {
+    pub(crate) fn created(&self) -> CellResult<()> {
         self.must(MetaKey::CreatedAt).map(drop).map_err(|_| CellError::new(ErrorCode::NotFound, "no such fragment"))
     }
 
@@ -360,23 +559,51 @@ impl FragmentCell {
         Ok(self.meta(MetaKey::Face)?.and_then(|f| crate::json_text(&f).ok()).unwrap_or_default())
     }
 
+    /// Its life (fragment/calls.rs `LifeOf`): none once ended, or never made.
+    /// A read that fails is an error, never none: its askers forget what
+    /// the name held on none (the registry's binding, the vault's).
+    pub(crate) fn life_of(&self) -> CellResult<Option<String>> {
+        if self.meta(MetaKey::CreatedAt)?.is_none() {
+            return Ok(None);
+        }
+        self.life_key().map(Some)
+    }
+
+    /// Its life's key, what a grant to it is bound to (FIN-678): the
+    /// identity its agent acts as (made from its npub, `assign`), else its
+    /// npub. Its `life` (`created_at`) orders its own writes; this names it
+    /// to the objects outside it.
+    pub(crate) fn life_key(&self) -> CellResult<String> {
+        match self.meta(MetaKey::AgentIdentity)? {
+            Some(identity) => Ok(identity),
+            None => self.must(MetaKey::Npub),
+        }
+    }
+
     /// Its reach (fragment/calls.rs `ReachOf`).
     pub(crate) fn reach_of(&self) -> CellResult<Reach> {
         self.created()?;
         // its sharing read once: its reach, its link, and past its owner
         let sharing = self.sharing_counts()?;
-        let shared = self.alone()?.is_some() && crate::alone::past_owner(&sharing);
+        let shared = self.alone()?.is_some() && !sharing.only_you();
         Ok(Reach { kind: self.kind()?, reach: sharing.reach, beyond: sharing.beyond(), shared })
     }
 
-    /// The finite.computer move's routine (`Routine`), with no chat,
-    /// as a join's notice is; nothing when it declares no postable `tasks`.
+    /// The finite.computer move's routine (`Routine`), as a join's notice
+    /// is; nothing when it declares no postable `tasks`.
     pub(crate) async fn move_routine(&self, r: Routine) -> CellResult<()> {
         if self.declared_channel(TASKS)?.is_none_or(|d| d.post.is_none()) {
             return Ok(());
         }
-        let routine = json!({ "kind": "routine", "text": r.text });
-        self.append_own(TASKS, &routine, &r.key).await?;
+        // in the chat its Yes named, whatever its home; naming none, its
+        // computer runs it in its home as it fires
+        let routine = match r.chat {
+            Some(chat) => json!({ "kind": "routine", "text": r.text, "chat": chat }),
+            None => json!({ "kind": "routine", "text": r.text }),
+        };
+        // its owner's ask: they said yes to the move's offer
+        let owner = self.must(MetaKey::Owner)?;
+        self.append_own(TASKS, &routine, &r.key, Some(&owner)).await?;
         Ok(())
     }
 
@@ -404,7 +631,7 @@ impl FragmentCell {
             return Ok(JoinedAnswer { computer: Some(computer), posted: false });
         }
         let notice = json!({ "kind": "joined", "fragment": j.fragment });
-        let (record, _) = self.append_own(TASKS, &notice, &format!("joined:{}:{}", j.fragment, j.at)).await?;
+        let (record, _) = self.append_own(TASKS, &notice, &format!("joined:{}:{}", j.fragment, j.at), None).await?;
         assert_eq!(record.channel, TASKS, "the notice is on tasks");
         Ok(JoinedAnswer { computer: Some(computer), posted: true })
     }
@@ -426,9 +653,11 @@ impl FragmentCell {
         )
     }
 
-    /// A member that left takes its notice with it.
+    /// A member that left takes its notice with it, and its asks here
+    /// close (asks.rs).
     pub(crate) fn agent_removed(&self, identity: &str) -> CellResult<()> {
-        self.exec("DELETE FROM joined_outbox WHERE principal = ?", vec![identity.into()])
+        self.exec("DELETE FROM joined_outbox WHERE principal = ?", vec![identity.into()])?;
+        self.asks_let_go(identity)
     }
 
     /// When the joined outbox next has a row due (for the alarm): none
@@ -497,8 +726,9 @@ impl FragmentCell {
                     let env = self.env.clone();
                     worker::wasm_bindgen_futures::spawn_local(async move {
                         // its join's notice, posted just now on its agent's tasks
-                        if let Err(e) = crate::computer::ask(&env, &computer, "computer/wake", &json!({ "why": "joined", "at": crate::js::now_ms() })).await {
-                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.message }));
+                        let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()) };
+                        if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
+                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
                         }
                     });
                 }
@@ -541,6 +771,39 @@ impl FragmentCell {
 
     /// Its own key, opened from its seal (resealed in place when the seal
     /// moved on).
+    /// A ticket for `act` on its `door`, for `computer`, signed as this
+    /// agent: a link's, an adoption's and a way back's open the door for
+    /// the key redeemed with it; an unlink's closes it at once; a
+    /// handover's leaves it open until its connector's door holds the link.
+    async fn door_ticket(&self, door: &str, act: door::Act, computer: &str) -> CellResult<Value> {
+        let nonce = hex::encode(js::random_bytes::<16>());
+        let ticket = door::Ticket { door: door.into(), act, agent: self.name()?, computer: computer.into(), nonce, exp: js::now_ms() + door::TICKET_MS, sig: String::new() };
+        assert!(ticket.well_formed(), "a ticket the platform makes is well formed");
+        match act {
+            door::Act::Link | door::Act::Adopt | door::Act::Back => self.set_meta(MetaKey::DoorTicket, &format!("{} {} {}", ticket.door, ticket.nonce, ticket.exp))?,
+            // closed the moment its owner asks: its door signs nothing more
+            door::Act::Unlink => {
+                self.close_door(&ticket.door, "its door closed by its owner")?;
+            }
+            door::Act::Handover => {}
+        }
+        let sig = self.own_keys().await?.sign_digest(&ticket.digest());
+        Ok(json!({ "door": ticket.door, "act": act.as_str(), "agent": ticket.agent, "computer": ticket.computer, "nonce": ticket.nonce, "exp": ticket.exp, "sig": sig }))
+    }
+
+    /// Its door closed: no ticket pending, no key, so nothing its computer
+    /// signs relays its owner again. Whether it was open.
+    fn close_door(&self, door: &str, why: &str) -> CellResult<bool> {
+        self.del_meta(MetaKey::DoorTicket)?;
+        if self.meta(MetaKey::Door)?.is_none() {
+            return Ok(false);
+        }
+        self.del_meta(MetaKey::Door)?;
+        self.event("door.closed", why, json!({ "door": door }));
+        self.sharing_changed()?;
+        Ok(true)
+    }
+
     async fn own_keys(&self) -> CellResult<fragment_nip98::Keys> {
         let sealed = self.must(MetaKey::FragmentSecret)?;
         let opened = crate::keys::open(&self.env, &self.scope(), &sealed).await?;

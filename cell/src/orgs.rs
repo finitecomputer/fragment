@@ -8,6 +8,7 @@
 
 use fragment_core::mail::PRODUCT;
 use fragment_core::governance::Answer;
+use fragment_core::permit;
 use fragment_proto::org::{NewContentAdmin, OrgMember, SeatKind, SeatStatus, SetSleeps};
 use fragment_proto::{limits, ErrorCode};
 use worker::*;
@@ -16,7 +17,9 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::registry::calls::By;
 use crate::registry::content::{AnswerOffer, ContentOf, OfferAdmin, OffersToMe, StepDown, WithdrawOffer};
-use crate::registry::orgs::{Mine, Mined, OrgOf, Sleeps, SyncSeat};
+use crate::registry::orgs::{Mine, Mined, OrgOf, Sleeps};
+#[cfg(feature = "computer")]
+use crate::registry::orgs::SyncSeat;
 use crate::registry::offers::{AcceptOffer, DeclineOffer, LeaveOrg};
 use crate::registry::seats::{AddAdmin, AddSeat, Added, RemoveAdmin, RemoveSeat};
 use crate::{ask_registry, caller, json_answer, read_body, Caller};
@@ -82,12 +85,13 @@ async fn seat_itself(env: &Env, cfg: &Config, bytes: &[u8], by: By, method: Meth
     match method {
         Method::Get => {
             let Mined { person, mine } = ask_registry(env, &Mine { by }).await?;
-            // holding none, their ledger says whether a plan of its own gives them one
+            // holding one, good or lapsed, they are told of it (pay again);
+            // holding none, their ledger says whether they are a guest
             let guest = match mine.seat {
                 Some(_) => false,
                 None => {
                     let ledger = crate::ledger::ask(env, &person, &crate::ledger::Status {}).await?;
-                    fragment_core::org::guest(false, ledger.plan, ledger.seat)
+                    permit::guest(ledger.plan, ledger.seat)
                 }
             };
             json_answer(&SeatStatus { mine, guest, offer: cfg.stripe().is_ok().then(fragment_core::stripe::offer) })
@@ -203,12 +207,12 @@ pub(crate) async fn operator(env: &Env, cfg: &Config, req: &Request, url: &Url, 
     let refused = || CellError::new(ErrorCode::Forbidden, "only the deployment's operators do this");
     match caller(env, req, url, Payload::Read(bytes))? {
         Caller::Key(key) => {
-            let listed = cfg.is_operator(Some(&key), "")?;
+            let listed = cfg.operators()?;
             match ask_registry(env, &crate::registry::calls::Resolve { key: key.clone() }).await {
                 // a person's: named by their identity
-                Ok(who) => (listed || cfg.is_operator(Some(&key), &who.id)?).then_some(who.id).ok_or_else(refused),
+                Ok(who) => permit::operator(listed, Some(&who.id), [key.as_str()]).then_some(who.id).ok_or_else(refused),
                 // a listed key no one holds: named by itself
-                Err(e) if listed && e.code == ErrorCode::Unauthenticated => Ok(fragment_core::npub::encode(&key)),
+                Err(e) if e.code == ErrorCode::Unauthenticated && permit::operator(listed, None, [key.as_str()]) => Ok(fragment_core::npub::encode(&key)),
                 Err(e) => Err(e),
             }
         }
@@ -223,18 +227,9 @@ pub(crate) async fn operator(env: &Env, cfg: &Config, req: &Request, url: &Url, 
 /// `GET /admin` the page's (shell.rs `admin_page`).
 pub(crate) async fn session_operator(env: &Env, cfg: &Config, token: String) -> CellResult<Option<String>> {
     let view = ask_registry(env, &crate::registry::calls::View { identity: None, by: By::Session(token) }).await?;
-    if cfg.is_operator(None, &view.id)? {
-        return Ok(Some(view.id));
-    }
     // bounded: an identity holds at most KEYS_PER_IDENTITY_MAX keys
-    for k in view.keys.iter().filter(|k| k.revoked_at.is_none()) {
-        if let Some(hex) = fragment_core::npub::parse(&k.npub) {
-            if cfg.is_operator(Some(&hex), "")? {
-                return Ok(Some(view.id));
-            }
-        }
-    }
-    Ok(None)
+    let keys: Vec<String> = view.keys.iter().filter(|k| k.revoked_at.is_none()).filter_map(|k| fragment_core::npub::parse(&k.npub)).collect();
+    Ok(permit::operator(cfg.operators()?, Some(&view.id), keys.iter().map(String::as_str)).then_some(view.id))
 }
 
 /// A log page's `before`, a log entry's number when named.
@@ -282,7 +277,7 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
     match crate::mail::send(env, cfg, &mail).await {
         Ok(_) => true,
         Err(e) => {
-            console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.message }));
+            console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.code }));
             false
         }
     }
@@ -293,8 +288,9 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
 /// counted as done). The computer is made whatever this answers; a push
 /// not queued fails the making, so its caller makes it again (the same
 /// one: `POST /api/computers` is idempotent), which asks again.
+#[cfg(feature = "computer")]
 pub(crate) async fn computer_made(env: &Env, person: &str) -> CellResult<()> {
     ask_registry(env, &SyncSeat { person: person.to_string() }).await.inspect_err(|e| {
-        console_error!("{}", serde_json::json!({ "seat-sync": person, "failed": e.message }));
+        console_error!("{}", serde_json::json!({ "seat-sync": person, "failed": e.code }));
     })
 }
