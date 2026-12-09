@@ -318,7 +318,7 @@ fn an_awake_hold_never_outlives_its_start() {
 #[test]
 fn its_owner_is_told_of_a_hold_with_stop() {
     let n = ComputerNotice::Awake { agent: JUNIPER.into(), reason: "an overnight crawl".into(), since: T, until: T + HOUR };
-    let facts = said::Facts { computer: "computer:aa", generation: 3, always_on: false, support: None, now_ms: T };
+    let facts = said::Facts { computer: "computer:aa", generation: 3, always_on: false, support: None, changelog: None, now_ms: T };
     let said = said::said(&[n], &facts).remove(0);
     assert_eq!((said.id.as_str(), said.kind.as_str(), said.level, said.agent.as_deref()), (&*format!("awake:{JUNIPER}:{T}"), "awake", NoticeLevel::Info, Some(JUNIPER)));
     assert_eq!(said.title, "Your computer is staying awake");
@@ -326,7 +326,7 @@ fn its_owner_is_told_of_a_hold_with_stop() {
     let until = said.until.expect("its countdown");
     assert_eq!((until.at, until.said.as_str()), (T + HOUR, "It can sleep again"));
     let stop = &said.actions[0];
-    assert_eq!((stop.label.as_str(), stop.post.as_deref(), stop.body.clone(), stop.done.as_deref()), ("Stop", Some("/api/computers/computer:aa/awake/stop"), Some(json!({ "agent": JUNIPER, "since": T })), Some("Your computer can sleep now")));
+    assert_eq!((stop.label.as_str(), stop.post.as_deref(), stop.body.clone(), stop.done.as_deref()), ("Stop", Some("/api/computers/computer:aa/awake/stop"), Some(json!({ "agent": JUNIPER, "since": T })), Some("Stopped. Your computer will sleep once it's idle.")));
     assert!(!said.must_answer && !said.dismissible && !said.quiet && said.actions.len() == 1);
 }
 
