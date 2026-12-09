@@ -106,9 +106,37 @@ pub fn mentions(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether a turn in a chat may draw on all of its agent's memory: only
+/// where no one but the agent's owner may read it (`visibility` `members`,
+/// the chat theirs) and its members are only them and the agent. Another's
+/// agent reads for its owner, and the owner's other agents for whoever
+/// asks them; anywhere else a turn draws on that chat's memory alone.
+/// Npubs, as the chat lists them.
+pub fn owner_alone(me: &str, owner: &str, chat_owner: &str, visibility: &str, members: &[&str]) -> bool {
+    visibility == "members" && chat_owner == owner && members.iter().all(|m| *m == owner || *m == me)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal: all of an agent's memory reaches only a chat its owner alone
+    /// reads with it; any other member, person or agent (even the owner's
+    /// own), another owner, or a chat anyone else may open keeps it to that
+    /// chat's.
+    #[test]
+    fn all_its_memory_only_where_its_owner_alone_reads() {
+        let (me, owner) = ("npub1me", "npub1owner");
+        assert!(owner_alone(me, owner, owner, "members", &[owner, me]));
+        assert!(owner_alone(me, owner, owner, "members", &[me]));
+        for others in [&[owner, me, "npub1friend"][..], &[owner, me, "npub1owners-other-agent"], &[owner, me, "npub1someones-agent"]] {
+            assert!(!owner_alone(me, owner, owner, "members", others), "{others:?}");
+        }
+        assert!(!owner_alone(me, owner, "npub1friend", "members", &[owner, me]), "another's chat");
+        for open in ["link", "public", ""] {
+            assert!(!owner_alone(me, owner, owner, open, &[owner, me]), "{open:?}");
+        }
+    }
     use serde_json::json;
 
     const ME: Me<'static> = Me { identity: "npub1me", name: "Juniper", label: "juniper" };

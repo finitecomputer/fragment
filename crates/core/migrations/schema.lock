@@ -79,7 +79,7 @@ step Migrations 4 people_by_person 87d4690491d35ee6
 step Migrations 5 people_comped edd3cbbee6194f4f
 step Migrations 6 withdrawn_why 4d666c2bbef4f282
 step Migrations 7 waiting_forward_only 18ed5cf065932299
-step FiniteAgent 1 baseline 02868a76ba6f8a9c
+step FiniteAgent 1 baseline 60fc0c1442e28da8
 
 Fragment table asks: CREATE TABLE asks ( agent TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, asker TEXT NOT NULL, proven INTEGER NOT NULL, at INTEGER NOT NULL, turn TEXT, until INTEGER, carried TEXT, PRIMARY KEY (agent, channel, seq))
 Fragment index asks_turn: CREATE INDEX asks_turn ON asks (agent, turn) WHERE turn IS NOT NULL
@@ -325,6 +325,6 @@ FiniteAgent trigger log_ai: CREATE TRIGGER log_ai AFTER INSERT ON log BEGIN INSE
 FiniteAgent table log_fts: CREATE VIRTUAL TABLE log_fts USING fts5( text, chat_title, chat_id, content='log', content_rowid='id', tokenize='porter unicode61' )
 FiniteAgent table tree_nodes: CREATE TABLE tree_nodes ( level INTEGER NOT NULL, idx INTEGER NOT NULL, first_id INTEGER NOT NULL, last_id INTEGER NOT NULL, text TEXT NOT NULL, bytes INTEGER NOT NULL, needs_compact INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (level, idx) )
 FiniteAgent index idx_tree_nodes_pending: CREATE INDEX idx_tree_nodes_pending ON tree_nodes(level, needs_compact, idx)
-FiniteAgent table turns: CREATE TABLE turns ( fragment TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, agent TEXT NOT NULL, identity TEXT NOT NULL, owner TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, woken_at INTEGER NOT NULL, ended_at INTEGER, PRIMARY KEY (fragment, channel, seq))
-FiniteAgent index turns_by_state: CREATE INDEX turns_by_state ON turns (state, woken_at)
+FiniteAgent table turns: CREATE TABLE turns ( fragment TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, agent TEXT NOT NULL, identity TEXT NOT NULL, owner TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, woken_at INTEGER NOT NULL, next_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, end_body TEXT, ended_at INTEGER, PRIMARY KEY (fragment, channel, seq, at))
+FiniteAgent index turns_by_state: CREATE INDEX turns_by_state ON turns (state, next_at)
 FiniteAgent table view_state: CREATE TABLE view_state ( slot INTEGER PRIMARY KEY, level INTEGER NOT NULL, idx INTEGER NOT NULL )

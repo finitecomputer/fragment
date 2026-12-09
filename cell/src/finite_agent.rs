@@ -28,7 +28,7 @@
 //!   `PUT /api/platform/agents/{fragment}`; `DELETE` takes it off.
 
 use fragment_core::host;
-use fragment_proto::{valid_fragment_name, ErrorCode, IdentityKind};
+use fragment_proto::{valid_fragment_name, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 #[cfg(feature = "cell")]
@@ -47,10 +47,11 @@ pub use object::FiniteAgentCell;
 /// The channel a platform-hosted agent follows in a place, and answers in.
 pub(crate) const CHAT: &str = "chat";
 
-/// Record `seq` of `channel` in `fragment`, for agent `identity` (the
-/// object's own), whose agent fragment is `agent`, whose owner is `owner`
-/// and whose name (its face's title, else none) is `name`: a turn to run,
-/// unless it is one already.
+/// Record `seq` of `channel` in `fragment`, said at `at` (ms; none known,
+/// 0), for agent `identity` (the object's own), whose agent fragment is
+/// `agent`, whose owner is `owner` and whose name (its face's title, else
+/// none) is `name`: a turn to run, unless it is one already. A wake past the
+/// turns that may wait is `rate_limited`, for its outbox to try again.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Wake {
     pub agent: String,
@@ -60,6 +61,7 @@ pub(crate) struct Wake {
     pub fragment: String,
     pub channel: String,
     pub seq: i64,
+    pub at: i64,
 }
 
 impl Call for Wake {
@@ -139,7 +141,10 @@ pub(crate) async fn route(env: &Env, who: &Signed, method: Method, rest: &[&str]
         ["agents", fragment] if cfg.platform_agents => *fragment,
         _ => return Err(CellError::new(ErrorCode::NotFound, "no such route")),
     };
-    if who.identity.kind != IdentityKind::Person || !fragment_core::permit::operator(cfg.operators()?, Some(&who.identity.id), who.key.as_deref()) {
+    // an operator however they ask (decision 59): signed, or through the
+    // shell's session, which names no key
+    let view = crate::ask_registry(env, &crate::registry::calls::View { identity: None, by: crate::registry::calls::By::Identity(who.identity.id.clone()) }).await?;
+    if !crate::orgs::is_operator(cfg, &view)? {
         return Err(CellError::new(ErrorCode::Forbidden, "only the deployment's operators run an agent on the platform"));
     }
     if !valid_fragment_name(fragment) {

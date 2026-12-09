@@ -720,7 +720,7 @@ impl FragmentCell {
                 // request, billed to its owner as any is (docs/ledger.md)
                 self.count_request().await;
                 let name = self.face_of()?.title.unwrap_or_default();
-                let asked = finite_agent::Wake { agent: self.name()?, identity: w.identity.clone(), owner: self.must(MetaKey::Owner)?, name, fragment: w.fragment, channel: w.channel, seq: w.seq };
+                let asked = finite_agent::Wake { agent: self.name()?, identity: w.identity.clone(), owner: self.must(MetaKey::Owner)?, name, fragment: w.fragment, channel: w.channel, seq: w.seq, at: w.at.unwrap_or(0) };
                 let heard = finite_agent::call(&self.env, &w.identity, &asked).await?;
                 // what it keeps for the agent, counted with this
                 // fragment's own storage (meter.rs `sample_storage`)
