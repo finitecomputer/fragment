@@ -2794,11 +2794,15 @@ async function shellRead(path) {
 // platform (docs/cloudflare-v1.md, decision 15), which no computer lists.
 // Each agent fragment of theirs no computer runs is asked once a page
 // whether it runs there (`GET /api/platform/agents/{name}`); one made
-// there is told so as it is (`platformHosted`). An agent taken off the
-// platform another way is listed until the page is read again.
+// there is told so as it is (`platformHosted`). One whose fragment is gone
+// from their list (Remove) goes with it; one taken off the platform another
+// way is listed until the page is read again.
 const platform = { agents: new Map(), asked: new Set() };
 async function readPlatformAgents() {
   if (!state.me?.platformAgents) return;
+  for (const [id, a] of platform.agents) {
+    if (!state.fragments.some((f) => f.name === a.fragment)) platform.agents.delete(id);
+  }
   const onComputer = new Set((state.computer?.agents ?? []).map((a) => a.fragment));
   const unasked = state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name) && !platform.asked.has(f.name));
   await Promise.all(unasked.map(async (f) => {
