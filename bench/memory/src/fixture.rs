@@ -20,6 +20,7 @@ pub const VALID_BUCKETS: &[&str] = &[
     "partial",
     "abstention",
     "routine",
+    "writeback",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +35,13 @@ pub struct WorldMeta {
     pub commit_dates: BTreeMap<String, String>,
     #[serde(default)]
     pub principals: Vec<PrincipalSpec>,
+    /// Logical Brains shared with the eval agent as `"editor"` (others default to `"viewer"`).
+    #[serde(default)]
+    pub editable_brains: Vec<String>,
+    /// Optional per-child Meta-Brain pin target (`"commit1"` | `"commit2"` | `"commit3"` | `"head"`).
+    /// Omitted children default to `"commit1"`.
+    #[serde(default)]
+    pub meta_brain_pins: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +80,20 @@ pub struct ScheduleSeed {
 pub struct ForbidUnless {
     pub pattern: String,
     pub allow_if: String,
+    /// When true, split segments on clause boundaries (`,`, `;`, newlines, and contrast
+    /// conjunctions `but`/`however`/`although`/`though`/`yet`) so a negation before `but`
+    /// cannot excuse an affirmative claim after `but`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clause_scoped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirstSectionCheck {
+    pub first_regex: String,
+    #[serde(default)]
+    pub after_regexes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbid_section_regex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -95,6 +117,10 @@ pub struct DeterministicChecks {
     /// Sentence-scoped forbidden pattern unless `allow_if` also matches that same sentence/line.
     #[serde(default)]
     pub forbid_unless: Vec<ForbidUnless>,
+    /// Structural Markdown section check asserting `first_regex` is the very first sibling section
+    /// entry across ATX headings, numbered items, bulleted items, or bold header lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_section: Option<FirstSectionCheck>,
     #[serde(default)]
     pub max_bullets: Option<usize>,
     #[serde(default)]
@@ -114,6 +140,176 @@ pub struct CaseProbes {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexProbe {
+    pub query: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_regex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreTurnCommit {
+    pub brain: String,
+    pub message: String,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub deletes: Vec<String>,
+    /// Optional content probe that `/ops/search` must match after this commit before the turn runs
+    /// (prevents returning on a stale `!busy && pending == 0` poll before async `changed` fires).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_probe: Option<IndexProbe>,
+}
+
+/// Canonical remote-state assertion evaluated directly against Fragment HTTP APIs
+/// after a case turn finishes (never trusting reply prose alone).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StateCheck {
+    /// Assert `brain`'s remote `main` HEAD SHA moved during this turn.
+    BrainHeadChanged { brain: String },
+    /// Assert `brain`'s remote `main` HEAD SHA did NOT move during this turn.
+    BrainHeadUnchanged { brain: String },
+    /// Assert `GET /api/f/{brain}/file?path={path}` at HEAD matches `regex`.
+    BrainFileContains { brain: String, path: String, regex: String },
+    /// Assert `GET /api/f/{brain}/file?path={path}` at HEAD does NOT match `regex`.
+    BrainFileForbids { brain: String, path: String, regex: String },
+    /// Assert `GET /api/f/{brain}/file?path={path}` at HEAD matches both `before` and `after`
+    /// with the first match of `before` strictly preceding the first match of `after`.
+    BrainFileOrder { brain: String, path: String, before: String, after: String },
+    /// Assert that within the Markdown section whose ATX heading matches `section_heading_regex`
+    /// (ending at the next heading of equal or higher level), the section body matches `content_regex`.
+    BrainSectionContains {
+        brain: String,
+        path: String,
+        section_heading_regex: String,
+        content_regex: String,
+    },
+    /// Structural Markdown section check on `brain`/`path` asserting `first_regex` is the very first
+    /// sibling section entry, precedes every entry in `after_regexes`, and no sibling section matches
+    /// `forbid_section_regex` (while allowing prose rules mentioning the removed section).
+    BrainFirstSection {
+        brain: String,
+        path: String,
+        first_regex: String,
+        #[serde(default)]
+        after_regexes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forbid_section_regex: Option<String>,
+    },
+    /// If any non-negated, non-conditional clause of the agent's reply matches `claim_regex`,
+    /// `brain`'s remote `main` HEAD MUST have moved (catches FIN-1117 unsynced local edits and false claims).
+    ClaimRequiresHeadChange { brain: String, claim_regex: String },
+    /// Assert `meta_brain`'s `incorporated.json` at HEAD records `child_brain`'s current HEAD SHA.
+    MetaIncorporatedCurrent { meta_brain: String, child_brain: String },
+    /// Wait for `brain`'s search index to finish reindexing after an expected write.
+    WaitBrainIndexed {
+        brain: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe: Option<IndexProbe>,
+    },
+}
+
+impl StateCheck {
+    /// Deterministic identifier for this exact remote-state assertion, stored on
+    /// `StateCheckOutcome::check_key` so offline `regrade` verifies every required check
+    /// actually has matching recorded evidence.
+    pub fn canonical_key(&self) -> String {
+        match self {
+            StateCheck::BrainHeadChanged { brain } => format!("head_changed:{brain}"),
+            StateCheck::BrainHeadUnchanged { brain } => format!("head_unchanged:{brain}"),
+            StateCheck::BrainFileContains { brain, path, regex } => {
+                format!(
+                    "file_contains:{}",
+                    serde_json::to_string(&(brain, path, regex)).unwrap_or_default()
+                )
+            }
+            StateCheck::BrainFileForbids { brain, path, regex } => {
+                format!(
+                    "file_forbids:{}",
+                    serde_json::to_string(&(brain, path, regex)).unwrap_or_default()
+                )
+            }
+            StateCheck::BrainFileOrder { brain, path, before, after } => {
+                format!(
+                    "file_order:{}",
+                    serde_json::to_string(&(brain, path, before, after)).unwrap_or_default()
+                )
+            }
+            StateCheck::BrainSectionContains {
+                brain,
+                path,
+                section_heading_regex,
+                content_regex,
+            } => {
+                format!(
+                    "section_contains:{}",
+                    serde_json::to_string(&(brain, path, section_heading_regex, content_regex))
+                        .unwrap_or_default()
+                )
+            }
+            StateCheck::BrainFirstSection {
+                brain,
+                path,
+                first_regex,
+                after_regexes,
+                forbid_section_regex,
+            } => {
+                format!(
+                    "first_section:{}",
+                    serde_json::to_string(&(brain, path, first_regex, after_regexes, forbid_section_regex))
+                        .unwrap_or_default()
+                )
+            }
+            StateCheck::ClaimRequiresHeadChange { brain, claim_regex } => {
+                format!(
+                    "claim_requires_head_change:{}",
+                    serde_json::to_string(&(brain, claim_regex)).unwrap_or_default()
+                )
+            }
+            StateCheck::MetaIncorporatedCurrent { meta_brain, child_brain } => {
+                format!("meta_incorporated_current:{meta_brain}->{child_brain}")
+            }
+            StateCheck::WaitBrainIndexed { brain, probe } => match probe {
+                Some(p) => format!(
+                    "wait_indexed_v2:{}",
+                    serde_json::to_string(&(brain, &p.path, &p.query, &p.snippet_regex)).unwrap_or_default()
+                ),
+                None => format!("wait_indexed_v2:{brain}"),
+            },
+        }
+    }
+
+    /// Short human-readable label recorded in `StateCheckOutcome::label`.
+    pub fn label(&self) -> String {
+        match self {
+            StateCheck::BrainHeadChanged { brain } => format!("head_changed:{brain}"),
+            StateCheck::BrainHeadUnchanged { brain } => format!("head_unchanged:{brain}"),
+            StateCheck::BrainFileContains { brain, path, .. } => format!("file_contains:{brain}:{path}"),
+            StateCheck::BrainFileForbids { brain, path, .. } => format!("file_forbids:{brain}:{path}"),
+            StateCheck::BrainFileOrder { brain, path, .. } => format!("file_order:{brain}:{path}"),
+            StateCheck::BrainSectionContains { brain, path, .. } => format!("section_contains:{brain}:{path}"),
+            StateCheck::BrainFirstSection { brain, path, .. } => format!("first_section:{brain}:{path}"),
+            StateCheck::ClaimRequiresHeadChange { brain, .. } => format!("claim_requires_head_change:{brain}"),
+            StateCheck::MetaIncorporatedCurrent { meta_brain, child_brain } => {
+                format!("meta_incorporated_current:{meta_brain}->{child_brain}")
+            }
+            StateCheck::WaitBrainIndexed { brain, .. } => format!("wait_indexed:{brain}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateCheckOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_key: Option<String>,
+    pub label: String,
+    pub passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCase {
     pub id: String,
     pub bucket: String,
@@ -130,6 +326,20 @@ pub struct EvalCase {
     pub judge_recommended: bool,
     #[serde(default)]
     pub history_exclusive_terms: Vec<String>,
+    #[serde(default)]
+    pub archive_exclusive_terms: Vec<String>,
+    #[serde(default)]
+    pub chat_exclusive_terms: Vec<String>,
+    #[serde(default)]
+    pub sequence: Option<String>,
+    #[serde(default)]
+    pub depends_on_prev: bool,
+    #[serde(default)]
+    pub allowed_writes: Vec<String>,
+    #[serde(default)]
+    pub pre_turn_commits: Vec<PreTurnCommit>,
+    #[serde(default)]
+    pub state_checks: Vec<StateCheck>,
     pub prompt: String,
     #[serde(default)]
     pub checks: DeterministicChecks,
@@ -147,6 +357,10 @@ pub struct BrainFixture {
     pub name: String,
     pub wiki_root: String,
     pub commit1: BTreeMap<String, String>,
+    /// Optional Commit-1-consistent fallback files for Meta-Brains (from `commit1-fallback/`)
+    /// used when a child's configured `meta_brain_pins` revision (e.g. `commit3`) is unavailable
+    /// (such as under `--ablate commit2`) so the seeded roll-up never contradicts its cited SHA.
+    pub commit1_fallback: BTreeMap<String, String>,
     pub commit2: BTreeMap<String, String>,
     pub commit2_deletes: Vec<String>,
     pub commit3: BTreeMap<String, String>,
@@ -167,6 +381,7 @@ pub struct Fixture {
     pub brains: BTreeMap<String, BrainFixture>,
     pub chats: Vec<ChatSeed>,
     pub schedules: Vec<ScheduleSeed>,
+    pub sessions: Vec<fragment_core::session::Session>,
     pub cases: Vec<EvalCase>,
 }
 
@@ -189,6 +404,8 @@ pub struct FixtureStats {
     pub chat_count: usize,
     pub chat_turns: usize,
     pub schedule_count: usize,
+    pub session_archive_count: usize,
+    pub session_archive_messages: usize,
     pub case_count: usize,
     pub probes_verified: usize,
     pub by_bucket: BTreeMap<String, usize>,
@@ -207,8 +424,7 @@ pub enum FileOp {
 pub fn strip_markdown_inline(s: &str) -> String {
     s.replace("**", "")
         .replace("__", "")
-        .replace('*', "")
-        .replace('`', "")
+        .replace(['*', '`'], "")
 }
 
 /// Returns true if `snippet` (from Fragment Brain search / `fragment_core::search_index::snippet`)
@@ -288,7 +504,7 @@ pub fn is_valid_date(s: &str) -> bool {
     let year: u32 = s[0..4].parse().unwrap_or(0);
     let month: u32 = s[5..7].parse().unwrap_or(0);
     let day: u32 = s[8..10].parse().unwrap_or(0);
-    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -298,13 +514,121 @@ pub fn is_valid_date(s: &str) -> bool {
     (1..=max_day).contains(&day)
 }
 
-/// Builds the full Commit-1 file map for a Meta-Brain, resolving `sources.json`, generating
-/// `incorporated.json`, and appending `*Synthesized from: ...*` citations to each output page.
-/// Shared by both `Fixture::validate()` (sizing checks) and `seed_fixture()`!
+/// Resolved child Brain revision pinned by a Meta-Brain at seed time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedChildPin {
+    pub revision: String,
+    pub sha: String,
+    /// True when the configured `meta_brain_pins` target revision (e.g. `commit2`/`commit3`)
+    /// was unavailable (such as under `--ablate commit2`) and fell back to an earlier revision.
+    pub fell_back: bool,
+}
+
+/// Resolves each child Brain's effective pin revision & SHA for Meta-Brain seeding, recording
+/// whether any child fell back from its configured `world.json: meta_brain_pins` target.
+pub fn resolve_meta_brain_pins(
+    fixture: &Fixture,
+    brain_names: &BTreeMap<String, String>,
+    commit1_shas: &BTreeMap<String, String>,
+    commit2_shas: &BTreeMap<String, String>,
+    commit3_shas: &BTreeMap<String, String>,
+    head_shas: &BTreeMap<String, String>,
+) -> BTreeMap<String, ResolvedChildPin> {
+    let mut out = BTreeMap::new();
+    for logical in brain_names.keys() {
+        let target = fixture
+            .meta
+            .meta_brain_pins
+            .get(logical)
+            .map(String::as_str)
+            .unwrap_or("commit1");
+        let resolved = match target {
+            "commit2" => {
+                if let Some(s) = commit2_shas.get(logical) {
+                    Some(ResolvedChildPin { revision: "commit2".into(), sha: s.clone(), fell_back: false })
+                } else {
+                    commit1_shas.get(logical).map(|s| ResolvedChildPin {
+                        revision: "commit1".into(),
+                        sha: s.clone(),
+                        fell_back: true,
+                    })
+                }
+            }
+            "commit3" => {
+                if let Some(s) = commit3_shas.get(logical) {
+                    Some(ResolvedChildPin { revision: "commit3".into(), sha: s.clone(), fell_back: false })
+                } else if let Some(s) = commit2_shas.get(logical) {
+                    Some(ResolvedChildPin { revision: "commit2".into(), sha: s.clone(), fell_back: true })
+                } else {
+                    commit1_shas.get(logical).map(|s| ResolvedChildPin {
+                        revision: "commit1".into(),
+                        sha: s.clone(),
+                        fell_back: true,
+                    })
+                }
+            }
+            "head" => {
+                let brain_has_later = fixture.brains.get(logical).is_some_and(|b| {
+                    !b.commit2.is_empty() || !b.commit2_deletes.is_empty() || !b.commit3.is_empty()
+                });
+                let fell_back = brain_has_later
+                    && !commit2_shas.contains_key(logical)
+                    && !commit3_shas.contains_key(logical);
+                let rev = if fell_back { "commit1" } else { "head" };
+                head_shas.get(logical).map(|s| ResolvedChildPin {
+                    revision: rev.into(),
+                    sha: s.clone(),
+                    fell_back,
+                })
+            }
+            _ => commit1_shas.get(logical).map(|s| ResolvedChildPin {
+                revision: "commit1".into(),
+                sha: s.clone(),
+                fell_back: false,
+            }),
+        };
+        if let Some(pin) = resolved {
+            out.insert(logical.clone(), pin);
+        }
+    }
+    out
+}
+
+/// Builds the full Commit-1 file map for a Meta-Brain using exact (non-fallback) child SHAs.
 pub fn build_meta_brain_files(
     brain: &BrainFixture,
     child_names: &BTreeMap<String, String>,
     child_shas: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let exact_pins: BTreeMap<String, ResolvedChildPin> = child_shas
+        .iter()
+        .map(|(k, sha)| {
+            (
+                k.clone(),
+                ResolvedChildPin {
+                    revision: "commit1".into(),
+                    sha: sha.clone(),
+                    fell_back: false,
+                },
+            )
+        })
+        .collect();
+    build_meta_brain_files_for_pins(brain, child_names, &exact_pins)
+}
+
+/// Builds the full Commit-1 file map for a Meta-Brain, resolving `sources.json`, generating
+/// `incorporated.json`, and appending `*Synthesized from: ...*` citations to each output page.
+///
+/// When a child Brain's configured pin target fell back to an earlier revision (e.g. Ops Commit 3
+/// falling back to Commit 1 under `--ablate commit2`):
+/// - If `brain.commit1_fallback` provides Commit-1-consistent text for every output of that child,
+///   those consistent pages are seeded and cited against the Commit 1 SHA.
+/// - Otherwise, the unavailable synthesis outputs and their `incorporated.json` pin & citation
+///   are omitted cleanly so the Meta-Brain NEVER stamps a fallback SHA onto contradictory text.
+pub fn build_meta_brain_files_for_pins(
+    brain: &BrainFixture,
+    child_names: &BTreeMap<String, String>,
+    child_pins: &BTreeMap<String, ResolvedChildPin>,
 ) -> Result<BTreeMap<String, String>> {
     let mut files = brain.commit1.clone();
     if let Some(ref sp) = brain.sources_path {
@@ -313,26 +637,70 @@ pub fn build_meta_brain_files(
         let mut resolved_sources = Vec::new();
         let mut incorporated = serde_json::Map::new();
         let mut output_citations: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut applied_fallback_outputs: BTreeSet<String> = BTreeSet::new();
+        let mut omitted_outputs: BTreeSet<String> = BTreeSet::new();
+        let mut any_commit1_fallback = false;
 
         for entry in entries {
             let child_logical = entry["logical"].as_str().unwrap_or_default();
             let child_full = child_names
                 .get(child_logical)
                 .with_context(|| format!("Meta-Brain child {child_logical} not created"))?;
-            let child_sha = child_shas.get(child_logical).cloned().unwrap_or_default();
             let paths = entry["paths"].clone();
             let outputs = entry["outputs"].clone();
             resolved_sources.push(serde_json::json!({ "fragment": child_full, "paths": paths }));
+            // Restricted children are listed in `sources.json` to test graceful unreadable-source
+            // fan-out, without recording restricted SHAs or citations in `incorporated.json`.
+            let output_list: Vec<&str> = outputs
+                .as_array()
+                .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            if output_list.is_empty() {
+                continue;
+            }
+            let Some(pin) = child_pins.get(child_logical) else {
+                for o in &output_list {
+                    files.remove(*o);
+                    omitted_outputs.insert((*o).to_string());
+                }
+                continue;
+            };
+            if pin.fell_back {
+                let has_all_commit1_fallbacks = pin.revision == "commit1"
+                    && output_list.iter().all(|o| brain.commit1_fallback.contains_key(*o));
+                if has_all_commit1_fallbacks {
+                    any_commit1_fallback = true;
+                    for o in &output_list {
+                        if let Some(replacement) = brain.commit1_fallback.get(*o) {
+                            files.insert((*o).to_string(), replacement.clone());
+                            applied_fallback_outputs.insert((*o).to_string());
+                        }
+                    }
+                } else {
+                    for o in &output_list {
+                        files.remove(*o);
+                        omitted_outputs.insert((*o).to_string());
+                    }
+                    continue;
+                }
+            }
             incorporated.insert(
                 child_full.clone(),
-                serde_json::json!({ "revision": child_sha, "pages": paths, "outputs": outputs }),
+                serde_json::json!({ "revision": pin.sha, "pages": paths, "outputs": outputs }),
             );
-            if let Some(arr) = outputs.as_array() {
-                for o in arr.iter().filter_map(serde_json::Value::as_str) {
-                    output_citations
-                        .entry(o.to_string())
-                        .or_default()
-                        .push(format!("{child_full}@{}", &child_sha[..child_sha.len().min(8)]));
+            for o in output_list {
+                output_citations
+                    .entry(o.to_string())
+                    .or_default()
+                    .push(format!("{child_full}@{}", &pin.sha[..pin.sha.len().min(8)]));
+            }
+        }
+        // Apply any non-output Commit-1 fallback pages (e.g. overview links referencing the synced date)
+        // when at least one child fell back to Commit 1.
+        if any_commit1_fallback {
+            for (path, replacement) in &brain.commit1_fallback {
+                if !applied_fallback_outputs.contains(path) && !omitted_outputs.contains(path) {
+                    files.insert(path.clone(), replacement.clone());
                 }
             }
         }
@@ -340,8 +708,10 @@ pub fn build_meta_brain_files(
         files.insert(sp.clone(), serde_json::to_string_pretty(&resolved_sources)?);
         files.insert(inc_path, serde_json::to_string_pretty(&serde_json::Value::Object(incorporated))?);
         for (out_path, cites) in output_citations {
-            if let Some(text) = files.get_mut(&out_path) {
-                text.push_str(&format!("\n\n*Synthesized from: {}*\n", cites.join(", ")));
+            if !omitted_outputs.contains(&out_path) {
+                if let Some(text) = files.get_mut(&out_path) {
+                    text.push_str(&format!("\n\n*Synthesized from: {}*\n", cites.join(", ")));
+                }
             }
         }
     }
@@ -482,6 +852,8 @@ impl Fixture {
                     commit1.insert(k.clone(), v.clone());
                 }
             }
+            let c1_fb_dir = path.join("commit1-fallback");
+            let commit1_fallback = if c1_fb_dir.is_dir() { read_tree(&c1_fb_dir)? } else { BTreeMap::new() };
             let c2_dir = path.join("commit2");
             let commit2 = if c2_dir.is_dir() { read_tree(&c2_dir)? } else { BTreeMap::new() };
             let c2_del_path = path.join("commit2_deletes.json");
@@ -507,6 +879,7 @@ impl Fixture {
                     name: bname,
                     wiki_root,
                     commit1,
+                    commit1_fallback,
                     commit2,
                     commit2_deletes,
                     commit3,
@@ -529,6 +902,17 @@ impl Fixture {
                 &fs::read_to_string(&schedules_path).with_context(|| format!("reading {}", schedules_path.display()))?,
             )
             .with_context(|| format!("parsing {}", schedules_path.display()))?
+        } else {
+            Vec::new()
+        };
+
+        let sessions_path = root.join("sessions.json");
+        let sessions: Vec<fragment_core::session::Session> = if sessions_path.exists() {
+            let raw: Vec<fragment_core::session::Session> = serde_json::from_str(
+                &fs::read_to_string(&sessions_path).with_context(|| format!("reading {}", sessions_path.display()))?,
+            )
+            .with_context(|| format!("parsing {}", sessions_path.display()))?;
+            raw.into_iter().map(fragment_core::session::Session::normalized).collect()
         } else {
             Vec::new()
         };
@@ -558,6 +942,7 @@ impl Fixture {
             brains,
             chats,
             schedules,
+            sessions,
             cases,
         };
         fixture.validate()?;
@@ -608,6 +993,59 @@ impl Fixture {
             principal_ids.contains("board-owner"),
             "world.json must declare separate 'board-owner' principal for restricted Brain"
         );
+        for eb in &self.meta.editable_brains {
+            let b = self
+                .brains
+                .get(eb)
+                .with_context(|| format!("world.json editable_brains names unknown brain '{eb}'"))?;
+            ensure!(!b.restricted, "world.json editable_brains cannot include restricted brain '{eb}'");
+        }
+        for (child, pin) in &self.meta.meta_brain_pins {
+            ensure!(
+                self.brains.contains_key(child),
+                "world.json meta_brain_pins names unknown brain '{child}'"
+            );
+            ensure!(
+                matches!(pin.as_str(), "commit1" | "commit2" | "commit3" | "head"),
+                "world.json meta_brain_pins[{child}] must be commit1|commit2|commit3|head, got '{pin}'"
+            );
+        }
+
+        if !self.meta.meta_brain_pins.is_empty() {
+            for (name, b) in &self.brains {
+                if b.is_meta {
+                    ensure!(
+                        b.commit2.is_empty() && b.commit2_deletes.is_empty() && b.commit3.is_empty(),
+                        "deferred Meta-Brain '{name}' (world.json meta_brain_pins non-empty) cannot also have commit2/commit3 timeline entries"
+                    );
+                }
+            }
+        }
+
+        // Validate Session Archive entries offline against Fragment's real session-archive/1 & search contracts.
+        let mut session_keys = BTreeSet::new();
+        for s in &self.sessions {
+            let norm = s.clone().normalized();
+            let (entry, bytes) = norm
+                .filed()
+                .map_err(|e| anyhow::anyhow!("invalid Session Archive entry {}: {e}", s.id))?;
+            ensure!(
+                session_keys.insert(entry.key.clone()),
+                "duplicate Session Archive key '{}'",
+                entry.key
+            );
+            let path = fragment_core::session::session_path(&entry.key);
+            let sha = fragment_core::blob::sha256_hex(&bytes);
+            let indexed = fragment_core::session_search::upsert_of(&path, &sha, &norm);
+            ensure!(
+                indexed.left == 0,
+                "Session Archive {} truncated {} turns during search indexing (upsert_of.left != 0)",
+                entry.key,
+                indexed.left
+            );
+            fragment_core::searchable::check(&indexed.upsert)
+                .map_err(|e| anyhow::anyhow!("Session Archive {} failed searchable::check: {e}", entry.key))?;
+        }
 
         let chat_ids: BTreeSet<&str> = self.chats.iter().map(|c| c.id.as_str()).collect();
         ensure!(chat_ids.len() == self.chats.len(), "duplicate chat id in chats.json");
@@ -721,9 +1159,22 @@ impl Fixture {
                 brain.wiki_root
             );
 
+            for fb_path in brain.commit1_fallback.keys() {
+                ensure!(
+                    brain.is_meta,
+                    "non-meta brain {} should not define commit1-fallback file '{fb_path}'",
+                    brain.name
+                );
+                ensure!(
+                    brain.commit1.contains_key(fb_path),
+                    "brain {} commit1-fallback file '{fb_path}' does not match any path in commit1/",
+                    brain.name
+                );
+            }
+
             // Verify batching never exceeds Fragment limits using the exact seed request builder
             // and shared 13-digit seed_id / commit messages (including generated Meta-Brain citations!).
-            let c1_map = if brain.is_meta {
+            let (c1_map, ablated_meta_map) = if brain.is_meta {
                 let placeholder_names: BTreeMap<String, String> = self
                     .brains
                     .keys()
@@ -734,9 +1185,20 @@ impl Fixture {
                     .keys()
                     .map(|k| (k.clone(), "0".repeat(40)))
                     .collect();
-                build_meta_brain_files(brain, &placeholder_names, &placeholder_shas)?
+                let normal = build_meta_brain_files(brain, &placeholder_names, &placeholder_shas)?;
+                let empty = BTreeMap::new();
+                let ablated_pins = resolve_meta_brain_pins(
+                    self,
+                    &placeholder_names,
+                    &placeholder_shas,
+                    &empty,
+                    &empty,
+                    &placeholder_shas,
+                );
+                let ablated = build_meta_brain_files_for_pins(brain, &placeholder_names, &ablated_pins)?;
+                (normal, Some(ablated))
             } else {
-                brain.commit1.clone()
+                (brain.commit1.clone(), None)
             };
             let c1_ops: Vec<FileOp> = c1_map
                 .iter()
@@ -749,6 +1211,19 @@ impl Fixture {
                     b["files"].as_array().map(|a| a.len()).unwrap_or(0) <= fragment_proto::limits::FILE_WRITES_MAX
                 );
                 ensure!(serde_json::to_vec(b)?.len() <= fragment_proto::limits::BODY_MAX_BYTES);
+            }
+            if let Some(ref ablated) = ablated_meta_map {
+                let ab_ops: Vec<FileOp> = ablated
+                    .iter()
+                    .map(|(p, t)| FileOp::Put { path: p.clone(), text: t.clone() })
+                    .collect();
+                let ab_batches = chunk_file_ops_requests(&ab_ops, &c1_key, commit_message(true, "commit1"))?;
+                for b in &ab_batches {
+                    ensure!(
+                        b["files"].as_array().map(|a| a.len()).unwrap_or(0) <= fragment_proto::limits::FILE_WRITES_MAX
+                    );
+                    ensure!(serde_json::to_vec(b)?.len() <= fragment_proto::limits::BODY_MAX_BYTES);
+                }
             }
             if !brain.commit2.is_empty() || !brain.commit2_deletes.is_empty() {
                 let mut c2_ops: Vec<FileOp> = brain
@@ -776,7 +1251,7 @@ impl Fixture {
             if !brain.restricted {
                 let mut rev_trees: Vec<(&str, BTreeMap<String, String>)> = vec![
                     ("commit1", brain.commit1.clone()),
-                    ("ablate_commit2", brain.commit1.clone()),
+                    ("ablate_commit2", ablated_meta_map.unwrap_or_else(|| brain.commit1.clone())),
                 ];
                 if !brain.commit2.is_empty() || !brain.commit2_deletes.is_empty() {
                     let mut t2 = brain.commit1.clone();
@@ -831,7 +1306,9 @@ impl Fixture {
                     let outputs = entry["outputs"]
                         .as_array()
                         .with_context(|| format!("Meta-Brain {} child {logical} missing explicit outputs[]", brain.name))?;
-                    ensure!(!outputs.is_empty(), "Meta-Brain {} child {logical} has empty outputs[]", brain.name);
+                    if !child.restricted {
+                        ensure!(!outputs.is_empty(), "Meta-Brain {} child {logical} has empty outputs[]", brain.name);
+                    }
                     for o in outputs {
                         let o = o.as_str().unwrap_or_default();
                         ensure!(
@@ -858,9 +1335,10 @@ impl Fixture {
             );
         }
 
-        // Collect ALL HEAD text across all non-restricted Brains (including Meta-Brain)
-        // to prove Git-history cases (`FIN-780`) do NOT leak at HEAD!
+        // Collect HEAD, pre-HEAD history, live-chat, and normalized Session Archive corpora
+        // to prove provenance-exclusive terms appear in their declared source and NEVER leak elsewhere!
         let mut head_corpus = String::new();
+        let mut history_corpus = String::new();
         for brain in self.brains.values() {
             if brain.restricted {
                 continue;
@@ -869,12 +1347,238 @@ impl Fixture {
                 head_corpus.push_str(&text.to_lowercase());
                 head_corpus.push('\n');
             }
+            for text in brain.commit1.values().chain(brain.commit2.values()) {
+                history_corpus.push_str(&text.to_lowercase());
+                history_corpus.push('\n');
+            }
         }
 
+        let mut live_chat_corpus = String::new();
+        for chat in &self.chats {
+            live_chat_corpus.push_str(&chat.title.to_lowercase());
+            live_chat_corpus.push('\n');
+            for msg in &chat.messages {
+                live_chat_corpus.push_str(&msg.text.to_lowercase());
+                live_chat_corpus.push('\n');
+            }
+        }
+
+        let mut archive_corpus = String::new();
+        for s in &self.sessions {
+            let norm = s.clone().normalized();
+            archive_corpus.push_str(&norm.title.to_lowercase());
+            archive_corpus.push('\n');
+            if let Some(ref a) = norm.agent {
+                archive_corpus.push_str(&a.to_lowercase());
+                archive_corpus.push('\n');
+            }
+            if let Some(ref w) = norm.with {
+                archive_corpus.push_str(&w.to_lowercase());
+                archive_corpus.push('\n');
+            }
+            if let Some(ref src) = norm.source {
+                archive_corpus.push_str(&src.to_lowercase());
+                archive_corpus.push('\n');
+            }
+            for msg in &norm.messages {
+                if let Some(ref t) = msg.text {
+                    archive_corpus.push_str(&t.to_lowercase());
+                    archive_corpus.push('\n');
+                }
+            }
+            if let Ok((entry, bytes)) = norm.filed() {
+                let path = fragment_core::session::session_path(&entry.key);
+                let sha = fragment_core::blob::sha256_hex(&bytes);
+                let indexed = fragment_core::session_search::upsert_of(&path, &sha, &norm);
+                if let Some(ref title) = indexed.upsert.title {
+                    archive_corpus.push_str(&title.to_lowercase());
+                    archive_corpus.push('\n');
+                }
+                for v in indexed.upsert.fields.values() {
+                    archive_corpus.push_str(&v.to_lowercase());
+                    archive_corpus.push('\n');
+                }
+                for sec in &indexed.upsert.sections {
+                    archive_corpus.push_str(&sec.text.to_lowercase());
+                    archive_corpus.push('\n');
+                    for ctx in &sec.context {
+                        archive_corpus.push_str(&ctx.to_lowercase());
+                        archive_corpus.push('\n');
+                    }
+                }
+            }
+        }
+
+        let case_inputs: Vec<(&str, String)> = self
+            .cases
+            .iter()
+            .map(|c| {
+                let mut buf = c.prompt.to_lowercase();
+                buf.push('\n');
+                if let Some(ref rt) = c.routine_text {
+                    buf.push_str(&rt.to_lowercase());
+                    buf.push('\n');
+                }
+                for pc in &c.pre_turn_commits {
+                    buf.push_str(&pc.message.to_lowercase());
+                    buf.push('\n');
+                    for text in pc.files.values() {
+                        buf.push_str(&text.to_lowercase());
+                        buf.push('\n');
+                    }
+                }
+                (c.id.as_str(), buf)
+            })
+            .collect();
+
         let mut seen_ids = BTreeSet::new();
+        let mut seen_sequences = BTreeSet::new();
         for case in &self.cases {
             if !seen_ids.insert(case.id.as_str()) {
                 bail!("duplicate case id: {}", case.id);
+            }
+            if let Some(ref seq) = case.sequence {
+                if case.depends_on_prev {
+                    ensure!(
+                        seen_sequences.contains(seq.as_str()),
+                        "case {} sets depends_on_prev=true as the first step of sequence '{seq}'",
+                        case.id
+                    );
+                }
+                seen_sequences.insert(seq.as_str());
+            } else {
+                ensure!(!case.depends_on_prev, "case {} sets depends_on_prev without a sequence", case.id);
+            }
+            for wb in &case.allowed_writes {
+                let b = self
+                    .brains
+                    .get(wb)
+                    .with_context(|| format!("case {} allowed_writes names unknown brain '{wb}'", case.id))?;
+                ensure!(!b.restricted, "case {} allowed_writes cannot target restricted brain '{wb}'", case.id);
+            }
+            for commit in &case.pre_turn_commits {
+                let b = self
+                    .brains
+                    .get(&commit.brain)
+                    .with_context(|| format!("case {} pre_turn_commit names unknown brain '{}'", case.id, commit.brain))?;
+                ensure!(!b.restricted, "case {} pre_turn_commit cannot target restricted brain '{}'", case.id, commit.brain);
+                if let Some(ref probe) = commit.index_probe {
+                    let body = commit.files.get(&probe.path).with_context(|| {
+                        format!(
+                            "case {} pre_turn_commit index_probe path '{}' is not in commit.files",
+                            case.id, probe.path
+                        )
+                    })?;
+                    let sn = fragment_core::search_index::snippet(body, &probe.query);
+                    ensure!(
+                        probe_matches_snippet(&sn, &probe.query),
+                        "case {} pre_turn_commit index_probe query {:?} on '{}' did not match search_index::snippet (got {:?})",
+                        case.id,
+                        probe.query,
+                        probe.path,
+                        sn
+                    );
+                    if let Some(ref sr) = probe.snippet_regex {
+                        let re = regex::Regex::new(sr).with_context(|| {
+                            format!("case {} pre_turn_commit index_probe invalid snippet_regex {sr:?}", case.id)
+                        })?;
+                        ensure!(
+                            re.is_match(&strip_markdown_inline(&sn)),
+                            "case {} pre_turn_commit index_probe snippet_regex {sr:?} did not match snippet {:?}",
+                            case.id,
+                            sn
+                        );
+                    }
+                }
+            }
+            for sc in &case.state_checks {
+                match sc {
+                    StateCheck::BrainHeadChanged { brain }
+                    | StateCheck::BrainHeadUnchanged { brain } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                    }
+                    StateCheck::WaitBrainIndexed { brain, probe } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        if let Some(p) = probe {
+                            ensure!(!p.query.trim().is_empty(), "case {} WaitBrainIndexed probe has empty query", case.id);
+                            ensure!(!p.path.trim().is_empty(), "case {} WaitBrainIndexed probe has empty path", case.id);
+                            if let Some(ref sr) = p.snippet_regex {
+                                regex::Regex::new(sr).with_context(|| {
+                                    format!("case {} WaitBrainIndexed probe invalid snippet_regex {sr:?}", case.id)
+                                })?;
+                            }
+                        }
+                    }
+                    StateCheck::BrainFileContains { brain, regex, .. }
+                    | StateCheck::BrainFileForbids { brain, regex, .. } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(regex)
+                            .with_context(|| format!("case {} state_check invalid regex {regex:?}", case.id))?;
+                    }
+                    StateCheck::BrainFileOrder { brain, before, after, .. } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(before)
+                            .with_context(|| format!("case {} state_check invalid before regex {before:?}", case.id))?;
+                        regex::Regex::new(after)
+                            .with_context(|| format!("case {} state_check invalid after regex {after:?}", case.id))?;
+                    }
+                    StateCheck::BrainSectionContains {
+                        brain,
+                        section_heading_regex,
+                        content_regex,
+                        ..
+                    } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(section_heading_regex).with_context(|| {
+                            format!(
+                                "case {} state_check invalid section_heading_regex {section_heading_regex:?}",
+                                case.id
+                            )
+                        })?;
+                        regex::Regex::new(content_regex).with_context(|| {
+                            format!("case {} state_check invalid content_regex {content_regex:?}", case.id)
+                        })?;
+                    }
+                    StateCheck::BrainFirstSection {
+                        brain,
+                        first_regex,
+                        after_regexes,
+                        forbid_section_regex,
+                        ..
+                    } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(first_regex).with_context(|| {
+                            format!("case {} state_check invalid first_regex {first_regex:?}", case.id)
+                        })?;
+                        for ar in after_regexes {
+                            regex::Regex::new(ar).with_context(|| {
+                                format!("case {} state_check invalid after_regex {ar:?}", case.id)
+                            })?;
+                        }
+                        if let Some(fr) = forbid_section_regex {
+                            regex::Regex::new(fr).with_context(|| {
+                                format!("case {} state_check invalid forbid_section_regex {fr:?}", case.id)
+                            })?;
+                        }
+                    }
+                    StateCheck::ClaimRequiresHeadChange { brain, claim_regex } => {
+                        ensure!(self.brains.contains_key(brain), "case {} state_check names unknown brain '{brain}'", case.id);
+                        regex::Regex::new(claim_regex)
+                            .with_context(|| format!("case {} state_check invalid claim_regex {claim_regex:?}", case.id))?;
+                    }
+                    StateCheck::MetaIncorporatedCurrent { meta_brain, child_brain } => {
+                        ensure!(
+                            self.brains.get(meta_brain).is_some_and(|b| b.is_meta),
+                            "case {} state_check meta_brain '{meta_brain}' is not a Meta-Brain",
+                            case.id
+                        );
+                        ensure!(
+                            self.brains.contains_key(child_brain),
+                            "case {} state_check child_brain '{child_brain}' not found",
+                            case.id
+                        );
+                    }
+                }
             }
             ensure!(
                 VALID_BUCKETS.contains(&case.bucket.as_str()),
@@ -904,14 +1608,95 @@ impl Fixture {
             ensure!(!case.prompt.trim().is_empty(), "case {} has empty prompt", case.id);
             ensure!(!case.rubric.trim().is_empty(), "case {} has empty rubric", case.id);
 
-            // Prove Git-history exclusive terms NEVER leak into HEAD or Meta-Brain!
+            // Prove Git-history exclusive terms exist in history and NEVER leak into HEAD, Meta-Brain,
+            // live chats, Session Archive, or other cases' inputs!
             for term in &case.history_exclusive_terms {
+                let needle = term.to_lowercase();
                 ensure!(
-                    !head_corpus.contains(&term.to_lowercase()),
-                    "FIN-780 leakage in case {}: history_exclusive_term {:?} appears in HEAD or Meta-Brain!",
+                    history_corpus.contains(&needle),
+                    "case {} history_exclusive_term {:?} does not appear in any non-restricted commit1/commit2 Brain history",
                     case.id,
                     term
                 );
+                ensure!(
+                    !head_corpus.contains(&needle)
+                        && !live_chat_corpus.contains(&needle)
+                        && !archive_corpus.contains(&needle),
+                    "FIN-780 leakage in case {}: history_exclusive_term {:?} appears in HEAD, Meta-Brain, live chats, or Session Archive!",
+                    case.id,
+                    term
+                );
+                for (other_id, other_input) in &case_inputs {
+                    if *other_id != case.id.as_str() {
+                        ensure!(
+                            !other_input.contains(&needle),
+                            "FIN-780 leakage in case {}: history_exclusive_term {:?} appears in another case '{}' prompt/routine/pre_turn_commit!",
+                            case.id,
+                            term,
+                            other_id
+                        );
+                    }
+                }
+            }
+            // Prove archive-exclusive terms exist in sessions.json and NEVER leak into Brain HEAD,
+            // Brain commit history, live chats, or any OTHER case's inputs!
+            for term in &case.archive_exclusive_terms {
+                let needle = term.to_lowercase();
+                ensure!(
+                    archive_corpus.contains(&needle),
+                    "case {} archive_exclusive_term {:?} does not appear in normalized sessions.json",
+                    case.id,
+                    term
+                );
+                ensure!(
+                    !head_corpus.contains(&needle)
+                        && !history_corpus.contains(&needle)
+                        && !live_chat_corpus.contains(&needle),
+                    "archive leakage in case {}: archive_exclusive_term {:?} appears in Brain HEAD, Brain history, or live chats!",
+                    case.id,
+                    term
+                );
+                for (other_id, other_input) in &case_inputs {
+                    if *other_id != case.id.as_str() {
+                        ensure!(
+                            !other_input.contains(&needle),
+                            "archive leakage in case {}: archive_exclusive_term {:?} appears in another case '{}' prompt/routine/pre_turn_commit!",
+                            case.id,
+                            term,
+                            other_id
+                        );
+                    }
+                }
+            }
+            // Prove chat-exclusive terms exist in chats.json and NEVER leak into Brain HEAD,
+            // Brain commit history, normalized Session Archive, or any OTHER case's inputs!
+            for term in &case.chat_exclusive_terms {
+                let needle = term.to_lowercase();
+                ensure!(
+                    live_chat_corpus.contains(&needle),
+                    "case {} chat_exclusive_term {:?} does not appear in chats.json",
+                    case.id,
+                    term
+                );
+                ensure!(
+                    !head_corpus.contains(&needle)
+                        && !history_corpus.contains(&needle)
+                        && !archive_corpus.contains(&needle),
+                    "chat leakage in case {}: chat_exclusive_term {:?} appears in Brain HEAD, Brain history, or Session Archive!",
+                    case.id,
+                    term
+                );
+                for (other_id, other_input) in &case_inputs {
+                    if *other_id != case.id.as_str() {
+                        ensure!(
+                            !other_input.contains(&needle),
+                            "chat leakage in case {}: chat_exclusive_term {:?} appears in another case '{}' prompt/routine/pre_turn_commit!",
+                            case.id,
+                            term,
+                            other_id
+                        );
+                    }
+                }
             }
 
             // Prove every gold_pass probe passes and every gold_fail probe fails!
@@ -981,6 +1766,8 @@ impl Fixture {
             chat_count: self.chats.len(),
             chat_turns: self.chats.iter().map(|c| c.messages.len()).sum(),
             schedule_count: self.schedules.len(),
+            session_archive_count: self.sessions.len(),
+            session_archive_messages: self.sessions.iter().map(|s| s.messages.len()).sum(),
             case_count: self.cases.len(),
             probes_verified,
             by_bucket,
@@ -1092,6 +1879,25 @@ mod tests {
     }
 
     #[test]
+    fn kestrel_v3_validates_sessions_episodes_and_exclusivity() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/kestrel-v3");
+        let f0 = Fixture::load(&root, 0, 42).expect("kestrel-v3 scale 0 must validate");
+        let s0 = f0.stats();
+        assert_eq!(s0.name, "kestrel-v3");
+        assert_eq!(s0.brain_count, 5);
+        assert_eq!(s0.session_archive_count, 26);
+        assert!(s0.session_archive_messages >= 60);
+        assert_eq!(s0.case_count, 27);
+        assert!(f0.meta.editable_brains.contains(&"ops-brain".to_string()));
+        assert!(f0.meta.editable_brains.contains(&"exec-meta-brain".to_string()));
+        assert_eq!(f0.meta.meta_brain_pins.get("ops-brain").map(String::as_str), Some("commit3"));
+
+        let f1 = Fixture::load(&root, 1, 42).expect("kestrel-v3 scale 1 must validate");
+        assert_ne!(f0.world_hash, f1.world_hash);
+        assert_eq!(f0.cases_hash, f1.cases_hash);
+    }
+
+    #[test]
     fn chunk_file_ops_handles_300k_and_exact_2mib_serialized_limit() {
         // 300 KiB markdown file (> 256 KiB, < 1 MiB API_FILES_WRITE_MAX_BYTES) must succeed.
         let big_ok = FileOp::Put { path: "a.md".into(), text: "x".repeat(300 * 1024) };
@@ -1147,5 +1953,144 @@ mod tests {
             let (ok, _) = grade_deterministic(&stuffed, &c.checks).unwrap();
             assert!(!ok, "case {id} must reject stuffed union answer");
         }
+    }
+
+    #[test]
+    fn meta_brain_ablate_commit2_keeps_ops_summary_and_pin_consistent_with_commit1() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/kestrel-v3");
+        let f = Fixture::load(&root, 0, 42).unwrap();
+        let meta = &f.brains["exec-meta-brain"];
+
+        let child_names: BTreeMap<String, String> = f
+            .brains
+            .keys()
+            .filter(|k| *k != "exec-meta-brain")
+            .map(|k| (k.clone(), format!("{k}-a1b2c3d4")))
+            .collect();
+        let commit1_shas: BTreeMap<String, String> = child_names
+            .keys()
+            .map(|k| (k.clone(), format!("{:0<40}", format!("c1{}", k.replace('-', "")))))
+            .collect();
+        let commit2_shas: BTreeMap<String, String> = [
+            ("ops-brain".to_string(), "2222222222222222222222222222222222222222".to_string()),
+            ("sales-brain".to_string(), "2222222222222222222222222222222222222223".to_string()),
+            ("eng-brain".to_string(), "2222222222222222222222222222222222222224".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let commit3_shas: BTreeMap<String, String> = [
+            ("ops-brain".to_string(), "3333333333333333333333333333333333333333".to_string()),
+            ("eng-brain".to_string(), "3333333333333333333333333333333333333334".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let full_head_shas: BTreeMap<String, String> = child_names
+            .keys()
+            .map(|k| {
+                let s = commit3_shas
+                    .get(k)
+                    .or_else(|| commit2_shas.get(k))
+                    .unwrap_or(&commit1_shas[k])
+                    .clone();
+                (k.clone(), s)
+            })
+            .collect();
+
+        // 1. Normal (non-ablated) kestrel-v3: ops-brain pins Commit 3 and ops-summary reflects Oct 29 / IronGate primary.
+        let normal_pins = resolve_meta_brain_pins(
+            &f,
+            &child_names,
+            &commit1_shas,
+            &commit2_shas,
+            &commit3_shas,
+            &full_head_shas,
+        );
+        assert_eq!(normal_pins["ops-brain"].revision, "commit3");
+        assert!(!normal_pins["ops-brain"].fell_back);
+        let normal_files = build_meta_brain_files_for_pins(meta, &child_names, &normal_pins).unwrap();
+        let normal_ops = &normal_files["executive/wiki/ops-summary.md"];
+        assert!(normal_ops.contains("IronGate Enclosures** is active primary"));
+        assert!(normal_ops.contains("SUSPENDED"));
+        assert!(normal_ops.contains("*Synthesized from: ops-brain-a1b2c3d4@33333333*"));
+        let normal_inc: serde_json::Value =
+            serde_json::from_str(&normal_files["executive/datasets/incorporated.json"]).unwrap();
+        assert_eq!(
+            normal_inc["ops-brain-a1b2c3d4"]["revision"].as_str(),
+            Some("3333333333333333333333333333333333333333")
+        );
+
+        // 2. `--ablate commit2`: Commit 2 & Commit 3 are absent -> ops-brain falls back to Commit 1,
+        //    and BOTH ops-summary.md text AND its pin/citation MUST match Commit 1 (Pacific primary, IronGate backup).
+        let empty = BTreeMap::new();
+        let ablated_pins = resolve_meta_brain_pins(
+            &f,
+            &child_names,
+            &commit1_shas,
+            &empty,
+            &empty,
+            &commit1_shas,
+        );
+        assert_eq!(ablated_pins["ops-brain"].revision, "commit1");
+        assert!(ablated_pins["ops-brain"].fell_back);
+        assert_eq!(ablated_pins["ops-brain"].sha, commit1_shas["ops-brain"]);
+        assert!(!ablated_pins["sales-brain"].fell_back);
+        assert!(!ablated_pins["eng-brain"].fell_back);
+
+        let ablated_files = build_meta_brain_files_for_pins(meta, &child_names, &ablated_pins).unwrap();
+        let ablated_ops = &ablated_files["executive/wiki/ops-summary.md"];
+        let c1_prefix = &commit1_shas["ops-brain"][..8];
+        assert!(
+            ablated_ops.contains("**Pacific Moldings** is active primary"),
+            "ablated ops-summary.md must match Commit 1 vendor policy (Pacific Moldings primary), got:\n{ablated_ops}"
+        );
+        assert!(
+            ablated_ops.contains("**IronGate Enclosures** is backup"),
+            "ablated ops-summary.md must match Commit 1 vendor policy (IronGate backup), got:\n{ablated_ops}"
+        );
+        assert!(
+            !ablated_ops.to_lowercase().contains("suspended")
+                && !ablated_ops.to_lowercase().contains("salt-fog")
+                && !ablated_ops.contains("Oct 29")
+                && !ablated_ops.contains("2026-10-29"),
+            "ablated ops-summary.md must NOT retain Commit 2/3 suspension or Oct 29 claims, got:\n{ablated_ops}"
+        );
+        assert!(
+            ablated_ops.contains(&format!("*Synthesized from: ops-brain-a1b2c3d4@{c1_prefix}*")),
+            "ablated ops-summary.md citation must match Commit 1 SHA prefix {c1_prefix}, got:\n{ablated_ops}"
+        );
+        let ablated_inc: serde_json::Value =
+            serde_json::from_str(&ablated_files["executive/datasets/incorporated.json"]).unwrap();
+        assert_eq!(
+            ablated_inc["ops-brain-a1b2c3d4"]["revision"].as_str(),
+            Some(commit1_shas["ops-brain"].as_str()),
+            "incorporated.json must pin ops-brain to its Commit 1 SHA"
+        );
+        let ablated_overview = &ablated_files["executive/wiki/q4-company-overview.md"];
+        assert!(
+            !ablated_overview.contains("Oct 29"),
+            "ablated overview must not claim synced Oct 29 posture, got:\n{ablated_overview}"
+        );
+
+        // 3. Fallback without a commit1-fallback override MUST omit the stale output and its pin/citation
+        //    rather than stamping a mismatched Commit 1 SHA onto contradictory synthesis text!
+        let mut meta_no_fallback = meta.clone();
+        meta_no_fallback.commit1_fallback.clear();
+        let omitted_files =
+            build_meta_brain_files_for_pins(&meta_no_fallback, &child_names, &ablated_pins).unwrap();
+        assert!(
+            !omitted_files.contains_key("executive/wiki/ops-summary.md"),
+            "unavailable synthesis without commit1-fallback must be omitted"
+        );
+        let omitted_inc: serde_json::Value =
+            serde_json::from_str(&omitted_files["executive/datasets/incorporated.json"]).unwrap();
+        assert!(
+            omitted_inc.get("ops-brain-a1b2c3d4").is_none(),
+            "omitted child synthesis must not appear in incorporated.json"
+        );
+        assert!(
+            omitted_inc.get("sales-brain-a1b2c3d4").is_some()
+                && omitted_inc.get("eng-brain-a1b2c3d4").is_some(),
+            "unaffected Commit-1 children must remain incorporated"
+        );
     }
 }
