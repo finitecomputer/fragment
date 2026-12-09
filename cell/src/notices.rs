@@ -19,7 +19,7 @@ use crate::error::{CellError, CellResult};
 use crate::ledger::{LedgerNotices, Route};
 use crate::principal::calls::{DismissNoticeCall, ForgetNoticeAcksCall, MarkNoticesReadCall, NoticeAcks};
 use crate::registry::calls::Call;
-use crate::registry::invites::NoticesOf;
+use crate::registry::invites::{NoticesOf, RegistryNotices};
 use fragment_proto::notice::{DismissNotice, MarkNoticesRead};
 use fragment_proto::{ErrorCode, IdentityKind};
 
@@ -31,13 +31,15 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
         return Err(CellError::new(ErrorCode::Forbidden, "notices are a person's: an agent's owner is told of it"));
     }
     let person = who.identity.id;
+    let changelog = cfg.changelog_url(url);
     // a client that draws a notice's field, and every word of a card before
     // its actions (the shell's band), says so; any other is sent a Vault
     // ask's link in place of its field and its grant (`vault::notices`).
     // Every client is sent `quiet: true` notices, its own to keep out of a
     // banner (an inbox's alone: cell/shell/notifications.js, iOS's none).
     let fields = url.query_pairs().any(|(k, v)| k == "field" && v == "1");
-    let asked = serde_json::to_string(&NoticesOf { person: person.clone() }).map_err(|e| CellError::host(format!("a registry call: {e}")))?;
+    let asked = serde_json::to_string(&NoticesOf { person: person.clone(), changelog: changelog.clone() })
+        .map_err(|e| CellError::host(format!("a registry call: {e}")))?;
     let ((ledger, vault, computer, registry, moves), acks) = join(
         join5(
             // its body is `{}` (`NoticesOf {}`): the ledger reads none of it
@@ -59,10 +61,21 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
     let ledger_raw = ledger.map_err(CellError::from)?;
     let ledger: LedgerNotices = serde_json::from_slice(&ledger_raw)
         .map_err(|e| CellError::host(format!("ledger notices did not decode: {e}")))?;
+    let mut registry: RegistryNotices = serde_json::from_slice(&registry?)
+        .map_err(|e| CellError::host(format!("registry notices did not decode: {e}")))?;
     let platform = cfg.platform();
+    if !registry.unseated_announcements.is_empty() {
+        let recipient = fragment_core::notice::AnnouncementRecipient::classify(None, ledger.guest);
+        for a in registry.unseated_announcements {
+            if recipient.matches(a.audience) {
+                registry.notices.notices.push(fragment_core::notice::announcement_to_notice(&a, &platform, changelog.as_deref()));
+            }
+        }
+    }
     let fresh = fragment_core::notice::FreshSince { credit_at: ledger.credit_at, spending_at: ledger.spending_at };
     let ledger_bytes = serde_json::to_vec(&ledger.notices).map_err(|e| CellError::host(format!("ledger notices encode: {e}")))?;
-    let finalized = fragment_core::notice::finalize(&[&ledger_bytes, &vault?, &computer, &registry?, &moves?], &acks?, &platform, fresh)
+    let registry_bytes = serde_json::to_vec(&registry.notices).map_err(|e| CellError::host(format!("registry notices encode: {e}")))?;
+    let finalized = fragment_core::notice::finalize(&[&ledger_bytes, &vault?, &computer, &registry_bytes, &moves?], &acks?, &platform, changelog, fresh)
         .ok_or_else(|| CellError::host("an owner's notices did not decode as a notice list"))?;
     // stale read-only acks, guarded by `dismissed_at IS NULL AND read_at = ?`
     if !finalized.stale_acks.is_empty() {
