@@ -293,8 +293,11 @@ async fn a_join_is_followed_without_a_listing() {
 
 /// Goal (FIN-1133): notices that come while a chat is read fold into one
 /// read after it, however many come: a burst of a thousand records, each
-/// with its notice, is two reads at most. Method: a thousand records of a
-/// kind no turn starts at, written at once.
+/// with its notice, is two reads at most. Method: the chat's reads held
+/// while a thousand records of a kind no turn starts at are written at
+/// once, so the burst all comes while its first read is under way (on a
+/// slow machine a read could otherwise end between notices, each then a
+/// read of its own), then let go.
 #[tokio::test]
 async fn a_burst_of_notices_is_two_reads_at_most() {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
@@ -304,11 +307,15 @@ async fn a_burst_of_notices_is_two_reads_at_most() {
     following(&fake, 2).await;
     let before = fake.with(|w| w.reads_of(&talk, "chat"));
     fake.with(|w| {
+        w.hold_reads_of.insert(talk.clone());
         for n in 0..1000 {
             w.append(&talk, "chat", &person("paul"), json!({ "kind": "note", "n": n }));
         }
     });
     fake.until(WAIT, "a thousand notices sent", |w| w.notices_sent.iter().filter(|n| n.1 == talk).count() == 1000).await;
+    // every notice taken while the first read is held
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    fake.with(|w| w.hold_reads_of.remove(&talk));
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let reads = fake.with(|w| w.reads_of(&talk, "chat")) - before;
     assert!((1..=2).contains(&reads), "a thousand notices, {reads} reads");
