@@ -95,6 +95,91 @@ pub struct Notice {
     pub at: Option<i64>,
 }
 
+/// Who receives a broadcast announcement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AnnouncementAudience {
+    #[default]
+    All,
+    Seats,
+    Guests,
+}
+
+impl AnnouncementAudience {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnnouncementAudience::All => "all",
+            AnnouncementAudience::Seats => "seats",
+            AnnouncementAudience::Guests => "guests",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "all" => Some(AnnouncementAudience::All),
+            "seats" => Some(AnnouncementAudience::Seats),
+            "guests" => Some(AnnouncementAudience::Guests),
+            _ => None,
+        }
+    }
+}
+
+/// `POST /api/admin/notifications`: an operator creates a broadcast announcement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AnnouncementCreate {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub audience: AnnouncementAudience,
+    #[serde(default)]
+    pub level: NoticeLevel,
+    #[serde(default = "crate::default_true")]
+    pub quiet: bool,
+    #[serde(default, rename = "actionLabel", skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(default, rename = "actionOpen", skip_serializing_if = "Option::is_none")]
+    pub action_open: Option<String>,
+    #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+/// One broadcast announcement stored in the Registry (`/api/admin/notifications`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Announcement {
+    pub id: String,
+    pub kind: String,
+    pub audience: AnnouncementAudience,
+    pub level: NoticeLevel,
+    pub quiet: bool,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, rename = "actionLabel", skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(default, rename = "actionOpen", skip_serializing_if = "Option::is_none")]
+    pub action_open: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: i64,
+    #[serde(rename = "createdBy")]
+    pub created_by: String,
+    #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, rename = "retractedAt", skip_serializing_if = "Option::is_none")]
+    pub retracted_at: Option<i64>,
+}
+
+/// `GET /api/admin/notifications`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AnnouncementList {
+    pub announcements: Vec<Announcement>,
+}
+
 /// `POST /api/notices/read`: mark these notice IDs as read in the inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

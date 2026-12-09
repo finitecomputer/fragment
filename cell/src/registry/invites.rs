@@ -72,11 +72,23 @@ impl Call for InvitesFor {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct NoticesOf {
     pub person: String,
+    #[serde(default)]
+    pub changelog: Option<String>,
+}
+
+/// Internal answer of `Registry::notices_of`: notices whose audience is already
+/// resolved (plus `unseated_announcements` when `mine.seat` is `None`, filtered
+/// in `notices::route` against the person's actual ledger standing to match `/api/seat`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RegistryNotices {
+    pub notices: fragment_proto::notice::NoticeList,
+    #[serde(default)]
+    pub unseated_announcements: Vec<fragment_proto::notice::Announcement>,
 }
 
 impl Call for NoticesOf {
     const PATH: &'static str = "/invites/notices";
-    type Answer = fragment_proto::notice::NoticeList;
+    type Answer = RegistryNotices;
 }
 
 /// `POST /invites/answer`: the asker's yes (`yes`) or no to `fragment`'s
@@ -322,7 +334,7 @@ impl RegistryCell {
     /// then the requests for access to their fragments, the newest first.
     /// A seat's lapse and its return are told their pages by their ledger,
     /// whose standing follows the seat (`ledger.rs` `told`).
-    fn notices_of(&self, b: NoticesOf) -> CellResult<fragment_proto::notice::NoticeList> {
+    fn notices_of(&self, b: NoticesOf) -> CellResult<RegistryNotices> {
         use fragment_core::registry::said;
         let mine = self.my_seat(&b.person)?;
         let sold = self.cfg.stripe().is_ok();
@@ -341,7 +353,20 @@ impl RegistryCell {
         });
         // the requests for access to their fragments (asks.rs)
         let asked = self.asked_of(&b.person)?;
-        Ok(fragment_proto::notice::NoticeList { notices: seat.into_iter().chain(invites).chain(asked).collect(), changelog: None })
+        let (announced, unseated_announcements) = match mine.seat.as_ref() {
+            Some(s) => {
+                let recipient = fragment_core::notice::AnnouncementRecipient::classify(Some(s.good), false);
+                (self.announcements_for(&b.person, recipient, b.changelog.as_deref())?, vec![])
+            }
+            None => (vec![], self.announcements_unseated(&b.person)?),
+        };
+        Ok(RegistryNotices {
+            notices: fragment_proto::notice::NoticeList {
+                notices: seat.into_iter().chain(invites).chain(asked).chain(announced).collect(),
+                changelog: None,
+            },
+            unseated_announcements,
+        })
     }
 
     /// The email of `person`'s that `fragment`'s invite waits on for their
