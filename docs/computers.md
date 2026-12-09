@@ -449,10 +449,10 @@ before the container starts, at once, so the guest's first request never
 races them (`cell/intercepts.mjs`): the platform's hosts and the catalog's
 providers', asking nothing. Its agents' Vault secrets' hosts are asked of
 its owner's Vault: beside the container's start when the start holds its
-guest until it lets it go (a restore's gate; a snapshot's hold, when its
-save was held), and caught before that; before the start when its guest
-runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
-no guest runs with one uncaught. A container takes 128 intercept
+guest until it lets it go (a restore's gate), and caught before that;
+before the start when its guest may run at once (a fresh start, a disk,
+or a snapshot, whose sleep's hold lasts its lifetime from its write: "The
+hold"), so no guest runs with one uncaught. A container takes 128 intercept
 entries, and one past them fails its start: a host costs 2 on each scheme
 it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
 catalog and Vault host on HTTPS alone. An intercept is never taken back
@@ -566,25 +566,49 @@ only to itself.
 ### The hold
 
 A handshake before every save. The DO removes `/run/computer/held`,
-touches `/run/computer/hold` and `/run/computer/saving`, and waits up to
-`HOLD_WAIT_MS` (20 s) for the guest to touch `/run/computer/held`: its
+writes `/run/computer/hold` and `/run/computer/saving` (their end in
+each: "The markers' end", below), and waits up
+to `HOLD_WAIT_MS` (20 s) for the guest to touch `/run/computer/held`: its
 answer that it claims nothing now (no claim in flight, none new while the
 hold exists) and has copied what a hot copy would tear. Then the DO
 saves. An awake save lets go of the hold (it removes `hold`, `held`, and
 `unheld`) once its home's record is taken, the rest of `/data` with the
 copies in it, and takes its work's while its guest works: the hold never
 made the work whole (what the guest already claimed writes to it during
-any save, and nothing in it is copied under the hold). `/run/computer/saving`
-stays in place until `/data/work` and the post-save disk read finish, so
-the guest's load watcher ignores the backup's own CPU and network without
-blocking new claims; the DO removes it when the save ends or fails, and
-retries via the lifecycle alarm if that cleanup fails transiently or an
-isolate restarts mid-cleanup (never touching a newer save's marker), while
-the bridge also ignores a marker older than 15 minutes (`SAVING_MARKER_MAX_AGE_MS`). A
-sleep keeps both until its container is gone. A guest that never answers
-is saved anyway, the save recorded as not `held`. What the guest already
-claimed may run on. A fresh container never has the files: the DO removes
-them from one started from a snapshot.
+any save, and nothing in it is copied under the hold). A sleep keeps the
+hold until its container is gone. A guest that never answers is saved
+anyway, the save recorded as not `held`. What the guest already claimed
+may run on. A fresh container never has the files: the DO removes them
+from one started from a snapshot. An awake save's disk read after it
+runs only once a let-go just before it landed, so a turn waiting on the
+hold never waits behind it.
+
+- **The save's marker.** `/run/computer/saving` stays past the hold,
+  until `/data/work` and the disk read after the save are done: until
+  then the guest's load watcher takes the computer's CPU and network for
+  the save's own, never its agents' work, while new turns are claimed as
+  ever.
+
+- **The markers' end.** `hold` and `saving` each hold how long they
+  last: one decimal line, `MARKED_MS` in milliseconds (the longest the
+  lifecycle holds a guest: a sleep's hold, save and stop, each to its
+  deadline, 20.5 minutes), written at the hold's touch
+  (`fragment_core::computer::hold_mark`). A guest believes each that long
+  from the file's mtime, on its own clock alone (so no skew between the
+  DO's clock and the guest's reaches it), or until the DO removes it; one
+  whose end is more than 30 minutes ahead (dated ahead, its clock set
+  back) it believes not at all. A touch keeps a marker up that long
+  again: a move onto a disk touches them at each look at its job
+  (`HOLD_KEEP`), since it can outlast them and its image keeps the
+  copies it staged for the save only while it is held. The DO removes
+  them when the save ends, fails or is cancelled, each let-go in one try
+  that is never retried (FIN-1176): one that is lost ends with its
+  lifetime, so no lost removal keeps a guest from its turns. A newer hold
+  writes its own over them. A start from a snapshot lets go
+  in one try too, its guest perhaps already running (its markers' time
+  passed), so a failed let-go fails no start. A guest reads a marker with
+  no lifetime (from a release before it was written) as before: `hold`
+  while it exists, `saving` 15 minutes from its mtime.
 
 - **What the save leaves out.** `held` may name, one per line, what the
   save of `/data` leaves out: gitignore patterns relative to `/data`, the

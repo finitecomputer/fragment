@@ -14,7 +14,8 @@ impl ComputerCell {
     /// `hang-backups {ms}` makes its container's backups never answer, as a
     /// sick one's (r4, r6), and bounds its saves' backups by `ms` (0: its
     /// shim back); `hold-saves {on}` holds each save before its backups
-    /// until it is let go (`on: false`), within their budget; `alive-check
+    /// until it is let go (`on: false`), within their budget, and
+    /// `hold-work {on}` past its home's, before its work's; `alive-check
     /// {ms, freeze}` makes its next start wait
     /// `ms` for its guest to read its view, as a start from a snapshot does,
     /// with `freeze` its guest stopped so it never does (#362); `always-on
@@ -112,6 +113,14 @@ impl ComputerCell {
                 console_log!("{}", json!({ "computer": id, "lever": "hold-saves", "on": on }));
                 Ok(json!({ "computer": id, "holdSaves": on }))
             }
+            "hold-work" => {
+                // its saves wait past their home's backup, before their
+                // work's, while on (off: the one waiting goes on)
+                let on = b.on.ok_or_else(|| CellError::invalid("hold-work names on: true or false"))?;
+                if on { self.set_meta(MetaKey::HoldWork, "1")? } else { self.delete_meta(MetaKey::HoldWork)? }
+                console_log!("{}", json!({ "computer": id, "lever": "hold-work", "on": on }));
+                Ok(json!({ "computer": id, "holdWork": on }))
+            }
             "snapshot-bound" => {
                 // its next sleep's snapshot is given `ms`, as one after a
                 // slow save is (0: what its sleep leaves it)
@@ -152,14 +161,13 @@ impl ComputerCell {
                 console_log!("{}", json!({ "computer": id, "lever": b.op, "ms": ms }));
                 Ok(json!({ "computer": id, "slowTell": ms }))
             }
-            "fail-starts" | "fail-takeover-destroys" | "fail-unmark" => {
+            "fail-starts" | "fail-takeover-destroys" | "fail-unhold" => {
                 // the next `times` starts fail with their container up, or
                 // the next takeovers' destroys leave it running, or the next
-                // final save unmarks fail before removing `/run/computer/saving`
-                // (0: none)
+                // let-gos of a hold fail before their `rm` (0: none)
                 let key = match b.op.as_str() {
                     "fail-starts" => MetaKey::FailStarts,
-                    "fail-unmark" => MetaKey::FailUnmark,
+                    "fail-unhold" => MetaKey::FailUnhold,
                     _ => MetaKey::FailTakeOverDestroys,
                 };
                 let times = b.times.filter(|t| *t <= LEVER_FAILS_MAX).ok_or_else(|| CellError::invalid("it names its times, 0 to 10"))?;
@@ -394,8 +402,6 @@ impl ComputerCell {
                 v["heard"] = json!(self.heard_ms.get());
                 v["heldUntil"] = json!(life.held_until_ms());
                 v["saveDue"] = json!(life.save_due_ms());
-                v["unmarkDue"] = json!(life.unmark_due_ms());
-                v["unmarkOwed"] = json!(life.unmark_owed());
                 v["phase"] = json!(life.phase);
                 v["failures"] = json!(life.failures());
                 // a container runs for this object, whichever start's
@@ -406,6 +412,9 @@ impl ComputerCell {
                 v["hangBackups"] = json!(self.meta(MetaKey::HangBackups)?.and_then(|n| n.parse::<i64>().ok()).unwrap_or(0));
                 v["holdSaves"] = json!(self.meta(MetaKey::HoldSaves)?.is_some());
                 v["stallUnhold"] = json!(self.meta(MetaKey::StallUnhold)?.is_some());
+                // a lever's hold on its work: "1" set, "waiting" with a save at it
+                v["holdWork"] = json!(self.meta(MetaKey::HoldWork)?);
+                v["failUnhold"] = json!(self.meta(MetaKey::FailUnhold)?.and_then(|n| n.parse::<u32>().ok()).unwrap_or(0));
                 // a lever's slow snapshot not yet taken (taken as it begins)
                 v["slowSnapshot"] = json!(self.meta(MetaKey::SlowSnapshot)?.is_some());
                 // a lever's slow tell not yet taken (taken as its wait begins)
