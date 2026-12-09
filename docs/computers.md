@@ -309,7 +309,7 @@ steps; its "no reply yet" waits until it is up):
   back to, and that the newer files are kept and can still be exported.
 - `awake`: one of its agents keeps it awake (below, "Awake holds"): its
   agent, in that agent's chat, the agent's own words, the time it can sleep
-  again, and Stop (`POST /api/computers/{id}/awake/stop {agent}`).
+  again, and Stop (`POST /api/computers/{id}/awake/stop {agent, since}`, that hold's).
 - `update`: it is awake, with no keepalive open, on another version than
   its next start runs, until its owner puts that version off. While its
   save may not restore beside the new image, it says to make room first,

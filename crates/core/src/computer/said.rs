@@ -33,6 +33,13 @@ fn body(key: &str, value: impl Into<Value>) -> Value {
     Value::Object(m)
 }
 
+/// An awake notice's Stop: `{agent, since}` (`AwakeStop`), that hold's.
+fn stop_hold(agent: &str, since: i64) -> Value {
+    let mut b = body("agent", agent);
+    b["since"] = since.into();
+    b
+}
+
 /// The OK of a notice that its newest save did not fit its disk:
 /// `{life, tooBig}` (`NoticeSeen`).
 fn seen_too_big(life: u64) -> Value {
@@ -169,7 +176,7 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
         ComputerNotice::Awake { agent, reason, since, until } => Notice {
             text: Some(format!("Your agent asked, for: {reason}")),
             until: Some(Until { at: *until, said: "It can sleep again".into() }),
-            actions: vec![NoticeAction::post("Stop", at("awake/stop"), body("agent", agent.as_str())).done("Your computer can sleep now")],
+            actions: vec![NoticeAction::post("Stop", at("awake/stop"), stop_hold(agent, *since)).done("Your computer can sleep now")],
             agent: Some(agent.clone()),
             ..notice(format!("awake:{agent}:{since}"), "awake", NoticeLevel::Info, "Your computer is staying awake".into())
         },

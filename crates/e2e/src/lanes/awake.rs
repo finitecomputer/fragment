@@ -29,7 +29,7 @@ const CHECKS: [&str; 7] = [
     "its owner is told: the agent's words, when it can sleep again, and Stop, on the agent's chat; asked again sooner, its end stays",
     "held past its idle wait (its clock moved on 30 minutes after its turn), it stays awake, its work saved, still told",
     "its owner's page shows the hold docked in the agent's chat, at 1280 and 390 px, light and dark",
-    "its owner's Stop, pressed on that page, ends the hold and it sleeps at once, told no more; no one else stops it, and a Stop again is nothing",
+    "its owner's Stop, pressed on that page, ends the hold and it sleeps at once, told no more; no one else stops it, a Stop of an older hold's notice ends none newer, and a Stop again is nothing",
     "the agent's own end (fragment awake --end) lets it sleep too: its hold and its notice gone",
 ];
 
@@ -145,7 +145,7 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
             && n["until"]["at"] == until
             && n["actions"][0]["label"] == "Stop"
             && n["actions"][0]["post"] == stop.as_str()
-            && n["actions"][0]["body"] == json!({ "agent": agent })
+            && n["actions"][0]["body"] == json!({ "agent": agent, "since": first["since"] })
             && again["until"] == until
             && renamed["text"].as_str().is_some_and(|t| t.contains("the crawl, part two")),
         json!({ "notice": n, "again": again, "renamed": renamed }),
@@ -185,7 +185,11 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     );
 
     // ---- its owner's Stop, pressed on that page
-    let theirs = api.signed(&stranger, "POST", &stop, Some(&json!({ "agent": agent })))?;
+    let this = json!({ "agent": agent, "since": first["since"] });
+    let theirs = api.signed(&stranger, "POST", &stop, Some(&this))?;
+    // a Stop of an older hold's notice (one seen in a tab not read again)
+    let older = api.signed(&owner, "POST", &stop, Some(&json!({ "agent": agent, "since": first["since"].as_i64().unwrap_or(0) - 1 })))?;
+    let kept = older.status == 200 && older.body["phase"] == "awake" && told(api, &owner)?["title"] == TITLE;
     chrome.viewport(&page, 1280, 800, false)?;
     chrome.color_scheme(&page, "light")?;
     let shown = chrome.until(&page, &format!("{DOCKED} !== null"), Duration::from_secs(20));
@@ -193,11 +197,11 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     let done = pressed && chrome.until(&page, "document.body.innerText.includes('Your computer can sleep now')", Duration::from_secs(20));
     let asleep = pressed && s.eventually(WAKE, || phase(api, &owner, &id) == "asleep");
     let gone = asleep && chrome.until(&page, &format!("!document.body.innerText.includes({})", Value::from(TITLE)), Duration::from_secs(20));
-    let twice = api.signed(&owner, "POST", &stop, Some(&json!({ "agent": agent })))?;
+    let twice = api.signed(&owner, "POST", &stop, Some(&this))?;
     s.ok(
         CHECKS[5],
-        theirs.status == 404 && done && asleep && gone && told(api, &owner)?.is_null() && twice.status == 200 && twice.body["phase"] == "asleep",
-        json!({ "theirs": theirs.status, "pressed": pressed, "done": done, "asleep": asleep, "gone": gone, "twice": [twice.status, &twice.body["phase"]] }),
+        theirs.status == 404 && kept && done && asleep && gone && told(api, &owner)?.is_null() && twice.status == 200 && twice.body["phase"] == "asleep",
+        json!({ "theirs": theirs.status, "older": [older.status, &older.body["phase"]], "kept": kept, "pressed": pressed, "done": done, "asleep": asleep, "gone": gone, "twice": [twice.status, &twice.body["phase"]] }),
     );
     chrome.close(page)?;
 
