@@ -145,6 +145,28 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   nothing, `UNBOUND`, `BINDS`, `FORGETS_UNBOUND` and `bind_lives` go, and
   the router passes every frame session resolved.
 
+## Vault grants from before lives were kept
+
+- **Shortcut:** a Vault grant names the life it was granted to
+  (`Secret::lives`, FIN-678). One from before names none: it binds to
+  the first life of its name that uses it (`fragment_core::vault::
+  LifeUse::Binds`, vault.rs `bind_legacy`), and a fragment's delete marks
+  each such grant to its name as the ended life's (fragment.rs
+  `forget_grants`, `vault/ended`), so the name made again binds none. The
+  registry asks every person's Vault, once, to bind them all to the life
+  holding each name (registry/vaults.rs, Registry step 21's
+  `vault_binds`; vault.rs `bind_all`).
+- **Why:** no agent or app lost a grant at the deploy that began naming
+  lives.
+- **Risk:** a grant whose life ended before deletes marked it, its name
+  made again since, binds to the new life, as `Binds` does today:
+  nothing recorded which life it was granted to.
+- **Delete when:** production's log says the sweep is done (a
+  `vault-binds` line with `done: true`), by 2026-12-22. Then a Registry
+  step drops `vault_binds`; a grant naming no life is used by none;
+  `LifeUse::Binds`, `bind_legacy`, `rules::ended`, `vault/ended`,
+  fragment.rs `forget_grants`, `bind_all` and the sweep go.
+
 ## Seats held before their history began have no entry
 
 - **Shortcut:** an org's seat history (docs/billing.md, "Seat history")
