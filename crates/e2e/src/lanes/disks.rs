@@ -696,8 +696,8 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = moving_sleep(s, api, &owner, &id);
 
     // too little room on its container's disk (FIN-1204): its move waits,
-    // its owner told, until a sleep with room moves it (its next start's
-    // container is fresh, the crowd gone with the one before)
+    // its owner told, until a sleep with room moves it (its agent takes
+    // the crowd back: a start from its container's snapshot still has it)
     let (owner, id, talker) = saves_computer(s, api)?;
     let crowded = talker.said(s, api, &owner, &format!("crowd {CROWD_FREE_MIB}"))?;
     let slept = moving_sleep(s, api, &owner, &id);
@@ -706,12 +706,13 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     let told = notices.as_array().is_some_and(|n| n.iter().any(|v| v["kind"] == "disk_filling"));
     let waited = lines(s, &id).into_iter().any(|l| l["move"] == "not now" && l["why"] == "its copy waits for room");
     let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    let roomy = talker.said(s, api, &owner, &format!("crowd {UNCROWD_MIB}"))?;
     let moved = moving_sleep(s, api, &owner, &id);
     let after = moved_state(api, &id);
     s.ok(
         MOVE_CHECKS[11],
-        first_line(&crowded).starts_with("crowded ") && slept && row["disk"] == false && row["move"]["tries"] == 0 && row["move"]["life"].is_null() && told && (!local || waited) && read == "read disk/moved.txt: one" && restored["from"] != "disk" && moved && after["disk"] == true,
-        json!({ "crowded": crowded, "row": row, "notices": notices, "lineSaysWaits": waited, "read": read, "restored": restored, "after": after }),
+        first_line(&crowded).starts_with("crowded ") && slept && row["disk"] == false && row["move"]["tries"] == 0 && row["move"]["life"].is_null() && told && (!local || waited) && read == "read disk/moved.txt: one" && restored["from"] != "disk" && first_line(&roomy).starts_with("crowded ") && moved && after["disk"] == true,
+        json!({ "crowded": crowded, "row": row, "notices": notices, "lineSaysWaits": waited, "read": read, "restored": restored, "roomy": roomy, "after": after }),
     );
     let _ = moving_sleep(s, api, &owner, &id);
     big_move(s, api)
@@ -721,6 +722,8 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
 /// move's copy needs (images/bridge/src/moving.rs, `COPY_ROOM_BYTES`), at
 /// most the room its owner is told at, and room enough for its sleep's save.
 const CROWD_FREE_MIB: u32 = 2048;
+/// More than any container's disk has free: `crowd` takes nothing.
+const UNCROWD_MIB: u32 = 1 << 20;
 
 /// A big move, asked for by `FRAGMENT_E2E_MOVE_FILL_MIB` (MiB of `/data`,
 /// written 256 MiB a message): too slow for every run, and on a node

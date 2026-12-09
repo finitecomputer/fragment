@@ -61,11 +61,12 @@
 //!   The reply: `filled <path> <bytes>`, or `fill refused: <why>`;
 //! - `crowd <MiB>`: the container's disk left with at most `<MiB>` MiB
 //!   free, by a file outside the data, allocated and never written (no
-//!   save holds it, and its next start never has it): a computer whose
-//!   restored `/data` takes its disk, whose move onto a disk waits for room
-//!   (FIN-1204). Refused on a disk bigger than a container's own (this
-//!   host's, under Docker). The reply: `crowded <bytes free>`, or `crowd
-//!   refused: <why>`;
+//!   save holds it; a container snapshot may): a computer whose restored
+//!   `/data` takes its disk, whose move onto a disk waits for room
+//!   (FIN-1204). It replaces the one before, so more MiB than are free
+//!   takes nothing back. Refused on a disk bigger than a container's own
+//!   (this host's, under Docker). The reply: `crowded <bytes free>`, or
+//!   `crowd refused: <why>`;
 //! - `write <path> <text>`: the text in the file `<path>` under the data
 //!   root (`/data`), and `read <path>`: that file's text, or `none` (what a
 //!   save kept, and left out);
