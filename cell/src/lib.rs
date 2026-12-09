@@ -34,6 +34,8 @@
 
 // public: only the admin Worker's build calls its router (`fetch` below)
 pub mod admin;
+// public: only the cleaner Worker's build calls its route (`fetch` below)
+pub mod cleaner;
 mod across;
 mod ai;
 mod address;
@@ -159,7 +161,9 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // `queue`) and every object class. The operators' admin is the same crate
 // built with the `admin` feature, a Worker of its own (admin.rs): its
 // `fetch` is the admin's router, and it exports no class, reaching the
-// cell's objects through bindings to the cell's script. Only the exports
+// cell's objects through bindings to the cell's script. The disks' cleaner
+// is a third (`cleaner`, cleaner.rs: FIN-783), which binds the bucket
+// alone and exports no class either. Only the exports
 // differ, each cfg'd here or at its class (its export and its object
 // impl: "exported by the cell's build alone"), never the code they call:
 // link-time optimization keeps in each Wasm only what its exports reach,
@@ -182,11 +186,12 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // into its module alone (`#[cfg(feature = "search_index")]`), its callers'
 // into the cell's. A build is one of these, never two at once.
 #[cfg(any(
-    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer")),
-    all(feature = "admin", any(feature = "search_index", feature = "computer")),
-    all(feature = "search_index", feature = "computer"),
+    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "cleaner")),
+    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "cleaner")),
+    all(feature = "search_index", any(feature = "computer", feature = "cleaner")),
+    all(feature = "computer", feature = "cleaner"),
 ))]
-compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index` or `computer` (xtask/src/build.rs)");
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer` or `cleaner` (xtask/src/build.rs)");
 
 #[cfg(feature = "cell")]
 #[event(queue)]
@@ -233,6 +238,16 @@ fn strict_transport(resp: Response, scheme: &str) -> Result<Response> {
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     match admin::route(req, &env).await {
+        Ok(resp) => Ok(resp),
+        Err(e) => e.response(),
+    }
+}
+
+/// The cleaner Worker's `fetch` (cleaner.rs): a sleeping computer's pass.
+#[cfg(feature = "cleaner")]
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    match cleaner::route(req, &env).await {
         Ok(resp) => Ok(resp),
         Err(e) => e.response(),
     }

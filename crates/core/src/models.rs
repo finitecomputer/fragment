@@ -3861,6 +3861,8 @@ mod tests {
         assert_eq!((t.upstream.model(), t.price), ("@cf/openai/whisper-large-v3-turbo", crate::transcribe::Price::Neurons { milli_a_minute: 46_630 }));
         assert!(m.slots.iter().all(|s| s.name != crate::transcribe::TRANSCRIPTION), "no chat slot");
         assert_eq!(m.cost_keys(), Models::defaults().cost_keys(), "the same rows whatever the slots");
+        // a catalog leaves room for these and the platform's own (Codex on PR 4)
+        assert_eq!(m.cost_keys().len() + crate::price::platform_keys().len(), crate::price::KEYS_RESERVED);
         let listed = legacy(&json!({ "transcription": whisper })).unwrap();
         assert_eq!(listed["transcription"], whisper, "the old shape's lifted, as embeddings'");
         let local = json!({ "transcription": { "provider": "openai", "base_url": "http://127.0.0.1:18092/v1", "model": "whisper-large-v3", "price": { "audio_minute": 0.006 } } });
