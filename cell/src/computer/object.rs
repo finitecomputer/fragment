@@ -4406,11 +4406,11 @@ impl ComputerCell {
                 let b: calls::Awake = decode(&body)?;
                 reply::<calls::Awake>(self.awake(b).await)
             }
-            calls::AwakeEnd::PATH => {
-                let b: calls::AwakeEnd = decode(&body)?;
+            <AwakeStop as Call>::PATH => {
+                let b: AwakeStop = decode(&body)?;
                 self.runs(&b.agent)?;
-                self.awake_ended(&b.agent, None).await?;
-                reply::<calls::AwakeEnd>(Ok(AwakeHeld { since: None, until: None, always_on: self.lifecycle()?.always_on() }))
+                self.awake_ended(&b.agent, b.since).await?;
+                reply::<AwakeStop>(Ok(AwakeHeld { since: None, until: None, always_on: self.lifecycle()?.always_on() }))
             }
             // its owner's seat, as the registry pushes it (registry/orgs.rs)
             calls::AlwaysOn::PATH => {
@@ -4745,7 +4745,7 @@ impl ComputerCell {
                 // its owner's Stop of an agent's awake hold (FIN-1198): it
                 // sleeps as it would have with none, held or not
                 let b: AwakeStop = body_json(&mut req).await?;
-                self.awake_ended(&b.agent, Some(b.since)).await?;
+                self.awake_ended(&b.agent, b.since).await?;
                 json_response(&self.view().await?)
             }
             (Method::Post, ["notices", "later"]) => {
@@ -4993,18 +4993,18 @@ impl ComputerCell {
     /// awake, not asked from a turn, `AWAKE_HOLDS_MAX` kept). One always on
     /// keeps none, and says so.
     async fn awake(&self, b: calls::Awake) -> CellResult<AwakeHeld> {
-        let id = self.must(MetaKey::Id)?;
+        self.must(MetaKey::Id)?;
         self.runs(&b.agent)?;
         if let Some(why) = awake_ask_refused(&b.reason, b.for_ms) {
             return Err(CellError::invalid(why));
         }
-        let (agent, for_ms) = (b.agent.clone(), b.for_ms);
-        if let Some(why) = self.drive(Event::AwakeAsked { agent: b.agent, reason: b.reason, for_ms }).await? {
+        let agent = b.agent.clone();
+        // its line is the event's (`drive`, one line per event)
+        if let Some(why) = self.drive(Event::AwakeAsked { agent: b.agent, reason: b.reason, for_ms: b.for_ms }).await? {
             return Err(CellError::new(ErrorCode::Conflict, why));
         }
         let life = self.lifecycle()?;
         let hold = life.awake_holds().find(|h| h.agent == agent);
-        self.say(json!({ "computer": id, "awake": hold.is_some(), "forMs": for_ms }), json!({ "agent": agent }));
         Ok(AwakeHeld { since: hold.map(|h| h.since_ms), until: hold.map(|h| h.until_ms), always_on: life.always_on() })
     }
 
@@ -5014,7 +5014,6 @@ impl ComputerCell {
     async fn awake_ended(&self, agent: &str, since: Option<i64>) -> CellResult<()> {
         if self.lifecycle()?.awake_holds().any(|h| h.agent == agent && since.is_none_or(|s| s == h.since_ms)) {
             self.drive(Event::AwakeEnded { agent: agent.to_string(), since }).await?;
-            self.say(json!({ "computer": self.meta(MetaKey::Id)?, "awake": "ended" }), json!({ "agent": agent }));
         }
         Ok(())
     }
