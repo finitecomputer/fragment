@@ -172,13 +172,6 @@ pub(crate) async fn notices_for(env: &Env, who: &str) -> CellResult<Response> {
     send_api(env, who, Method::Get, &fragment_core::computer::default_computer_of(who), "https://computer.internal/api/notices".into(), &[]).await
 }
 
-/// `/api/computers/{rest}` asked of computer `id` as `who`, its owner, by
-/// the cell itself: an operator's act that is the owner's own
-/// (admin/running.rs), never another way in.
-pub(crate) async fn api_as(env: &Env, who: &str, method: Method, id: &str, rest: &[&str], body: &[u8]) -> CellResult<Response> {
-    forward(env, who, method, id, rest, body).await
-}
-
 /// Hands `/api/computers/{rest}` to computer `id`, as `/api/f/{name}/…` is
 /// handed to its fragment: the computer checks who is asking
 /// (`ComputerCell::api`). Asked again while it refuses this release (it

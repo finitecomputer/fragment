@@ -213,8 +213,8 @@ async fn mount_disk() {
 
 /// Its disk's final flush, waited for (fragment_bridge::disk::flush).
 async fn flush_disk() {
-    if let Some((flushed, ms)) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
-        ev!("bridge.disk_flushed", { "flushed": flushed, "ms": ms });
+    if let Some(f) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
+        ev!("bridge.disk_flushed", { "flushed": f.flushed, "unmounted": f.unmounted, "ms": f.ms, "termed": f.ended.termed, "killed": f.ended.killed, "left": f.ended.left });
     }
 }
 

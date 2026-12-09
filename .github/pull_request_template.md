@@ -7,3 +7,5 @@
 ## Why this design
 
 However you want to explain your work: the design, what you weighed, which pattern it follows (One Right Way, One Pipe, Untangle, or none), and how you validated it (AGENTS.md, "Proving your work"): what ran, the proof of the change itself, and the gaps.
+
+**Zoom out:** what was it about the codebase that implied this was the right solution, and what would a different world look like where this feature was easier to build or not even necessary?

@@ -1180,7 +1180,8 @@ impl Catalog {
     }
 
     /// Each name the book prices for this catalog has one price, and the
-    /// book holds them all (`price::PRICES_MAX`): a charge's unit at
+    /// book holds them all with its own keys beside them
+    /// (`price::PRICES_MAX`, less `price::KEYS_RESERVED`): a charge's unit at
     /// another price than a name already priced (a part's, another
     /// charge's) is refused, never priced as whichever came first.
     fn priced_once(&self) -> Result<(), CatalogError> {
@@ -1195,7 +1196,7 @@ impl Catalog {
                 None => seen.push((key, micros, per)),
             }
         }
-        match seen.len() <= crate::price::PRICES_MAX {
+        match seen.len() + crate::price::KEYS_RESERVED <= crate::price::PRICES_MAX {
             true => Ok(()),
             false => Err(CatalogError::TooMany(seen.len())),
         }

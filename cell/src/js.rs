@@ -710,10 +710,11 @@ pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec
 /// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
 /// them, at most `pages` pages (1000 objects each) and none after
 /// `until_ms` (a page that has not answered by then is given up): none when
-/// that was not the whole of it. A computer's disk is counted so for its
-/// owner's ledger (computer.rs `Count`).
+/// that was not the whole of it. Each object is handed to `each` (its key
+/// below `prefix`, its size) as it is listed. A computer's disk is counted
+/// so for its owner's ledger (computer/object.rs `Count`).
 #[cfg(feature = "computer")]
-pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize, until_ms: i64) -> CellResult<Option<u64>> {
+pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize, until_ms: i64, each: &mut dyn FnMut(&str, u64)) -> CellResult<Option<u64>> {
     assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
     let bucket = env.bucket(bucket)?;
     let (mut bytes, mut after) = (0u64, None::<String>);
@@ -728,6 +729,9 @@ pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usiz
             futures_util::future::Either::Right(_) => return Ok(None),
         };
         let objects = listed.objects();
+        for o in &objects {
+            each(o.key().strip_prefix(prefix).unwrap_or_default(), o.size());
+        }
         bytes = objects.iter().map(|o| o.size()).fold(bytes, u64::saturating_add);
         if !listed.truncated() {
             return Ok(Some(bytes));
@@ -735,6 +739,65 @@ pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usiz
         after = Some(objects.last().map(|o| o.key()).ok_or_else(|| CellError::host("R2 listed an empty page with more after it"))?);
     }
     Ok(None)
+}
+
+/// An object as R2 lists it: its key, size and upload time (ms).
+pub struct Listed {
+    pub key: String,
+    pub size: u64,
+    pub uploaded_ms: i64,
+}
+
+/// What `bucket` (a binding's name) holds under `prefix`, in key order, at
+/// most `pages` pages (1000 objects each): the objects, and whether that was
+/// all of them. The cleaner's listing of a disk (cleaner.rs).
+pub async fn blob_listed(env: &Env, bucket: &str, prefix: &str, pages: usize) -> CellResult<(Vec<Listed>, bool)> {
+    assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
+    let bucket = env.bucket(bucket)?;
+    let (mut out, mut after) = (Vec::new(), None::<String>);
+    for _ in 0..pages {
+        let mut listing = bucket.list().prefix(prefix);
+        if let Some(a) = after.take() {
+            listing = listing.start_after(a);
+        }
+        let listed = listing.execute().await?;
+        out.extend(listed.objects().iter().map(|o| Listed { key: o.key(), size: o.size(), uploaded_ms: o.uploaded().as_millis() as i64 }));
+        if !listed.truncated() {
+            return Ok((out, true));
+        }
+        after = Some(out.last().map(|o| o.key.clone()).ok_or_else(|| CellError::host("R2 listed an empty page with more after it"))?);
+    }
+    Ok((out, false))
+}
+
+/// Puts `bytes` at `key` in `bucket` (a binding's name) only if nothing is
+/// there (`if-none-match: *`, as a disk's route puts, cell/fpac.mjs), R2
+/// checking them against their SHA-256 as it stores them: whether it was
+/// put. A compaction's new objects (cleaner.rs).
+pub async fn blob_put_new(env: &Env, bucket: &str, key: &str, bytes: &[u8], sha256: &[u8; 32]) -> CellResult<bool> {
+    let bucket = env.bucket(bucket)?;
+    let only = worker::web_sys::Headers::new().map_err(|e| CellError::host(format!("headers: {}", js_message(&e))))?;
+    only.set("if-none-match", "*").map_err(|e| CellError::host(format!("headers: {}", js_message(&e))))?;
+    let options = Object::new();
+    set(&options, "onlyIf", only);
+    set(&options, "sha256", js_sys::Uint8Array::from(&sha256[..]).buffer());
+    let put = await_js(call(bucket.as_ref(), "put", &[key.into(), js_sys::Uint8Array::from(bytes).into(), options.into()]), "put").await?;
+    Ok(!put.is_null())
+}
+
+/// The whole object `key` in `bucket`, at most `max` bytes, and the SHA-256
+/// R2 recorded of it as it was put (none recorded: none); none when absent
+/// or past `max`.
+pub async fn blob_whole(env: &Env, bucket: &str, key: &str, max: u64) -> CellResult<Option<(Vec<u8>, Option<[u8; 32]>)>> {
+    let bucket = env.bucket(bucket)?;
+    let Some(head) = bucket.head(key).await? else { return Ok(None) };
+    if head.size() > max {
+        return Ok(None);
+    }
+    let Some(object) = bucket.get(key).execute().await? else { return Ok(None) };
+    let sum = object.checksum().sha256.and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok());
+    let body = object.body().ok_or_else(|| CellError::host(format!("{key} came with no body")))?.bytes().await?;
+    Ok(Some((body, sum)))
 }
 
 /// Deletes what `bucket` (a binding's name) holds under `prefix`, at most
