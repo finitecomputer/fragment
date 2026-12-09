@@ -560,8 +560,10 @@ impl FragmentCell {
     }
 
     /// Its life (fragment/calls.rs `LifeOf`): none once ended, or never made.
+    /// A read that fails is an error, never none: its askers forget what
+    /// the name held on none (the registry's binding, the vault's).
     pub(crate) fn life_of(&self) -> CellResult<Option<String>> {
-        if self.created().is_err() {
+        if self.meta(MetaKey::CreatedAt)?.is_none() {
             return Ok(None);
         }
         self.life_key().map(Some)

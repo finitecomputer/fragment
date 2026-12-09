@@ -14,7 +14,7 @@
   --bg: light-dark(#f7f6f3, #212121);
   --fg: light-dark(#171717, #ececec);
   --muted: light-dark(#66615b, #a6a19d);
-  --faint: light-dark(#918a82, #706d69);
+  --faint: light-dark(#6f6a63, #98938b);
   --line: light-dark(rgba(20, 20, 20, .105), rgba(255, 255, 255, .085));
   --line-strong: light-dark(rgba(20, 20, 20, .18), rgba(255, 255, 255, .16));
   --surface: light-dark(#fffdfa, #2b2b2a);
@@ -36,9 +36,10 @@
 /* what a page hides stays hidden, whatever display a rule here gives it */
 [hidden] { display: none !important; }
 :where(body) { margin: 0; background: var(--bg); color: var(--fg); font: .9375rem/1.5 var(--font); font-feature-settings: "ss01", "cv11", "kern"; -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%; }
-/* an app is mostly seen in a narrow pane under a titlebar that names it:
-   its content starts at the top, and a heading is a modest one */
-:where(main) { max-width: 40rem; margin: 0 auto; padding: 1rem 1rem 3rem; }
+/* an app is often seen in a narrow pane under a titlebar that names it,
+   so <main> defaults to a 40rem reading measure; wide layouts override
+   --main-max on :root (or main) without fighting specificity */
+:where(main) { max-width: var(--main-max, 40rem); margin: 0 auto; padding: 1rem 1rem 3rem; }
 :where(h1, h2, h3) { margin: 0 0 .5rem; font-family: var(--font-display); font-weight: 600; line-height: 1.25; }
 :where(h1) { font-size: var(--text-xl); letter-spacing: -.01em; }
 :where(h2) { font-size: var(--text-lg); }
@@ -56,7 +57,7 @@
 :where(textarea) { resize: vertical; }
 ::placeholder { color: var(--faint); }
 /* the main action: a pill of the text's color, as the shell's */
-:where(button) { display: inline-flex; align-items: center; justify-content: center; gap: .4em; min-height: 2.25rem; padding: 0 1rem; border: 0; border-radius: 999px; background: var(--fg); color: var(--bg); font-weight: 600; cursor: pointer; }
+:where(button) { display: inline-flex; align-items: center; justify-content: center; gap: .4em; min-height: 2.5rem; padding: 0 1rem; border: 0; border-radius: 999px; background: var(--fg); color: var(--bg); font-weight: 600; cursor: pointer; }
 :where(button:disabled) { opacity: .5; cursor: default; }
 :where(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 ::selection { background: color-mix(in srgb, var(--accent) 30%, transparent); }

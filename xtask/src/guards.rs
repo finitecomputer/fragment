@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(uses(&files, "fetch_with_request("), only("routed.rs", 1), "and called there alone, stamped");
         // each class with the build that exports it (cell/src/lib.rs, "Two
         // Workers, one crate"): the cell's, or a Wasm module of its own; the
-        // admin Worker's exports none
+        // admin's and the cleaner's Workers export none
         let objects = [
             ("fragment.rs", "FragmentCell", "cell"),
             ("registry.rs", "RegistryCell", "cell"),

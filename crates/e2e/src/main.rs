@@ -126,23 +126,31 @@ pub const DOOR_KEY: &str = "sk_door_e2e";
 /// a test value, in `fpk_live_`'s shape, which the model fake asks for.
 pub const FINITE_PRIVATE_KEY: &str = "fpk_live_e2e0c0ffee";
 
-/// The labels a plain node gives its tiers (`plain_models`): the routes its
+/// The labels a plain node gives its routes (`plain_models`): the routes its
 /// Settings offers.
 pub const RECOMMENDED_LABEL: &str = "Recommended";
 pub const STANDARD_LABEL: &str = "Standard";
+pub const THIRD_LABEL: &str = "Inkling 2 Small";
+
+/// The plain node's third route (`plain_models`), named by no code.
+pub const THIRD_ROUTE: &str = "inkling";
 
 /// `FRAGMENT_MODELS` on a plain node: every slot on Workers AI as unnamed
-/// (`fragment_core::models::Models::defaults`), each route labelled, so its
-/// Settings offers two routes (Paul, 2026-10-24), and its transcriptions on
-/// Workers AI's Whisper (`whisper_slot`), as preview's are. Named as configs
-/// named them before routes were a list, and read as a deploy reads one
-/// (`fragment_core::models::legacy`), so the e2e runs today's configs.
+/// (`fragment_core::models::Models::defaults`), each route labelled, and its
+/// transcriptions on Workers AI's Whisper (`whisper_slot`), as preview's
+/// are. Named as configs named them before routes were a list, and read as
+/// a deploy reads one (`fragment_core::models::legacy`), so the e2e runs
+/// those configs; then a third route, on the fallback's slot, as a config
+/// lists more than two (FIN-1185), so its Settings offers three.
 pub fn plain_models() -> Value {
-    listed(json!({
+    let mut models = listed(json!({
         "cheap": { "provider": "workers_ai", "model": fragment_core::models::CHEAP_MODEL, "label": RECOMMENDED_LABEL },
         "medium": { "provider": "workers_ai", "model": fragment_core::models::MEDIUM_MODEL, "label": STANDARD_LABEL },
         "transcription": whisper_slot()
-    }))
+    }));
+    let third = json!({ "name": THIRD_ROUTE, "label": THIRD_LABEL, "slot": fragment_core::models::FALLBACK, "vision": fragment_core::models::VISION });
+    models["routes"].as_array_mut().expect("a deployment's routes").push(third);
+    models
 }
 
 /// A transcription slot on Workers AI's Whisper large v3 turbo at its 46.63
@@ -2312,6 +2320,22 @@ mod tests {
         // a wipe finishes on a node with no computers' class (FIN-661)
         assert_eq!(classes(Some(&["billing", "governance", "move"]), &[], None), (false, false), "their wipes need no computer");
         assert_eq!(classes(Some(&["chat"]), &[], None), (true, false), "this machine's Docker");
+    }
+
+    /// Goal: each node's models are a deployment's, as the cell reads them,
+    /// the plain node's listing three routes and its third on its own name.
+    /// Method: the cell's own parse of each, the fake on a loopback port.
+    #[test]
+    fn the_nodes_models_are_a_deployments() {
+        use fragment_core::models::Models;
+        let book = fragment_core::price::PriceBook::defaults();
+        let plain = Models::parse(Some(&super::plain_models().to_string()), &book, false).expect("the plain node's");
+        assert_eq!(plain.ids_by_name().choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["cheap", "medium", super::THIRD_ROUTE]);
+        assert!(plain.route_named(super::THIRD_ROUTE).is_some());
+        Models::parse(Some(&super::repinned_models().to_string()), &book, false).expect("the repinned node's");
+        for models in [super::private_tier_models("http://127.0.0.1:1"), super::private_tier_open_ears_models("http://127.0.0.1:1")] {
+            Models::parse(Some(&models.to_string()), &book, true).expect("the private tier's");
+        }
     }
 
     /// Goal: a Worker's JSON line is read from a node's log whether the
