@@ -116,36 +116,42 @@ export function createSessionArchive({
     renderHeading();
   });
 
-  // its chats whose words hold `q`, as `foundSessions` says them; none
-  // without an archive, or on a host without search (404). Any other
-  // failure is the caller's to say. By their words alone (`lexical`), as
-  // History filters the person's own chats: a search by meaning answers
-  // its nearest whatever they hold, so it would filter out none.
+  // its chats whose words hold `q`, as `{ hits: foundSessions(...), failed }`
+  // (best first, plus any per-shard or per-batch errors so healthy hits stay
+  // visible alongside partial failures); none without an archive, or on a host
+  // without search (404). By their words alone (`lexical`), as History filters
+  // the person's own chats: a search by meaning answers its nearest whatever
+  // they hold, so it would filter out none.
   async function search(q) {
-    if (!read.names.length) return [];
+    if (!read.names.length) return { hits: [], failed: [] };
     if (read.names.length === 1) {
       const found = await api("POST", `/api/f/${seg(read.names[0])}/search`, { q, limit: SEARCH_LIMIT, mode: "lexical", fields: { kind: "chat" } }).catch((e) => (e.status === 404 ? null : Promise.reject(e)));
-      return foundSessions(found?.results);
+      return { hits: foundSessions(found?.results), failed: [] };
     }
     const groups = [];
     for (let i = 0; i < read.names.length; i += 32) groups.push(read.names.slice(i, i + 32));
-    const answers = await Promise.all(
+    const settled = await Promise.allSettled(
       groups.map((names) =>
         api("POST", "/api/search", { q, in: names, limit: SEARCH_LIMIT, mode: "lexical", fields: { kind: "chat" } }).catch((e) => (e.status === 404 ? null : Promise.reject(e))),
       ),
     );
     const failed = [];
     const results = [];
-    for (const ans of answers) {
+    for (let i = 0; i < settled.length; i++) {
+      const outcome = settled[i];
+      if (outcome.status === "rejected") {
+        failed.push(outcome.reason?.message ?? String(outcome.reason));
+        continue;
+      }
+      const ans = outcome.value;
       if (!ans) continue;
       for (const f of ans.fragments ?? []) {
         if (f.state === "failed") failed.push(f.message ? `${f.name}: ${f.message}` : f.name);
       }
       if (Array.isArray(ans.results)) results.push(...ans.results);
     }
-    if (failed.length) throw new Error(`archive search failed (${failed.join(", ")})`);
     results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-    return foundSessions(results);
+    return { hits: foundSessions(results), failed };
   }
 
   // one conversation (its key), or with none the archive's list

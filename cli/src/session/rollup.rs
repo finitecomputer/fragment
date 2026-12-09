@@ -314,7 +314,7 @@ fn read_speakers(c: &Client, chat: &str) -> Result<BTreeMap<String, Speaker>> {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| if is_agent { "Agent".to_string() } else { "Person".to_string() });
-        out.insert(m.principal, Speaker { is_agent, name });
+        out.insert(m.principal, Speaker { is_agent, name, owner: m.owner });
     }
     Ok(out)
 }

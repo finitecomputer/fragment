@@ -122,14 +122,23 @@ export function answersOf(chats, imported) {
   const found = new Map();
   if (chats.status === "fulfilled") for (const m of chats.value?.messages ?? []) if (!found.has(m.fragment)) found.set(m.fragment, m.snippet);
   const foundImported = new Map();
-  if (imported.status === "fulfilled") for (const m of imported.value ?? []) if (!foundImported.has(m.key)) foundImported.set(m.key, m.snippet);
+  const importedHits = imported.status === "fulfilled"
+    ? (Array.isArray(imported.value) ? imported.value : imported.value?.hits ?? [])
+    : [];
+  for (const m of importedHits) if (!foundImported.has(m.key)) foundImported.set(m.key, m.snippet);
   const why = (r) => r.reason?.message ?? String(r.reason);
-  const [lost, failure] =
-    chats.status === "rejected" && imported.status === "rejected" ? ["Messages and imported chats", chats]
-    : chats.status === "rejected" ? ["Messages", chats]
-    : imported.status === "rejected" ? ["Imported chats", imported]
-    : [null, null];
-  return { found, foundImported, failed: lost ? `${lost} were not searched: ${why(failure)}` : "" };
+  const importedPartial = imported.status === "fulfilled" && !Array.isArray(imported.value) && Array.isArray(imported.value?.failed) && imported.value.failed.length
+    ? imported.value.failed.join(", ")
+    : "";
+  const failures = [];
+  if (chats.status === "rejected" && imported.status === "rejected") {
+    failures.push(`Messages and imported chats were not searched: ${why(chats)}`);
+  } else {
+    if (chats.status === "rejected") failures.push(`Messages were not searched: ${why(chats)}`);
+    if (imported.status === "rejected") failures.push(`Imported chats were not searched: ${why(imported)}`);
+    else if (importedPartial) failures.push(`Some imported chats were not searched: ${importedPartial}`);
+  }
+  return { found, foundImported, failed: failures.join(" · ") };
 }
 
 export function createHistoryPage(page, h) {

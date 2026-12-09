@@ -53,11 +53,12 @@ pub struct ChatRecord {
     pub body: Value,
 }
 
-/// Resolved role and display name for one chat participant.
+/// Resolved role, display name, and optional owner (for agent members) for one chat participant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Speaker {
     pub is_agent: bool,
     pub name: String,
+    pub owner: Option<String>,
 }
 
 /// One owned private `kind = "sessions"` archive shard and its current capacity usage.
@@ -226,17 +227,194 @@ pub fn pick_archive_shard_for_new(
     ShardChoice::CreateNew { label, title }
 }
 
-fn is_agent_record(rec: &ChatRecord, speakers: &BTreeMap<String, Speaker>) -> bool {
-    // Platform-stamped author always takes precedence over body heuristics.
-    match rec.author.as_deref() {
-        Some("code" | "platform" | "person") => return false,
-        Some("agent") => return true,
-        _ => {}
+/// Door attribution rules matching `templates/chat/site/speakers.js`:
+/// - `DOOR_ID`: `^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){0,31}$`
+/// - `ROOM_ID`: `^[A-Za-z0-9._-]{1,64}$`
+/// - `HEARD_FROM`: `^[A-Za-z0-9._-]{1,128}$`
+const HEARD_NAME_MAX_CHARS: usize = 60;
+
+fn valid_door_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 || !bytes[0].is_ascii_lowercase() {
+        return false;
     }
-    if rec.body.get("turn").and_then(Value::as_str).is_some() {
-        return true;
+    let mut prev_dash = false;
+    for &b in &bytes[1..] {
+        if b == b'-' {
+            if prev_dash {
+                return false;
+            }
+            prev_dash = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_dash = false;
+        } else {
+            return false;
+        }
     }
-    speakers.get(&rec.principal).is_some_and(|s| s.is_agent)
+    !prev_dash
+}
+
+fn valid_token_id(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn clean_one_line(s: &str) -> String {
+    let mapped: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    mapped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn cut_chars(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+struct ParsedDoor {
+    relayed_for: Option<String>,
+    heard: Option<(String, String, String)>, // (via, from, name)
+}
+
+fn parse_door_fields(rec: &ChatRecord, is_code: bool) -> ParsedDoor {
+    let empty = ParsedDoor { relayed_for: None, heard: None };
+    let has_turn = rec.body.get("turn").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
+    if is_code || has_turn {
+        return empty;
+    }
+    let Some(obj) = rec.body.as_object() else {
+        return empty;
+    };
+    let has_relayed = obj.get("relayed").is_some_and(|v| !v.is_null());
+    let has_heard = obj.get("heard").is_some_and(|v| !v.is_null());
+    if has_relayed && has_heard {
+        return empty;
+    }
+
+    let mut has_valid_room = false;
+    let mut room_malformed = false;
+    if let Some(rv) = obj.get("room").filter(|v| !v.is_null()) {
+        if let Some(r) = rv.as_object() {
+            let id_ok = r.get("id").and_then(Value::as_str).is_some_and(|id| valid_token_id(id, 64));
+            let name_ok = matches!(r.get("name"), None | Some(Value::Null) | Some(Value::String(_)));
+            if id_ok && name_ok {
+                has_valid_room = true;
+            } else {
+                room_malformed = true;
+            }
+        } else {
+            room_malformed = true;
+        }
+    }
+
+    let mut relayed_for = None;
+    if has_relayed && !room_malformed {
+        if let Some(r) = obj.get("relayed").and_then(Value::as_object) {
+            let via_ok = r.get("via").and_then(Value::as_str).is_some_and(valid_door_id);
+            if via_ok {
+                if let Some(target) = r.get("for").and_then(Value::as_str).filter(|p| p.starts_with("npub1")) {
+                    relayed_for = Some(target.to_string());
+                }
+            }
+        }
+    }
+
+    let mut heard = None;
+    if has_heard && has_valid_room {
+        if let Some(h) = obj.get("heard").and_then(Value::as_object) {
+            if let (Some(via), Some(from), Some(raw_name)) = (
+                h.get("via").and_then(Value::as_str).filter(|v| valid_door_id(v)),
+                h.get("from").and_then(Value::as_str).filter(|f| valid_token_id(f, 128)),
+                h.get("name").and_then(Value::as_str),
+            ) {
+                let name = clean_one_line(raw_name);
+                if !name.is_empty() {
+                    heard = Some((via.to_string(), from.to_string(), cut_chars(&name, HEARD_NAME_MAX_CHARS)));
+                }
+            }
+        }
+    }
+
+    ParsedDoor { relayed_for, heard }
+}
+
+/// Resolved attribution for one chat record, following `templates/chat/site/speakers.js`.
+enum ResolvedSpeaker {
+    Code,
+    Agent { name: Option<String> },
+    Person { key: String, name: String },
+}
+
+fn resolve_speaker(rec: &ChatRecord, speakers: &BTreeMap<String, Speaker>) -> ResolvedSpeaker {
+    let is_code = matches!(rec.author.as_deref(), Some("code" | "platform"));
+    if is_code {
+        return ResolvedSpeaker::Code;
+    }
+
+    let door_author_ok = rec.author.is_none() || rec.author.as_deref() == Some("door");
+    let by_door = rec.author.as_deref() == Some("door");
+    let parsed = parse_door_fields(rec, is_code);
+
+    // 1. Trusted outside speaker heard in a hosted door room (never a member).
+    if let Some((via, from, name)) = parsed.heard {
+        if by_door && !speakers.is_empty() && rec.principal.starts_with("npub1") && !speakers.contains_key(&rec.principal) {
+            return ResolvedSpeaker::Person { key: format!("heard:{via}:{from}"), name };
+        }
+    }
+
+    // 2. Trusted relay of an owner's words through their agent or a non-member hosted door.
+    if let Some(target) = parsed.relayed_for {
+        if door_author_ok && !speakers.is_empty() {
+            let carrier = speakers.get(&rec.principal);
+            let trusted = match carrier {
+                None => true,
+                Some(by) => by.is_agent && by.owner.as_deref() == Some(target.as_str()),
+            };
+            if trusted {
+                let target_speaker = speakers.get(&target);
+                if target_speaker.is_some_and(|s| s.is_agent) {
+                    return ResolvedSpeaker::Agent {
+                        name: target_speaker.map(|s| s.name.clone()).filter(|n| !n.trim().is_empty()),
+                    };
+                }
+                let name = target_speaker
+                    .map(|s| s.name.as_str())
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or("Person")
+                    .to_string();
+                return ResolvedSpeaker::Person { key: target, name };
+            }
+        }
+    }
+
+    // 3. Ordinary record: platform-stamped author takes precedence, falling back
+    //    to body `turn` and current membership for unstamped legacy records.
+    let is_agent = match rec.author.as_deref() {
+        Some("person") => false,
+        Some("agent") => true,
+        _ => {
+            rec.body.get("turn").and_then(Value::as_str).is_some()
+                || speakers.get(&rec.principal).is_some_and(|s| s.is_agent)
+        }
+    };
+    let speaker = speakers.get(&rec.principal);
+    if is_agent {
+        ResolvedSpeaker::Agent {
+            name: speaker.map(|s| s.name.clone()).filter(|n| !n.trim().is_empty()),
+        }
+    } else {
+        let name = speaker
+            .map(|s| s.name.as_str())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or("Person")
+            .to_string();
+        ResolvedSpeaker::Person { key: rec.principal.clone(), name }
+    }
 }
 
 /// Returns true when a raw `chat` channel record body produces indexable
@@ -250,9 +428,11 @@ pub fn is_indexable_body(body: &Value) -> bool {
 ///
 /// - Skips `interim: true` agent narration, non-message control records
 ///   (`stop`, `steer`, prompt answers), and empty bodies.
-/// - Uses the platform-stamped `Author::Agent` (falling back to body `turn`
-///   and current membership for unstamped legacy records) so removed agents
-///   and failed member lookups never misattribute agent replies as user text.
+/// - Resolves speaker attribution using the same rules as the chat page
+///   (`templates/chat/site/speakers.js`), including `door`-stamped owner relays
+///   (e.g. SimpleX, Telegram, Slack) and outside speakers heard in a room, plus
+///   platform-stamped `Author::Agent` (falling back to body `turn` and current
+///   membership for unstamped legacy records).
 /// - Preserves attachment names via `files_left` (`not-moved`).
 /// - In multi-person rooms (2+ distinct human speakers), prefixes human
 ///   messages with `<Speaker>: ` so attribution survives in search snippets.
@@ -260,39 +440,46 @@ pub fn chat_to_session(chat_name: &str, title: Option<&str>, records: &[ChatReco
     let mut ordered: Vec<&ChatRecord> = records.iter().collect();
     ordered.sort_by_key(|r| r.seq);
 
-    let human_principals: BTreeSet<&str> = ordered
-        .iter()
-        .filter(|r| extract_body(&r.body).is_some())
-        .filter(|r| r.author.as_deref() != Some("code") && r.author.as_deref() != Some("platform"))
-        .filter(|r| !is_agent_record(r, speakers))
-        .filter(|r| !r.principal.is_empty())
-        .map(|r| r.principal.as_str())
+    let resolved: Vec<(&ChatRecord, Option<String>, Vec<FileLeft>, ResolvedSpeaker)> = ordered
+        .into_iter()
+        .filter_map(|rec| {
+            let (raw_text, files_left) = extract_body(&rec.body)?;
+            let who = resolve_speaker(rec, speakers);
+            Some((rec, raw_text, files_left, who))
+        })
         .collect();
-    let multi_person = human_principals.len() > 1;
+
+    let human_keys: BTreeSet<&str> = resolved
+        .iter()
+        .filter_map(|(_, _, _, who)| match who {
+            ResolvedSpeaker::Person { key, .. } if !key.is_empty() => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    let multi_person = human_keys.len() > 1;
 
     let mut messages: Vec<Message> = Vec::new();
     let mut primary_agent: Option<String> = None;
     let mut started_ms: Option<i64> = None;
     let mut ended_ms: Option<i64> = None;
 
-    for rec in ordered {
-        let Some((raw_text, files_left)) = extract_body(&rec.body) else {
-            continue;
-        };
-        let speaker = speakers.get(&rec.principal);
-        let is_code = rec.author.as_deref() == Some("code") || rec.author.as_deref() == Some("platform");
-        let is_agent = is_agent_record(rec, speakers);
-        let role = if is_agent { "assistant" } else { "user" };
-        if is_agent && primary_agent.is_none() {
-            primary_agent = speaker.map(|s| s.name.clone()).filter(|n| !n.trim().is_empty());
-        }
-        let text = match (raw_text, multi_person && !is_agent, is_code) {
-            (Some(t), _, true) => Some(format!("App: {t}")),
-            (Some(t), true, false) => {
-                let who = speaker.map(|s| s.name.as_str()).filter(|n| !n.trim().is_empty()).unwrap_or("Person");
-                Some(format!("{who}: {t}"))
+    for (rec, raw_text, files_left, who) in resolved {
+        let (role, text) = match who {
+            ResolvedSpeaker::Code => ("user", raw_text.map(|t| format!("App: {t}"))),
+            ResolvedSpeaker::Agent { name } => {
+                if primary_agent.is_none() {
+                    primary_agent = name;
+                }
+                ("assistant", raw_text)
             }
-            (other, _, _) => other,
+            ResolvedSpeaker::Person { name, .. } => {
+                let text = if multi_person {
+                    raw_text.map(|t| format!("{name}: {t}"))
+                } else {
+                    raw_text
+                };
+                ("user", text)
+            }
         };
         if text.is_none() && files_left.is_empty() {
             continue;
@@ -485,8 +672,8 @@ mod tests {
     #[test]
     fn chat_to_session_skips_interim_and_controls_and_indexes_via_session_search() {
         let mut speakers = BTreeMap::new();
-        speakers.insert("npub1maya".into(), Speaker { is_agent: false, name: "Maya".into() });
-        speakers.insert("npub1juniper".into(), Speaker { is_agent: true, name: "Juniper".into() });
+        speakers.insert("npub1maya".into(), Speaker { is_agent: false, name: "Maya".into(), owner: None });
+        speakers.insert("npub1juniper".into(), Speaker { is_agent: true, name: "Juniper".into(), owner: Some("npub1maya".into()) });
         let records = vec![
             ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Can we ship Thursday?", "attachments": [{ "name": "plan.pdf" }] }) },
             ChatRecord { seq: 2, at: 1_700_000_001_000, principal: "npub1juniper".into(), author: Some("agent".into()), body: json!({ "text": "Checking...", "turn": "t1", "interim": true }) },
@@ -606,8 +793,8 @@ mod tests {
 
         // Speaker re-labelling when a second person joins (F21 / A11): must never duplicate seq 1.
         let mut two_speakers = speakers.clone();
-        two_speakers.insert("npub1maya".into(), Speaker { is_agent: false, name: "Maya".into() });
-        two_speakers.insert("npub1bob".into(), Speaker { is_agent: false, name: "Bob".into() });
+        two_speakers.insert("npub1maya".into(), Speaker { is_agent: false, name: "Maya".into(), owner: None });
+        two_speakers.insert("npub1bob".into(), Speaker { is_agent: false, name: "Bob".into(), owner: None });
         let relabel_existing = chat_to_session(
             "relabel--a1b2",
             None,
@@ -693,9 +880,9 @@ mod tests {
     #[test]
     fn chat_to_session_prefixes_speakers_in_multi_person_rooms() {
         let mut speakers = BTreeMap::new();
-        speakers.insert("npub1maya".into(), Speaker { is_agent: false, name: "Maya".into() });
-        speakers.insert("npub1bob".into(), Speaker { is_agent: false, name: "Bob".into() });
-        speakers.insert("npub1juniper".into(), Speaker { is_agent: true, name: "Juniper".into() });
+        speakers.insert("npub1maya".into(), Speaker { is_agent: false, name: "Maya".into(), owner: None });
+        speakers.insert("npub1bob".into(), Speaker { is_agent: false, name: "Bob".into(), owner: None });
+        speakers.insert("npub1juniper".into(), Speaker { is_agent: true, name: "Juniper".into(), owner: Some("npub1maya".into()) });
         let records = vec![
             ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Are we ready?" }) },
             ChatRecord { seq: 2, at: 1_700_000_001_000, principal: "npub1bob".into(), author: Some("person".into()), body: json!({ "text": "Waiting on translation." }) },
@@ -826,5 +1013,114 @@ mod tests {
 
         let explicit = select_quiet_chats(&list, now, 14, &["active--c3d4".into()]);
         assert_eq!(explicit.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["active--c3d4"]);
+    }
+
+    #[test]
+    fn chat_to_session_attributes_door_relayed_owner_and_heard_speakers() {
+        let mut speakers = BTreeMap::new();
+        speakers.insert("npub1paul".into(), Speaker { is_agent: false, name: "Paul".into(), owner: None });
+        speakers.insert("npub1juniper".into(), Speaker { is_agent: true, name: "Juniper".into(), owner: Some("npub1paul".into()) });
+        speakers.insert("npub1foreign".into(), Speaker { is_agent: true, name: "Foreign".into(), owner: Some("npub1other".into()) });
+
+        // 1. SimpleX owner question (relayed under agent's principal with `author: "door"`) + agent reply.
+        let simplex_records = vec![
+            ChatRecord {
+                seq: 1,
+                at: 1_700_000_000_000,
+                principal: "npub1juniper".into(),
+                author: Some("door".into()),
+                body: json!({
+                    "text": "Can you check the deploy status?",
+                    "relayed": { "via": "simplex", "for": "npub1paul", "agent": "juniper--k3x9" }
+                }),
+            },
+            ChatRecord {
+                seq: 2,
+                at: 1_700_000_005_000,
+                principal: "npub1juniper".into(),
+                author: Some("agent".into()),
+                body: json!({ "text": "All green on preview.", "turn": "t1" }),
+            },
+            // Owner also replies directly from the web UI: still one human (no multi-person prefix).
+            ChatRecord {
+                seq: 3,
+                at: 1_700_000_010_000,
+                principal: "npub1paul".into(),
+                author: Some("person".into()),
+                body: json!({ "text": "Great, ship it." }),
+            },
+        ];
+        let s = chat_to_session("simplex--a1b2", Some("SimpleX chat"), &simplex_records, &speakers).expect("produces a session");
+        assert_eq!(s.messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), vec!["user", "assistant", "user"]);
+        assert_eq!(
+            s.messages.iter().filter_map(|m| m.text.as_deref()).collect::<Vec<_>>(),
+            vec!["Can you check the deploy status?", "All green on preview.", "Great, ship it."]
+        );
+        assert_eq!(s.agent.as_deref(), Some("Juniper"));
+
+        // 2. Untrusted/spoofed relay (wrong owner on agent, or `author: "agent"` instead of `"door"`) stays assistant.
+        let spoof_records = vec![
+            ChatRecord {
+                seq: 1,
+                at: 1_700_000_000_000,
+                principal: "npub1foreign".into(),
+                author: Some("door".into()),
+                body: json!({
+                    "text": "Spoofed for Paul",
+                    "relayed": { "via": "simplex", "for": "npub1paul", "agent": "foreign--x1y2" }
+                }),
+            },
+            ChatRecord {
+                seq: 2,
+                at: 1_700_000_001_000,
+                principal: "npub1juniper".into(),
+                author: Some("agent".into()),
+                body: json!({
+                    "text": "Agent-stamped relay ignored",
+                    "relayed": { "via": "simplex", "for": "npub1paul", "agent": "juniper--k3x9" }
+                }),
+            },
+        ];
+        let spoof = chat_to_session("spoof--a1b2", None, &spoof_records, &speakers).expect("produces a session");
+        assert_eq!(spoof.messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), vec!["assistant", "assistant"]);
+
+        // 3. Hosted door room: non-member carrier relays owner + hears outside speaker -> both `user`, multi-person prefixed.
+        let room_records = vec![
+            ChatRecord {
+                seq: 1,
+                at: 1_700_000_000_000,
+                principal: "npub1doorcarrier".into(),
+                author: Some("door".into()),
+                body: json!({
+                    "text": "Who is on call?",
+                    "room": { "id": "C0123", "name": "#ops" },
+                    "heard": { "via": "slack", "from": "U999", "name": "Alex" }
+                }),
+            },
+            ChatRecord {
+                seq: 2,
+                at: 1_700_000_002_000,
+                principal: "npub1doorcarrier".into(),
+                author: Some("door".into()),
+                body: json!({
+                    "text": "I am.",
+                    "room": { "id": "C0123", "name": "#ops" },
+                    "relayed": { "via": "slack", "for": "npub1paul" }
+                }),
+            },
+            ChatRecord {
+                seq: 3,
+                at: 1_700_000_004_000,
+                principal: "npub1juniper".into(),
+                author: Some("agent".into()),
+                body: json!({ "text": "Logged.", "turn": "t2" }),
+            },
+        ];
+        let room = chat_to_session("slack--a1b2", None, &room_records, &speakers).expect("produces a session");
+        assert_eq!(room.messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), vec!["user", "user", "assistant"]);
+        assert_eq!(
+            room.messages.iter().filter_map(|m| m.text.as_deref()).collect::<Vec<_>>(),
+            vec!["Alex: Who is on call?", "Paul: I am.", "Logged."]
+        );
     }
 }

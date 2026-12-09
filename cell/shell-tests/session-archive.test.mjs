@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSessionArchive, foundSessions, mergeArchiveEntries } from "../shell/session-archive.js";
-import { historyRows } from "../shell/history-page.js";
+import { answersOf, historyRows } from "../shell/history-page.js";
 
 function installDomStubs() {
   globalThis.document = { hidden: false, addEventListener() {} };
@@ -97,7 +97,7 @@ test("createSessionArchive keeps archived Session Archives visible and surfaces 
       if (method === "GET" && path.includes("sessions-2--c3d4")) return { sessions: [{ key: "k2", title: "Two", ended_at: "2026-11-01T00:00:00.000Z" }] };
       if (method === "POST" && path === "/api/search") {
         return {
-          results: [],
+          results: [{ rank: 1, source: "sessions/k1.json", snippet: "needle in body text", score: 1 }],
           fragments: [
             { name: "sessions--a1b2", state: "searched" },
             { name: "sessions-2--c3d4", state: "failed", message: "index unavailable" },
@@ -120,7 +120,69 @@ test("createSessionArchive keeps archived Session Archives visible and surfaces 
     ["k2", "sessions-2--c3d4"],
     ["k1", "sessions--a1b2"],
   ]);
-  await assert.rejects(() => archive.search("needle"), /index unavailable/);
+  const res = await archive.search("needle");
+  assert.deepEqual(res.hits, [{ key: "k1", snippet: "needle in body text" }]);
+  assert.deepEqual(res.failed, ["sessions-2--c3d4: index unavailable"]);
+  // Body-only match stays visible in History alongside the partial failure notice.
+  const ans = answersOf(
+    { status: "fulfilled", value: { messages: [] } },
+    { status: "fulfilled", value: res },
+  );
+  assert.match(ans.failed, /index unavailable/);
+  const rows = historyRows({ chats: [], entries: archive.entries(), q: "needle", found: ans.found, foundImported: ans.foundImported });
+  assert.deepEqual(rows.map((r) => [r.key, r.snippet]), [["imported:k1", "needle in body text"]]);
+});
+
+test("createSessionArchive keeps healthy batch-1 body-only hits when a second 32-shard batch rejects", async () => {
+  installDomStubs();
+  const fragments = Array.from({ length: 33 }, (_, i) => ({
+    name: `sessions-${String(i + 1).padStart(2, "0")}--aaaa`,
+    kind: "sessions",
+    archived: false,
+  }));
+  let searchCalls = 0;
+  const archive = createSessionArchive({
+    api: async (method, path, body) => {
+      if (method === "GET") {
+        if (path.includes("sessions-01--aaaa")) {
+          return { sessions: [{ key: "k-body", title: "Weekly sync", preview: "agenda", ended_at: "2026-11-01T00:00:00.000Z" }] };
+        }
+        return { sessions: [] };
+      }
+      if (method === "POST" && path === "/api/search") {
+        searchCalls++;
+        if (body.in.length === 32) {
+          return {
+            results: [{ rank: 1, source: "sessions/k-body.json", snippet: "secret-codeword-in-body", score: 0.9 }],
+            fragments: body.in.map((name) => ({ name, state: "searched" })),
+          };
+        }
+        const err = new Error("batch 2 gateway timeout");
+        err.status = 503;
+        throw err;
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+    ui: { renderHeading() {} },
+    data: { allFragments: () => fragments, own: () => true, seg: (s) => encodeURIComponent(s) },
+    selection: { getFrame: () => null },
+    navigation: { openChat() {}, leaveSidebar() {} },
+    continuing: { ask() {} },
+    store: null,
+    changed() {},
+  });
+  await archive.load(true);
+  const res = await archive.search("secret-codeword-in-body");
+  assert.equal(searchCalls, 2);
+  assert.deepEqual(res.hits, [{ key: "k-body", snippet: "secret-codeword-in-body" }]);
+  assert.deepEqual(res.failed, ["batch 2 gateway timeout"]);
+  const ans = answersOf(
+    { status: "fulfilled", value: { messages: [] } },
+    { status: "fulfilled", value: res },
+  );
+  assert.match(ans.failed, /batch 2 gateway timeout/);
+  const rows = historyRows({ chats: [], entries: archive.entries(), q: "secret-codeword-in-body", found: ans.found, foundImported: ans.foundImported });
+  assert.deepEqual(rows.map((r) => [r.key, r.snippet]), [["imported:k-body", "secret-codeword-in-body"]]);
 });
 
 test("createSessionArchive keeps healthy shards visible and searchable on first load when one shard returns 503", async () => {
@@ -165,8 +227,8 @@ test("createSessionArchive keeps healthy shards visible and searchable on first 
   assert.equal(changedCalls, 1);
   assert.deepEqual(archive.archives(), ["sessions--a1b2", "sessions-2--c3d4"]);
   assert.deepEqual(archive.entries().map((e) => [e.key, e._archive]), [["k1", "sessions--a1b2"]]);
-  const hits = await archive.search("healthy");
-  assert.deepEqual(hits, [{ key: "k1", snippet: "found in healthy shard" }]);
+  const res = await archive.search("healthy");
+  assert.deepEqual(res, { hits: [{ key: "k1", snippet: "found in healthy shard" }], failed: [] });
   assert.equal(calls.filter(([m, p]) => m === "POST" && p === "/api/search").length, 1);
 });
 
@@ -238,8 +300,8 @@ test("createSessionArchive retains last successful entries for an unavailable sh
     ["k2", "sessions-2--c3d4"],
     ["k1", "sessions--a1b2"],
   ]);
-  const hits = await archive.search("fresh");
-  assert.deepEqual(hits, [{ key: "k3", snippet: "fresh hit" }]);
+  const res = await archive.search("fresh");
+  assert.deepEqual(res, { hits: [{ key: "k3", snippet: "fresh hit" }], failed: [] });
 
   // Round 3: non-forced load retries because round 2 was partial, picking up shard 2's recovery.
   round = 3;
