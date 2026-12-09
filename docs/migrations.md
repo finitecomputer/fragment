@@ -415,11 +415,14 @@ the files open as they are.
 - **The manifest says it carries one** (`simplex: true`), so its
   person's comped seat is made always-on as it completes (The comp, "SimpleX
   needs always-on").
-- **Only the owner adopts it**, from their Settings ("Keep my SimpleX
-  chat"), by a door ticket the platform signs (`adopt`, docs/api.md, "An
-  agent's doors"). The bridge binds its link to that contact and lets the
-  old agent's other contacts, groups and address go (docs/bridge.md,
-  "SimpleX").
+- **Only the owner adopts it** ("Keep my SimpleX chat"), by a door
+  ticket the platform signs (`adopt`, docs/api.md, "An agent's doors").
+  The bridge binds its link to that contact and lets the old agent's
+  other contacts, groups and address go (docs/bridge.md, "SimpleX").
+  Settings open the computer's link page, which offers it, only for an
+  agent with a SimpleX link made there before (FIN-947); any other's is
+  offered on its connector's setup page once the operators' move carries
+  it into a door, staged (docs/bridge.md, "SimpleX").
 - **The old core must not run again** on its copy: the two would take
   turns at the same queues. A `restart-old` after an adoption breaks the
   new agent's conversation until its bridge restarts its core (FIN-483).

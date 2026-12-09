@@ -1,6 +1,7 @@
 //! The guest's word on a hold (docs/computers.md, "The hold"): what its
 //! answer leaves out of a save, and what it says when it has not answered.
 
+use crate::computer::limits::MARKED_MS;
 use crate::search::cut;
 
 /// A guest's answer to the hold is at most this long, and names at most
@@ -22,6 +23,31 @@ const _: () = assert!(LEFT_OUT_MAX * 2 <= HELD_ANSWER_MAX_BYTES, "the answer's b
 /// its agents' caches). The platform's own paths, which a save's failure
 /// names (`glance::why` keeps them).
 pub const SAVED_DIRS: [&str; 2] = ["/data", "/data/work"];
+
+/// The hold's touch (docs/computers.md, "The hold"), run in the guest
+/// through `sh -c`: it clears the last answer, then writes `hold` (claim
+/// nothing) and `saving` (the computer's CPU and network are the save's),
+/// each holding how long it lasts, `MARKED_MS`, as one decimal line. Its
+/// guest believes each that long from its write (its mtime: the guest's
+/// own clock, so no skew between the cell's and the guest's reaches it),
+/// or until the platform removes it, whichever is first: its one expiry,
+/// so one whose removal was lost ends on its own. A touch keeps it up that
+/// long again (`HOLD_KEEP`); a newer hold's touch writes both whole again.
+/// `hold` first, so a guest that finds `saving` is held already; each by
+/// one `printf`, so a guest reads it empty (as a cell before the lifetime
+/// wrote it) or whole. An image from before the lifetime was written reads
+/// `hold` while it exists and `saving` by its mtime, as before.
+pub fn hold_mark() -> String {
+    format!("rm -f /run/computer/held /run/computer/unheld && mkdir -p /run/computer /data/work && printf '%s\\n' {MARKED_MS} > /run/computer/hold && printf '%s\\n' {MARKED_MS} > /run/computer/saving")
+}
+
+/// A hold kept up, run in the guest through `sh -c`: its markers touched,
+/// so each lasts `MARKED_MS` from now again, and none made where the hold
+/// is gone (`touch -c`). A move onto a disk, which can run past its
+/// sleep's markers' lifetime, keeps its guest held so at each look at its
+/// job (moving.rs, `status_script`): its image keeps the copies it
+/// staged for the save only while it is held.
+pub const HOLD_KEEP: &str = "touch -c /run/computer/hold /run/computer/saving 2>/dev/null";
 
 /// What a guest's answer to the hold (`/run/computer/held`, docs/computers.md)
 /// names as left out of its save: one gitignore pattern a line, relative to
@@ -86,6 +112,50 @@ mod tests {
         let named: Vec<String> = ["/hermes/state.db", "/work/*/home/.cache/pip/", "/work/*/browser-profile/**/Code?Cache/", "/work/", "/work/**/x", "/workshop/a", "/hermes/.cache/uv/"].iter().map(|s| s.to_string()).collect();
         assert_eq!(work_left_out(&named), ["/*/home/.cache/pip/", "/*/browser-profile/**/Code?Cache/"]);
         assert!(work_left_out(&[]).is_empty());
+    }
+
+    /// Goal (FIN-1176): the hold's touch, run by `sh` with its paths moved
+    /// under a scratch root, clears the last answer and leaves `hold` and
+    /// `saving` each holding its lifetime alone, one decimal line (what the
+    /// bridge reads, from the file's mtime: images/bridge marker.rs).
+    /// Replay: a newer hold's touch replaces each whole, never appends to
+    /// it, and writes it now. A hold kept up (`HOLD_KEEP`) touches each
+    /// again, its lifetime as it was; one gone it leaves gone.
+    #[test]
+    fn a_hold_marks_its_lifetime() {
+        let root = std::env::temp_dir().join(format!("hold-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (run, work) = (root.join("run"), root.join("work"));
+        std::fs::create_dir_all(&run).unwrap();
+        let sh = |script: &str| {
+            let script = script.replace("/run/computer", run.to_str().unwrap()).replace("/data/work", work.to_str().unwrap());
+            assert!(std::process::Command::new("sh").arg("-c").arg(&script).status().unwrap().success(), "{script}");
+        };
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+        let dated = |m: &str| std::fs::File::options().write(true).open(run.join(m)).unwrap().set_modified(hour_ago).unwrap();
+        let fresh = |m: &str| std::fs::metadata(run.join(m)).unwrap().modified().unwrap().elapsed().unwrap_or_default() < std::time::Duration::from_secs(60);
+        std::fs::write(run.join("held"), "an answer to the hold before").unwrap();
+        std::fs::write(run.join("unheld"), "its word").unwrap();
+        let lifetimes = || ["hold", "saving"].map(|m| std::fs::read_to_string(run.join(m)).unwrap());
+        let lasts = format!("{MARKED_MS}\n");
+        sh(&hold_mark());
+        assert_eq!(lifetimes(), [lasts.as_str(); 2]);
+        assert!(work.is_dir());
+        assert!(!run.join("held").exists() && !run.join("unheld").exists(), "only an answer to this hold counts");
+        for m in ["hold", "saving"] {
+            std::fs::write(run.join(m), "an older and longer marker\n").unwrap();
+            dated(m);
+        }
+        sh(&hold_mark());
+        assert!(lifetimes() == [lasts.as_str(); 2] && fresh("hold") && fresh("saving"), "a newer hold's, alone, written now");
+        dated("hold");
+        dated("saving");
+        sh(HOLD_KEEP);
+        assert!(lifetimes() == [lasts.as_str(); 2] && fresh("hold") && fresh("saving"), "kept up: touched, as it was");
+        std::fs::remove_file(run.join("hold")).unwrap();
+        sh(HOLD_KEEP);
+        assert!(!run.join("hold").exists() && fresh("saving"), "a hold let go stays gone");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Valid and invalid answers to the hold: the patterns a guest names

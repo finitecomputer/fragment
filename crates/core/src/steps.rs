@@ -41,6 +41,10 @@ pub enum Step {
     FilesStat { path: String },
     #[serde(rename = "files.write")]
     FilesWrite(FileWrite),
+    /// `job.files.writeBatch(writes)`: up to `FILE_WRITES_MAX` files in one commit to `main`,
+    /// with per-file optional `expect` compare-and-swap checks.
+    #[serde(rename = "files.write_batch")]
+    FilesWriteBatch { writes: Vec<FileWrite> },
     #[serde(rename = "files.remove")]
     FilesRemove {
         path: String,
@@ -75,6 +79,18 @@ pub enum Step {
     /// app is theirs alone: its answer's `result`.
     #[serde(rename = "read")]
     Read { fragment: String, op: String, input: Value },
+    /// `job.invoke(fragment, op, input, { wait? })` (FIN-1121): another
+    /// fragment's operation, asked as this fragment's owner under an explicit
+    /// per-target grant (`call_grants`) while this fragment is theirs alone.
+    /// Works from background cron/trigger runs as well as direct calls.
+    #[serde(rename = "invoke")]
+    Invoke {
+        fragment: String,
+        op: String,
+        input: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wait: bool,
+    },
 }
 
 /// The identities one `job.people` step names: a page's `__people` limit.
@@ -248,6 +264,7 @@ impl Step {
             Step::FilesList { .. } => "files.list",
             Step::FilesStat { .. } => "files.stat",
             Step::FilesWrite(_) => "files.write",
+            Step::FilesWriteBatch { .. } => "files.write_batch",
             Step::FilesRemove { .. } => "files.remove",
             Step::AiText(_) => "ai.text",
             Step::AiDecide(_) => "ai.decide",
@@ -257,6 +274,7 @@ impl Step {
             Step::People { .. } => "people",
             Step::Presence {} => "presence",
             Step::Read { .. } => "read",
+            Step::Invoke { .. } => "invoke",
         }
     }
 }
@@ -335,6 +353,7 @@ mod tests {
             ("files.list", json!({ "prefix": "" })),
             ("files.stat", json!({ "path": "log.txt" })),
             ("files.write", json!({ "path": "log.txt", "text": "a\n", "expect": null })),
+            ("files.write_batch", json!({ "writes": [{ "path": "a.md", "text": "a\n", "expect": null }, { "path": "b.md", "text": "b\n", "expect": null }] })),
             ("files.remove", json!({ "path": "log.txt" })),
             ("ai.text", json!({ "model": "medium", "prompt": "hi", "reasoning_effort": "low", "max_tokens": 100 })),
             (
@@ -352,13 +371,15 @@ mod tests {
             ("members", json!({})),
             ("people", json!({ "ids": ["id:00112233445566778899aabbccddeeff"] })),
             ("presence", json!({})),
+            ("read", json!({ "fragment": "notes--a1b2", "op": "items", "input": {} })),
+            ("invoke", json!({ "fragment": "brain--c3d4", "op": "ingest", "input": { "items": [] }, "wait": true })),
         ]
     }
 
     #[test]
     fn every_kind_platform_mjs_sends_decodes_as_itself() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 18, "a new kind of step is added here too");
+        assert_eq!(kinds.len(), 21, "a new kind of step is added here too");
         for (kind, args) in kinds {
             let s = step(kind, args.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
             assert_eq!(s.kind(), kind);

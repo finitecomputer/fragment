@@ -1,4 +1,4 @@
--- Fragment, step 20: an agent fragment's host, where its agent runs: one
+-- Fragment, step 22: an agent fragment's host, where its agent runs: one
 -- of its owner's computers or the platform (fragment_core::host). Its
 -- `computer` meta becomes its `host` (a computer's id reads as it did),
 -- and an ended agent's row names the host it is still to leave. The

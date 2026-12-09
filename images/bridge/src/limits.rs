@@ -3,14 +3,25 @@
 //! value (a message past `QUEUED_PER_CHAT_MAX` gets a `turn.end` saying so)
 //! or is a bug the bridge crashes on, as each use says.
 
-/// A WebSocket frame (Relay's or `__live`'s) is at most this many bytes.
-/// Hermes' Relay keeps its own frames under 1 MiB; a `__live` page of
-/// records is about 1 MiB (docs/api.md, Serving).
+/// A WebSocket frame (Relay's, or the platform's) is at most this many
+/// bytes. Hermes' Relay keeps its own frames under 1 MiB; the platform's
+/// notices are a few hundred bytes.
 pub const FRAME_MAX_BYTES: usize = 1024 * 1024;
 
-/// An HTTP answer the bridge reads whole is at most this many bytes: a page
-/// of 1000 records is about 1 MiB, and nothing else it reads is larger.
+/// An HTTP answer the bridge reads whole is at most this many bytes, but a
+/// page of a channel's records (`PAGE_ANSWER_MAX_BYTES`): nothing else it
+/// reads is larger.
 pub const ANSWER_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// A page of a channel read over HTTP ends at this many bytes of its
+/// records' bodies, past its first record, its `more` saying records
+/// remain (proto's `CHANNEL_HTTP_PAGE_MAX_BYTES`; xtask's guards hold it
+/// so): 1000 records of the platform's 64 KiB most would be 64 MiB.
+pub const CHANNEL_PAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// A page of records is read whole up to this many bytes: its bodies
+/// (`CHANNEL_PAGE_MAX_BYTES`, and the one record of at most 64 KiB that
+/// may pass it), and each record's fields beside its body.
+pub const PAGE_ANSWER_MAX_BYTES: usize = 6 * 1024 * 1024;
 
 /// The agents one computer runs, at most (`GET /api/computer`). A person has
 /// a handful; past this the computer's guest refuses to start rather than
@@ -21,14 +32,23 @@ pub const AGENTS_MAX: usize = 32;
 /// of agent its image carries (Hermes today; Claude Code and Codex in view).
 pub const RUNTIMES_MAX: usize = 4;
 
-/// The fragments one agent follows (its chats, and its own fragment), at
-/// most: each is a socket held open while awake, and the platform allows a
-/// principal 8 sockets on one fragment and 32 subscriptions per fragment.
-pub const FOLLOWS_PER_AGENT_MAX: usize = 200;
+/// Reads of the chats an agent follows under way at once, across agents:
+/// a sweep (a start, a notices socket opened again) reads every one, own
+/// `tasks` first, then the newest, this many at a time.
+pub const SWEEP_READS_AT_ONCE: usize = 8;
 
-/// Fragments one discovery asks about (`GET /api/fragments` lists every
-/// membership of the agent, apps included), at most.
-pub const DISCOVER_FRAGMENTS_MAX: usize = 500;
+/// First looks at a channel under way at once, across agents: whether its
+/// fragment has a chat the agent may post in, and its wake subscription
+/// made (a start's every chat, a listing's new ones and those it no longer
+/// names, a join's). Apart from `SWEEP_READS_AT_ONCE`, so that looks at
+/// many fragments (an agent in hundreds of apps, looked at each listing)
+/// never hold up a read of a chat followed.
+pub const LOOKS_AT_ONCE: usize = 4;
+
+/// While the platform refuses the notices socket (a release before it: a
+/// rolled-back cell), every chat followed is read this often instead
+/// (docs/technical-debt-ledger.md).
+pub const NOTICES_REFUSED_SWEEP_MS: u64 = 30_000;
 
 /// Turns waiting in one chat for one agent (the one running not counted).
 /// Past it a message is answered with a `turn.end` saying so: a person who
@@ -352,14 +372,12 @@ pub const HELD_PATTERNS_MAX: usize = 16;
 pub const HELD_PATTERN_MAX_BYTES: usize = 128;
 /// A WebSocket's connect and its first frame are given this long.
 pub const WS_OPEN_TIMEOUT_MS: u64 = 10_000;
-/// A `__live` socket pings this often, and is given up on after twice that
-/// with nothing heard.
-pub const LIVE_PING_MS: u64 = 30_000;
-/// The keepalive pings this often (`BRIDGE_KEEPALIVE_PING_MS`), and is
-/// opened again after twice that with nothing heard. A deploy can cut the
-/// platform's side of it with no close reaching the bridge (#557): the
-/// platform then counts it closed, and its computer would sleep under the
-/// turn that holds it.
+/// The keepalive and the notices socket ping this often
+/// (`BRIDGE_KEEPALIVE_PING_MS`), and are opened again after twice that with
+/// nothing heard. A deploy can cut the platform's side of one with no close
+/// reaching the bridge (#557): the platform then counts a keepalive closed,
+/// and its computer would sleep under the turn that holds it; and a
+/// notices socket would hear nothing.
 pub const KEEPALIVE_PING_MS: u64 = 15_000;
 /// Work left running (load.rs) holds the computer at most this long after
 /// its agents' work last did: what a forgotten loop costs, at most.
@@ -386,8 +404,8 @@ pub const POST_TRIES_MAX: u32 = 10;
 /// `fragment_proto::limits::HELD_IDS_MAX` (xtask's guards hold it so).
 pub const HELD_IDS_MAX: usize = 256;
 
-/// A catch-up reads at most this many pages (1000 records each) before it
-/// goes live; `__live`'s own paging reads the rest.
+/// One read of a chat takes at most this many pages (1000 records each),
+/// then reads again.
 pub const CATCHUP_PAGES_MAX: u32 = 20;
 /// A page of records asked for (the platform's own page size).
 pub const CATCHUP_PAGE_RECORDS: u32 = 1000;
@@ -396,12 +414,6 @@ pub const CATCHUP_PAGE_RECORDS: u32 = 1000;
 /// names are reused before they are read again (sooner when one of the
 /// computer's agents joins it).
 pub const VIEW_TTL_MS: u64 = 30_000;
-
-
-/// Joins of the computer's agents to fragments remembered at once, each for
-/// a view's life (`VIEW_TTL_MS`): past it they are forgotten, and a view
-/// may be stale until its life ends.
-pub const JOINS_HELD_MAX: usize = 1024;
 
 /// A `tasks` record (a routine firing) older than this when first read is
 /// history: a routine missed while the computer could not wake is skipped,
@@ -421,16 +433,11 @@ const _: () = assert!(HOME_CHAT_WAIT_MS < TASKS_BACKLOG_MS);
 /// usual; as a routine fires, at most every 15 minutes a schedule.
 pub const HOME_DOORS_MAX: usize = 8;
 
-/// `GET /api/computer` is read again this often while awake, so an agent
-/// assigned to the computer meanwhile is followed within it
-/// (`BRIDGE_COMPUTER_EVERY_MS`: the stub image's is shorter, for the
-/// platform's lanes that wait on a read; images/stub/Dockerfile).
-pub const COMPUTER_EVERY_MS: u64 = 60 * 1000;
-
-/// The agent's fragments are listed again this often while awake (a new
-/// chat is also announced on its `tasks` channel, which is immediate). A
-/// listing a read of which failed is asked again on the reconnect backoff,
-/// never left to this.
+/// The agent's fragments are listed again this often while awake, for a
+/// chat never seen (a new one is announced on its `tasks` channel, which is
+/// immediate), one it left (read once more, its agent found gone) and one
+/// that gained a chat it may post in. A listing that failed is asked again
+/// on the reconnect backoff, never left to this (`BRIDGE_LIST_EVERY_MS`).
 pub const DISCOVER_EVERY_MS: u64 = 5 * 60 * 1000;
 
 /// SIGTERM means stop now (docs/computers.md): the bridge is gone within
@@ -447,8 +454,9 @@ pub const STATE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// a state of a few KiB.
 pub const STATE_LOG_FLOOR_BYTES: usize = 1024 * 1024;
 
-/// The engine's inbox holds at most this many inputs; a follower waits for
-/// room (back pressure, never a drop).
+/// The engine's inbox holds at most this many inputs; a reader waits for
+/// room (back pressure, never a drop). So does what follows the chats
+/// (driver.rs, `Router`).
 pub const INBOX_MAX: usize = 1024;
 
 /// Effects queued for one fragment, at most; past it the producer waits.
@@ -463,7 +471,8 @@ const _: () = assert!(PROMPT_TTL_MS_MIN <= PROMPT_TTL_MS_DEFAULT && PROMPT_TTL_M
 const _: () = assert!(SHUTDOWN_MS_MAX < 5_000, "the platform kills the guest 5 s after SIGTERM");
 const _: () = assert!(QUEUED_PER_CHAT_MAX < TURNS_OPEN_MAX);
 const _: () = assert!(STATE_LOG_FLOOR_BYTES < STATE_FILE_MAX_BYTES, "a small state's log has room before its bound");
-const _: () = assert!(LIVE_PING_MS > HTTP_TIMEOUT_MS);
+const _: () = assert!(NOTICES_REFUSED_SWEEP_MS >= RECONNECT_MS_MAX, "a refused socket is asked again no sooner than a failed one");
+const _: () = assert!(PAGE_ANSWER_MAX_BYTES >= CHANNEL_PAGE_MAX_BYTES + 64 * 1024 + CATCHUP_PAGE_RECORDS as usize * 1024, "a page whole: its bodies, one past their bound, and 1 KiB of fields a record");
 const _: () = assert!(CARD_READ_MS_MAX > HTTP_TIMEOUT_MS, "one hung call fits a card's read");
 const _: () = assert!(2 * KEEPALIVE_PING_MS < 60_000, "a cut keepalive is opened again well within the platform's idle hold (20 minutes)");
 const _: () = assert!(NOTE_MAX_BYTES < MESSAGE_TEXT_MAX_BYTES, "a note is small beside the message it comes with");

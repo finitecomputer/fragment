@@ -51,6 +51,9 @@ use crate::registry::calls::{self, By};
 /// The agent fragment's channel its computer follows for its routines and
 /// its new fragments (docs/chat-records.md, `tasks`).
 pub(crate) const TASKS: &str = "tasks";
+/// An agent fragment's settings its computer's guest reads (its runtime,
+/// its model, its home: images/bridge `runtime::named`).
+pub(crate) const AGENT_JSON: &str = "agent.json";
 /// Notices one flush sends: a member's change makes one, so a flush has
 /// few; the rest wait for the next.
 const JOINED_FLUSH_MAX: i64 = 16;
@@ -151,6 +154,15 @@ pub(crate) fn wake_url(agent: &str) -> String {
 }
 
 impl FragmentCell {
+    /// Its `agent.json` moved (plane.rs `interpret_locked`): the computer it runs
+    /// on, if any, has its guest read it again (`computer::view_changed`),
+    /// at once rather than at a poll. The platform reads none of it.
+    pub(crate) fn agent_json_moved(&self) {
+        let Ok(Some(Host::Computer(computer))) = self.host() else { return };
+        let env = self.env.clone();
+        worker::wasm_bindgen_futures::spawn_local(async move { crate::computer::view_changed(&env, &computer, "agent-json").await });
+    }
+
     /// Whether this agent's owner may `action` its door `door` now: the
     /// deployment's connector policy (fragment_core::connectors), asked at
     /// each ticket, redemption and relayed record's check. A door the
@@ -690,8 +702,9 @@ impl FragmentCell {
         };
         let env = self.env.clone();
         self.state.wait_until(async move {
-            // its join's notice, posted just now on its tasks
-            let asked = WakeUp { why: Wake::Joined, at: Some(js::now_ms()) };
+            // its join's notice, posted just now on its tasks (no notice:
+            // its `joined` record on `tasks` carries its own)
+            let asked = WakeUp { why: Wake::Joined, at: Some(js::now_ms()), notice: None };
             if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
                 console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
             }
@@ -701,9 +714,9 @@ impl FragmentCell {
 
     /// A record for its agent (`AgentWake`, from the outbox of a fragment
     /// it follows, this one's own among them): the computer it runs on is
-    /// woken, and its guest reads the record itself. Whether one was: none
-    /// for an agent that runs on none. Not this fragment's agent (it was
-    /// made again since), 404.
+    /// woken, its guest told which chat has news, and reads the record
+    /// itself. Whether one was: none for an agent that runs on none. Not
+    /// this fragment's agent (it was made again since), 404.
     pub(crate) async fn agent_wake(&self, w: AgentWake) -> CellResult<bool> {
         self.created()?;
         if self.meta(MetaKey::AgentIdentity)?.as_deref() != Some(w.identity.as_str()) {
@@ -712,7 +725,8 @@ impl FragmentCell {
         match self.host()? {
             None => Ok(false),
             Some(Host::Computer(computer)) => {
-                crate::computer::tell(&self.env, &computer, &WakeUp { why: Wake::Record, at: w.at }).await?;
+                let notice = Some(crate::deliveries::posted(&w.identity, &w.fragment, &w.channel, w.seq));
+                crate::computer::tell(&self.env, &computer, &WakeUp { why: Wake::Record, at: w.at, notice }).await?;
                 Ok(true)
             }
             Some(Host::Platform) => {

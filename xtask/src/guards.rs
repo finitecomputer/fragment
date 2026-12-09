@@ -278,7 +278,9 @@ mod tests {
     /// bounds them: its `ATTACHMENT_MAX_BYTES` is proto's `BLOB_MAX_BYTES`
     /// (a computer's files never meet a zone's limit) and its
     /// `ATTACHMENTS_MAX` is `FILES_PER_MESSAGE`; it asks a chat of at most
-    /// `HELD_IDS_MAX` post ids at once, as the platform answers. Its
+    /// `HELD_IDS_MAX` post ids at once, as the platform answers; and it
+    /// reads a page of a channel cut where the platform cuts one
+    /// (`CHANNEL_PAGE_MAX_BYTES`: `CHANNEL_HTTP_PAGE_MAX_BYTES`). Its
     /// `HERMES_MEDIA_MAX_BYTES` is Hermes' own, and no platform limit.
     /// Method: its file, read and evaluated.
     #[test]
@@ -287,6 +289,7 @@ mod tests {
         assert_eq!(constant(&bridge, "pub const", "ATTACHMENT_MAX_BYTES", ": u64 = "), fragment_proto::limits::BLOB_MAX_BYTES as i64);
         assert_eq!(constant(&bridge, "pub const", "ATTACHMENTS_MAX", ": usize = "), i64::from(fragment_proto::limits::FILES_PER_MESSAGE));
         assert_eq!(constant(&bridge, "pub const", "HELD_IDS_MAX", ": usize = "), fragment_proto::limits::HELD_IDS_MAX as i64);
+        assert_eq!(constant(&bridge, "pub const", "CHANNEL_PAGE_MAX_BYTES", ": usize = "), fragment_proto::limits::CHANNEL_HTTP_PAGE_MAX_BYTES as i64);
     }
 
     /// Goal: a SimpleX door carries a reply's files as the platform bounds a

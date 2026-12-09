@@ -135,7 +135,7 @@ impl Lifecycle {
             // the try at the bound is the one that stops it: its owner is
             // told that time, and it is kept
             self.save_due_ms = Some((now_ms + self.retry_pause_ms()).min(bound));
-            self.unmark(generation, now_ms, step);
+            step.actions.push(Action::Unhold { generation });
             step.note = SaveNote::Says(format!("its sleep could not {} ({why}): it stays awake and tries again, for up to {} minutes", if self.disk { "ship all its disk held" } else { "save /data" }, rules.unsaved_max_ms / 60_000));
         } else {
             // the try under way at the bound, begun within the window, was
@@ -167,7 +167,7 @@ impl Lifecycle {
         if self.export_due_ms.is_some() {
             self.export_due_ms = self.save_due_ms;
         }
-        self.unmark(generation, now_ms, step);
+        step.actions.push(Action::Unhold { generation });
     }
 
     /// A step of the save under way that ran past its deadline. A hold or a

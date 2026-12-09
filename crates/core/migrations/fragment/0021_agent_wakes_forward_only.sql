@@ -1,4 +1,4 @@
--- Fragment, step 19: an agent's wake subscription names its agent's
+-- Fragment, step 21: an agent's wake subscription names its agent's
 -- fragment (`agent:<name>`, cell/src/runs_on.rs), where one named the
 -- computer it woke (`computer:<id>`). The release before reads such a URL
 -- as a receiver's, and queues each record to it, which no one takes. This
