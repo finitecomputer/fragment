@@ -5,7 +5,6 @@
 //! - Explicitly bounded per-record requests within budget and flat-priced requests within budget still execute.
 #![cfg(unix)]
 
-use std::path::PathBuf;
 use std::process::Command;
 
 const OFFICIAL_HELPER: &str = "../../templates/skills/skills/research/official-records-finite/alexandria_tools.py";
@@ -13,12 +12,9 @@ const PEOPLE_HELPER: &str = "../../templates/skills/skills/research/people-and-c
 
 #[test]
 fn alexandria_tools_enforces_strict_max_credits_before_transport() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let h1 = manifest.join(OFFICIAL_HELPER);
-    let h2 = manifest.join(PEOPLE_HELPER);
     assert_eq!(
-        std::fs::read(&h1).unwrap(),
-        std::fs::read(&h2).unwrap(),
+        std::fs::read(OFFICIAL_HELPER).unwrap(),
+        std::fs::read(PEOPLE_HELPER).unwrap(),
         "both alexandria_tools.py copies must stay byte-identical"
     );
 
@@ -133,14 +129,7 @@ for idx, helper_path in enumerate(sys.argv[1:]):
 "#;
 
     let out = Command::new("python3")
-        .args([
-            "-I",
-            "-B",
-            "-c",
-            script,
-            h1.to_str().unwrap(),
-            h2.to_str().unwrap(),
-        ])
+        .args(["-I", "-B", "-c", script, OFFICIAL_HELPER, PEOPLE_HELPER])
         .env("FIRECRAWL_API_KEY", "fc-test-placeholder")
         .output()
         .expect("python3 must run");
