@@ -161,6 +161,8 @@ pub const REGISTRY: Class = Class {
         step!("site_lives", "registry/0017_site_lives.sql"),
         step!("access_asks", "registry/0018_access_asks.sql"),
         step!("connection_account_prefs", "registry/0019_connection_account_prefs.sql"),
+        step!("site_signin_lives", "registry/0020_site_signin_lives.sql"),
+        step!("vault_binds", "registry/0021_vault_binds.sql"),
     ],
     variants: &[],
     kept: &[],
@@ -191,7 +193,7 @@ pub const SEARCH_INDEX: Class = Class { name: "SearchIndex", steps: &[step!("bas
 
 /// A person's Vault (FIN-466): its secrets; a wipe empties it and keeps
 /// the row that says so.
-pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vault/0001_baseline.sql"), step!("claims", "vault/0002_claims.sql"), step!("receipts", "vault/0003_receipts.sql"), step!("own_keys", "vault/0004_own_keys.sql")], variants: &[], kept: &["wiped"] };
+pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vault/0001_baseline.sql"), step!("claims", "vault/0002_claims.sql"), step!("receipts", "vault/0003_receipts.sql"), step!("own_keys", "vault/0004_own_keys.sql"), step!("spaced_values_forward_only", "vault/0005_spaced_values_forward_only.sql")], variants: &[], kept: &["wiped"] };
 
 /// Every platform class, as the lock lists them.
 /// The finite.computer move's one object (docs/migrations.md): removable

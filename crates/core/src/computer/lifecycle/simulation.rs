@@ -321,7 +321,13 @@ fn simulated_interleavings_keep_the_invariants() {
                             pending.push(Event::Saved { generation: *g, seq: *seq });
                         }
                     }
-                    Action::Unhold { generation: g } => assert_eq!(*g, l.generation(), "only the current start is let go"),
+                    Action::Unhold { generation: g } => {
+                        assert_eq!(*g, l.generation(), "only the current start is let go");
+                        // simulate both successful final cleanup and transient failures retried on alarm
+                        if l.saving.is_none() {
+                            pending.push(if rng(&mut seed).is_multiple_of(3) { Event::UnmarkFailed { generation: *g } } else { Event::Unmarked { generation: *g } });
+                        }
+                    }
                     Action::Stop { generation: g, .. } => {
                         assert_eq!(*g, l.generation(), "only the current start stops");
                         // the stop reports its end; its container's exit,

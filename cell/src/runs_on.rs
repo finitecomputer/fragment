@@ -560,8 +560,10 @@ impl FragmentCell {
     }
 
     /// Its life (fragment/calls.rs `LifeOf`): none once ended, or never made.
+    /// A read that fails is an error, never none: its askers forget what
+    /// the name held on none (the registry's binding, the vault's).
     pub(crate) fn life_of(&self) -> CellResult<Option<String>> {
-        if self.created().is_err() {
+        if self.meta(MetaKey::CreatedAt)?.is_none() {
             return Ok(None);
         }
         self.life_key().map(Some)
@@ -726,7 +728,7 @@ impl FragmentCell {
                         // its join's notice, posted just now on its agent's tasks
                         let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()) };
                         if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
-                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.message }));
+                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.code }));
                         }
                     });
                 }

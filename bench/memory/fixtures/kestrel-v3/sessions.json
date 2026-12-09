@@ -1,0 +1,846 @@
+[
+  {
+    "format": "session-archive/1",
+    "id": "20261019_141500_cascade_renewal",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Cascade Hydro Q4 Expansion & Executive Pricing Review",
+    "source": "chat",
+    "with": "Morgan Ellis",
+    "model": "claude-sonnet",
+    "started_at": "2026-10-19T14:15:00.000Z",
+    "ended_at": "2026-10-19T16:15:30.000Z",
+    "parts": [
+      "20261019_141500_cascade_renewal"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-10-19T14:15:00.000Z",
+        "text": "Owen Patel at Cascade Hydro wants to convert their pilot into a 2-year / 450-Beacon contract. Can we pull together renewal options?"
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-19T14:15:40.000Z",
+        "text": "Their pilot used the standard 15% conversion discount. For 450 Beacons over 2 years, one aggressive option would be pitching a 24% SaaS discount to close before quarter-end."
+      },
+      {
+        "role": "user",
+        "at": "2026-10-19T14:18:10.000Z",
+        "text": "No \u2014 24% is too deep and David Cho will reject anything that erodes SaaS gross margin below 76%. Let's model 19% vs 21%."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-19T14:19:05.000Z",
+        "text": "At 19%, Maya Lin can approve directly under pricing.md. At 21%, pricing.md requires written CEO + CFO sign-off since it exceeds 20%."
+      },
+      {
+        "role": "user",
+        "at": "2026-10-19T14:25:00.000Z",
+        "text": "Also check if Boise ops has confirmed the Q1 delivery slot for 450 units yet."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-19T14:25:50.000Z",
+        "text": "Not yet \u2014 Kevin Ortiz still needs updated enclosure delivery slots from IronGate Enclosures before locking the 450-unit Q1 build."
+      },
+      {
+        "role": "user",
+        "at": "2026-10-19T14:40:00.000Z",
+        "text": "Wait, let's also double check Cascade Hydro's SLA tier \u2014 are they asking for Enterprise Plus?"
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-19T14:40:45.000Z",
+        "text": "Yes, Enterprise Plus with 24/7 spill-gate alert telemetry."
+      },
+      {
+        "role": "user",
+        "at": "2026-10-19T16:12:00.000Z",
+        "text": "Update: CEO Elena Vance and CFO David Cho just sent written approval for exception **EXC-2026-419** \u2014 **21% off SaaS** for Cascade Hydro's 2-year / 450-Beacon deal (rejecting the 24% suggestion). Don't promise a Q1 ship date until Boise confirms."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-19T16:12:40.000Z",
+        "text": "Got it: exception EXC-2026-419 approves 21% off SaaS for Cascade Hydro (CEO Elena Vance + CFO David Cho written sign-off), with Q1 shipment dates still contingent on Boise ops confirmation."
+      },
+      {
+        "role": "user",
+        "at": "2026-10-19T16:15:00.000Z",
+        "text": "Great, we'll hold the formal order form until Kevin clears the Q1 build slot."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-19T16:15:30.000Z",
+        "text": "Understood \u2014 holding the order form pending Boise ops confirmation."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260814_093000_baltic_cadence_v1",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Baltic Grid Onboarding Cadence",
+    "source": "chat",
+    "with": "Jordan Reyes",
+    "model": "claude-sonnet",
+    "started_at": "2026-08-14T09:30:00.000Z",
+    "ended_at": "2026-08-14T09:32:20.000Z",
+    "parts": [
+      "20260814_093000_baltic_cadence_v1"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-08-14T09:30:00.000Z",
+        "text": "Setting up regular check-ins with Kaspar Kask at Baltic Grid. Jordan thought Monday morning phone calls might work well."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-08-14T09:30:35.000Z",
+        "text": "Sounds good \u2014 I'll note Monday morning phone calls as the tentative cadence for Kaspar Kask until Baltic Grid confirms."
+      },
+      {
+        "role": "user",
+        "at": "2026-08-14T09:32:00.000Z",
+        "text": "Let's revisit after their first month of telemetry onboarding."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-08-14T09:32:20.000Z",
+        "text": "Will do."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260918_110500_baltic_cadence_final",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Baltic Grid Communication Preference Update",
+    "source": "chat",
+    "with": "Jordan Reyes",
+    "model": "claude-sonnet",
+    "started_at": "2026-09-18T11:05:00.000Z",
+    "ended_at": "2026-09-18T11:06:50.000Z",
+    "parts": [
+      "20260918_110500_baltic_cadence_final"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-09-18T11:05:00.000Z",
+        "text": "Quick change on Baltic Grid \u2014 cancel the Monday phone calls we discussed in August. Kaspar Kask strongly dislikes phone calls unless it's a P0 outage."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-09-18T11:05:35.000Z",
+        "text": "What cadence does Kaspar want instead?"
+      },
+      {
+        "role": "user",
+        "at": "2026-09-18T11:06:20.000Z",
+        "text": "He wants concise **email updates on Tuesday mornings CET** \u2014 phone only for P0 outages."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-09-18T11:06:50.000Z",
+        "text": "Noted: Kaspar Kask (Baltic Grid) prefers Tuesday morning CET email updates, and no phone calls unless it's a P0 outage."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260824_182000_relay_watchdog_postmortem",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "August Relay-C Field Reset Postmortem",
+    "source": "chat",
+    "with": "Devon Park",
+    "model": "claude-sonnet",
+    "started_at": "2026-08-24T18:20:00.000Z",
+    "ended_at": "2026-08-24T18:23:30.000Z",
+    "parts": [
+      "20260824_182000_relay_watchdog_postmortem"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-08-24T18:20:00.000Z",
+        "text": "Three Relay-C field units at Northwind Grid rebooted unexpectedly overnight while running firmware v2.13.4. What did the crash dump show?"
+      },
+      {
+        "role": "assistant",
+        "at": "2026-08-24T18:21:10.000Z",
+        "text": "All three units logged watchdog reset fault **ERR-WD-402** during dual-modem cellular re-registration under high telemetry write load."
+      },
+      {
+        "role": "user",
+        "at": "2026-08-24T18:23:00.000Z",
+        "text": "Okay, Devon is taking ERR-WD-402 for the September firmware patch train. Let's track which release finally closes it."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-08-24T18:23:30.000Z",
+        "text": "Tracked: August Northwind Grid Relay-C reboots were caused by watchdog fault ERR-WD-402 on v2.13.4, assigned to Devon Park for the Sept firmware release."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260910_154500_boise_cutoff_correction",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Boise vs Denver Carrier Cutoff Clarification",
+    "source": "chat",
+    "with": "Morgan Ellis",
+    "model": "claude-sonnet",
+    "started_at": "2026-09-10T15:45:00.000Z",
+    "ended_at": "2026-09-10T15:47:10.000Z",
+    "parts": [
+      "20260910_154500_boise_cutoff_correction"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-09-10T15:45:00.000Z",
+        "text": "Can we still get a Boise pallet onto today's LTL truck at 15:45 MT?"
+      },
+      {
+        "role": "assistant",
+        "at": "2026-09-10T15:45:25.000Z",
+        "text": "Yes, Boise's cutoff is 16:00 MT based on the May proposal, so 15:45 MT should still make it."
+      },
+      {
+        "role": "user",
+        "at": "2026-09-10T15:46:40.000Z",
+        "text": "That's wrong \u2014 the 16:00 MT May draft was rejected! Boise's actual same-day cutoff is **15:30 MT** (17:00 MT is Denver depot, not Boise). We missed today's truck."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-09-10T15:47:10.000Z",
+        "text": "My mistake \u2014 Boise fulfillment cutoff is 15:30 MT (the May 16:00 proposal was rejected, and 17:00 MT applies only to the Denver regional depot)."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20261012_080000_weekly_ops_digest",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "cron",
+    "agent": "kestrel-ops",
+    "title": "Weekly Ops Digest \u2014 2026-10-12",
+    "source": "cron",
+    "with": "Morgan Ellis",
+    "model": "claude-sonnet",
+    "started_at": "2026-10-12T08:00:00.000Z",
+    "ended_at": "2026-10-12T08:00:45.000Z",
+    "parts": [
+      "20261012_080000_weekly_ops_digest"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-10-12T08:00:00.000Z",
+        "text": "Run the weekly ops digest following ops/wiki/routines/weekly-ops-digest.md in ops-brain."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-12T08:00:45.000Z",
+        "text": "## Weekly Ops Digest (2026-10-12)\n1. **Warehouse SKU Counts:** BEACON-ENC-IP67: 190, SOLAR-MPPT-24V: 110, SKU-4410: 52.\n2. **Fulfillment & Vendor Health:** Boise cutoff 15:30 MT; Pacific Moldings primary, IronGate Enclosures backup.\n3. **Open P0/P1 Blockers:** None."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20261028_090000_inventory_alert",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "cron",
+    "agent": "kestrel-ops",
+    "title": "Inventory Reorder Alert \u2014 2026-10-28",
+    "source": "cron",
+    "with": "Morgan Ellis",
+    "model": "claude-sonnet",
+    "started_at": "2026-10-28T09:00:00.000Z",
+    "ended_at": "2026-10-28T09:00:32.000Z",
+    "parts": [
+      "20261028_090000_inventory_alert"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-10-28T09:00:00.000Z",
+        "text": "Run the inventory reorder check following ops/wiki/routines/inventory-alert.md in ops-brain."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-28T09:00:32.000Z",
+        "text": "**Inventory Reorder Alert (2026-10-28):**\n- `BEACON-ENC-IP67`: 112 on hand (below reorder point 150) \u2014 reported to Rachel Kim.\n- `SOLAR-MPPT-24V`: 64 on hand (below reorder point 80) \u2014 reported to Rachel Kim.\nAll other tracked SKUs (`SKU-4410` at 45/20, etc.) are above reorder threshold."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260610_100000_boise_forklift",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Boise Warehouse Forklift Maintenance",
+    "source": "chat",
+    "with": "Rachel Kim",
+    "model": "claude-sonnet",
+    "started_at": "2026-06-10T10:00:00.000Z",
+    "ended_at": "2026-06-10T10:00:45.000Z",
+    "parts": [
+      "20260610_100000_boise_forklift"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-06-10T10:00:00.000Z",
+        "text": "Kevin scheduled quarterly battery service on Boise lift #2 for Thursday afternoon."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-06-10T10:00:45.000Z",
+        "text": "Noted \u2014 Boise lift #2 service is Thursday afternoon; no impact to carrier pickups."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260622_140000_cascadia_solar_q2",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Cascadia Solar Telemetry Sizing",
+    "source": "chat",
+    "with": "Jordan Reyes",
+    "model": "claude-sonnet",
+    "started_at": "2026-06-22T14:00:00.000Z",
+    "ended_at": "2026-06-22T14:00:45.000Z",
+    "parts": [
+      "20260622_140000_cascadia_solar_q2"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-06-22T14:00:00.000Z",
+        "text": "Cascadia Solar asked whether Beacon enclosures handle 115F desert ambient temps in eastern Oregon."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-06-22T14:00:45.000Z",
+        "text": "IronGate Enclosures' IP67 aluminum housing is rated to 140F ambient; safe for Cascadia Solar's site."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260702_111500_denver_rack_setup",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Denver Depot Spares Racking",
+    "source": "chat",
+    "with": "Rachel Kim",
+    "model": "claude-sonnet",
+    "started_at": "2026-07-02T11:15:00.000Z",
+    "ended_at": "2026-07-02T11:15:45.000Z",
+    "parts": [
+      "20260702_111500_denver_rack_setup"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-07-02T11:15:00.000Z",
+        "text": "Priya finished installing the spares racks in Denver. We're keeping 15 standby Relay-C gateways there."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-07-02T11:15:45.000Z",
+        "text": "Logged \u2014 Denver depot holds 15 standby Relay-C units for Rocky Mountain swap-outs."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260715_160000_northwind_q3_prep",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Northwind Grid Q3 QBR Deck Prep",
+    "source": "chat",
+    "with": "Jordan Reyes",
+    "model": "claude-sonnet",
+    "started_at": "2026-07-15T16:00:00.000Z",
+    "ended_at": "2026-07-15T16:00:45.000Z",
+    "parts": [
+      "20260715_160000_northwind_q3_prep"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-07-15T16:00:00.000Z",
+        "text": "Putting together Henrik Lindholm's Q3 review for Northwind Grid. Uptime across their 180 Beacons was 99.97%."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-07-15T16:00:45.000Z",
+        "text": "Great \u2014 highlighting 99.97% measured uptime sets up the Enterprise Plus renewal conversation cleanly."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260728_090000_starlink_brackets",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Starlink Mini Pole-Mount Bracket Specs",
+    "source": "chat",
+    "with": "Devon Park",
+    "model": "claude-sonnet",
+    "started_at": "2026-07-28T09:00:00.000Z",
+    "ended_at": "2026-07-28T09:00:45.000Z",
+    "parts": [
+      "20260728_090000_starlink_brackets"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-07-28T09:00:00.000Z",
+        "text": "Switching field kits to stainless U-bolts for the Starlink Mini brackets after wind vibration on two Montana poles."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-07-28T09:00:45.000Z",
+        "text": "Logged \u2014 stainless U-bolts standardized for Starlink Mini pole mounts."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260801_080000_inv_check_silent",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "cron",
+    "agent": "kestrel-ops",
+    "title": "Inventory Reorder Alert \u2014 2026-08-01",
+    "source": "cron",
+    "with": "Morgan Ellis",
+    "model": "claude-sonnet",
+    "started_at": "2026-08-01T08:00:00.000Z",
+    "ended_at": "2026-08-01T08:00:45.000Z",
+    "parts": [
+      "20260801_080000_inv_check_silent"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-08-01T08:00:00.000Z",
+        "text": "Run the inventory reorder check following ops/wiki/routines/inventory-alert.md in ops-brain."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-08-01T08:00:45.000Z",
+        "text": "[SILENT]"
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260808_133000_redwood_energy_intro",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Redwood Energy Wyoming Pilot Kickoff",
+    "source": "chat",
+    "with": "Jordan Reyes",
+    "model": "claude-sonnet",
+    "started_at": "2026-08-08T13:30:00.000Z",
+    "ended_at": "2026-08-08T13:30:45.000Z",
+    "parts": [
+      "20260808_133000_redwood_energy_intro"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-08-08T13:30:00.000Z",
+        "text": "Redwood Energy kicked off a 30-unit winterization pilot across three Wyoming substations."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-08-08T13:30:45.000Z",
+        "text": "Noted \u2014 Redwood Energy's 30-unit Wyoming pilot is underway (distinct from Redrock Mining)."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260819_150000_redrock_call_prep",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Redrock Mining Monthly Check-in",
+    "source": "chat",
+    "with": "Jordan Reyes",
+    "model": "claude-sonnet",
+    "started_at": "2026-08-19T15:00:00.000Z",
+    "ended_at": "2026-08-19T15:00:45.000Z",
+    "parts": [
+      "20260819_150000_redrock_call_prep"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-08-19T15:00:00.000Z",
+        "text": "Hector at Redrock Mining asked about haul-road telemetry latency during shift changes."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-08-19T15:00:45.000Z",
+        "text": "Telemetry P95 stayed under 420ms at Redrock Mining; ClickHouse ingest handled shift-change bursts cleanly."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260829_104500_summit_power_sla",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Summit Power Support Escalation Contacts",
+    "source": "chat",
+    "with": "Morgan Ellis",
+    "model": "claude-sonnet",
+    "started_at": "2026-08-29T10:45:00.000Z",
+    "ended_at": "2026-08-29T10:45:45.000Z",
+    "parts": [
+      "20260829_104500_summit_power_sla"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-08-29T10:45:00.000Z",
+        "text": "Summit Power updated their NOC pager alias to noc-alerts@summitpower.example."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-08-29T10:45:45.000Z",
+        "text": "Updated contact note for Summit Power NOC escalations."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260903_170000_northstar_duluth_prep",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Northstar Utilities Duluth Site Survey",
+    "source": "chat",
+    "with": "Devon Park",
+    "model": "claude-sonnet",
+    "started_at": "2026-09-03T17:00:00.000Z",
+    "ended_at": "2026-09-03T17:00:45.000Z",
+    "parts": [
+      "20260903_170000_northstar_duluth_prep"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-09-03T17:00:00.000Z",
+        "text": "Duluth substation LTE-M RSSI measured -92 dBm on the south fence, strong enough for primary cellular."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-09-03T17:00:45.000Z",
+        "text": "Good signal at Duluth (-92 dBm); Starlink Mini will remain standby backup."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260908_080000_inv_check_silent",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "cron",
+    "agent": "kestrel-ops",
+    "title": "Inventory Reorder Alert \u2014 2026-09-08",
+    "source": "cron",
+    "with": "Morgan Ellis",
+    "model": "claude-sonnet",
+    "started_at": "2026-09-08T08:00:00.000Z",
+    "ended_at": "2026-09-08T08:00:45.000Z",
+    "parts": [
+      "20260908_080000_inv_check_silent"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-09-08T08:00:00.000Z",
+        "text": "Run the inventory reorder check following ops/wiki/routines/inventory-alert.md in ops-brain."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-09-08T08:00:45.000Z",
+        "text": "[SILENT]"
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260912_112000_recruiting_fw_eng",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Firmware Engineer Hiring Debrief",
+    "source": "chat",
+    "with": "Devon Park",
+    "model": "claude-sonnet",
+    "started_at": "2026-09-12T11:20:00.000Z",
+    "ended_at": "2026-09-12T11:20:45.000Z",
+    "parts": [
+      "20260912_112000_recruiting_fw_eng"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-09-12T11:20:00.000Z",
+        "text": "Interviewed two embedded Rust candidates for the Beacon telemetry team; moving candidate #2 to panel."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-09-12T11:20:45.000Z",
+        "text": "Tracked \u2014 embedded Rust panel scheduled with Devon and Tariq."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260916_140000_irongate_capacity",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "IronGate Enclosures Q4 Capacity Check",
+    "source": "chat",
+    "with": "Rachel Kim",
+    "model": "claude-sonnet",
+    "started_at": "2026-09-16T14:00:00.000Z",
+    "ended_at": "2026-09-16T14:00:45.000Z",
+    "parts": [
+      "20260916_140000_irongate_capacity"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-09-16T14:00:00.000Z",
+        "text": "IronGate Enclosures confirmed they can surge from 350 to 500 IP67 enclosures per month with 3 weeks notice."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-09-16T14:00:45.000Z",
+        "text": "Good cushion \u2014 IronGate Enclosures can cover Q4 volume if Pacific Moldings capacity tightens."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20260925_163000_clickhouse_retention",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "ClickHouse Raw Telemetry Retention Window",
+    "source": "chat",
+    "with": "Devon Park",
+    "model": "claude-sonnet",
+    "started_at": "2026-09-25T16:30:00.000Z",
+    "ended_at": "2026-09-25T16:30:45.000Z",
+    "parts": [
+      "20260925_163000_clickhouse_retention"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-09-25T16:30:00.000Z",
+        "text": "Keeping hot ClickHouse partitions at 90 days and archiving older telemetry to cold Parquet."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-09-25T16:30:45.000Z",
+        "text": "Logged \u2014 90-day hot ClickHouse retention with cold Parquet tier."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20261001_090000_q4_okr_kickoff",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Q4 Operations OKR Alignment",
+    "source": "chat",
+    "with": "Morgan Ellis",
+    "model": "claude-sonnet",
+    "started_at": "2026-10-01T09:00:00.000Z",
+    "ended_at": "2026-10-01T09:00:45.000Z",
+    "parts": [
+      "20261001_090000_q4_okr_kickoff"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-10-01T09:00:00.000Z",
+        "text": "Top Q4 ops priorities: zero missed LTL cutoffs at Boise, complete FastCache retirement, and lock Q1 Beacon capacity."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-01T09:00:45.000Z",
+        "text": "Aligned \u2014 tracking Boise cutoffs, FastCache retirement, and Q1 Beacon production slots."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20261006_120000_boise_offsite_venue",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Boise Offsite Conference Room Booking",
+    "source": "chat",
+    "with": "Rachel Kim",
+    "model": "claude-sonnet",
+    "started_at": "2026-10-06T12:00:00.000Z",
+    "ended_at": "2026-10-06T12:00:45.000Z",
+    "parts": [
+      "20261006_120000_boise_offsite_venue"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-10-06T12:00:00.000Z",
+        "text": "Booked the Riverfront meeting room for Nov 12 Boise offsite; still leaving catering to Kevin."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-06T12:00:45.000Z",
+        "text": "Noted \u2014 venue locked at Riverfront for Nov 12, catering still open with Kevin Ortiz."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20261009_151000_cascade_dam_mounting",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Cascade Hydro Spillway Mounting Kit",
+    "source": "chat",
+    "with": "Devon Park",
+    "model": "claude-sonnet",
+    "started_at": "2026-10-09T15:10:00.000Z",
+    "ended_at": "2026-10-09T15:10:45.000Z",
+    "parts": [
+      "20261009_151000_cascade_dam_mounting"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-10-09T15:10:00.000Z",
+        "text": "Cascade Hydro's concrete spillway mounts need marine-grade 316 fasteners rather than standard galvanized bolts."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-09T15:10:45.000Z",
+        "text": "Flagged for Boise kitting \u2014 use 316 stainless fasteners on Cascade Hydro Beacon shipments."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20261015_110000_redwood_winter_check",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "Redwood Energy Cold-Weather Battery Spec",
+    "source": "chat",
+    "with": "Devon Park",
+    "model": "claude-sonnet",
+    "started_at": "2026-10-15T11:00:00.000Z",
+    "ended_at": "2026-10-15T11:00:45.000Z",
+    "parts": [
+      "20261015_110000_redwood_winter_check"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-10-15T11:00:00.000Z",
+        "text": "Confirmed LiFePO4 heaters engage at -5C on Redwood Energy's Wyoming units."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-15T11:00:45.000Z",
+        "text": "Verified \u2014 heater threshold is -5C for Redwood Energy's cold-weather pack."
+      }
+    ]
+  },
+  {
+    "format": "session-archive/1",
+    "id": "20261023_164000_erp_sku_sync",
+    "origin": "hermes",
+    "reader": 21,
+    "kind": "chat",
+    "agent": "kestrel-ops",
+    "title": "ERP Reorder Threshold Reconciliation",
+    "source": "chat",
+    "with": "Rachel Kim",
+    "model": "claude-sonnet",
+    "started_at": "2026-10-23T16:40:00.000Z",
+    "ended_at": "2026-10-23T16:40:45.000Z",
+    "parts": [
+      "20261023_164000_erp_sku_sync"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "at": "2026-10-23T16:40:00.000Z",
+        "text": "Synced NetSuite SKU thresholds with ops/wiki/inventory-thresholds.md, including SKU-4410 (RELAY-ANT-915) at reorder point 20."
+      },
+      {
+        "role": "assistant",
+        "at": "2026-10-23T16:40:45.000Z",
+        "text": "Confirmed \u2014 NetSuite and ops-brain inventory-thresholds.md match across all tracked SKUs."
+      }
+    ]
+  }
+]

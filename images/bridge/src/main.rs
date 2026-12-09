@@ -213,8 +213,8 @@ async fn mount_disk() {
 
 /// Its disk's final flush, waited for (fragment_bridge::disk::flush).
 async fn flush_disk() {
-    if let Some((flushed, ms)) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
-        ev!("bridge.disk_flushed", { "flushed": flushed, "ms": ms });
+    if let Some(f) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
+        ev!("bridge.disk_flushed", { "flushed": f.flushed, "unmounted": f.unmounted, "ms": f.ms, "termed": f.ended.termed, "killed": f.ended.killed, "left": f.ended.left });
     }
 }
 
@@ -262,6 +262,7 @@ async fn main() {
                 restored: PathBuf::from(env_or("BRIDGE_RESTORED", "/run/computer/restored")),
                 hold: PathBuf::from(env_or("BRIDGE_HOLD", "/run/computer/hold")),
                 held: PathBuf::from(env_or("BRIDGE_HELD", "/run/computer/held")),
+                saving: PathBuf::from(env_or("BRIDGE_SAVING", "/run/computer/saving")),
                 left_out: left_out(),
                 settings: Settings { prompt_ttl_ms: parse_ms("BRIDGE_PROMPT_TTL_MS", limits::PROMPT_TTL_MS_DEFAULT), turn_idle_ms: parse_ms("BRIDGE_TURN_IDLE_MS", limits::TURN_IDLE_MS_MAX) },
                 agents_file: env("BRIDGE_AGENTS_FILE").map(PathBuf::from),

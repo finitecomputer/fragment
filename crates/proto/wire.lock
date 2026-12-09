@@ -7,14 +7,18 @@
 # fact gone on purpose is retired in wire.retired.
 
 bound AnswerAsk.allow default false
+bound AnswerAsk.replace default false
 bound AnswerAsk.value default null
 bound AskSecret.hosts default []
+bound AskSecret.replace default false
 bound ChannelPage.more default false
 bound ChannelPage.next range i64
 bound ChannelRecord.asker default null
 bound ChannelRecord.at range i64
 bound ChannelRecord.author default null
 bound ChannelRecord.mandate default null
+bound ChannelRecord.schedule default null
+bound ChannelRecord.schedule range i64
 bound ChannelRecord.seq range i64
 bound Command.as default null
 bound Command.attempt range u32
@@ -225,6 +229,7 @@ extends LiveOut.presence Present
 extends LiveOut.record ChannelRecord
 field AnswerAsk.allow optional boolean
 field AnswerAsk.held required string
+field AnswerAsk.replace optional boolean
 field AnswerAsk.value optional string|null
 field AppUse.app required string
 field AppUse.key required string
@@ -232,6 +237,7 @@ field Archived.archived required boolean
 field Archived.name required string
 field AskSecret.hosts optional array<string>
 field AskSecret.name required string
+field AskSecret.replace optional boolean
 field AskSecret.why required string
 field ChannelNewest.channel required string
 field ChannelNewest.records required array<ChannelRecord>
@@ -247,6 +253,7 @@ field ChannelRecord.channel required string
 field ChannelRecord.kind required string
 field ChannelRecord.mandate optional string|null
 field ChannelRecord.principal required string
+field ChannelRecord.schedule optional integer|null
 field ChannelRecord.seq required integer
 field CodeStatus.error required string|null
 field CodeStatus.id required string|null
@@ -711,7 +718,6 @@ field migrations.secrets.path.old required string
 field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
 field notices.list.query.field optional string
-field notices.list.query.inbox optional string
 field search.find.query.q required string
 field sessions.commit.path.name required string
 field sessions.commit.query.for optional string

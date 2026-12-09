@@ -143,7 +143,6 @@ What the platform tells a person, each in its own words, with what they may do a
 
 - Credentials: NIP-98, the shell's session
 - Query `field` (`string`, optional): `1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.
-- Query `inbox` (`string`, optional): `1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.
 - Answer: [`NoticeList`](#noticelist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
@@ -485,12 +484,13 @@ value they do not know; a closed object refuses a field it does not know.
 
 ### `AnswerAsk`
 
-in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a new secret, or `allow: true` to share or widen a secret they already keep.
+in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a new secret, `allow: true` to share or widen a secret they already keep, or `replace: true` with what they pasted to swap its value.
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `allow` | `boolean` | optional | True on an Allow card for an existing secret: keeps its sealed value and place, adds the asking agent, and unions any asked hosts. |
 | `held` | `string` | required | Which secret its card showed held under the ask's name (its revision, `"none"` for none), as the card's action carries it: the answer grants what the card said, or nothing (409). |
+| `replace` | `boolean` | optional | True for Replace on a card for an existing secret (FIN-1144), with `value`: swaps its sealed value and keeps its place, hosts and grants, adds the asking agent and unions any asked hosts, as Allow. |
 | `value` | `string` or `null` | optional | What the person pasted (required for a new secret; refused with `allow`). |
 
 ### `AppUse`
@@ -519,6 +519,7 @@ in, closed. `POST /api/vault/asks`: an agent asks its person for a secret. The p
 | --- | --- | --- | --- |
 | `hosts` | `array` of `string` | optional | The hosts it would go to (exact DNS names, at most 8); none, kept and sent nowhere until its person says where. |
 | `name` | `string` | required | The secret's name in its person's Vault (1 to 32 of `a-z0-9-`). |
+| `replace` | `boolean` | optional | A secret its person keeps already (its value refused, say): its card leads with a masked field and Replace, which swaps the sealed value and keeps the rest (FIN-1144). For a new name, no different. Written only when true, so an ask without it reads as before. |
 | `why` | `string` | required | Why, in the agent's words, shown on the card: 1 to 200 characters. |
 
 ### `AskState`
@@ -567,6 +568,7 @@ out. One record in a channel. Records are appended by the platform (`events`, `o
 | `kind` | `string` | required |  |
 | `mandate` | `string` or `null` | optional | Proof that its asker asked the agent reading it (docs/api.md, "Who asked: mandates"): on a channel read by an agent member as itself, a record a person wrote to it (or a door relayed for them, or a schedule fired for them) carries one, which its calls carry in place of `for`. Absent elsewhere. |
 | `principal` | `string` | required | npub, `anon:…`, or `platform` |
+| `schedule` | `integer` or `null` | optional | The schedule id that fired this record (`record_schedules.id`; FIN-1081), stamped only on platform-appended schedule fires. Absent on all other records. |
 | `seq` | `integer` | required |  |
 
 ### `CodeStatus`
@@ -1074,7 +1076,7 @@ out. One thing a person is told, in the server's words, with what they may do ab
 | `kind` | `string` | required | What it is about (`spending`), for tests and logs. No client reads it to decide what to draw. |
 | `level` | [`NoticeLevel`](#noticelevel) | required |  |
 | `mustAnswer` | `boolean` | optional | It must be answered (FIN-458): a client shows it alone, over everything, until one of its actions goes through, and the read after no longer has it. The first such in the list first: its owner lists its own oldest first. A client from before it shows it as any other. |
-| `quiet` | `boolean` | optional | Shown in the notifications inbox only (not in the top banner above chat). |
+| `quiet` | `boolean` | optional | Shown in a notifications inbox alone, never in a banner: a client with no inbox shows it nowhere. Every client is sent it. |
 | `read` | `boolean` | optional | Whether the person has already read this notice in the inbox. |
 | `text` | `string` or `null` | optional | A sentence or two under it. |
 | `title` | `string` | required | One short line. |

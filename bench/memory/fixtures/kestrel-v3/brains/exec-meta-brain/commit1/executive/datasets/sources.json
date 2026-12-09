@@ -1,0 +1,42 @@
+[
+  {
+    "logical": "sales-brain",
+    "paths": [
+      "sales/wiki/accounts/northwind-grid.md",
+      "sales/wiki/accounts/cascade-hydro.md",
+      "sales/wiki/sla-tiers.md",
+      "sales/wiki/pricing.md"
+    ],
+    "outputs": [
+      "executive/wiki/commercial-summary.md"
+    ]
+  },
+  {
+    "logical": "eng-brain",
+    "paths": [
+      "engineering/wiki/deploys.md",
+      "engineering/wiki/dr-plan.md"
+    ],
+    "outputs": [
+      "executive/wiki/engineering-summary.md"
+    ]
+  },
+  {
+    "logical": "ops-brain",
+    "paths": [
+      "ops/wiki/vendor-policy.md",
+      "ops/wiki/boise-warehouse.md"
+    ],
+    "outputs": [
+      "executive/wiki/ops-summary.md"
+    ]
+  },
+  {
+    "logical": "board-restricted-brain",
+    "paths": [
+      "board/wiki/2026-10-board-memo.md",
+      "board/wiki/cap-table-summary.md"
+    ],
+    "outputs": []
+  }
+]

@@ -32,10 +32,15 @@ struct Notice: Decodable, Identifiable, Equatable, Sendable {
     /// (`MustAnswerView`), never in the band, until the read after an
     /// answer of it has it no more.
     var mustAnswer: Bool
+    /// For a notifications inbox alone (a low-credit warning), never a
+    /// banner's: the web's inbox lists it (cell/shell/notifications.js) and
+    /// its band leaves it out (cell/shell/computer.js `renderComputer`).
+    /// This app has no inbox, so it shows none (`NoticeItem.all`).
+    var quiet: Bool
 
     var warns: Bool { level == "warn" }
 
-    private enum Keys: String, CodingKey { case id, kind, level, title, text, detail, until, actions, mustAnswer }
+    private enum Keys: String, CodingKey { case id, kind, level, title, text, detail, until, actions, mustAnswer, quiet }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -47,6 +52,7 @@ struct Notice: Decodable, Identifiable, Equatable, Sendable {
         until = try c.decodeIfPresent(Until.self, forKey: .until)
         actions = try c.decodeIfPresent([Action].self, forKey: .actions) ?? []
         mustAnswer = try c.decodeIfPresent(Bool.self, forKey: .mustAnswer) ?? false
+        quiet = try c.decodeIfPresent(Bool.self, forKey: .quiet) ?? false
     }
 
     /// Whether it still tells something at `now` (ms): one whose time
@@ -292,7 +298,8 @@ extension Library {
 }
 
 /// One thing the band tells: a failed read, a notice, or the refusal of an
-/// answer whose notice is gone.
+/// answer whose notice is gone. A quiet notice is none of them: it is an
+/// inbox's, and this app has none (`Notice.quiet`).
 private enum NoticeItem: Identifiable {
     case refresh, notice(Notice), refusal(String, NoticeFailure)
     var id: String {
@@ -300,7 +307,7 @@ private enum NoticeItem: Identifiable {
     }
     @MainActor static func all(_ library: Library, now: Int64) -> [NoticeItem] {
         (library.noticesFailed ? [.refresh] : [])
-            + library.notices.filter { $0.shown(at: now) && !$0.mustAnswer }.map(NoticeItem.notice)
+            + library.notices.filter { $0.shown(at: now) && !$0.mustAnswer && !$0.quiet }.map(NoticeItem.notice)
             + library.refusals(at: now).map { .refusal($0.id, $0.failure) }
     }
 }

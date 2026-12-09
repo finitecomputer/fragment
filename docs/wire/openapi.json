@@ -3,7 +3,7 @@
     "schemas": {
       "AnswerAsk": {
         "additionalProperties": false,
-        "description": "`POST /api/vault/asks/{id}`: the person's answer — what they pasted for a\nnew secret, or `allow: true` to share or widen a secret they already keep.",
+        "description": "`POST /api/vault/asks/{id}`: the person's answer — what they pasted for a\nnew secret, `allow: true` to share or widen a secret they already keep,\nor `replace: true` with what they pasted to swap its value.",
         "properties": {
           "allow": {
             "default": false,
@@ -13,6 +13,11 @@
           "held": {
             "description": "Which secret its card showed held under the ask's name (its\nrevision, `\"none\"` for none), as the card's action carries it: the\nanswer grants what the card said, or nothing (409).",
             "type": "string"
+          },
+          "replace": {
+            "default": false,
+            "description": "True for Replace on a card for an existing secret (FIN-1144), with\n`value`: swaps its sealed value and keeps its place, hosts and\ngrants, adds the asking agent and unions any asked hosts, as Allow.",
+            "type": "boolean"
           },
           "value": {
             "default": null,
@@ -81,6 +86,11 @@
           "name": {
             "description": "The secret's name in its person's Vault (1 to 32 of `a-z0-9-`).",
             "type": "string"
+          },
+          "replace": {
+            "default": false,
+            "description": "A secret its person keeps already (its value refused, say): its\ncard leads with a masked field and Replace, which swaps the sealed\nvalue and keeps the rest (FIN-1144). For a new name, no different.\nWritten only when true, so an ask without it reads as before.",
+            "type": "boolean"
           },
           "why": {
             "description": "Why, in the agent's words, shown on the card: 1 to 200 characters.",
@@ -256,6 +266,15 @@
           "principal": {
             "description": "npub, `anon:…`, or `platform`",
             "type": "string"
+          },
+          "schedule": {
+            "default": null,
+            "description": "The schedule id that fired this record (`record_schedules.id`; FIN-1081),\nstamped only on platform-appended schedule fires. Absent on all other records.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "seq": {
             "format": "int64",
@@ -2322,7 +2341,7 @@
           },
           "quiet": {
             "default": false,
-            "description": "Shown in the notifications inbox only (not in the top banner above chat).",
+            "description": "Shown in a notifications inbox alone, never in a banner: a client\nwith no inbox shows it nowhere. Every client is sent it.",
             "type": "boolean"
           },
           "read": {
@@ -8513,15 +8532,6 @@
             "description": "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
             "in": "query",
             "name": "field",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.",
-            "in": "query",
-            "name": "inbox",
             "required": false,
             "schema": {
               "type": "string"

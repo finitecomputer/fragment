@@ -157,8 +157,9 @@ agent's own fragment unless another is named, and `--routine` builds the
 routine record:
 
 ```
-fragment schedule add --routine "Check the shelf; tell me once it is in stock" --cron "0 * * * *"
+fragment schedule add --routine "Check the shelf; tell me once it is in stock" --cron "0 * * * *" [--new-chat "Shelf Watch"]
 fragment schedule list
+fragment schedule edit 3 --routine "Check the shelf; group by store" [--cron …] [--chat C | --new-chat T | --home]
 fragment schedule pause 3        # it fires no more until resumed
 fragment schedule resume 3       # from its next minute, none it missed
 fragment schedule rm 3
@@ -1165,7 +1166,9 @@ yourself; its page lists them:
 
 ```
 fragment schedule add juniper--k3x9 --routine "Summarize my calendar" --chat juniper-chat--k3x9 --cron "0 8 * * mon-fri"
+fragment schedule add juniper--k3x9 --routine "Watch inventory" --new-chat "Inventory Watch" --cron "0 * * * *"
 fragment schedule list juniper--k3x9            # each one's id, when in words, its channel and record
+fragment schedule edit juniper--k3x9 <id> --routine "…" [--cron …] [--chat C | --new-chat T | --home]
 fragment schedule pause|resume|rm juniper--k3x9 <id>
 ```
 
@@ -1246,8 +1249,12 @@ fragment vault ask github --why "To push your shop's code" --to api.github.com
 They get a card on their page (who asks, your why, where it goes), also at
 its own link (`{{platform}}/vault/ask/<id>`). For a new secret, the card
 has a masked field; what they paste goes into their Vault, never to you.
-For one they already keep, it offers Allow or Decline: Allow shares the
-saved secret (and any new hosts) without asking for it again. The command
+For one they already keep, it offers Allow, Replace or Decline: Allow
+shares the saved secret (and any new hosts) without asking for it again,
+and Replace swaps its value. If its provider refuses the secret they gave
+(a 401, "invalid token"), don't ask again the same way: ask with
+`--replace` and say why, and the card leads with a field for the new
+value. The command
 waits (at most 10 minutes) and prints the stand-in to
 send in the secret's place (`fck_github_…`, as a bearer token unless they set
 it otherwise), which works only toward the hosts named. Pass `--no-wait` to
@@ -1348,7 +1355,7 @@ fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
 fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault list                      fragment vault rm <secret>
-fragment vault ask <secret> --why "…" [--to HOST] [--no-wait]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in
+fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused
 fragment vault wait <id>                 # wait for an ask created with --no-wait and print its stand-in
 fragment deploy <name> [--dir D] [--note N]
 fragment read <name> <path>              # one file at main, as a viewer may
@@ -1366,7 +1373,8 @@ fragment mcp <name> [--write]            # its described operations as an MCP se
 fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON
-fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C]   # an agent's routine, on its tasks; no --chat: its owner's home
+fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C | --new-chat TITLE]   # an agent's routine, on its tasks; no --chat: its owner's home
+fragment schedule edit [<name>] <id> [--cron C] [--channel CH] [--record JSON] [--routine TEXT] [--chat C | --new-chat TITLE | --home]
 fragment schedule list [<name>]          fragment schedule pause|resume|rm [<name>] <id>
 fragment operator key <file>
 fragment operator wipe <email|npub> [--dry-run | --yes] [--key-file F]

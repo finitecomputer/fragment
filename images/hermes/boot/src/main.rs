@@ -605,6 +605,13 @@ fn build_info() -> ! {
     }
     std::fs::write(hermes::CHROMIUM, hermes::chromium_script(&full)).unwrap_or_else(|e| fail(&format!("{}: {e}", hermes::CHROMIUM)));
     std::fs::set_permissions(hermes::CHROMIUM, std::fs::Permissions::from_mode(0o755)).unwrap_or_else(|e| fail(&format!("{}: {e}", hermes::CHROMIUM)));
+    // every distro Chromium's headless throwaway profile in /tmp, however started
+    let launcher = std::fs::read_to_string(&full).unwrap_or_else(|e| fail(&format!("{full:?}: {e}")));
+    if !hermes::launcher_sources_hooks(&launcher) {
+        fail(&format!("{full:?} no longer sources /etc/chromium.d: {} would not run", hermes::CHROMIUM_HOOK));
+    }
+    std::fs::write(hermes::CHROMIUM_HOOK, hermes::chromium_hook()).unwrap_or_else(|e| fail(&format!("{}: {e}", hermes::CHROMIUM_HOOK)));
+    std::fs::set_permissions(hermes::CHROMIUM_HOOK, std::fs::Permissions::from_mode(0o644)).unwrap_or_else(|e| fail(&format!("{}: {e}", hermes::CHROMIUM_HOOK)));
     let cli = Command::new(FRAGMENT_CLI).arg("skill").output().unwrap_or_else(|e| fail(&format!("{FRAGMENT_CLI} skill: {e}")));
     if !cli.status.success() {
         fail(&format!("{FRAGMENT_CLI} skill: {}", String::from_utf8_lossy(&cli.stderr)));
@@ -801,7 +808,6 @@ fn work_dirs(profile: &Path, a: &Agent, ids: Option<(u32, u32)>) {
 #[allow(clippy::too_many_arguments)]
 async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> bool {
     let t = Instant::now();
-    let high_on = env("FRAGMENT_HIGH_TIER").as_deref() == Some("on");
     let own = move |p: &Path| chown(p, ids);
     let dir = hermes::profile_dir(home, &a.fragment);
     let fresh = !dir.exists();
@@ -815,7 +821,7 @@ async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)
     // Which agent this profile is: what retiring it later reads.
     let _ = std::fs::write(dir.join(".fragment-agent"), &a.fragment);
     let face = read_face(api, a).await;
-    let main = write_config(api, a, &dir, ids, route, credential_env, high_on, &face, team).await;
+    let main = write_config(api, a, &dir, ids, route, credential_env, &face, team).await;
     // who the agent is and its credentials, for Hermes and its terminal (the
     // fragment CLI, the skills' helpers, any SDK): written whole each time,
     // after the config
@@ -974,34 +980,43 @@ async fn read_face(api: &Api, a: &Agent) -> Result<fragment_bridge::api::Face, (
 }
 
 /// An agent's profile config (`hermes::profile_config`), from its
-/// `agent.json` as the platform answers for it now (its tier, its own
-/// model where its credentials hold that provider's, and its reasoning,
-/// `high` unless it names `low`, and its owner's home) and its name (its
-/// `title`, which the config tells it at every turn, beside its home),
-/// written only when it changed: Hermes reads it again at the agent's next
-/// turn (a running turn keeps the prompt it started with) and rebuilds the
-/// agent on a new model. A tier the platform did not answer for is said,
-/// and the config last written stays, its model with it: never one the
-/// agent did not choose, but for a profile with no config yet; a title
-/// unread keeps it the same way. Answers the model it names, or none if it
-/// was left as it was.
+/// `agent.json` as the platform answers for it now (the route it picked,
+/// its own model where its credentials hold that provider's, and its
+/// reasoning, `high` unless it names `low`, and its owner's home) and its
+/// name (its `title`, which the config tells it at every turn, beside its
+/// home), written only when it changed: Hermes reads it again at the
+/// agent's next turn (a running turn keeps the prompt it started with) and
+/// rebuilds the agent on a new model. A route the platform did not answer
+/// for is said, and the config last written stays, its model with it:
+/// never one the agent did not choose, but for a profile with no config
+/// yet; a title unread keeps it the same way, and so does a view that
+/// lists no routes (a cell older than the list, only after a rollback past
+/// it: said, and a profile with no config yet gets none, so it has no model
+/// until a view lists them). A route picked that the view
+/// does not list runs on its default, said to the operator
+/// (`profile.route_unknown`) and never to the agent. Answers the model it
+/// names, or none if it was left as it was.
 #[allow(clippy::too_many_arguments)]
-async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], high_on: bool, face: &Result<fragment_bridge::api::Face, ()>, team: &[hermes::Teammate]) -> Option<hermes::MainModel> {
+async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], face: &Result<fragment_bridge::api::Face, ()>, team: &[hermes::Teammate]) -> Option<hermes::MainModel> {
     let config = dir.join("config.yaml");
     let answer = api.file(&a.fragment, &a.fragment, "agent.json", fragment_bridge::api::AGENT_JSON_MAX_BYTES).await;
-    let tier = hermes::Tier::read(&answer, high_on).or_else(|| {
+    let picked = hermes::Picked::read(&answer).or_else(|| {
         ev!("profile.tier_unread", { "agent": a.fragment, "error": answer.as_ref().err().map(ToString::to_string), "configKept": config.exists() });
-        (!config.exists()).then_some(hermes::DEFAULT_TIER)
+        (!config.exists()).then(hermes::Picked::default)
     })?;
+    let Some(on) = route.on(&picked) else {
+        ev!("profile.routes_unlisted", { "agent": a.fragment, "configKept": config.exists() });
+        return None;
+    };
     let (name, role) = match face {
         Ok(f) => (bots::name(a, f.title.as_deref()), f.role.as_deref().map(str::trim).filter(|r| !r.is_empty())),
         Err(()) if config.exists() => return None,
         Err(()) => (bots::name(a, None), None),
     };
     let own = answer.as_ref().ok().and_then(|b| hermes::OwnModel::of(b));
-    let (main, unused) = hermes::MainModel::of(a, tier, own.as_ref());
+    let (main, unused) = hermes::MainModel::of(a, on, own.as_ref());
     let (main, deep_unused) = main.with_deep(a, answer.as_ref().ok().and_then(|b| hermes::OwnModel::deep_of(b)));
-    let reasoning = main.reasoning(hermes::Reasoning::of(answer.as_ref().ok().map(|b| b.as_ref())), route);
+    let reasoning = main.reasoning(hermes::Reasoning::of(answer.as_ref().ok().map(|b| b.as_ref())));
     let home = fragment_bridge::api::Home::of(answer.as_ref().ok().map(|b| b.as_ref()));
     let text = hermes::profile_config(a, name, role, home, team, &main, reasoning, route, credential_env, &dir.join(hermes::CREDENTIALS_FILE));
     if std::fs::read_to_string(&config).ok().as_deref() != Some(text.as_str()) {
@@ -1010,6 +1025,9 @@ async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>,
             ev!("profile.model_unused", { "agent": a.fragment, "provider": own.provider, "id": own.id, "why": why, "model": main.name() });
         }
         if let Some(why) = &deep_unused { ev!("profile.deep_unused", { "agent": a.fragment, "why": why, "fallback": "Fast" }); }
+        if let Some(named) = picked.0.as_ref().filter(|n| **n != on.name) {
+            ev!("profile.route_unknown", { "agent": a.fragment, "picked": named, "runs": on.name });
+        }
         ev!("profile.model", { "agent": a.fragment, "model": main.name(), "reasoning": reasoning.name(), "home": format!("{home:?}").to_lowercase() });
     }
     Some(main)
@@ -1321,7 +1339,6 @@ async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restor
     // an agent's credentials changed: its next turn reads them (its `.env`),
     // and its terminal's next session (its credentials file); and its model,
     // which is its owner's only while it holds that provider's
-    let high_on = env("FRAGMENT_HIGH_TIER").as_deref() == Some("on");
     for a in &change.credentials {
         let ok = write_credentials(a, home, ids);
         record_credentials_result(failed_connections, &a.fragment, ok);
@@ -1332,7 +1349,7 @@ async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restor
             write_ready(now, &restored, failed_connections, home);
         }
         let face = read_face(api, a).await;
-        write_config(api, a, &hermes::profile_dir(home, &a.fragment), ids, route, credential_env, high_on, &face, team).await;
+        write_config(api, a, &hermes::profile_dir(home, &a.fragment), ids, route, credential_env, &face, team).await;
         ev!("profile.credentials", { "agent": a.fragment, "providers": a.credentials.iter().map(|c| c.provider.clone()).collect::<Vec<_>>(), "ok": ok });
     }
     if !change.added.is_empty() {
@@ -1712,6 +1729,19 @@ async fn boot_main() {
             Err(e) => ev!("boot.browser_unlock_failed", { "profile": profile, "error": e }),
         }
     }
+    // and the throwaway browser profiles the lives before left, which no
+    // save keeps and no hold copies (held.rs, `THROWAWAY`), go too
+    let t = Instant::now();
+    let mut removed = 0;
+    for (dir, gone) in desktop::remove_throwaway(Path::new(held::DATA), &held::THROWAWAY) {
+        match gone {
+            Ok(n) => removed += n,
+            Err(e) => ev!("boot.throwaway_failed", { "dir": dir, "error": e }),
+        }
+    }
+    if removed > 0 {
+        ev!("boot.throwaway_removed", { "profiles": removed, "ms": t.elapsed().as_millis() as u64 });
+    }
     // the agents' Python environment, made or mended beside the start
     tokio::task::spawn_blocking(move || python_env(ids));
     let api = Api::new(&env("FRAGMENT_API").unwrap_or_else(|| "http://api.fragment.internal".into())).unwrap_or_else(|e| fail(&e));
@@ -1852,7 +1882,6 @@ async fn boot_main() {
     let mut last_runtimes = Instant::now();
     // HERMES_BOOT_MODEL_MS: a test's cadence for reading agent.json again, at least 1 s.
     let models_every = env("HERMES_BOOT_MODEL_MS").and_then(|v| v.parse::<u64>().ok()).map_or(MODEL_EVERY_MS, |v| v.max(1_000));
-    let high_on = env("FRAGMENT_HIGH_TIER").as_deref() == Some("on");
     let mut agents_unread = false;
     // HERMES_BOOT_SYNC_MS: the operator's (a test's) cadence, at least 1 s.
     let sync_every = env("HERMES_BOOT_SYNC_MS").and_then(|v| v.parse::<u64>().ok()).map_or(SYNC_EVERY_MS, |v| v.max(1_000));
@@ -1947,7 +1976,7 @@ async fn boot_main() {
                             ev!("profile.model_ids", { "ids": route.ids });
                             for a in agents::hermes(&agents).iter().filter(|a| c.agents.iter().any(|n| n.fragment == a.fragment)) {
                                 let face = read_face(&api, a).await;
-                                write_config(&api, a, &hermes::profile_dir(&home, &a.fragment), ids, &route, &credential_env, high_on, &face, &team).await;
+                                write_config(&api, a, &hermes::profile_dir(&home, &a.fragment), ids, &route, &credential_env, &face, &team).await;
                             }
                         }
                         // each new agent's runtime, and every agent's again on
@@ -1996,7 +2025,7 @@ async fn boot_main() {
                 (faces, team) = team_of(&api, &agents, &home).await;
                 for (a, face) in agents.iter().zip(&faces).filter(|(a, _)| agents::of_hermes(a)) {
                     let dir = hermes::profile_dir(&home, &a.fragment);
-                    write_config(&api, a, &dir, ids, &route, &credential_env, high_on, face, &team).await;
+                    write_config(&api, a, &dir, ids, &route, &credential_env, face, &team).await;
                     write_identity(a, &dir, ids, face);
                 }
             }
@@ -2026,10 +2055,11 @@ async fn boot_main() {
     }
     ev!("boot.signal");
     stop(gateway, bridge.as_mut()).await;
-    // its disk's final flush, once nothing of ours writes /data: before the
-    // exit, after which s6 kills whatever is left within a second
-    if let Some((flushed, ms)) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
-        ev!("boot.disk_flushed", { "flushed": flushed, "ms": ms });
+    // its disk's final flush, before the exit: whatever else runs (a
+    // browser in its own session, a terminal's job) ended first, so its
+    // daemon unmounts /data (FIN-1175)
+    if let Some(f) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
+        ev!("boot.disk_flushed", { "flushed": f.flushed, "unmounted": f.unmounted, "ms": f.ms, "termed": f.ended.termed, "killed": f.ended.killed, "left": f.ended.left });
     }
     std::process::exit(0);
 }

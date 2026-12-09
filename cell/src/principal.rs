@@ -1359,7 +1359,7 @@ pub(crate) fn tell_later(state: &State, env: &Env, people: Vec<String>, event: &
     state.wait_until(async move {
         for person in people {
             if let Err(e) = ask(&env, &person, &Changed {}).await {
-                console_error!("{}", serde_json::json!({ "event": event, "person": person, "failed": e.message }));
+                console_error!("{}", serde_json::json!({ "event": event, "person": person, "failed": e.code }));
             }
         }
     });

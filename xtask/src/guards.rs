@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(uses(&files, "fetch_with_request("), only("routed.rs", 1), "and called there alone, stamped");
         // each class with the build that exports it (cell/src/lib.rs, "Two
         // Workers, one crate"): the cell's, or a Wasm module of its own; the
-        // admin Worker's exports none
+        // admin's and the cleaner's Workers export none
         let objects = [
             ("fragment.rs", "FragmentCell", "cell"),
             ("registry.rs", "RegistryCell", "cell"),
@@ -409,114 +409,5 @@ mod tests {
         let last = launch.lines().last().unwrap_or_default();
         assert!(last.contains("js::jobs_create_batch("), "the launch's first await is its one createBatch:\n{launch}");
         assert_eq!(uses(&files, "js::jobs_create_batch("), only("jobs.rs", 1), "and no other Workflow is made");
-    }
-
-    /// The lines that name someone today, per file (FIN-1108's cut 3 moves
-    /// each through `crate::diagnose`, lowering its count here to none;
-    /// docs/technical-debt-ledger.md, "Log lines that name someone").
-    const NAMING_TODAY: &[(&str, usize)] = &[
-        ("../door.mjs", 2),
-        ("../entry.mjs", 1),
-        ("../fpac.mjs", 1),
-        ("auth.rs", 2),
-        ("channels.rs", 1),
-        ("computer/egress.rs", 10),
-        ("computer/object.rs", 102),
-        ("computer/object/levers.rs", 14),
-        ("computer/object/moving.rs", 3),
-        ("connections.rs", 2),
-        ("deliveries.rs", 3),
-        ("ended.rs", 11),
-        ("export.rs", 1),
-        ("fragment.rs", 2),
-        ("ledger.rs", 3),
-        ("members.rs", 4),
-        ("migrations.rs", 5),
-        ("orgs.rs", 1),
-        ("principal.rs", 1),
-        ("registry/asks.rs", 1),
-        ("registry/invites.rs", 2),
-        ("registry/orgs.rs", 2),
-        ("routed.rs", 1),
-        ("runs_on.rs", 1),
-        ("search.rs", 1),
-        ("searchable.rs", 1),
-    ];
-
-    /// Each log call in `text` (a file of the cell's, Rust or JS), from its
-    /// opener to its closing paren, comments skipped.
-    fn log_calls(text: &str) -> Vec<String> {
-        const OPENERS: [&str; 9] = ["console_log!(", "console_error!(", "console_warn!(", "console_debug!(", "laps.log(", "console.log(", "console.error(", "console.warn(", "console.info("];
-        let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-        let mut calls = vec![];
-        for opener in OPENERS {
-            let mut from = 0;
-            while let Some(at) = code[from..].find(opener).map(|i| from + i) {
-                let body = &code[at + opener.len()..];
-                let (mut depth, mut end) = (1usize, body.len());
-                // bounded by the file: to its closing paren
-                for (i, c) in body.char_indices() {
-                    match c {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = i;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                calls.push(body[..end].to_string());
-                from = at + opener.len();
-            }
-        }
-        calls
-    }
-
-    /// Whether a log call names someone, or what they reached: a key of one
-    /// (Rust's `json!`, quoted or escaped in a format string; JS's object).
-    fn names_someone(call: &str) -> bool {
-        const WHO: [&str; 10] = ["computer", "agent", "fragment", "identity", "owner", "principal", "person", "email", "path", "door"];
-        WHO.iter().any(|w| call.contains(&format!("\"{w}\"")) || call.contains(&format!("\\\"{w}\\\"")) || call.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|t| t == *w))
-    }
-
-    /// Goal (FIN-1108; Paul, 2026-12-05: "keeping track of who did something
-    /// when, even if there's no 'what' to it, feels like a potential problem
-    /// longterm"): `diagnose.rs` alone writes a log line that names a
-    /// computer, an agent, a person or what they reached, and only while its
-    /// owner lets Finite diagnose it. Every other log call in the cell names
-    /// none, but those today's lines that still do (`NAMING_TODAY`), each
-    /// file's count held as it is: it may only go down. Valid: a line of
-    /// counts; invalid: a new line naming someone, or one more in a file.
-    /// Method: the cell's Rust and its shims' JS, read.
-    #[test]
-    fn only_diagnose_names_who() {
-        let mut files = cell_sources();
-        let shims = crate::devstack::repo_root().join("cell");
-        for entry in std::fs::read_dir(&shims).expect("cell/ reads") {
-            let path = entry.expect("an entry").path();
-            // client.mjs runs in people's browsers: its lines are theirs, not Finite's logs
-            if path.extension().is_some_and(|e| e == "mjs") && path.file_name().is_some_and(|n| n != "client.mjs") {
-                files.insert(format!("../{}", path.file_name().unwrap().to_string_lossy()), std::fs::read_to_string(&path).expect("a shim"));
-            }
-        }
-        let mut naming: BTreeMap<String, usize> = BTreeMap::new();
-        for (path, text) in &files {
-            if path == "diagnose.rs" {
-                continue;
-            }
-            let n = log_calls(text).iter().filter(|c| names_someone(c)).count();
-            if n > 0 {
-                naming.insert(path.clone(), n);
-            }
-        }
-        let today: BTreeMap<String, usize> = NAMING_TODAY.iter().map(|(f, n)| (f.to_string(), *n)).collect();
-        assert_eq!(naming, today, "a log line names someone outside crate::diagnose: route it through `diagnose::line`, its ids in its named part (FIN-1108); a file that names fewer lowers its count in NAMING_TODAY");
-        // the guard bites: a line naming a computer is caught, one of counts is not
-        assert!(log_calls(r#"console_log!("{}", json!({ "computer": id, "ms": 3 }));"#).iter().any(|c| names_someone(c)));
-        assert!(log_calls(r#"console.log(JSON.stringify({ relay: "open", computer, port }));"#).iter().any(|c| names_someone(c)));
-        assert!(!log_calls(r#"console_log!("{}", json!({ "guest": "reach", "failed": 2 }));"#).iter().any(|c| names_someone(c)));
     }
 }

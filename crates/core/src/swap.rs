@@ -395,6 +395,12 @@ pub fn resolved(wanted: &[Placeholder], answered: &[(Placeholder, String)]) -> B
     wanted.iter().filter_map(|w| answered.iter().find(|(p, s)| p == w && !s.is_empty()).map(|(_, s)| (w.clone(), s.clone()))).collect()
 }
 
+/// Whether `s` is a credential the swap may place: printable ASCII, a
+/// space only inside (no line break, so it never adds a header).
+fn credential_ok(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x20..=0x7e).contains(&b)) && !s.starts_with(' ') && !s.ends_with(' ')
+}
+
 /// Headers some servers read a request's method from instead of its own
 /// (`X-HTTP-Method-Override: GET` on a POST): a row's `deny` reads each.
 const METHOD_OVERRIDES: [&str; 3] = ["x-http-method-override", "x-http-method", "x-method-override"];
@@ -513,11 +519,13 @@ impl Plan {
     /// header is its placement's format around the secret, a query
     /// parameter the secret (percent-encoded), a half of basic auth the
     /// secret (the other half as it came). Everything else goes as it came.
-    /// Every wanted placeholder is in `secrets`, each a printable token.
+    /// Every wanted placeholder is in `secrets`, each printable ASCII: a
+    /// token, or a Vault's value with a space inside, where its person's
+    /// place carries one (`vault::check`; a query's is encoded).
     pub fn apply(&self, headers: &[(String, String)], query: Option<&str>, catalog: &Catalog, secrets: &BTreeMap<Placeholder, String>) -> Outgoing {
         for w in &self.wanted {
             let s = secrets.get(w).expect("every wanted placeholder is resolved before the swap");
-            assert!(!s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b)), "a credential is a printable token (checked as it is resolved)");
+            assert!(credential_ok(s), "a credential is printable ASCII, a space only inside (checked as it is resolved)");
         }
         let at = |loc: &Location| self.found.iter().find(|f| &f.at == loc);
         let format_of = |f: &Found| {
@@ -845,12 +853,47 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a credential is a printable token")]
+    #[should_panic(expected = "a credential is printable ASCII")]
     fn a_secret_with_a_line_break_is_a_bug() {
         let c = catalog();
         let p = ph(Kind::Operator, "perplexity", "juniper--k3x9");
         let headers = h(&[("authorization", &p.text())]);
         Plan::of("GET", &headers, None, "/", &c, "api.perplexity.ai").unwrap().apply(&headers, None, &c, &secrets(&[(&p, "a\r\nx-evil: 1")]));
+    }
+
+    #[test]
+    #[should_panic(expected = "a credential is printable ASCII")]
+    fn a_secret_with_a_space_at_an_end_is_a_bug() {
+        let c = catalog();
+        let p = ph(Kind::Operator, "perplexity", "juniper--k3x9");
+        let headers = h(&[("authorization", &p.text())]);
+        Plan::of("GET", &headers, None, "/", &c, "api.perplexity.ai").unwrap().apply(&headers, None, &c, &secrets(&[(&p, "token ")]));
+    }
+
+    /// Valid (FIN-1144): a Vault value with a space inside, as its person
+    /// may keep one for a header or basic auth (`vault::check`), goes whole
+    /// in its header's format, and whole in basic auth's base64, the other
+    /// half as it came; in a query parameter (one kept before its place
+    /// moved there) it goes encoded, never splitting the query.
+    #[test]
+    fn a_vault_value_with_a_space_inside_goes_whole() {
+        let key = ph(Kind::Own, "acme", "ada--k3x9");
+        let row = |p: Placement| crate::vault::row("acme", vec!["api.acme.test".into()], p);
+        let spaced = "ab12 cd34";
+        let with = catalog().with(vec![row(Placement::Header { name: "authorization".into(), format: "Token {}".into() })]);
+        let headers = h(&[("authorization", &format!("Token {}", key.text()))]);
+        let out = Plan::of("GET", &headers, None, "/", &with, "api.acme.test").expect("planned").apply(&headers, None, &with, &secrets(&[(&key, spaced)]));
+        assert_eq!(out.headers, h(&[("authorization", "Token ab12 cd34")]));
+        let with = catalog().with(vec![row(Placement::Basic { half: Half::Password })]);
+        let given = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("ada:{}", key.text())));
+        let headers = h(&[("authorization", &given)]);
+        let out = Plan::of("GET", &headers, None, "/", &with, "api.acme.test").expect("planned").apply(&headers, None, &with, &secrets(&[(&key, spaced)]));
+        let sent = out.headers[0].1.strip_prefix("Basic ").map(|b| base64::engine::general_purpose::STANDARD.decode(b).unwrap());
+        assert_eq!(sent.as_deref(), Some(b"ada:ab12 cd34".as_slice()));
+        let with = catalog().with(vec![row(Placement::Query { name: "key".into() })]);
+        let query = format!("key={}&q=1", key.text());
+        let out = Plan::of("GET", &[], Some(&query), "/", &with, "api.acme.test").expect("planned").apply(&[], Some(&query), &with, &secrets(&[(&key, spaced)]));
+        assert_eq!(out.query.as_deref(), Some("key=ab12+cd34&q=1"));
     }
 
     /// Valid: a request's placeholders are found before any catalog is

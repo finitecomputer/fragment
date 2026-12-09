@@ -279,23 +279,25 @@ impl FragmentCell {
         // asked again as it goes: the drain's other rows awaited since it
         // was decided, and a wake starts a computer its owner pays for
         // (FIN-656); a check that fails is tried again
-        let woken = match self.sub_may_read(w.sub, incarnation).await {
+        let (woken, error) = match self.sub_may_read(w.sub, incarnation).await {
             Ok(true) => match crate::computer::tell(&self.env, &w.computer, &crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at }).await {
-                Ok(_) => Woken::Up,
+                Ok(_) => (Woken::Up, None),
                 // one that won't wake, or whose owner cannot pay, is not worth retrying
-                Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => Woken::Refused(e.message),
-                Err(e) => Woken::Later(e.message),
+                Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => (Woken::Refused(e.message), Some(e.code)),
+                Err(e) => (Woken::Later(e.message), Some(e.code)),
             },
-            Ok(false) => Woken::Withheld,
-            Err(e) => Woken::Later(e.message),
+            Ok(false) => (Woken::Withheld, None),
+            Err(e) => (Woken::Later(e.message), Some(e.code)),
         };
-        let (outcome, why) = match &woken {
-            Woken::Up => ("up", None),
-            Woken::Withheld => ("withheld", None),
-            Woken::Refused(why) => ("refused", Some(why)),
-            Woken::Later(why) => ("later", Some(why)),
+        let outcome = match &woken {
+            Woken::Up => "up",
+            Woken::Withheld => "withheld",
+            Woken::Refused(_) => "refused",
+            Woken::Later(_) => "later",
         };
-        laps.log("delivery.wake", json!({ "computer": w.computer, "fragment": fragment, "channel": w.channel, "seq": w.seq, "attempts": w.attempts, "outcome": outcome, "why": why }));
+        // its outcome and its error's code, never its words: those its
+        // outbox row keeps (FIN-1108)
+        laps.log("delivery.wake", json!({ "computer": w.computer, "fragment": fragment, "channel": w.channel, "seq": w.seq, "attempts": w.attempts, "outcome": outcome, "error": error }));
         woken
     }
 
@@ -447,11 +449,11 @@ async fn consume_one(raw: RawMessage, env: &Env, cfg: &Config, dead: bool) {
     let id = raw.id();
     let message = match Message::<Delivery>::try_from(raw) {
         Ok(m) => m,
-        Err(e) => {
+        Err(_) => {
             // one no cell of this release sends (an older one's, say): no
             // receiver can take it; neither retried nor marked, it is acked
             // with its batch, and the rest of the batch goes on
-            console_error!("{}", json!({ "event": "delivery.unreadable", "id": id, "message": e.to_string() }));
+            console_error!("{}", json!({ "event": "delivery.unreadable", "id": id }));
             return;
         }
     };
@@ -488,7 +490,7 @@ async fn asked(env: &Env, d: &Delivery) -> Option<Asked> {
         Ok(true) => Asked::Yes,
         Ok(false) => Asked::No,
         Err(e) => {
-            console_error!("{}", json!({ "event": "delivery.unasked", "fragment": d.fragment, "sub": sub, "message": e.message }));
+            console_error!("{}", json!({ "event": "delivery.unasked", "fragment": d.fragment, "sub": sub, "error": e.code }));
             Asked::Unanswered
         }
     })

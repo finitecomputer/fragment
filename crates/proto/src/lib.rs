@@ -2395,6 +2395,11 @@ pub struct ChannelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub asker: Option<String>,
+    /// The schedule id that fired this record (`record_schedules.id`; FIN-1081),
+    /// stamped only on platform-appended schedule fires. Absent on all other records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub schedule: Option<i64>,
     /// Proof that its asker asked the agent reading it (docs/api.md, "Who
     /// asked: mandates"): on a channel read by an agent member as itself,
     /// a record a person wrote to it (or a door relayed for them, or a
@@ -2738,12 +2743,30 @@ pub struct AddSchedule {
     pub record: Value,
 }
 
-/// `PUT /api/f/<name>/schedules/<id>` (editor): a schedule paused (it fires
-/// no more until resumed) or resumed (from its next minute after now).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` (editor): update a schedule's pause
+/// state, cron, channel, and/or record in place (at least one field must be named).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetSchedule {
-    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub record: Option<Value>,
+    /// Optional optimistic-concurrency guard: when set, the server rejects the
+    /// update with `409 Conflict` if the stored record no longer matches.
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub if_record: Option<Value>,
 }
 
 /// A scheduled record, as a fragment's viewers read it.
@@ -2815,6 +2838,29 @@ pub fn canonical_json(v: &Value) -> String {
     let mut out = String::new();
     write_canonical(v, &mut out);
     out
+}
+
+/// The object key serde_json keeps for itself. Since 1.0.157 (the fix for
+/// RUSTSEC-2026-0649) it refuses to keep JSON as raw JSON when an object
+/// in it has this key first, and the platform keeps an operation's input,
+/// a record's body and an app's answer as raw JSON, written with each
+/// object's keys sorted (`canonical_json`; serde_json's own map sorts them
+/// too). So JSON with an object whose least key is this one is refused
+/// where it comes in (`kept_raw`), before anything is written.
+pub const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+/// Why serde_json would not keep some JSON as raw JSON (its error, `e`),
+/// in words.
+pub fn unkept_raw(e: &serde_json::Error) -> String {
+    format!("an object in it has {RESERVED_KEY:?} as its first key (keys sorted), which serde_json keeps for itself ({e})")
+}
+
+/// `json`, as `canonical_json` writes it, kept as serde_json keeps raw
+/// JSON, or why it would not be (`unkept_raw`). Only for JSON the
+/// platform wrote: any other refusal (whitespace, a syntax error) would be
+/// named wrongly.
+pub fn kept_raw(json: &str) -> Result<&RawValue, String> {
+    serde_json::from_str(json).map_err(|e| unkept_raw(&e))
 }
 
 fn write_canonical(v: &Value, out: &mut String) {
@@ -3292,6 +3338,7 @@ mod tests {
             kind: "said".into(),
             body: RawValue::from_string(stored.into()).unwrap(),
             asker: None,
+            schedule: None,
             mandate: None,
         };
         let text = serde_json::to_string(&record).unwrap();
@@ -3382,6 +3429,31 @@ mod tests {
         let b: Value = serde_json::from_str(r#"{"a":{"c":3,"d":2},"b":1}"#).unwrap();
         assert_eq!(canonical_json(&a), canonical_json(&b));
         assert_eq!(canonical_json(&a), r#"{"a":{"c":3,"d":2},"b":1}"#);
+    }
+
+    /// JSON as a client may send it: the reserved key after another, which
+    /// the parser keeps as an ordinary key (an object naming it first is
+    /// serde_json's own form, refused or unwrapped as it is parsed).
+    fn naming_it(before: &str) -> Value {
+        serde_json::from_str(&format!(r#"{{"text":"hi","x":[1,{{"{before}":1,"{RESERVED_KEY}":2}}]}}"#)).unwrap()
+    }
+
+    /// `kept_raw` refuses what serde_json refuses: an object whose least
+    /// key is `RESERVED_KEY` (`b` sorts after it, so it is written first),
+    /// as `to_raw_value` does on the same value (the append's path). With a
+    /// key that sorts before it (`!`), or none, both keep it. If serde_json
+    /// renames its key or changes its rule, this fails.
+    #[test]
+    fn kept_raw_refuses_what_serde_json_refuses() {
+        let named = naming_it("b");
+        let why = kept_raw(&canonical_json(&named)).unwrap_err();
+        assert!(why.contains(RESERVED_KEY), "{why}");
+        assert!(serde_json::value::to_raw_value(&named).is_err());
+        for kept in [naming_it("!"), serde_json::json!({ "text": "hi", "n": [1, { "m": 2 }] }), serde_json::json!({ "a": RESERVED_KEY })] {
+            let text = canonical_json(&kept);
+            assert_eq!(kept_raw(&text).map(RawValue::get), Ok(text.as_str()));
+            assert!(serde_json::value::to_raw_value(&kept).is_ok());
+        }
     }
 
     /// A delivery is its documented shape: `type` beside the record, whose
@@ -3647,5 +3719,15 @@ mod tests {
         assert_eq!(ErrorCode::ConflictingBody.status(), 409);
         assert_eq!(serde_json::to_value(ErrorCode::Deploying).unwrap(), "deploying");
         assert_eq!(ErrorCode::Deploying.status(), 503, "a deploy going out is tried again, as a 503 is");
+    }
+
+    #[test]
+    fn set_schedule_distinguishes_omitted_record_from_json_null() {
+        let omitted: SetSchedule = serde_json::from_str(r#"{"cron":"0 * * * *"}"#).unwrap();
+        assert_eq!(omitted.record, None);
+        assert_eq!(omitted.if_record, None);
+        let null_rec: SetSchedule = serde_json::from_str(r#"{"record":null,"if_record":null}"#).unwrap();
+        assert_eq!(null_rec.record, Some(Value::Null));
+        assert_eq!(null_rec.if_record, Some(Value::Null));
     }
 }

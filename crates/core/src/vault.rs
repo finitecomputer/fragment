@@ -188,20 +188,81 @@ pub fn host_ok(host: &str, local: bool) -> bool {
     catalog::valid_host(&h) && !tld_numeric && h != "localhost"
 }
 
+/// A value as it is kept: its ends' ASCII whitespace trimmed (a paste's
+/// stray space or line end). `check` holds this to the rules, and the
+/// Vault seals this.
+pub fn trimmed(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_ascii_whitespace())
+}
+
+/// Whether `value`, trimmed, may fill a request at `placement`: 1 to
+/// `VALUE_MAX_BYTES` of plain ASCII's printing characters, a space among
+/// them only where its place carries one as it is (a header, or a half of
+/// basic auth, never a query parameter). A refusal says what kind of
+/// character broke the rule and after which, never the value: a paste from
+/// a message app may carry one its person can't see.
+fn fill_value(value: &str, placement: &Placement) -> Result<(), VaultError> {
+    if value.is_empty() {
+        return Err(VaultError::Value("it is empty: paste the whole secret".into()));
+    }
+    let spaced = !matches!(placement, Placement::Query { .. });
+    // what a character is first, so a value past the bound is plain ASCII,
+    // its bytes its characters
+    let Some((at, c)) = value.chars().enumerate().find(|&(_, c)| !(c.is_ascii_graphic() || (c == ' ' && spaced))) else {
+        return match value.len() > VALUE_MAX_BYTES {
+            true => Err(VaultError::Value(format!("it is longer than {VALUE_MAX_BYTES} characters: paste the secret alone"))),
+            false => Ok(()),
+        };
+    };
+    // trimmed, a value never starts with a space; it may with another kind
+    let place = match at {
+        0 => "at its start".to_string(),
+        n => format!("after the {} character", ordinal(n)),
+    };
+    Err(VaultError::Value(match unprintable(c) {
+        None => format!("it has a space {place}, and a value sent in a query parameter can't hold one: paste it again without it"),
+        Some((kind, why)) => format!("it has {kind} {place}{why}: paste it again without it"),
+    }))
+}
+
+/// What kind of character `c` is, outside plain ASCII's printing ones, in
+/// words, with why a paste may hold it; none for a plain space.
+fn unprintable(c: char) -> Option<(&'static str, &'static str)> {
+    Some(match c {
+        ' ' => return None,
+        '\0'..='\x1f' | '\x7f'..='\u{9f}' => ("a control character", " (a tab or a line break, say)"),
+        // format characters (Unicode's Cf) and fillers that draw as nothing
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}' => {
+            ("an invisible character", " (often added when copying from a message app)")
+        }
+        c if c.is_whitespace() => ("a space that isn't a plain one", " (often added when copying from a message app)"),
+        _ => ("a character outside plain ASCII", " (a curly quote, a long dash or an accented letter, say)"),
+    })
+}
+
+/// `n` as an ordinal number: 1st, 2nd, 3rd, 4th, 11th, 21st, 112th.
+fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
 /// `put`, under `name`, checked against the rules above; `held`, the
 /// place of the secret already kept under `name`, if one is; `local`,
 /// whether its hosts may be its fleet's own (`host_ok`). A put with no
-/// value keeps the one held (`kept`).
+/// value keeps the one held (`kept`); one with a value is checked as it is
+/// kept, `trimmed`.
 pub fn check(name: &str, put: &PutSecret, held: Option<&Place>, catalog: &Catalog, local: bool) -> Result<Checked, VaultError> {
     name_ok(name, catalog)?;
     let (placing, place) = placing(&put.place)?;
-    match (&placing, put.value.as_deref()) {
+    match (&placing, put.value.as_deref().map(trimmed)) {
         (_, None) => kept(name, held, &placing)?,
-        (Placing::Fill(_), Some(value)) => {
-            if !(1..=VALUE_MAX_BYTES).contains(&value.len()) || !value.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-                return Err(VaultError::Value(format!("1 to {VALUE_MAX_BYTES} printable characters, with no space")));
-            }
-        }
+        (Placing::Fill(placement), Some(value)) => fill_value(value, placement)?,
         (Placing::Nip98, Some(value)) => {
             // a key on the curve too: the cell's to check, where its signer is
             if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
@@ -323,6 +384,41 @@ pub fn ended(agents: &[String], apps: &[AppUse], lives: &mut Lives, name: &str, 
     marked
 }
 
+/// The fragments a secret grants from before lives were kept (each name
+/// its `agents` or `apps` grant that `lives` names no life for), each
+/// once: what `bind_all` needs the life of.
+pub fn unbound<'a>(agents: &'a [String], apps: &'a [AppUse], lives: &Lives) -> Vec<&'a str> {
+    let agents = agents.iter().map(String::as_str).filter(|a| !lives.agents.contains_key(*a));
+    let apps = apps.iter().map(|a| a.app.as_str()).filter(|a| !lives.apps.contains_key(*a));
+    let mut names: Vec<&str> = agents.chain(apps).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Each grant of a secret from before lives were kept bound to the life
+/// holding its name now (`now`, the fragments' word), as its first use
+/// would have bound it (`LifeUse::Binds`), so no use binds one after
+/// (FIN-1176). A name no fragment holds now is bound to none, and used by
+/// none, as one granted while no fragment held it is: the life it was
+/// granted to ended. A name `now` does not answer stays as it was; a grant
+/// bound already keeps its life. Whether anything was bound.
+pub fn bind_all(agents: &[String], apps: &[AppUse], lives: &mut Lives, now: &BTreeMap<String, Option<String>>) -> bool {
+    let bind = |granted: &mut dyn Iterator<Item = &String>, held: &mut BTreeMap<String, Option<String>>| {
+        let mut bound = false;
+        for name in granted {
+            if let (false, Some(life)) = (held.contains_key(name), now.get(name)) {
+                held.insert(name.clone(), life.clone());
+                bound = true;
+            }
+        }
+        bound
+    };
+    let agents_bound = bind(&mut agents.iter(), &mut lives.agents);
+    let apps_bound = bind(&mut apps.iter().map(|a| &a.app), &mut lives.apps);
+    agents_bound || apps_bound
+}
+
 impl Checked {
     /// The fragments it grants: its agents, then its apps.
     pub fn named(&self) -> (Vec<&str>, Vec<&str>) {
@@ -360,10 +456,12 @@ pub fn room(hosts: &[String], others: &[String], held: &[String]) -> Result<(), 
 
 /// May `name`, set again with no value, keep the one it holds (placed as
 /// `held`) and go as `placing` says? Only a secret it holds, and only as
-/// the same kind of place: a fill's value is a token, a signature's a
-/// Nostr key, so going between the two needs a value of the other's rules.
-/// A held value passed these rules as it was put, so it is never opened
-/// to be checked again.
+/// the same kind of place: a fill's value is printable ASCII
+/// (`fill_value`), a signature's a Nostr key, so going between the two
+/// needs a value of the other's rules. A held value passed these rules as
+/// it was put, so it is never opened to be checked again: one with a space
+/// inside, moved from a header to a query parameter, goes there encoded
+/// (`swap::Plan::apply`).
 fn kept(name: &str, held: Option<&Place>, placing: &Placing) -> Result<(), VaultError> {
     let held = held.ok_or_else(|| VaultError::Value(format!("{name} is no secret of yours yet: a new one needs its value")))?;
     // a stored place that reads as none is no value to keep: set it whole
@@ -437,17 +535,21 @@ pub fn ask_hosts(ask: &AskSecret, held: Option<&Secret>) -> Vec<String> {
 }
 
 /// What `agent`'s ask puts in its person's Vault as they answer it:
-/// - when `held` is `None`: a new secret with the pasted value (`!allow`),
-///   toward the hosts asked, in the default place, for `agent` alone;
+/// - when `held` is `None`: a new secret with the pasted value (neither
+///   `allow` nor `replace`), toward the hosts asked, in the default place,
+///   for `agent` alone;
 /// - when `held` is `Some(h)`: an Allow (`allow: true`, no value) keeping
 ///   the existing sealed value, place and lent apps, adding `agent`, and
-///   unioning any asked hosts (checked against `HOSTS_MAX` and `AGENTS_MAX`).
+///   unioning any asked hosts (checked against `HOSTS_MAX` and `AGENTS_MAX`);
+///   or a Replace (`replace: true`, the value pasted, FIN-1144): the same,
+///   with that value in place of the sealed one.
 ///
-/// An ask never overwrites an existing secret's value or drops lent apps.
+/// An ask overwrites an existing secret's value only by its person's
+/// Replace, and never drops lent apps.
 pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &AnswerAsk) -> Result<PutSecret, VaultError> {
     match held {
         None => {
-            if answer.allow {
+            if answer.allow || answer.replace {
                 return Err(VaultError::Ask(format!("{} is not in your vault yet: paste its value to save it", ask.name)));
             }
             let value = answer.value.as_deref().map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| VaultError::Ask("paste the secret first".into()))?;
@@ -455,12 +557,14 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             Ok(PutSecret { value: Some(value.to_string()), hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], held: None, renew: vec![] })
         }
         Some(h) => {
-            if !answer.allow {
-                return Err(VaultError::Ask(format!("you already keep {}: allow it to keep its saved value, or replace it in Settings → Secrets", ask.name)));
-            }
-            if answer.value.is_some() {
-                return Err(VaultError::Ask("Allow keeps the saved secret: it takes no value".into()));
-            }
+            let value = match (answer.allow, answer.replace, answer.value.as_deref()) {
+                (true, true, _) => return Err(VaultError::Ask("Allow keeps the saved value and Replace swaps it: answer one".into())),
+                (true, false, None) => None,
+                (true, false, Some(_)) => return Err(VaultError::Ask("Allow keeps the saved secret: it takes no value".into())),
+                (false, true, Some(v)) if !trimmed(v).is_empty() => Some(v.to_string()),
+                (false, true, _) => return Err(VaultError::Ask("paste the new value first".into())),
+                (false, false, _) => return Err(VaultError::Ask(format!("you already keep {}: allow it to keep its saved value, or replace it", ask.name))),
+            };
             let hosts = ask_hosts(ask, Some(h));
             if hosts.len() > HOSTS_MAX {
                 return Err(VaultError::Hosts(format!("at most {HOSTS_MAX}, not {}", hosts.len())));
@@ -469,7 +573,7 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             if agents.len() > AGENTS_MAX {
                 return Err(VaultError::Agents(format!("at most {AGENTS_MAX}, not {}", agents.len())));
             }
-            Ok(PutSecret { value: None, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), held: None, renew: vec![] })
+            Ok(PutSecret { value, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), held: None, renew: vec![] })
         }
     }
 }
@@ -542,9 +646,12 @@ pub fn edit_lives(held: Option<&Secret>, checked: &Checked, now: &BTreeMap<Strin
 /// currently kept under `ask.name` beside its revision (`"none"` if none).
 /// - a new secret (`None`): the masked field, Save (carrying `{ held }`),
 ///   and Decline;
-/// - one already kept (`Some`): no field, Allow (carrying `{ allow: true,
-///   held }`) and Decline, saying what an Allow adds (this agent, new
-///   hosts); Decline alone when that would pass the secret's limits.
+/// - one already kept (`Some`): the masked field, Allow (carrying `{
+///   allow: true, held }`), Replace (the field's value, `{ replace: true,
+///   held }`, FIN-1144) and Decline, saying what an Allow adds (this agent,
+///   new hosts); asked to replace it (`ask.replace`), the field, Replace and
+///   Decline, saying what a Replace swaps and adds. Decline alone when
+///   either would pass the secret's limits.
 pub fn ask_notice(
     id: &str,
     ask: &AskSecret,
@@ -573,13 +680,17 @@ pub fn ask_notice(
             let shares = !secret.agents.iter().any(|a| a == agent_fragment);
             let hosts = join_unique(&secret.hosts, &ask.hosts);
             let new_hosts: Vec<&str> = hosts.iter().filter(|h| !secret.hosts.contains(h)).map(String::as_str).collect();
-            let title = format!("{agent} asks to use {}", ask.name);
+            let title = match ask.replace {
+                true => format!("{agent} asks you to replace {}", ask.name),
+                false => format!("{agent} asks to use {}", ask.name),
+            };
             let kept = match secret.hosts.is_empty() {
                 true => format!("You already keep {}, parked: sent nowhere yet.", ask.name),
                 false => format!("You already keep {} for {}.", ask.name, secret.hosts.join(", ")),
             };
             if hosts.len() > HOSTS_MAX || secret.agents.len() + usize::from(shares) > AGENTS_MAX {
-                let detail = format!("{kept} Allowing this would pass its limit of {HOSTS_MAX} hosts and {AGENTS_MAX} agents: decline it, or change {} in Settings → Secrets.", ask.name);
+                let doing = if ask.replace { "Replacing it here" } else { "Allowing this" };
+                let detail = format!("{kept} {doing} would pass its limit of {HOSTS_MAX} hosts and {AGENTS_MAX} agents: decline it, or change {} in Settings → Secrets.", ask.name);
                 (title, detail, None, vec![decline])
             } else {
                 let mut grants = Vec::new();
@@ -589,10 +700,6 @@ pub fn ask_notice(
                 if !new_hosts.is_empty() {
                     grants.push(format!("sends it to {} too", new_hosts.join(", ")));
                 }
-                let does = match grants.is_empty() {
-                    true => "Allowing changes nothing saved.".to_string(),
-                    false => format!("Allowing {}.", grants.join(" and ")),
-                };
                 let other_agents = secret.agents.iter().any(|a| a != agent_fragment);
                 let has_apps = !secret.apps.is_empty();
                 let others = match (!new_hosts.is_empty(), other_agents, has_apps) {
@@ -601,9 +708,30 @@ pub fn ask_notice(
                     (true, false, true) => " Your apps that use it can send there too.",
                     _ => "",
                 };
-                let detail = format!("{kept} {does}{others} {agent} gets a stand-in, never the secret itself.");
-                let allow = NoticeAction::post("Allow", route, serde_json::json!({ "allow": true, "held": revision })).done(format!("{} allowed", ask.name));
-                (title, detail, None, vec![allow, decline])
+                let field = Some(NoticeField { placeholder: "Paste a new value".into() });
+                let replace = NoticeAction::post_field("Replace", route.clone(), serde_json::json!({ "replace": true, "held": revision })).done(format!("{} replaced in your Vault", ask.name));
+                if ask.replace {
+                    let swaps = match grants.is_empty() {
+                        true => "Replacing it swaps its saved value.".to_string(),
+                        false => format!("Replacing it swaps its saved value, {}.", grants.join(" and ")),
+                    };
+                    let users = match (other_agents, has_apps) {
+                        (true, true) => " Your other agents and apps that use it get the new value too.",
+                        (true, false) => " Your other agents that use it get the new value too.",
+                        (false, true) => " Your apps that use it get the new value too.",
+                        (false, false) => "",
+                    };
+                    let detail = format!("{kept} {swaps}{users}{others} {agent} gets a stand-in, never the secret itself.");
+                    (title, detail, field, vec![replace, decline])
+                } else {
+                    let does = match grants.is_empty() {
+                        true => "Allowing changes nothing saved.".to_string(),
+                        false => format!("Allowing {}.", grants.join(" and ")),
+                    };
+                    let detail = format!("{kept} {does}{others} {agent} gets a stand-in, never the secret itself. To change its value, paste a new one and press Replace.");
+                    let allow = NoticeAction::post("Allow", route, serde_json::json!({ "allow": true, "held": revision })).done(format!("{} allowed", ask.name));
+                    (title, detail, field, vec![allow, replace, decline])
+                }
             }
         }
     };
@@ -731,14 +859,107 @@ mod tests {
 
     #[test]
     fn values_are_printable_tokens_or_a_nostr_key_as_hex() {
-        for v in ["", "has space", "tab\tin", "é", &"x".repeat(VALUE_MAX_BYTES + 1)] {
+        for v in ["", "   ", "tab\tin", "é", &"x".repeat(VALUE_MAX_BYTES + 1)] {
             assert!(matches!(check("k", &put(v, &["a.example.com"], Place::default(), &[AGENT]), None, &catalog(), false), Err(VaultError::Value(_))), "{v:?}");
         }
+        assert!(check("k", &put(&"x".repeat(VALUE_MAX_BYTES), &["a.example.com"], Place::default(), &[AGENT]), None, &catalog(), false).is_ok(), "at the bound");
         let sign = Place { sign: Some("nip98".into()), ..Place::default() };
         // not hex, upper case, short
         for v in ["nsec1abc", &NSEC.to_uppercase(), &NSEC[..62]] {
             assert!(matches!(check("k", &put(v, &["a.example.com"], sign.clone(), &[AGENT]), None, &catalog(), false), Err(VaultError::Value(_))), "{v:?}");
         }
+    }
+
+    fn query() -> Place {
+        Place { query: Some("key".into()), ..Place::default() }
+    }
+
+    fn header(name: &str, format: &str) -> Place {
+        Place { header: Some(name.into()), format: Some(format.into()), ..Place::default() }
+    }
+
+    fn basic(half: &str) -> Place {
+        Place { basic: Some(half.into()), ..Place::default() }
+    }
+
+    /// Valid (FIN-1144): a paste's spaces and line ends at either end are
+    /// no part of the value (`trimmed`, as it is checked and kept), a
+    /// Nostr key's too; the bound is the trimmed value's.
+    #[test]
+    fn a_value_is_checked_and_kept_trimmed() {
+        assert_eq!(trimmed("  lin_api_x\r\n"), "lin_api_x");
+        assert_eq!(trimmed("\tab cd \n"), "ab cd", "inside, a space stays");
+        assert_eq!(trimmed("\u{a0}x\u{200b}"), "\u{a0}x\u{200b}", "ASCII's whitespace alone: what else a paste holds is refused, not dropped");
+        for place in [Place::default(), query(), basic("user")] {
+            assert!(check("k", &put(" lin_api_x\n", &["a.example.com"], place.clone(), &[AGENT]), None, &catalog(), false).is_ok(), "{place:?}");
+        }
+        let wide = format!(" {} \n", "x".repeat(VALUE_MAX_BYTES));
+        assert!(check("k", &put(&wide, &["a.example.com"], Place::default(), &[AGENT]), None, &catalog(), false).is_ok(), "the bound is the value's, its ends trimmed");
+        let sign = Place { sign: Some("nip98".into()), ..Place::default() };
+        assert!(check("k", &put(&format!(" {NSEC}\n"), &["finite.site"], sign, &[AGENT]), None, &catalog(), false).is_ok());
+        // replay: the same put checks the same
+        let p = put(" a b ", &["a.example.com"], Place::default(), &[AGENT]);
+        assert_eq!(check("k", &p, None, &catalog(), false), check("k", &p, None, &catalog(), false));
+    }
+
+    /// Valid: a space inside a value is kept where its place carries one as
+    /// it is: a header (the default, or one named with its format) and
+    /// either half of basic auth. Invalid: in a query parameter, refused in
+    /// words that say why and where, never the value.
+    #[test]
+    fn a_space_inside_goes_in_a_header_or_basic_auth_never_a_query() {
+        let spaced = "Ab12 cd34";
+        for place in [Place::default(), header("x-api-key", "{}"), header("authorization", "Token {}"), basic("user"), basic("password")] {
+            assert!(check("k", &put(spaced, &["a.example.com"], place.clone(), &[AGENT]), None, &catalog(), false).is_ok(), "{place:?}");
+        }
+        let Err(VaultError::Value(why)) = check("k", &put(spaced, &["a.example.com"], query(), &[AGENT]), None, &catalog(), false) else { panic!("a space in a query") };
+        assert_eq!(why, "it has a space after the 4th character, and a value sent in a query parameter can't hold one: paste it again without it");
+    }
+
+    /// Invalid: every other character outside plain ASCII's printing ones,
+    /// refused by its kind and where it is (after how many characters),
+    /// never echoing the value: an invisible or format one, a space that
+    /// isn't plain, a control character, and any other outside ASCII.
+    #[test]
+    fn a_refused_value_says_what_kind_of_character_and_where_never_the_value() {
+        let said = |v: &str, place: Place| match check("k", &put(v, &["a.example.com"], place, &[AGENT]), None, &catalog(), false) {
+            Err(VaultError::Value(why)) => why,
+            other => panic!("{v:?}: {other:?}"),
+        };
+        let cases = [
+            ("ghp_AbCdEfGh\u{200b}IjKl", "it has an invisible character after the 12th character (often added when copying from a message app): paste it again without it"),
+            ("\u{feff}ghp_AbCd", "it has an invisible character at its start (often added when copying from a message app): paste it again without it"),
+            ("ghp_Ab\u{ad}Cd", "it has an invisible character after the 6th character (often added when copying from a message app): paste it again without it"),
+            ("g\u{2060}h", "it has an invisible character after the 1st character (often added when copying from a message app): paste it again without it"),
+            ("gh\u{a0}p", "it has a space that isn't a plain one after the 2nd character (often added when copying from a message app): paste it again without it"),
+            ("ghp\tAb", "it has a control character after the 3rd character (a tab or a line break, say): paste it again without it"),
+            ("ghp\nAb", "it has a control character after the 3rd character (a tab or a line break, say): paste it again without it"),
+            ("ghp_AbCdEfGhIjK\u{2014}x", "it has a character outside plain ASCII after the 15th character (a curly quote, a long dash or an accented letter, say): paste it again without it"),
+            ("ghp_AbCdEfGhIjKlMnOpQ\u{e9}", "it has a character outside plain ASCII after the 21st character (a curly quote, a long dash or an accented letter, say): paste it again without it"),
+        ];
+        for (v, want) in cases {
+            for place in [Place::default(), query(), basic("password")] {
+                let why = said(v, place);
+                assert_eq!(why, want, "{v:?}");
+                assert!(!why.contains("ghp") && !why.contains("Ab"), "never the value: {why}");
+            }
+        }
+        // the first refused character is the one named
+        assert!(said("ab\u{200b}c d", query()).starts_with("it has an invisible character after the 2nd"));
+        assert!(said("ab cd\u{200b}", query()).starts_with("it has a space after the 2nd"));
+        assert_eq!(said("", Place::default()), "it is empty: paste the whole secret");
+        assert_eq!(said(&"x".repeat(VALUE_MAX_BYTES + 1), Place::default()), format!("it is longer than {VALUE_MAX_BYTES} characters: paste the secret alone"));
+        // past the bound in bytes, not in characters: the character is named
+        let wide = format!("{}\u{e9}", "x".repeat(VALUE_MAX_BYTES - 1));
+        assert!(said(&wide, Place::default()).starts_with("it has a character outside plain ASCII after the 4095th character"));
+        let shown = VaultError::Value(said("a\u{200b}", Place::default())).to_string();
+        assert!(shown.starts_with("a secret's value: it has an invisible character after the 1st character"), "{shown}");
+    }
+
+    #[test]
+    fn ordinals_read_as_said() {
+        let got: Vec<String> = [1, 2, 3, 4, 10, 11, 12, 13, 21, 22, 23, 101, 111, 112, 4095].into_iter().map(ordinal).collect();
+        assert_eq!(got, ["1st", "2nd", "3rd", "4th", "10th", "11th", "12th", "13th", "21st", "22nd", "23rd", "101st", "111th", "112th", "4095th"]);
     }
 
     #[test]
@@ -912,6 +1133,35 @@ mod tests {
         assert!(!ended(&agents, &apps, &mut lives, "zed--k3x9", old), "a name it doesn't grant: nothing");
     }
 
+    /// Goal: every grant from before lives were kept is bound once, as its
+    /// first use would have bound it: to the life holding its name now, or
+    /// to none where no fragment holds it (that life ended); a grant bound
+    /// already keeps its life, and a name not answered stays unbound, for a
+    /// later run. Asked again, nothing changes (replay). Method: `unbound`
+    /// and `bind_all` on a secret from before lives, then `life_use`.
+    #[test]
+    fn grants_from_before_lives_are_bound_once_to_the_life_holding_each_name() {
+        let (old, now_its) = ("npub1old", "npub1now");
+        let agents = vec![AGENT.to_string(), "bo--k3x9".to_string(), "gone--k3x9".to_string(), "slow--k3x9".to_string()];
+        let apps = vec![app(APP, "LINEAR"), app(AGENT, "LINEAR")];
+        let mut lives = Lives::default();
+        lives.agents.insert("bo--k3x9".into(), Some(old.into()));
+        assert_eq!(unbound(&agents, &apps, &lives), vec![AGENT, "gone--k3x9", "slow--k3x9", APP], "each unbound name once, an agent's and an app's grant of one name together, in order");
+        let now: BTreeMap<String, Option<String>> =
+            [(AGENT.to_string(), Some(now_its.to_string())), (APP.to_string(), Some(now_its.to_string())), ("gone--k3x9".to_string(), None), ("bo--k3x9".to_string(), Some(now_its.to_string()))].into();
+        assert!(bind_all(&agents, &apps, &mut lives, &now));
+        assert_eq!(life_use(&lives.agents, AGENT, now_its), LifeUse::Its, "the life holding the name uses it, as it did");
+        assert_eq!(life_use(&lives.apps, AGENT, now_its), LifeUse::Its, "an app's grant of the name too, its own");
+        assert_eq!(life_use(&lives.apps, APP, now_its), LifeUse::Its);
+        assert_eq!(life_use(&lives.agents, "gone--k3x9", now_its), LifeUse::Not, "no fragment holds it: none, whatever is made since");
+        assert_eq!(life_use(&lives.agents, "bo--k3x9", old), LifeUse::Its, "a grant bound already keeps its life");
+        assert_eq!(life_use(&lives.agents, "slow--k3x9", now_its), LifeUse::Binds, "a name not answered stays for a later run");
+        assert_eq!(unbound(&agents, &apps, &lives), vec!["slow--k3x9"]);
+        let kept = lives.clone();
+        assert!(!bind_all(&agents, &apps, &mut lives, &now), "asked again: nothing to bind");
+        assert_eq!(lives, kept);
+    }
+
     /// Goal: a secret kept before lives reads with none, and one with lives
     /// writes them as `{name: npub | null}` (the wire's lock: added).
     #[test]
@@ -993,7 +1243,12 @@ mod tests {
         assert_eq!(name_form("telegram-bot"), Ok(()));
     }
     fn ask(name: &str, why: &str, hosts: &[&str]) -> AskSecret {
-        AskSecret { name: name.into(), why: why.into(), hosts: hosts.iter().map(|h| h.to_string()).collect() }
+        AskSecret { name: name.into(), why: why.into(), hosts: hosts.iter().map(|h| h.to_string()).collect(), replace: false }
+    }
+
+    /// `ask`, asking its person to replace the secret (`--replace`).
+    fn replacing(name: &str, why: &str, hosts: &[&str]) -> AskSecret {
+        AskSecret { replace: true, ..ask(name, why, hosts) }
     }
 
     /// Goal: an agent asks for a secret by a Vault name, in one short line,
@@ -1141,17 +1396,17 @@ mod tests {
     /// with new host, and every invalid mix.
     #[test]
     fn an_answer_makes_a_new_secret_or_allows_an_existing_one_without_overwriting() {
-        let new_ans = AnswerAsk { held: "none".into(), value: Some(" ghp_abc \n".into()), allow: false };
+        let new_ans = AnswerAsk { held: "none".into(), value: Some(" ghp_abc \n".into()), allow: false, replace: false };
         let new = answered(&ask("github", "push", &["uploads.github.com", "api.github.com"]), AGENT, None, &new_ans).expect("answered");
         assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], held: None, renew: vec![] }, "trimmed as a paste ends");
         assert!(check("github", &new, None, &catalog(), false).is_ok());
 
         for blank in [None, Some(String::new()), Some("  \n".into())] {
-            let bad = AnswerAsk { held: "none".into(), value: blank.clone(), allow: false };
+            let bad = AnswerAsk { held: "none".into(), value: blank.clone(), allow: false, replace: false };
             assert!(matches!(answered(&ask("github", "push", &[]), AGENT, None, &bad), Err(VaultError::Ask(_))), "{blank:?}");
         }
         assert!(matches!(
-            answered(&ask("github", "push", &[]), AGENT, None, &AnswerAsk { held: "none".into(), value: None, allow: true }),
+            answered(&ask("github", "push", &[]), AGENT, None, &AnswerAsk { held: "none".into(), value: None, allow: true, replace: false }),
             Err(VaultError::Ask(_))
         ), "cannot Allow when no secret exists");
 
@@ -1160,7 +1415,7 @@ mod tests {
         let lent = vec![AppUse { app: APP.into(), key: "BOT_TOKEN".into() }];
         let mut existing = held(&["api.github.com"], custom_place.clone(), &[AGENT]);
         existing.apps = lent.clone();
-        let allow_ans = AnswerAsk { held: "rev1".into(), value: None, allow: true };
+        let allow_ans = AnswerAsk { held: "rev1".into(), value: None, allow: true, replace: false };
         let shared = answered(&ask("github", "upload", &["uploads.github.com"]), "bea--k3x9", Some(&existing), &allow_ans).expect("allowed");
         assert_eq!(shared, PutSecret {
             value: None,
@@ -1175,11 +1430,11 @@ mod tests {
 
         // existing secret: refuses overwrite (allow: false) or value on Allow
         assert!(matches!(
-            answered(&ask("github", "rotate", &[]), AGENT, Some(&existing), &AnswerAsk { held: "rev1".into(), value: Some("new_val".into()), allow: false }),
+            answered(&ask("github", "rotate", &[]), AGENT, Some(&existing), &AnswerAsk { held: "rev1".into(), value: Some("new_val".into()), allow: false, replace: false }),
             Err(VaultError::Ask(_))
         ));
         assert!(matches!(
-            answered(&ask("github", "share", &[]), "bea--k3x9", Some(&existing), &AnswerAsk { held: "rev1".into(), value: Some("new_val".into()), allow: true }),
+            answered(&ask("github", "share", &[]), "bea--k3x9", Some(&existing), &AnswerAsk { held: "rev1".into(), value: Some("new_val".into()), allow: true, replace: false }),
             Err(VaultError::Ask(_))
         ));
         // exceeding host cap on union is refused
@@ -1219,22 +1474,25 @@ mod tests {
         let parked = ask_notice(id, &ask("github", "Kept for later", &[]), AGENT, "Juniper", None, 9, (None, "none"));
         assert_eq!(parked.detail.as_deref(), Some("It goes nowhere until you say where, and Juniper never sees it."));
 
-        // Another agent asking for an existing secret (same hosts): Allow + Decline, no field
+        // Another agent asking for an existing secret (same hosts): Allow,
+        // Replace (the field's, FIN-1144) and Decline
         let existing = held(&["api.github.com"], Place::default(), &[AGENT]);
         let share = ask_notice(id, &ask("github", "Review PRs", &["api.github.com"]), "bea--k3x9", "Bea", None, 9, (Some(&existing), "rev1"));
         assert_eq!(share.title, "Bea asks to use github");
-        assert!(share.field.is_none());
-        assert_eq!(share.actions.len(), 2);
-        assert_eq!(share.actions[0].label, "Allow");
+        assert_eq!(share.field.as_ref().map(|f| f.placeholder.as_str()), Some("Paste a new value"));
+        assert_eq!(share.actions.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Allow", "Replace", "Decline"]);
         assert_eq!(share.actions[0].done.as_deref(), Some("github allowed"));
         assert!(!share.actions[0].field);
         assert_eq!(share.actions[0].body, Some(serde_json::json!({ "allow": true, "held": "rev1" })));
-        assert_eq!(share.actions[1].label, "Decline");
-        assert_eq!(share.detail.as_deref(), Some("You already keep github for api.github.com. Allowing shares it with Bea. Bea gets a stand-in, never the secret itself."));
+        assert!(share.actions[1].field && share.actions[1].post == share.actions[0].post);
+        assert_eq!(share.actions[1].body, Some(serde_json::json!({ "replace": true, "held": "rev1" })));
+        assert_eq!(share.actions[1].done.as_deref(), Some("github replaced in your Vault"));
+        assert!(!share.actions[2].field);
+        assert_eq!(share.detail.as_deref(), Some("You already keep github for api.github.com. Allowing shares it with Bea. Bea gets a stand-in, never the secret itself. To change its value, paste a new one and press Replace."));
 
         // Another agent asking for an existing secret + new host: calls out new host & other agents
         let widen = ask_notice(id, &ask("github", "Upload release", &["uploads.github.com"]), "bea--k3x9", "Bea", None, 9, (Some(&existing), "rev1"));
-        assert_eq!(widen.detail.as_deref(), Some("You already keep github for api.github.com. Allowing shares it with Bea and sends it to uploads.github.com too. Your other agents that use it can send there too. Bea gets a stand-in, never the secret itself."));
+        assert_eq!(widen.detail.as_deref(), Some("You already keep github for api.github.com. Allowing shares it with Bea and sends it to uploads.github.com too. Your other agents that use it can send there too. Bea gets a stand-in, never the secret itself. To change its value, paste a new one and press Replace."));
 
         // Widening hosts on a secret also lent to an app calls out apps too
         let mut lent_existing = existing.clone();
@@ -1249,12 +1507,102 @@ mod tests {
 
         // Same agent already has secret and host: Allow changes nothing
         let same_have = ask_notice(id, &ask("github", "Need token", &["api.github.com"]), AGENT, "Juniper", None, 9, (Some(&existing), "rev1"));
-        assert!(same_have.field.is_none() && same_have.actions[0].label == "Allow");
+        assert!(same_have.field.is_some() && same_have.actions[0].label == "Allow" && same_have.actions[1].label == "Replace");
         assert!(same_have.detail.as_deref().is_some_and(|d| d.contains("Allowing changes nothing saved.")), "{:?}", same_have.detail);
 
         // Host cap exceeded: Decline alone
         let eight = held(&["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], Place::default(), &[AGENT]);
         let capped = ask_notice(id, &ask("github", "One more", &["i.example.com"]), "bea--k3x9", "Bea", None, 9, (Some(&eight), "rev8"));
         assert!(capped.field.is_none() && capped.actions.len() == 1 && capped.actions[0].label == "Decline");
+        // a client that draws no field: Open and Decline, whatever the card's answers
+        let open = linked(share.clone(), "https://finite.chat/vault/ask/a1");
+        assert!(open.field.is_none());
+        assert_eq!(open.actions.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Open", "Decline"]);
+    }
+
+    /// Valid (FIN-1144): an agent asking its person to replace a secret
+    /// they keep gets a card that leads with the masked field and Replace,
+    /// beside Decline, saying what a Replace swaps and adds, and who else
+    /// gets the new value. For a new name the ask is the same as any.
+    /// Invalid: past the secret's limits, Decline alone. A client that
+    /// draws no field is sent Open, as for any ask.
+    #[test]
+    fn asked_to_replace_a_kept_secret_the_card_leads_with_its_field_and_replace() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let existing = held(&["api.cloudflare.com"], Place::default(), &[AGENT]);
+        let n = ask_notice(id, &replacing("cloudflare", "The API refused the token you gave", &["api.cloudflare.com"]), AGENT, "Juniper", None, 9, (Some(&existing), "rev1"));
+        assert_eq!(n.title, "Juniper asks you to replace cloudflare");
+        assert_eq!(n.text.as_deref(), Some("The API refused the token you gave"));
+        assert_eq!(n.field.as_ref().map(|f| f.placeholder.as_str()), Some("Paste a new value"));
+        assert_eq!(n.actions.iter().map(|a| (a.label.as_str(), a.field)).collect::<Vec<_>>(), [("Replace", true), ("Decline", false)]);
+        assert_eq!(n.actions[0].body, Some(serde_json::json!({ "replace": true, "held": "rev1" })));
+        assert_eq!(n.actions[0].post.as_deref(), Some("/api/vault/asks/0123456789abcdef0123456789abcdef"));
+        assert_eq!(n.actions[0].done.as_deref(), Some("cloudflare replaced in your Vault"));
+        assert_eq!(n.detail.as_deref(), Some("You already keep cloudflare for api.cloudflare.com. Replacing it swaps its saved value. Juniper gets a stand-in, never the secret itself."));
+        // another agent, a new host, a secret others use too: each said
+        let mut shared = held(&["api.cloudflare.com"], Place::default(), &[AGENT, "cy--k3x9"]);
+        shared.apps.push(AppUse { app: APP.into(), key: "CF_TOKEN".into() });
+        let n = ask_notice(id, &replacing("cloudflare", "Refused", &["dash.cloudflare.com"]), "bea--k3x9", "Bea", None, 9, (Some(&shared), "rev2"));
+        assert_eq!(
+            n.detail.as_deref(),
+            Some("You already keep cloudflare for api.cloudflare.com. Replacing it swaps its saved value, shares it with Bea and sends it to dash.cloudflare.com too. Your other agents and apps that use it get the new value too. Your other agents and apps that use it can send there too. Bea gets a stand-in, never the secret itself.")
+        );
+        // a new name: the new secret's card, as any ask's
+        let fresh = ask_notice(id, &replacing("cloudflare", "Refused", &["api.cloudflare.com"]), AGENT, "Juniper", None, 9, (None, "none"));
+        assert_eq!(fresh, ask_notice(id, &ask("cloudflare", "Refused", &["api.cloudflare.com"]), AGENT, "Juniper", None, 9, (None, "none")));
+        // past its limits: Decline alone, in words of a Replace
+        let eight = held(&["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], Place::default(), &[AGENT]);
+        let capped = ask_notice(id, &replacing("cloudflare", "One more", &["i.example.com"]), AGENT, "Juniper", None, 9, (Some(&eight), "rev8"));
+        assert!(capped.field.is_none() && capped.actions.len() == 1 && capped.actions[0].label == "Decline");
+        assert!(capped.detail.as_deref().is_some_and(|d| d.contains("Replacing it here would pass its limit")), "{:?}", capped.detail);
+        let open = linked(ask_notice(id, &replacing("cloudflare", "Refused", &[]), AGENT, "Juniper", None, 9, (Some(&existing), "rev1")), "https://finite.chat/vault/ask/a1");
+        assert!(open.field.is_none());
+        assert_eq!(open.actions.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Open", "Decline"]);
+    }
+
+    /// Valid (FIN-1144): a Replace answer puts the value pasted in place of
+    /// the sealed one, keeping the secret's place, hosts and lent apps,
+    /// adding the asking agent and any asked host, as an Allow; and it is
+    /// checked as that put is (the value rule's words). Invalid: a Replace
+    /// with no value, one beside Allow, and one for a secret not kept.
+    /// Replay: the same answer makes the same put.
+    #[test]
+    fn a_replace_swaps_the_value_and_keeps_the_rest() {
+        let place = Place { header: Some("authorization".into()), format: Some("Bearer {}".into()), ..Place::default() };
+        let lent = vec![AppUse { app: APP.into(), key: "CF_TOKEN".into() }];
+        let mut existing = held(&["api.cloudflare.com"], place.clone(), &[AGENT]);
+        existing.apps = lent.clone();
+        let replace = |value: Option<&str>| AnswerAsk { held: "rev1".into(), value: value.map(str::to_string), allow: false, replace: true };
+        let asked = replacing("cloudflare", "Refused", &["dash.cloudflare.com"]);
+        let put = answered(&asked, "bea--k3x9", Some(&existing), &replace(Some(" cf_new token\n"))).expect("replaced");
+        assert_eq!(
+            put,
+            PutSecret {
+                value: Some(" cf_new token\n".into()),
+                hosts: vec!["api.cloudflare.com".into(), "dash.cloudflare.com".into()],
+                place: place.clone(),
+                agents: vec![AGENT.into(), "bea--k3x9".into()],
+                apps: lent,
+                held: None,
+                renew: vec![],
+            }
+        );
+        assert!(check("cloudflare", &put, None, &catalog(), false).is_ok(), "checked as its write is: trimmed, a space inside a header's value kept");
+        assert_eq!(answered(&asked, "bea--k3x9", Some(&existing), &replace(Some(" cf_new token\n"))), Ok(put), "replay: the same put");
+        // an Allow card's Replace (the agent didn't ask): the same answer
+        assert!(answered(&ask("cloudflare", "Use it", &[]), AGENT, Some(&existing), &replace(Some("cf_new"))).is_ok_and(|p| p.value.as_deref() == Some("cf_new")));
+        // checked as its write: the value rule's words, never the value
+        let zwsp = answered(&asked, AGENT, Some(&existing), &replace(Some("cf_new\u{200b}"))).expect("its value is the put's to check");
+        let Err(VaultError::Value(why)) = check("cloudflare", &zwsp, None, &catalog(), false) else { panic!("an invisible character") };
+        assert!(why.starts_with("it has an invisible character after the 6th character") && !why.contains("cf_new"), "{why}");
+        for value in [None, Some(""), Some(" \n")] {
+            assert_eq!(answered(&asked, AGENT, Some(&existing), &replace(value)), Err(VaultError::Ask("paste the new value first".into())), "{value:?}");
+        }
+        let both = AnswerAsk { allow: true, ..replace(Some("cf_new")) };
+        assert!(matches!(answered(&asked, AGENT, Some(&existing), &both), Err(VaultError::Ask(_))));
+        assert!(matches!(answered(&asked, AGENT, None, &replace(Some("cf_new"))), Err(VaultError::Ask(_))), "no secret to replace: paste it to save it");
+        // its limits are an Allow's
+        let eight = held(&["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], Place::default(), &[AGENT]);
+        assert!(matches!(answered(&replacing("cloudflare", "x", &["i.example.com"]), AGENT, Some(&eight), &replace(Some("v"))), Err(VaultError::Hosts(_))));
     }
 }
