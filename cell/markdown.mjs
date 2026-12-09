@@ -539,13 +539,13 @@ function span(m, o, depth, linked) {
   // a link's label may hold a picture (a badge), never another link
   if (linkish && linked) return document.createTextNode(m[0]);
   if (g.wiki !== undefined) return wikilink(g.wiki, g.embed === "!", o);
-  if (href !== undefined && g.bang) return image(href, g.label, "link", o, 0) ?? el("span", "md-missing", g.label || href);
+  if (href !== undefined && g.bang) return image(href, g.label, "link", o, 0, g.title) ?? el("span", "md-missing", g.label || href);
   if (href !== undefined) return link(href, g.label, g.title, o, depth);
   if (g.rref !== undefined) {
     // a reference link: its definition's, or the words it was written with
     const def = o.refs.get((g.rref || g.rtext).trim().toLowerCase());
     if (!def) return document.createTextNode(m[0]);
-    if (g.rbang) return image(def.href, g.rtext, "link", o, 0) ?? el("span", "md-missing", g.rtext || def.href);
+    if (g.rbang) return image(def.href, g.rtext, "link", o, 0, def.title) ?? el("span", "md-missing", g.rtext || def.href);
     return link(def.href, g.rtext, def.title, o, depth);
   }
   if (g.auto !== undefined || g.bare !== undefined) return link(g.auto ?? g.bare, null, null, o, depth);
@@ -586,7 +586,7 @@ function point(a, to) {
 }
 
 // A picture the page shows, or null when it shows none of `src`.
-function image(src, alt, kind, o, width) {
+function image(src, alt, kind, o, width, title) {
   const answer = o.image(src, kind);
   if (answer === null || answer === undefined) return null;
   if (typeof answer !== "object") throw new TypeError("markdown: image answers {src, href?} or null");
@@ -595,6 +595,7 @@ function image(src, alt, kind, o, width) {
   const img = el("img", "md-image");
   img.src = url;
   img.alt = alt ?? "";
+  if (title) img.title = title;
   img.loading = "lazy";
   if (width) img.width = width;
   const href = answer.href === undefined ? null : safe(answer.href, LINK_SCHEMES);

@@ -418,11 +418,13 @@ impl Route for SetFragmentCap {
 }
 
 /// Internal answer of `LedgerCell`'s `NoticesOf` (`/notices`): the ledger's
-/// notices and durable freshness watermarks (`credit_at`, `spending_at`) so
-/// escalated or recurred notices arrive unread even across transient failures.
+/// notices, whether the person's ledger is currently a guest (`permit::guest`),
+/// and durable freshness watermarks (`credit_at`, `spending_at`) so escalated
+/// or recurred notices arrive unread even across transient failures.
 #[derive(Serialize, Deserialize)]
 pub struct LedgerNotices {
     pub notices: NoticeList,
+    pub guest: bool,
     #[serde(default)]
     pub credit_at: Option<i64>,
     #[serde(default)]
@@ -1113,16 +1115,18 @@ impl LedgerCell {
                 let offset = self.offset_ms()?;
                 let now = js::now_ms() + offset;
                 let rows: Vec<Json> = self.sql().exec("SELECT ledger AS value FROM head WHERE id = 1", None)?.to_array()?;
-                let notices = match (Payer::parse(&payer), rows.into_iter().next()) {
+                let (notices, guest) = match (Payer::parse(&payer), rows.into_iter().next()) {
                     (Some(Payer::Person(_)), Some(row)) => {
                         let ledger: Ledger = crate::json_text(&row.value).map_err(|e| CellError::host(format!("the ledger's head does not read as it was written: {e}")))?;
-                        ledger.said(now, self.cfg.stripe().is_ok(), spending(&SqlStore::new(self.sql()), now, offset))
+                        let guest = ledger.is_guest(now);
+                        let notices = ledger.said(now, self.cfg.stripe().is_ok(), spending(&SqlStore::new(self.sql()), now, offset));
+                        (notices, guest)
                     }
-                    _ => vec![],
+                    _ => (vec![], self.cfg.default_plan == Plan::Guest),
                 };
                 let credit_at = self.meta("credit_at").ok().flatten().and_then(|s| s.parse::<i64>().ok());
                 let spending_at = self.meta("spending_at").ok().flatten().and_then(|s| s.parse::<i64>().ok());
-                reply(LedgerNotices { notices: NoticeList { notices }, credit_at, spending_at })
+                reply(LedgerNotices { notices: NoticeList { notices, changelog: None }, guest, credit_at, spending_at })
             }
             OrgStatus::PATH => {
                 let OrgStatus {} = decode(&body)?;
