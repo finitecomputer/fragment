@@ -488,6 +488,24 @@ impl ComputerCell {
                 let (names, more) = js::blob_list(&self.env, js::BLOBS, &format!("{prefix}e{epoch}/")).await?;
                 Ok(json!({ "computer": id, "epoch": epoch, "objects": names.iter().map(|n| n.rsplit('/').next().unwrap_or_default()).collect::<Vec<_>>(), "more": more }))
             }
+            // FIN-1048's measurement (cell/fin1048.mjs; a draft PR's scratch):
+            // the runtime disk its next start opens ("pack", "nopack"), or its
+            // own image ("off")
+            "fin1048-mode" => {
+                let mode = b.head.as_deref().filter(|m| ["pack", "nopack", "off"].contains(m)).ok_or_else(|| CellError::invalid("fin1048-mode names its head: pack, nopack or off"))?;
+                js::blob_put_bytes(&self.env, js::BLOBS, "fin1048/mode", mode.as_bytes()).await?;
+                Ok(json!({ "computer": id, "fin1048": mode }))
+            }
+            // what the platform's own exec sees in its running start: its
+            // root, mounts, /data, /run, both disks' daemons and the loader's log
+            "fin1048" => {
+                let Some(generation) = self.lifecycle()?.running() else {
+                    return Err(CellError::invalid("it is not running"));
+                };
+                let argv = js::to_js(&json!(["sh", "-c", FIN1048_DIAG]));
+                let out = js::from_js(&self.call("exec", &[JsValue::from_f64(generation as f64), argv, JsValue::from_f64(15_000.0), JsValue::from_f64(60_000.0)]).await?).map_err(CellError::host)?;
+                Ok(json!({ "computer": id, "generation": generation, "exitCode": out["exitCode"], "output": out["output"] }))
+            }
             // its running daemon's own count, as its sleep's wait reads it
             // (`fpac status`): what it holds unshipped this moment
             "fpac-status" => {
@@ -565,3 +583,16 @@ impl ComputerCell {
         }
     }
 }
+
+/// FIN-1048's measurement: what the platform's exec sees (the `fin1048` lever).
+const FIN1048_DIAG: &str = r#"
+echo "== who: uid $(id -u), pid 1 $(cat /proc/1/comm), os $(. /etc/os-release 2>/dev/null; echo $PRETTY_NAME), /opt: $(ls /opt 2>&1 | tr '\n' ' ')"
+echo "== mounts (point, type, source)"; awk '{ for (i = 7; $i != "-"; i++); print $5, $(i+1), $(i+2) }' /proc/self/mountinfo | head -40
+echo "== /data"; ls /data 2>&1 | head -12; df -h / /data 2>&1
+echo "== /run"; ls /run 2>&1 | tr '\n' ' '; echo
+echo "== /data's daemon"; /usr/local/bin/fpac status 2>&1 | head -c 1500; echo
+echo "== the root's daemon"; /run/fin1048/fpac status --state /run/fpac-root 2>&1 | head -c 1500; echo
+echo "== daemons"; for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = fpac ] || continue; echo "pid ${d#/proc/} ppid $(awk '/^PPid/{print $2}' $d/status): $(tr '\0' ' ' < $d/cmdline | cut -c1-160)"; grep -E '^(VmPeak|VmLck|VmHWM|VmRSS|RssAnon|RssFile)' $d/status | tr -s ' \t' ' ' | tr '\n' ';'; echo; done
+echo "== loader"; tail -n 40 /run/fin1048/boot.log 2>&1
+echo "== the root daemon's log"; tail -c 2500 /run/fin1048/fpac-root.log 2>&1
+"#;

@@ -37,7 +37,7 @@ function swapped(c, egress, hosts) {
 // `swapHosts` (`swapped`), each `ComputerEgress` with its route as
 // `egress(route)` makes it (`egress("fpac", disk)` for the disk's). None
 // survives a stop: each start registers them again.
-export function intercept(c, egress, swapHosts, codestorage, disk) {
+export function intercept(c, egress, swapHosts, codestorage, disk, root) {
   const each = [
     // a disk's too: its guest's reads name its life (`epoch`), so one in
     // flight from a start that ended counts for none after it
@@ -47,6 +47,8 @@ export function intercept(c, egress, swapHosts, codestorage, disk) {
   if (codestorage) each.push(() => c.interceptOutboundHttp("codestorage.fragment.internal", egress("codestorage")));
   // a start on a disk: its daemon's route (fpac.mjs), the disk in its props
   if (disk) each.push(() => c.interceptOutboundHttp("fpac.fragment.internal", egress("fpac", disk)));
+  // FIN-1048's measurement: the runtime disk's read-only route (fin1048.mjs)
+  if (root) each.push(() => c.interceptOutboundHttp("fpac-root.fragment.internal", egress("fpac-root", root)));
   each.push(...swapped(c, egress, swapHosts));
   return landed(each);
 }

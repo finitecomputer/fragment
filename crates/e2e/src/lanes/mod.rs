@@ -202,6 +202,7 @@ const LANES: &[Lane] = &[
     wipe::wipe,
     hermes::hermes,
     agent_smoke::agent_smoke,
+    agent_smoke::fin1048,
     agent_ask::agent_ask,
     agent_app::agent_app,
     agent_restart::agent_restart,
@@ -241,7 +242,7 @@ const LANES: &[Lane] = &[
 /// fragment's deploy (after `effects`) up to it, so its first cron minute
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
-    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
+    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "fin1048", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
     &["shell-ui", "export", "computer-room", "computer-damage", "faces", "disks", "box-connections"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",

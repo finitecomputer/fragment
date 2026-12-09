@@ -11,6 +11,7 @@ import { readAgain, restoreChecked } from "./backups.mjs";
 import { REAL_CLOCK, after, movedClock } from "./clock.mjs";
 import { intercept, interceptSwap, settled, startIntercepted } from "./intercepts.mjs";
 import { fpacRoute } from "./fpac.mjs";
+import { ENTRYPOINT, MANAGED, fin1048Route, rootOf } from "./fin1048.mjs";
 import { relay } from "./relay.mjs";
 import * as rs from "./build/index.js";
 // A SimpleX door's object and its container's egress: JavaScript of its
@@ -346,6 +347,9 @@ class ContainerHost {
   // each egress intercept's props carry it (`#egress`), set by a start and
   // by every arm, the owner's switch's included
   #diagnose = 0;
+  // FIN-1048's measurement (fin1048.mjs): the running start's runtime disk,
+  // null for its own image, undefined while unread (a new isolate's)
+  #root = undefined;
   #backups;
   // A message from a tab's page is its person's use (an open tab holds
   // the computer only by its use, IDLE_MS after the last: fragment_core's
@@ -489,6 +493,12 @@ class ContainerHost {
     if (instance) opts.instance = instance;
     if (snapshot) opts.containerSnapshot = { id: snapshot };
     else if (this.#c.images && this.#c.images[image]) opts.image = this.#c.images[image];
+    this.#root = await rootOf(this.#env.BLOBS, disk);
+    if (this.#root) {
+      opts.image = MANAGED;
+      opts.entrypoint = ENTRYPOINT;
+      delete opts.containerSnapshot;
+    }
     const overtaken = () => generation !== this.#generation || destroys !== this.#destroys;
     if (!(await startIntercepted(this.#c, opts, () => this.#intercept(computer, swapHosts, codestorage, disk), overtaken))) return false;
     this.#c.monitor().then(
@@ -519,7 +529,7 @@ class ContainerHost {
   // head it opens from) also routes fpac.fragment.internal, with the disk
   // in its props (fpac.mjs).
   #intercept(computer, swapHosts, codestorage, disk) {
-    return intercept(this.#c, this.#egress(computer), swapHosts, codestorage, disk);
+    return intercept(this.#c, this.#egress(computer), swapHosts, codestorage, disk, this.#root);
   }
 
   #egress(computer) {
@@ -533,6 +543,7 @@ class ContainerHost {
   async arm(generation, computer, idleMs, swapHosts, codestorage, disk, diagnose) {
     if (generation !== this.#generation) return false;
     this.#diagnose = diagnose || 0;
+    if (this.#root === undefined) this.#root = await rootOf(this.#env.BLOBS, disk);
     await this.#intercept(computer, swapHosts, codestorage, disk);
     await settled(() => this.#c.setInactivityTimeout(idleMs));
     return generation === this.#generation;
@@ -919,6 +930,8 @@ export class Computer extends DurableObject {
 export class ComputerEgress extends WorkerEntrypoint {
   async fetch(request) {
     const { computer, route } = this.ctx.props;
+    // FIN-1048's runtime disk, read-only (fin1048.mjs)
+    if (route === "fpac-root") return fin1048Route(request, this.env.BLOBS, this.ctx.props.disk);
     // a disk's own route (fpac.mjs): its bytes R2's, streamed through, its
     // head the Computer DO's (Rust carries the post to it)
     if (route === "fpac") {

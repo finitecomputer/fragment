@@ -1174,3 +1174,94 @@ mod tests {
         assert!(f.describe().starts_with("1280x800"));
     }
 }
+
+/// FIN-1048's measurement on a branch preview (a draft PR's scratch, never
+/// merged): an e2e person's default agent, as above, then its computer
+/// woken by a "hello" in each mode in turn: its own image ("off"), or
+/// Cloudflare's managed image with the image's root as a read-only FPAC
+/// disk, opened from a head with no boot pack ("nopack") or with one
+/// ("pack", cell/fin1048.mjs). Each wake: asleep to its first reply, what
+/// the platform's exec sees (the `fin1048` lever), its disk's daemon's
+/// status (`fpac-status`, the platform's own command).
+pub fn fin1048(s: &mut Suite, api: &Api) -> Result<()> {
+    const PAID: u64 = 24;
+    if !s.section_by_name("fin1048", &[Need::Levers, Need::Computers, Need::Models, Need::RealAgent], "FIN-1048's measurement") {
+        return Ok(());
+    }
+    let keys = Keys::generate();
+    let (session, owner_id) = api.e2e_sign_in(&Api::email_of(&keys), PAID)?;
+    let me = api.approve(&session, &keys)?;
+    let email = me.body["email"].as_str().context("the person has an email")?.to_string();
+    let _skills = api.create_with(&keys, json!({ "label": s.name("skills"), "template": "skills" }))?;
+    let made = api.signed(&keys, "POST", "/api/computers", Some(&json!({})))?;
+    let id = made.body["computer"].as_str().unwrap_or("").to_string();
+    let mode = |m: &str| super::computers::lever_with(api, &id, json!({ "op": "fin1048-mode", "head": m })).map(|r| r.status).unwrap_or(0);
+    println!("      (first start's mode pack: {})", mode("pack"));
+    let t_asleep = Instant::now();
+    let agent_label = s.name("agent");
+    let agent = api.create_with(&keys, json!({ "label": agent_label, "template": "agent", "title": TITLE }))?;
+    let agent_name = agent.body["name"].as_str().unwrap_or("").to_string();
+    let assigned = api.signed(&keys, "PUT", &format!("/api/computers/{id}/agents/{agent_name}"), Some(&json!({})))?;
+    let identity = assigned.body["agents"].as_array().and_then(|a| a.iter().find(|x| x["fragment"] == agent_name.as_str())).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
+    let agent_json = format!("{}\n", serde_json::to_string_pretty(&json!({ "tier": "medium" }))?);
+    let files = json!({ "key": "agent-default", "message": "the default agent", "files": [{ "path": "SOUL.md", "text": first_soul(&email) }, { "path": "agent.json", "text": agent_json }] });
+    api.signed(&keys, "POST", &format!("/api/f/{agent_name}/files"), Some(&files))?;
+    api.signed(&keys, "POST", &format!("/api/f/{agent_name}/deploy"), Some(&json!({})))?;
+    let chat_made = api.create_with(&keys, json!({ "label": format!("{agent_label}-chat"), "template": "chat", "title": FIRST_CHAT }))?;
+    let chat_name = chat_made.body["name"].as_str().unwrap_or("").to_string();
+    api.signed(&keys, "PUT", &format!("/api/f/{chat_name}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
+    let _ = api.signed(&keys, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    let c = Chat { api, owner: &keys, name: chat_name.clone(), agent: agent_name.clone(), identity: identity.clone(), turns: Default::default() };
+    let ready = || {
+        let following = || {
+            api.signed(&keys, "GET", &format!("/api/f/{chat_name}/subscriptions"), None)
+                .ok()
+                .is_some_and(|r| r.body["subscriptions"].as_array().is_some_and(|l| l.iter().any(|x| x["wake"] == true && x["principal"] == identity.as_str() && x["channel"] == "chat")))
+        };
+        (phase(api, &keys, &id) == "awake" && following()).then_some(())
+    };
+    let is_ready = within(FIRST_START, ready).is_some();
+    println!("      (pack, first start: asleep to ready {:.1?})", t_asleep.elapsed());
+    s.ok("FIN-1048: its first start, on the managed image and the runtime disk, is ready", is_ready, view(api, &keys, &id));
+    let look = |label: &str| {
+        let d = lever(api, &id, "fin1048").map(|r| r.body).unwrap_or(Value::Null);
+        let st = lever(api, &id, "fpac-status").map(|r| r.body).unwrap_or(Value::Null);
+        println!("      ({label}: exec {} / fpac-status {st})\n{}", d["exitCode"], d["output"].as_str().unwrap_or("(none)"));
+    };
+    if !is_ready {
+        look("first start, not ready");
+        let _ = sleep(api, &keys, &id);
+        return Ok(());
+    }
+    let t1 = Instant::now();
+    let hello = c.say("fin1048-0", "hello")?;
+    let reply = within(REPLY, || c.replies(&hello).into_iter().find(|t| !t.trim().is_empty()));
+    println!("      (pack, first start: hello to its reply {:.1?}; asleep to its first reply {:.1?}; replied {})", t1.elapsed(), t_asleep.elapsed(), reply.is_some());
+    let _ = c.finish(&hello, REPLY);
+    look("first start");
+    let mut times: Vec<(String, f64, bool)> = vec![];
+    for (n, m) in ["off", "nopack", "pack", "off", "nopack", "pack"].into_iter().enumerate() {
+        let (slept, last, _) = sleep(api, &keys, &id);
+        if !slept {
+            println!("      (it did not sleep: {last})");
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        println!("      (wake {}: mode {m}: {})", n + 1, mode(m));
+        let t0 = Instant::now();
+        let turn = c.say(&format!("fin1048-{}", n + 1), "hello again")?;
+        let reply = within(WAKE, || c.replies(&turn).into_iter().find(|t| !t.trim().is_empty()));
+        let secs = t0.elapsed().as_secs_f64();
+        println!("      (wake {}: {m}: asleep to its first reply {secs:.1}s, replied {})", n + 1, reply.is_some());
+        times.push((m.to_string(), secs, reply.is_some()));
+        let _ = c.finish(&turn, REPLY);
+        look(&format!("wake {} {m}", n + 1));
+    }
+    println!("      (FIN-1048 wakes: {})", times.iter().map(|(m, t, ok)| format!("{m} {t:.1}s{}", if *ok { "" } else { " (no reply)" })).collect::<Vec<_>>().join(", "));
+    s.ok("FIN-1048: every wake replied", !times.is_empty() && times.iter().all(|t| t.2), json!(times.iter().map(|t| json!({ "mode": t.0, "s": t.1, "replied": t.2 })).collect::<Vec<_>>()));
+    let used = paid(api, &owner_id);
+    println!("      (paid calls: {used} of {PAID})");
+    let _ = mode("off");
+    let _ = sleep(api, &keys, &id);
+    Ok(())
+}
