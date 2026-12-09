@@ -264,7 +264,9 @@ const said = go.closest('[data-provider]').querySelector('.provider-said'); cons
     for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
         b.viewport(&page, width, height, mobile)?;
         std::thread::sleep(Duration::from_millis(800));
-        let _ = b.eval_in_frame(&page, &base, "[...document.querySelectorAll('#settings-connections .provider-said')].find((e) => e.textContent.trim())?.scrollIntoView({ block: 'center' })");
+        // a resize draws Settings again, without what Connect said: press it again
+        let _ = b.eval_in_frame(&page, &base, pressed);
+        let _ = b.eval_in_frame(&page, &base, "document.querySelector('#settings-connections [data-action=connect]')?.closest('[data-provider]')?.scrollIntoView({ block: 'center' })");
         std::thread::sleep(Duration::from_millis(300));
         let _ = b.screenshot(&page, &shots.join(format!("connect-{width}.png")));
     }
