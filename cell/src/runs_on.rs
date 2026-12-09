@@ -526,13 +526,17 @@ impl FragmentCell {
                     return Err(CellError::new(ErrorCode::Forbidden, format!("that agent's role may not read {}", b.channel)));
                 }
                 // one made before wakes went to agents, which its listing
-                // shows as none, gives way to this one (until 2027-01-31:
-                // docs/technical-debt-ledger.md)
+                // shows as none, becomes this one in place (its id, and the
+                // wakes it still owes, kept), and any other such goes (until
+                // 2027-01-31: docs/technical-debt-ledger.md)
+                let (who, channel, url) = (b.identity.as_str(), b.channel.as_str(), wake_url(&b.agent));
                 self.exec(
-                    "DELETE FROM subs WHERE principal = ? AND channel = ? AND url LIKE 'computer:%'",
-                    vec![b.identity.as_str().into(), b.channel.as_str().into()],
+                    "UPDATE subs SET url = ? WHERE id = (SELECT MAX(id) FROM subs WHERE principal = ? AND channel = ? AND url LIKE 'computer:%') \
+                     AND NOT EXISTS (SELECT 1 FROM subs WHERE principal = ? AND channel = ? AND url = ?)",
+                    vec![url.as_str().into(), who.into(), channel.into(), who.into(), channel.into(), url.as_str().into()],
                 )?;
-                let id = self.add_subscription(&b.identity, &b.channel, &wake_url(&b.agent))?;
+                self.exec("DELETE FROM subs WHERE principal = ? AND channel = ? AND url LIKE 'computer:%'", vec![who.into(), channel.into()])?;
+                let id = self.add_subscription(who, channel, &url)?;
                 Ok(json!({ "id": id, "channel": b.channel, "wake": true }))
             }
             r => Err(CellError::new(ErrorCode::NotFound, format!("no route computer/{r}"))),
