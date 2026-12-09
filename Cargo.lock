@@ -3283,6 +3283,7 @@ dependencies = [
  "fragment-nip98",
  "fragment-proto",
  "fragment-templates",
+ "p256",
  "proc-macro2",
  "reqwest",
  "schemars",
