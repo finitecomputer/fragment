@@ -223,25 +223,35 @@ impl FragmentCell {
     /// `published`).
     pub(crate) fn outbox_record(&self, record: &ChannelRecord) -> CellResult<()> {
         self.test_countdown(MetaKey::TestFailOutbox, "the record's outbox write failed after its append")?;
-        // an agent is never woken by what it posts: it was awake to post
-        // (nor, by a subscription from before wakes went to agents, is its
-        // computer, until 2027-01-31: docs/technical-debt-ledger.md). The poster is the record's as stored, not as answered:
-        // the fragment's own key (its cron's, the platform's records) is
-        // shown as its npub, which on an agent's fragment is its agent's
-        // identity, yet it is no agent posting, and wakes it.
+        // the agent's own `tasks`, posted to as that agent (another's post
+        // there is another's words)
+        let own_tasks = record.channel == crate::runs_on::TASKS && self.meta(MetaKey::AgentIdentity)?.is_some_and(|a| npub::display(&a) == npub::display(&record.principal));
+        // An agent's own words wake it not (nor, by a subscription from
+        // before wakes went to agents, its computer, until 2027-01-31:
+        // docs/technical-debt-ledger.md): it was awake to post them.
+        // Everyone else's wake each agent subscribed, its guest told which
+        // chat has news (docs/computers.md, "A wake subscription"): another
+        // agent's of the same computer too (an ask the CLI posts as one
+        // agent is another's to answer, and no bridge saw it posted), and
+        // the agent's own that are not its words: a record on its own
+        // fragment's `tasks` (an ask's answer its bridge posts there as it;
+        // another fragment's channel of that name is no agent's) and one
+        // its door relays (its owner's words). The poster is the record's
+        // as stored, not as answered: the fragment's own key (its cron's,
+        // the platform's records) is shown as its npub, which on an agent's
+        // fragment is its agent's identity, yet it is no agent posting, and
+        // wakes it.
         self.exec(
             "INSERT INTO delivery_outbox (kind, sub, channel, seq, next_at) SELECT 'record', id, channel, ?, ? FROM subs WHERE channel = ? \
-             AND NOT (url LIKE 'agent:%' AND principal IS (SELECT principal FROM records WHERE channel = ? AND seq = ?)) \
-             AND NOT (url LIKE 'computer:%' AND url IN (SELECT url FROM subs WHERE url LIKE 'computer:%' \
-               AND principal = (SELECT principal FROM records WHERE channel = ? AND seq = ?)))",
+             AND NOT ((url LIKE 'agent:%' OR url LIKE 'computer:%') AND principal IS (SELECT principal FROM records WHERE channel = ? AND seq = ? \
+               AND ? = 0 AND json_type(body, '$.relayed') IS NULL))",
             vec![
                 SqlStorageValue::Integer(record.seq),
                 SqlStorageValue::Integer(crate::js::now_ms()),
                 record.channel.as_str().into(),
                 record.channel.as_str().into(),
                 SqlStorageValue::Integer(record.seq),
-                record.channel.as_str().into(),
-                SqlStorageValue::Integer(record.seq),
+                SqlStorageValue::Integer(i64::from(own_tasks)),
             ],
         )?;
         self.exec(

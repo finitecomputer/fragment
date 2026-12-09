@@ -99,11 +99,8 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
     /// The snapshot `id`, of the current save, and the image's reference
-    /// it was taken of: what the start runs; `held`, whether that save's
-    /// guest answered its hold (so the snapshot holds its guest too: the
-    /// sleep held it before it took the snapshot), and not when the hold
-    /// failed and the sleep saved and snapshotted all the same.
-    Snapshot { id: String, image: String, held: bool },
+    /// it was taken of: what the start runs.
+    Snapshot { id: String, image: String },
     /// The image, then the current save.
     Backup,
     /// The image, with an empty `/data`: there is no save.
@@ -129,8 +126,8 @@ impl Plan {
     /// a placeholder there (FIN-466).
     pub fn vault_asked(&self) -> VaultAsked {
         match self {
-            Plan::Snapshot { held: true, .. } | Plan::Backup => VaultAsked::Beside,
-            Plan::Snapshot { held: false, .. } | Plan::Nothing | Plan::Disk => VaultAsked::Before,
+            Plan::Backup => VaultAsked::Beside,
+            Plan::Snapshot { .. } | Plan::Nothing | Plan::Disk => VaultAsked::Before,
         }
     }
 }
@@ -142,9 +139,10 @@ pub enum VaultAsked {
     /// it, so nothing it sends may find a host uncaught (no window).
     Before,
     /// Beside the container's start, never in its way: the start holds its
-    /// guest until it lets it go (a restore's gate; a snapshot's hold, which
-    /// the sleep put on before the snapshot, when its save was held), and
-    /// catches the hosts first.
+    /// guest until it lets it go (a restore's gate), and catches the hosts
+    /// first. Never a snapshot's: the hold its sleep put on before it lasts
+    /// its lifetime from its write (FIN-1176), so a snapshot older than
+    /// that wakes its guest unheld.
     Beside,
 }
 
@@ -314,7 +312,7 @@ impl Saves {
     pub fn plan(&self, image: Option<&str>) -> Plan {
         let Some(save) = self.current() else { return Plan::Nothing };
         match (&self.snapshot, image) {
-            (Some(s), Some(image)) if s.save == save.id && (s.image == image || self.update_waits()) && !save.unusable && !self.fresh => Plan::Snapshot { id: s.id.clone(), image: s.image.clone(), held: save.held },
+            (Some(s), Some(image)) if s.save == save.id && (s.image == image || self.update_waits()) && !save.unusable && !self.fresh => Plan::Snapshot { id: s.id.clone(), image: s.image.clone() },
             _ => Plan::Backup,
         }
     }
@@ -897,18 +895,18 @@ fn newest_first(saves: &mut [Save]) {
 #[cfg(test)]
 mod tests {
     /// Goal: no wake leaves a Vault host uncaught while its guest runs.
-    /// Method: each plan's answer. A start that restores (a save behind its
-    /// gate, a snapshot behind its hold) holds its guest while it asks
-    /// beside the container's start; a fresh one (nothing restored) holds
-    /// nothing, so it asks before, as every start once did.
+    /// Method: each plan's answer. A start that restores a save behind its
+    /// gate holds its guest while it asks beside the container's start; a
+    /// fresh one (nothing restored) holds nothing, so it asks before, as
+    /// every start once did. A snapshot asks before too (FIN-1176): its
+    /// sleep's hold lasts its lifetime from its write, so a snapshot older
+    /// than that wakes its guest unheld, as one whose hold failed (Codex).
     #[test]
     fn a_start_asks_the_vault_beside_it_only_while_its_guest_is_held() {
         assert_eq!(Plan::Nothing.vault_asked(), VaultAsked::Before, "a fresh guest runs at once: its hosts are caught before it starts");
         assert_eq!(Plan::Backup.vault_asked(), VaultAsked::Beside, "a restore's gate holds its guest");
-        assert_eq!(Plan::Snapshot { id: "snap".into(), image: IMAGE.into(), held: true }.vault_asked(), VaultAsked::Beside, "a snapshot's hold holds its guest");
-        // a sleep whose hold failed saved and snapshotted all the same: that
-        // snapshot's guest wakes unheld, so its start asks first (Codex)
-        assert_eq!(Plan::Snapshot { id: "snap".into(), image: IMAGE.into(), held: false }.vault_asked(), VaultAsked::Before, "a snapshot whose save was not held holds nothing");
+        assert_eq!(Plan::Snapshot { id: "snap".into(), image: IMAGE.into() }.vault_asked(), VaultAsked::Before, "a snapshot's hold may be past its lifetime");
+        assert_eq!(Plan::Disk.vault_asked(), VaultAsked::Before, "a disk's guest runs at once");
     }
 
     use fragment_proto::computer::{ComputerNotice, ComputerSave, LifeEnd, RestoreSource};
@@ -1015,7 +1013,7 @@ mod tests {
         s.saved(1, rec("b0"), 0, T - 1, true);
         s.saved(1, rec("b1"), 0, T, true);
         assert!(s.snapshotted("b1", "s1", IMAGE));
-        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into(), held: true });
+        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into() });
         assert_eq!(s.plan(Some("registry/stub@sha256:2")), Plan::Backup, "another image's");
         assert_eq!(s.plan(None), Plan::Backup, "snapshots off");
         let mut other = s.clone();
@@ -1119,7 +1117,7 @@ mod tests {
         assert_eq!(of, IMAGE);
         assert!(s.snapshotted("b1", "s1", &of));
         assert_eq!(s.plan(Some(NEXT)), Plan::Backup, "the new image, and the save");
-        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into(), held: true }, "pinned back, the snapshot serves again");
+        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into() }, "pinned back, the snapshot serves again");
         assert_eq!(s.image_of(2), None, "a start that has not come up runs nothing yet");
     }
 
@@ -1156,12 +1154,12 @@ mod tests {
         assert!(restore_writes(edge + 1) > fits, "the most that fits");
         assert!(s.measured(read(edge, T + 30)));
         assert!(fits_any_image(&read(edge, T + 30)) && s.update_waits(), "it fits, but at the edge (Codex on #1422)");
-        assert_eq!(s.plan(Some(NEXT)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into(), held: true });
+        assert_eq!(s.plan(Some(NEXT)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into() });
         // a byte past it: it stays on the image it has
         assert!(s.measured(read(edge + 1, T + 40)));
         assert!(s.update_waits());
-        assert_eq!(s.plan(Some(NEXT)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into(), held: true }, "its snapshot, on its own image");
-        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into(), held: true }, "the pinned image's own snapshot, as ever");
+        assert_eq!(s.plan(Some(NEXT)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into() }, "its snapshot, on its own image");
+        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into() }, "the pinned image's own snapshot, as ever");
         assert_eq!(s.full_why(Some(NEXT), false), None, "no whole restore to explain");
         // never an older save's snapshot: a newer save restores (its sleep took no snapshot)
         let mut newer = s.clone();
@@ -1178,8 +1176,8 @@ mod tests {
         let mut restart = s.clone();
         restart.restart_fresh();
         assert!(!restart.fresh() && restart.has_snapshot(), "no fresh start while its update waits");
-        assert_eq!(restart.plan(Some(NEXT)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into(), held: true });
-        assert!(restart.snapshotted("b1", "s2", IMAGE) && restart.plan(Some(NEXT)) == Plan::Snapshot { id: "s2".into(), image: IMAGE.into(), held: true }, "the restart's sleep's snapshot, on its own image");
+        assert_eq!(restart.plan(Some(NEXT)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into() });
+        assert!(restart.snapshotted("b1", "s2", IMAGE) && restart.plan(Some(NEXT)) == Plan::Snapshot { id: "s2".into(), image: IMAGE.into() }, "the restart's sleep's snapshot, on its own image");
         // snapshots off: the save
         assert_eq!(s.plan(None), Plan::Backup);
         // room made, but not yet past where it is told no more: it still waits
@@ -1210,7 +1208,7 @@ mod tests {
         // container, so it takes no snapshot, and that is not news
         assert!(!s.save_failed(4), "the first ask saved this start");
         assert!(s.save_failed(5), "a start whose sleep saved nothing is news");
-        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into(), held: true });
+        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into() });
         // the other order: the second's save lands while the first snapshots
         let mut s = Saves::default();
         s.saved(4, rec("b1"), 0, T, true);
@@ -1218,7 +1216,7 @@ mod tests {
         assert!(!s.snapshotted("b1", "s1", IMAGE), "the first's snapshot caches a save that is no longer current");
         assert_eq!(s.plan(Some(IMAGE)), Plan::Backup);
         assert!(s.snapshotted("b2", "s2", IMAGE));
-        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s2".into(), image: IMAGE.into(), held: true });
+        assert_eq!(s.plan(Some(IMAGE)), Plan::Snapshot { id: "s2".into(), image: IMAGE.into() });
     }
 
     /// Goal (P7): each start that comes up says what it restored, how old
@@ -1278,7 +1276,7 @@ mod tests {
         c.wake();
         c.sleep(Some("b1"));
         assert!(c.saves.snapshotted("b1", "s1", IMAGE));
-        assert_eq!(c.saves.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into(), held: true });
+        assert_eq!(c.saves.plan(Some(IMAGE)), Plan::Snapshot { id: "s1".into(), image: IMAGE.into() });
         c.saves.restart_fresh();
         c.saves.restart_fresh();
         assert!(c.saves.fresh() && !c.saves.has_snapshot(), "forgotten; again, the same");
@@ -1290,7 +1288,7 @@ mod tests {
         assert_eq!((r.from, r.save.as_deref()), (RestoreSource::Backup, Some("b2")));
         assert!(!c.saves.fresh());
         c.sleep(Some("b3"));
-        assert!(c.saves.snapshotted("b3", "s3", IMAGE) && c.saves.plan(Some(IMAGE)) == Plan::Snapshot { id: "s3".into(), image: IMAGE.into(), held: true }, "snapshots again");
+        assert!(c.saves.snapshotted("b3", "s3", IMAGE) && c.saves.plan(Some(IMAGE)) == Plan::Snapshot { id: "s3".into(), image: IMAGE.into() }, "snapshots again");
     }
 
     /// Goal: three saves are kept, newest first, each numbered; a fourth

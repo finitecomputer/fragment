@@ -660,9 +660,10 @@ pub enum Effect {
     /// Whether a computer's answer (`Input::ComputerAnswer`, by `reply`) was
     /// taken, or why not, in words its person reads.
     ComputerAnswered { reply: u64, taken: Result<(), String> },
-    /// List the agent's fragments again (it joined one: `joined`, whose
-    /// members changed, so every view of it read before is stale).
-    Discover { agent: String, joined: Option<String> },
+    /// The agent joined `fragment` (its `joined` on `tasks`): follow it,
+    /// every view of it read before stale (its members changed). None
+    /// names no fragment: list the agent's again.
+    Joined { agent: String, fragment: Option<String> },
     /// Read whether a cut turn another life ran waited on its person
     /// (`note::waited`), from its chat's `work`, and answer
     /// `Input::CutRead`: in a task of its own, never a lane's, bounded by
@@ -1535,7 +1536,7 @@ impl Engine {
                 };
                 self.admit(agent, &chat, cause, record.at, (&owner, record.mandate.clone()), label, &m, 0, Ask::Routine);
             }
-            Task::Joined { fragment } => self.out.push(Effect::Discover { agent: agent.fragment.clone(), joined: fragment }),
+            Task::Joined { fragment } => self.out.push(Effect::Joined { agent: agent.fragment.clone(), fragment }),
             // Only its own bridge answers it (as itself, `owe_answer`): a
             // turn asked as the agent that answered (its identity and name,
             // which the runtime is told it is from: Paul, 2026-10-30), its
