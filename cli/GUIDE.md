@@ -157,8 +157,9 @@ agent's own fragment unless another is named, and `--routine` builds the
 routine record:
 
 ```
-fragment schedule add --routine "Check the shelf; tell me once it is in stock" --cron "0 * * * *"
+fragment schedule add --routine "Check the shelf; tell me once it is in stock" --cron "0 * * * *" [--new-chat "Shelf Watch"]
 fragment schedule list
+fragment schedule edit 3 --routine "Check the shelf; group by store" [--cron …] [--chat C | --new-chat T | --home]
 fragment schedule pause 3        # it fires no more until resumed
 fragment schedule resume 3       # from its next minute, none it missed
 fragment schedule rm 3
@@ -1170,7 +1171,9 @@ yourself; its page lists them:
 
 ```
 fragment schedule add juniper--k3x9 --routine "Summarize my calendar" --chat juniper-chat--k3x9 --cron "0 8 * * mon-fri"
+fragment schedule add juniper--k3x9 --routine "Watch inventory" --new-chat "Inventory Watch" --cron "0 * * * *"
 fragment schedule list juniper--k3x9            # each one's id, when in words, its channel and record
+fragment schedule edit juniper--k3x9 <id> --routine "…" [--cron …] [--chat C | --new-chat T | --home]
 fragment schedule pause|resume|rm juniper--k3x9 <id>
 ```
 
@@ -1376,7 +1379,8 @@ fragment mcp <name> [--write]            # its described operations as an MCP se
 fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON
-fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C]   # an agent's routine, on its tasks; no --chat: its owner's home
+fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C | --new-chat TITLE]   # an agent's routine, on its tasks; no --chat: its owner's home
+fragment schedule edit [<name>] <id> [--cron C] [--channel CH] [--record JSON] [--routine TEXT] [--chat C | --new-chat TITLE | --home]
 fragment schedule list [<name>]          fragment schedule pause|resume|rm [<name>] <id>
 fragment operator key <file>
 fragment operator wipe <email|npub> [--dry-run | --yes] [--key-file F]

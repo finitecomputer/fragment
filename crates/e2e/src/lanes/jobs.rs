@@ -1127,11 +1127,56 @@ fn lent(s: &mut Suite, api: &Api, upstream: &Upstream) -> Result<()> {
         set_again.status == 200 && set_again.body["lives"]["apps"][&again] == remade["npub"] && now_its["status"] == "succeeded" && upstream.hits(&format!("/spell/{again_value}")).len() == 2,
         json!({ "set": set_again.body, "run": now_its }),
     );
+    // a grant from before lives were kept (a lever leaves every grant of
+    // her Vault so) is bound to the life holding its name by the
+    // registry's sweep of every person's Vault, as its first use would
+    // have bound it, so no use binds one after (FIN-1176)
+    let (kept, kept_info) = jobs_fragment(s, api, &ada, "lent-kept", |_| {})?;
+    private(&ada, &kept)?;
+    let kept_value = format!("sk-kept-{}", &Keys::generate().pubkey_hex()[..20]);
+    let lent_kept = vault(&ada, "kept-key", json!({ "value": kept_value, "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&kept) }))?;
+    let ada_id = api.identity(&ada)?;
+    let lever = |op: &str| api.unsigned("POST", "/api/test/vault", Some(&json!({ "person": ada_id, "op": op })));
+    let sweep = |after: Option<&str>| api.unsigned("POST", "/api/test/registry", Some(&json!({ "vaultBinds": after })));
+    let lives_of = |secret: &str| -> Value {
+        let listed = api.signed(&ada, "GET", "/api/vault", None).map(|r| r.body).unwrap_or(Value::Null);
+        listed["secrets"].as_array().and_then(|all| all.iter().find(|x| x["name"] == secret)).map(|x| x["lives"].clone()).unwrap_or(Value::Null)
+    };
+    let stripped = lever("as-before-lives")?;
+    let before = lives_of("kept-key");
+    // past every person: the next run asks no one, and the sweep is done
+    let past = sweep(Some(&format!("npub1{}", "z".repeat(58))))?;
+    let done = s.eventually(Duration::from_secs(30), || sweep(None).is_ok_and(|r| r.body["sweeping"] == false));
+    // from just before her: her Vault is asked on the next run
+    let from_her = sweep(Some(&ada_id[..ada_id.len() - 1]))?;
+    let mut after = Value::Null;
+    let bound = s.eventually(Duration::from_secs(30), || {
+        after = lives_of("kept-key");
+        after["apps"][&kept] == kept_info["npub"]
+    });
+    let again = lever("bind")?;
+    let ran = spell(&ada, &kept, "kept-bound", "127.0.0.1")?;
+    s.ok(
+        "a grant from before lives were kept is bound to the life holding its name by the registry's sweep of every person's Vault (which ends once past everyone), its app lent it as before; asked again, nothing changes",
+        lent_kept.status == 200
+            && stripped.status == 200
+            && stripped.body["changed"].as_u64() >= Some(1)
+            && before == json!({})
+            && past.status == 200
+            && done
+            && from_her.status == 200
+            && bound
+            && again.status == 200
+            && again.body["changed"] == 0
+            && ran["status"] == "succeeded"
+            && upstream.hits(&format!("/spell/{kept_value}")).len() == 1,
+        json!({ "stripped": stripped.body, "before": before, "done": done, "after": after, "again": again.body, "run": ran }),
+    );
 
     let logs = super::vault::logs(s);
     s.ok(
         "no lent value is in any node log",
-        !logs.is_empty() && !logs.contains(&lent_value) && !logs.contains(&tg_value) && !logs.contains(&again_value),
+        !logs.is_empty() && !logs.contains(&lent_value) && !logs.contains(&tg_value) && !logs.contains(&again_value) && !logs.contains(&kept_value),
         format!("{} bytes of logs", logs.len()),
     );
     Ok(())
@@ -1615,8 +1660,10 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let ran = s.eventually(long, || runs(api, &owner, &name, "&op=ingest").iter().any(|r| r["via"] == "channel" && r["trigger"] == "pings" && r["status"] == "succeeded"));
     let recs = pinged();
     s.ok(
-        "due, it appends its record on its channel, once, as the fragment itself",
-        lever.body["records"] == 1 && recs.len() == before + 1 && recs.last().is_some_and(|x| x["principal"] == own.as_str() && x["body"] == water),
+        "due, it appends its record on its channel, once, as the fragment itself, stamping its schedule id",
+        lever.body["records"] == 1
+            && recs.len() == before + 1
+            && recs.last().is_some_and(|x| x["principal"] == own.as_str() && x["body"] == water && x["schedule"] == json!(id)),
         json!({ "lever": lever.body, "records": recs }),
     );
     let items = api.op(&owner, &name, "items", "q", json!({}))?;
@@ -1643,6 +1690,31 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let lever = cron_now(api, &name)?;
     let fired = s.eventually(long, || pinged().len() == before + 1);
     s.ok("resumed, it fires again", resumed.body["schedule"]["paused"] == false && lever.body["records"] == 1 && fired, json!({ "resumed": resumed.body, "lever": lever.body }));
+
+    // FIN-1081: edit a schedule's cron and record in place; subsequent fire appends the updated body under the same id
+    let edited_water = json!({ "source": "schedule", "payload": "water the herbs" });
+    let empty_edit = api.signed(&editor, "PUT", &format!("{path}/{id}"), Some(&json!({})))?;
+    let viewer_edit = api.signed(&viewer, "PUT", &format!("{path}/{id}"), Some(&json!({ "record": edited_water })))?;
+    let bad_cron_edit = api.signed(&editor, "PUT", &format!("{path}/{id}"), Some(&json!({ "cron": "*/5 * * * *" })))?;
+    let edited = api.signed(&editor, "PUT", &format!("{path}/{id}"), Some(&json!({ "cron": "0 12 1 1 *", "record": edited_water })))?;
+    let before = pinged().len();
+    let lever = cron_now(api, &name)?;
+    let fired = s.eventually(long, || pinged().len() == before + 1);
+    let after_edit = pinged();
+    s.ok(
+        "an editor edits a schedule in place (empty/bad-cron 400, viewer 403), and its next fire appends the updated record with the same schedule id",
+        empty_edit.status == 400
+            && viewer_edit.status == 403
+            && bad_cron_edit.status == 400
+            && edited.status == 200
+            && edited.body["schedule"]["id"] == id
+            && edited.body["schedule"]["cron"] == "0 12 1 1 *"
+            && edited.body["schedule"]["record"] == edited_water
+            && lever.body["records"] == 1
+            && fired
+            && after_edit.last().is_some_and(|x| x["body"] == edited_water && x["schedule"] == json!(id)),
+        json!({ "empty": empty_edit.status, "viewer": viewer_edit.status, "bad_cron": bad_cron_edit.status, "edited": edited.body, "last": after_edit.last() }),
+    );
     let (by_viewer, rm, gone) = (api.signed(&viewer, "DELETE", &format!("{path}/{id}"), None)?, api.signed(&editor, "DELETE", &format!("{path}/{id}"), None)?, api.signed(&editor, "DELETE", &format!("{path}/{id}"), None)?);
     let before = pinged().len();
     let lever = cron_now(api, &name)?;

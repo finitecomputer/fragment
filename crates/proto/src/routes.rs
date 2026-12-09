@@ -240,13 +240,6 @@ pub const ROUTES: &[Route] = &[
                 schema: shape::<String>,
                 doc: "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
             },
-            Param {
-                name: "inbox",
-                at: ParamAt::Query,
-                required: false,
-                schema: shape::<String>,
-                doc: "`1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.",
-            },
         ],
         request: None,
         answer: Answer::Json(ty::<NoticeList>()),
