@@ -2046,10 +2046,11 @@ async fn boot_main() {
     }
     ev!("boot.signal");
     stop(gateway, bridge.as_mut()).await;
-    // its disk's final flush, once nothing of ours writes /data: before the
-    // exit, after which s6 kills whatever is left within a second
-    if let Some((flushed, ms)) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
-        ev!("boot.disk_flushed", { "flushed": flushed, "ms": ms });
+    // its disk's final flush, before the exit: whatever else runs (a
+    // browser in its own session, a terminal's job) ended first, so its
+    // daemon unmounts /data (FIN-1175)
+    if let Some(f) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
+        ev!("boot.disk_flushed", { "flushed": f.flushed, "unmounted": f.unmounted, "ms": f.ms, "termed": f.ended.termed, "killed": f.ended.killed, "left": f.ended.left });
     }
     std::process::exit(0);
 }

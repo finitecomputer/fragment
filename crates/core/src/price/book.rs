@@ -127,8 +127,10 @@ pub struct Priced {
 
 impl PriceBook {
     /// The default book (`DEFAULT_BOOK_VERSION`): the consts above, the
-    /// default fee and margin, and no operator keys (decision 37 names
-    /// services, not prices; the operator adds each key with its price).
+    /// default fee and margin, the keys the platform prices itself
+    /// (`platform_keys`: a computer's disk writes), and no operator keys
+    /// (decision 37 names services, not prices; the operator adds each key
+    /// with its price).
     pub fn defaults() -> PriceBook {
         PriceBook {
             version: DEFAULT_BOOK_VERSION,
@@ -142,7 +144,7 @@ impl PriceBook {
             dynamic_workers: DEFAULT_DYNAMIC_WORKERS,
             browser: DEFAULT_BROWSER,
             images: DEFAULT_IMAGES,
-            keys: Vec::new(),
+            keys: super::defaults::platform_keys(),
         }
     }
 
