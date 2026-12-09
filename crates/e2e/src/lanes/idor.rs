@@ -134,6 +134,7 @@ fn routes(m: &Made) -> Vec<Route> {
         r("POST", "schedules", Some(json!({ "cron": "0 * * * *", "channel": "inbox", "record": {} })), Editor),
         r("PUT", "schedules/1", Some(json!({ "paused": true })), Editor),
         r("DELETE", "schedules/1", None, Editor),
+        r("POST", "schedules/1/fire", Some(json!({ "force": true })), Editor),
         r("GET", "invites", None, Owner),
         r("GET", "door", None, Owner),
         none_yet("database", Owner),

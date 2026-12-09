@@ -116,7 +116,8 @@ channels: the `ops` and `posts` sections do).
 | `POST files`, `deploy`, `refresh` | editor | `publish.rs` `write_files_api`, `deploy_api`; `plane.rs` `refresh` |
 | `PUT blobs/{sha}` | editor; on a connector, also the agent it is an open door of, as itself (rule 5's exception) | `blobs.rs` `store_blob`; the router checks the declared length first (`lib.rs` `blob_length`) |
 | `POST card`, `PUT card`, `PUT face`, `PUT`/`DELETE icon`, `POST icon/make` | editor | `card.rs`; `members.rs` `face_put`; `icon.rs` |
-| `POST replay`, `pause`, `schedules`; `PUT`/`DELETE schedules/{id}` | editor | `jobs.rs`; `schedules.rs` |
+| `POST replay`, `pause`, `schedules`; `PUT`/`DELETE schedules/{id}` | editor; a schedule's `when` guard also needs its asker's read of the guard's query, on its own fragment or another, bound to that fragment's life | `jobs.rs`; `schedules.rs` (`add_schedule`, `TargetCheck`) |
+| `POST schedules/{id}/fire` | editor, and only the schedule's asker, in person or through their own agent; its `when` guard is asked again as that asker | `schedules.rs` `fire_schedule` |
 | `POST search/upsert`, `search/delete`; `GET search/sources` | editor | `searchable.rs` |
 | `POST ops/{op}` | the operation's declared role. A mutation or job decides as acting, so reading through one's agent's membership lends nothing; an operation declared `public` on a public fragment is anyone's to call, a mutation or a job included, rate limited per caller (`RateLimited`) | `ops.rs` `call_op` |
 | `POST reads/{op}` | as `ops/{op}`, for a query alone (any other kind 403) | `ops.rs` `api_op`, `call_op` (`reads`) |
