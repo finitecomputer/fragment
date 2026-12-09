@@ -743,6 +743,54 @@ the deployment does not put on disks.
   bridge as its PID 1). The runtime gives its container FUSE
   and a loop device: Cloudflare's does, and krun's on a self-hosted box;
   workerd's Docker does not.
+- **The cleaner** (FIN-783): what no head its start may open from needs
+  leaves the bucket, by FPAC's own rule (finitecomputer/fpac
+  docs/design.md, "The cleaner"), planned from the heads its DO stores,
+  never from a guest's word. It is a Worker of its own
+  (cell/src/cleaner.rs, `--no-default-features --features cleaner`;
+  Paul, 2026-12-01: like the
+  admin split), bound to the bucket alone, which a sleeping computer's
+  alarm asks for a pass at most once a day, after its daily count of what
+  it keeps has had its try, however that ended (each on a bound of its
+  own, so neither holds up the other, and nothing is deleted while the
+  count lists): on a disk, asleep (no life writes beside it), its head a
+  clean sleep's. A pass lists the
+  disk's prefix whole (`cleaner::LIST_PAGES`) or plans nothing; reads the
+  head's checkpoint and the two before it (FPAC's three) and the checkpoint
+  of the head it falls back to (`back`, which a life that checkpointed
+  often may have pushed out of those three), each checked against the sum
+  its head names or R2's own, and against its name; and keeps everything each names, the
+  segments a replay from any of them reads, every object of the older of
+  those two heads' lives and of every later life, and every object
+  younger than a day (`clean::CLEAN_AGE_MS_MIN`). The rest goes, at most a
+  thousand a pass (`clean::DELETES_MAX`); the next day's pass takes what is
+  left. The DO gives each pass a turn (its count lists nothing meanwhile),
+  and the pass deletes only well within it (`clean::may_delete`), however
+  long the cleaner runs on after the DO stops waiting. A wake meanwhile is
+  safe: nothing a head it may open needs is
+  planned, and the DO commits nothing from a pass. A deployment deletes
+  only when its config says `computers.disk_cleaner: "delete"`
+  (`FRAGMENT_DISK_CLEANER`); otherwise the cleaner plans alone and logs
+  what it would delete (Paul, 2026-12-01: plan-only until he flips it).
+- **Compaction** (FIN-783): a disk that rewrites its files keeps
+  segments mostly dead, which no delete pass can take while a kept
+  checkpoint names what lives in them. After a pass, in the same turn and
+  only where the cleaner deletes, the DO mints a life of the platform's
+  own (`Lifecycle::mint`: the next start's number, so any later wake's is
+  higher), marks it the one compacting, and makes it never charged for
+  its writes (`Written::platform`). The cleaner Worker runs FPAC's own
+  `clean::compact` as that life (`fragment_core::computer::compact`),
+  taken in rounds of reads from the bucket: it writes the live extents of
+  the segments under half live, the emptiest first, `compact::PASS_BYTES`
+  a pass, into new objects under its own epoch (put only where none is),
+  and a checkpoint naming them. Before its head is answered, every extent
+  it moved is read back from the bucket through the new head and checked
+  against the bytes the old head named; any other answer posts nothing.
+  The DO takes that head by the head's one rule (`take_head`,
+  `fpac::poster`): while no life runs and no start came since its epoch,
+  so a wake meanwhile wins and the compaction's head is refused. Taken,
+  its head's `back` is the one before, which a start falls back to; not
+  taken, what it put is named by no head and goes with a later pass.
 - **A wipe** deletes its disk's objects with its saves', and is done only
   with a list begun `WIPE_SETTLE_MS` (2 minutes) after its container was
   gone: a put its route took before then, landing after an earlier list,
@@ -1931,10 +1979,11 @@ gates it.
 
 ## Billing
 
-Awake time, operator keys' calls, model calls, and what it keeps in the
-platform's bucket (its saves and its disk, counted daily) are metered to
-the computer's owner (docs/ledger.md, "Who pays" and "A computer's
-storage").
+Awake time, operator keys' calls, model calls, what it keeps in the
+platform's bucket (its saves and its disk, counted daily), and what its
+disk writes there (its bytes and its puts, from the same count) are
+metered to the computer's owner (docs/ledger.md, "Who pays", "A
+computer's storage" and "A computer's disk writes").
 Awake time is time the computer was shown up: from its start's `Ready`
 (or, for a start put to sleep before it, that sleep), in the intervals
 the DO hears, each alarm's at least every five minutes and each step of

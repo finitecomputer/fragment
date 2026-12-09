@@ -1603,3 +1603,52 @@ fn a_disks_sleep_whose_final_flush_did_not_finish_ends_unsaved() {
     assert!(matches!(s.note, SaveNote::Says(_)), "it says so: {:?}", s.note);
     assert!(matches!(l.phase, Phase::Asleep { .. }));
 }
+
+/// Goal: a life of the platform's own (a disk's compaction) is minted only
+/// asleep, and takes the next start's number, so the wake after it starts
+/// a later life (whose head the compaction's can't beat). Method: minted
+/// awake, then asleep, then woken.
+#[test]
+fn a_compaction_is_minted_asleep_and_the_next_wake_starts_after_it() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    assert_eq!(l.mint(), None, "awake: a life runs");
+    let s = l.apply(Event::Alarm, T + 3_000 + IDLE_MS);
+    assert!(s.actions.contains(&Action::Sleep { generation: g }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, T + 9_000 + IDLE_MS);
+    assert_eq!(l.phase, Phase::ASLEEP);
+    let e = l.mint().expect("asleep, no start due");
+    assert_eq!((e, l.generation(), l.running()), (g + 1, g + 1, None));
+    let s = l.apply(Event::Wake { why: Wake::Tab }, T + 2 * IDLE_MS);
+    assert!(s.actions.contains(&Action::Start { generation: e + 1 }), "{s:?}");
+    assert_eq!(l.running(), Some(e + 1));
+}
+
+/// Goal (Codex on #1633's merge): a compaction takes a number while the
+/// computer sleeps, so a page that read it before asks a restart of the
+/// start that slept. That restart is still its owner's to make: it
+/// starts, as any restart asleep does. The same press asked again once
+/// that start is under way is made already, as before. Method: slept,
+/// two compactions minted, a restart of each number read, then of the
+/// slept start once its restart started.
+#[test]
+fn a_restart_read_before_a_compaction_still_starts() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    let s = l.apply(Event::Alarm, T + 3_000 + IDLE_MS);
+    assert!(s.actions.contains(&Action::Sleep { generation: g }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, T + 9_000 + IDLE_MS);
+    let e = l.mint().expect("asleep, no start due");
+    let e2 = l.mint().expect("asleep still");
+    for asked in [g, e, e2] {
+        assert!(l.restarts(asked), "a restart of {asked}, read before or between the compactions {e} and {e2}");
+    }
+    let at = T + 2 * IDLE_MS;
+    let s = l.apply(Event::Restart { generation: g }, at);
+    let s = owed(&mut l, &s, at);
+    assert!(s.actions.contains(&Action::Start { generation: e2 + 1 }), "{s:?}");
+    for asked in [g, e, e2] {
+        assert!(!l.restarts(asked), "the same press asked again once its start is under way: made already ({asked})");
+    }
+    assert!(l.restarts(e2 + 1));
+}
