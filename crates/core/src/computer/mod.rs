@@ -92,6 +92,7 @@ pub mod origin;
 pub mod reach;
 mod saves;
 mod stored;
+mod unheard;
 #[cfg(test)]
 mod testing;
 mod which;
@@ -109,5 +110,6 @@ pub use limits::{
 };
 pub use notices::{notices, support_url_ok, SUPPORT_URL_MAX_BYTES};
 pub use stored::{kept_monthly, Stored};
+pub use unheard::{Unheard, UNHEARD_MAX};
 pub use saves::{Plan, Running, Save, Saves, Snapshot, Starting, NotChosen, VaultAsked, WentBack, FORGETTING_MAX, SAVE_RECORDS_MAX};
 pub use which::default_computer_of;

@@ -716,6 +716,12 @@ pub struct ComputerCell {
     /// Its clock's offset from real time (`MetaKey::Clock`), as this
     /// isolate read it or the lever moved it (`clock`): none until read.
     clock_offset: std::cell::Cell<Option<i64>>,
+    /// The wake notices its guest had no socket of its running start open
+    /// to hear (`send_notice`), said as the next opens (`notices_socket`).
+    /// In memory only, as a start and its guest's reads are one
+    /// isolate's: one an isolate took with it costs its guest only the
+    /// wait for the read of every chat that opening makes.
+    unheard: RefCell<fragment_core::computer::Unheard>,
 }
 
 #[cfg(feature = "computer")]
@@ -757,6 +763,7 @@ impl DurableObject for ComputerCell {
             counting: Rc::new(std::cell::Cell::new(false)),
             stored_retry_ms: Rc::new(std::cell::Cell::new(0)),
             clock_offset: std::cell::Cell::new(None),
+            unheard: RefCell::default(),
         }
     }
 
@@ -5395,29 +5402,50 @@ impl ComputerCell {
         }
         let pair = WebSocketPair::new()?;
         // tagged with its container's start: an earlier start's is told nothing
-        let generation = format!("n{}", self.lifecycle()?.generation());
+        let life = self.lifecycle()?;
+        let generation = format!("n{}", life.generation());
         self.state.accept_websocket_with_tags(&pair.server, &["notices", &generation]);
         pair.server.send_with_str(VIEW_CHANGED)?;
+        // then the wakes it was not open to hear, for its agents still:
+        // the chat that woke it is read first, not at its turn in the
+        // read of every chat this opening makes. Only a running start's
+        // socket takes them, as `to_guest` tells only one.
+        let unheard = match life.running() {
+            Some(_) => self.unheard.borrow_mut().take(),
+            None => vec![],
+        };
+        if !unheard.is_empty() {
+            let runs = self.agents_run().unwrap_or_default();
+            for (_, frame) in unheard.iter().filter(|(agent, _)| runs.contains(agent)) {
+                let _ = pair.server.send_with_str(frame);
+            }
+        }
         Ok(Response::from_websocket(pair.client)?)
     }
 
     /// A wake's notice (its frame, as the fragment wrote it), sent to each
     /// notices socket of the running start, for an agent it runs: one moved
     /// off it keeps its wake subscriptions elsewhere, and its chats are no
-    /// longer its guest's to hear of. One not sent is passed over, never
-    /// the wake's failure: the guest reads every chat as it opens its
-    /// socket again.
+    /// longer its guest's to hear of. With none open (a wake of it asleep,
+    /// or its socket opening again), held for the next (`Unheard`). One
+    /// not sent is passed over, never the wake's failure: the guest reads
+    /// every chat as it opens its socket again.
     fn send_notice(&self, frame: &str) {
-        if self.state.get_websockets_with_tag("notices").is_empty() {
+        let Ok(v) = crate::json_text::<Value>(frame) else { return };
+        let (Some(agent), Some(fragment), Some(channel)) = (v["agent"].as_str(), v["fragment"].as_str(), v["channel"].as_str()) else { return };
+        if !self.agents_run().is_ok_and(|runs| runs.iter().any(|a| a == agent)) {
             return;
         }
-        let Some(agent) = crate::json_text::<Value>(frame).ok().and_then(|v| v["agent"].as_str().map(str::to_string)) else { return };
+        if !self.to_guest(frame) {
+            self.unheard.borrow_mut().hold(agent, fragment, channel, frame);
+        }
+    }
+
+    /// The identities (npubs, as a notice names them) of the agents it runs.
+    fn agents_run(&self) -> CellResult<Vec<String>> {
         // bounded: at most AGENTS_MAX rows
-        let Ok(rows) = self.rows("SELECT identity FROM agents", vec![]) else { return };
-        if !rows.iter().any(|r| r["identity"].as_str().is_some_and(|i| fragment_core::npub::display(i) == agent)) {
-            return;
-        }
-        self.to_guest(frame);
+        let rows = self.rows("SELECT identity FROM agents", vec![])?;
+        Ok(rows.iter().filter_map(|r| r["identity"].as_str().map(fragment_core::npub::display)).collect())
     }
 
     /// What its guest reads of it (`GET /api/computer`) changed: its guest
@@ -5426,20 +5454,25 @@ impl ComputerCell {
     /// One not sent is passed over: a guest that missed it opens its socket
     /// again, and reads its view then.
     fn view_changed(&self) {
-        self.to_guest(VIEW_CHANGED);
+        let _ = self.to_guest(VIEW_CHANGED);
     }
 
-    /// `frame` sent on each notices socket of the running start.
-    fn to_guest(&self, frame: &str) {
+    /// `frame` sent on each notices socket of the running start: whether
+    /// one was open to take it. None while none runs: asleep, a socket of
+    /// its ended start may not have closed yet, and takes what it never
+    /// hears (Codex on FIN-1203).
+    fn to_guest(&self, frame: &str) -> bool {
         let open = self.state.get_websockets_with_tag("notices");
         if open.is_empty() {
-            return;
+            return false;
         }
-        let Ok(life) = self.lifecycle() else { return };
-        let tag = format!("n{}", life.generation());
+        let Some(running) = self.lifecycle().ok().and_then(|life| life.running()) else { return false };
+        let tag = format!("n{running}");
+        let mut sent = false;
         for ws in open.iter().filter(|ws| self.state.get_tags(ws).contains(&tag)) {
-            let _ = ws.send_with_str(frame);
+            sent |= ws.send_with_str(frame).is_ok();
         }
+        sent
     }
 
     /// A request to one of its ports, from its owner (a session the router

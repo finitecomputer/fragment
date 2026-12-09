@@ -1308,10 +1308,14 @@ sleep answers within 14 minutes.
     holds it all the time it runs. Only the running start's socket is
     told, and one at a time: opening another closes those before it. One
     a browser opens (naming an `Origin`) is refused 403: a page in the
-    guest's browser is not the guest. A notice is not a delivery: one sent while
-    the socket is down, or lost with it, is never sent again, so a guest
-    reads every channel it follows once each time it opens the socket,
-    and pings it as it pings the keepalive. A platform before it answers
+    guest's browser is not the guest. One sent while no socket of the
+    running start is open (a wake of it asleep) is held, the newest
+    `UNHEARD_MAX` and one per chat, and said as the next opens, after its
+    `computer`, for an agent it still runs: the chat that woke it is read
+    first (`fragment_core::computer::Unheard`). A notice is not a delivery:
+    one held in an isolate that ended, or lost with a socket, is never
+    sent again, so a guest reads every channel it follows once each time
+    it opens the socket, and pings it as it pings the keepalive. A platform before it answers
     the route 401 (it names no agent).
     It also says `{"type":"computer"}` as it opens (a deploy cuts it, and
     its configuration may have changed), and when what the guest reads of

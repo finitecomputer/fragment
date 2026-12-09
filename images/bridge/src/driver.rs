@@ -1062,6 +1062,8 @@ async fn notices(api: Api, router: mpsc::Sender<Follow>, view: Arc<Notify>, ever
             }
         };
         crate::ev!("notices.open");
+        let opened = Instant::now();
+        let mut heard_one = false;
         swept = true;
         if router.send(Follow::Sweep).await.is_err() {
             return;
@@ -1105,6 +1107,12 @@ async fn notices(api: Api, router: mpsc::Sender<Follow>, view: Arc<Notify>, ever
                             continue;
                         }
                         let (Some("posted"), Some(identity), Some(fragment), Some(channel)) = (v["type"].as_str(), v["agent"].as_str(), v["fragment"].as_str(), v["channel"].as_str()) else { continue };
+                        // how soon its first notice came: at once, a wake's
+                        // the platform held while it was not open
+                        if !heard_one {
+                            heard_one = true;
+                            crate::ev!("notices.first", { "ms": opened.elapsed().as_millis() as u64 });
+                        }
                         let notice = Follow::Notice { identity: identity.to_string(), fragment: fragment.to_string(), channel: channel.to_string() };
                         if router.send(notice).await.is_err() {
                             return;

@@ -75,7 +75,10 @@ channel read from the engine's cursor. The notices socket
 (docs/computers.md) says which chat has news for which agent, and the
 bridge reads that chat; each time the socket opens (a start, or again
 after a deploy cut it), it reads every chat once, each agent's `tasks`
-first, then the latest, `SWEEP_READS_AT_ONCE` at a time. A `joined` on
+first, then the latest, `SWEEP_READS_AT_ONCE` at a time. A wake's notice
+comes as it opens (the platform held it), so the chat that woke the
+computer is read at once, not at its turn in that read; the log's
+`notices.first` says how soon a socket's first notice came. A `joined` on
 `tasks` names the chat to follow, and makes every view of that chat
 stale before its next record. An agent's fragments are listed at a start
 and every `DISCOVER_EVERY_MS`, one listing at a time: a chat never seen

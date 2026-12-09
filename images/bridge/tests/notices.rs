@@ -609,3 +609,50 @@ async fn a_refused_notices_socket_has_every_chat_read_every_30_s() {
     fake.with(|w| assert_eq!((w.notices_opens, w.live_opens), (0, 0), "no notices socket, nor `__live`"));
     bridge.stop().await;
 }
+
+/// Goal (FIN-1203): the message that wakes a busy computer is read first,
+/// not at its turn among every chat its agents follow: the platform holds
+/// a wake's notice its socket was not open to hear, and says it as the
+/// socket opens. Method: two agents in 40 chats each, every one
+/// subscribed by a first life; asleep, a message in one; a new life, the
+/// platform 200 ms away (a hop more than the woken chat's look and read
+/// for any other chat's listing). The woken chat is the first chat read
+/// (each agent's own `tasks` is read before any); a cell before it
+/// (`drop_unheard`) has it read after other chats, at its turn in the
+/// sweep, and answered all the same.
+#[tokio::test]
+async fn a_wakes_notice_has_its_chat_read_first() {
+    let agents = ["aspen", "juniper"];
+    let fake = Fake::start("127.0.0.1:0", &agents).await;
+    for a in agents {
+        for i in 0..40 {
+            fake.chat(&format!("{a}-chat-{i:02}"), &[a]);
+        }
+    }
+    let woken = fake.chat("m-woken", &["juniper"]);
+    let dir = support::dir("notices-wake-first");
+    let subscribed = |w: &World| w.fragments.values().filter(|f| !f.subscriptions.is_empty()).count();
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    fake.until(WAIT * 2, "every chat, and each tasks, subscribed", |w| subscribed(w) == 81 + 2).await;
+    bridge.stop().await;
+    fake.until(WAIT, "its notices socket closed", |w| w.notices_open == 0).await;
+    fake.with(|w| w.hop_ms = 200);
+    for (wake, drop_unheard) in [(1, false), (2, true)] {
+        fake.with(|w| w.drop_unheard = drop_unheard);
+        let said = fake.say(&woken, &person("paul"), json!({ "text": format!("wake {wake}") }));
+        let from = fake.with(|w| w.reads.len());
+        let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+        fake.until(WAIT * 4, "the woken chat's reply", |w| replies(w, &woken).len() == wake).await;
+        fake.with(|w| {
+            let chats: Vec<&str> = w.reads[from..].iter().filter(|(_, _, c)| c == "chat").map(|(_, f, _)| f.as_str()).collect();
+            let first = chats.iter().position(|f| *f == woken).expect("the woken chat read");
+            assert_eq!(replies(w, &woken)[wake - 1]["turn"], turn_of("juniper", &woken, seq(&said)));
+            match drop_unheard {
+                false => assert_eq!(first, 0, "held, its notice has it read first: {:?}", &chats[..4]),
+                true => assert!(first > 0, "dropped, it is read at its turn in the sweep: {:?}", &chats[..4]),
+            }
+        });
+        bridge.stop().await;
+        fake.until(WAIT, "its notices socket closed", |w| w.notices_open == 0).await;
+    }
+}
