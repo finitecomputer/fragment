@@ -5,15 +5,13 @@
 //!   `x-request-id` header across a lost response followed by a `--request-id` retry.
 #![cfg(unix)]
 
-use std::path::PathBuf;
 use std::process::Command;
 
 const HELPER: &str = "../../templates/skills/skills/research/deep-web-research-finite/firecrawl_tools.py";
 
 fn run_py_suite(script: &str) {
-    let helper = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(HELPER);
     let out = Command::new("python3")
-        .args(["-I", "-B", "-c", script, helper.to_str().unwrap()])
+        .args(["-I", "-B", "-c", script, HELPER])
         .env("FIRECRAWL_API_KEY", "fc-test-placeholder")
         .output()
         .expect("python3 must run");
