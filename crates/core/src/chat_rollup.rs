@@ -21,6 +21,7 @@ use fragment_proto::{FragmentKind, ListedFragment};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::embed;
 use crate::searchable;
 use crate::session::{self, FileLeft, Kind, Message, Session};
 use crate::session_search;
@@ -36,8 +37,9 @@ pub const CHUNKS_MAX: u64 = 50_000;
 /// Default inactivity window (in days) before a chat is considered quiet.
 pub const IDLE_DAYS_DEFAULT: u64 = 14;
 const MS_PER_DAY: i64 = 86_400_000;
-/// Conservative token window used when estimating chunks before indexing.
-const ESTIMATE_WINDOW_TOKENS: u32 = 512;
+/// Default token window used when a host omits `max_input_tokens` from
+/// `/search/status` (matches `embed::MAX_INPUT_TOKENS_DEFAULT`).
+const ESTIMATE_WINDOW_TOKENS: u32 = embed::MAX_INPUT_TOKENS_DEFAULT;
 
 /// One record from `GET /api/f/{chat}/channels/chat`.
 #[derive(Debug, Clone, Deserialize)]
@@ -425,13 +427,22 @@ pub fn merge_retained_prefix(existing: &Session, mut fresh: Session) -> Session 
 }
 
 /// Estimates how many `SearchIndex` chunks `session` will produce using the
-/// same `session_search` section builder and chunker the server runs.
+/// default deployment chunking window (512 tokens, no document prefix).
 pub fn estimate_session_chunks(session: &Session) -> u64 {
+    estimate_session_chunks_with(session, ESTIMATE_WINDOW_TOKENS, None)
+}
+
+/// Estimates how many `SearchIndex` chunks `session` will produce using the
+/// same `session_search` section builder and chunker the server runs for the
+/// deployment's configured `max_input_tokens` window and optional
+/// `document_prefix`.
+pub fn estimate_session_chunks_with(session: &Session, max_input_tokens: u32, document_prefix: Option<&str>) -> u64 {
     let Ok(key) = session::key(&session.origin, &session.id) else {
         return 1;
     };
+    let window = max_input_tokens.clamp(embed::MAX_INPUT_TOKENS_MIN, embed::MAX_INPUT_TOKENS_MAX);
     let indexed = session_search::upsert_of(&session::session_path(&key), "estimate", session);
-    let count = searchable::chunked(&indexed.upsert, ESTIMATE_WINDOW_TOKENS, None).len() as u64;
+    let count = searchable::chunked(&indexed.upsert, window, document_prefix).len() as u64;
     count.max(1)
 }
 

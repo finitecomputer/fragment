@@ -414,6 +414,11 @@ impl FragmentCell {
         };
         status["semantic"] = json!(semantic);
         status["forgetting"] = json!(self.search_pending()?.len());
+        let slot = &self.cfg.models.embeddings;
+        status["max_input_tokens"] = json!(slot.max_input_tokens);
+        if let Some(prefix) = &slot.document_prefix {
+            status["document_prefix"] = json!(prefix);
+        }
         json_response(&status)
     }
 

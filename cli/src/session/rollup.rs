@@ -86,6 +86,47 @@ pub struct RolledUp {
 struct IndexStatus {
     #[serde(default)]
     chunks: u64,
+    #[serde(default)]
+    max_input_tokens: Option<u32>,
+    #[serde(default)]
+    document_prefix: Option<String>,
+    #[serde(default)]
+    space: Option<IndexSpace>,
+}
+
+#[derive(Deserialize)]
+struct IndexSpace {
+    #[serde(default)]
+    document_prefix: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChunkingParams {
+    max_input_tokens: u32,
+    document_prefix: Option<String>,
+}
+
+impl Default for ChunkingParams {
+    fn default() -> Self {
+        Self {
+            max_input_tokens: fragment_core::embed::MAX_INPUT_TOKENS_DEFAULT,
+            document_prefix: None,
+        }
+    }
+}
+
+impl IndexStatus {
+    fn chunking(&self) -> ChunkingParams {
+        let max_input_tokens = self
+            .max_input_tokens
+            .filter(|&n| (fragment_core::embed::MAX_INPUT_TOKENS_MIN..=fragment_core::embed::MAX_INPUT_TOKENS_MAX).contains(&n))
+            .unwrap_or(fragment_core::embed::MAX_INPUT_TOKENS_DEFAULT);
+        let document_prefix = self
+            .document_prefix
+            .clone()
+            .or_else(|| self.space.as_ref().and_then(|s| s.document_prefix.clone()));
+        ChunkingParams { max_input_tokens, document_prefix }
+    }
 }
 
 #[derive(Deserialize)]
@@ -131,10 +172,11 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn shard_chunks(c: &Client, archive: &str) -> Result<u64> {
+fn shard_search_status(c: &Client, archive: &str) -> Result<(u64, ChunkingParams)> {
     let req = c.get(&format!("/api/f/{archive}/search/status"))?;
     let status: IndexStatus = c.call_as(req)?;
-    Ok(status.chunks)
+    let chunking = status.chunking();
+    Ok((status.chunks, chunking))
 }
 
 /// Checks authoritatively whether `archive` is an owned, strictly private
@@ -549,6 +591,8 @@ fn run_with_options(
             let mut inspected_storage: BTreeMap<String, (CodeStorage, Option<String>)> = BTreeMap::new();
             let mut needs_index_repair: BTreeSet<String> = BTreeSet::new();
             let mut indexed_source_chunks: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+            let mut shard_chunking: BTreeMap<String, ChunkingParams> = BTreeMap::new();
+            let mut deployment_chunking: Option<ChunkingParams> = None;
             let mut pending_update_growth: BTreeMap<(String, String), (u64, u64, usize)> = BTreeMap::new();
 
             for shard_name in owned_shard_names {
@@ -564,9 +608,9 @@ fn run_with_options(
                 let pre_search = if is_priv {
                     let sources = shard_indexed_sources(c, &shard_name)
                         .with_context(|| format!("reading search sources of archive {shard_name}"))?;
-                    let chunks = shard_chunks(c, &shard_name)
+                    let (chunks, chunking) = shard_search_status(c, &shard_name)
                         .with_context(|| format!("reading search index status of archive {shard_name}"))?;
-                    Some((sources, chunks))
+                    Some((sources, chunks, chunking))
                 } else {
                     None
                 };
@@ -579,16 +623,20 @@ fn run_with_options(
                         existing_by_key.insert(entry.key.clone(), (shard_name.clone(), entry.clone()));
                     }
                 }
-                let Some((indexed_sources, chunks)) = pre_search else {
+                let Some((indexed_sources, chunks, chunking)) = pre_search else {
                     if !reported_shared_shards.contains(&shard_name) {
                         wave_problems.push(format!("{shard_name}: skipped as roll-up destination (archive is shared)"));
                         wave_shared_reported.insert(shard_name.clone());
                     }
                     continue;
                 };
+                if deployment_chunking.is_none() {
+                    deployment_chunking = Some(chunking.clone());
+                }
                 // Account for committed-but-unindexed conversations (either newly
                 // committed or updated to a newer sha256 not yet reflected in
-                // `/search/sources`) so chunk capacity stays reserved until the
+                // `/search/sources`) using the index's configured chunking window
+                // and document prefix so chunk capacity stays reserved until the
                 // matching search revision lands.
                 let mut effective_source_chunks: BTreeMap<String, u64> = indexed_sources
                     .iter()
@@ -606,13 +654,18 @@ fn run_with_options(
                             let sess = read_stored_session(c, &shard_name, &inspected.storage, head, k).with_context(|| {
                                 format!("reading unindexed conversation {k} in archive {shard_name} to compute chunk budget")
                             })?;
-                            let committed_chunks = chat_rollup::estimate_session_chunks(&sess);
+                            let committed_chunks = chat_rollup::estimate_session_chunks_with(
+                                &sess,
+                                chunking.max_input_tokens,
+                                chunking.document_prefix.as_deref(),
+                            );
                             let growth = committed_chunks.saturating_sub(indexed_chunks);
                             unindexed_chunks = unindexed_chunks.saturating_add(growth);
                             effective_source_chunks.insert(source_path, indexed_chunks.saturating_add(growth));
                         }
                     }
                 }
+                shard_chunking.insert(shard_name.clone(), chunking);
                 // Account for pending placements targeting this shard across
                 // sessions, bytes, chunks, and extra files:
                 // - Unmaterialized new keys reserve a full session slot plus their
@@ -740,6 +793,10 @@ fn run_with_options(
             let mut wave_refused = Vec::new();
             let mut wave_more = false;
 
+            let default_chunking = deployment_chunking
+                .or_else(|| picked.first().and_then(|chat| shard_search_status(c, &chat.name).ok().map(|(_, ch)| ch)))
+                .unwrap_or_default();
+
             for (idx, chat) in picked.iter().enumerate() {
                 if !dry_run && wave_planned_keys >= placement_limits.batch_max {
                     wave_more = true;
@@ -824,7 +881,14 @@ fn run_with_options(
                     }
                 }
                 let sess_bytes = new_entry.bytes + new_entry.media;
-                let est_chunks = chat_rollup::estimate_session_chunks(&sess);
+                let chunking = existing_info
+                    .and_then(|(orig_shard, _)| shard_chunking.get(orig_shard))
+                    .unwrap_or(&default_chunking);
+                let est_chunks = chat_rollup::estimate_session_chunks_with(
+                    &sess,
+                    chunking.max_input_tokens,
+                    chunking.document_prefix.as_deref(),
+                );
                 let sess_media_files = 0usize;
                 let sess_files = 1u64 + sess_media_files as u64;
 
@@ -1282,7 +1346,7 @@ fn run_with_options(
                 synced_shards.insert(archive.clone());
                 merged_search = merge_search(merged_search, synced, &archive, &mut wave_problems);
 
-                let after_chunks = shard_chunks(c, &archive).unwrap_or_else(|_| {
+                let after_chunks = shard_search_status(c, &archive).map(|(n, _)| n).unwrap_or_else(|_| {
                     updated_shards.iter().find(|s| s.name == archive).map_or(0, |s| s.chunks)
                 });
                 if let Some(s) = updated_shards.iter_mut().find(|s| s.name == archive) {
@@ -1364,7 +1428,7 @@ fn run_with_options(
             }
             let synced = search::sync_private(c, &archive, &empty_spool);
             merged_search = merge_search(merged_search, synced, &archive, &mut total_problems);
-            if let Ok(after_chunks) = shard_chunks(c, &archive) {
+            if let Ok((after_chunks, _)) = shard_search_status(c, &archive) {
                 if let Some(s) = final_shards.iter_mut().find(|s| s.name == archive) {
                     s.chunks = after_chunks;
                 }
@@ -1459,6 +1523,8 @@ mod tests {
         fragments: Vec<Value>,
         chats: BTreeMap<String, Vec<Value>>,
         search_chunks: BTreeMap<String, u64>,
+        max_input_tokens: u32,
+        document_prefix: Option<String>,
         shared_shards: BTreeSet<String>,
         created_seq: usize,
         lease_seq: u64,
@@ -1516,6 +1582,8 @@ mod tests {
                 fragments: Vec::new(),
                 chats: BTreeMap::new(),
                 search_chunks: BTreeMap::new(),
+                max_input_tokens: fragment_core::embed::MAX_INPUT_TOKENS_DEFAULT,
+                document_prefix: None,
                 shared_shards: BTreeSet::new(),
                 created_seq: 0,
                 lease_seq: 0,
@@ -2248,7 +2316,19 @@ mod tests {
                 }
                 if req.method == "POST" && tail == "search/upsert" {
                     let only_you = req.query.get("onlyYou").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                    if only_you && state.lock().unwrap().shared_shards.contains(name) {
+                    let (is_shared, max_input_tokens, document_prefix, cur_total, prev_chunks) = {
+                        let s = state.lock().unwrap();
+                        let is_shared = s.shared_shards.contains(name);
+                        let live = s.cs.search_index(name, |ix| ix.sources.values().map(|h| h.sections.len() as u64).sum::<u64>()).unwrap_or(0);
+                        let override_chunks = s.search_chunks.get(name).copied().unwrap_or(0);
+                        let up_source = serde_json::from_slice::<fragment_proto::search::Upsert>(&req.body).ok();
+                        let prev = up_source
+                            .as_ref()
+                            .and_then(|u| s.cs.search_index(name, |ix| ix.sources.get(&u.source).map(|h| h.sections.len() as u64)).flatten())
+                            .unwrap_or(0);
+                        (is_shared, s.max_input_tokens, s.document_prefix.clone(), override_chunks.max(live), prev)
+                    };
+                    if only_you && is_shared {
                         return Response::json(
                             403,
                             &json!({
@@ -2258,6 +2338,19 @@ mod tests {
                             }),
                         );
                     }
+                    if let Ok(up) = serde_json::from_slice::<fragment_proto::search::Upsert>(&req.body) {
+                        let real_chunks = fragment_core::searchable::chunked(&up, max_input_tokens, document_prefix.as_deref()).len() as u64;
+                        let projected = cur_total.saturating_sub(prev_chunks).saturating_add(real_chunks);
+                        if projected > chat_rollup::CHUNKS_MAX {
+                            return Response::json(
+                                507,
+                                &json!({
+                                    "error": "storage_full",
+                                    "message": format!("this fragment's index holds {cur_total} chunks, at most {}: split its sources across fragments", chat_rollup::CHUNKS_MAX)
+                                }),
+                            );
+                        }
+                    }
                 }
                 if req.method == "GET" && tail == "storage-token" && req.query.get("access").map(String::as_str) != Some("read") {
                     state.lock().unwrap().write_tokens_minted += 1;
@@ -2266,7 +2359,14 @@ mod tests {
                     let s = state.lock().unwrap();
                     let live = s.cs.search_index(name, |ix| ix.sources.values().map(|h| h.sections.len() as u64).sum::<u64>()).unwrap_or(0);
                     let override_chunks = s.search_chunks.get(name).copied().unwrap_or(0);
-                    return Response::json(200, &json!({ "chunks": override_chunks.max(live) }));
+                    let mut body = json!({
+                        "chunks": override_chunks.max(live),
+                        "max_input_tokens": s.max_input_tokens,
+                    });
+                    if let Some(prefix) = &s.document_prefix {
+                        body["document_prefix"] = json!(prefix);
+                    }
+                    return Response::json(200, &body);
                 }
                 if req.method == "GET" && tail == "channels/chat" {
                     let s = state.lock().unwrap();
@@ -4347,5 +4447,158 @@ mod tests {
             .flatten();
         assert_eq!(got_rev_a.as_deref(), Some(want_rev_a.as_str()), "A's updated revision must be searchable on shard1");
         assert_eq!(got_rev_b.as_deref(), Some(want_rev_b.as_str()), "B's revision must be searchable on shard2");
+    }
+
+    /// Regression: roll-up must estimate chunk budgets using the deployment/index's
+    /// configured `max_input_tokens` window and `document_prefix` (not a hardcoded
+    /// 512-token window without prefix) for new conversations, in-place updates,
+    /// and committed-but-unindexed conversations.
+    #[test]
+    fn rollup_uses_index_chunking_params_for_near_full_shard_spill() {
+        let host = MockHost::start();
+        let prefix = "search_document: ";
+        {
+            let mut s = host.state.lock().unwrap();
+            s.max_input_tokens = 128;
+            s.document_prefix = Some(prefix.to_string());
+        }
+        let shard1 = "sessions--a1b2";
+        // Near-full shard with 10 chunks free and `--split-at 50000` (`CHUNKS_MAX`).
+        host.add_archive(shard1, "Session Archive", chat_rollup::CHUNKS_MAX - 10);
+
+        // ~1,200-char message: ~3 chunks under 512/no-prefix, >= 12 chunks under 128 + prefix.
+        let body_1200 = "abcd ".repeat(240);
+        let chat_new = "chat-small-win--c3d4";
+        let sample_sess = chat_rollup::chat_to_session(
+            chat_new,
+            Some("Small window chat"),
+            &[ChatRecord {
+                seq: 1,
+                at: 1_700_000_010_000,
+                principal: OWNER.into(),
+                author: Some("person".into()),
+                body: json!({ "text": body_1200 }),
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let default_est = chat_rollup::estimate_session_chunks(&sample_sess);
+        let configured_est = chat_rollup::estimate_session_chunks_with(&sample_sess, 128, Some(prefix));
+        assert!(default_est <= 10, "default 512-token estimate ({default_est}) would falsely fit 10 free chunks");
+        assert!(configured_est > 10, "128-token + prefix estimate ({configured_est}) must exceed 10 free chunks");
+
+        host.set_chat(chat_new, "Small window chat", 1_700_000_010_000, vec![chat_rec(1, 1_700_000_010_000, "person", &body_1200)]);
+
+        // 1. New conversation: must spill to a fresh second shard and index cleanly (zero 507 refusals).
+        let res = run(&host.client(), 0, vec![chat_new.into()], chat_rollup::CHUNKS_MAX, false).expect("rollup succeeds");
+        assert!(res.problems.is_empty(), "unexpected problems: {:?}", res.problems);
+        assert!(res.made, "new chat must spill to a fresh shard to remain searchable");
+        assert_ne!(res.archive, shard1);
+        assert_eq!(res.added, 1);
+        match &res.search {
+            search::Searched::Written { written, refused_count, .. } => {
+                assert_eq!(*written, 1);
+                assert_eq!(*refused_count, 0, "fresh shard search upsert must not fail with 507");
+            }
+            other => panic!("expected Searched::Written, got {other:?}"),
+        }
+        let key_new = session::key(chat_rollup::ORIGIN, chat_new).unwrap();
+        let path_new = session::session_path(&key_new);
+        assert!(host.cs.file_at(shard1, "main", &path_new).is_none(), "must not commit unindexable chat onto shard1");
+        assert!(host.cs.file_at(&res.archive, "main", &path_new).is_some(), "must commit chat onto fresh shard2");
+
+        // 2. Committed-but-unindexed conversation on shard3 under 128 + prefix:
+        //    commit a 1,200-char conversation directly into shard3 (leaving search unindexed),
+        //    set shard3's indexed chunks so `base + default_est + 2 <= CHUNKS_MAX` while
+        //    `base + configured_est + 2 > CHUNKS_MAX`, then roll up a small new chat.
+        //    Shard3's unindexed chunk budget MUST use 128 + prefix and spill the new chat.
+        let host2 = MockHost::start();
+        {
+            let mut s = host2.state.lock().unwrap();
+            s.max_input_tokens = 128;
+            s.document_prefix = Some(prefix.to_string());
+        }
+        let shard3 = "sessions--d5e6";
+        let unindexed_chat = "unindexed-small-win--f7g8";
+        let unindexed_sess = chat_rollup::chat_to_session(
+            unindexed_chat,
+            Some("Unindexed small window"),
+            &[ChatRecord {
+                seq: 1,
+                at: 1_700_000_010_000,
+                principal: OWNER.into(),
+                author: Some("person".into()),
+                body: json!({ "text": body_1200 }),
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let (unindexed_entry, unindexed_bytes) = unindexed_sess.filed().unwrap();
+        let unindexed_path = session::session_path(&unindexed_entry.key);
+        let idx_bytes = serde_json::to_vec(&Index {
+            format: session::FORMAT.into(),
+            kind: Kind::Chat,
+            sessions: vec![unindexed_entry.clone()],
+        })
+        .unwrap();
+        let base_chunks = chat_rollup::CHUNKS_MAX - configured_est;
+        assert!(base_chunks + default_est + 2 <= chat_rollup::CHUNKS_MAX, "default estimate would wrongly leave room");
+        assert!(base_chunks + configured_est + 2 > chat_rollup::CHUNKS_MAX, "configured estimate fills shard3");
+        host2.add_archive(shard3, "Session Archive", base_chunks);
+        host2.cs.external_commit(
+            shard3,
+            "main",
+            &[
+                (unindexed_path.as_str(), Some(&unindexed_bytes)),
+                (session::index_path(&Kind::Chat).as_str(), Some(&idx_bytes)),
+            ],
+            "commit unindexed conversation",
+        );
+
+        let small_chat = "small-after-unindexed--h9i0";
+        host2.set_chat(
+            small_chat,
+            "Small follow-up",
+            1_700_000_020_000,
+            vec![chat_rec(1, 1_700_000_020_000, "person", "short follow-up message")],
+        );
+        let res2 = run(&host2.client(), 0, vec![small_chat.into()], chat_rollup::CHUNKS_MAX, false).expect("rollup2 succeeds");
+        assert!(res2.problems.is_empty(), "unexpected problems: {:?}", res2.problems);
+        assert!(res2.made, "small chat must spill because unindexed conversation's 128-token chunks fill shard3");
+        assert_ne!(res2.archive, shard3);
+
+        // 3. In-place update on a near-full shard under 128 + prefix:
+        //    growing an existing 1-chunk chat to 1,200 chars must be blocked when
+        //    only 10 chunks are free (even though default 512/no-prefix would allow it).
+        let host3 = MockHost::start();
+        {
+            let mut s = host3.state.lock().unwrap();
+            s.max_input_tokens = 128;
+            s.document_prefix = Some(prefix.to_string());
+        }
+        let shard4 = "sessions--j1k2";
+        let grow_chat = "grow-small-win--m3n4";
+        host3.add_archive(shard4, "Session Archive", 0);
+        host3.set_chat(grow_chat, "Grow small window", 1_700_000_000_000, vec![chat_rec(1, 1_700_000_000_000, "person", "hi")]);
+        let init3 = run(&host3.client(), 0, vec![grow_chat.into()], chat_rollup::CHUNKS_MAX, false).expect("init3 succeeds");
+        assert_eq!(init3.archive, shard4);
+        // Leave 10 chunks free above the 1 indexed chunk.
+        host3.state.lock().unwrap().search_chunks.insert(shard4.into(), chat_rollup::CHUNKS_MAX - 10);
+        host3.set_chat(
+            grow_chat,
+            "Grow small window",
+            1_700_000_020_000,
+            vec![
+                chat_rec(1, 1_700_000_000_000, "person", "hi"),
+                chat_rec(2, 1_700_000_020_000, "person", &body_1200),
+            ],
+        );
+        let grow_res = run(&host3.client(), 0, vec![grow_chat.into()], chat_rollup::CHUNKS_MAX, false).expect("grow_res succeeds");
+        assert_eq!(grow_res.updated, 0, "update exceeding CHUNKS_MAX under 128-token + prefix must not commit");
+        assert!(
+            grow_res.problems.iter().any(|p| p.contains("exceed archive capacity limits")),
+            "expected capacity refusal problem, got: {:?}",
+            grow_res.problems
+        );
     }
 }

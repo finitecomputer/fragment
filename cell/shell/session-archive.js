@@ -57,7 +57,7 @@ export function createSessionArchive({
   selection: { getFrame }, navigation: { openChat, leaveSidebar }, continuing, store, changed,
 }) {
   const READ_EVERY_MS = 60_000;
-  const read = { names: [], at: 0, asked: 0, entries: [] };
+  const read = { names: [], at: 0, asked: 0, partial: false, byShard: new Map(), entries: [] };
   let open = null;
 
   const archivesOf = () => allFragments().filter((f) => f.kind === "sessions" && own(f)).map((f) => f.name).sort();
@@ -65,22 +65,36 @@ export function createSessionArchive({
   async function load(force = false) {
     const names = archivesOf();
     if (!names.length) {
+      read.asked++;
       read.names = [];
+      read.partial = false;
+      read.byShard.clear();
       read.entries = [];
       return changed();
     }
     const same = names.length === read.names.length && names.every((n, i) => n === read.names[i]);
-    if (!force && same && Date.now() - read.at < READ_EVERY_MS) return;
+    if (!force && same && !read.partial && Date.now() - read.at < READ_EVERY_MS) return;
     const mine = ++read.asked;
     read.at = Date.now();
-    // failed, what was read before stays: a failure is not "none"
+    // Track index results per shard so a temporarily unavailable shard keeps
+    // its last successful entries instead of hiding healthy shards.
     const fetched = await Promise.all(names.map(async (name) => {
       const index = await api("GET", `/api/f/${seg(name)}/file?path=${encodeURIComponent("index/chat.json")}`).catch((e) => (e.status === 404 ? { sessions: [] } : null));
       return index ? { name, sessions: Array.isArray(index.sessions) ? index.sessions : [] } : null;
     }));
-    if (mine !== read.asked || fetched.some((x) => x === null)) return;
+    if (mine !== read.asked) return;
+    const active = new Set(names);
+    for (const name of read.byShard.keys()) {
+      if (!active.has(name)) read.byShard.delete(name);
+    }
+    let anyFailed = false;
+    for (let i = 0; i < names.length; i++) {
+      if (fetched[i]) read.byShard.set(names[i], fetched[i].sessions);
+      else anyFailed = true;
+    }
+    read.partial = anyFailed;
     read.names = names;
-    read.entries = mergeArchiveEntries(fetched);
+    read.entries = mergeArchiveEntries([...read.byShard].map(([name, sessions]) => ({ name, sessions })));
     changed();
   }
   document.addEventListener("visibilitychange", () => {
