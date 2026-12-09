@@ -194,7 +194,8 @@ fn outside_releases(root: &Path, release: &Release) -> Result<()> {
 /// a link to the release's cell (celld runs a project's own files alone,
 /// and keeps its state beside its config, so the node is a project of the
 /// box's that links the release in); and its configs, each path under
-/// `cell/` (its entry, its admin Worker's, its assets), its build step
+/// `cell/` (its entry, its admin Worker's, its disks' cleaner Worker's,
+/// its assets), its build step
 /// dropped (the release is built), and the computers' images left to the
 /// stack (`Fleet::images`). The release itself is only read.
 pub fn write_project(release: &Release, node: &Path) -> Result<()> {
@@ -217,6 +218,9 @@ pub fn write_project(release: &Release, node: &Path) -> Result<()> {
     let mut admin = devstack::read_admin_config(&cell)?;
     let admin_main = admin["main"].as_str().context("the admin Worker's config names its entry")?.to_string();
     admin["main"] = json!(under(&admin_main)?);
+    let mut cleaner = devstack::read_cleaner_config(&cell)?;
+    let cleaner_main = cleaner["main"].as_str().context("the cleaner Worker's config names its entry")?.to_string();
+    cleaner["main"] = json!(under(&cleaner_main)?);
     // the link, replaced in one step (a new link renamed over it)
     let link = node.join(RELEASE_LINK);
     let tmp = node.join(format!(".{RELEASE_LINK}.new"));
@@ -225,6 +229,7 @@ pub fn write_project(release: &Release, node: &Path) -> Result<()> {
     fs::rename(&tmp, &link).with_context(|| format!("move {} to {}", tmp.display(), link.display()))?;
     fs::write(node.join("wrangler.jsonc"), serde_json::to_string_pretty(&config)?)?;
     fs::write(node.join(devstack::ADMIN_CONFIG), serde_json::to_string_pretty(&admin)?)?;
+    fs::write(node.join(devstack::CLEANER_CONFIG), serde_json::to_string_pretty(&cleaner)?)?;
     Ok(())
 }
 
@@ -891,13 +896,16 @@ mod tests {
         let cell = dir.join("cell");
         fs::create_dir_all(cell.join("build/assets")).unwrap();
         fs::create_dir_all(cell.join("build/admin")).unwrap();
+        fs::create_dir_all(cell.join("build/cleaner")).unwrap();
         let repo = devstack::cell_dir();
         let mut config = devstack::read_config(&repo).unwrap();
         config.as_object_mut().unwrap().remove("build");
         fs::write(cell.join("wrangler.jsonc"), config.to_string()).unwrap();
         fs::copy(repo.join(devstack::ADMIN_CONFIG), cell.join(devstack::ADMIN_CONFIG)).unwrap();
+        fs::copy(repo.join(devstack::CLEANER_CONFIG), cell.join(devstack::CLEANER_CONFIG)).unwrap();
         fs::write(cell.join("entry.mjs"), "").unwrap();
         fs::write(cell.join("build/admin/index.js"), "").unwrap();
+        fs::write(cell.join("build/cleaner/index.js"), "").unwrap();
         let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], cli: Some("0.15.26".into()), files: Default::default() };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
@@ -957,6 +965,8 @@ mod tests {
         // computers on the release's image alone
         let local: serde_json::Value = serde_json::from_str(&fs::read_to_string(devstack::local_config(&state.node())).unwrap()).unwrap();
         assert_eq!(local["main"], json!("cell/entry.mjs"));
+        let cleaner: serde_json::Value = serde_json::from_str(&fs::read_to_string(devstack::cleaner_local_config(&state.node())).unwrap()).unwrap();
+        assert_eq!(cleaner["main"], json!("cell/build/cleaner/index.js"), "the disks' cleaner Worker runs the release's build too");
         assert_eq!(fs::read_link(state.node().join(RELEASE_LINK)).unwrap(), release.cell(), "the node links the release's cell in");
         assert_eq!(local["containers"].as_array().unwrap().len(), 1, "the computers' class alone (no SimpleX doors)");
         let images = local["containers"][0]["images"].as_object().unwrap();
