@@ -5017,15 +5017,12 @@ impl ComputerCell {
     /// that fails is logged, never tried again: the hold still ends at its
     /// time, and its owner sees it.
     async fn remind(&self, agent: &str, key: String, text: String) {
-        let id = self.meta(MetaKey::Id).ok().flatten();
+        // a hold ended since is its event's line; one posted, its routine
         if !self.lifecycle().is_ok_and(|life| life.awake_reminds_of(agent, &key, self.now())) {
-            self.say(json!({ "computer": id, "awake": "unreminded", "held": false }), json!({ "agent": agent }));
             return;
         }
-        let r = crate::fragment::call(&self.env, agent, &crate::fragment::calls::Routine { key, text, chat: None }).await;
-        match r {
-            Ok(()) => self.say(json!({ "computer": id, "awake": "reminded" }), json!({ "agent": agent })),
-            Err(e) => self.say_failed(json!({ "computer": id, "awake": "unreminded", "error": e.code }), json!({ "agent": agent, "message": e.message })),
+        if let Err(e) = crate::fragment::call(&self.env, agent, &crate::fragment::calls::Routine { key, text, chat: None }).await {
+            self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "awake": "unreminded", "error": e.code }), json!({ "agent": agent, "message": e.message }));
         }
     }
 
