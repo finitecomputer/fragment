@@ -51,8 +51,7 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// #1793) and serde_json became 1.0.157 (#1783): each fit alone, together
 /// 1,977 bytes past 1.9 MB. 2.5 MB on 2026-12-09, to last: next to a
 /// computer's other startup costs (its image's pull, its container's boot)
-/// the module's size is negligible. That day an agent's awake hold and its
-/// reminder (FIN-1198) took it from 1,936,352 bytes by 18,067 and 5,113.
+/// the module's size is negligible.
 pub const COMPUTER_WASM_MAX_BYTES: u64 = 2_500_000;
 
 /// The variable that says what a release build does with a Wasm over its
