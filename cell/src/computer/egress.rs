@@ -250,7 +250,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
                     }
                     call(env, computer, &calls::Awake { agent, reason: ask.reason, for_ms: ask.for_ms }).await?
                 }
-                Method::Delete => call(env, computer, &calls::AwakeEnd { agent }).await?,
+                Method::Delete => call(env, computer, &fragment_proto::computer::AwakeStop { agent, since: None }).await?,
                 _ => return Err(CellError::invalid("POST keeps it awake, DELETE ends that")),
             };
             return json_response(&held);
