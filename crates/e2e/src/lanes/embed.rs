@@ -11,7 +11,9 @@
 //! too. The person signs in in the frame by their passkey, the sign-in
 //! they make anywhere, its session's cookie kept in the embedder's
 //! partition alone: the home's own page stays signed out, and signs in
-//! top-level with a cookie of its own, as before. The frame's cookie
+//! top-level with a cookie of its own, as before. An app opens in the
+//! shell's frame there, two frames deep, through the platform's mint, and
+//! sees the person: its frame cookie in that partition too. The frame's cookie
 //! rides on every request the embedder's own page makes to the home, so
 //! the home refuses each write from it by its Origin and Fetch Metadata
 //! (`shell_session`, `auth::same_origin`), never by SameSite. Signing out
@@ -37,6 +39,14 @@ use crate::{Need, Suite, DOOR_CLIENT};
 
 /// The shell's own question, in a frame: who is signed in here.
 const SIGNED_IN: &str = "fetch('/api/identities/me', { headers: { 'x-fragment-shell': '1' } }).then((r) => r.status)";
+
+/// An app's page that says whom its fragment sees (`me()`).
+const ME_PAGE: &str = r#"<p id="me">me?</p>
+<script type="module">
+import * as fragment from "./__fragment.js";
+const show = (text) => { document.getElementById("me").textContent = text; };
+fragment.me().then((m) => show("me:" + m.principal), (e) => show("refused " + e.status));
+</script>"#;
 
 pub(super) fn embed(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("embed", &[Need::Node, Need::Chrome]) {
@@ -207,6 +217,35 @@ if (!j.name) return `no app: ${r.status}`; const f = document.createElement('ifr
     let shared = until_in_frame(&mut b, &page, &base, sheet);
     let _ = b.eval_in_frame(&page, &base, "document.getElementById('e2e-share')?.remove()");
     s.ok("in the embedder's frame, the shell's share sheet for an app shows (the embedder above it is let frame it)", shared, &made);
+
+    // an app opens in the shell's frame as the shell opens any (the
+    // platform's mint, `/auth/frame`), two frames under the embedder's page
+    let opened = b.eval_in_frame(
+        &page,
+        &base,
+        &format!(
+            "(async () => {{ const h = {{ 'x-fragment-shell': '1', 'content-type': 'application/json' }}; \
+const id = (await (await fetch('/api/identities/me', {{ headers: h }})).json()).id; \
+const r = await fetch('/api/fragments', {{ method: 'POST', headers: h, body: JSON.stringify({{ label: 'embedded-app', template: 'blank' }}) }}); const j = await r.json(); \
+if (!j.name) return [`no app: ${{r.status}}`, id]; const n = encodeURIComponent(j.name); \
+const w = await fetch(`/api/f/${{n}}/files`, {{ method: 'POST', headers: h, body: JSON.stringify({{ message: 'its page', files: [{{ path: 'site/index.html', text: {me_page} }}] }}) }}); \
+if (!w.ok) return [`files: ${{w.status}}`, id]; const d = await fetch(`/api/f/${{n}}/deploy`, {{ method: 'POST', headers: h, body: '{{}}' }}); \
+if (!d.ok) return [`deploy: ${{d.status}}`, id]; \
+const f = document.createElement('iframe'); f.id = 'e2e-app'; f.src = `/auth/frame?name=${{n}}&return=/`; document.body.append(f); return [j.name, id]; }})()",
+            me_page = json!(ME_PAGE)
+        ),
+    )?;
+    let (app, id) = (opened[0].as_str().unwrap_or("").to_string(), opened[1].as_str().unwrap_or("").to_string());
+    let host = api.site_url(&app, "").split("//").nth(1).unwrap_or("").trim_end_matches('/').to_string();
+    let sees = !id.is_empty() && until_in_frame(&mut b, &page, &host, &format!("document.getElementById('me')?.textContent === {}", json!(format!("me:{id}"))));
+    let theirs: Vec<Value> = b.cookies()?.into_iter().filter(|c| c["domain"].as_str().is_some_and(|d| !app.is_empty() && d.trim_start_matches('.').starts_with(&app))).collect();
+    let kept = !theirs.is_empty() && theirs.iter().all(|c| c["partitionKey"]["topLevelSite"] == "http://embedder.localhost");
+    let _ = b.eval_in_frame(&page, &base, "document.getElementById('e2e-app')?.remove()");
+    s.ok(
+        "in the embedder's frame, an app opens in the shell's frame through the platform's mint and sees the person; its frame cookie lives in the embedder's partition too",
+        sees && kept,
+        json!({ "app": opened, "sees the person": sees, "cookies": shown(&theirs) }),
+    );
 
     // connecting an account needs the home's own tab: the frame says so,
     // and opens no window that could not finish it
