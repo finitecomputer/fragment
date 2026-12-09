@@ -1505,7 +1505,8 @@ impl ComputerCell {
     /// What its owner is told now, in words (FIN-458, `GET /api/notices`).
     fn said(&self) -> CellResult<Vec<fragment_proto::notice::Notice>> {
         let (id, life) = (self.must(MetaKey::Id)?, self.lifecycle()?);
-        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), now_ms: self.now() };
+        let changelog = self.cfg.changelog_url();
+        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), changelog: changelog.as_deref(), now_ms: self.now() };
         Ok(said::said(&self.told(&life, &self.saves()?, &self.images()?)?, &facts))
     }
 
@@ -4690,7 +4691,7 @@ impl ComputerCell {
                     Err(e) if e.code == ErrorCode::NotFound => vec![],
                     Err(e) => return Err(e),
                 };
-                return json_response(&fragment_proto::notice::NoticeList { notices });
+                return json_response(&fragment_proto::notice::NoticeList { notices, changelog: None });
             }
             // listed: theirs, or none yet
             (Method::Get, ["api", "computers"]) => {
