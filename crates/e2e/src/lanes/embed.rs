@@ -83,7 +83,9 @@ pub(super) fn embed(s: &mut Suite, api: &Api) -> Result<()> {
 fn embedder_page(shell: &str) -> String {
     format!(
         "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>An embedder</title>\
-<style>html,body{{margin:0;height:100%}}iframe{{display:block;width:100%;height:100%;border:0}}</style>\
+<style>html,body{{margin:0;height:100%}}body{{display:flex;flex-direction:column;font:13px system-ui,sans-serif}}\
+header{{padding:8px 12px;background:#1f2937;color:#f9fafb}}iframe{{display:block;flex:1;width:100%;border:0}}</style>\
+<header>embedder.localhost: another site's page, the home in its frame</header>\
 <iframe id=\"home\" src=\"{shell}\" allow=\"publickey-credentials-get *\"></iframe>"
     )
 }
@@ -259,6 +261,14 @@ const said = go.closest('[data-provider]').querySelector('.provider-said'); cons
         offered && said == json!([true, format!("{base}/settings")]),
         json!({ "offered": offered, "said": said }),
     );
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(&page, width, height, mobile)?;
+        std::thread::sleep(Duration::from_millis(800));
+        let _ = b.eval_in_frame(&page, &base, "[...document.querySelectorAll('#settings-connections .provider-said')].find((e) => e.textContent.trim())?.scrollIntoView({ block: 'center' })");
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&page, &shots.join(format!("connect-{width}.png")));
+    }
+    b.viewport(&page, 1280, 800, false)?;
 
     // the embedder's own page writes nothing as the person: its requests
     // carry the frame's cookie, and the home refuses them by their origin
