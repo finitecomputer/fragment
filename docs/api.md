@@ -2786,6 +2786,7 @@ share of the disk").
 | `POST /api/computers/{id}/restart` | its owner | `{generation?}` → the view once the restart is under way, its start owed to its alarm: `phase` `starting` (`generation` the start it restarted until that start is made). Running, it answers after its save (done or failed) and its stop; asleep or `wont_wake`, at once; going to sleep, at once with `sleeping` (that sleep is the restart's, its start owed at its end). The start is fresh from the image and its newest good save; follow the view (`GET`) to `awake` with a newer `generation`, or `wont_wake`. `generation` names the start the owner saw: one already restarted is not restarted again (the view as it is). At zero credit 402, a guest 403 |
 | `POST /api/computers/{id}/notices/seen` | its owner | `{life}` → the view, that `went_back` notice told no more; a `life` past the newest, or 0, 400 |
 | `POST /api/computers/{id}/notices/later` | its owner | `{version}` → the view, that update put off; not its next start's, or not 12 hex, 400 |
+| `POST /api/computers/{id}/awake/stop` | its owner | `AwakeStop {agent, since}` → the view, that agent's awake hold asked at `since` ended (an `awake` notice's Stop): it sleeps as it would have with none. None held, or one asked since (an older notice's Stop), the view as it is |
 | `PUT /api/computers/{id}/diagnose` | its owner | `{on}` → the view: `on`, its owner lets Finite diagnose it for a day from now (`diagnoseUntil`, `fragment_core::computer::DIAGNOSE_MS`), when its log lines may say what its agents did (each model call's agent, path, status and timing; a path or host reached, a credential's name, a file left out of a save, an error's words), never what was said (`fragment_core::diagnose`; its health, named by its id, is logged always); off, no call begun after says it (one under way does, as its answer begins). Its running start's intercepts are armed again with it; one that does not take it keeps the flag as it was, and the answer is an error |
 | `PUT /api/computers/{id}/image` | its owner | `{image}` → the view: its next start's image; one the deployment lacks 400 |
 | `PUT /api/computers/{id}/agents/{fragment}` | the owner of both | → the view: the agent fragment runs on it, its own key the agent's identity, an editor of its own fragment. Again, nothing changes |
@@ -2816,6 +2817,17 @@ plainly: docs/computers.md, "Calls an operator key never goes on"), 403
 `not_connected`, or the ledger's 402 or 403. No shared key pauses: past
 $5 of its agents' calls on them in an hour, then each doubling, its owner's
 ledger tells them so (`spending`, docs/ledger.md, "Usage").
+
+### An agent's awake hold (FIN-1198)
+
+An agent keeps its computer awake for a job its turn leaves running
+(docs/computers.md, "Awake holds"), from its computer's guest, as the
+agent its `x-fragment-agent` names (`fragment awake`):
+
+| method & path | body → answer |
+| --- | --- |
+| `POST /api/computer/awake` | `AwakeAsk {reason, forMs}` → `AwakeHeld {since, until}`: its hold, its end moved later if it held one, or `{alwaysOn: true}` (none kept). 400 a reason that is empty, over 120 characters or more than one line, or `forMs` outside 1 minute to 8 hours; 404 an agent not on this computer; 409 not awake, not asked from a turn (no keepalive open), or 16 holds kept |
+| `DELETE /api/computer/awake` | → `AwakeHeld {}`: its hold ended, held or not; 404 an agent not on this computer |
 
 ### An agent's routines (decision 38)
 

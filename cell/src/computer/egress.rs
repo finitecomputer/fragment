@@ -237,6 +237,24 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             headers.set("x-fragment-relay-ms", &fragment_core::relay::MS_MAX.to_string())?;
             return Ok(Response::empty()?.with_headers(headers));
         }
+        // one of its agents keeps it awake for a job its turns leave running,
+        // or ends that (FIN-1198; docs/computers.md, "Awake holds"): asked
+        // from a turn, as the agent its header names, its computer's own
+        "/api/computer/awake" => {
+            let agent = req.headers().get(AGENT_HEADER)?.filter(|a| fragment_proto::valid_fragment_name(a)).ok_or_else(|| CellError::invalid("name the agent that asks (x-fragment-agent)"))?;
+            let held = match req.method() {
+                Method::Post => {
+                    let ask: fragment_proto::computer::AwakeAsk = serde_json::from_slice(&crate::read_body(&mut req, 1_024).await?).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+                    if let Some(why) = fragment_core::computer::awake_ask_refused(&ask.reason, ask.for_ms) {
+                        return Err(CellError::invalid(why));
+                    }
+                    call(env, computer, &calls::Awake { agent, reason: ask.reason, for_ms: ask.for_ms }).await?
+                }
+                Method::Delete => call(env, computer, &fragment_proto::computer::AwakeStop { agent, since: None }).await?,
+                _ => return Err(CellError::invalid("POST keeps it awake, DELETE ends that")),
+            };
+            return json_response(&held);
+        }
         // the keepalive, and the notices socket (told which chat has news,
         // keeping nothing awake): each the computer object's own WebSocket
         "/api/computer/keepalive" | "/api/computer/notices" => {

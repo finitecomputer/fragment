@@ -150,7 +150,12 @@ awake (a turn, a port tab open on it), and a sleep or a restart ends
 every process an agent started: a server, a background command, a
 download. Nothing starts those again. One still working (a build, a
 download) keeps the computer awake up to 2 hours after the agent's last
-turn; an idle server does not. What must outlive that is a routine, or
+turn; an idle server does not. A longer job asks, from the turn that
+starts it: `fragment awake "<why, for its owner>" --for 6h` keeps the
+computer awake to then (8 hours at most an ask; asking again moves the
+end later), its owner told why with a Stop; `fragment awake --end` once
+the job is done. It holds only that start: a restart or a crash ends the
+job and the hold. What must outlive that is a routine, or
 an app (its crons and triggers run on the platform). The agent is an editor of its own fragment, so it adds
 one as any editor does; on a computer `fragment schedule` acts on the
 agent's own fragment unless another is named, and `--routine` builds the
@@ -1409,6 +1414,7 @@ fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat
 fragment schedule edit [<name>] <id> [--cron C] [--channel CH] [--record JSON] [--routine TEXT] [--chat C | --new-chat TITLE | --home]
 fragment schedule list [<name>]          fragment schedule pause|resume|rm [<name>] <id>
 fragment schedule fire [<name>] <id> [--force]   # trigger a schedule immediately between ticks
+fragment awake "<reason>" --for <90m|2h|1h30m> | --end   # an agent, from a turn: its computer awake for a job (8h at most), or let sleep
 fragment operator key <file>
 fragment operator wipe <email|npub> [--dry-run | --yes] [--key-file F]
 fragment operator people [--q Q] [--after A] [--key-file F]

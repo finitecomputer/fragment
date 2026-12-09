@@ -668,7 +668,7 @@ pub(super) fn lever_with(api: &Api, id: &str, mut body: Value) -> Result<crate::
 /// alarm fires for it at once. A check whose subject is a deadline drives
 /// it so, never waiting it out (the engineering style's clock gate). Its
 /// clock after the move: `{now, offset, alarm}`.
-fn clock_on(api: &Api, id: &str, ms: i64) -> Result<Value> {
+pub(super) fn clock_on(api: &Api, id: &str, ms: i64) -> Result<Value> {
     anyhow::ensure!(ms > 0, "a clock moves on, not {ms} ms");
     let r = lever_with(api, id, json!({ "op": "clock", "ms": ms }))?;
     anyhow::ensure!(r.status == 200 && r.body["offset"].as_i64().is_some_and(|o| o >= ms), "computer {id}'s clock moved on {ms} ms: {r}");
@@ -702,7 +702,7 @@ const STOP_ENDS_WITHIN: i64 = 30_000;
 
 /// A save, once asked for, is taken within this: its hold, its backups, its
 /// let-go (each bounded by the cell well within it).
-const SAVE_TAKEN: Duration = Duration::from_secs(30);
+pub(super) const SAVE_TAKEN: Duration = Duration::from_secs(30);
 
 /// A stop's steps behind a container a snapshot holds (its exit's wait and
 /// its destroy's, cell/src/computer.rs `EXIT_WAIT_MS`, `DESTROY_MS`), on
@@ -3271,7 +3271,7 @@ pub(super) fn now_ms() -> i64 {
 
 /// What the `saves` lever says of computer `id` (its phase, its failures,
 /// whether a container runs), or null.
-fn saves_of(api: &Api, id: &str) -> Value {
+pub(super) fn saves_of(api: &Api, id: &str) -> Value {
     lever(api, id, "saves").map(|r| r.body).unwrap_or(Value::Null)
 }
 

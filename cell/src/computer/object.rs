@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use fragment_core::catalog::{self, AccountHost, Kind, Takes};
 use fragment_core::computer::{
-    alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALARM_WALL_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, MARKED_MS, SAVE_DEADLINE_MS,
+    alive, awake_ask_refused, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALARM_WALL_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, MARKED_MS, SAVE_DEADLINE_MS,
     SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_CLEAN_MS, STORED_COMPACT_MS, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
 };
 use fragment_core::computer::fpac;
@@ -24,7 +24,7 @@ use fragment_core::connection_accounts::{Held, Unchosen};
 use fragment_core::glance::unpathed;
 use fragment_core::grants::{self, Grants};
 use fragment_core::permit::{self, Lent};
-use fragment_proto::computer::{valid_port_path, AgentAccount, AgentConnections, AgentCredential, ComputerAgent, ComputerNotice, ComputerPhase, ComputerView, NoticeSeen, PortTicket, PortTicketAsk, ProviderState, RestartAsk, RestoreSource, UpdateLater, PORT_PATH_MAX_BYTES};
+use fragment_proto::computer::{valid_port_path, AgentAccount, AwakeHeld, AwakeStop, AgentConnections, AgentCredential, ComputerAgent, ComputerNotice, ComputerPhase, ComputerView, NoticeSeen, PortTicket, PortTicketAsk, ProviderState, RestartAsk, RestoreSource, UpdateLater, PORT_PATH_MAX_BYTES};
 use fragment_proto::{ErrorCode, Lend};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -4446,6 +4446,17 @@ impl ComputerCell {
                 self.drive(Event::Worked).await?;
                 reply::<calls::Worked>(Ok(calls::Done {}))
             }
+            // one of its agents' awake holds, asked or ended (FIN-1198)
+            calls::Awake::PATH => {
+                let b: calls::Awake = decode(&body)?;
+                reply::<calls::Awake>(self.awake(b).await)
+            }
+            <AwakeStop as Call>::PATH => {
+                let b: AwakeStop = decode(&body)?;
+                self.runs(&b.agent)?;
+                self.awake_ended(&b.agent, b.since).await?;
+                reply::<AwakeStop>(Ok(AwakeHeld { since: None, until: None, always_on: self.lifecycle()?.always_on() }))
+            }
             // its owner's seat, as the registry pushes it (registry/orgs.rs)
             calls::AlwaysOn::PATH => {
                 let b: calls::AlwaysOn = decode(&body)?;
@@ -4793,6 +4804,13 @@ impl ComputerCell {
                 self.tell_owner().await;
                 json_response(&self.view().await?)
             }
+            (Method::Post, ["awake", "stop"]) => {
+                // its owner's Stop of an agent's awake hold (FIN-1198): it
+                // sleeps as it would have with none, held or not
+                let b: AwakeStop = body_json(&mut req).await?;
+                self.awake_ended(&b.agent, b.since).await?;
+                json_response(&self.view().await?)
+            }
             (Method::Post, ["notices", "later"]) => {
                 let b: UpdateLater = body_json(&mut req).await?;
                 if !valid_version(&b.version) {
@@ -5023,9 +5041,10 @@ impl ComputerCell {
         };
         assert!(gone.len() <= 1, "a computer runs a fragment once");
         if !gone.is_empty() {
-            // a row still owed has no one to take it now
+            // a row still owed has no one to take it now, nor a hold its job
             self.forget_owed(fragment)?;
             self.view_changed();
+            self.awake_ended(fragment, None).await?;
         }
         let view = self.view().await?;
         if !gone.is_empty() {
@@ -5034,6 +5053,36 @@ impl ComputerCell {
             self.tell_owner().await;
         }
         Ok(view)
+    }
+
+    /// One of its agents' ask to keep it awake (FIN-1198), checked before
+    /// (`awake_ask_refused`): its hold, or a 409 why it keeps none (not
+    /// awake, not asked from a turn, `AWAKE_HOLDS_MAX` kept). One always on
+    /// keeps none, and says so.
+    async fn awake(&self, b: calls::Awake) -> CellResult<AwakeHeld> {
+        self.must(MetaKey::Id)?;
+        self.runs(&b.agent)?;
+        if let Some(why) = awake_ask_refused(&b.reason, b.for_ms) {
+            return Err(CellError::invalid(why));
+        }
+        let agent = b.agent.clone();
+        // its line is the event's (`drive`, one line per event)
+        if let Some(why) = self.drive(Event::AwakeAsked { agent: b.agent, reason: b.reason, for_ms: b.for_ms }).await? {
+            return Err(CellError::new(ErrorCode::Conflict, why));
+        }
+        let life = self.lifecycle()?;
+        let hold = life.awake_holds().find(|h| h.agent == agent);
+        Ok(AwakeHeld { since: hold.map(|h| h.since_ms), until: hold.map(|h| h.until_ms), always_on: life.always_on() })
+    }
+
+    /// An agent's awake hold ended (its own end, its owner's Stop of the
+    /// hold asked at `since`, its agent gone from here): it sleeps as it
+    /// would have with none. Nothing when it holds none (or none asked then).
+    async fn awake_ended(&self, agent: &str, since: Option<i64>) -> CellResult<()> {
+        if self.lifecycle()?.awake_holds().any(|h| h.agent == agent && since.is_none_or(|s| s == h.since_ms)) {
+            self.drive(Event::AwakeEnded { agent: agent.to_string(), since }).await?;
+        }
+        Ok(())
     }
 
     /// The agent of an agent fragment that runs here, or refuses.
