@@ -140,9 +140,9 @@ pub(super) fn passkeys(s: &mut Suite, api: &Api) -> Result<()> {
         return Ok(());
     }
     let inviter = Keys::generate();
-    let state = s.scratch.join("passkeys-door");
-    let _ = std::fs::remove_dir_all(&state);
-    std::fs::create_dir_all(&state)?;
+    let state = s.dir("passkeys-door");
+    // the door keeps its state to itself, whatever the umask made
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let port = crate::devstack::free_port()?;
     let callback = format!("{}/auth/callback", api.base);
     let door = door_on(port, &state, &inviter, &callback)?;
