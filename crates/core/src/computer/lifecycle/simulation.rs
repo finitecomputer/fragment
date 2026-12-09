@@ -42,7 +42,7 @@ fn simulated_interleavings_keep_the_invariants() {
     }
     // the sim's bound is shorter than the default, so it is reached
     let rules = Rules { unsaved_max_ms: 10 * 60_000 };
-    let mut reached = [0u32; 24];
+    let mut reached = [0u32; 25];
     // the images deploys pin, one after another and back
     let deployed = [IMAGE, "registry/stub@sha256:2", "registry/stub@sha256:3"];
     for seed0 in 1..=8u64 {
@@ -64,6 +64,8 @@ fn simulated_interleavings_keep_the_invariants() {
         let mut pending: Vec<Event> = vec![];
         // each save asked for, by its number: its start, when, and held
         let mut taken = std::collections::BTreeMap::new();
+        // each awake hold's reminder, by its key: once
+        let mut reminded = std::collections::BTreeSet::new();
         let mut newest_save_ms = i64::MIN;
         let mut last_work_ms = i64::MIN;
         // whether that work was an awake hold's job, no turn's
@@ -306,6 +308,14 @@ fn simulated_interleavings_keep_the_invariants() {
                         }
                         metered.push((*from_ms, *to_ms));
                     }
+                    Action::Remind { agent, key, .. } => {
+                        // a hold of its start's, awake, within its reminder's
+                        // time of its end, reminded once
+                        let h = l.awake_holds().find(|h| h.agent == *agent).expect("a reminder is of a hold that holds");
+                        assert!(h.reminded && now >= h.until_ms - AWAKE_REMIND_MS && now < h.until_ms, "a reminder comes within AWAKE_REMIND_MS of its end (seed {seed0}, step {step}): {h:?}");
+                        assert!(reminded.insert(key.clone()), "a hold's end is reminded of once (seed {seed0}, step {step}): {key}");
+                        reached[24] += 1;
+                    }
                     Action::Sleep { generation: g } | Action::Hold { generation: g } => {
                         assert_eq!(*g, l.generation(), "only the current start holds");
                         // most guests answer the hold
@@ -472,5 +482,5 @@ fn simulated_interleavings_keep_the_invariants() {
         assert!(!came_up.is_empty() && !ended.is_empty() && saves.rollbacks() > 0, "the simulation reached lives, their ends, and rollbacks (seed {seed0})");
     }
     // every kind of save the lifecycle has was reached, across the seeds
-    assert!(reached.iter().all(|n| *n > 0), "saves kept, saves failed, sleeps unsaved, sleeps cancelled, unsaved work due, failed sleeps kept awake, restarts, unsaved told, went back told, free windows, updates told, rollbacks that lost nothing told nothing, lost keepalives closed, silences passed over, idle exits slept, tab work due, slept under an open tab, tab use saves due, tab uses heard as it slept, starts held up, sleeps a wake cancelled at the hold and at the save, awake holds told, a hold's job saved after it: {reached:?}");
+    assert!(reached.iter().all(|n| *n > 0), "saves kept, saves failed, sleeps unsaved, sleeps cancelled, unsaved work due, failed sleeps kept awake, restarts, unsaved told, went back told, free windows, updates told, rollbacks that lost nothing told nothing, lost keepalives closed, silences passed over, idle exits slept, tab work due, slept under an open tab, tab use saves due, tab uses heard as it slept, starts held up, sleeps a wake cancelled at the hold and at the save, awake holds told, a hold's job saved after it, holds reminded: {reached:?}");
 }

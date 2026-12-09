@@ -153,8 +153,8 @@ download) keeps the computer awake up to 2 hours after the agent's last
 turn; an idle server does not. A longer job asks, from the turn that
 starts it: `fragment awake "<why, for its owner>" --for 6h` keeps the
 computer awake to then (8 hours at most an ask; asking again moves the
-end later), its owner told why with a Stop; `fragment awake --end` once
-the job is done. It holds only that start: a restart or a crash ends the
+end later), its owner told why with a Stop, the agent reminded 30
+minutes before its end (a hold longer than that); `fragment awake --end` once the job is done. It holds only that start: a restart or a crash ends the
 job and the hold. What must outlive that is a routine, or
 an app (its crons and triggers run on the platform). The agent is an editor of its own fragment, so it adds
 one as any editor does; on a computer `fragment schedule` acts on the

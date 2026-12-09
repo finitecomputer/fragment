@@ -1661,7 +1661,7 @@ impl ComputerCell {
             // one line per event (lesson 14): what happened, and what it led to
             // (its reasons as the glance shows them, and a save's note only
             // said to be; whole only while it is diagnosed: FIN-1108)
-            let mut line = json!({ "computer": self.meta(MetaKey::Id)?, "event": unpathed(logged.clone()), "phase": unpathed(json!(life.phase)), "actions": step.actions });
+            let mut line = json!({ "computer": self.meta(MetaKey::Id)?, "event": unpathed(logged.clone()), "phase": unpathed(json!(life.phase)), "actions": step.actions.iter().map(|a| unpathed(json!(a))).collect::<Vec<_>>() });
             let mut whole = json!({ "event": logged, "phase": life.phase });
             if let Some(ended) = step.ended {
                 line["ended"] = json!(ended);
@@ -1891,6 +1891,7 @@ impl ComputerCell {
                         reported.extend(self.stop(generation, saved, until_ms).await);
                     }
                 }
+                Action::Remind { agent, key, text } => self.remind(&agent, key, text).await,
                 Action::Meter { from_ms, to_ms } => {
                     // kept until the owner's ledger has it: a flush that fails
                     // is tried again at the next interval, or the next wake
@@ -5073,6 +5074,23 @@ impl ComputerCell {
         let life = self.lifecycle()?;
         let hold = life.awake_holds().find(|h| h.agent == agent);
         Ok(AwakeHeld { since: hold.map(|h| h.since_ms), until: hold.map(|h| h.until_ms), always_on: life.always_on() })
+    }
+
+    /// Its agent reminded of its awake hold's end (FIN-1198): a routine on
+    /// its own `tasks`, as its owner's ask, in their home, posted once by
+    /// its key, while that hold (its key's start and end) is held still: an
+    /// owner's Stop, its agent's end or a later end asked, heard while an
+    /// action before this one was under way, leaves none to remind of. One
+    /// that fails is logged, never tried again: the hold still ends at its
+    /// time, and its owner sees it.
+    async fn remind(&self, agent: &str, key: String, text: String) {
+        // a hold ended since is its event's line; one posted, its routine
+        if !self.lifecycle().is_ok_and(|life| life.awake_reminds_of(agent, &key, self.now())) {
+            return;
+        }
+        if let Err(e) = crate::fragment::call(&self.env, agent, &crate::fragment::calls::Routine { key, text, chat: None }).await {
+            self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "awake": "unreminded", "error": e.code }), json!({ "agent": agent, "message": e.message }));
+        }
     }
 
     /// An agent's awake hold ended (its own end, its owner's Stop of the

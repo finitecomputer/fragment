@@ -8,12 +8,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Event, Lifecycle, Phase, Step};
-use crate::computer::limits::{AWAKE_FOR_MAX_MS, AWAKE_FOR_MIN_MS, AWAKE_HOLDS_MAX, AWAKE_REASON_MAX_CHARS, SAVE_SETTLE_MS};
+use super::{Action, Event, Lifecycle, Phase, Step};
+use crate::computer::limits::{AWAKE_FOR_MAX_MS, AWAKE_FOR_MIN_MS, AWAKE_HOLDS_MAX, AWAKE_REASON_MAX_CHARS, AWAKE_REMIND_MS, SAVE_SETTLE_MS};
 
 /// One agent's awake hold: its agent (its fragment's name), why (its own
 /// words, which its owner reads), the start that asked, when it was first
-/// asked, and its end (ms).
+/// asked, its end (ms), and whether its agent was reminded of that end
+/// (`AWAKE_REMIND_MS`; none in a hold stored before reminders: one is due).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AwakeHold {
     pub agent: String,
@@ -21,6 +22,28 @@ pub struct AwakeHold {
     pub generation: u64,
     pub since_ms: i64,
     pub until_ms: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reminded: bool,
+}
+
+impl AwakeHold {
+    /// Its reminder's key (`Action::Remind`): its start and its end, so a
+    /// later end asked is reminded of again, and a replay posts nothing new.
+    pub fn reminder_key(&self) -> String {
+        format!("awake:{}:{}", self.since_ms, self.until_ms)
+    }
+}
+
+/// What an agent is told `AWAKE_REMIND_MS` before its hold's end: a turn of
+/// its own, in its owner's home, which may say nothing. The platform's
+/// words alone: the routine is asked as its owner, and the hold's reason is
+/// its agent's, which a turn of another's may have put there (their words,
+/// never its owner's ask).
+pub fn awake_reminder() -> String {
+    format!(
+        "Your computer stays awake for {} more minutes, then it can sleep: the awake hold you asked for (`fragment awake`) ends then. If the job you asked it for is still running and needs longer, run `fragment awake \"<why>\" --for <time>` now. If it is done, run `fragment awake --end`. Tell your person only what they need to know; say nothing otherwise.",
+        AWAKE_REMIND_MS / 60_000
+    )
 }
 
 /// Why an ask to hold a computer awake for `for_ms`, saying `reason`, is
@@ -74,6 +97,31 @@ impl Lifecycle {
         self.awake_holds().map(|h| h.until_ms).min()
     }
 
+    /// When its first reminder of a hold's end is due, while it is awake.
+    pub(super) fn awake_reminder_ms(&self) -> Option<i64> {
+        self.awake_holds().filter(|h| !h.reminded).map(|h| h.until_ms - AWAKE_REMIND_MS).min()
+    }
+
+    /// Each hold whose reminder is due at `now`, reminded: a routine of its
+    /// own (`Action::Remind`), once, its key its hold's and its end's.
+    pub(super) fn awake_reminds(&mut self, now_ms: i64, step: &mut Step) {
+        if !matches!(self.phase, Phase::Awake { .. }) {
+            return;
+        }
+        for h in self.awake.iter_mut().filter(|h| !h.reminded && now_ms >= h.until_ms - AWAKE_REMIND_MS) {
+            h.reminded = true;
+            step.actions.push(Action::Remind { agent: h.agent.clone(), key: h.reminder_key(), text: awake_reminder() });
+        }
+    }
+
+    /// Whether a reminder (`Action::Remind`) is of a hold held still at
+    /// `now`, as its DO posts it: one its owner stopped, its agent ended or
+    /// asked a later end of meanwhile (heard while an action before it was
+    /// under way), or past its end, is not, and is posted never.
+    pub fn awake_reminds_of(&self, agent: &str, key: &str, now_ms: i64) -> bool {
+        self.awake_holds().any(|h| h.agent == agent && h.reminder_key() == key && now_ms < h.until_ms)
+    }
+
     /// An awake hold asked or ended (`Event::AwakeAsked`, `AwakeEnded`).
     pub(super) fn awake_event(&mut self, event: Event, now_ms: i64, step: &mut Step) {
         match event {
@@ -99,14 +147,18 @@ impl Lifecycle {
                 self.awake_kept(now_ms);
                 let until_ms = now_ms + for_ms;
                 let full = self.awake.len() >= AWAKE_HOLDS_MAX;
+                // the turn that asks knows its end: reminded once it is near
+                let reminded = |until: i64| until - now_ms <= AWAKE_REMIND_MS;
                 match self.awake.iter_mut().find(|h| h.agent == agent) {
-                    // asked again: its end moves later, never earlier
+                    // asked again: its end moves later, never earlier, and a
+                    // later end is reminded of again
                     Some(h) => {
                         h.until_ms = h.until_ms.max(until_ms);
                         h.reason = reason;
+                        h.reminded = reminded(h.until_ms);
                     }
                     None if full => step.refused = Some(format!("a computer keeps at most {AWAKE_HOLDS_MAX} awake holds")),
-                    None => self.awake.push(AwakeHold { agent, reason, generation, since_ms: now_ms, until_ms }),
+                    None => self.awake.push(AwakeHold { agent, reason, generation, since_ms: now_ms, until_ms, reminded: reminded(until_ms) }),
                 }
             }
             Event::AwakeEnded { agent, since } => {
