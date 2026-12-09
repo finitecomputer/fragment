@@ -1903,6 +1903,9 @@ async fn hermes_hooks_tell_sessions_apart() {
     let c = Container::idle(&hermes_tag());
     let (code, report) = c.exec_code(&["/opt/hermes/.venv/bin/python", "-c", include_str!("hook_gate.py")]);
     assert_eq!(code, 0, "{report}");
+    // and the gateway's preload installs it before Hermes runs
+    let preload = c.exec_out(&["cat", "/opt/fragment/preload.py"]);
+    assert!(preload.lines().any(|l| l == "hook_gate.install()"), "the gateway's preload installs hook_gate: {preload}");
 }
 
 /// Goal (Paul, 2026-10-09: a time-based fallback "only if time-based

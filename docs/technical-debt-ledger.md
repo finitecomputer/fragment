@@ -720,8 +720,9 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   running its command this way. The image's `hook_gate.py` (installed at
   preload) adds the call's session and task to the key.
 - **Risk:** it replaces a pinned private function
-  (`plugins_dispatch._hook_call_identity`); an upstream rename leaves
-  the gate as upstream's, and `hermes_hooks_tell_sessions_apart` fails.
+  (`plugins_dispatch._hook_call_identity`); an upstream rename stops the
+  gateway at its preload (`AttributeError`), so every Hermes Docker test
+  fails before such an image ships.
 - **Delete when:** upstream's key names the session:
   `hermes_hooks_tell_sessions_apart`'s first assertion then fails, saying
   so.
