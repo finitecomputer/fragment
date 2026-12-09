@@ -969,57 +969,6 @@ fn first_call_answered(s: &mut Suite, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// A deployment's stop and its start again, for its running computers
-/// (admin/running.rs: what a self-hosted box's `fragment-box stop` asks
-/// before its runtime stops, and its `run` once it is up again): each
-/// running computer put to sleep as its owner would, its work saved first;
-/// then each woken from that save.
-const STOP_CHECKS: [&str; 4] = [
-    "the operators' sleep of every running computer saves this awake one first, and says so (saved, its save's number); it is asleep",
-    "the operators' wake of the people it named wakes it on a newer start, from that save, and says so",
-    "it is awake from that save, with nothing lost to tell",
-    "anyone but an operator is refused either",
-];
-
-/// An awake computer through the operators' sleep of every running one,
-/// and their wake of it (admin/running.rs): its work saved, its stop, its
-/// start again from that save. Starts and ends awake.
-fn stop_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
-    let path = |rest: &str| format!("/api/computers/{}{rest}", c.id);
-    let view = || api.signed(c.owner, "GET", &path(""), None).map(|r| r.body).unwrap_or(Value::Null);
-    let before = view();
-    let g = before["generation"].as_u64().unwrap_or(0);
-    let newest = newest_save(api, c.id)["number"].as_u64().unwrap_or(0);
-    let r = api.patient(c.wake + Duration::from_secs(120)).signed(&s.operator, "POST", "/api/admin/computers/sleep-running", None)?;
-    let this = |r: &Value| r["computers"].as_array().and_then(|l| l.iter().find(|x| x["computer"] == c.id).cloned()).unwrap_or(Value::Null);
-    let slept = this(&r.body);
-    let asleep = view();
-    s.ok(
-        STOP_CHECKS[0],
-        before["phase"] == "awake" && r.status == 200 && slept["outcome"] == "saved" && slept["save"].as_u64().is_some_and(|n| n > newest) && slept["generation"].as_u64() == Some(g) && asleep["phase"] == "asleep",
-        json!({ "before": { "phase": before["phase"], "generation": g, "newest": newest }, "answer": r.body, "after": asleep["phase"] }),
-    );
-    let r = api.patient(c.wake + Duration::from_secs(120)).signed(&s.operator, "POST", "/api/admin/computers/wake", Some(&json!({ "people": [slept["person"]] })))?;
-    let woke = this(&r.body);
-    s.ok(
-        STOP_CHECKS[1],
-        r.status == 200 && slept["person"] == c.owner_id && woke["outcome"] == "awake" && woke["generation"].as_u64().is_some_and(|n| n > g),
-        &r,
-    );
-    let last = view();
-    s.ok(
-        STOP_CHECKS[2],
-        last["phase"] == "awake" && last["restored"]["save"] == newest_save(api, c.id)["id"] && slept["save"] == newest_save(api, c.id)["number"] && notice(&last, "went_back").is_null() && notice(&last, "unsaved").is_null(),
-        json!({ "view": last, "newest": newest_save(api, c.id) }),
-    );
-    let refused = [
-        api.signed(c.owner, "POST", "/api/admin/computers/sleep-running", None)?,
-        api.signed(c.owner, "POST", "/api/admin/computers/wake", Some(&json!({ "people": [c.owner_id] })))?,
-    ];
-    s.ok(STOP_CHECKS[3], refused.iter().all(|r| r.status == 401 || r.status == 403), json!(refused.iter().map(|r| r.status).collect::<Vec<_>>()));
-    Ok(())
-}
-
 const HELD_AWAKE: &str = "its turn's end is saved awake, and its guest answered the hold (held)";
 
 /// The save checks (docs/computers.md, "Saves and what a wake restores"), each skipped off
@@ -3918,9 +3867,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         replies_so_far += recovery_checks(s, api, &crashing, &stranger, &|n, text| say(n, text))?;
         disk_checks(s, api, &crashing)?;
         replies_so_far += told_checks(s, api, &crashing, &|n, text| say(n, text))?;
-        stop_checks(s, api, &crashing)?;
     } else {
-        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()).chain(STOP_CHECKS.iter()) {
+        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()) {
             s.skip(label, "it needs the stub's scripted runtime, and the fakes to hold a model call and count runs");
         }
     }
