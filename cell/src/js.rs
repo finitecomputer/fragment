@@ -737,6 +737,50 @@ pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usiz
     Ok(None)
 }
 
+/// An object as R2 lists it: its key, size and upload time (ms).
+pub struct Listed {
+    pub key: String,
+    pub size: u64,
+    pub uploaded_ms: i64,
+}
+
+/// What `bucket` (a binding's name) holds under `prefix`, in key order, at
+/// most `pages` pages (1000 objects each): the objects, and whether that was
+/// all of them. The cleaner's listing of a disk (cleaner.rs).
+pub async fn blob_listed(env: &Env, bucket: &str, prefix: &str, pages: usize) -> CellResult<(Vec<Listed>, bool)> {
+    assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
+    let bucket = env.bucket(bucket)?;
+    let (mut out, mut after) = (Vec::new(), None::<String>);
+    for _ in 0..pages {
+        let mut listing = bucket.list().prefix(prefix);
+        if let Some(a) = after.take() {
+            listing = listing.start_after(a);
+        }
+        let listed = listing.execute().await?;
+        out.extend(listed.objects().iter().map(|o| Listed { key: o.key(), size: o.size(), uploaded_ms: o.uploaded().as_millis() as i64 }));
+        if !listed.truncated() {
+            return Ok((out, true));
+        }
+        after = Some(out.last().map(|o| o.key.clone()).ok_or_else(|| CellError::host("R2 listed an empty page with more after it"))?);
+    }
+    Ok((out, false))
+}
+
+/// The whole object `key` in `bucket`, at most `max` bytes, and the SHA-256
+/// R2 recorded of it as it was put (none recorded: none); none when absent
+/// or past `max`.
+pub async fn blob_whole(env: &Env, bucket: &str, key: &str, max: u64) -> CellResult<Option<(Vec<u8>, Option<[u8; 32]>)>> {
+    let bucket = env.bucket(bucket)?;
+    let Some(head) = bucket.head(key).await? else { return Ok(None) };
+    if head.size() > max {
+        return Ok(None);
+    }
+    let Some(object) = bucket.get(key).execute().await? else { return Ok(None) };
+    let sum = object.checksum().sha256.and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok());
+    let body = object.body().ok_or_else(|| CellError::host(format!("{key} came with no body")))?.bytes().await?;
+    Ok(Some((body, sum)))
+}
+
 /// Deletes what `bucket` (a binding's name) holds under `prefix`, at most
 /// `pages` pages (R2's list, up to 1000 keys each) a call: how many it
 /// deleted, and whether any are left (the caller's to call again). A

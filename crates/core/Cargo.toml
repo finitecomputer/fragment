@@ -31,6 +31,10 @@ png = "0.18"
 # The gate's two asks side by side (`ledger::gate::asked_together`):
 # `future::join`, already the cell's.
 futures-util = { version = "0.3", default-features = false }
+# A disk's objects and the cleaner's plan of what goes (`computer::clean`):
+# FPAC's own format crate, at the v0.1.3 our images pin (its tag's commit),
+# so the platform plans by the rules the disk was written by.
+fpac-format = { git = "https://github.com/finitecomputer/fpac", rev = "61c454c529a4963183401384f757150b7c7b5486" }
 # The host's side of `migrate` (`migrate::host`: a real SQLite, the schema
 # lock), for xtask; never the cell's.
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "hooks"], optional = true }

@@ -48,6 +48,8 @@ impl ComputerCell {
     /// `fpac` reads its disk's row; `fpac-head {head}`, asleep, makes
     /// `head` its disk's newest, the head it had the one before, as a life
     /// whose last head will not open leaves it;
+    /// `clean-age {ms?}` keeps its disk's cleaner off objects younger than
+    /// `ms` alone (none: a day); `clean` makes its cleaner's pass now;
     /// `stored {ms?, on?}` reads its count of what it keeps in the bucket as
     /// it stands; `ms` puts its last count that much earlier (a day passing)
     /// and, as `on: true`, has its alarm count and send at once (its pause
@@ -412,6 +414,28 @@ impl ComputerCell {
                 v["offset"] = json!(self.clock().offset_ms);
                 v["alarm"] = json!(self.alarm_due().await?);
                 Ok(v)
+            }
+            "clean-age" => {
+                // its disk's cleaner keeps objects younger than `ms` (a test
+                // fleet's disk has nothing a day old); none: the day again
+                match b.ms {
+                    Some(ms) => self.set_meta(MetaKey::CleanAge, &ms.to_string())?,
+                    None => self.delete_meta(MetaKey::CleanAge)?,
+                }
+                Ok(json!({ "computer": id, "cleanAgeMs": b.ms }))
+            }
+            "clean" => {
+                // its disk's cleaner's pass now, as its alarm asks it: none
+                // when one may not run (awake, its head not clean, no
+                // cleaner), and never during its storage's turn
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count or a cleaner's pass is under way: ask again"));
+                }
+                let Some(ask) = self.clean_ask(&id)? else { return Ok(json!({ "computer": id, "cleaned": null })) };
+                self.counting.set(true);
+                let _ends = Ends(self.counting.clone());
+                let done = crate::cleaner::ask(&self.env, &ask).await?;
+                Ok(json!({ "computer": id, "cleaned": done, "delete": ask.delete }))
             }
             "stored" => {
                 let stored = match (b.on, b.ms) {

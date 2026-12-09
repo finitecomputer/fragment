@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use fragment_core::catalog::{self, AccountHost, Kind, Takes};
 use fragment_core::computer::{
     alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALARM_WALL_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, SAVE_DEADLINE_MS,
-    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
+    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_CLEAN_MS, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
 };
 use fragment_core::computer::fpac;
 use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
@@ -416,6 +416,12 @@ enum MetaKey {
     /// What it last counted of what it keeps in the bucket, and the row
     /// that count left owed to its owner's ledger (`fragment_core::computer::Stored`).
     Stored,
+    /// The test lever's age floor for its disk's cleaner (`clean-age`), in ms:
+    /// a test fleet's disk has nothing a day old.
+    CleanAge,
+    /// When its alarm last asked its disk's cleaner for a pass (ms, on its
+    /// clock): one a day at most (`clean_due`).
+    Cleaned,
     /// How far the test lever `clock` moved its clock on from real time,
     /// in ms (`ComputerCell::now`). Only ever grows; read on a local test
     /// fleet alone.
@@ -470,6 +476,8 @@ impl MetaKey {
             MetaKey::MoveFail => "move_fail",
             MetaKey::MoveStep => "move_step",
             MetaKey::Stored => "stored",
+            MetaKey::CleanAge => "clean_age",
+            MetaKey::Cleaned => "cleaned",
             MetaKey::Clock => "clock",
         }
     }
@@ -675,8 +683,10 @@ pub struct ComputerCell {
     /// a stop asked meanwhile finds it under way. In memory only: the
     /// move's own state is meta (`MoveStep`), which any isolate goes on with.
     moving: std::cell::Cell<bool>,
-    /// A count of what it keeps in the bucket is under way (`count_task`):
-    /// one at a time.
+    /// Its storage's turn is under way: a count of what it keeps in the
+    /// bucket (`count_task`), or its disk's cleaner's pass, which follows
+    /// its alarm's count in the same turn (`count_stored_later`) or is the
+    /// lever's own. One at a time, so no pass deletes while a count lists.
     counting: Rc<std::cell::Cell<bool>>,
     /// A count of what it keeps, or the send of its row, that failed (its
     /// owner's ledger did not answer, the bucket's listing failed) is tried
@@ -888,8 +898,28 @@ async fn tell_changed(env: &Env, owner: &str) -> Result<(), String> {
     }
 }
 
-/// Ends a count's turn (`counting`) however its task ends: done, failed, or
-/// dropped by its bound.
+/// Its disk's cleaner's pass (`ComputerCell::clean_due`), after its count's
+/// attempt, waited on `STORED_CLEAN_MS` at most, apart from the count's
+/// bound. One that failed, or was not answered in time, changes nothing
+/// here: the next day's pass plans again. A health line: the computer's
+/// id, what the pass counted and did, and an error's code alone (FIN-1108).
+async fn clean_within(env: &Env, mut ask: crate::cleaner::Clean) {
+    // the turn it is given ends with this wait, on the real clock the
+    // cleaner Worker reads (never the lever's): the pass deletes nothing
+    // after it, whatever this side stops waiting for
+    ask.until_ms = js::now_ms() + STORED_CLEAN_MS;
+    let ask = &ask;
+    let bound = Delay::from(std::time::Duration::from_millis(STORED_CLEAN_MS as u64));
+    let failed = match futures_util::future::select(Box::pin(crate::cleaner::ask(env, ask)), Box::pin(bound)).await {
+        futures_util::future::Either::Left((Ok(done), _)) => return console_log!("{}", json!({ "computer": ask.computer, "cleaned": done, "delete": ask.delete })),
+        futures_util::future::Either::Left((Err(e), _)) => format!("{:?}", e.code),
+        futures_util::future::Either::Right(_) => format!("not answered in {STORED_CLEAN_MS} ms"),
+    };
+    console_error!("{}", json!({ "computer": ask.computer, "cleaned": "failed", "error": failed }));
+}
+
+/// Ends its storage's turn (`counting`) however its task ends: done,
+/// failed, or dropped by its bound.
 struct Ends(Rc<std::cell::Cell<bool>>);
 
 impl Drop for Ends {
@@ -1829,37 +1859,72 @@ impl ComputerCell {
         if !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= self.now())) {
             return;
         }
+        // its disk's cleaner's pass, at most daily: after the count's
+        // attempt however it ends (a disk that can't be counted, its listing
+        // too slow, is still cleaned), never during it (what it deletes
+        // between the listing's pages would make the count part before and
+        // part after)
+        let clean = self.must(MetaKey::Id).and_then(|id| self.clean_due(&id)).unwrap_or_else(|e| {
+            console_error!("computer clean: not asked: {:?}", e.code);
+            None
+        });
         let task = match self.count_task(0, true) {
-            Ok(task) => task,
+            Ok(task) => Some(task),
             Err(e) => {
                 self.stored_retry_ms.set(self.now() + STORED_RETRY_MS);
-                return console_error!("computer stored: not counted: {:?}", e.code);
+                console_error!("computer stored: not counted: {:?}", e.code);
+                None
             }
         };
+        match (&task, &clean) {
+            (None, None) => return,
+            // no count to take the turn (`count_task` does, now): the pass
+            // takes it here, before anything else may run
+            (None, Some(_)) => self.counting.set(true),
+            (Some(_), _) => {}
+        }
         // what its owner is shown of it (`kept`)
         // changes with a count that lands after its alarm compared what it
         // tells: their open pages read it again, after the count and its
         // send, off their bound (Codex on #1631)
-        let (retry, env, before, clock) = (self.stored_retry_ms.clone(), self.env.clone(), self.stored_shown().map(|s| (s.at_ms, s.owed_from_ms)), self.clock());
+        let (retry, env, before, clock, counting) = (self.stored_retry_ms.clone(), self.env.clone(), self.stored_shown().map(|s| (s.at_ms, s.owed_from_ms)), self.clock(), self.counting.clone());
         let owner = self.meta(MetaKey::Owner).ok().flatten();
         worker::wasm_bindgen_futures::spawn_local(async move {
-            let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
-            let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
-                futures_util::future::Either::Left((Ok(stored), _)) => {
-                    // a count that moved, or rows owed now sent (a send
-                    // that failed before: Codex on #1631)
-                    if let (true, Some(owner)) = (Some((stored.at_ms, stored.owed_from_ms)) != before, owner) {
-                        if tell_changed(&env, &owner).await.is_err() {
-                            console_error!("{}", json!({ "told": "owner", "counted": true, "failed": true }));
+            if let Some(task) = task {
+                let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
+                // the count's task, done or (past its bound) dropped by the
+                // end of this statement, its turn ended with it
+                let counted = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
+                    futures_util::future::Either::Left((done, _)) => done.map_err(|e| format!("{:?}", e.code)),
+                    futures_util::future::Either::Right(_) => Err(format!("not done in {STORED_PASS_MS} ms")),
+                };
+                // the turn goes on through the pass, taken again with no
+                // await since the count's ended: so no count lists while
+                // the pass may delete
+                if clean.is_some() {
+                    counting.set(true);
+                }
+                match counted {
+                    Ok(stored) => {
+                        // a count that moved, or rows owed now sent (a send
+                        // that failed before: Codex on #1631)
+                        if let (true, Some(owner)) = (Some((stored.at_ms, stored.owed_from_ms)) != before, owner) {
+                            if tell_changed(&env, &owner).await.is_err() {
+                                console_error!("{}", json!({ "told": "owner", "counted": true, "failed": true }));
+                            }
                         }
                     }
-                    return;
+                    Err(error) => {
+                        retry.set(clock.now() + STORED_RETRY_MS);
+                        console_error!("computer stored: not counted: {error}");
+                    }
                 }
-                futures_util::future::Either::Left((Err(e), _)) => format!("{:?}", e.code),
-                futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
-            };
-            retry.set(clock.now() + STORED_RETRY_MS);
-            console_error!("computer stored: not counted: {error}");
+            }
+            // the turn, the count's or the one taken above, ends with the pass
+            if let Some(ask) = clean {
+                let _ends = Ends(counting);
+                clean_within(&env, ask).await;
+            }
         });
     }
 
@@ -1872,6 +1937,40 @@ impl ComputerCell {
             self.stored_retry_ms.set(self.now() + STORED_RETRY_MS);
         }
         counted
+    }
+
+    /// Its disk's cleaner's pass, when its alarm is to ask one: one may run
+    /// (`clean_ask`), and none was asked in the last `STORED_EVERY_MS` on
+    /// its clock (`Cleaned`, marked now: a pass that fails is the next day's).
+    fn clean_due(&self, id: &str) -> CellResult<Option<crate::cleaner::Clean>> {
+        let now = self.now();
+        let last = self.meta(MetaKey::Cleaned)?.and_then(|ms| ms.parse::<i64>().ok());
+        if last.is_some_and(|at| (at..at.saturating_add(STORED_EVERY_MS)).contains(&now)) {
+            return Ok(None);
+        }
+        let Some(ask) = self.clean_ask(id)? else { return Ok(None) };
+        self.set_meta(MetaKey::Cleaned, &now.to_string())?;
+        Ok(Some(ask))
+    }
+
+    /// Its disk's cleaner's pass, when one may run (docs/computers.md, "A
+    /// disk"; FIN-783): on a disk, asleep (no life runs to write beside it),
+    /// its head a clean sleep's, and the deployment binding the cleaner. From
+    /// the heads it stores alone, never a guest's word. A wake meanwhile is
+    /// safe: the plan deletes only what none of those heads' kept
+    /// checkpoints, nor any life from the older of them on, needs. Its turn
+    /// ends on the real clock the cleaner Worker reads (`until_ms`).
+    fn clean_ask(&self, id: &str) -> CellResult<Option<crate::cleaner::Clean>> {
+        let Some(disk) = self.disk()? else { return Ok(None) };
+        let Some(head) = disk.head.filter(|h| h.clean) else { return Ok(None) };
+        if self.lifecycle()?.running().is_some() || self.env.service(crate::cleaner::BINDING).is_err() {
+            return Ok(None);
+        }
+        let age_ms_min = match self.meta(MetaKey::CleanAge)?.and_then(|ms| ms.parse().ok()) {
+            Some(ms) if self.cfg.test_hooks => ms,
+            _ => fragment_core::computer::clean::CLEAN_AGE_MS_MIN,
+        };
+        Ok(Some(crate::cleaner::Clean { computer: id.to_string(), head: head.encode(), back: disk.back.map(|b| b.encode()), age_ms_min, delete: self.cfg.disk_cleaner_deletes, until_ms: js::now_ms() + STORED_CLEAN_MS }))
     }
 
     /// A count of what it keeps in the bucket, as a task holding its own
