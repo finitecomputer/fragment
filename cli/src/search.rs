@@ -47,6 +47,75 @@ pub fn all(list: &FragmentList) -> (Vec<String>, usize) {
     (names, left)
 }
 
+/// Result of expanding `--in` fragments via query-only `/reads/index_status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expanded {
+    pub fragments: Vec<String>,
+    /// Human-readable drift notes for parent fragments whose `incorporated_pins`
+    /// trail a readable child's current `main` commit.
+    pub drift: Vec<String>,
+}
+
+/// Expand each requested fragment with any `search_with` children its
+/// query-only `/reads/index_status` returns, preserving order, deduplicating,
+/// and capping at `IN_MAX`. Also compares any `incorporated_pins` against
+/// readable children's current `main` pins so CLI search can surface live
+/// child drift without leaking unreadable fragments.
+pub fn expand_sources(client: &Client, fragments: &[String]) -> Result<Expanded> {
+    let mut resolved = Vec::with_capacity(fragments.len());
+    for f in fragments {
+        let full = client.fragment(f)?;
+        if !resolved.contains(&full) {
+            resolved.push(full);
+        }
+    }
+    let mut out = resolved.clone();
+    let mut drift = Vec::new();
+    for name in &resolved {
+        let call = fragment_proto::OpCall {
+            id: format!("search-with-{:016x}", rand::random::<u64>()),
+            input: json!({}),
+        };
+        let Ok(req) = client.post_json_by_id(&format!("/api/f/{name}/reads/index_status"), &call) else {
+            continue;
+        };
+        let Ok(ans) = client.call_as::<fragment_proto::OpResult>(req) else {
+            continue;
+        };
+        if let Some(children) = ans.result.get("search_with").and_then(Value::as_array) {
+            for child in children.iter().filter_map(Value::as_str) {
+                if out.len() >= IN_MAX {
+                    break;
+                }
+                if fragment_proto::valid_fragment_name(child) && !out.iter().any(|n| n == child) {
+                    out.push(child.to_string());
+                }
+            }
+        }
+        if let Some(pins) = ans.result.get("incorporated_pins").and_then(Value::as_object) {
+            let mut updated = Vec::new();
+            for (child, recorded) in pins {
+                let Some(recorded) = recorded.as_str() else { continue };
+                if !fragment_proto::valid_fragment_name(child) {
+                    continue;
+                }
+                let Ok(req) = client.get(&format!("/api/f/{child}/status")) else { continue };
+                let Ok(status) = client.call_as::<Value>(req) else { continue };
+                if let Some(live) = status["pins"]["main"].as_str() {
+                    if !live.eq_ignore_ascii_case(recorded) {
+                        updated.push(child.clone());
+                    }
+                }
+            }
+            if !updated.is_empty() {
+                updated.sort();
+                drift.push(format!("{name}: {} child source(s) updated since last synthesis ({})", updated.len(), updated.join(", ")));
+            }
+        }
+    }
+    Ok(Expanded { fragments: out, drift })
+}
+
 /// `asked`, each fragment named in full (a bare label resolved), asked.
 pub fn search(client: &Client, mut asked: Across) -> Result<FoundAcross> {
     asked.fragments = asked.fragments.iter().map(|f| client.fragment(f)).collect::<Result<_>>()?;
@@ -177,5 +246,43 @@ mod tests {
         let many = FragmentList { fragments: (0..IN_MAX + 3).map(|i| row(&format!("b{i:02}--k3x9"), FragmentKind::Brain, false)).collect(), limits: None };
         let (names, left) = all(&many);
         assert_eq!((names.len(), left, names[0].as_str()), (IN_MAX, 3, "b00--k3x9"));
+    }
+
+    #[test]
+    fn expand_sources_adds_valid_children_and_ignores_non_brains() {
+        use fragment_fakes::http::{Request, Response, Server};
+        use std::sync::Arc;
+        let old_sha = "1111111111111111111111111111111111111111";
+        let new_sha = "2222222222222222222222222222222222222222";
+        let host = Server::start(
+            0,
+            Arc::new(move |r: &Request| match r.path.as_str() {
+                "/api/f/exec--k3x9/reads/index_status" => Response::json(
+                    200,
+                    &json!({
+                        "id": "1",
+                        "replayed": false,
+                        "result": {
+                            "line": "2 pages, all searchable",
+                            "search_with": ["research--a2b3", "delivery--c3d4", "exec--k3x9", "bad-name"],
+                            "incorporated_pins": {
+                                "research--a2b3": old_sha,
+                                "delivery--c3d4": old_sha
+                            }
+                        }
+                    }),
+                ),
+                "/api/f/research--a2b3/status" => Response::json(200, &json!({ "pins": { "main": new_sha } })),
+                "/api/f/delivery--c3d4/status" => Response::json(200, &json!({ "pins": { "main": old_sha } })),
+                _ => Response::json(404, &json!({ "error": "not_found", "message": "no such operation" })),
+            }),
+        )
+        .expect("start the fake host");
+        let client = Client::new(&host.url, crate::auth::fixed(7));
+        let expanded = expand_sources(&client, &["exec--k3x9".into(), "sessions--m4n5".into()]).unwrap();
+        assert_eq!(expanded.fragments, vec!["exec--k3x9", "sessions--m4n5", "research--a2b3", "delivery--c3d4"]);
+        assert_eq!(expanded.drift.len(), 1);
+        assert!(expanded.drift[0].contains("research--a2b3"), "{:?}", expanded.drift);
+        assert!(!expanded.drift[0].contains("delivery--c3d4"), "{:?}", expanded.drift);
     }
 }

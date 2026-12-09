@@ -799,7 +799,8 @@ each:
 
 ```
 fragment search "what did we decide about the ferry" --in my-sessions         # one fragment
-fragment search "launch readiness" --in executive,research,delivery         # a parent brain and its sources, as one
+fragment search "launch readiness" --in executive                             # a parent brain and its listed sources, automatically
+fragment search "launch readiness" --in executive --no-children               # only the named fragment, without expanding child sources
 fragment search "launch" --all                                               # your brains and Session Archive (32 at most, by name)
 fragment search ferry --in my-sessions --mode lexical --limit 5              # words alone; hybrid (default), semantic
 fragment search ferry --in my-sessions --field kind=chat --after 2026-10-01
@@ -1366,7 +1367,7 @@ fragment archive|unarchive <name>        # your own lists only
 fragment guide|skill
 fragment ask <agent> <text> [--chat C] [--wait [S] | --return-to CHAT] [--id ID]
 fragment mcp <name> [--write]            # its described operations as an MCP server's tools, over stdio
-fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
+fragment search "<query>" --in <name>[,<name>…] [--no-children] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C]   # an agent's routine, on its tasks; no --chat: its owner's home
