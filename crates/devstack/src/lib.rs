@@ -589,6 +589,10 @@ pub struct Fleet {
     /// (`FRAGMENT_INBOX_URL`): a self-hosted box's public inbox
     /// (public_inbox.rs). `None`: the platform's.
     pub inbox_url: Option<String>,
+    /// The other platform whose page may frame this one's
+    /// (`FRAGMENT_EMBEDDED_BY`, an origin): a private home's, framed by
+    /// finite.chat. `None`: no page frames the platform's.
+    pub embedded_by: Option<String>,
     /// The release this deployment runs (`FRAGMENT_DEPLOY_ID`, a release id:
     /// `fragment_core::release::valid`): a self-hosted box's, its release's
     /// version; `None`, the cell's `dev`.
@@ -937,6 +941,9 @@ impl Fleet {
         }
         if let Some(c) = &self.connectors {
             vars.push(("FRAGMENT_CONNECTORS", c.as_str()));
+        }
+        if let Some(u) = &self.embedded_by {
+            vars.push(("FRAGMENT_EMBEDDED_BY", u.as_str()));
         }
         if let Some(u) = &self.inbox_url {
             vars.push(("FRAGMENT_INBOX_URL", u.as_str()));

@@ -152,6 +152,13 @@ pub struct Config {
     /// it opens to the internet (crates/devstack/src/public_inbox.rs).
     /// Absent, senders use the platform's.
     pub inbox_url: Option<String>,
+    /// `FRAGMENT_EMBEDDED_BY` (optional): the one other platform's origin
+    /// whose page may frame this platform's own (a private home's, framed
+    /// by finite.chat: docs/api.md, "Embedded"): the shell's page names it
+    /// in `frame-ancestors`, as do the frames inside it, and a frame there
+    /// signs in through a window of this origin's (`/auth/embed`). Absent,
+    /// no page frames the platform's, and `/auth/embed` is no route.
+    pub embedded_by: Option<String>,
     /// `FRAGMENT_DEFAULT_PLAN`: a new person's plan (docs/ledger.md):
     /// `guest`, the default and production's, or `seat` or
     /// `seat_always_on` (dev and the e2e: `seat`).
@@ -497,6 +504,13 @@ fn inbox_url(env: &Env) -> Option<String> {
     Some(url)
 }
 
+/// `FRAGMENT_EMBEDDED_BY`: an origin, as the platform's is, or none.
+fn embedded_by(env: &Env) -> Option<String> {
+    let url = var(env, "FRAGMENT_EMBEDDED_BY")?.trim_end_matches('/').to_string();
+    assert!(fragment_core::frames::is_origin(&url), "FRAGMENT_EMBEDDED_BY is an origin (scheme://host[:port], lower case, no path)");
+    Some(url)
+}
+
 /// `FRAGMENT_CONNECTORS`: the connectors an owner may link; absent, the default.
 fn connectors(env: &Env) -> fragment_core::connectors::Policy {
     var(env, "FRAGMENT_CONNECTORS").map_or_else(fragment_core::connectors::Policy::default, |v| fragment_core::connectors::Policy::parse(&v).unwrap_or_else(|e| panic!("FRAGMENT_CONNECTORS: {e}")))
@@ -682,6 +696,7 @@ impl Config {
             }),
             platform_url,
             inbox_url: inbox_url(env),
+            embedded_by: embedded_by(env),
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
                 assert!(id != "default", "AI_GATEWAY_ID names the deployment's own gateway: `default` makes one that logs (spike S4)");
