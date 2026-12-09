@@ -7,6 +7,29 @@ unfinished design, not debt. From 2026-12-02, a PR that adds or changes
 an entry for code kept for older releases, moves or rollbacks also names
 the date by which it goes (AGENTS.md, "Rules and approvals").
 
+## A bridge reads every chat and its view every 30 s while notices are refused
+
+- **Shortcut:** a bridge that the platform refuses
+  `GET /api/computer/notices` (a 4xx: a cell before that route) reads
+  every chat it follows, and its computer's view, every
+  `NOTICES_REFUSED_SWEEP_MS` (30 s), saying `notices.refused` each time.
+  One whose socket opens without saying `{"type":"computer"}` (a cell
+  with the route, before it told the view's changes) reads its view at
+  that beat while the socket is open (images/bridge/src/driver.rs,
+  `notices`).
+- **Why:** a computer's image is pinned apart from the cell's release, so
+  a cell rolled back past the route, or past the view's notices, can meet
+  a bridge that follows chats and its view by their notices alone;
+  without this it would hear nothing until it starts again.
+- **Risk:** while refused, a message waits up to 30 s for its turn, and
+  each awake computer reads every chat it follows every 30 s (200 chats:
+  about seven reads a second), and its view. Its view alone, read every
+  30 s against an older cell, is twice what the poll it replaced read.
+- **Delete when:** production has served the route and the view's
+  notices for a week with no rollback target before them, by 2027-01-31:
+  a refused socket is asked again on the backoff, as a failed one is,
+  the view is read only when told, and `NOTICES_REFUSED_SWEEP_MS` goes.
+
 ## A move's chat is a meta row
 
 - **Shortcut:** two per-move hints are kept in the Migrations object's
@@ -892,9 +915,10 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   posted as the agent into its `<label>-simplex` chat), and the
   connector's (templates/simplex on the platform's door, cell/door.mjs:
   no key, records the platform checks through `job.door`). Settings
-  makes the connector for every seat (D3) but where an always-on
-  computer that does SimpleX keeps an agent's own: its links there, and
-  a chat moved from finite.computer to keep (FIN-463).
+  makes the connector for every new link, on every seat (D3, FIN-947);
+  an always-on computer that does SimpleX keeps only the links made there
+  before, and a chat moved from finite.computer, staged there to keep
+  (FIN-463), until each moves.
 - **Risk:** two paths to keep proven for one messenger. Files too: the
   door's runner shares the bridge's file rules (its bounds, notes and
   kinds, `simplex::run`) but keeps its own receiving and sending state

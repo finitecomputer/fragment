@@ -19,7 +19,7 @@
 use fragment_core::ledger::Metered;
 use fragment_core::wipe::LifeLeft;
 use fragment_proto::search;
-use fragment_proto::{FragmentKind, IdentityKind, Role, Visibility};
+use fragment_proto::{FragmentKind, Identity, IdentityKind, Role, Visibility};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -94,6 +94,30 @@ pub(crate) struct LifeOf {}
 
 impl Call for LifeOf {
     const PATH: &'static str = "/call/life";
+    type Answer = Option<String>;
+}
+
+/// Checks whether `principal` (or `identity`, when provided) can currently
+/// invoke `op` on this fragment (strictly a `query` when `query_only` is true),
+/// and if so returns this fragment's current life (`npub`). Answers `None` if
+/// the fragment does not exist, `principal` lacks access, or `op` is undeclared
+/// (or not a query when `query_only`) — uniform across all failures so granting
+/// or adding a schedule guard never acts as an existence oracle for private
+/// fragments.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TargetCheck {
+    pub principal: String,
+    pub op: String,
+    #[serde(default)]
+    pub query_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acting_for: Option<String>,
+}
+
+impl Call for TargetCheck {
+    const PATH: &'static str = "/call/target-check";
     type Answer = Option<String>;
 }
 
@@ -524,6 +548,15 @@ pub(crate) struct JobEffect {
     /// `attempt`), when it says: a text step's timing reports it.
     #[serde(default, rename = "try")]
     pub tried: Option<u32>,
+    /// How many wait-poll cycles the Workflow has slept through for this step
+    /// (`job.invoke(..., { wait: true })`).
+    #[serde(default)]
+    pub waited: u32,
+    /// Target run id returned by poll 0 of `job.invoke(..., { wait: true })`,
+    /// persisted by the Workflow so subsequent polls read `GET /api/runs/<id>`
+    /// directly instead of re-invoking `POST /api/ops/<op>`.
+    #[serde(default)]
+    pub wait_run: Option<i64>,
 }
 
 impl Call for JobEffect {

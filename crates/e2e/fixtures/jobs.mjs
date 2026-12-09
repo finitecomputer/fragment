@@ -29,6 +29,16 @@ export class App extends DurableObject {
     return await job.read(fragment, op, input ?? {});
   }
 
+  // Another app's operation under an explicit grant (`job.invoke`).
+  async invokes({ fragment, op, input, wait }, job) {
+    return await job.invoke(fragment, op, input ?? {}, wait ? { wait: true } : {});
+  }
+
+  // Multiple files written in one atomic commit (`job.files.writeBatch`).
+  async put_batch({ writes }, job) {
+    return await job.files.writeBatch(writes);
+  }
+
   // A file of the caller's, written by the app's own job (`job.files.write`).
   async put_file({ path, text }, job) {
     return await job.files.write(path, text);
