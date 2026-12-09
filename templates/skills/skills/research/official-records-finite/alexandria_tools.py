@@ -88,6 +88,42 @@ def api_request(
         raise SystemExit(1)
 
 
+RECORD_BOUND_KEYS: tuple[str, ...] = ("max_results", "limit", "page_size", "count")
+
+
+def _parse_positive_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str) and val.isdigit():
+        parsed = int(val)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def extract_outgoing_record_bound(options: dict[str, Any]) -> tuple[int | None, str | None]:
+    """Extract an unambiguous positive record bound enforced by outgoing `options`.
+
+    Returns `(bound, error_reason)` where `error_reason` is non-None if any bound key
+    has an invalid value or multiple bound keys disagree.
+    """
+    found: dict[str, int] = {}
+    for key in RECORD_BOUND_KEYS:
+        if key not in options:
+            continue
+        parsed = _parse_positive_int(options[key])
+        if parsed is None:
+            return None, f"invalid_record_bound:{key}"
+        found[key] = parsed
+    if not found:
+        return None, None
+    values = set(found.values())
+    if len(values) > 1:
+        return None, f"conflicting_record_bounds:{','.join(f'{k}={v}' for k, v in found.items())}"
+    return next(iter(values)), None
+
+
 def estimate_credits(
     provider: str,
     capability: str,
@@ -95,16 +131,8 @@ def estimate_credits(
     count_override: int | None = None,
 ) -> dict[str, Any]:
     kind, unit = PRICING_TABLE.get(provider, ("unknown", 0))
-    count = count_override
-    if count is None:
-        for key in ("max_results", "limit", "page_size", "count"):
-            val = options.get(key)
-            if isinstance(val, int) and val > 0:
-                count = val
-                break
-            if isinstance(val, str) and val.isdigit() and int(val) > 0:
-                count = int(val)
-                break
+    outgoing_bound, bound_error = extract_outgoing_record_bound(options)
+    count = count_override if count_override is not None else outgoing_bound
     if kind == "per_record":
         n = count if count is not None else 10
         est = unit * n
@@ -120,10 +148,99 @@ def estimate_credits(
         "capability": capability,
         "pricing_kind": kind,
         "unit_credits": unit if kind != "unknown" else None,
+        "outgoing_record_bound": outgoing_bound,
+        "outgoing_bound_error": bound_error,
         "estimated_records": count,
         "estimated_credits": est,
         "note": note,
     }
+
+
+def check_max_credits(
+    provider: str,
+    capability: str,
+    options: dict[str, Any],
+    max_credits: int,
+    count_override: int | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Strictly validate a capped execution before touching transport.
+
+    Requires:
+      1. Non-negative max_credits and known provider pricing.
+      2. For per-record providers, an explicit, unambiguous positive record bound in
+         the outgoing `options` (never relying on defaults or `--estimate-count`).
+      3. No conflicting `--estimate-count` that disagrees with the outgoing bound.
+      4. Enforced worst-case credit cost <= max_credits.
+    """
+    quote = estimate_credits(provider, capability, options, count_override=None)
+    kind = quote["pricing_kind"]
+    unit = quote["unit_credits"]
+    outgoing_bound = quote["outgoing_record_bound"]
+    bound_error = quote["outgoing_bound_error"]
+
+    def _block(reason: str, detail: str, enforced_credits: int | None = None) -> tuple[bool, dict[str, Any]]:
+        blocked = dict(quote)
+        blocked["estimated_credits"] = enforced_credits if enforced_credits is not None else quote["estimated_credits"]
+        blocked["blocked_by_max_credits"] = max_credits
+        blocked["block_reason"] = reason
+        blocked["block_detail"] = detail
+        blocked["action"] = "quote_and_confirm"
+        return False, blocked
+
+    if max_credits < 0:
+        return _block("invalid_max_credits", "--max-credits must be >= 0")
+
+    if kind == "unknown" or unit is None:
+        return _block(
+            "unknown_pricing",
+            f"Provider {provider!r} has unknown pricing; --max-credits requires known pricing before calling.",
+            enforced_credits=None,
+        )
+
+    if kind == "per_record":
+        if bound_error is not None:
+            return _block(
+                bound_error.split(":", 1)[0],
+                f"Outgoing options contain an invalid or conflicting record bound ({bound_error}).",
+                enforced_credits=None,
+            )
+        if outgoing_bound is None:
+            return _block(
+                "unbounded_record_count",
+                (
+                    f"Per-record provider {provider!r} requires an explicit record bound in --options-json "
+                    f"(one of {', '.join(RECORD_BOUND_KEYS)}) when using --max-credits."
+                ),
+                enforced_credits=None,
+            )
+        if count_override is not None and count_override != outgoing_bound:
+            return _block(
+                "conflicting_count_override",
+                (
+                    f"--estimate-count ({count_override}) conflicts with outgoing request record bound "
+                    f"({outgoing_bound}); --estimate-count cannot override outgoing bounds under --max-credits."
+                ),
+                enforced_credits=unit * outgoing_bound,
+            )
+        enforced_credits = unit * outgoing_bound
+        if enforced_credits > max_credits:
+            return _block(
+                "exceeds_max_credits",
+                f"Enforced max cost ({enforced_credits} credits = {unit} x {outgoing_bound}) exceeds --max-credits {max_credits}.",
+                enforced_credits=enforced_credits,
+            )
+        quote["estimated_records"] = outgoing_bound
+        quote["estimated_credits"] = enforced_credits
+        return True, quote
+
+    # Flat-priced provider
+    if unit > max_credits:
+        return _block(
+            "exceeds_max_credits",
+            f"Flat cost ({unit} credits) exceeds --max-credits {max_credits}.",
+            enforced_credits=unit,
+        )
+    return True, quote
 
 
 def strip_nulls(obj: Any) -> Any:
@@ -248,8 +365,8 @@ def main(argv: list[str] | None = None) -> None:
     p_run.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help="Max stdout bytes (0 for unlimited)")
     p_run.add_argument("--out", default=None, help="Optional file path to save the full raw JSON response")
     p_run.add_argument("--estimate", action="store_true", help="Print estimated credit cost and exit 0 with no API call")
-    p_run.add_argument("--estimate-count", type=int, default=None, help="Record count override for --estimate / --max-credits")
-    p_run.add_argument("--max-credits", type=int, default=None, help="Opt-in budget cap from user; exits with quote if estimate exceeds N")
+    p_run.add_argument("--estimate-count", type=int, default=None, help="Record count for --estimate (never lowers outgoing bounds under --max-credits)")
+    p_run.add_argument("--max-credits", type=int, default=None, help="Strict budget cap; requires known pricing and an explicit outgoing record bound for per-record providers")
 
     args = parser.parse_args(argv)
 
@@ -265,12 +382,18 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps(quote, separators=(",", ":"), ensure_ascii=False))
         return
 
-    if args.max_credits is not None and quote["estimated_credits"] is not None:
-        if quote["estimated_credits"] > args.max_credits:
-            quote["blocked_by_max_credits"] = args.max_credits
-            quote["action"] = "quote_and_confirm"
-            print(json.dumps(quote, separators=(",", ":"), ensure_ascii=False))
-            return
+    if args.max_credits is not None:
+        allowed, checked = check_max_credits(
+            args.provider,
+            args.capability,
+            options,
+            args.max_credits,
+            count_override=args.estimate_count,
+        )
+        if not allowed:
+            print(checked["block_detail"], file=sys.stderr)
+            print(json.dumps(checked, separators=(",", ":"), ensure_ascii=False))
+            raise SystemExit(2)
 
     req_id = args.request_id or str(uuid.uuid4())
     print(f"request_id={req_id}", file=sys.stderr)
