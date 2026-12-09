@@ -1472,6 +1472,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.until(&page, "document.getElementById('chat-title').textContent === 'Reader'", wait);
     let _ = s.eventually(wait, || b.eval_in_frame(&page, &reader_chat, "!!document.querySelector('.msg.agent:not(.streaming)')").ok() == Some(Value::Bool(true)));
     unread_ui(s, api, &mut b, &page, &me, &reader_chat, &shots)?;
+    gardener_ui(s, api, &mut b, &session)?;
     new_chat_ui(s, api, &mut b, &page, &me, &reader_chat, &shots)?;
     launch_late_ui(s, api, &mut b, &page, &me, &reader_chat, &shots)?;
     launch_straight_ui(s, api, &mut b, &page, &me, &reader_chat)?;
@@ -9625,6 +9626,57 @@ fn brains_page_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str) -> Res
     anyhow::ensure!(gone["status"] == 200, "{brain} was not deleted: {gone}");
     anyhow::ensure!(b.until(page, &format!("location.pathname === '/apps' && {} && !{docked}", on_page("apps-page", app)), wait), "Apps did not open again with the brain gone");
     Ok(())
+}
+
+/// Goal: a person sets a brain's Gardener on the Brains page as they use
+/// it (apps-page.js's Gardener panel). Valid: Daily, with the main agent it
+/// picks, and Save says the Gardener is updated, and puts one schedule on
+/// that agent, guarded by the brain's own `gardener_check`. Reverse: Off
+/// and Save says it is off, and takes that schedule away. The brain is
+/// deleted after, so the checks after this one see none of theirs.
+fn gardener_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let r = shell(api, session, "POST", "/api/fragments", Some(&json!({ "label": "household", "template": "brain", "title": "Household" })), &[])?;
+    let brain = r.body["name"].as_str().unwrap_or("").to_string();
+    anyhow::ensure!(r.status == 200 && !brain.is_empty(), "making the brain: {r}");
+    let page = b.open(&format!("{}/brains", api.base))?;
+    let row = format!("document.querySelector({})", js(&format!("#brains-page .app-row[data-fragment=\"{brain}\"]")));
+    anyhow::ensure!(b.until(&page, &format!("!!{row}"), wait), "the brain's row: {}", b.eval(&page, "document.getElementById('brains-page')?.innerText ?? null")?);
+    b.eval(&page, &format!("({row}.querySelector('[data-action=\"gardener\"]').click(), true)"))?;
+    let shown = b.until(&page, &format!("!!{row}.querySelector('.app-gardener-cadence') && !!{row}.querySelector('[data-gardener-agent]')"), wait);
+    anyhow::ensure!(shown, "the Gardener panel: {}", b.eval(&page, &format!("{row}?.innerText ?? null"))?);
+    // a cadence pressed and saved: what the row says once Save is done
+    let save = |b: &mut Browser, cadence: &str| -> Result<(bool, Value)> {
+        let pick = format!("{row}.querySelector('[data-cadence=\"{cadence}\"]')");
+        let button = format!("{row}.querySelector('[data-action=\"gardener-save\"]')");
+        b.eval(&page, &format!("({pick}.click(), true)"))?;
+        let ready = b.until(&page, &format!("{pick}?.getAttribute('aria-pressed') === 'true' && !{button}?.disabled"), wait);
+        anyhow::ensure!(ready, "{cadence}, ready to save: {}", b.eval(&page, &format!("{row}?.innerText ?? null"))?);
+        b.eval(&page, &format!("({button}.click(), true)"))?;
+        let done = b.until(&page, &format!("{button}?.textContent === 'Save' && {button}.disabled && {pick}?.getAttribute('aria-pressed') === 'true' && !!{row}.querySelector('.app-row-said')"), wait);
+        Ok((done, b.eval(&page, &format!("{row}.querySelector('.app-row-said')?.textContent ?? null"))?))
+    };
+    let guarded = |agent: &str| -> Result<Vec<Value>> {
+        let r = shell(api, session, "GET", &format!("/api/f/{agent}/schedules"), None, &[])?;
+        anyhow::ensure!(r.status == 200, "the agent's schedules: {r}");
+        Ok(r.body["schedules"].as_array().into_iter().flatten().filter(|x| x["when"]["fragment"] == brain.as_str() && x["when"]["op"] == "gardener_check").cloned().collect())
+    };
+
+    let (done, said) = save(&mut *b, "daily")?;
+    let agent = b.eval(&page, &format!("{row}.querySelector('[data-gardener-agent]')?.value ?? ''"))?.as_str().unwrap_or("").to_string();
+    let on = if agent.is_empty() { Vec::new() } else { guarded(&agent)? };
+    s.ok(
+        "Daily with their main agent and Save, on the Brains page: the Gardener is updated, and that agent has one schedule, guarded by the brain's own check",
+        done && said == "Gardener updated." && on.len() == 1,
+        json!({ "said": said, "agent": agent, "schedules": on }),
+    );
+    let (done, said) = save(&mut *b, "off")?;
+    let off = if agent.is_empty() { Vec::new() } else { guarded(&agent)? };
+    s.ok("Off and Save turns the Gardener off, and takes its schedule off the agent", done && said == "Gardener turned off." && off.is_empty(), json!({ "said": said, "schedules": off }));
+
+    let gone = shell(api, session, "DELETE", &format!("/api/f/{brain}"), None, &[])?;
+    anyhow::ensure!(gone.status == 200, "deleting the brain: {gone}");
+    b.close(page)
 }
 
 /// An app created while Apps is open appears from the list, and its card is

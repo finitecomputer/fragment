@@ -689,8 +689,9 @@ export function createAppsPage(page, h, shelf = "apps") {
         }
       }
       const res = await h.api("POST", `/api/f/${seg(name)}/ops/gardener_configure`, { id: opId("gc"), input: payload });
+      const out = res.result;
       // the agent the person chose here, or the one the panel showed them
-      await applyGardener(h.api, name, Object.hasOwn(payload, "agent") ? payload.agent : status.agent, res.result);
+      await applyGardener(h.api, name, Object.hasOwn(payload, "agent") ? payload.agent : status.agent, out);
       gardenerDrafts.delete(name);
       gardeners.set(name, await readGardener(f));
       say(name, out?.cadence === "off" ? "Gardener turned off." : "Gardener updated.");
