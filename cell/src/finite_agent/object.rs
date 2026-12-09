@@ -35,8 +35,14 @@ const TURNS_PER_ALARM: usize = 4;
 /// How long a done turn is kept: a record delivered again within it is
 /// still the one turn.
 const DONE_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
-/// The most turns that wait at once; a wake past them is refused.
+/// The most turns that wait at once; a wake past them is refused for now
+/// (`rate_limited`: its outbox tries it again later).
 const WAITING_MAX: i64 = 64;
+/// Tries at a turn's step that failed for a passing reason (reading its
+/// record, its claim, its end), each wait doubling from `RETRY_FIRST_MS`,
+/// about eight minutes in all, before it is given up, logged.
+const TRIES_MAX: i64 = 8;
+const RETRY_FIRST_MS: i64 = 2_000;
 /// The least time between two drafts of a reply (a chat takes at most 10
 /// a second).
 const DRAFT_EVERY_MS: i64 = 250;
@@ -140,7 +146,8 @@ impl Egress {
     }
 
     /// `method path`'s answer as text; one that is not 2xx is an error:
-    /// `not_found` for a 404, `conflict` for a 409 (an id posted before
+    /// `invalid_request`, `forbidden` and `not_found` for a 400, 403 and
+    /// 404 (for good: `again`), `conflict` for a 409 (an id posted before
     /// with another body), else `upstream_failed`, each in its words.
     async fn text(&self, method: Method, path: &str, body: Option<&Value>) -> CellResult<String> {
         let mut resp = self.send("api", method.clone(), &format!("http://api.fragment.internal{path}"), body, None).await?;
@@ -148,6 +155,8 @@ impl Egress {
         let text = resp.text().await?;
         let code = match status {
             200..=299 => return Ok(text),
+            400 => ErrorCode::InvalidRequest,
+            403 => ErrorCode::Forbidden,
             404 => ErrorCode::NotFound,
             409 => ErrorCode::Conflict,
             _ => ErrorCode::UpstreamFailed,
@@ -161,8 +170,12 @@ impl Egress {
     }
 }
 
-/// The model route, streaming (`model`), on the deployment's default route.
-struct ModelRoute(Egress);
+/// The model route, streaming (`model`), on the deployment's default route,
+/// spent in the chat the turn is in (`fragment`: that chat's cap).
+struct ModelRoute {
+    egress: Egress,
+    fragment: String,
+}
 
 #[async_trait(?Send)]
 impl StreamTransport for ModelRoute {
@@ -170,8 +183,8 @@ impl StreamTransport for ModelRoute {
         if let Some(o) = request.as_object_mut() {
             o.remove("model");
         }
-        let url = "http://model.fragment.internal/v1/chat/completions";
-        let resp = self.0.send("model", Method::Post, url, Some(&request), Some("text/event-stream")).await.map_err(|e| ProviderErrorReexport::RequestFailed(e.message))?;
+        let url = format!("http://model.fragment.internal/v1/chat/completions?fragment={}", self.fragment);
+        let resp = self.egress.send("model", Method::Post, &url, Some(&request), Some("text/event-stream")).await.map_err(|e| ProviderErrorReexport::RequestFailed(e.message))?;
         sse_lines(resp).await
     }
 }
@@ -242,17 +255,23 @@ impl DraftSink for Drafts {
     }
 }
 
-/// A turn as its wake left it.
-#[derive(Deserialize)]
+/// A turn as its wake left it, its tries and, claimed, its end once known.
+#[derive(Deserialize, Clone)]
 struct Turn {
     fragment: String,
     channel: String,
     seq: i64,
+    at: i64,
     agent: String,
     identity: String,
     owner: String,
     name: String,
+    tries: i64,
+    end_body: Option<String>,
 }
+
+/// A turn row's columns, as `Turn` reads them.
+const COLUMNS: &str = "fragment, channel, seq, at, agent, identity, owner, name, tries, end_body";
 
 /// The record a turn is about, as the chat's page answers it.
 #[derive(Deserialize)]
@@ -344,8 +363,11 @@ impl DurableObject for FiniteAgentCell {
         if self.schema.refused_alarm(&self.state, None).await? {
             return Response::ok("");
         }
-        if let Err(e) = self.run_waiting().await {
+        // failed, the alarm is the platform's to run again (Cloudflare
+        // retries an alarm that throws)
+        if let Err(e) = self.run_due().await {
             console_error!("{}", json!({ "event": "finite.turns_failed", "error": e.message }));
+            return Err(worker::Error::RustError(e.message));
         }
         if let Err(e) = self.compact().await {
             console_error!("{}", json!({ "event": "finite.compact_failed", "error": e.message }));
@@ -397,25 +419,39 @@ impl FiniteAgentCell {
         struct Count {
             n: i64,
         }
-        let cause = || vec![w.fragment.as_str().into(), w.channel.as_str().into(), SqlStorageValue::Integer(w.seq)];
-        let known: Vec<Count> = self.rows("SELECT COUNT(*) AS n FROM turns WHERE fragment = ? AND channel = ? AND seq = ?", cause())?;
+        let cause = || vec![w.fragment.as_str().into(), w.channel.as_str().into(), SqlStorageValue::Integer(w.seq), SqlStorageValue::Integer(w.at)];
+        let known: Vec<Count> = self.rows("SELECT COUNT(*) AS n FROM turns WHERE fragment = ? AND channel = ? AND seq = ? AND at = ?", cause())?;
         let waiting: Vec<Count> = self.rows("SELECT COUNT(*) AS n FROM turns WHERE state = 'waiting'", vec![])?;
         if known[0].n == 0 && waiting[0].n >= WAITING_MAX {
-            return Err(CellError::new(ErrorCode::WontWake, format!("{WAITING_MAX} records already wait for this agent")));
+            return Err(CellError::new(ErrorCode::RateLimited, format!("{WAITING_MAX} records already wait for this agent: try again later")));
         }
         let mut binds = cause();
-        binds.extend([w.agent.as_str().into(), w.identity.as_str().into(), w.owner.as_str().into(), w.name.as_str().into(), SqlStorageValue::Integer(now)]);
-        self.sql().exec("INSERT OR IGNORE INTO turns (fragment, channel, seq, agent, identity, owner, name, state, woken_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?)", binds)?;
+        binds.extend([w.agent.as_str().into(), w.identity.as_str().into(), w.owner.as_str().into(), w.name.as_str().into(), SqlStorageValue::Integer(now), SqlStorageValue::Integer(now)]);
+        self.sql().exec("INSERT OR IGNORE INTO turns (fragment, channel, seq, at, agent, identity, owner, name, state, woken_at, next_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)", binds)?;
         self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(now as f64)))).await?;
         Ok(Heard { bytes: self.sql().database_size() as u64 })
     }
 
-    /// Its agent left the platform, or ended: its running turn is cut and
-    /// all it kept goes (search_index/object.rs `end`, less the mark: a
-    /// wake after is its agent's next time on the platform).
+    /// Its agent left the platform, or ended: its running turn is cut, each
+    /// claimed turn ends (best effort: its agent fragment signs for it
+    /// until this answers), and all it kept goes (search_index/object.rs
+    /// `end`, less the mark: a wake after is its agent's next time on the
+    /// platform).
     async fn forget(&self) -> CellResult<bool> {
         if let Some(cut) = self.running.borrow_mut().take() {
             cut.cancel();
+        }
+        let open: Vec<Turn> = self.rows(&format!("SELECT {COLUMNS} FROM turns WHERE state = 'running'"), vec![])?;
+        for t in &open {
+            let id = turn_id(t);
+            let body = match &t.end_body {
+                Some(b) => crate::json_text(b).unwrap_or_else(|_| end_json(&id, Outcome::Stopped)),
+                None => end_json(&id, Outcome::Stopped),
+            };
+            let egress = Egress { raw: self.raw.clone(), agent: t.agent.clone() };
+            if let Err(e) = self.post_end(&egress, &t.fragment, &id, &body).await {
+                console_error!("{}", json!({ "event": "finite.unended", "agent": t.agent, "turn": id, "error": e.message }));
+            }
         }
         self.state.storage().delete_all().await?;
         self.state.storage().delete_alarm().await?;
@@ -423,56 +459,91 @@ impl FiniteAgentCell {
         Ok(true)
     }
 
-    /// Turns another life left running end lost; then the waiting ones
-    /// run, oldest first, at most `TURNS_PER_ALARM`, the alarm set again
-    /// for any still waiting.
-    async fn run_waiting(&self) -> CellResult<()> {
-        const COLUMNS: &str = "fragment, channel, seq, agent, identity, owner, name";
-        let lost: Vec<Turn> = self.rows(&format!("SELECT {COLUMNS} FROM turns WHERE state = 'running'"), vec![])?;
-        for t in &lost {
-            let id = turn_id(t);
-            let egress = Egress { raw: self.raw.clone(), agent: t.agent.clone() };
-            let _ = self.end(&egress, &t.fragment, &id, Outcome::Failed(LOST.into())).await;
-            self.done(t)?;
+    /// Claimed turns whose end is still to post (this life's that failed to
+    /// post it, or another life's, lost) end; then the waiting ones run,
+    /// oldest first, at most `TURNS_PER_ALARM`, the alarm set again for the
+    /// soonest still to do.
+    async fn run_due(&self) -> CellResult<()> {
+        let now = js::now_ms();
+        let due = vec![SqlStorageValue::Integer(now)];
+        let open: Vec<Turn> = self.rows(&format!("SELECT {COLUMNS} FROM turns WHERE state = 'running' AND next_at <= ?"), due.clone())?;
+        for t in &open {
+            self.close(t).await?;
         }
         for _ in 0..TURNS_PER_ALARM {
-            let next: Vec<Turn> = self.rows(&format!("SELECT {COLUMNS} FROM turns WHERE state = 'waiting' ORDER BY woken_at, seq LIMIT 1"), vec![])?;
-            let Some(t) = next.into_iter().next() else { return Ok(()) };
+            let next: Vec<Turn> = self.rows(&format!("SELECT {COLUMNS} FROM turns WHERE state = 'waiting' AND next_at <= ? ORDER BY woken_at, seq LIMIT 1"), due.clone())?;
+            let Some(t) = next.into_iter().next() else { break };
             let cut = CancellationToken::new();
             self.running.replace(Some(cut.clone()));
-            self.run(&t, &cut).await;
+            let ran = self.run(&t, &cut).await;
             self.running.replace(None);
             // forgotten while it ran: nothing of it is left to write
             if cut.is_cancelled() {
                 return Ok(());
             }
-            self.done(&t)?;
+            ran?;
         }
-        let now = js::now_ms();
-        self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(now as f64)))).await?;
+        #[derive(Deserialize)]
+        struct Soonest {
+            at: Option<i64>,
+        }
+        let soonest: Vec<Soonest> = self.rows("SELECT MIN(next_at) AS at FROM turns WHERE state IN ('waiting', 'running')", vec![])?;
+        if let Some(at) = soonest.into_iter().next().and_then(|s| s.at) {
+            let at = at.max(js::now_ms());
+            self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(at as f64)))).await?;
+        }
         Ok(())
     }
 
     fn done(&self, t: &Turn) -> CellResult<()> {
         let mut binds = vec![SqlStorageValue::Integer(js::now_ms())];
         binds.extend(key(t));
-        self.sql().exec("UPDATE turns SET state = 'done', ended_at = ? WHERE fragment = ? AND channel = ? AND seq = ?", binds)?;
+        self.sql().exec("UPDATE turns SET state = 'done', ended_at = ?, end_body = NULL WHERE fragment = ? AND channel = ? AND seq = ? AND at = ?", binds)?;
         Ok(())
     }
 
-    /// One turn: its record read, and, when it is for its agent, its claim
-    /// (`turn.start`), its answer and its end, on the chat's `work`.
-    async fn run(&self, t: &Turn, cut: &CancellationToken) {
-        let egress = Egress { raw: self.raw.clone(), agent: t.agent.clone() };
-        let heard = match self.heard(&egress, t).await {
-            Ok(Some(h)) => h,
-            Ok(None) => return,
-            Err(e) => {
-                console_error!("{}", json!({ "event": "finite.unread", "agent": t.agent, "fragment": t.fragment, "seq": t.seq, "error": e.message }));
-                return;
-            }
+    /// A step of `t` failed: tried again after a wait that doubles, as it
+    /// stands, or given up after `TRIES_MAX`, or at once when it is refused
+    /// for good (the chat gone, or its agent no longer in it).
+    fn again(&self, t: &Turn, step: &str, e: &CellError) -> CellResult<()> {
+        console_error!("{}", json!({ "event": format!("finite.{step}"), "agent": t.agent, "fragment": t.fragment, "seq": t.seq, "tries": t.tries + 1, "error": e.message }));
+        let for_good = matches!(e.code, ErrorCode::InvalidRequest | ErrorCode::Forbidden | ErrorCode::NotFound);
+        if for_good || t.tries + 1 >= TRIES_MAX {
+            return self.done(t);
+        }
+        let mut binds = vec![SqlStorageValue::Integer(js::now_ms() + (RETRY_FIRST_MS << t.tries))];
+        binds.extend(key(t));
+        self.sql().exec("UPDATE turns SET tries = tries + 1, next_at = ? WHERE fragment = ? AND channel = ? AND seq = ? AND at = ?", binds)?;
+        Ok(())
+    }
+
+    /// A claimed turn's end, as it is known (else lost), posted; once on
+    /// `work` (or there before), the turn is done.
+    async fn close(&self, t: &Turn) -> CellResult<()> {
+        let id = turn_id(t);
+        let body = match &t.end_body {
+            Some(b) => crate::json_text(b).map_err(|e| CellError::host(format!("a turn's end: {e}")))?,
+            None => end_json(&id, Outcome::Failed(LOST.into())),
         };
-        let (message, members) = heard;
+        let egress = Egress { raw: self.raw.clone(), agent: t.agent.clone() };
+        match self.post_end(&egress, &t.fragment, &id, &body).await {
+            // a 409: it ended before, in other words
+            Ok(()) => self.done(t),
+            Err(e) if e.code == ErrorCode::Conflict => self.done(t),
+            Err(e) => self.again(t, "unended", &e),
+        }
+    }
+
+    /// One turn: its record read, and, when it is for its agent, its claim
+    /// (`turn.start`), its answer and its end, on the chat's `work`. A step
+    /// that fails for a passing reason is tried again (`again`).
+    async fn run(&self, t: &Turn, cut: &CancellationToken) -> CellResult<()> {
+        let egress = Egress { raw: self.raw.clone(), agent: t.agent.clone() };
+        let (message, members) = match self.heard(&egress, t).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return self.done(t),
+            Err(e) => return self.again(t, "unread", &e),
+        };
         let id = turn_id(t);
         let mut start = json!({
             "kind": "turn.start", "turn": id, "asker": message.asker, "agent": npub::display(&t.identity),
@@ -485,10 +556,11 @@ impl FiniteAgentCell {
         let claimed = egress.api(Method::Post, &work, Some(&json!({ "id": format!("wk:{id}:start"), "body": start }))).await;
         let outcome = match claimed {
             Ok(_) => {
-                // claimed: a life that ends before its end leaves it lost
-                if let Err(e) = self.sql().exec("UPDATE turns SET state = 'running' WHERE fragment = ? AND channel = ? AND seq = ?", key(t)) {
-                    console_error!("{}", json!({ "event": "finite.unmarked", "turn": id, "error": e.to_string() }));
-                }
+                // claimed: from now its end is owed, by this life or, should
+                // it end first, the next (`close`)
+                let mut binds = vec![SqlStorageValue::Integer(js::now_ms())];
+                binds.extend(key(t));
+                self.sql().exec("UPDATE turns SET state = 'running', tries = 0, next_at = ? WHERE fragment = ? AND channel = ? AND seq = ? AND at = ?", binds)?;
                 match self.answer(&egress, t, &id, &message, &members, cut).await {
                     Ok(o) => o,
                     Err(e) => Outcome::Failed(e.message),
@@ -496,17 +568,18 @@ impl FiniteAgentCell {
             }
             // claimed by a life before this one, which ended before its end
             Err(e) if e.code == ErrorCode::Conflict => Outcome::Failed(LOST.into()),
-            Err(e) => {
-                console_error!("{}", json!({ "event": "finite.unclaimed", "agent": t.agent, "turn": id, "error": e.message }));
-                return;
-            }
+            // the same claim again is the same record (this life's own words)
+            Err(e) => return self.again(t, "unclaimed", &e),
         };
         if cut.is_cancelled() {
-            return;
+            return Ok(());
         }
-        if let Err(e) = self.end(&egress, &t.fragment, &id, outcome).await {
-            console_error!("{}", json!({ "event": "finite.unended", "agent": t.agent, "turn": id, "error": e.message }));
-        }
+        let body = end_json(&id, outcome);
+        let mut binds = vec![body.to_string().into()];
+        binds.extend(key(t));
+        self.sql().exec("UPDATE turns SET state = 'running', end_body = ?, tries = 0 WHERE fragment = ? AND channel = ? AND seq = ? AND at = ?", binds)?;
+        let ended = Turn { end_body: Some(body.to_string()), tries: 0, ..t.clone() };
+        self.close(&ended).await
     }
 
     /// The record a turn names, as the message its agent answers, with the
@@ -530,11 +603,11 @@ impl FiniteAgentCell {
     /// whole, both in its memory.
     async fn answer(&self, egress: &Egress, t: &Turn, id: &str, message: &Message, members: &[MemberRow], cut: &CancellationToken) -> CellResult<Outcome> {
         let status: Status = egress.api_as(&format!("/api/f/{}/status", t.fragment)).await?;
-        // all its memory only where its owner is the one person, in a chat
-        // no one else may read; elsewhere, this chat's alone
-        let owner = npub::display(&t.owner);
-        let others = members.iter().any(|m| m.kind.as_deref() != Some("agent") && npub::display(&m.principal) != owner);
-        let private = status.visibility == "members" && npub::display(&status.owner) == owner && !others;
+        // all its memory only where its owner alone reads with it
+        let (owner, me) = (npub::display(&t.owner), npub::display(&t.identity));
+        let listed: Vec<String> = members.iter().map(|m| npub::display(&m.principal)).collect();
+        let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
+        let private = heard::owner_alone(&me, &owner, &npub::display(&status.owner), &status.visibility, &listed);
         let (scope, kept_as) = match private {
             true => (AccessScope::OwnerAll, "private".to_string()),
             false => (AccessScope::SingleChat(t.fragment.clone()), format!("shared:{}", t.fragment)),
@@ -551,11 +624,16 @@ impl FiniteAgentCell {
             if t.name.is_empty() { &t.agent } else { &t.name },
             clip_utf8(&soul, SOUL_MAX_BYTES)
         );
+        // forgotten while it read: nothing of it is written again
+        if cut.is_cancelled() {
+            return Ok(Outcome::Stopped);
+        }
         let memory = self.memory();
         let asked_at = js::now_ms();
         memory.append_log(&t.fragment, &title, &kept_as, "user", &message.text, asked_at).map_err(|e| CellError::host(e.to_string()))?;
+        let route = ModelRoute { egress: egress.clone(), fragment: t.fragment.clone() };
         #[allow(clippy::arc_with_non_send_sync)]
-        let provider = Arc::new(StreamingOpenAiProvider::new("fragment", ProviderDialect::WorkersAi, ThinkingEffort::Low, Arc::new(ModelRoute(egress.clone()))));
+        let provider = Arc::new(StreamingOpenAiProvider::new("fragment", ProviderDialect::WorkersAi, ThinkingEffort::Low, Arc::new(route)));
         let draft = format!("/api/f/{}/channels/{CHAT}/draft", t.fragment);
         #[allow(clippy::arc_with_non_send_sync)]
         let drafts = Arc::new(Drafts { egress: egress.clone(), path: draft.clone(), turn: id.to_string(), last: Cell::new(0) });
@@ -571,18 +649,16 @@ impl FiniteAgentCell {
         if !text.is_empty() {
             let reply = json!({ "id": format!("rp:{id}:1"), "body": { "text": text, "turn": id } });
             egress.api(Method::Post, &format!("/api/f/{}/channels/{CHAT}", t.fragment), Some(&reply)).await?;
+            if cut.is_cancelled() {
+                return Ok(Outcome::Stopped);
+            }
             memory.append_log(&t.fragment, &title, &kept_as, "assistant", &text, js::now_ms()).map_err(|e| CellError::host(e.to_string()))?;
         }
         Ok(if done.stopped { Outcome::Stopped } else { Outcome::Idle })
     }
 
-    /// A turn's end on `work`.
-    async fn end(&self, egress: &Egress, fragment: &str, id: &str, outcome: Outcome) -> CellResult<()> {
-        let body = match outcome {
-            Outcome::Idle => json!({ "kind": "turn.end", "turn": id, "outcome": "idle" }),
-            Outcome::Stopped => json!({ "kind": "turn.end", "turn": id, "outcome": "stopped" }),
-            Outcome::Failed(why) => json!({ "kind": "turn.end", "turn": id, "outcome": "error", "error": why.chars().take(ERROR_MAX_CHARS).collect::<String>() }),
-        };
+    /// A turn's end, `body`, on `work`.
+    async fn post_end(&self, egress: &Egress, fragment: &str, id: &str, body: &Value) -> CellResult<()> {
         egress.api(Method::Post, &format!("/api/f/{fragment}/channels/work"), Some(&json!({ "id": format!("wk:{id}:end"), "body": body }))).await.map(drop)
     }
 
@@ -604,7 +680,16 @@ impl FiniteAgentCell {
 
 /// A turn's row's key.
 fn key(t: &Turn) -> Vec<SqlStorageValue> {
-    vec![t.fragment.as_str().into(), t.channel.as_str().into(), SqlStorageValue::Integer(t.seq)]
+    vec![t.fragment.as_str().into(), t.channel.as_str().into(), SqlStorageValue::Integer(t.seq), SqlStorageValue::Integer(t.at)]
+}
+
+/// A turn's end (`turn.end`'s `outcome`, and `error`'s words).
+fn end_json(id: &str, outcome: Outcome) -> Value {
+    match outcome {
+        Outcome::Idle => json!({ "kind": "turn.end", "turn": id, "outcome": "idle" }),
+        Outcome::Stopped => json!({ "kind": "turn.end", "turn": id, "outcome": "stopped" }),
+        Outcome::Failed(why) => json!({ "kind": "turn.end", "turn": id, "outcome": "error", "error": why.chars().take(ERROR_MAX_CHARS).collect::<String>() }),
+    }
 }
 
 /// A turn's id (docs/chat-records.md, "Turns"): the first 24 hex digits of

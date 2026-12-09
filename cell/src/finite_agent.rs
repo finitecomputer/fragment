@@ -48,10 +48,11 @@ pub use object::FiniteAgentCell;
 /// The channel a platform-hosted agent follows in a place, and answers in.
 pub(crate) const CHAT: &str = "chat";
 
-/// Record `seq` of `channel` in `fragment`, for agent `identity` (the
-/// object's own), whose agent fragment is `agent`, whose owner is `owner`
-/// and whose name (its face's title, else none) is `name`: a turn to run,
-/// unless it is one already.
+/// Record `seq` of `channel` in `fragment`, said at `at` (ms; none known,
+/// 0), for agent `identity` (the object's own), whose agent fragment is
+/// `agent`, whose owner is `owner` and whose name (its face's title, else
+/// none) is `name`: a turn to run, unless it is one already. A wake past the
+/// turns that may wait is `rate_limited`, for its outbox to try again.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Wake {
     pub agent: String,
@@ -61,6 +62,7 @@ pub(crate) struct Wake {
     pub fragment: String,
     pub channel: String,
     pub seq: i64,
+    pub at: i64,
 }
 
 impl Call for Wake {

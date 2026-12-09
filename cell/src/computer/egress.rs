@@ -476,10 +476,12 @@ pub(crate) async fn egress_model(mut req: Request, env: &Env, ctx: &Context, hos
             headers.set(k, &v)?;
         }
     }
+    // its query goes on: `fragment`, the place the call is spent in (its cap)
+    let query = req.url()?.query().map(|q| format!("?{q}")).unwrap_or_default();
     let body = crate::read_body(&mut req, max).await?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(headers).with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
-    let api = Request::new_with_init(&format!("http://api.fragment.internal{route}"), &init)?;
+    let api = Request::new_with_init(&format!("http://api.fragment.internal{route}{query}"), &init)?;
     as_agent(api, env, ctx, host, true).await
 }
 

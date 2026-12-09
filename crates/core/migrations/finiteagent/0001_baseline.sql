@@ -3,13 +3,16 @@
 -- it keeps is derived, and all of it goes when its agent leaves the
 -- platform or ends.
 --
--- `turns`: a record its agent was woken for, by its cause, so a record
--- delivered twice is one turn; what its wake said of the agent (its agent
--- fragment, identity, owner and name); its state (`waiting`, `running`,
--- `done`) and when it was woken and ended. A done turn goes a day on.
+-- `turns`: a record its agent was woken for, by its cause (with when it
+-- was said: a chat made again under its name numbers its records anew), so
+-- a record delivered twice is one turn; what its wake said of the agent
+-- (its agent fragment, identity, owner and name); its state (`waiting`;
+-- `running`, claimed, its end still to post: `end_body` once known, else
+-- it was lost; `done`), when it was woken, may next be tried and ended,
+-- and its tries. A done turn goes a day on.
 CREATE TABLE IF NOT EXISTS turns (
-  fragment TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, agent TEXT NOT NULL, identity TEXT NOT NULL, owner TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, woken_at INTEGER NOT NULL, ended_at INTEGER, PRIMARY KEY (fragment, channel, seq));
-CREATE INDEX IF NOT EXISTS turns_by_state ON turns (state, woken_at);
+  fragment TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, agent TEXT NOT NULL, identity TEXT NOT NULL, owner TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, woken_at INTEGER NOT NULL, next_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, end_body TEXT, ended_at INTEGER, PRIMARY KEY (fragment, channel, seq, at));
+CREATE INDEX IF NOT EXISTS turns_by_state ON turns (state, next_at);
 -- Its memory (crates/finite-agent, `memory`): each message it read or
 -- said (`log`), their words indexed (`log_fts`), each chat's counts
 -- (`chat_index_mv`), and the summaries' tree and view it is shown.
