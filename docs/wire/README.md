@@ -1053,6 +1053,7 @@ out. `GET /api/notices`: the signer's notices, the most pressing first.
 
 | field | type | | |
 | --- | --- | --- | --- |
+| `changelog` | `string` or `null` | optional | The deployment's changelog fragment URL, when configured (`changelog_fragment`). |
 | `notices` | `array` of [`Notice`](#notice) | required |  |
 
 ### `Offer`
