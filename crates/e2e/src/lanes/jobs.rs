@@ -1738,6 +1738,28 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
         r.status == 200 && fired && rec["principal"] == own.as_str() && rec["author"] == "platform" && rec["asker"] == editor_id.as_str() && rec["body"] == theirs,
         &rec,
     );
+    // early, only on its asker's word: a fire appends it as theirs, so no
+    // one else fires it, not even the owner and not even forced
+    let fire = |who: &Keys| api.signed(who, "POST", &format!("{path}/{sid}/fire"), Some(&json!({ "force": true })));
+    let before = pinged().len();
+    let (by_owner, by_viewer) = (fire(&owner)?, fire(&viewer)?);
+    let unasked = pinged().len();
+    let by_asker = fire(&editor)?;
+    let rec = pinged().last().cloned().unwrap_or_default();
+    s.ok(
+        "a schedule fires early only for its asker: the owner, who did not ask for it, is refused even forced (403), a viewer too, and nothing is appended; its asker fires it, written for them",
+        by_owner.status == 403
+            && by_owner.message().contains("only for whoever asked for it")
+            && by_viewer.status == 403
+            && unasked == before
+            && by_asker.status == 200
+            && by_asker.body["fired"] == true
+            && pinged().len() == before + 1
+            && rec["asker"] == editor_id.as_str()
+            && rec["schedule"] == json!(sid)
+            && rec["body"] == theirs,
+        json!({ "owner": by_owner.body, "viewer": by_viewer.body, "asker": by_asker.body, "record": rec }),
+    );
     // one kept from before askers (its asker unset) is its maker's all the same
     let legacy = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "legacy-schedule", "schedule": sid })))?;
     let before = pinged().len();
