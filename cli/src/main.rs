@@ -210,7 +210,7 @@ enum Cmd {
     Init {
         /// Fragment name (also the folder name, created in the current dir)
         name: String,
-        /// Template name: todo (default) | blank | inbox | notes | calories | doc | slides | board (`fragment new --list`)
+        /// Template name: todo (default) | blank | inbox | notes | calories | changelog | doc | slides | board (`fragment new --list`)
         #[arg(long)]
         template: Option<String>,
         /// Display name (default: derived from the app's label, never the template's "Blank")
@@ -549,7 +549,7 @@ enum Cmd {
     New {
         /// Target directory (created if missing)
         dir: Option<PathBuf>,
-        /// Template name: todo (default) | blank | inbox | notes | calories | doc | slides | board (`fragment new --list`)
+        /// Template name: todo (default) | blank | inbox | notes | calories | changelog | doc | slides | board (`fragment new --list`)
         #[arg(long)]
         template: Option<String>,
         /// List available templates
@@ -706,6 +706,47 @@ enum OperatorCmd {
     Log {
         #[arg(long)]
         before: Option<u64>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Publish a broadcast notification to users (`POST /api/admin/notifications`)
+    Notify {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        text: Option<String>,
+        /// Target audience: all (default), seats, or guests
+        #[arg(long, default_value = "all")]
+        audience: String,
+        /// Severity level: info (default) or warn
+        #[arg(long, default_value = "info")]
+        level: String,
+        /// Also show as a banner above chat (default: inbox only)
+        #[arg(long)]
+        banner: bool,
+        /// Link to the deployment's changelog fragment (optional anchor, e.g. 2026-12-04)
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        changelog: Option<String>,
+        /// Custom action button label (paired with --action-open)
+        #[arg(long)]
+        action_label: Option<String>,
+        /// Custom action target (`changelog`, `changelog#<anchor>`, `/settings#...`, https://, or mailto:)
+        #[arg(long)]
+        action_open: Option<String>,
+        /// Automatically expire this notification after this many days
+        #[arg(long)]
+        expires_days: Option<u32>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// List broadcast notifications (`GET /api/admin/notifications`)
+    Notifications {
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Retract a broadcast notification (`DELETE /api/admin/notifications/<id>`)
+    Unnotify {
+        id: String,
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
@@ -2338,6 +2379,73 @@ fn run(cli: Cli) -> Result<()> {
                 Some("withdrawn") if v["why"].is_null() => println!("{}  (the roster dropped it: offered again once a roster lists it)", move_line(&v)),
                 Some(_) => println!("{}", move_line(&v)),
             }
+            return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::Notify { title, text, audience, level, banner, changelog, action_label, action_open, expires_days, key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let (label, open) = match (changelog, action_label, action_open) {
+                (Some(anchor), label, None) => {
+                    let open = if anchor.is_empty() { "changelog".to_string() } else { format!("changelog#{}", anchor.trim_start_matches('#')) };
+                    (Some(label.unwrap_or_else(|| "What's new".into())), Some(open))
+                }
+                (None, label, open) => (label, open),
+                (Some(_), _, Some(_)) => return Err(usage("use either --changelog or --action-open, not both")),
+            };
+            let mut body = json!({
+                "title": title,
+                "audience": audience,
+                "level": level,
+                "quiet": !banner,
+            });
+            if let Some(t) = text {
+                body["text"] = json!(t);
+            }
+            if let Some(l) = label {
+                body["actionLabel"] = json!(l);
+            }
+            if let Some(o) = open {
+                body["actionOpen"] = json!(o);
+            }
+            if let Some(days) = expires_days {
+                if days == 0 {
+                    return Err(usage("--expires-days must be at least 1"));
+                }
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| anyhow::anyhow!("system clock before epoch"))?
+                    .as_millis() as i64;
+                body["expiresAt"] = json!(now_ms.saturating_add(i64::from(days) * 24 * 3_600 * 1_000));
+            }
+            let v = admin_answer(&c, c.post_json("/api/admin/notifications", &body)?)?;
+            json_exit(j, &v);
+            println!("{}  {} ({})", v["id"].as_str().unwrap_or("?"), v["title"].as_str().unwrap_or("?"), v["audience"].as_str().unwrap_or("?"));
+            return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::Notifications { key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let v = admin_answer(&c, c.get("/api/admin/notifications")?)?;
+            json_exit(j, &v);
+            for a in v["announcements"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {}  {}  {}{}",
+                    a["id"].as_str().unwrap_or("?"),
+                    a["audience"].as_str().unwrap_or("?"),
+                    a["title"].as_str().unwrap_or("?"),
+                    if a["quiet"] == true { "inbox" } else { "banner+inbox" },
+                    if a["retractedAt"].is_null() { "" } else { "  [retracted]" }
+                );
+            }
+            return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::Unnotify { id, key_file } } => {
+            anyhow::ensure!(
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "invalid notification id {id:?}"
+            );
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let v = admin_answer(&c, c.delete(&format!("/api/admin/notifications/{id}"))?)?;
+            json_exit(j, &v);
+            println!("retracted {}", v["id"].as_str().unwrap_or("?"));
             return Ok(());
         }
         Cmd::Operator { sub: OperatorCmd::Log { before, key_file } } => {
