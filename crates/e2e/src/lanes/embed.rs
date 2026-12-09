@@ -149,8 +149,10 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     };
     let page = b.open_watched("about:blank")?;
     let phone = b.authenticator(&page)?;
-    let ada = "ada@home.e2e.test";
-    let (asked, _, _) = ask(port, inviter, ada, "embed")?;
+    // an email of its own: the passkeys section's door made ada's on this
+    // node, and the platform keeps an email to the one account it met
+    let eve = "eve@embed.e2e.test";
+    let (asked, _, _) = ask(port, inviter, eve, "embed")?;
     let invite = asked.body["invite"].as_str().unwrap_or("").to_string();
     b.navigate(&page, &invite)?;
     anyhow::ensure!(ready(&mut b, &page), "the invite's page is ready");
@@ -168,7 +170,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     // the passkey, the platform's callback
     b.eval_in_frame(&page, &base, "document.querySelector('a.splash-secondary').click()")?;
     anyhow::ensure!(until_in_frame(&mut b, &page, &door, "document.querySelector('main')?.dataset.ready === '1'"), "the frame reached the door's sign-in");
-    let fill = format!("(() => {{ const f = document.getElementById('signin'); f.email.value = {}; f.requestSubmit(); }})()", json!(ada));
+    let fill = format!("(() => {{ const f = document.getElementById('signin'); f.email.value = {}; f.requestSubmit(); }})()", json!(eve));
     b.eval_in_frame(&page, &door, &fill)?;
     let signed_in = until_in_frame(&mut b, &page, &base, SIGNED_IN);
     let me = b.eval_in_frame(&page, &base, "fetch('/api/identities/me', { headers: { 'x-fragment-shell': '1' } }).then((r) => r.json()).then((j) => j.email)").unwrap_or(Value::Null);
@@ -182,7 +184,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     b.close(own)?;
     s.ok(
         "the person signs in in the frame by their passkey, as anywhere; the session's cookie lives in the embedder's partition alone, and the home's own page stays signed out (401)",
-        signed_in && me == ada && partitioned && at_home == json!(401),
+        signed_in && me == eve && partitioned && at_home == json!(401),
         json!({ "signed in": signed_in, "email": me, "cookies": shown(&jar), "home's own page": at_home }),
     );
     let shots = s.dir("embed");
@@ -253,7 +255,7 @@ const said = go.closest('[data-provider]').querySelector('.provider-said'); cons
     s.ok("signing out in the frame ends the session, and its cookie leaves the embedder's partition", out && left.is_empty(), json!({ "signed out": out, "cookies": shown(&left) }));
 
     // top-level, the same platform signs in as it always did: its own cookie
-    let top = sign_in(&mut b, &page, api, &door, ada)?;
+    let top = sign_in(&mut b, &page, api, &door, eve)?;
     let own: Vec<Value> = b.cookies()?.into_iter().filter(session).collect();
     s.ok(
         "signed in top-level on the same platform, the session's cookie is the platform's own (no partition), as without an embedder",
