@@ -860,6 +860,23 @@ fn hermes_steps(logs: &str, from: u64, required: &[&str]) -> String {
     lead.chain(steps.iter().map(|e| format!("{}@{}+{}{}", e["step"].as_str().unwrap_or("?"), at(e), e["ms"], if e["failed"] == true { "!" } else { "" }))).collect::<Vec<_>>().join(", ")
 }
 
+/// Hermes' steps in `c`'s log since `from` (`hermes_steps`), once each of
+/// `required` is timed: a start's own steps may end after its first turn
+/// has answered (its wiring's end outlasts the turn's), so they are waited
+/// for, at most 30 s.
+async fn hermes_steps_in(c: &Container, from: u64, required: &[&str]) -> String {
+    let t = Instant::now();
+    loop {
+        let logs = c.logs();
+        let events = events_since(&logs, from);
+        let timed = |step: &&str| events.iter().any(|e| e["event"] == "hermes.step" && e["step"] == *step);
+        if required.iter().all(timed) || t.elapsed() > Duration::from_secs(30) {
+            return hermes_steps(&logs, from, required);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// The image's events logged since `from` (ms since the epoch), in order.
 fn events_since(logs: &str, from: u64) -> Vec<serde_json::Value> {
     logs.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).filter(|e: &serde_json::Value| e["at"].as_u64().is_some_and(|at| at >= from)).collect()
@@ -907,7 +924,7 @@ async fn a_cold_wake_by_its_steps() {
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
     fake.until(180_000, "the first start's reply", answered(&first)).await;
     eprintln!("hermes: a first start, its steps since docker run: {}", cold_steps(&c.logs(), from, &fake, &chat, &first, &model));
-    eprintln!("hermes: a first start, Hermes' own: {}", hermes_steps(&c.logs(), from, HERMES_STEPS));
+    eprintln!("hermes: a first start, Hermes' own: {}", hermes_steps_in(&c, from, HERMES_STEPS).await);
     for wake in 1..=5 {
         let (_, code) = c.sigterm();
         assert_eq!(code, 0, "a clean stop before wake {wake}");
@@ -916,7 +933,7 @@ async fn a_cold_wake_by_its_steps() {
         c.start();
         fake.until(180_000, "a snapshot wake's reply", answered(&message)).await;
         eprintln!("hermes: snapshot wake {wake}, its steps since its start: {}", cold_steps(&c.logs(), from, &fake, &chat, &message, &model));
-        eprintln!("hermes: snapshot wake {wake}, Hermes' own: {}", hermes_steps(&c.logs(), from, HERMES_STEPS));
+        eprintln!("hermes: snapshot wake {wake}, Hermes' own: {}", hermes_steps_in(&c, from, HERMES_STEPS).await);
         // the last life is ended, and each profile written, before the gateway starts
         let events = events_since(&c.logs(), from);
         let gateway = at_event(&events, "boot.ready", None);
