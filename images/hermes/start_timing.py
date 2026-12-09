@@ -25,6 +25,7 @@ import functools
 import inspect
 import json
 import os
+import queue
 import threading
 import time
 
@@ -32,17 +33,51 @@ import time
 # wake waits on (a later, warm turn is not what this measures).
 FIRST_CALLS = 3
 
+# Lines waiting for the writer: more than every step's first calls; one
+# past it is dropped, never waited for.
+LINES_WAITING = 256
+
 _lock = threading.Lock()
 _calls = {}
+_lines = queue.Queue(maxsize=LINES_WAITING)
+_writer = None
+
+
+def _write(lines):
+    while True:
+        line = lines.get()
+        try:
+            os.write(2, line)
+        except Exception:
+            pass
+
+
+def _forked():
+    # a child forked without exec has none of its parent's threads, and
+    # maybe a lock its writer held: its own queue, and its own writer
+    global _lines, _writer, _lock
+    _lock = threading.Lock()
+    _lines = queue.Queue(maxsize=LINES_WAITING)
+    _writer = None
+
+
+os.register_at_fork(after_in_child=_forked)
 
 
 def say(event, **fields):
-    """One line on stderr, written whole (a short line is one write, so
-    lines from threads never interleave). Never raises."""
+    """One line on stderr, written whole by a thread of its own, so lines
+    never interleave and the caller never waits on stderr: a full pipe
+    would otherwise hold Hermes' event loop at a step that writes nothing
+    there itself (Codex on FIN-1203). Never raises, never blocks."""
+    global _writer
     line = {"at": int(time.time() * 1000), "event": event}
     line.update(fields)
     try:
-        os.write(2, (json.dumps(line, separators=(",", ":")) + "\n").encode())
+        with _lock:
+            if _writer is None:
+                _writer = threading.Thread(target=_write, args=(_lines,), name="start-timing", daemon=True)
+                _writer.start()
+        _lines.put_nowait((json.dumps(line, separators=(",", ":")) + "\n").encode())
     except Exception:
         pass
 
