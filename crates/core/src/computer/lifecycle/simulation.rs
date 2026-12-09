@@ -24,7 +24,10 @@ use crate::computer::*;
 /// it would sleep, and while a tab is used a save is due within
 /// `SAVE_EVERY_MS` of its first use since the last save asked. A wake as an
 /// idle sleep holds or saves it keeps its container, awake: nothing
-/// started, stopped or saved again, and a save under way goes on. Its saves ride along as the DO keeps them, so
+/// started, stopped or saved again, and a save under way goes on. An
+/// agent's awake hold is its start's alone, awake, until its end: it keeps
+/// its computer awake to then, its job's work saved as a turn's is, and its
+/// owner is told of it only while it holds. Its saves ride along as the DO keeps them, so
 /// their own assertions run too. Method: the DO's reports for the
 /// actions it was handed are delivered in any order, late, twice, or
 /// never, among events of any kind.
@@ -39,7 +42,7 @@ fn simulated_interleavings_keep_the_invariants() {
     }
     // the sim's bound is shorter than the default, so it is reached
     let rules = Rules { unsaved_max_ms: 10 * 60_000 };
-    let mut reached = [0u32; 22];
+    let mut reached = [0u32; 25];
     // the images deploys pin, one after another and back
     let deployed = [IMAGE, "registry/stub@sha256:2", "registry/stub@sha256:3"];
     for seed0 in 1..=8u64 {
@@ -61,8 +64,12 @@ fn simulated_interleavings_keep_the_invariants() {
         let mut pending: Vec<Event> = vec![];
         // each save asked for, by its number: its start, when, and held
         let mut taken = std::collections::BTreeMap::new();
+        // each awake hold's reminder, by its key: once
+        let mut reminded = std::collections::BTreeSet::new();
         let mut newest_save_ms = i64::MIN;
         let mut last_work_ms = i64::MIN;
+        // whether that work was an awake hold's job, no turn's
+        let mut held_work = false;
         // what its owner last did through a port tab while it was awake
         let mut last_tab_work_ms = i64::MIN;
         // what was done on the running life (the lifecycle's `worked`)
@@ -82,7 +89,7 @@ fn simulated_interleavings_keep_the_invariants() {
                 pending.remove(i)
             } else {
                 let seq = l.save_seq.saturating_sub(rng(&mut seed) % 2);
-                match rng(&mut seed) % 19 {
+                match rng(&mut seed) % 20 {
                     // its owner's restart, of the newest start or an earlier one
                     14 if rng(&mut seed).is_multiple_of(2) => {
                         if l.restarts(g) && !matches!(l.phase, Phase::Starting { .. }) {
@@ -118,13 +125,28 @@ fn simulated_interleavings_keep_the_invariants() {
                     16 => Event::TabUsed,
                     // a start the container before it held up
                     17 if rng(&mut seed).is_multiple_of(2) => Event::StartBlocked { generation: g },
+                    // one of its agents asks it to stay awake for a while, or ends that
+                    18 => {
+                        let agent = ["juniper--k3x9", "fred--k3x9"][(rng(&mut seed) % 2) as usize].to_string();
+                        if rng(&mut seed).is_multiple_of(3) {
+                            // its own end, or its owner's Stop of a hold it
+                            // holds or held (a notice seen before)
+                            let since = l.awake.iter().find(|h| h.agent == agent).map(|h| h.since_ms - (rng(&mut seed) % 2) as i64).filter(|_| rng(&mut seed).is_multiple_of(2));
+                            Event::AwakeEnded { agent, since }
+                        } else {
+                            Event::AwakeAsked { agent, reason: "sim".into(), for_ms: AWAKE_FOR_MIN_MS + (rng(&mut seed) % (2 * 3_600_000)) as i64 }
+                        }
+                    }
                     _ => Event::Alarm,
                 }
             };
-            // work: a guest holding its keepalive while awake
-            if matches!(l.phase, Phase::Awake { .. }) && l.keepalives > 0 {
-                last_work_ms = now;
+            // work: a guest holding its keepalive while awake, or its
+            // agents' job an awake hold keeps it awake for
+            if matches!(l.phase, Phase::Awake { .. }) && (l.keepalives > 0 || l.held_awake(now)) {
+                (last_work_ms, held_work) = (now, l.keepalives == 0);
             }
+            let held_before = l.held_awake(now);
+            let alarm = matches!(&event, Event::Alarm);
             // what its owner did through a port tab: its use, or its close
             if matches!(l.phase, Phase::Awake { .. }) && l.tabs > 0 && matches!(&event, Event::TabUsed | Event::Closed { socket: Socket::Tab }) {
                 last_tab_work_ms = now;
@@ -145,14 +167,15 @@ fn simulated_interleavings_keep_the_invariants() {
                 _ => None,
             };
             let work = l.ready
-                && match &event {
+                && (l.held_awake(now)
+                    || match &event {
                     Event::Opened { .. } => true,
                     Event::Closed { socket: Socket::Keepalive } => l.keepalives > 0,
                     Event::Closed { socket: Socket::Tab } => l.tabs > 0,
                     Event::TabUsed => l.tabs > 0 && l.running().is_some(),
-                    Event::Wake { why } => matches!(why, Wake::Record | Wake::Joined),
-                    _ => false,
-                };
+                        Event::Wake { why } => matches!(why, Wake::Record | Wake::Joined),
+                        _ => false,
+                    });
             let cancels = matches!(&event, Event::Opened { socket: Socket::Keepalive }) && matches!(l.phase, Phase::Sleeping { owner: false, .. }) && matches!(l.saving, Some(Saving::Hold { .. }));
             // a tab's use heard as a sleep runs (sent before it began: its
             // tabs closed as it began), which changes nothing of the sleep
@@ -285,6 +308,14 @@ fn simulated_interleavings_keep_the_invariants() {
                         }
                         metered.push((*from_ms, *to_ms));
                     }
+                    Action::Remind { agent, key, .. } => {
+                        // a hold of its start's, awake, within its reminder's
+                        // time of its end, reminded once
+                        let h = l.awake_holds().find(|h| h.agent == *agent).expect("a reminder is of a hold that holds");
+                        assert!(h.reminded && now >= h.until_ms - AWAKE_REMIND_MS && now < h.until_ms, "a reminder comes within AWAKE_REMIND_MS of its end (seed {seed0}, step {step}): {h:?}");
+                        assert!(reminded.insert(key.clone()), "a hold's end is reminded of once (seed {seed0}, step {step}): {key}");
+                        reached[24] += 1;
+                    }
                     Action::Sleep { generation: g } | Action::Hold { generation: g } => {
                         assert_eq!(*g, l.generation(), "only the current start holds");
                         // most guests answer the hold
@@ -346,9 +377,16 @@ fn simulated_interleavings_keep_the_invariants() {
                 panic!("asleep while wanted, with no retry due (seed {seed0}): {l:?}");
             }
             // I7: awake and idle, work newer than its newest save is saved soon
-            if matches!(l.phase, Phase::Awake { .. }) && l.keepalives == 0 && last_work_ms > newest_save_ms {
+            if matches!(l.phase, Phase::Awake { .. }) && l.keepalives == 0 && !l.held_awake(now) && last_work_ms > newest_save_ms {
                 assert!(l.saving.is_some() || l.save_due_ms.is_some(), "awake with work unsaved and no save due (seed {seed0}, step {step}): {l:?}");
                 reached[4] += 1;
+                reached[23] += u32::from(held_work);
+            }
+            // an awake hold is its running start's, awake, until its end,
+            // and keeps it awake to then: no alarm puts it to sleep before
+            assert!(l.awake.iter().all(|h| matches!(l.phase, Phase::Awake { generation, .. } if generation == h.generation) && now < h.until_ms), "a hold outlived its start or its end (seed {seed0}, step {step}): {l:?}");
+            if held_before && alarm {
+                assert!(matches!(l.phase, Phase::Awake { .. }), "an alarm slept it under an awake hold (seed {seed0}, step {step}): {l:?}");
             }
             // and with no tab open, what was done through a port tab too
             if matches!(l.phase, Phase::Awake { .. }) && !l.open() && l.tabs == 0 && last_tab_work_ms > newest_save_ms {
@@ -417,6 +455,10 @@ fn simulated_interleavings_keep_the_invariants() {
                         assert_ne!(images.later.as_ref(), Some(version), "never one put off (seed {seed0})");
                         reached[10] += 1;
                     }
+                    ComputerNotice::Awake { agent, until, .. } => {
+                        assert!(l.awake_holds().any(|h| h.agent == *agent && h.until_ms == *until) && *until > now, "a hold is told only while it holds (seed {seed0}): {n:?}");
+                        reached[22] += 1;
+                    }
                     ComputerNotice::DiskFilling { room, .. } => assert!(*room < ROOM_CLEAR_MIN, "a disk told filling has no clear room (seed {seed0}): {n:?}"),
                     // its guest's reach is its Computer's to add (`reach::Reach`), never its lifecycle's
                     ComputerNotice::Unreached { .. } => panic!("the lifecycle's notices tell no reach (seed {seed0}): {n:?}"),
@@ -440,5 +482,5 @@ fn simulated_interleavings_keep_the_invariants() {
         assert!(!came_up.is_empty() && !ended.is_empty() && saves.rollbacks() > 0, "the simulation reached lives, their ends, and rollbacks (seed {seed0})");
     }
     // every kind of save the lifecycle has was reached, across the seeds
-    assert!(reached.iter().all(|n| *n > 0), "saves kept, saves failed, sleeps unsaved, sleeps cancelled, unsaved work due, failed sleeps kept awake, restarts, unsaved told, went back told, free windows, updates told, rollbacks that lost nothing told nothing, lost keepalives closed, silences passed over, idle exits slept, tab work due, slept under an open tab, tab use saves due, tab uses heard as it slept, starts held up, sleeps a wake cancelled at the hold and at the save: {reached:?}");
+    assert!(reached.iter().all(|n| *n > 0), "saves kept, saves failed, sleeps unsaved, sleeps cancelled, unsaved work due, failed sleeps kept awake, restarts, unsaved told, went back told, free windows, updates told, rollbacks that lost nothing told nothing, lost keepalives closed, silences passed over, idle exits slept, tab work due, slept under an open tab, tab use saves due, tab uses heard as it slept, starts held up, sleeps a wake cancelled at the hold and at the save, awake holds told, a hold's job saved after it, holds reminded: {reached:?}");
 }
