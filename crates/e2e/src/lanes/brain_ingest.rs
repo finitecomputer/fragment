@@ -647,6 +647,19 @@ fn run_gardening(s: &mut Suite, api: &Api, owner: &Keys, home: &Path, teammate: 
         json!({ "a1_refused": a1_refused, "a1_tasks": tasks1().len(), "run_now": run_now, "a2_tasks": tasks2().len() }),
     );
 
+    // A fire appends the record as its asker's, with their authority: another editor of the
+    // agent, who did not ask for the schedule, may not fire it early, even on force: true.
+    ensure!(api.share(&agent2, teammate.pubkey_hex(), "editor")?.status == 200, "add teammate as editor on agent2");
+    let a2_before_teammate = tasks2().len();
+    let teammate_fire = api.signed(teammate, "POST", &format!("/api/f/{agent2}/schedules/{sid2}/fire"), Some(&json!({ "force": true })))?;
+    let a2_after_teammate = tasks2().len();
+    ensure!(api.signed(owner, "DELETE", &format!("/api/f/{agent2}/members/{}", teammate.pubkey_hex()), None)?.status == 200, "remove teammate from agent2");
+    s.ok(
+        "an editor who did not ask for a schedule cannot fire it early, even on force: true, and it appends nothing",
+        teammate_fire.status == 403 && a2_after_teammate == a2_before_teammate,
+        json!({ "status": teammate_fire.status, "body": teammate_fire.body, "before": a2_before_teammate, "after": a2_after_teammate }),
+    );
+
     // Even if the brain is later reassigned back to agent1, the old-revision stray schedule NEVER revives (even on force: true)!
     let back_a1 = s.cli_json(api, home, &["gardener", "set", &brain, "--agent", &agent1, "--quiet", "--json"])?;
     ensure!(back_a1["scheduleId"].as_i64().is_some(), "reassign back to agent1: {back_a1}");

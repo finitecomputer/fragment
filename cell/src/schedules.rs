@@ -402,10 +402,11 @@ impl FragmentCell {
         json_response(&ScheduleUpdated { schedule: row.view() })
     }
 
-    /// `POST /api/f/<name>/schedules/<id>/fire` `{force?}` (editor): triggers
-    /// a scheduled record immediately between cron ticks. Evaluates any `when`
-    /// guard live as the schedule's asker; `force: true` bypasses `when.field`
-    /// truthiness while still enforcing live membership and target access.
+    /// `POST /api/f/<name>/schedules/<id>/fire` `{force?}` (editor, and only
+    /// the schedule's asker): triggers a scheduled record immediately between
+    /// cron ticks. Evaluates any `when` guard live as the schedule's asker;
+    /// `force: true` bypasses `when.field` truthiness while still enforcing
+    /// live membership and target access.
     pub(crate) async fn fire_schedule(&self, caller: &Caller, id: &str, body: FireSchedule) -> CellResult<Response> {
         let role = self.require(caller, false, Role::Editor)?;
         let by = self.caller_id(caller)?.to_string();
@@ -414,6 +415,14 @@ impl FragmentCell {
         let row = self.schedule_row(id)?;
         if !self.schedule_shown(role, &row.channel)? {
             return Err(CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")));
+        }
+        // A fire appends the record as its asker's, with their authority and
+        // at their cost, so it fires early only on their word: in person or
+        // through their own agent, as `add_schedule` names the asker. Another
+        // editor could otherwise run someone's routine (and its guard) at will.
+        let caller_asker = caller.signed.as_ref().and_then(|s| s.acting_for.as_deref()).unwrap_or(by.as_str());
+        if npub::display(caller_asker) != npub::display(row.asker()) {
+            return Err(CellError::new(ErrorCode::Forbidden, format!("schedule #{id} fires early only for whoever asked for it")));
         }
         let builtin = BUILTIN_CHANNELS.contains(&row.channel.as_str());
         let decl = if builtin { None } else { self.declared_channel(&row.channel)? };
