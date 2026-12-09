@@ -1,0 +1,210 @@
+//! An agent's awake hold (FIN-1198; docs/computers.md, "Awake holds"): from
+//! a turn, an agent keeps its computer awake for a job the turn leaves
+//! running, to a time, and its owner is told in the agent's chat, with
+//! Stop. On the stub, its fetch from a turn asks as `fragment awake` does
+//! (`POST /api/computer/awake`); its owner's page, in Chrome, shows the
+//! hold docked in the agent's chat, and its Stop lets the computer sleep.
+
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+
+use super::computers::{agent_replies, clock_on, members_only, newest_save, phase, saves_of, turn_of, AGENT_JSON, CHAT_JSON, SAVE_TAKEN};
+use super::jobs::records;
+use crate::api::Api;
+use crate::{Need, Suite};
+
+pub const SECTION: &str = "computer-awake";
+
+/// A stub's start, its turn, a sleep's save and stop: each well within this.
+const WAKE: Duration = Duration::from_secs(120);
+
+/// What its owner's notice is titled (`fragment_core::computer::said`).
+const TITLE: &str = "Your computer is staying awake";
+
+const CHECKS: [&str; 7] = [
+    "an agent asks, from a turn, to keep its computer awake for a job (fragment awake): its hold, its end two hours on",
+    "an ask for longer than 8 hours, with no reason, or as an agent not on the computer, is refused before its computer keeps anything",
+    "its owner is told: the agent's words, when it can sleep again, and Stop, on the agent's chat; asked again sooner, its end stays",
+    "held past its idle wait (its clock moved on 30 minutes after its turn), it stays awake, its work saved, still told",
+    "its owner's page shows the hold docked in the agent's chat, at 1280 and 390 px, light and dark",
+    "its owner's Stop, pressed on that page, ends the hold and it sleeps at once, told no more; no one else stops it, and a Stop again is nothing",
+    "the agent's own end (fragment awake --end) lets it sleep too: its hold and its notice gone",
+];
+
+/// The agent's chat, as its owner posts to it.
+struct Chat<'a> {
+    api: &'a Api,
+    owner: &'a crate::Keys,
+    chat: &'a str,
+    agent: &'a str,
+    identity: &'a str,
+}
+
+impl Chat<'_> {
+    /// Its owner's message `n`'s reply, once its agent answers it.
+    fn said(&self, s: &Suite, n: u32, text: &str) -> Result<String> {
+        let (api, owner, chat) = (self.api, self.owner, self.chat);
+        let r = api.signed(owner, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": format!("awake{n}"), "body": { "text": text } })))?;
+        anyhow::ensure!(r.status == 200, "the owner's message {n}: {r}");
+        let turn = turn_of(self.agent, chat, "chat", r.body["record"]["seq"].as_i64().unwrap_or(0));
+        let reply = || agent_replies(&records(api, owner, chat, "chat"), self.identity).into_iter().find(|x| x["body"]["turn"] == turn.as_str()).and_then(|x| x["body"]["text"].as_str().map(str::to_string));
+        s.eventually(WAKE, || reply().is_some());
+        Ok(reply().unwrap_or_default())
+    }
+
+    /// The stub's fetch of its computer's awake route from a turn, as
+    /// `agent` (`verb` `posting` or `deleting`): what it said of the answer.
+    fn awake(&self, s: &Suite, n: u32, verb: &str, body: Value, agent: &str) -> Result<String> {
+        self.said(s, n, &format!("fetch http://api.fragment.internal/api/computer/awake with {agent} in x-fragment-agent {verb} {body}"))
+    }
+}
+
+/// An answer the stub said was 200: its JSON, else null.
+fn held(said: &str) -> Value {
+    said.strip_prefix("fetched 200: ").and_then(|j| serde_json::from_str(j).ok()).unwrap_or(Value::Null)
+}
+
+/// The owner's `awake` notice, in words (`GET /api/notices`), or null: a
+/// read that fails is an error, never none.
+fn told(api: &Api, owner: &crate::Keys) -> Result<Value> {
+    let r = api.signed(owner, "GET", "/api/notices", None)?;
+    anyhow::ensure!(r.status == 200 && r.body["notices"].is_array(), "its owner's notices: {r}");
+    Ok(r.body["notices"].as_array().into_iter().flatten().find(|n| n["kind"] == "awake").cloned().unwrap_or(Value::Null))
+}
+
+/// The awake card docked above the chat's composer (computer.js
+/// `drawDock`), as JS: its title, its words and its buttons; null while it
+/// is not shown.
+const DOCKED: &str = "(() => { const box = document.getElementById('ask-dock'); const c = box?.querySelector('.ask-card[data-kind=\"awake\"]'); if (!c || box.hidden) return null; return { title: c.querySelector('strong')?.textContent ?? null, text: c.querySelector('.ask-words p')?.textContent ?? null, until: c.querySelector('.ask-until')?.textContent ?? null, buttons: [...c.querySelectorAll('.ask-actions button')].map((b) => b.textContent) }; })()";
+
+/// The page as it is, at 1280 and 390 px, light and dark, into the
+/// section's evidence: each file, and whether the hold showed.
+fn shots(s: &Suite, b: &mut crate::browser::Lease, page: &crate::browser::Page) -> Result<Vec<(String, bool)>> {
+    let dir = s.dir(SECTION);
+    let mut taken = vec![];
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(page, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            let shown = b.until(page, &format!("document.body.innerText.includes({})", Value::from(TITLE)), Duration::from_secs(10));
+            let file = dir.join(format!("awake-{width}-{scheme}.png"));
+            b.screenshot(page, &file)?;
+            taken.push((file.display().to_string(), shown));
+        }
+    }
+    Ok(taken)
+}
+
+pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section(SECTION, &[Need::Computers, Need::Levers, Need::Chrome]) {
+        return Ok(());
+    }
+    let owner = crate::Keys::generate();
+    let stranger = api.person()?;
+    let session = api.sign_in(&Api::email_of(&owner))?;
+    api.approve(&session, &owner)?;
+    let made = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let id = made.body["computer"].as_str().unwrap_or("").to_string();
+    anyhow::ensure!(made.status == 200 && made.body["image"] == "stub", "a computer on the stub: {made}");
+    let agent = s.named(api, &owner, "awake-agent")?;
+    let a = s.create(api, &owner, &agent)?;
+    s.commit(&a, &[("fragment.json", Some(AGENT_JSON))]);
+    s.deploy(&a);
+    members_only(api, &owner, &agent)?;
+    let r = api.signed(&owner, "PUT", &format!("/api/computers/{id}/agents/{agent}"), Some(&json!({})))?;
+    let identity = r.body["agents"][0]["identity"].as_str().unwrap_or("").to_string();
+    let chat = s.named(api, &owner, "awake-chat")?;
+    let c = s.create(api, &owner, &chat)?;
+    s.commit(&c, &[("fragment.json", Some(CHAT_JSON))]);
+    s.deploy(&c);
+    api.signed(&owner, "PUT", &format!("/api/f/{chat}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
+    let talk = Chat { api, owner: &owner, chat: &chat, agent: &agent, identity: &identity };
+
+    // ---- asked from a turn, in bounds and out
+    let two_hours = 2 * 3_600_000;
+    let said = talk.awake(s, 1, "posting", json!({ "reason": "an overnight crawl", "forMs": two_hours }), &agent)?;
+    let first = held(&said);
+    let until = first["until"].as_i64().unwrap_or(0);
+    s.ok(CHECKS[0], first["since"].as_i64().is_some_and(|since| until - since == two_hours) && first.get("alwaysOn").is_none(), &said);
+    let long = talk.awake(s, 2, "posting", json!({ "reason": "an overnight crawl", "forMs": 9 * 3_600_000 }), &agent)?;
+    let bare = talk.awake(s, 3, "posting", json!({ "reason": "", "forMs": two_hours }), &agent)?;
+    let nobody = talk.awake(s, 4, "posting", json!({ "reason": "an overnight crawl", "forMs": two_hours }), "nobody--k3x9")?;
+    s.ok(CHECKS[1], long.starts_with("fetched 400") && bare.starts_with("fetched 400") && nobody.starts_with("fetched 404"), json!([long, bare, nobody]));
+    let n = told(api, &owner)?;
+    let stop = format!("/api/computers/{id}/awake/stop");
+    let again = held(&talk.awake(s, 5, "posting", json!({ "reason": "the crawl, part two", "forMs": 3_600_000 }), &agent)?);
+    let renamed = told(api, &owner)?;
+    s.ok(
+        CHECKS[2],
+        n["title"] == TITLE
+            && n["agent"] == agent.as_str()
+            && n["level"] == "info"
+            && n["text"].as_str().is_some_and(|t| t.contains("an overnight crawl"))
+            && n["until"]["at"] == until
+            && n["actions"][0]["label"] == "Stop"
+            && n["actions"][0]["post"] == stop.as_str()
+            && n["actions"][0]["body"] == json!({ "agent": agent })
+            && again["until"] == until
+            && renamed["text"].as_str().is_some_and(|t| t.contains("the crawl, part two")),
+        json!({ "notice": n, "again": again, "renamed": renamed }),
+    );
+
+    // ---- its turn over, its clock moved on past its idle wait
+    let idle = s.eventually(Duration::from_secs(30), || saves_of(api, &id)["keepalives"] == 0);
+    let before = newest_save(api, &id)["id"].clone();
+    let moved = idle && clock_on(api, &id, 30 * 60_000).is_ok();
+    let saved = moved && s.eventually(SAVE_TAKEN, || newest_save(api, &id)["id"] != before);
+    // a sleep it began would show by now: its hold and save come first
+    std::thread::sleep(Duration::from_secs(3));
+    let then = phase(api, &owner, &id);
+    s.ok(CHECKS[3], saved && then == "awake" && told(api, &owner)?["until"]["at"] == until, json!({ "idle": idle, "moved": moved, "saved": saved, "phase": then }));
+
+    // ---- its owner's page: the hold docked in its agent's chat
+    let mut chrome = s.browser()?.ok_or_else(|| anyhow::anyhow!("the section's Chrome"))?;
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+    let page = chrome.open(&format!("{}/", api.base))?;
+    chrome.viewport(&page, 1280, 800, false)?;
+    let ready = chrome.until(&page, "!document.getElementById('layout').hidden", Duration::from_secs(60));
+    // the band offers its chat until it is open, then it docks there
+    if !chrome.until(&page, &format!("{DOCKED} !== null"), Duration::from_secs(10)) {
+        chrome.until(&page, "document.querySelector('.notice-open-chat') !== null", Duration::from_secs(20));
+        let _ = chrome.click(&page, ".notice-open-chat");
+    }
+    let docked = chrome.until(&page, &format!("{DOCKED} !== null"), Duration::from_secs(20));
+    let card = chrome.eval(&page, DOCKED).unwrap_or(Value::Null);
+    let taken = shots(s, &mut chrome, &page)?;
+    for (file, shown) in &taken {
+        println!("      {file} {}", if *shown { "shown" } else { "NOT shown" });
+    }
+    s.ok(
+        CHECKS[4],
+        ready && docked && card["title"] == TITLE && card["text"].as_str().is_some_and(|t| t.contains("the crawl, part two")) && card["until"].is_string() && card["buttons"] == json!(["Stop"]) && taken.iter().all(|(_, shown)| *shown),
+        json!({ "card": card, "shots": taken }),
+    );
+
+    // ---- its owner's Stop, pressed on that page
+    let theirs = api.signed(&stranger, "POST", &stop, Some(&json!({ "agent": agent })))?;
+    chrome.viewport(&page, 1280, 800, false)?;
+    chrome.color_scheme(&page, "light")?;
+    let shown = chrome.until(&page, &format!("{DOCKED} !== null"), Duration::from_secs(20));
+    let pressed = shown && chrome.click(&page, "#ask-dock .ask-card[data-kind=\"awake\"] .ask-actions button").is_ok();
+    let done = pressed && chrome.until(&page, "document.body.innerText.includes('Your computer can sleep now')", Duration::from_secs(20));
+    let asleep = pressed && s.eventually(WAKE, || phase(api, &owner, &id) == "asleep");
+    let gone = asleep && chrome.until(&page, &format!("!document.body.innerText.includes({})", Value::from(TITLE)), Duration::from_secs(20));
+    let twice = api.signed(&owner, "POST", &stop, Some(&json!({ "agent": agent })))?;
+    s.ok(
+        CHECKS[5],
+        theirs.status == 404 && done && asleep && gone && told(api, &owner)?.is_null() && twice.status == 200 && twice.body["phase"] == "asleep",
+        json!({ "theirs": theirs.status, "pressed": pressed, "done": done, "asleep": asleep, "gone": gone, "twice": [twice.status, &twice.body["phase"]] }),
+    );
+    chrome.close(page)?;
+
+    // ---- woken by its next turn, the agent asks, then ends its own hold
+    let asked = held(&talk.awake(s, 6, "posting", json!({ "reason": "a short build", "forMs": 3_600_000 }), &agent)?);
+    let shown = told(api, &owner)?;
+    let ended = talk.awake(s, 7, "deleting", json!({}), &agent)?;
+    s.ok(CHECKS[6], asked["until"].is_i64() && shown["agent"] == agent.as_str() && ended == "fetched 200: {}" && told(api, &owner)?.is_null(), json!({ "asked": asked, "shown": shown, "ended": ended }));
+    Ok(())
+}
