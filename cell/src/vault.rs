@@ -1503,7 +1503,7 @@ impl VaultCell {
             let card = rules::ask_notice(&id, &ask, &by, &title, picture, expires, (held.as_ref(), &revision));
             notices.push(if fields { card } else { rules::linked(card, &rules::ask_url(&self.cfg.platform(), &id)) });
         }
-        serde_json::to_string(&fragment_proto::notice::NoticeList { notices }).map_err(|e| CellError::host(e.to_string()))
+        serde_json::to_string(&fragment_proto::notice::NoticeList { notices, changelog: None }).map_err(|e| CellError::host(e.to_string()))
     }
     /// A wipe's calls (docs/api.md, Operators; wipe.rs): `view` →
     /// `{wiped, held}`; `end` → `{wiped, held}`: every table made again
