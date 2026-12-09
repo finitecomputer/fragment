@@ -2769,7 +2769,9 @@ const onboarding = createOnboarding({
   api, ui: { $, el, notice },
   account: { person: () => state.me, isGuest: () => state.guest, setGuest, told: () => state.notices.length },
   fragments: { allFragments: () => state.fragments, chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg },
-  computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed, agents: () => state.agents, computerOf, computerIs },
+  // the first run is put off while their agents could not be read: their
+  // computer's, or an operator's on the platform (`readPlatformAgents`)
+  computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed || platform.unread, agents: () => state.agents, computerOf, computerIs },
   navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME },
   reads: () => reads, load, skillsFragment, rosterChanged, platformHosted: (fragment, identity) => platformHosted(fragment, identity),
 });
@@ -2796,8 +2798,9 @@ async function shellRead(path) {
 // whether it runs there (`GET /api/platform/agents/{name}`); one made
 // there is told so as it is (`platformHosted`). One whose fragment is gone
 // from their list (Remove) goes with it; one taken off the platform another
-// way is listed until the page is read again.
-const platform = { agents: new Map(), asked: new Set() };
+// way is listed until the page is read again. A lookup that failed leaves
+// them unread (`unread`) until the next read answers it.
+const platform = { agents: new Map(), asked: new Set(), unread: false };
 async function readPlatformAgents() {
   if (!state.me?.platformAgents) return;
   for (const [id, a] of platform.agents) {
@@ -2805,15 +2808,18 @@ async function readPlatformAgents() {
   }
   const onComputer = new Set((state.computer?.agents ?? []).map((a) => a.fragment));
   const unasked = state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name) && !platform.asked.has(f.name));
+  let unread = false;
   await Promise.all(unasked.map(async (f) => {
     platform.asked.add(f.name);
     const hosted = await api("GET", `/api/platform/agents/${seg(f.name)}`).catch(() => {
       // asked again by the next read
       platform.asked.delete(f.name);
+      unread = true;
       return null;
     });
     if (hosted?.identity) platformHosted(f.name, hosted.identity);
   }));
+  platform.unread = unread;
 }
 function platformHosted(fragment, identity) {
   platform.asked.add(fragment);
