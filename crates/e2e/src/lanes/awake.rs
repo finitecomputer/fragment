@@ -3,7 +3,8 @@
 //! running, to a time, and its owner is told in the agent's chat, with
 //! Stop. On the stub, its fetch from a turn asks as `fragment awake` does
 //! (`POST /api/computer/awake`); its owner's page, in Chrome, shows the
-//! hold docked in the agent's chat, and its Stop lets the computer sleep.
+//! hold docked in the agent's chat, and its Stop ends the hold at once: the
+//! computer then sleeps as it would have with none.
 
 use std::time::Duration;
 
@@ -23,13 +24,16 @@ const WAKE: Duration = Duration::from_secs(120);
 /// What its owner's notice is titled (`fragment_core::computer::said`).
 const TITLE: &str = "Your computer is staying awake";
 
+/// What its Stop says once pressed (`fragment_core::computer::said`).
+const STOPPED: &str = "Stopped. Your computer will sleep once it's idle.";
+
 const CHECKS: [&str; 7] = [
     "an agent asks, from a turn, to keep its computer awake for a job (fragment awake): its hold, its end two hours on",
     "an ask for longer than 8 hours, with no reason, or as an agent not on the computer, is refused before its computer keeps anything",
     "its owner is told: the agent's words, when it can sleep again, and Stop, on the agent's chat; asked again sooner, its end stays",
     "held past its idle wait (its clock moved on 30 minutes after its turn), it stays awake, its work saved, still told",
     "its owner's page shows the hold docked in the agent's chat, at 1280 and 390 px, light and dark",
-    "its owner's Stop, pressed on that page, ends the hold and it sleeps at once, told no more; no one else stops it, a Stop of an older hold's notice ends none newer, and a Stop again is nothing",
+    "its owner's Stop, pressed on that page, ends the hold at once, told no more, its work saved; it then sleeps as it would have with none, once its open chat's wait is past; no one else stops it, a Stop of an older hold's notice ends none newer, and a Stop again is nothing",
     "the agent's own end (fragment awake --end) lets it sleep too: its hold and its notice gone",
 ];
 
@@ -203,15 +207,23 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     // settled from that resize first: a card drawn again between a press
     // and its release (a read come back) takes no click, as for a hand
     std::thread::sleep(Duration::from_secs(1));
+    let before = newest_save(api, &id)["id"].clone();
     let pressed = shown && chrome.click(&page, "#ask-dock .ask-card[data-kind=\"awake\"] .ask-actions button").is_ok();
-    let done = pressed && chrome.until(&page, "document.body.innerText.includes('Your computer can sleep now')", Duration::from_secs(20));
-    let asleep = pressed && s.eventually(WAKE, || phase(api, &owner, &id) == "asleep");
-    let gone = asleep && chrome.until(&page, &format!("!document.body.innerText.includes({})", Value::from(TITLE)), Duration::from_secs(20));
+    let done = pressed && chrome.until(&page, &format!("document.body.innerText.includes({})", Value::from(STOPPED)), Duration::from_secs(20));
+    let gone = done && chrome.until(&page, &format!("!document.body.innerText.includes({})", Value::from(TITLE)), Duration::from_secs(20));
+    // its job settles, then the save its end owes (`awake_settles`)
+    let settled = pressed && clock_on(api, &id, fragment_core::computer::SAVE_SETTLE_MS + 1_000).is_ok();
+    let saved = settled && s.eventually(SAVE_TAKEN, || newest_save(api, &id)["id"] != before);
+    // still awake: its chat, open, holds it as any open chat does (its
+    // frame's sign-in woke it); past that wait, it sleeps
+    let waiting = saved && phase(api, &owner, &id) == "awake";
+    let waited = waiting && clock_on(api, &id, fragment_core::computer::IDLE_MS + 1_000).is_ok();
+    let asleep = waited && s.eventually(WAKE, || phase(api, &owner, &id) == "asleep");
     let twice = api.signed(&owner, "POST", &stop, Some(&this))?;
     s.ok(
         CHECKS[5],
-        theirs.status == 404 && kept && done && asleep && gone && told(api, &owner)?.is_null() && twice.status == 200 && twice.body["phase"] == "asleep",
-        json!({ "theirs": theirs.status, "older": [older.status, &older.body["phase"]], "kept": kept, "pressed": pressed, "done": done, "asleep": asleep, "gone": gone, "twice": [twice.status, &twice.body["phase"]] }),
+        theirs.status == 404 && kept && done && gone && saved && waiting && asleep && told(api, &owner)?.is_null() && twice.status == 200 && twice.body["phase"] == "asleep",
+        json!({ "theirs": theirs.status, "older": [older.status, &older.body["phase"]], "kept": kept, "pressed": pressed, "done": done, "gone": gone, "saved": saved, "waiting": waiting, "asleep": asleep, "twice": [twice.status, &twice.body["phase"]] }),
     );
     chrome.close(page)?;
 

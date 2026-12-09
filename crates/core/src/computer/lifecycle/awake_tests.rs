@@ -323,6 +323,6 @@ fn its_owner_is_told_of_a_hold_with_stop() {
     let until = said.until.expect("its countdown");
     assert_eq!((until.at, until.said.as_str()), (T + HOUR, "It can sleep again"));
     let stop = &said.actions[0];
-    assert_eq!((stop.label.as_str(), stop.post.as_deref(), stop.body.clone(), stop.done.as_deref()), ("Stop", Some("/api/computers/computer:aa/awake/stop"), Some(json!({ "agent": JUNIPER, "since": T })), Some("Your computer can sleep now")));
+    assert_eq!((stop.label.as_str(), stop.post.as_deref(), stop.body.clone(), stop.done.as_deref()), ("Stop", Some("/api/computers/computer:aa/awake/stop"), Some(json!({ "agent": JUNIPER, "since": T })), Some("Stopped. Your computer will sleep once it's idle.")));
     assert!(!said.must_answer && !said.dismissible && !said.quiet && said.actions.len() == 1);
 }
