@@ -28,7 +28,7 @@ const CHECKS: [&str; 8] = [
     "an ask for longer than 8 hours, with no reason, or as an agent not on the computer, is refused before its computer keeps anything",
     "its owner is told: the agent's words, when it can sleep again, and Stop, on the agent's chat; asked again sooner, its end stays",
     "held past its idle wait (its clock moved on 30 minutes after its turn), it stays awake, its work saved, still told",
-    "its agent is reminded once, 30 minutes before its end: a routine on its own tasks, as its owner's ask, how to ask again or end in the platform's words, never its own",
+    "its agent is reminded once, 30 minutes before its end: a routine on its own tasks, as its owner's ask, how to ask again or end in the platform's words, never its own, which its turn takes up in its home",
     "its owner's page shows the hold docked in the agent's chat, at 1280 and 390 px, light and dark",
     "its owner's Stop, pressed on that page, ends the hold and it sleeps at once, told no more; no one else stops it, a Stop of an older hold's notice ends none newer, and a Stop again is nothing",
     "the agent's own end (fragment awake --end) lets it sleep too: its hold and its notice gone",
@@ -118,7 +118,9 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     let r = api.signed(&owner, "PUT", &format!("/api/computers/{id}/agents/{agent}"), Some(&json!({})))?;
     let identity = r.body["agents"].as_array().and_then(|a| a.iter().find(|x| x["fragment"] == agent.as_str())).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
     anyhow::ensure!(fragment_core::npub::is_identity(&identity), "{agent} assigned: {r}");
-    let made_chat = api.create_with(&owner, json!({ "label": s.name("awake-chat"), "template": "chat", "title": "The crawl" }))?;
+    // its own chat, labelled as the shell labels it (`<its label>-chat`,
+    // shell.js `makeAgent`): its home, where a routine naming no chat runs
+    let made_chat = api.create_with(&owner, json!({ "label": format!("{}-chat", s.name("awake-agent")), "template": "chat", "title": "The crawl" }))?;
     let chat = made_chat.body["name"].as_str().unwrap_or("").to_string();
     let joined = api.signed(&owner, "PUT", &format!("/api/f/{chat}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
     anyhow::ensure!(made_chat.status == 200 && joined.status == 200, "its chat: {made_chat} {joined}");
@@ -164,20 +166,26 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(CHECKS[3], saved && then == "awake" && told(api, &owner)?["until"]["at"] == until, json!({ "idle": idle, "moved": moved, "saved": saved, "phase": then }));
 
     // ---- its reminder, its clock moved on to 30 minutes before its end
-    let key = format!("awake:{}:{until}", first["since"].as_i64().unwrap_or(0));
-    let routines = || records(api, &owner, &agent, "tasks").into_iter().filter(|r| r["body"]["kind"] == "routine").collect::<Vec<_>>();
+    // the platform's routine on its agent's tasks (a record names no key:
+    // posted once by its key, it is the only one)
+    let routines = || records(api, &owner, &agent, "tasks").into_iter().filter(|r| r["body"]["kind"] == "routine" && r["author"] == "platform").collect::<Vec<_>>();
+    let replies = || agent_replies(&records(api, &owner, &chat, "chat"), &identity).len();
+    let replied = replies();
     let now = saves_of(api, &id)["now"].as_i64().unwrap_or(i64::MAX);
     let moved = clock_on(api, &id, until - fragment_core::computer::AWAKE_REMIND_MS - now).is_ok();
-    let came = moved && s.eventually(Duration::from_secs(30), || routines().iter().any(|r| r["id"] == key.as_str()));
+    let came = moved && s.eventually(Duration::from_secs(30), || !routines().is_empty());
+    // its turn on it, in its home (its own chat): a reminder no turn took up
+    // would hold its computer awake as any record does
+    let taken = came && s.eventually(WAKE, || replies() > replied);
     // and nothing more, a while on
     std::thread::sleep(Duration::from_secs(3));
     let all = routines();
-    let reminder = all.iter().find(|r| r["id"] == key.as_str()).cloned().unwrap_or(Value::Null);
+    let reminder = all.first().cloned().unwrap_or(Value::Null);
     let words = reminder["body"]["text"].as_str().unwrap_or_default();
     s.ok(
         CHECKS[4],
-        came && all.len() == 1 && reminder["body"].get("chat").is_none() && !words.contains("crawl") && words.contains("fragment awake --end") && phase(api, &owner, &id) == "awake",
-        json!({ "moved": moved, "routines": all }),
+        came && taken && all.len() == 1 && reminder["body"].get("chat").is_none() && !words.contains("crawl") && words.contains("fragment awake --end") && phase(api, &owner, &id) == "awake",
+        json!({ "moved": moved, "taken": taken, "routines": all }),
     );
     // its turn's idle wait passed, still held (its end 9 minutes on)
     let quiet = s.eventually(WAKE, || saves_of(api, &id)["keepalives"] == 0);
