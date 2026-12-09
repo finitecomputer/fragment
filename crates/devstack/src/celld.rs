@@ -40,16 +40,18 @@ use crate::{boot_log, front, spawn_node, Node, NodeOptions, READY_TIMEOUT};
 /// What the celld render leaves out of a local config, and why.
 pub const DROPPED: [(&str, &str); 1] = [("build", "worker-build has run (cargo xtask build)")];
 
-/// The configs celld runs: the cell's (`wrangler.celld.jsonc`) and its admin
-/// Worker's (`wrangler.admin.celld.jsonc`), beside the project's own (so
-/// their paths and `.dev.vars` resolve the same), each the local config a
-/// node runs (`crate::local_config`, `crate::admin_local_config`, secrets
-/// bound by name as on wrangler) less `DROPPED`. `Fleet::configure` writes
-/// the local configs first.
-pub fn celld_config(project: &Path) -> Result<(PathBuf, PathBuf)> {
+/// The configs celld runs: the cell's (`wrangler.celld.jsonc`), its admin
+/// Worker's (`wrangler.admin.celld.jsonc`) and its cleaner's
+/// (`wrangler.cleaner.celld.jsonc`), beside the project's own (so their
+/// paths and `.dev.vars` resolve the same), each the local config a node
+/// runs (`crate::local_config`, `crate::admin_local_config`,
+/// `crate::cleaner_local_config`, secrets bound by name as on wrangler)
+/// less `DROPPED`. `Fleet::configure` writes the local configs first.
+pub fn celld_config(project: &Path) -> Result<(PathBuf, [PathBuf; 2])> {
     let cell = render(&crate::local_config(project), &project.join("wrangler.celld.jsonc"))?;
     let admin = render(&crate::admin_local_config(project), &project.join("wrangler.admin.celld.jsonc"))?;
-    Ok((cell, admin))
+    let cleaner = render(&crate::cleaner_local_config(project), &project.join("wrangler.cleaner.celld.jsonc"))?;
+    Ok((cell, [admin, cleaner]))
 }
 
 /// The local config at `local`, less `DROPPED`, written to `to`.
@@ -174,9 +176,9 @@ impl Engine {
     /// chance to, and the engine keeps a VM until it is told. Only this
     /// project's node's containers are touched (`container_prefix`): the
     /// engine serves every stack and person on the machine. So is celld's
-    /// image builder when the celld that started it is gone (`orphan_builder`):
-    /// a run killed while its node built images left it holding the
-    /// engine's memory.
+    /// image builder when the celld that started it is gone
+    /// (`remove_orphan_builder`). Dev and the e2e's, whose computers are
+    /// disposable; a box keeps its own (crates/box `run`).
     pub fn remove(&self, project: &Path) -> Result<u32> {
         let Engine::Krun(socket) = self else { return Ok(0) };
         let prefix = container_prefix(&dev_node(project)?);
@@ -190,6 +192,40 @@ impl Engine {
             anyhow::ensure!(status == 200 || status == 404, "the krun engine's destroy of {name}: {status} {}", String::from_utf8_lossy(&body));
             removed += 1;
         }
+        Ok(removed + self.remove_orphan_builder()?)
+    }
+
+    /// The containers a `celld dev` node on `project` runs on the krun
+    /// engine, each as the engine lists it (its `name`, `image`, `labels`,
+    /// `startedAtMs`): the e2e's look at a computer's container.
+    pub fn containers_of(&self, project: &Path) -> Result<Vec<serde_json::Value>> {
+        let Engine::Krun(socket) = self else { return Ok(vec![]) };
+        let prefix = container_prefix(&dev_node(project)?);
+        let (status, body) = engine_call(socket, "GET", "/v1/containers")?;
+        anyhow::ensure!(status == 200, "the krun engine's containers: {status} {}", String::from_utf8_lossy(&body));
+        let listed: serde_json::Value = serde_json::from_slice(&body).context("the krun engine's containers are JSON")?;
+        Ok(listed.as_array().into_iter().flatten().filter(|c| c["name"].as_str().is_some_and(|n| n.starts_with(&prefix))).cloned().collect())
+    }
+
+    /// Starts a container by `name`, one of the node on `project`'s, on the
+    /// krun engine as celld starts one (`POST /v1/containers/<name>/start`,
+    /// `launch` its body): the e2e's stand-in for one a crash of the node
+    /// left running in a computer's name.
+    pub fn start_named(&self, project: &Path, name: &str, launch: &serde_json::Value) -> Result<()> {
+        let Engine::Krun(socket) = self else { bail!("no krun engine to start {name} on") };
+        anyhow::ensure!(name.starts_with(&container_prefix(&dev_node(project)?)), "{name} is no container of the node on {}", project.display());
+        let (status, body) = engine_call_with(socket, "POST", &format!("/v1/containers/{name}/start?wait=ready"), &serde_json::to_vec(launch)?)?;
+        anyhow::ensure!((200..300).contains(&status), "the krun engine's start of {name}: {status} {}", String::from_utf8_lossy(&body));
+        Ok(())
+    }
+
+    /// Destroys celld's image builder on the krun engine when the celld
+    /// that started it is gone (`orphan_builder`), and answers how many (0
+    /// or 1): a run killed while its node built images left it holding the
+    /// engine's memory. It touches nothing else.
+    pub fn remove_orphan_builder(&self) -> Result<u32> {
+        let Engine::Krun(socket) = self else { return Ok(0) };
+        let mut removed = 0;
         // On the builder's lock: a session holding it runs, and reaps a
         // builder left before it itself; one that starts after this waits.
         if let Some(_turn) = builder_turn(socket)? {
@@ -295,11 +331,16 @@ const ENGINE_ANSWER_BYTES_MAX: u64 = 1 << 20;
 /// One call to the krun engine's API on its unix socket (a body-less
 /// request; a POST sends `{}`), within 30 s: its status and body.
 fn engine_call(socket: &Path, method: &str, path: &str) -> Result<(u16, Vec<u8>)> {
+    engine_call_with(socket, method, path, if method == "POST" { b"{}" } else { b"" })
+}
+
+/// One call to the krun engine's API on its unix socket with `body` (JSON),
+/// within 30 s: its status and body.
+fn engine_call_with(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
     use std::io::{Read as _, Write as _};
     let mut c = std::os::unix::net::UnixStream::connect(socket).with_context(|| format!("connect {}", socket.display()))?;
     c.set_read_timeout(Some(Duration::from_secs(30)))?;
     c.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let body: &[u8] = if method == "POST" { b"{}" } else { b"" };
     write!(c, "{method} {path} HTTP/1.1\r\nhost: engine\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len())?;
     c.write_all(body)?;
     let mut answer = vec![];
@@ -442,7 +483,7 @@ pub fn start(tools: &CelldTools, opts: &NodeOptions) -> Result<(Node, Duration)>
 /// asked at each look at the node; its error ends the start at once, the
 /// node stopped.
 pub fn start_within(tools: &CelldTools, opts: &NodeOptions, ready_within: Duration, beside: &mut dyn FnMut() -> Result<()>) -> Result<(Node, Duration)> {
-    let (config, admin) = celld_config(&opts.project)?;
+    let (config, workers) = celld_config(&opts.project)?;
     let secrets = secrets_file(&opts.project);
     anyhow::ensure!(secrets.is_file(), "no secrets file for the celld node at {} (Fleet::configure writes it, with Secrets::Vars or Secrets::OpenBao)", secrets.display());
     let port = opts.port();
@@ -456,7 +497,11 @@ pub fn start_within(tools: &CelldTools, opts: &NodeOptions, ready_within: Durati
     let esbuild_dir = tools.esbuild.parent().context("esbuild's directory")?;
     let path = std::env::join_paths(std::iter::once(esbuild_dir.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())))?;
     let mut cmd = Command::new(&tools.celld);
-    cmd.arg("dev").arg(&config).arg("--with").arg(&admin).args(["--host", "127.0.0.1", "--port", &runtime.to_string(), "--logs", "--no-watch"]);
+    cmd.arg("dev").arg(&config);
+    for worker in &workers {
+        cmd.arg("--with").arg(worker);
+    }
+    cmd.args(["--host", "127.0.0.1", "--port", &runtime.to_string(), "--logs", "--no-watch"]);
     // the fork's hardening (its docs/hardening.md): a facet's database
     // capped past the cell's own, and loaded code locked down
     cmd.env("PATH", path)
@@ -668,15 +713,18 @@ mod tests {
         let mut config = crate::read_config(&crate::cell_dir()).unwrap();
         crate::absolute_images(&mut config, &crate::cell_dir()).unwrap();
         fs::write(dir.join("wrangler.jsonc"), config.to_string()).unwrap();
-        fs::copy(crate::cell_dir().join(crate::ADMIN_CONFIG), dir.join(crate::ADMIN_CONFIG)).unwrap();
+        for c in [crate::ADMIN_CONFIG, crate::CLEANER_CONFIG] {
+            fs::copy(crate::cell_dir().join(c), dir.join(c)).unwrap();
+        }
         let e = celld_config(&dir).unwrap_err().to_string();
         assert!(e.contains("wrangler.local.jsonc"), "{e}");
         crate::write_local_config(&dir, &[("HOST_SECRET".to_string(), "fragment-host-secret")], &[], &[], true, false, false).unwrap();
         let local = json(&crate::local_config(&dir));
         let admin_local = json(&crate::admin_local_config(&dir));
+        let cleaner_local = json(&crate::cleaner_local_config(&dir));
         for _ in 0..2 {
-            let (cell, admin) = celld_config(&dir).unwrap();
-            assert_eq!((cell.file_name().unwrap(), admin.file_name().unwrap()), (std::ffi::OsStr::new("wrangler.celld.jsonc"), std::ffi::OsStr::new("wrangler.admin.celld.jsonc")));
+            let (cell, [admin, cleaner]) = celld_config(&dir).unwrap();
+            assert_eq!((cell.file_name().unwrap(), admin.file_name().unwrap(), cleaner.file_name().unwrap()), (std::ffi::OsStr::new("wrangler.celld.jsonc"), std::ffi::OsStr::new("wrangler.admin.celld.jsonc"), std::ffi::OsStr::new("wrangler.cleaner.celld.jsonc")));
             let v = json(&cell);
             assert!(v.get("build").is_none(), "build dropped");
             assert!(local.get("build").is_some(), "which the local config has");
@@ -690,12 +738,23 @@ mod tests {
             }
             assert_eq!(v["secrets_store_secrets"][0]["secret_name"], "fragment-host-secret");
             let a = json(&admin);
-            assert_eq!(v["services"], serde_json::json!([{ "binding": crate::ADMIN_BINDING, "service": a["name"] }]), "the cell's ADMIN binding names the admin Worker");
+            let c = json(&cleaner);
+            assert_eq!(v["services"], serde_json::json!([{ "binding": crate::ADMIN_BINDING, "service": a["name"] }, { "binding": crate::CLEANER_BINDING, "service": c["name"] }]), "the cell's bindings name its admin and its cleaner");
             assert_eq!(a, admin_local, "the admin's local config, which has no build to drop");
+            assert_eq!(c, cleaner_local, "the cleaner's, too");
             let classes: Vec<&serde_json::Value> = v["durable_objects"]["bindings"].as_array().unwrap().iter().map(|b| &b["class_name"]).collect();
             let bound: Vec<&serde_json::Value> = a["durable_objects"]["bindings"].as_array().unwrap().iter().map(|b| &b["class_name"]).collect();
             assert_eq!(bound, classes, "every one of the cell's classes");
             assert!(a["durable_objects"]["bindings"].as_array().unwrap().iter().all(|b| b["script_name"] == v["name"]), "each by the cell's script: {a}");
+        }
+        // each config a node writes beside the project's own is one git
+        // ignores: a `--no-build` deploy ships only a clean checkout's build
+        // (`build::checkout_commit_at`), which a dev run leaves clean
+        let (cell, [admin, cleaner]) = celld_config(&dir).unwrap();
+        for written in [crate::local_config(&dir), crate::admin_local_config(&dir), crate::cleaner_local_config(&dir), cell, admin, cleaner] {
+            let path = crate::cell_dir().join(written.file_name().unwrap());
+            let ignored = std::process::Command::new("git").args(["check-ignore", "-q"]).arg(&path).current_dir(crate::cell_dir()).status().unwrap();
+            assert!(ignored.success(), "{} is a file git ignores", path.display());
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -716,7 +775,7 @@ mod tests {
         fs::write(&celld, format!("#!/bin/sh\necho $$ > {}\nexec sleep 3600\n", pid_file.display())).unwrap();
         fs::set_permissions(&celld, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(dir.join("bin/esbuild"), "").unwrap();
-        for config in [crate::local_config(&dir), crate::admin_local_config(&dir)] {
+        for config in [crate::local_config(&dir), crate::admin_local_config(&dir), crate::cleaner_local_config(&dir)] {
             fs::write(config, "{}").unwrap();
         }
         write_secrets_file(&dir, &serde_json::json!({ "backend": "vars", "values": {} })).unwrap();

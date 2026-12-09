@@ -505,10 +505,6 @@ pub enum GlanceLogs {
         computers_awake_now: u64,
         computers_awake_today: u64,
         computers_awake_week: u64,
-        /// Distinct fragments' Durable Objects that ran: in the last ten
-        /// minutes, and since `dayStart`.
-        fragments_awake_now: u64,
-        fragments_awake_today: u64,
         /// Computers whose lines in the last day say they are in trouble,
         /// the most lines first.
         trouble: Vec<GlanceTrouble>,

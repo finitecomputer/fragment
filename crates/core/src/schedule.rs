@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use fragment_proto::{canonical_json, limits, AddSchedule, ChannelDecl, ErrorCode, Role};
+use fragment_proto::{canonical_json, kept_raw, limits, AddSchedule, ChannelDecl, ErrorCode, Role};
 use serde_json::Value;
 
 use crate::cron::Cron;
@@ -52,6 +52,9 @@ pub enum Refusal {
     /// Whose ask it is (FIN-720) is no longer in the fragment: as if they
     /// asked now, they could not post there.
     AskerGone,
+    /// Its record, as kept, is JSON serde_json will not keep as raw JSON
+    /// (`fragment_proto::kept_raw`): its fire's append would refuse it.
+    Unkept(String),
 }
 
 impl Refusal {
@@ -60,7 +63,7 @@ impl Refusal {
         match self {
             Refusal::RecordTooLarge(_) => ErrorCode::TooLarge,
             Refusal::BelowPostRole { .. } | Refusal::Relays | Refusal::Answers | Refusal::AskerGone => ErrorCode::Forbidden,
-            Refusal::Cron(_) | Refusal::TooOften(_) | Refusal::NoChannel(_) | Refusal::TakesNoPosts(_) | Refusal::FromMembers(_) => ErrorCode::InvalidRequest,
+            Refusal::Cron(_) | Refusal::TooOften(_) | Refusal::NoChannel(_) | Refusal::TakesNoPosts(_) | Refusal::FromMembers(_) | Refusal::Unkept(_) => ErrorCode::InvalidRequest,
         }
     }
 }
@@ -83,6 +86,7 @@ impl fmt::Display for Refusal {
             Refusal::Relays => write!(f, "a scheduled record is the fragment's own, and relays no one (`relayed`): an agent's owner's words come only through a door its owner opened"),
             Refusal::Answers => write!(f, "a scheduled record is the fragment's own, and answers no question (`answers`): only whom a question asks answers it, in their own post"),
             Refusal::AskerGone => write!(f, "whoever asked for this schedule is no longer in this fragment, so it fires no more for them"),
+            Refusal::Unkept(why) => write!(f, "a scheduled record: {why}"),
         }
     }
 }
@@ -114,6 +118,7 @@ pub fn check(add: &AddSchedule) -> Result<Checked, Refusal> {
     if body.len() > limits::RECORD_SCHEDULE_BODY_MAX_BYTES {
         return Err(Refusal::RecordTooLarge(body.len()));
     }
+    kept_raw(&body).map_err(Refusal::Unkept)?;
     const { assert!(limits::RECORD_SCHEDULE_BODY_MAX_BYTES < limits::RECORD_BODY_MAX_BYTES, "a scheduled record fits a channel record") };
     fires(&add.record)?;
     Ok(Checked { cron, expr, channel: add.channel.clone(), body })
@@ -180,6 +185,16 @@ pub const SAME_SCHEDULE: &str = "cron = ? AND channel = ? AND body = ? AND (aske
 pub fn fire_key(id: i64, due: i64) -> String {
     assert!(id > 0 && due > 0, "a fire names its schedule and its minute");
     format!("schedule:{id}:{due}")
+}
+
+/// The schedule id that a fire key (`schedule:<id>:<due>`) names, or `None`
+/// for any other record key.
+pub fn id_of_fire_key(key: &str) -> Option<i64> {
+    let rest = key.strip_prefix("schedule:")?;
+    let (id, due) = rest.split_once(':')?;
+    let id = id.parse::<i64>().ok().filter(|n| *n > 0)?;
+    due.parse::<i64>().ok().filter(|n| *n > 0)?;
+    Some(id)
 }
 
 const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -280,6 +295,18 @@ mod tests {
         ChannelDecl { read: Role::Viewer, post, signed_in: false, from, listed: None, newest: vec![] }
     }
 
+    /// A record serde_json will not keep as raw JSON, kept as canonical
+    /// JSON (an object whose least key is `fragment_proto::RESERVED_KEY`),
+    /// is refused at its add, 400; with a key before it, it is kept.
+    #[test]
+    fn a_record_serde_json_will_not_keep_is_refused() {
+        let named = |before: &str| -> serde_json::Value { serde_json::from_str(&format!(r#"{{"{before}":1,"{}":2}}"#, fragment_proto::RESERVED_KEY)).unwrap() };
+        let refused = check(&add("0 * * * *", named("b"))).unwrap_err();
+        assert!(matches!(refused, Refusal::Unkept(_)) && refused.code() == ErrorCode::InvalidRequest, "{refused}");
+        assert!(refused.to_string().contains(fragment_proto::RESERVED_KEY), "{refused}");
+        assert!(check(&add("0 * * * *", named("!"))).is_ok());
+    }
+
     /// Valid: an hourly, a weekday and a quarter-hourly schedule, kept with
     /// its cron's fields one space apart and its record as canonical JSON
     /// (its keys in order: the same record however it was written); the
@@ -378,6 +405,10 @@ mod tests {
         assert_eq!(fire_key(3, due), fire_key(3, due));
         assert_ne!(fire_key(3, due), fire_key(3, due + 60 * MINUTE));
         assert_ne!(fire_key(3, due), fire_key(4, due));
+        assert_eq!(id_of_fire_key(&fire_key(7, due)), Some(7));
+        assert_eq!(id_of_fire_key("post:abc:1"), None);
+        assert_eq!(id_of_fire_key("schedule:0:1"), None);
+        assert_eq!(id_of_fire_key("schedule:7:bad"), None);
     }
 
     #[test]

@@ -191,15 +191,17 @@ pub struct Config {
     /// object admits only its own (fragment_core::release): a Worker
     /// variable, so the Worker and every object of one deploy run one value.
     pub deploy_id: String,
-    /// A published CLI for this deployment's exact inputs, verified by CI.
-    /// Absent when its release failed or this deployment does not release.
+    /// `FRAGMENT_CLI_VERSION`: the published CLI release this deployment
+    /// names (`x-fragment-cli`) and its `/cli/` install sends each machine
+    /// to (lib.rs `cli_download`): the one CI published and verified for its
+    /// inputs, else the one finite.chat named as it deployed (a preview, a
+    /// branch, dev, a production deploy whose release failed); a box's, the
+    /// one it was packed with. Absent where none was named.
     pub cli_version: Option<String>,
     /// `FRAGMENT_DEPLOYED_AT`: when this release was deployed, whole
     /// seconds since 1970 (the deploy sets it; none where a fleet sets none,
-    /// dev's default). Every call into a platform object carries it beside
-    /// the release, and an object that refuses a call from a release
-    /// deployed after its own restarts onto it (fragment_core::release
-    /// `restarts`). A Worker variable, as the release is.
+    /// dev's default), which the platform's page names (shell.rs). A Worker
+    /// variable, as the release is.
     pub deployed_at: Option<u64>,
     /// `FRAGMENT_PROVIDERS` (and its parts after it, `providers`): the
     /// provider catalog (`fragment_core::catalog`),
@@ -264,16 +266,14 @@ fn egress_local(env: &Env) -> bool {
 }
 
 /// Its release, as every build reads it, each as `Config` derives it: the
-/// release every call into an object carries and is checked against, when
-/// it was deployed (`routed::stamp`), and whether this fleet has test
-/// levers. What an object in a Wasm module of its own reads of its
+/// release every call into an object carries and is checked against
+/// (`routed::stamp`), and whether this fleet has test levers. What an object in a Wasm module of its own reads of its
 /// deployment (lib.rs, "One Worker, several Wasm modules") besides its own
 /// settings (`Computer`): not `Config`, whose build parses every setting
 /// (the models, the connectors, the egress list), code and time such a
 /// module would carry and spend again at its first object.
 pub struct Release {
     pub deploy_id: String,
-    pub deployed_at: Option<u64>,
     /// SearchIndex's alone: the Computer reads its own (`Computer`), and
     /// the cell's build its `Config`'s.
     #[cfg(feature = "search_index")]
@@ -287,7 +287,6 @@ impl Release {
     pub fn from_env(env: &Env) -> &'static Release {
         let release = RELEASE.get_or_init(|| Release {
             deploy_id: deploy_id(env),
-            deployed_at: deployed_at(env),
             #[cfg(feature = "search_index")]
             test_hooks: test_secret(env, levers_fleet(egress_local(env), var(env, "FRAGMENT_HOST_LABEL_SUFFIX").is_some())).is_some(),
         });
@@ -322,11 +321,25 @@ pub struct Computer {
     /// none else, and none made before. Unset or empty: none (production
     /// today).
     pub computer_disks: Vec<String>,
+    /// `FRAGMENT_DISK_CLEANER=delete` (the deploy config's
+    /// `computers.disk_cleaner`): the disks' cleaner deletes what its plan
+    /// names (docs/computers.md, "A disk"). Unset: it plans and says what it
+    /// would delete, and deletes nothing (approved on 2026-12-01: plan-only
+    /// on preview until it is flipped).
+    pub disk_cleaner_deletes: bool,
     /// `FRAGMENT_COMPUTER_UNSAVED_MAX_MS` (the deploy config's
     /// `computers.unsaved_max_ms`): how long a computer whose sleep's save
     /// keeps failing stays awake before it sleeps unsaved. See
     /// docs/computers.md, Lifecycle, and `fragment_core::computer`.
     pub computer_unsaved_max_ms: i64,
+    /// `FRAGMENT_COMPUTER_PIN`: the address a computer's runtime answers
+    /// every intercepted name with, and whose intercepts match a request's
+    /// Host or TLS server name at any address (Cloudflare's, local
+    /// workerd's): its guest pins the platform's names to it at once
+    /// (`FRAGMENT_INTERNAL_PIN`, docs/computers.md "The platform's names"),
+    /// so no lookup of one asks public DNS. Unset: none pinned (celld's
+    /// engine answers each name itself, at an address of its own).
+    pub computer_pin: Option<String>,
     /// `FRAGMENT_SUPPORT_URL` (the deploy config's `support_url`): where a
     /// person whose computer will not start gets help, an `https:` page or
     /// a `mailto:` address (`fragment_core::computer::support_url_ok`).
@@ -369,9 +382,14 @@ impl Computer {
             computer_image: var(env, "FRAGMENT_COMPUTER_IMAGE"),
             computer_snapshots: var(env, "FRAGMENT_COMPUTER_SNAPSHOTS").as_deref() != Some("off"),
             computer_disks: var(env, "FRAGMENT_COMPUTER_DISKS").map(|v| v.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default(),
+            disk_cleaner_deletes: var(env, "FRAGMENT_DISK_CLEANER").as_deref() == Some("delete"),
             computer_unsaved_max_ms: var(env, "FRAGMENT_COMPUTER_UNSAVED_MAX_MS")
                 .map(|v| v.parse::<i64>().ok().filter(|ms| *ms >= 0).unwrap_or_else(|| panic!("FRAGMENT_COMPUTER_UNSAVED_MAX_MS is a whole number of ms, not {v:?}")))
                 .unwrap_or(fragment_core::computer::UNSAVED_MAX_MS_DEFAULT),
+            computer_pin: var(env, "FRAGMENT_COMPUTER_PIN").map(|a| {
+                assert!(a.parse::<std::net::Ipv4Addr>().is_ok(), "FRAGMENT_COMPUTER_PIN is an IPv4 address, not {a:?}");
+                a
+            }),
             support_url: var(env, "FRAGMENT_SUPPORT_URL").map(|u| {
                 assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
                 u
@@ -575,6 +593,8 @@ fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragmen
     let mut book = models.priced(fragment_core::price::PriceBook::defaults());
     book.keys = providers.key_prices();
     book.keys.extend(models.cost_keys());
+    // the platform's own (a computer's disk writes), whatever its keys
+    book.keys.extend(fragment_core::price::platform_keys());
     book.version = book.version.max(version);
     match book.validate() {
         Ok(()) => book,
@@ -749,10 +769,13 @@ impl Config {
         url::Url::parse(&self.platform_url).is_ok_and(|u| u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)))
     }
 
-    /// Whether `host` is the suffix's own name. Past `is_platform_host`, it
-    /// is no one's: the platform is elsewhere.
+    /// Whether `host` is the suffix's own: its name, or its `www` (with a
+    /// branch's mark, as an address's host is: `www--<branch>`). Past
+    /// `is_platform_host`, it is no one's: the platform is elsewhere, and
+    /// the router sends it there. No address is one (`address_of_host`),
+    /// and none may be claimed (`FragmentCell::claim_address`).
     pub fn is_suffix(&self, host: &str) -> bool {
-        self.host_suffix.eq_ignore_ascii_case(host)
+        self.host_suffix.eq_ignore_ascii_case(host) || label_under(host, &self.host_suffix).is_some_and(|label| label.strip_suffix(self.host_label_suffix()) == Some("www"))
     }
 
     pub fn codestorage(&self) -> &CodeStorageConfig {
@@ -776,7 +799,7 @@ impl Config {
     /// A claimed address's label, in this deployment alone. A lookup in
     /// the registry still has to prove it names a fragment.
     pub fn address_of_host(&self, host: &str) -> Option<String> {
-        if self.is_platform_host(host) { return None; }
+        if self.is_platform_host(host) || self.is_suffix(host) { return None; }
         let label = label_under(host, &self.host_suffix)?;
         let name = label.strip_suffix(self.host_label_suffix())?;
         fragment_core::address::valid(name, self.host_label_suffix()).then(|| name.to_string())

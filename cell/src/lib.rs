@@ -34,6 +34,8 @@
 
 // public: only the admin Worker's build calls its router (`fetch` below)
 pub mod admin;
+// public: only the cleaner Worker's build calls its route (`fetch` below)
+pub mod cleaner;
 mod across;
 mod ai;
 mod address;
@@ -51,6 +53,7 @@ mod custody;
 mod channels;
 mod computer;
 mod deliveries;
+mod diagnose;
 mod doors;
 mod reach;
 mod ended;
@@ -158,7 +161,9 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // `queue`) and every object class. The operators' admin is the same crate
 // built with the `admin` feature, a Worker of its own (admin.rs): its
 // `fetch` is the admin's router, and it exports no class, reaching the
-// cell's objects through bindings to the cell's script. Only the exports
+// cell's objects through bindings to the cell's script. The disks' cleaner
+// is a third (`cleaner`, cleaner.rs: FIN-783), which binds the bucket
+// alone and exports no class either. Only the exports
 // differ, each cfg'd here or at its class (its export and its object
 // impl: "exported by the cell's build alone"), never the code they call:
 // link-time optimization keeps in each Wasm only what its exports reach,
@@ -181,11 +186,12 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // into its module alone (`#[cfg(feature = "search_index")]`), its callers'
 // into the cell's. A build is one of these, never two at once.
 #[cfg(any(
-    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer")),
-    all(feature = "admin", any(feature = "search_index", feature = "computer")),
-    all(feature = "search_index", feature = "computer"),
+    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "cleaner")),
+    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "cleaner")),
+    all(feature = "search_index", any(feature = "computer", feature = "cleaner")),
+    all(feature = "computer", feature = "cleaner"),
 ))]
-compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index` or `computer` (xtask/src/build.rs)");
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer` or `cleaner` (xtask/src/build.rs)");
 
 #[cfg(feature = "cell")]
 #[event(queue)]
@@ -232,6 +238,16 @@ fn strict_transport(resp: Response, scheme: &str) -> Result<Response> {
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     match admin::route(req, &env).await {
+        Ok(resp) => Ok(resp),
+        Err(e) => e.response(),
+    }
+}
+
+/// The cleaner Worker's `fetch` (cleaner.rs): a sleeping computer's pass.
+#[cfg(feature = "cleaner")]
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    match cleaner::route(req, &env).await {
         Ok(resp) => Ok(resp),
         Err(e) => e.response(),
     }
@@ -451,13 +467,13 @@ async fn signer_of(env: &Env, req: &Request, url: &Url, payload: Payload<'_>, ma
         if let Some(named) = &acting_for {
             permit::may_act_for(identity.kind, identity.owner.as_deref(), named).map_err(|r| refused(r.message()))?;
         }
-        return Ok(Signed { identity, key, acting_for, mandated: false, mandate: None });
+        return Ok(Signed { identity, key, acting_for, mandated: false, mandate: None, life: None });
     };
     let m = fragment_core::mandate::open(&keys::mandate_keys(env).await?, &text, js::now_ms()).map_err(|r| refused(r.message()))?;
     if identity.kind != IdentityKind::Agent || m.agent != identity.id {
         return Err(refused("a mandate is carried only by the agent it names"));
     }
-    Ok(Signed { identity, key, acting_for: Some(m.asker), mandated: true, mandate: Some(text) })
+    Ok(Signed { identity, key, acting_for: Some(m.asker), mandated: true, mandate: Some(text), life: None })
 }
 
 /// Who is asking a site request, unresolved: a signature names its key
@@ -683,7 +699,7 @@ async fn may_create(env: &Env, maker: &str) -> CellResult<()> {
         Ok(_) => Ok(()),
         Err(e) if e.refused.is_some() => Err(CellError::new(e.code, e.message)),
         Err(e) => {
-            console_error!("{}", json!({ "event": "create.standing-unknown", "maker": maker, "message": e.message }));
+            console_error!("{}", json!({ "event": "create.standing-unknown", "maker": maker, "error": e.code }));
             Ok(())
         }
     }
@@ -1206,16 +1222,27 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     // page's origin (`bound`). Only the platform's page has one (its mint
     // names it): a session for any other is no one's, so no answer names
     // another page.
+    // Its identity goes with the life it was signed in to, which the
+    // fragment holds it to (`Signed::life`). One from before lives were
+    // kept names none, and is passed on unresolved for the fragment to ask
+    // for within its own life (docs/technical-debt-ledger.md, "Sign-in
+    // rows from before lives were kept").
     let platform = cfg.platform();
-    let (mut signed, mut framed, mut site_life) = (None, Framed::Stranger, None);
+    let (mut signed, mut framed) = (None, Framed::Stranger);
     if let (true, Some(Credential::Frame(token))) = (fetched.framed, &credential) {
+        let mut unbound = false;
         if let Some(live) = routed::site_session(env, token.clone(), name, true).await? {
             if live.embedder.as_deref() == Some(platform.as_str()) {
-                site_life = live.life;
-                (signed, framed) = (Some(Signed::new(live.identity, None)), Framed::Session);
+                framed = Framed::Session;
+                match live.life {
+                    Some(_) => signed = Some(Signed::of_site(live)),
+                    None => unbound = true,
+                }
             }
         }
-        credential = None;
+        if !unbound {
+            credential = None;
+        }
     }
     // an upload from no one is refused here, its bytes never forwarded
     if upload.is_some() && signed.is_none() && credential.is_none() {
@@ -1231,12 +1258,7 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
         Some(_) => req.inner().body().map(worker::wasm_bindgen::JsValue::from),
         None => bytes_body(body),
     };
-    let mut extra = identity.map(|id| vec![(address::IDENTITY_HEADER.to_string(), id.to_string())]).unwrap_or_default();
-    // the life its frame's identity was answered in: the fragment keeps it
-    // only while that is its own (a name made again since knows no one)
-    if let Some(life) = site_life {
-        extra.push((crate::registry::calls::SITE_LIFE_HEADER.to_string(), life.to_string()));
-    }
+    let extra = identity.map(|id| vec![(address::IDENTITY_HEADER.to_string(), id.to_string())]).unwrap_or_default();
     let mut resp = forward(env, &req, body, Forward { routed, inner: format!("/serve/{rest}"), extra }).await?;
     // the fragment's own refusal, never its app's answer
     if resp.headers().has(serve::REFUSAL)? {
@@ -1272,6 +1294,21 @@ fn path_and_query(url: &Url) -> String {
 /// path that is not there.
 pub(crate) fn no_route(path: &str) -> CellError {
     CellError::new(ErrorCode::NotFound, format!("no route {path}"))
+}
+
+/// `/cli/fragment-<uname -s>-<uname -m>.tar.gz`, the CLI's one-line
+/// install (cli/SKILL.md): a `302`, never cached, to that file of the CLI
+/// release this deployment names (`FRAGMENT_CLI_VERSION`, the version
+/// `x-fragment-cli` names), so every install fetches an exact release and
+/// none depends on GitHub's `latest`. A deployment that names none
+/// answers 404, as it does a file no release holds.
+fn cli_download(cfg: &Config, file: &str) -> CellResult<Response> {
+    let Some(version) = cfg.cli_version.as_deref() else {
+        return Err(CellError::new(ErrorCode::NotFound, "this platform names no published fragment CLI: see https://github.com/finitecomputer/fragment/releases"));
+    };
+    let to = fragment_core::release::cli_download(version, file)
+        .ok_or_else(|| CellError::new(ErrorCode::NotFound, "no fragment CLI is built as that file: one is for macOS or Linux, x86_64 or arm64 (on Windows, in WSL)"))?;
+    auth::redirect(&to, &[])
 }
 
 /// The suffix's own name's redirect to the platform. No cache keeps it, so
@@ -1426,7 +1463,7 @@ fn platform_origin(resp: Response, release: &str, cli_version: Option<&str>) -> 
 async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'static Config, url: Url) -> CellResult<Response> {
     let path = url.path().to_string();
     let host = url.host_str().filter(|h| !cfg.is_platform_host(h));
-    // the suffix's own name, with the platform elsewhere, is the platform's
+    // the suffix's own (its name, its www), with the platform elsewhere, is the platform's
     if host.is_some_and(|h| cfg.is_suffix(h)) {
         return moved(&format!("{}{}", cfg.platform(), path_and_query(&url)));
     }
@@ -1475,6 +1512,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         }
         (Method::Get | Method::Head, ["llms.txt"]) => assets::agent_doc(&req, env, cfg, LLMS_TXT).await,
         (Method::Get | Method::Head, ["llms-full.txt"]) => assets::agent_doc(&req, env, cfg, LLMS_FULL_TXT).await,
+        (Method::Get | Method::Head, ["cli", file]) => cli_download(cfg, file),
         // its release in `DEPLOY_HEADER`, as every answer here names it (`platform_origin`)
         (Method::Get | Method::Head, ["healthz"]) => Ok(Response::ok("ok")?),
         // each object class answering this release, which a deploy waits for
@@ -1498,6 +1536,8 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         }
         // what the signer is told now, each owner's in its own words (notices.rs)
         (Method::Get, ["api", "notices"]) => notices::route(&req, env, cfg, &url).await,
+        (Method::Post, ["api", "notices", "read"]) => notices::mark_read(req, env, &url).await,
+        (Method::Post, ["api", "notices", "dismiss"]) => notices::dismiss(req, env, &url).await,
         // the invites waiting on the signer's emails, theirs to answer (share.rs)
         (_, ["api", "invites", rest @ ..]) => {
             let rest = rest.to_vec();

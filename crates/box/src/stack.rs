@@ -67,8 +67,6 @@ const DEFAULT_PLAN: &str = "seat";
 /// - `node/`: the cell's project as celld runs it, every person's data in
 ///   `node/.celld/dev`, the release's cell linked in as `node/cell`;
 /// - `logs/`: each start's node log;
-/// - `asleep-at-stop.json`: whose computers the last stop put to sleep, until
-///   a start wakes them (`stop`, `wake_slept`), and its lock;
 /// - `public-inbox.sock`: the public inbox's socket, while the box runs with
 ///   one (`config::PublicInbox`);
 /// - `run.lock`: held by the one `run` on it (`hold_run`).
@@ -94,9 +92,6 @@ impl State {
     pub fn operator_key(&self) -> PathBuf {
         self.secrets().join("operator-key")
     }
-    pub fn asleep_at_stop(&self) -> PathBuf {
-        self.root.join("asleep-at-stop.json")
-    }
     pub fn public_inbox(&self) -> PathBuf {
         self.root.join(crate::config::PUBLIC_INBOX_SOCKET)
     }
@@ -119,7 +114,7 @@ impl State {
         match f.try_lock() {
             Ok(()) => Ok(f),
             Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
-                "another fragment-box runs on {} (it holds {}): two would share its data, and this one's cleanup would remove the other's computers. Stop, start and restart Fragment with systemctl",
+                "another fragment-box runs on {} (it holds {}): two would share its data and its computers. Stop, start and restart Fragment with systemctl",
                 self.root.display(),
                 path.display()
             ),
@@ -199,7 +194,8 @@ fn outside_releases(root: &Path, release: &Release) -> Result<()> {
 /// a link to the release's cell (celld runs a project's own files alone,
 /// and keeps its state beside its config, so the node is a project of the
 /// box's that links the release in); and its configs, each path under
-/// `cell/` (its entry, its admin Worker's, its assets), its build step
+/// `cell/` (its entry, its admin Worker's, its disks' cleaner Worker's,
+/// its assets), its build step
 /// dropped (the release is built), and the computers' images left to the
 /// stack (`Fleet::images`). The release itself is only read.
 pub fn write_project(release: &Release, node: &Path) -> Result<()> {
@@ -222,6 +218,9 @@ pub fn write_project(release: &Release, node: &Path) -> Result<()> {
     let mut admin = devstack::read_admin_config(&cell)?;
     let admin_main = admin["main"].as_str().context("the admin Worker's config names its entry")?.to_string();
     admin["main"] = json!(under(&admin_main)?);
+    let mut cleaner = devstack::read_cleaner_config(&cell)?;
+    let cleaner_main = cleaner["main"].as_str().context("the cleaner Worker's config names its entry")?.to_string();
+    cleaner["main"] = json!(under(&cleaner_main)?);
     // the link, replaced in one step (a new link renamed over it)
     let link = node.join(RELEASE_LINK);
     let tmp = node.join(format!(".{RELEASE_LINK}.new"));
@@ -230,6 +229,7 @@ pub fn write_project(release: &Release, node: &Path) -> Result<()> {
     fs::rename(&tmp, &link).with_context(|| format!("move {} to {}", tmp.display(), link.display()))?;
     fs::write(node.join("wrangler.jsonc"), serde_json::to_string_pretty(&config)?)?;
     fs::write(node.join(devstack::ADMIN_CONFIG), serde_json::to_string_pretty(&admin)?)?;
+    fs::write(node.join(devstack::CLEANER_CONFIG), serde_json::to_string_pretty(&cleaner)?)?;
     Ok(())
 }
 
@@ -342,6 +342,8 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         observability: None,
         platform_url: config.platform_url.clone(),
         deploy_id: Some(release.manifest.version.clone()),
+        // the CLI release it was packed with: its `/cli/` install's
+        cli_version: release.manifest.cli.clone(),
         operators: Some(operators.join(",")),
         migrations: None,
         signins_pending_max: None,
@@ -354,6 +356,10 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         doors: false,
         computer_internet: true,
         door_internet: true,
+        // the krun engine answers each intercepted name itself, at an
+        // address of its own: nothing to pin (docs/computers.md, "The
+        // platform's names")
+        computer_pin: None,
         computer_unsaved_max_ms: None,
         computer_disks: None,
         // the connections its config names, their tokens in their people's
@@ -432,17 +438,28 @@ pub fn celld_tools(config: &Config, release: &Release) -> Result<devstack::celld
     engine.check()?;
     let celld = release.bin("celld");
     let settings = celld_settings(config)?;
-    takes_egress_services(&celld, &settings)?;
+    takes_box_settings(&celld, &settings)?;
     Ok(devstack::celld::CelldTools { celld, esbuild: release.bin("esbuild"), engine, settings })
 }
 
-/// What the box sets for its node's celld: its egress (`egress_settings`)
-/// and its handlers' budget (`HANDLER_BUDGET_S`).
+/// What the box sets for its node's celld: its egress (`egress_settings`),
+/// its handlers' budget (`HANDLER_BUDGET_S`), and that its computers
+/// outlive the node's process (`KEEP_VAR`).
 pub fn celld_settings(config: &Config) -> Result<Vec<(String, String)>> {
     let mut settings = egress_settings(config)?;
     settings.push((HANDLER_BUDGET_VAR.into(), HANDLER_BUDGET_S.to_string()));
+    settings.push((KEEP_VAR.into(), "1".into()));
     Ok(settings)
 }
+
+/// celld's setting that keeps a node's containers across its processes
+/// (FIN-1077): a start keeps what the last process left and each agent's
+/// computer object takes its own back as it next runs, a stop or a crash
+/// leaves them running, and one no object claims within 45 minutes is
+/// destroyed. So a restart of Fragment, planned or not, loses no work a
+/// computer has not saved yet; without it, celld destroys every computer
+/// at each start and stop, as dev's node does.
+pub const KEEP_VAR: &str = "CELLD_KEEP_CONTAINERS";
 
 /// celld's bound on one JavaScript handler, in seconds: past it, celld
 /// cuts the handler. Its default is 300.
@@ -509,26 +526,35 @@ fn base_urls(models: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// Whether `celld` takes `settings` (its settings are checked before it
-/// does anything, `--version` included), and knows the services setting at
-/// all: a celld from before it would ignore it, and its public-only egress
-/// would then refuse the door and the code store, so every sign-in would
-/// fail. Such a celld is refused here, saying so: a box never runs with its
-/// egress open.
-pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Result<()> {
+/// does anything, `--version` included), and knows each setting the box
+/// relies on, refusing a celld from before one, saying so:
+/// - the services setting: such a celld would ignore it, and its
+///   public-only egress would then refuse the door and the code store, so
+///   every sign-in would fail. A box never runs with its egress open;
+/// - the setting that keeps the computers (`KEEP_VAR`): such a celld would
+///   destroy every agent's computer at each start and stop of Fragment,
+///   with what it had not saved yet.
+pub fn takes_box_settings(celld: &Path, settings: &[(String, String)]) -> Result<()> {
     let run = |env: &[(String, String)]| -> Result<std::process::Output> {
         let mut cmd = std::process::Command::new(celld);
-        cmd.arg("--version").env_remove(PUBLIC_ONLY_VAR).env_remove(SERVICES_VAR);
+        cmd.arg("--version").env_remove(PUBLIC_ONLY_VAR).env_remove(SERVICES_VAR).env_remove(KEEP_VAR);
         for (k, v) in env {
             cmd.env(k, v);
         }
         cmd.output().with_context(|| format!("run {} --version", celld.display()))
     };
     let taken = run(settings)?;
-    anyhow::ensure!(taken.status.success(), "{} refuses the box's egress: {}", celld.display(), String::from_utf8_lossy(&taken.stderr).trim());
+    anyhow::ensure!(taken.status.success(), "{} refuses the box's settings: {}", celld.display(), String::from_utf8_lossy(&taken.stderr).trim());
     let probe = run(&[(PUBLIC_ONLY_VAR.into(), "1".into()), (SERVICES_VAR.into(), "not-a-service".into())])?;
     anyhow::ensure!(
         !probe.status.success() && String::from_utf8_lossy(&probe.stderr).contains(SERVICES_VAR),
         "{} predates {SERVICES_VAR}: its public-only egress would refuse the box's own door and code store. Use a release whose celld opens them",
+        celld.display()
+    );
+    let probe = run(&[(KEEP_VAR.into(), "not-a-flag".into())])?;
+    anyhow::ensure!(
+        !probe.status.success() && String::from_utf8_lossy(&probe.stderr).contains(KEEP_VAR),
+        "{} predates {KEEP_VAR}: it would destroy every agent's computer at each start and stop of Fragment, with what it had not saved. Use a release whose celld keeps them",
         celld.display()
     );
     Ok(())
@@ -551,27 +577,18 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
     }
     // From here on a stop (systemd's SIGINT to the unit's group) reaches the
-    // node, which stops its computers, its image builds and itself, while
-    // this process outlives it to remove what it left on the engine; a stop
-    // during the first start's image build ends the build, never leaves it.
-    // Any other termination kills what this process started, then removes
-    // the same. Before anything starts, so nothing is left unwatched.
+    // node, which stops itself, while this process outlives it to say how
+    // the run ended. Any other termination kills what this process started.
+    // Before anything starts, so nothing is left unwatched. Nothing on the
+    // engine is removed here: the node keeps the agents' computers
+    // (`KEEP_VAR`) for its next start, where each agent's takes its own
+    // back, and a box builds no image (`computer_image`), so its node never
+    // starts celld's image builder.
     let interrupt = devstack::signals::outlive_interrupt()?;
-    let engine = tools.engine.clone();
-    let project = state.node();
     devstack::signals::on_termination(move |signal| {
-        println!("fragment-box: signal {signal}: stopped the node; removing the computers it left");
-        // a stop asked for (an operator's SIGTERM), as the unit's SIGINT
-        // is: it ends clean, as `xtask dev` does, unless what the node left
-        // stays on the engine
-        let code = match engine.remove(&project) {
-            Ok(_) => 0,
-            Err(e) => {
-                println!("fragment-box: could not remove the node's computers: {e:#}");
-                1
-            }
-        };
-        std::process::exit(code);
+        println!("fragment-box: signal {signal}: stopped the node; its computers stay on the engine for its next start");
+        // a stop asked for (an operator's SIGTERM), as the unit's SIGINT is
+        std::process::exit(0);
     })?;
     let Plan { fleet, door } = plan(config, release, &state)?;
     // the start, judged once: a stop asked for during it (systemd's SIGINT,
@@ -581,13 +598,8 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         Ok(started) => started,
         Err(e) => {
             devstack::signals::wait_if_terminating();
-            let removed = tools.engine.remove(&state.node());
-            match &removed {
-                Ok(removed) => println!("fragment-box: stopped before its node was ready; removed {removed} computers left on the engine"),
-                Err(r) => println!("fragment-box: could not remove the node's computers: {r:#}"),
-            }
+            println!("fragment-box: stopped before its node was ready; its computers stay on the engine for its next start");
             if interrupt.settle()? {
-                removed?;
                 println!("fragment-box: stopped during its start, as asked");
                 return Ok(());
             }
@@ -623,17 +635,10 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         (None, _) => println!("  inbox:     tailnet only (no public_inbox)"),
     }
     println!("  node log:  {}", node.log.display());
-    // what the box's last stop put to sleep, woken beside the watch below
-    let (waking, platform) = (State { root: config.state_dir.clone() }, config.platform_url.clone());
-    std::thread::Builder::new().name("wake".into()).spawn(move || match wake_slept(&waking, &platform) {
-        Ok(lines) => lines.iter().for_each(|l| println!("fragment-box: {l}")),
-        Err(e) => println!("fragment-box: could not wake what the last stop put to sleep: {e:#}"),
-    })?;
     // until a stop is asked for, or the node or OpenBao ends by itself,
     // which fails the run, whatever its status (devstack's watch.rs)
     let end = devstack::watch::until_end(node, Some(&mut bao), interrupt)?;
-    let removed = tools.engine.remove(&state.node())?;
-    println!("fragment-box: {}; removed {removed} computers it left", end.line());
+    println!("fragment-box: {}; its computers left running stay on the engine for its next start", end.line());
     drop(bao);
     drop(inbox);
     end.result()
@@ -712,151 +717,6 @@ fn start(config: &Config, release: &Release, state: &State, tools: &devstack::ce
             anyhow::bail!("OpenBao exited by itself ({status}) before the node was ready, so the node was stopped: the run fails, so its supervisor starts it again. The end of its log, {}:\n{}", log.display(), devstack::watch::tail(&log));
         }
     }
-}
-
-/// How long `stop` waits for the cell: its sleeps' own bound (14 minutes:
-/// admin/running.rs `SLEEP_WAIT_MS`) and a margin, inside the unit's stop
-/// bound (`TimeoutStopSec`, 15 minutes: install.md Step 11), which celld's
-/// own stop then fits.
-pub const STOP_WAIT: Duration = Duration::from_secs(14 * 60 + 30);
-/// How long `run`'s wake of what the stop put to sleep is waited for: a
-/// start's deadline (admin/running.rs `WAKE_WAIT_MS`) and a margin.
-pub const WAKE_WAIT: Duration = Duration::from_secs(15 * 60 + 30);
-
-/// What became of the box's running computers at `stop`: one line each,
-/// and whether every one was saved.
-pub struct Stopped {
-    pub lines: Vec<String>,
-    pub all_saved: bool,
-}
-
-/// `fragment-box stop`, the unit's `ExecStop`, which runs before its stop
-/// signal reaches celld: the cell puts every running computer to sleep as
-/// its owner would (`POST /api/admin/computers/sleep-running`), so what
-/// each did since its last save is saved. Those it put to sleep are kept
-/// in the state's `asleep-at-stop.json`, for `run` to wake once the box is
-/// up again (`wake_slept`). A box whose platform does not answer runs no
-/// computer: nothing to save.
-pub fn stop(config: &Config) -> Result<Stopped> {
-    let state = State { root: config.state_dir.clone() };
-    let url = format!("{}/api/admin/computers/sleep-running", config.platform_url.trim_end_matches('/'));
-    let answer = match operator_post(&state, &url, b"", STOP_WAIT) {
-        Ok(a) => a,
-        Err(e) if e.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect) => {
-            return Ok(Stopped { lines: vec![format!("{url} does not answer: Fragment runs no computer to save")], all_saved: true });
-        }
-        Err(e) => return Err(e),
-    };
-    let computers = answer["computers"].as_array().cloned().unwrap_or_default();
-    // with those a stop before put to sleep, if no start woke them since
-    change_asleep(&state, |mut people| {
-        people.extend(computers.iter().filter_map(|c| c["person"].as_str()).map(str::to_string));
-        people.sort();
-        people.dedup();
-        people
-    })?;
-    let mut lines = vec![format!("{} running computer{} put to sleep in {} ms", computers.len(), if computers.len() == 1 { "" } else { "s" }, answer["ms"])];
-    let mut all_saved = true;
-    for c in &computers {
-        let outcome = c["outcome"].as_str().unwrap_or("?");
-        all_saved &= outcome == "saved";
-        let what = match (outcome, c["save"].as_u64(), c["why"].as_str()) {
-            ("saved", Some(n), _) => format!("saved (save {n})"),
-            (o, _, Some(why)) => format!("{} ({why})", o.replace('_', " ")),
-            (o, _, None) => o.replace('_', " "),
-        };
-        // put to sleep a second time: it had started again meanwhile
-        let again = if c["again"] == true { ", put to sleep again after it started again" } else { "" };
-        lines.push(format!("{} of {}: {what}{again}", c["computer"].as_str().unwrap_or("?"), c["person"].as_str().unwrap_or("?")));
-    }
-    Ok(Stopped { lines, all_saved })
-}
-
-/// The people whose computers a stop put to sleep, and no start woke yet.
-fn asleep_at_stop(state: &State) -> Result<Vec<String>> {
-    let path = state.asleep_at_stop();
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-    };
-    #[derive(serde::Deserialize)]
-    struct Asleep {
-        people: Vec<String>,
-    }
-    let asleep: Asleep = serde_json::from_slice(&bytes).with_context(|| format!("{} holds {{\"people\": [...]}}", path.display()))?;
-    Ok(asleep.people)
-}
-
-/// The list of `asleep_at_stop` changed by `change`, one change at a time
-/// (a stop's, and a start's wake, which may overlap: a lock beside it),
-/// written whole, or removed once empty.
-fn change_asleep(state: &State, change: impl FnOnce(Vec<String>) -> Vec<String>) -> Result<()> {
-    let lock = state.root.join("asleep-at-stop.lock");
-    let held = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&lock).with_context(|| format!("open {}", lock.display()))?;
-    // waits on the other's read and write alone (no call is made holding it)
-    held.lock().with_context(|| format!("lock {}", lock.display()))?;
-    let people = change(asleep_at_stop(state)?);
-    let path = state.asleep_at_stop();
-    match people.is_empty() {
-        true if path.exists() => fs::remove_file(&path).with_context(|| format!("remove {}", path.display())),
-        true => Ok(()),
-        false => write_private(&path, &serde_json::to_vec(&json!({ "people": people }))?),
-    }
-}
-
-/// `bytes` written to `path` whole (a file beside it, then renamed), 0600.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    let next = path.with_extension("next");
-    let mut f = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&next).with_context(|| format!("write {}", next.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    fs::rename(&next, path).with_context(|| format!("rename {} to {}", next.display(), path.display()))
-}
-
-/// Once the box is up again (`run`), the computers its stop put to sleep
-/// woken, as their owners wake them (`POST /api/admin/computers/wake`),
-/// from the saves that stop made: what ran before the stop runs again, an
-/// agent's interrupted turn among it. Once the cell answered, those it
-/// woke leave the list; the rest stay on it for the next start, with any a
-/// stop added meanwhile; it stays whole when the cell did not answer. A
-/// line each.
-pub fn wake_slept(state: &State, platform_url: &str) -> Result<Vec<String>> {
-    let people = asleep_at_stop(state)?;
-    if people.is_empty() {
-        return Ok(vec![]);
-    }
-    let url = format!("{}/api/admin/computers/wake", platform_url.trim_end_matches('/'));
-    let answer = operator_post(state, &url, &serde_json::to_vec(&json!({ "people": people }))?, WAKE_WAIT)?;
-    let computers = answer["computers"].as_array().cloned().unwrap_or_default();
-    let woke: std::collections::BTreeSet<&str> = computers.iter().filter(|c| c["outcome"] == "awake").filter_map(|c| c["person"].as_str()).collect();
-    change_asleep(state, |people| people.into_iter().filter(|p| !woke.contains(p.as_str())).collect())?;
-    Ok(computers
-        .iter()
-        .map(|c| {
-            let why = c["why"].as_str().map(|w| format!(" ({w})")).unwrap_or_default();
-            format!("woke {} of {}: {}{why}", c["computer"].as_str().unwrap_or("?"), c["person"].as_str().unwrap_or("?"), c["outcome"].as_str().unwrap_or("?").replace('_', " "))
-        })
-        .collect())
-}
-
-/// `url` posted with `body`, signed with the box's own operator key
-/// (NIP-98), its JSON answer within `wait`.
-fn operator_post(state: &State, url: &str, body: &[u8], wait: Duration) -> Result<serde_json::Value> {
-    let secret = fs::read_to_string(state.operator_key()).with_context(|| format!("read {} (the box's operator key, made at its first start)", state.operator_key().display()))?;
-    let keys = fragment_nip98::Keys::from_secret_hex(secret.trim()).with_context(|| format!("{} holds an operator key (64 hex)", state.operator_key().display()))?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-    let client = reqwest::blocking::Client::builder().timeout(wait).build()?;
-    let mut req = client.post(url).header(reqwest::header::AUTHORIZATION, keys.header("POST", url, body, now));
-    if !body.is_empty() {
-        req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(body.to_vec());
-    }
-    let res = req.send()?;
-    let status = res.status();
-    let text = res.text().with_context(|| format!("POST {url}"))?;
-    anyhow::ensure!(status.is_success(), "POST {url}: {status}: {}", text.chars().take(300).collect::<String>());
-    serde_json::from_str(&text).with_context(|| format!("POST {url} answered no JSON"))
 }
 
 /// The box's engine's own config (sandcastle's), whose `trusted_images`
@@ -1026,46 +886,6 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(50));
     }
 
-    /// Goal: whose computers a stop put to sleep is kept, 0600, for a start
-    /// to wake; a stop adds to it, a start's wake takes away only those it
-    /// woke, and the list goes once empty. Changes made at once (a stop
-    /// during a start's wake) each keep the other's.
-    #[test]
-    fn the_asleep_list_keeps_each_change() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = std::env::temp_dir().join(format!("box-asleep-{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-        let state = State { root: root.clone() };
-        change_asleep(&state, |mut p| {
-            p.extend(["b".to_string(), "a".to_string()]);
-            p
-        })
-        .unwrap();
-        assert_eq!(asleep_at_stop(&state).unwrap(), ["b", "a"]);
-        assert_eq!(fs::metadata(state.asleep_at_stop()).unwrap().permissions().mode() & 0o777, 0o600);
-        let adders: Vec<_> = (0..8)
-            .map(|i| {
-                let root = root.clone();
-                std::thread::spawn(move || {
-                    change_asleep(&State { root }, |mut p| {
-                        p.push(format!("p{i}"));
-                        p
-                    })
-                    .unwrap()
-                })
-            })
-            .collect();
-        change_asleep(&state, |p| p.into_iter().filter(|p| p != "a").collect()).unwrap();
-        adders.into_iter().for_each(|t| t.join().unwrap());
-        let mut left = asleep_at_stop(&state).unwrap();
-        left.sort();
-        assert_eq!(left, ["b", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"]);
-        change_asleep(&state, |_| vec![]).unwrap();
-        assert!(!state.asleep_at_stop().exists() && asleep_at_stop(&state).unwrap().is_empty());
-        change_asleep(&state, |p| p).unwrap();
-        fs::remove_dir_all(&root).unwrap();
-    }
-
     use super::*;
     use crate::release::{Manifest, MANIFEST};
 
@@ -1076,14 +896,17 @@ mod tests {
         let cell = dir.join("cell");
         fs::create_dir_all(cell.join("build/assets")).unwrap();
         fs::create_dir_all(cell.join("build/admin")).unwrap();
+        fs::create_dir_all(cell.join("build/cleaner")).unwrap();
         let repo = devstack::cell_dir();
         let mut config = devstack::read_config(&repo).unwrap();
         config.as_object_mut().unwrap().remove("build");
         fs::write(cell.join("wrangler.jsonc"), config.to_string()).unwrap();
         fs::copy(repo.join(devstack::ADMIN_CONFIG), cell.join(devstack::ADMIN_CONFIG)).unwrap();
+        fs::copy(repo.join(devstack::CLEANER_CONFIG), cell.join(devstack::CLEANER_CONFIG)).unwrap();
         fs::write(cell.join("entry.mjs"), "").unwrap();
         fs::write(cell.join("build/admin/index.js"), "").unwrap();
-        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], files: Default::default() };
+        fs::write(cell.join("build/cleaner/index.js"), "").unwrap();
+        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], cli: Some("0.15.26".into()), files: Default::default() };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
     }
@@ -1129,7 +952,7 @@ mod tests {
         for absent in ["FRAGMENT_EGRESS_LOCAL", "FRAGMENT_AI_URL", "FRAGMENT_MAIL_URL", "STRIPE", "FRAGMENT_TEST_SECRET", "FRAGMENT_PROVIDERS", "s3cret"] {
             assert!(!vars.contains(absent), "{absent} in {vars}");
         }
-        for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300"] {
+        for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_CLI_VERSION=0.15.26", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300"] {
             assert!(vars.contains(present), "{present} not in {vars}");
         }
         // apps' jobs: the box's own services are refused before a fetch
@@ -1142,6 +965,8 @@ mod tests {
         // computers on the release's image alone
         let local: serde_json::Value = serde_json::from_str(&fs::read_to_string(devstack::local_config(&state.node())).unwrap()).unwrap();
         assert_eq!(local["main"], json!("cell/entry.mjs"));
+        let cleaner: serde_json::Value = serde_json::from_str(&fs::read_to_string(devstack::cleaner_local_config(&state.node())).unwrap()).unwrap();
+        assert_eq!(cleaner["main"], json!("cell/build/cleaner/index.js"), "the disks' cleaner Worker runs the release's build too");
         assert_eq!(fs::read_link(state.node().join(RELEASE_LINK)).unwrap(), release.cell(), "the node links the release's cell in");
         assert_eq!(local["containers"].as_array().unwrap().len(), 1, "the computers' class alone (no SimpleX doors)");
         let images = local["containers"][0]["images"].as_object().unwrap();
@@ -1257,6 +1082,8 @@ mod tests {
         assert_eq!(budget, 5_460, "six drives of 15 minutes, and a minute");
         assert!(budget * 1_000 > (1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64 && budget > 300);
         assert_eq!(settings[..2], egress_settings(&config).unwrap()[..], "the egress beside it");
+        // FIN-1077: its computers outlive the node's process, for its next start
+        assert!(settings.contains(&(KEEP_VAR.to_string(), "1".to_string())), "the node keeps its computers: {settings:?}");
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -153,10 +153,56 @@ fn read_jsonc(path: &Path) -> Result<serde_json::Value> {
 pub const ADMIN_CONFIG: &str = "wrangler.admin.jsonc";
 /// The cell's binding to the admin Worker (cell/wrangler.jsonc `services`).
 pub const ADMIN_BINDING: &str = "ADMIN";
+/// The disks' cleaner Worker's config, beside the cell's (cell/src/cleaner.rs).
+pub const CLEANER_CONFIG: &str = "wrangler.cleaner.jsonc";
+/// The cell's binding to the cleaner Worker.
+pub const CLEANER_BINDING: &str = "CLEANER";
+/// The Workers beside the cell, by the cell's bindings to them, in its
+/// config's order: its only services.
+const SERVICES: [&str; 2] = [ADMIN_BINDING, CLEANER_BINDING];
+/// The cell's bucket the cleaner binds: its blobs', where its disks are.
+const CLEANER_BUCKET: &str = "BLOBS";
 
 /// The project's admin Worker's config (`ADMIN_CONFIG`), parsed.
 pub fn read_admin_config(project: &Path) -> Result<serde_json::Value> {
     read_jsonc(&project.join(ADMIN_CONFIG))
+}
+
+/// The project's cleaner Worker's config (`CLEANER_CONFIG`), parsed.
+pub fn read_cleaner_config(project: &Path) -> Result<serde_json::Value> {
+    read_jsonc(&project.join(CLEANER_CONFIG))
+}
+
+/// The cell's binding `binding` (one of `SERVICES`) names the Worker
+/// `name`: the cell binds exactly those Workers, so a config out of that
+/// shape is refused, never guessed at.
+fn bind_service(cell: &mut serde_json::Value, binding: &str, name: &str) -> Result<()> {
+    let services = cell["services"].as_array_mut().context("the cell's config binds the Workers beside it (`services`)")?;
+    let bound: Vec<&str> = services.iter().map(|s| s["binding"].as_str().unwrap_or_default()).collect();
+    anyhow::ensure!(bound == SERVICES, "the cell's config binds the Workers {SERVICES:?}, and no other service, not {bound:?}");
+    let service = services.iter_mut().find(|s| s["binding"] == binding).context("a binding the cell's config holds")?;
+    service["service"] = serde_json::json!(name);
+    Ok(())
+}
+
+/// The cell's config and the cleaner Worker's, rendered for one deployment
+/// whose cleaner is named `cleaner_name`: the cell's `CLEANER` binding names
+/// it, and it takes the cell's compatibility date and its blobs' bucket
+/// (`CLEANER_BUCKET`), and nothing else of the cell's.
+pub fn pair_cleaner(cell: &mut serde_json::Value, cleaner: &mut serde_json::Value, cleaner_name: &str) -> Result<()> {
+    bind_service(cell, CLEANER_BINDING, cleaner_name)?;
+    let date = cell["compatibility_date"].clone();
+    anyhow::ensure!(date.is_string(), "the cell's config names its compatibility date");
+    let blobs: Vec<serde_json::Value> = cell["r2_buckets"].as_array().into_iter().flatten().filter(|b| b["binding"] == CLEANER_BUCKET).cloned().collect();
+    anyhow::ensure!(blobs.len() == 1, "the cell's config binds its blobs' bucket ({CLEANER_BUCKET}) once");
+    let c = cleaner.as_object_mut().context("the cleaner Worker's config is an object")?;
+    for key in ["compatibility_date", "r2_buckets", "durable_objects"] {
+        anyhow::ensure!(!c.contains_key(key), "the cleaner Worker's config names no {key}: it takes the cell's, or none");
+    }
+    c.insert("name".into(), serde_json::json!(cleaner_name));
+    c.insert("compatibility_date".into(), date);
+    c.insert("r2_buckets".into(), serde_json::json!(blobs));
+    Ok(())
 }
 
 /// The cell's config and the admin Worker's, rendered for one deployment
@@ -170,10 +216,7 @@ pub fn read_admin_config(project: &Path) -> Result<serde_json::Value> {
 /// the cell binds it.
 pub fn pair_admin(cell: &mut serde_json::Value, admin: &mut serde_json::Value, admin_name: &str) -> Result<()> {
     let cell_name = cell["name"].as_str().context("the cell's config names its Worker")?.to_string();
-    let services = cell["services"].as_array_mut().context("the cell's config binds its admin Worker (`services`)")?;
-    let [service] = services.as_mut_slice() else { bail!("the cell's config binds one service, its admin Worker, not {}", services.len()) };
-    anyhow::ensure!(service["binding"] == ADMIN_BINDING, "the cell's one service binding is {ADMIN_BINDING}, not {}", service["binding"]);
-    service["service"] = serde_json::json!(admin_name);
+    bind_service(cell, ADMIN_BINDING, admin_name)?;
     let date = cell["compatibility_date"].clone();
     anyhow::ensure!(date.is_string(), "the cell's config names its compatibility date");
     let mut bindings = cell["durable_objects"]["bindings"].as_array().context("the cell's config binds its objects")?.clone();
@@ -239,7 +282,9 @@ pub fn stage_project(dir: &Path) -> Result<PathBuf> {
     config.as_object_mut().context("a wrangler config is an object")?.remove("build");
     absolute_images(&mut config, &from)?;
     fs::write(dir.join("wrangler.jsonc"), serde_json::to_string_pretty(&config)?)?;
-    fs::copy(from.join(ADMIN_CONFIG), dir.join(ADMIN_CONFIG)).with_context(|| format!("stage {ADMIN_CONFIG}"))?;
+    for config in [ADMIN_CONFIG, CLEANER_CONFIG] {
+        fs::copy(from.join(config), dir.join(config)).with_context(|| format!("stage {config}"))?;
+    }
     for shim in SHIM_FILES {
         fs::copy(from.join(shim), dir.join(shim)).with_context(|| format!("stage {shim}"))?;
     }
@@ -310,9 +355,14 @@ pub fn local_config(project: &Path) -> PathBuf {
 }
 
 /// Where its admin Worker's is, beside it (and its `.dev.vars`, which a
-/// node reads beside each Worker's config: both Workers get the same).
+/// node reads beside each Worker's config: every Worker gets the same).
 pub fn admin_local_config(project: &Path) -> PathBuf {
     project.join("wrangler.admin.local.jsonc")
+}
+
+/// Where its cleaner Worker's is, beside it.
+pub fn cleaner_local_config(project: &Path) -> PathBuf {
+    project.join("wrangler.cleaner.local.jsonc")
 }
 
 /// The project's config as a local node runs it (`local_config`): less the
@@ -357,6 +407,11 @@ fn write_local_config(project: &Path, secrets: &[(String, &str)], admin_secrets:
         admin["secrets_store_secrets"] = store::bindings_json(store::LOCAL_STORE_ID, admin_secrets);
     }
     fs::write(admin_local_config(project), serde_json::to_string_pretty(&admin)?)?;
+    // the cleaner Worker, under its checked-in name, as the cell is
+    let mut cleaner = read_cleaner_config(project)?;
+    let cleaner_name = cleaner["name"].as_str().context("the cleaner Worker's config names it")?.to_string();
+    pair_cleaner(&mut config, &mut cleaner, &cleaner_name)?;
+    fs::write(cleaner_local_config(project), serde_json::to_string_pretty(&cleaner)?)?;
     let path = local_config(project);
     fs::write(&path, serde_json::to_string_pretty(&config)?)?;
     Ok(path)
@@ -538,6 +593,10 @@ pub struct Fleet {
     /// `fragment_core::release::valid`): a self-hosted box's, its release's
     /// version; `None`, the cell's `dev`.
     pub deploy_id: Option<String>,
+    /// The CLI release this deployment names (`FRAGMENT_CLI_VERSION`,
+    /// major.minor.patch): its `x-fragment-cli`, and where its `/cli/`
+    /// install sends each machine. `None`: it names none, and that 404s.
+    pub cli_version: Option<String>,
     /// Who may grant credit and set plans (`FRAGMENT_OPERATORS`).
     pub operators: Option<String>,
     /// The finite.computer move (`FRAGMENT_MIGRATIONS_MOVER`,
@@ -587,6 +646,12 @@ pub struct Fleet {
     /// are off but for a run whose door links to SimpleX's servers for real
     /// (its `simplex-link`); `cargo xtask dev`'s are on.
     pub door_internet: bool,
+    /// Where a computer's guest pins the platform's names
+    /// (`FRAGMENT_COMPUTER_PIN`; docs/computers.md, "The platform's
+    /// names"): workerd's sidecar's address for them
+    /// (`containers::WORKERD_PIN`) on wrangler, none on celld, whose engine
+    /// answers each name itself at an address of its own.
+    pub computer_pin: Option<String>,
     /// How long a computer whose sleep's save keeps failing stays awake
     /// before it sleeps unsaved (`FRAGMENT_COMPUTER_UNSAVED_MAX_MS`; `None`:
     /// the cell's thirty minutes). The e2e's is short, so its lane sees the
@@ -762,6 +827,10 @@ impl Fleet {
             anyhow::ensure!(fragment_core::release::valid(id), "a release id is 1 to {} of letters, digits, `.`, `_` and `-`, not {id:?}", fragment_core::release::ID_MAX_BYTES);
             vars.push(("FRAGMENT_DEPLOY_ID", id.as_str()));
         }
+        if let Some(v) = &self.cli_version {
+            anyhow::ensure!(fragment_core::release::cli_version(v).is_some(), "a CLI release is major.minor.patch, not {v:?}");
+            vars.push(("FRAGMENT_CLI_VERSION", v.as_str()));
+        }
         if self.egress_local {
             vars.push(("FRAGMENT_EGRESS_LOCAL", "allow"));
         }
@@ -844,8 +913,14 @@ impl Fleet {
         if !self.door_internet {
             vars.push(("FRAGMENT_DOOR_INTERNET", "off"));
         }
+        if let Some(pin) = &self.computer_pin {
+            vars.push(("FRAGMENT_COMPUTER_PIN", pin.as_str()));
+        }
         if let Some(d) = &self.computer_disks {
             vars.push(("FRAGMENT_COMPUTER_DISKS", d.as_str()));
+            // its disks' cleaner deletes what it plans: the disks lane checks
+            // that a wake after it finds every file (docs/computers.md, "A disk")
+            vars.push(("FRAGMENT_DISK_CLEANER", "delete"));
         }
         let unsaved = self.computer_unsaved_max_ms.map(|ms| ms.to_string());
         if let Some(ms) = &unsaved {
@@ -1198,9 +1273,10 @@ impl Node {
         let heard = Arc::new(front::Heard::default());
         let front = front::Front::serve(opts.listener.try_clone()?, heard.clone(), out.clone())?;
         let mut cmd = tools.wrangler()?;
-        // the cell first, the Worker its port serves; the admin Worker
-        // beside it, in the same runtime, reached by the cell's binding
-        cmd.arg("dev").arg("-c").arg(&config).arg("-c").arg(admin_local_config(&opts.project));
+        // the cell first, the Worker its port serves; the admin and the
+        // cleaner Workers beside it, in the same runtime, reached by the
+        // cell's bindings
+        cmd.arg("dev").arg("-c").arg(&config).arg("-c").arg(admin_local_config(&opts.project)).arg("-c").arg(cleaner_local_config(&opts.project));
         // its own port (its proxy's, which nothing here dials: the front
         // door goes to the runtime) and its inspector's, each of its own
         // picking (`0`): one picked for it and let go before it bound could
@@ -1427,7 +1503,9 @@ mod tests {
         let mut config = super::read_config(&super::cell_dir()).unwrap();
         super::absolute_images(&mut config, &super::cell_dir()).unwrap();
         std::fs::write(dir.join("wrangler.jsonc"), config.to_string()).unwrap();
-        std::fs::copy(super::cell_dir().join(super::ADMIN_CONFIG), dir.join(super::ADMIN_CONFIG)).unwrap();
+        for c in [super::ADMIN_CONFIG, super::CLEANER_CONFIG] {
+            std::fs::copy(super::cell_dir().join(c), dir.join(c)).unwrap();
+        }
         let classes = |computers, doors| {
             let path = super::write_local_config(&dir, &[], &[], &[], computers, doors, true).unwrap();
             let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -1454,7 +1532,9 @@ mod tests {
         super::absolute_images(&mut config, &super::cell_dir()).unwrap();
         let source = config["containers"][0]["images"]["stub"]["dockerfile"].as_str().unwrap().to_string();
         std::fs::write(dir.join("wrangler.jsonc"), config.to_string()).unwrap();
-        std::fs::copy(super::cell_dir().join(super::ADMIN_CONFIG), dir.join(super::ADMIN_CONFIG)).unwrap();
+        for c in [super::ADMIN_CONFIG, super::CLEANER_CONFIG] {
+            std::fs::copy(super::cell_dir().join(c), dir.join(c)).unwrap();
+        }
         let stub = |own_images| {
             let path = super::write_local_config(&dir, &[], &[], &[], true, false, own_images).unwrap();
             let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -1515,7 +1595,7 @@ mod tests {
         let mut admin = super::read_admin_config(&cell_dir).unwrap();
         assert!(admin.get("durable_objects").is_none() && admin.get("compatibility_date").is_none(), "the checked-in admin config names neither: the cell's are written in");
         super::pair_admin(&mut cell, &mut admin, "fragment-b--admin").unwrap();
-        assert_eq!(cell["services"], serde_json::json!([{ "binding": super::ADMIN_BINDING, "service": "fragment-b--admin" }]));
+        assert_eq!(cell["services"][0], serde_json::json!({ "binding": super::ADMIN_BINDING, "service": "fragment-b--admin" }));
         assert_eq!(admin["name"], "fragment-b--admin");
         assert_eq!(admin["compatibility_date"], cell["compatibility_date"]);
         let ours = cell["durable_objects"]["bindings"].as_array().unwrap();
@@ -1528,7 +1608,8 @@ mod tests {
         assert_eq!((&admin["send_email"], &admin["assets"]), (&cell["send_email"], &cell["assets"]), "the mail and the release's files, as the cell's");
         assert_eq!(admin["r2_buckets"], serde_json::json!([{ "binding": "STAGE", "bucket_name": "fragment-migrations-stage" }]), "the move's stages alone, not the blobs");
         // refused: paired twice (the admin's config already names the cell's),
-        // a cell with no binding to it, or one with another service too
+        // a cell with no binding to it, or one with another service too, or
+        // with its services out of their order
         let mut again = admin.clone();
         assert!(super::pair_admin(&mut cell, &mut again, "fragment-b--admin").unwrap_err().to_string().contains("names no compatibility_date"));
         let mut lone = cell.clone();
@@ -1536,12 +1617,42 @@ mod tests {
         assert!(super::pair_admin(&mut lone, &mut super::read_admin_config(&cell_dir).unwrap(), "a").is_err());
         let mut two = cell.clone();
         two["services"].as_array_mut().unwrap().push(serde_json::json!({ "binding": "OTHER", "service": "x" }));
-        assert!(super::pair_admin(&mut two, &mut super::read_admin_config(&cell_dir).unwrap(), "a").unwrap_err().to_string().contains("one service"));
+        assert!(super::pair_admin(&mut two, &mut super::read_admin_config(&cell_dir).unwrap(), "a").unwrap_err().to_string().contains("no other service"));
+        let mut turned = cell.clone();
+        turned["services"].as_array_mut().unwrap().reverse();
+        assert!(super::pair_admin(&mut turned, &mut super::read_admin_config(&cell_dir).unwrap(), "a").unwrap_err().to_string().contains("no other service"));
         let mut foreign = super::read_config(&cell_dir).unwrap();
         foreign["durable_objects"]["bindings"][0]["script_name"] = serde_json::json!("elsewhere");
         assert!(super::pair_admin(&mut foreign, &mut super::read_admin_config(&cell_dir).unwrap(), "a").unwrap_err().to_string().contains("its own classes"));
     }
 
+
+    /// Goal (FIN-783): the cleaner Worker binds the cell's blobs' bucket and
+    /// nothing else of the cell's (no object, no secret, no other bucket),
+    /// under the cell's compatibility date, and the cell's `CLEANER` binding
+    /// names it, for whatever names a deployment gives the two; a config
+    /// out of that shape is refused. Method: the checked-in configs, paired
+    /// under a branch's names, then broken.
+    #[test]
+    fn the_cleaner_takes_the_cells_blobs_alone() {
+        let cell_dir = super::cell_dir();
+        let mut cell = super::read_config(&cell_dir).unwrap();
+        let mut cleaner = super::read_cleaner_config(&cell_dir).unwrap();
+        super::pair_cleaner(&mut cell, &mut cleaner, "fragment-b--cleaner").unwrap();
+        assert_eq!(cell["services"][1], serde_json::json!({ "binding": super::CLEANER_BINDING, "service": "fragment-b--cleaner" }));
+        assert_eq!((&cleaner["name"], &cleaner["compatibility_date"]), (&serde_json::json!("fragment-b--cleaner"), &cell["compatibility_date"]));
+        assert_eq!(cleaner["r2_buckets"], serde_json::json!([{ "binding": "BLOBS", "bucket_name": "fragment-blobs" }]), "the blobs' bucket alone");
+        let keys: std::collections::BTreeSet<&str> = cleaner.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["compatibility_date", "main", "name", "r2_buckets"].into_iter().collect(), "nothing else of the cell's");
+        let mut again = cleaner.clone();
+        assert!(super::pair_cleaner(&mut cell, &mut again, "a").unwrap_err().to_string().contains("names no compatibility_date"));
+        let mut no_blobs = super::read_config(&cell_dir).unwrap();
+        no_blobs["r2_buckets"].as_array_mut().unwrap().retain(|b| b["binding"] != "BLOBS");
+        assert!(super::pair_cleaner(&mut no_blobs, &mut super::read_cleaner_config(&cell_dir).unwrap(), "a").unwrap_err().to_string().contains("once"));
+        let mut lone = super::read_config(&cell_dir).unwrap();
+        lone["services"].as_array_mut().unwrap().truncate(1);
+        assert!(super::pair_cleaner(&mut lone, &mut super::read_cleaner_config(&cell_dir).unwrap(), "a").unwrap_err().to_string().contains("no other service"));
+    }
 
     /// A node's subjects, as its Registry keeps them: one issuer's alone,
     /// its other SQLite (metadata) passed over; a node with no state has none.

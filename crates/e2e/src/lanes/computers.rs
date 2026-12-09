@@ -893,6 +893,9 @@ fn kept_checks(s: &mut Suite, api: &Api, owner: &fragment_nip98::Keys, id: &str)
 pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
     const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
     const ALARM: Duration = Duration::from_secs(30);
+    // the longest its alarm's turn holds: a count, then its disk's
+    // cleaner's pass (cell/src/computer/object.rs `counting`), and some
+    const TURN: Duration = Duration::from_millis((fragment_core::computer::STORED_PASS_MS + fragment_core::computer::STORED_CLEAN_MS) as u64 + 10_000);
     // the count as it stands, read alone; its alarm armed at once, apart
     let state = || lever(api, id, "stored").map(|r| r.body).unwrap_or(Value::Null);
     let arm = || lever_with(api, id, json!({ "op": "stored", "on": true }));
@@ -903,7 +906,16 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
     arm()?;
     let first = s.eventually(ALARM, || state()["atMs"].is_i64());
     let before = entries(api, owner_id, &prefix).len();
-    let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
+    // a day on, counted here: asked again while its alarm's turn still
+    // holds (a disk's cleaner's pass follows its count), which counts
+    // nothing and moves nothing (cell/src/computer/object.rs `counting`)
+    let ask = || lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }));
+    let mut owed = ask()?;
+    let t0 = std::time::Instant::now();
+    while owed.status == 200 && owed.body["owed"].as_array().is_none_or(Vec::is_empty) && t0.elapsed() < TURN {
+        std::thread::sleep(Duration::from_secs(1));
+        owed = ask()?;
+    }
     let rows = owed.body["owed"].clone();
     let owed_refs = refs(&rows);
     let (saves, disk) = (owed.body["savesBytes"].as_u64().unwrap_or(0), owed.body["diskBytes"].as_u64().unwrap_or(0));
@@ -914,13 +926,52 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
         first && owed.status == 200 && kept && storage && owed_refs.first().is_some_and(|r| r.starts_with(&prefix)),
         &owed,
     );
+    // a disk's writes since its first count, from the same listing (FIN-783):
+    // their bytes and their puts owed too, no more than it keeps
+    let written = owed.body["written"].clone();
+    let written_rows = written["owed"].as_array().cloned().unwrap_or_default();
+    let units_of = |key: &str| written_rows.iter().find(|r| r["usage"]["key"] == key).and_then(|r| r["usage"]["units"].as_u64());
+    let (wrote, puts) = (units_of(fragment_core::price::DISK_WRITE_BYTES), units_of(fragment_core::price::DISK_WRITE_PUTS));
+    let written_refs = refs(&written["owed"]);
+    let written_before = (entries(api, owner_id, &format!("written:{id}:")).len(), entries(api, owner_id, &format!("puts:{id}:")).len());
+    if on_disk {
+        s.ok(
+            "a day on, its disk's writes since its first count are owed too, from the same listing: their bytes (no more than it keeps) and their puts",
+            wrote.is_some_and(|b| b > 0 && b <= disk) && puts.is_some_and(|p| p > 0) && written_refs.len() == 2 && written_refs.iter().all(|r| r.starts_with(&format!("written:{id}:")) || r.starts_with(&format!("puts:{id}:"))),
+            &written,
+        );
+    } else {
+        s.ok("with no disk, nothing of disk writes is counted", written.is_null(), &written);
+    }
     arm()?;
-    let sent = s.eventually(ALARM, || state()["owed"].is_null());
+    let sent = s.eventually(ALARM, || state()["owed"].is_null() && state()["written"]["owed"].is_null());
     let charged = entries(api, owner_id, &prefix);
     s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
+    if on_disk {
+        // each once, at the book's price with its margin: egress for the bytes, R2's puts for the objects
+        let book = fragment_core::price::PriceBook::defaults();
+        let price = |key: &str, units: u64| book.price(&fragment_core::price::Usage::Key { key: key.into(), units }).map(|p| p.charge).ok();
+        let (bytes_rows, puts_rows) = (entries(api, owner_id, &format!("written:{id}:")), entries(api, owner_id, &format!("puts:{id}:")));
+        let charged_once = |rows: &[Value], before: usize, want: Option<i64>| rows.len() == before + 1 && rows.last().is_some_and(|e| e["entry"]["charge"].as_i64() == want && want.is_some_and(|w| w > 0));
+        s.ok(
+            "its alarm sends its disk writes' rows too: each once in its owner's ledger, at egress's price for the bytes and R2's puts' for the objects, with the margin",
+            sent && charged_once(&bytes_rows, written_before.0, wrote.and_then(|b| price(fragment_core::price::DISK_WRITE_BYTES, b))) && charged_once(&puts_rows, written_before.1, puts.and_then(|p| price(fragment_core::price::DISK_WRITE_PUTS, p))),
+            json!({ "bytes": bytes_rows, "puts": puts_rows, "wrote": wrote, "objects": puts }),
+        );
+    }
     let (at, before) = (state()["atMs"].as_i64().unwrap_or(i64::MAX), charged.len());
-    lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }))?;
-    let counted = s.eventually(ALARM, || {
+    // a day on again: asked again only while its alarm's turn still holds
+    // (a disk's cleaner's pass after the send), which leaves its last count
+    // where it was; moved, it is exactly a day earlier
+    let shift = || lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }));
+    let t0 = std::time::Instant::now();
+    let mut moved = shift()?;
+    while moved.status == 200 && moved.body["atMs"].as_i64() == Some(at) && t0.elapsed() < TURN {
+        std::thread::sleep(Duration::from_secs(1));
+        moved = shift()?;
+    }
+    let moved = moved.status == 200 && moved.body["atMs"].as_i64() == Some(at - DAY_MS);
+    let counted = moved && s.eventually(ALARM, || {
         let now = state();
         now["atMs"].as_i64().is_some_and(|a| a > at) && now["owed"].is_null()
     });
@@ -966,57 +1017,6 @@ fn first_call_answered(s: &mut Suite, id: &str) -> Result<()> {
     let unread = log.find(r#""event":"computer.unread""#);
     let lines: Vec<&str> = log.lines().filter(|l| l.contains(r#""event":"computer."#) || l.contains(r#""event":"bridge.start""#)).take(8).collect();
     s.ok(FIRST_CALL, started.is_some() && unread.is_none_or(|u| started.is_some_and(|b| b < u)), json!(lines));
-    Ok(())
-}
-
-/// A deployment's stop and its start again, for its running computers
-/// (admin/running.rs: what a self-hosted box's `fragment-box stop` asks
-/// before its runtime stops, and its `run` once it is up again): each
-/// running computer put to sleep as its owner would, its work saved first;
-/// then each woken from that save.
-const STOP_CHECKS: [&str; 4] = [
-    "the operators' sleep of every running computer saves this awake one first, and says so (saved, its save's number); it is asleep",
-    "the operators' wake of the people it named wakes it on a newer start, from that save, and says so",
-    "it is awake from that save, with nothing lost to tell",
-    "anyone but an operator is refused either",
-];
-
-/// An awake computer through the operators' sleep of every running one,
-/// and their wake of it (admin/running.rs): its work saved, its stop, its
-/// start again from that save. Starts and ends awake.
-fn stop_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
-    let path = |rest: &str| format!("/api/computers/{}{rest}", c.id);
-    let view = || api.signed(c.owner, "GET", &path(""), None).map(|r| r.body).unwrap_or(Value::Null);
-    let before = view();
-    let g = before["generation"].as_u64().unwrap_or(0);
-    let newest = newest_save(api, c.id)["number"].as_u64().unwrap_or(0);
-    let r = api.patient(c.wake + Duration::from_secs(120)).signed(&s.operator, "POST", "/api/admin/computers/sleep-running", None)?;
-    let this = |r: &Value| r["computers"].as_array().and_then(|l| l.iter().find(|x| x["computer"] == c.id).cloned()).unwrap_or(Value::Null);
-    let slept = this(&r.body);
-    let asleep = view();
-    s.ok(
-        STOP_CHECKS[0],
-        before["phase"] == "awake" && r.status == 200 && slept["outcome"] == "saved" && slept["save"].as_u64().is_some_and(|n| n > newest) && slept["generation"].as_u64() == Some(g) && asleep["phase"] == "asleep",
-        json!({ "before": { "phase": before["phase"], "generation": g, "newest": newest }, "answer": r.body, "after": asleep["phase"] }),
-    );
-    let r = api.patient(c.wake + Duration::from_secs(120)).signed(&s.operator, "POST", "/api/admin/computers/wake", Some(&json!({ "people": [slept["person"]] })))?;
-    let woke = this(&r.body);
-    s.ok(
-        STOP_CHECKS[1],
-        r.status == 200 && slept["person"] == c.owner_id && woke["outcome"] == "awake" && woke["generation"].as_u64().is_some_and(|n| n > g),
-        &r,
-    );
-    let last = view();
-    s.ok(
-        STOP_CHECKS[2],
-        last["phase"] == "awake" && last["restored"]["save"] == newest_save(api, c.id)["id"] && slept["save"] == newest_save(api, c.id)["number"] && notice(&last, "went_back").is_null() && notice(&last, "unsaved").is_null(),
-        json!({ "view": last, "newest": newest_save(api, c.id) }),
-    );
-    let refused = [
-        api.signed(c.owner, "POST", "/api/admin/computers/sleep-running", None)?,
-        api.signed(c.owner, "POST", "/api/admin/computers/wake", Some(&json!({ "people": [c.owner_id] })))?,
-    ];
-    s.ok(STOP_CHECKS[3], refused.iter().all(|r| r.status == 401 || r.status == 403), json!(refused.iter().map(|r| r.status).collect::<Vec<_>>()));
     Ok(())
 }
 
@@ -1576,11 +1576,12 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
 
 /// The checks of a wake into an idle sleep (docs/computers.md, Lifecycle),
 /// each skipped off the stub and the fakes.
-const CANCEL_CHECKS: [&str; 4] = [
+const CANCEL_CHECKS: [&str; 5] = [
     "with nothing holding it, it goes to sleep on its own, its sleep's save under way (held there by the lever's hold-saves)",
     "a message as its idle sleep saves cancels the sleep: awake on the same container, the save going on and its guest still held, the message not yet taken",
     "its save let go, it answers the message on that container with no start made, its sleep's save kept as its newest, no failure told",
     "its owner's sleep asked as a save's let-go is in flight (the lever's stall-unhold): that let-go lands before the sleep's hold, never after, so a message during the sleep's held save is not taken there, and is answered once it slept and woke",
+    "a failed final unmark after HomeSaved retries on the alarm without starting another save, then clears unmarkOwed and unmarkDue cleanly",
 ];
 /// The lever's `stall-unhold` in the cancel checks: how long a save's
 /// let-go of its hold waits between its look and its command.
@@ -1683,7 +1684,7 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
         std::thread::sleep(left);
     }
     let before = replies().len();
-    say(42, "are you held?")?;
+    let held_msg = say(42, "are you held?")?;
     let quiet = !s.eventually(Duration::from_secs(10), || replies().len() > before);
     let let_go = lever_with(api, c.id, json!({ "op": "hold-saves", "on": false }))?;
     let answered = s.eventually(c.wake, || replies().len() > before);
@@ -1705,6 +1706,37 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
             && after["generation"].as_u64() > woke["generation"].as_u64(),
         json!({ "settling": settling, "sleeping": sleeping, "quiet": quiet, "after": after }),
     );
+    // Goal (FIN-1134): if final cleanup (`SAVE_UNMARK`) fails after `HomeSaved`,
+    // the lifecycle retries it on the alarm without starting a second save.
+    let save_before = newest_save(api, c.id);
+    let fail_unmark = lever_with(api, c.id, json!({ "op": "fail-unmark", "times": 1 }))?;
+    let (due_unmark, _) = drive_settle(s, api, c.id, held_msg.body["record"]["at"].as_i64().unwrap_or(i64::MAX))?;
+    let mut after_failed_unmark = Value::Null;
+    let saved_with_pending = due_unmark
+        && s.eventually(SAVE_TAKEN, || {
+            after_failed_unmark = saves_of(api, c.id);
+            after_failed_unmark["saving"].is_null()
+                && after_failed_unmark["saves"][0]["id"] != save_before["id"]
+                && after_failed_unmark["unmarkOwed"] == json!(true)
+                && after_failed_unmark["unmarkDue"].is_i64()
+        });
+    let saved_id = after_failed_unmark["saves"][0]["id"].clone();
+    let moved_retry = lever_with(api, c.id, json!({ "op": "clock", "ms": fragment_core::computer::UNMARK_RETRY_MS as u64 }))?;
+    let mut after_retry = Value::Null;
+    let cleared = s.eventually(Duration::from_secs(30), || {
+        after_retry = saves_of(api, c.id);
+        after_retry["unmarkOwed"] == json!(false) && after_retry["unmarkDue"].is_null()
+    });
+    s.ok(
+        CANCEL_CHECKS[4],
+        fail_unmark.status == 200
+            && saved_with_pending
+            && moved_retry.status == 200
+            && cleared
+            && after_retry["saving"].is_null()
+            && after_retry["saves"][0]["id"] == saved_id,
+        json!({ "afterFailedUnmark": after_failed_unmark, "afterRetry": after_retry }),
+    );
     // asleep, as the checks after it begin
     std::thread::sleep(QUEUE_DRAIN);
     let slept = api.signed(c.owner, "POST", &format!("/api/computers/{}/sleep", c.id), Some(&json!({})))?;
@@ -1716,7 +1748,7 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
 /// marked P1 pass once the bridge claims each turn on `work` before it runs
 /// it (docs/computers.md, Durability, P1): until then a crash's restore
 /// runs every turn since the save again.
-const CRASH_CHECKS: [&str; 10] = [
+const CRASH_CHECKS: [&str; 12] = [
     "asleep, it is no computer to kill, and the lever refuses what it does not have",
     "after its owner's sleep and wake, its wake says what it restored: that sleep's save, no rollback",
     "the lever answers its saves: the newest, the one its last start restored",
@@ -1727,7 +1759,19 @@ const CRASH_CHECKS: [&str; 10] = [
     "its wake says what it restored: the save after its last turn, after a sleep, no rollback",
     "a turn cut by a crash (the kill as it runs) comes back at once and counts a rollback; the turn ends once, as an error, and its model was called once (P1)",
     "the cut turn is continued once, by the computer, told what the crash cut, from the journal; the messages after it are answered, told nothing (P5, phase 4)",
+    "while its owner lets Finite diagnose it, its model call's log line says what it did: its agent fragment, the call's path, status and time; before, no line said it; turned off, its view says so, and its next model call on the same start is in no such line (FIN-1108)",
+    "turned off, no line says what its model calls did, across its starts since (FIN-1108)",
 ];
+
+/// The log lines of computer `id`'s model calls (`"egress": "model"`) that
+/// say what it did (its path): `crate::diagnose`'s, written only while its
+/// owner lets Finite diagnose it (FIN-1108). A failed call's line, its
+/// health, names it always, and says no path.
+fn model_lines(s: &Suite, id: &str) -> Vec<Value> {
+    let lines = super::vault::logs(s);
+    let parsed = lines.lines().filter_map(|l| l.find('{').map(|at| &l[at..])).filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok));
+    parsed.filter(|v| v["egress"] == "model" && v["computer"] == id && v.get("path").is_some()).collect()
+}
 
 /// Who the crash checks act as, and on what.
 struct Crashing<'a> {
@@ -1775,6 +1819,41 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
         CRASH_CHECKS[2],
         saves.status == 200 && !slept.is_empty() && restored["save"] == slept.as_str() && saves.body["restored"] == restored && saves.body["generation"] == restored["generation"],
         &saves,
+    );
+    // its owner lets Finite diagnose it (FIN-1108): a model call is in a
+    // line naming it, and turned off, the next on the same start in none
+    let unnamed = model_lines(s, c.id);
+    let diagnose = |on: bool| api.signed(c.owner, "PUT", &format!("/api/computers/{}/diagnose", c.id), Some(&json!({ "on": on })));
+    let generation_of = || view()["generation"].as_u64();
+    let (start, ran_before, on) = (generation_of(), runs(s, api, c.owner, c.owner_id, c.id), diagnose(true)?);
+    let diagnosed = say(56, "think while diagnosed")?;
+    let thought = |r: &crate::api::Reply| replied(seq_of(r)).is_some_and(|x| x["body"]["text"].as_str().is_some_and(|t| t.starts_with("thought: ")));
+    let named = s.eventually(c.wake, || thought(&diagnosed)) && s.eventually(Duration::from_secs(10), || !model_lines(s, c.id).is_empty());
+    let off = diagnose(false)?;
+    let called = s.ai.chats().len();
+    let undiagnosed = say(57, "think again, no longer diagnosed")?;
+    let answered = s.eventually(c.wake, || thought(&undiagnosed)) && s.ai.chats().len() > called;
+    // its line, had it one, is written as its answer begins, before its reply
+    let lines = model_lines(s, c.id);
+    // both calls' meter rows landed before the runs below are counted
+    let metered = s.eventually(Duration::from_secs(20), || {
+        let r = runs(s, api, c.owner, c.owner_id, c.id);
+        r.model_calls == ran_before.model_calls + 2 && r.model_rows == ran_before.model_rows + 2
+    });
+    s.ok(
+        CRASH_CHECKS[10],
+        unnamed.is_empty()
+            && on.status == 200
+            && on.body["diagnoseUntil"].as_i64().is_some_and(|u| u > crate::api::now_ms())
+            && named
+            && matches!(lines.as_slice(), [l] if l["agent"] == c.agent && l["status"] == 200 && l["ms"].is_i64() && l["path"] == "/v1/chat/completions")
+            && off.status == 200
+            && off.body["diagnoseUntil"].is_null()
+            && answered
+            && metered
+            && start.is_some()
+            && generation_of() == start,
+        json!({ "before": unnamed, "on": on.body["diagnoseUntil"], "lines": lines, "off": off.body["diagnoseUntil"], "start": start }),
     );
     // a model turn and a key turn, each run once
     let before = runs(s, api, c.owner, c.owner_id, c.id);
@@ -1862,10 +1941,14 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
         && !told.contains("(told:")
         && !then.contains("(told:");
     s.ok(CRASH_CHECKS[9], answered && told_once, json!([continued, told, then]));
+    // its model calls since it was turned off (the cut turn's, the ones after
+    // it, on starts since) are in no line naming it: the one while on alone
+    let since = model_lines(s, c.id);
+    s.ok(CRASH_CHECKS[11], since.len() == 1 && s.ai.chats().len() > called, json!(since));
     // its replies: the think, the fetch, after the crash, after the cut, the
     // one after (and the cut turn's, where a crash's restore ran it again),
     // and the cut turn's continuation's
-    let added = [&think, &fetch, &after, &cut, &next, &once_more].iter().filter(|r| replied(seq_of(r)).is_some()).count() + continued.len();
+    let added = [&diagnosed, &undiagnosed, &think, &fetch, &after, &cut, &next, &once_more].iter().filter(|r| replied(seq_of(r)).is_some()).count() + continued.len();
     Ok(added)
 }
 
@@ -2950,12 +3033,12 @@ fn intercept_takes_model_ids(s: &mut Suite, api: &Api, owner_id: &str, fetched: 
     let said = fetched(s, 80, "models")?;
     let (listed, given) = said.strip_prefix("models: ").and_then(|r| r.split_once("; given: ")).unwrap_or_default();
     let given: Value = serde_json::from_str(given).unwrap_or(Value::Null);
-    // each tier's route as the guest reads it (2026-10-24): the node's labels, its fallback's and vision's ids
-    let route = |label: &str| json!({ "label": label, "private": false, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH });
-    let routes = json!({ "cheap": route(crate::RECOMMENDED_LABEL), "medium": route(crate::STANDARD_LABEL) });
+    // each route as the guest reads it (FIN-1185): every one the node lists, in order, by its name, its model's and its fallback's ids, and the default
+    let route = |name: &str, id: &str| json!({ "name": name, "id": id, "fallback": INKLING_SMALL });
+    let choices = json!([route("cheap", DEEPSEEK_FLASH), route("medium", MEDIUM_MODEL), route(crate::THIRD_ROUTE, INKLING_SMALL)]);
     s.ok(
-        "the intercept lists the route's models' ids (GET /v1/models, naming no agent, as Hermes' /model asks it), each once, and they are the ids its view names by the route's names (GET /api/computer's models), each tier's route beside them",
-        listed == format!("{DEEPSEEK_FLASH}, {MEDIUM_MODEL}, {INKLING_SMALL}") && given == json!({ "images": [], "cheap": DEEPSEEK_FLASH, "medium": MEDIUM_MODEL, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH, "routes": routes }),
+        "the intercept lists the route's models' ids (GET /v1/models, naming no agent, as Hermes' /model asks it), each once, and its guest reads every route its view lists (GET /api/computer's models), by its name, and the default",
+        listed == format!("{DEEPSEEK_FLASH}, {MEDIUM_MODEL}, {INKLING_SMALL}") && given == json!({ "images": [], "choices": choices, "default": "cheap" }),
         &said,
     );
     let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
@@ -3335,7 +3418,7 @@ fn routine_checks(s: &mut Suite, api: &Api, c: &Routined, say: &dyn Fn(u32, &str
     let woke = s.eventually(c.wake, || phase(api, c.owner, c.id) == "awake");
     let done = |recs: &[Value]| {
         agent_replies(recs, c.identity).iter().skip(replied_before).any(|r| match c.scripted {
-            true => r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] water the plants")),
+            true => r["body"]["text"].as_str().is_some_and(|t| t.contains(&format!("[your routine (#{r1})] water the plants"))),
             false => said_something(r),
         })
     };
@@ -3382,7 +3465,7 @@ fn routine_checks(s: &mut Suite, api: &Api, c: &Routined, say: &dyn Fn(u32, &str
         &r,
     );
     let at_home = |s: &Suite, chat: &str, after: usize| {
-        let done = |recs: &[Value]| agent_replies(recs, c.identity).iter().skip(after).any(|r| !c.scripted || r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] say hi at home")));
+        let done = |recs: &[Value]| agent_replies(recs, c.identity).iter().skip(after).any(|r| !c.scripted || r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine (#") && t.contains("] say hi at home")));
         s.eventually(c.wake + Duration::from_secs(60), || done(&records(api, c.owner, chat, "chat")))
     };
     let lever = cron_now(api, c.agent)?;
@@ -3430,6 +3513,14 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let unscripted = |s: &mut Suite, label: &str| s.skip(label, "it needs the stub image's scripted runtime, and this computer runs the deployment's own image");
     let again = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
     s.ok("making it again answers the same one", again.status == 200 && again.body["computer"] == id.as_str(), &again);
+    if fakes {
+        // its view lists every route the deployment does, in its order, each
+        // by its name and label, and names the default (FIN-1185)
+        use fragment_core::models::{DEEPSEEK_FLASH, INKLING_SMALL, MEDIUM_MODEL};
+        let choice = |name: &str, label: &str, id: &str| json!({ "name": name, "label": label, "private": false, "id": id, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH });
+        let listed = json!([choice("cheap", crate::RECOMMENDED_LABEL, DEEPSEEK_FLASH), choice("medium", crate::STANDARD_LABEL, MEDIUM_MODEL), choice(crate::THIRD_ROUTE, crate::THIRD_LABEL, INKLING_SMALL)]);
+        s.ok("its view lists each route the deployment does, in order, each by its name and label, and names the default", r.body["models"]["choices"] == listed && r.body["models"]["default"] == "cheap", &r.body["models"]);
+    }
     let origin = r.body["origin"].as_str().unwrap_or("").to_string();
     s.ok("it has an origin of its own, cross-site from the platform", origin.contains("--computer.") || (s.hosted() && origin.contains("--computer--")), &origin);
     let r = api.signed(&stranger, "GET", &format!("/api/computers/{id}"), None)?;
@@ -3835,9 +3926,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         replies_so_far += recovery_checks(s, api, &crashing, &stranger, &|n, text| say(n, text))?;
         disk_checks(s, api, &crashing)?;
         replies_so_far += told_checks(s, api, &crashing, &|n, text| say(n, text))?;
-        stop_checks(s, api, &crashing)?;
     } else {
-        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()).chain(STOP_CHECKS.iter()) {
+        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()) {
             s.skip(label, "it needs the stub's scripted runtime, and the fakes to hold a model call and count runs");
         }
     }
@@ -4439,7 +4529,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let listed = api.signed(&owner, "GET", &routines_of, None)?;
     let replied_before = agent_replies(&records(&api, &owner, &chat_name, "chat"), &identity).len();
     let lever = cron_now(&api, &agent_name)?;
-    let again = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).iter().skip(replied_before).any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] water the plants again")));
+    let again = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).iter().skip(replied_before).any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine (#") && t.contains("] water the plants again")));
     let ran = s.eventually(wake, || again(&api));
     s.ok(
         "after a crash of the platform its agent's scheduled routine is kept as it was, and fires",
@@ -4448,6 +4538,72 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     );
     api.signed(&owner, "DELETE", &format!("{routines_of}/{}", kept["id"]), None)?;
     std::thread::sleep(QUEUE_DRAIN);
+
+    // An asleep computer never takes over a container running in its name,
+    // however it came to run there: a box keeps its node's containers
+    // across the node's restarts (celld's CELLD_KEEP_CONTAINERS, crates/box
+    // `KEEP_VAR`), so one an older start left can still run as its computer
+    // sleeps on a newer save. After a crash of the platform (a new isolate,
+    // whose first look is its takeover's: lesson 6), its wake destroys that
+    // container and starts afresh, from its newest save (FIN-1077). On
+    // celld's krun engine the lane starts that container itself, by the
+    // computer's name, while the node is down, as a crash leaves one, and
+    // starts the node again as a box's (`start_keeping`). It proves the
+    // computer's choice; that a box keeps a running computer is
+    // crates/box's tests' and a real box's kill test's to prove.
+    let stale_label = "an asleep computer never takes over a stale container running in its name: after a crash of the platform, its wake destroys that container and starts afresh, from its newest save";
+    let api = if !s.on_celld() {
+        s.skip(stale_label, "only celld's krun engine lets the lane start a container in a computer's name: on workerd its containers are wrangler's");
+        api
+    } else {
+        // the stub's answer to `text`, sent as message `stale<n>`
+        let said = |s: &Suite, api: &Api, n: u32, text: &str| -> Result<String> {
+            let r = api.signed(&owner, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": format!("stale{n}"), "body": { "text": text } })))?;
+            let turn = turn_of(&agent_name, &chat_name, "chat", r.body["record"]["seq"].as_i64().unwrap_or(0));
+            let reply = |api: &Api| agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).into_iter().find(|x| x["body"]["turn"] == turn.as_str());
+            s.eventually(wake, || reply(api).is_some());
+            Ok(reply(api).and_then(|x| x["body"]["text"].as_str().map(str::to_string)).unwrap_or_default())
+        };
+        let wrote = said(s, &api, 1, "write notes/newest.txt the newest")?;
+        // its container: the one its sleep took from the engine
+        let before = s.engine_containers()?;
+        let (slept, _) = put_to_sleep(s, &api, &owner, &id);
+        let saved = newest_save(&api, &id)["id"].clone();
+        let after = s.engine_containers()?;
+        let gone: Vec<Value> = before.into_iter().filter(|c| !after.iter().any(|a| a["name"] == c["name"])).collect();
+        let (name, image) = match gone.as_slice() {
+            [c] => (c["name"].as_str().unwrap_or("").to_string(), c["image"].clone()),
+            _ => (String::new(), Value::Null),
+        };
+        s.crash()?;
+        // what a crash left in its name, there as the node starts again: a
+        // container of an older start, which the node keeps (a box's does)
+        let launch = json!({ "image": image, "env": {}, "labels": { "fragment-e2e": "stale" }, "entrypoint": ["sh", "-c", "sleep 3600"], "enableInternet": false });
+        let started = if name.is_empty() { Err(anyhow::anyhow!("no container of its own went with its sleep: {gone:?}")) } else { s.engine_start_named(&name, &launch) };
+        let api = s.start_keeping()?;
+        let named = |s: &Suite| s.engine_containers().ok().and_then(|l| l.into_iter().find(|c| c["name"] == name.as_str())).unwrap_or(Value::Null);
+        // kept through the start: a node that reaped it would leave nothing
+        let stale = named(s);
+        let woke = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})))?;
+        let read = said(s, &api, 2, "read notes/newest.txt")?;
+        let now = named(s);
+        s.ok(
+            stale_label,
+            wrote.starts_with("wrote ")
+                && slept
+                && started.is_ok()
+                && stale["labels"]["fragment-e2e"] == "stale"
+                && woke.body["phase"] == "awake"
+                && woke.body["restored"]["after"] == "sleep"
+                && woke.body["restored"]["save"] == saved
+                && now["startedAtMs"].is_number()
+                && now["startedAtMs"] != stale["startedAtMs"]
+                && now["labels"]["fragment-e2e"].is_null()
+                && read == "read notes/newest.txt: the newest",
+            json!({ "wrote": wrote, "saved": saved, "started": started.as_ref().map_err(|e| format!("{e:#}")).err(), "stale": stale, "woke": woke.body, "now": now, "read": read }),
+        );
+        api
+    };
 
     // a $200 seat's computer stays awake unless its owner lets it sleep
     // (decision 57): an operator comps its owner one (docs/billing.md)

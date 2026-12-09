@@ -276,6 +276,40 @@ async fn the_stub_image() {
     eprintln!("stub: marker to following: {} ms", opened.elapsed().as_millis());
 }
 
+/// Goal (FIN-1065; docs/computers.md, "The platform's names"; named
+/// `the_stub_image…`, as the stub image's Docker job runs them): where the
+/// runtime mounts the hosts file read-only and gives PID 1 CAP_SYS_ADMIN,
+/// as Cloudflare's does (measured on preview, 2026-12-04), the stub still
+/// pins the platform's names, its copy bound over the file, and reaches
+/// the platform by them alone: no `--add-host` reaches a hosts file the
+/// container mounts itself, and no DNS knows the names. Run without
+/// AppArmor: Docker's default profile, on a host that has it (GitHub's
+/// Ubuntu runners), denies every mount whatever the capabilities, so the
+/// bind would fail there and nowhere else.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn the_stub_image_pins_the_platforms_names_on_a_read_only_hosts_file() {
+    build(&repo_dir(), "images/stub/Dockerfile", "fragment-stub:test");
+    let fake = Fake::start("0.0.0.0:0", &["juniper"]).await;
+    let model = Model::start("0.0.0.0:0").await;
+    let _chat = fake.chat("talk", &["juniper"]);
+    let gateway = Command::new(docker()).args(["network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"]).output().expect("docker runs");
+    let gateway = String::from_utf8_lossy(&gateway.stdout).trim().to_string();
+    assert!(gateway.parse::<std::net::Ipv4Addr>().is_ok(), "the bridge network's gateway: {gateway:?}");
+    let dir = std::env::temp_dir().join(format!("stub-hosts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hosts = dir.join("hosts");
+    std::fs::write(&hosts, "127.0.0.1\tlocalhost\n").unwrap();
+    let mount = format!("{}:/etc/hosts:ro", hosts.display());
+    let c = Container::run_with(Runtime::Docker, "fragment-stub:test", fake.addr.port(), model.addr.port(), &[("FRAGMENT_INTERNAL_PIN", gateway.as_str())], &["--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "-v", &mount]);
+    fake.until(30_000, "the stub's bridge to reach the platform by its pinned names", |w| w.live_sockets() >= 2).await;
+    let seen = c.exec_out(&["cat", "/etc/hosts"]);
+    assert!(seen.starts_with("127.0.0.1\tlocalhost\n") && seen.contains(&format!("{gateway} api.fragment.internal model.fragment.internal")), "{seen}\n{}", c.logs());
+    assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "127.0.0.1\tlocalhost\n", "the runtime's own file is left as it was");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Goal (Paul, 2026-11-20: "our image update either never goes up in size,
 /// or that it's safe for all existing users somehow"): the Hermes image's
 /// share of a computer's disk, as a fresh computer reads it, is within the
@@ -809,6 +843,40 @@ fn cold_steps(logs: &str, from: u64, fake: &Fake, chat: &str, message: &serde_js
     steps.iter().map(|(name, at)| format!("{name} {}", at.map_or("-".into(), |at| (at as i64 - from as i64).to_string()))).collect::<Vec<_>>().join(", ")
 }
 
+/// Hermes' own steps since `from` (ms since the epoch; the image's
+/// `start_timing.py`): each as `step@end+ms`, its end in ms from `from`
+/// (its start is its end less its ms). Asserts every step it times is
+/// found in this Hermes, and that `required` were timed.
+fn hermes_steps(logs: &str, from: u64, required: &[&str]) -> String {
+    let events = events_since(logs, from);
+    let off: Vec<&serde_json::Value> = events.iter().filter(|e| e["event"] == "hermes.timing_missing" || e["event"] == "hermes.timing_failed").collect();
+    assert!(off.is_empty(), "every step start_timing.py names is this Hermes' own: {off:?}");
+    let steps: Vec<&serde_json::Value> = events.iter().filter(|e| e["event"] == "hermes.step").collect();
+    for step in required {
+        assert!(steps.iter().any(|e| e["step"] == *step), "Hermes timed its {step}: {steps:?}");
+    }
+    let at = |e: &serde_json::Value| e["at"].as_u64().map_or(-1, |at| at as i64 - from as i64);
+    let lead = events.iter().filter(|e| matches!(e["event"].as_str(), Some("hermes.preloaded" | "hermes.go" | "hermes.main"))).map(|e| format!("{}@{}", e["event"].as_str().unwrap_or("?").trim_start_matches("hermes."), at(e)));
+    lead.chain(steps.iter().map(|e| format!("{}@{}+{}{}", e["step"].as_str().unwrap_or("?"), at(e), e["ms"], if e["failed"] == true { "!" } else { "" }))).collect::<Vec<_>>().join(", ")
+}
+
+/// Hermes' steps in `c`'s log since `from` (`hermes_steps`), once each of
+/// `required` is timed: a start's own steps may end after its first turn
+/// has answered (its wiring's end outlasts the turn's), so they are waited
+/// for, at most 30 s.
+async fn hermes_steps_in(c: &Container, from: u64, required: &[&str]) -> String {
+    let t = Instant::now();
+    loop {
+        let logs = c.logs();
+        let events = events_since(&logs, from);
+        let timed = |step: &&str| events.iter().any(|e| e["event"] == "hermes.step" && e["step"] == *step);
+        if required.iter().all(timed) || t.elapsed() > Duration::from_secs(30) {
+            return hermes_steps(&logs, from, required);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// The image's events logged since `from` (ms since the epoch), in order.
 fn events_since(logs: &str, from: u64) -> Vec<serde_json::Value> {
     logs.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).filter(|e: &serde_json::Value| e["at"].as_u64().is_some_and(|at| at >= from)).collect()
@@ -818,6 +886,11 @@ fn events_since(logs: &str, from: u64) -> Vec<serde_json::Value> {
 fn at_event(events: &[serde_json::Value], name: &str, agent: Option<&str>) -> Option<usize> {
     events.iter().position(|e| e["event"] == name && agent.is_none_or(|a| e["agent"] == a))
 }
+
+/// The steps of Hermes' start and first turn each wake in
+/// `a_cold_wake_by_its_steps` times (FIN-1203): from the gateway made to
+/// its first model call.
+const HERMES_STEPS: &[&str] = &["config", "runtime", "mcp_tools", "runner", "start", "relay_connect", "warm_up", "finish_startup_restore", "inbound", "handle_message", "agent", "api_request"];
 
 /// Each call's hop to the platform in `a_cold_wake_by_its_steps`: a guess
 /// (the hop from a container to the cell is not measured), so the boot's
@@ -851,6 +924,7 @@ async fn a_cold_wake_by_its_steps() {
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
     fake.until(180_000, "the first start's reply", answered(&first)).await;
     eprintln!("hermes: a first start, its steps since docker run: {}", cold_steps(&c.logs(), from, &fake, &chat, &first, &model));
+    eprintln!("hermes: a first start, Hermes' own: {}", hermes_steps_in(&c, from, HERMES_STEPS).await);
     for wake in 1..=5 {
         let (_, code) = c.sigterm();
         assert_eq!(code, 0, "a clean stop before wake {wake}");
@@ -859,6 +933,7 @@ async fn a_cold_wake_by_its_steps() {
         c.start();
         fake.until(180_000, "a snapshot wake's reply", answered(&message)).await;
         eprintln!("hermes: snapshot wake {wake}, its steps since its start: {}", cold_steps(&c.logs(), from, &fake, &chat, &message, &model));
+        eprintln!("hermes: snapshot wake {wake}, Hermes' own: {}", hermes_steps_in(&c, from, HERMES_STEPS).await);
         // the last life is ended, and each profile written, before the gateway starts
         let events = events_since(&c.logs(), from);
         let gateway = at_event(&events, "boot.ready", None);
@@ -1109,11 +1184,14 @@ async fn hermes_running_with_modes(tier: Option<&str>) -> (Fake, Model, String, 
         fake.with(|w| {
             let models = &mut w.computer["models"];
             models["images"] = json!([CHEAP_ID, ROUTE_FALLBACK_ID, FALLBACK_ID, "deepseek/deepseek-v4.1-flash"]);
-            models["routes"]["cheap"]["private"] = json!(true);
+            let choices = models["choices"].as_array_mut().expect("the view's routes");
             for (tier, deep, fallback) in [("cheap", ROUTE_FALLBACK_ID, CHEAP_ID), ("medium", "deepseek/deepseek-v4.1-flash", FALLBACK_ID)] {
-                models["routes"][tier]["reasoning"] = json!("high");
-                models["routes"][tier]["deep"] = json!({ "id": deep, "reasoning": "max", "fallback": fallback });
+                let route = choices.iter_mut().find(|r| r["name"] == tier).expect("a listed route");
+                route["reasoning"] = json!("high");
+                route["deep"] = json!({ "id": deep, "reasoning": "max", "fallback": fallback });
             }
+            // a third route, by a name no code knows (FIN-1185)
+            choices.push(json!({ "name": THIRD_ROUTE, "private": false, "id": THIRD_ID, "fallback": FALLBACK_ID, "vision": FALLBACK_ID, "reasoning": "high" }));
             w.fragments.get_mut("juniper--k3x9").unwrap().files.insert("agent.json".into(), bytes::Bytes::from(json!({ "tier": tier, "reasoning": "low" }).to_string()));
         });
     }
@@ -1488,6 +1566,28 @@ async fn private_deep_falls_back_to_private_fast() {
 #[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
 async fn standard_deep_falls_back_to_cloudflare() {
     background_delegate_gate(false, Some("medium"), true).await;
+}
+
+/// The route a third agent.json picks (`hermes_running_with_modes`): a
+/// name no code knows, and its model's id.
+const THIRD_ROUTE: &str = "inkling";
+const THIRD_ID: &str = "inkling-2-small";
+
+/// Goal: an agent whose agent.json picks a route no code names, a third
+/// one its deployment lists (FIN-1185), runs on that route's model by its
+/// id, its route said in each call, at the route's effort; its config
+/// names both. Failed before FIN-1185: Hermes read two fixed routes, and
+/// ran an unknown pick on `cheap`'s.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn an_agent_on_a_third_route_runs_on_it() {
+    let (_fake, model, _chat, c) = hermes_running_with_modes(Some(THIRD_ROUTE)).await;
+    let calls: Vec<_> = model.calls.lock().unwrap().iter().filter(|c| c.path.ends_with("/chat/completions") && c.body.get("tools").is_some()).cloned().collect();
+    assert!(!calls.is_empty() && calls.iter().all(|c| c.model == THIRD_ID && c.tier.as_deref() == Some(THIRD_ROUTE) && c.body["reasoning_effort"] == "high"), "its route's model, its route said, at its effort: {calls:?}");
+    let config = c.exec_out(&["cat", "/data/hermes/profiles/juniper--k3x9/config.yaml"]);
+    for want in [format!("  default: \"{THIRD_ID}\"\n"), format!("    x-fragment-tier: \"{THIRD_ROUTE}\"\n")] {
+        assert!(config.contains(&want), "its config has {want:?}:\n{config}");
+    }
 }
 
 async fn background_delegate_gate(deploying: bool, tier: Option<&str>, fallback: bool) {
@@ -2220,6 +2320,30 @@ print(json.dumps({'pid': found[2], 'port': found[0], 'argv': psutil.Process(foun
     serde_json::from_str(out.trim().lines().last().unwrap_or("null")).expect("the browser identity is JSON")
 }
 
+/// Whether `pid` in `c` is still running (neither gone nor a zombie waiting
+/// for its parent to reap it).
+fn pid_running(c: &Container, pid: u64) -> bool {
+    let (code, stat) = c.exec_code(&["cat", &format!("/proc/{pid}/stat")]);
+    code == 0 && stat.rsplit_once(") ").is_some_and(|(_, rest)| !matches!(rest.as_bytes().first(), Some(b'Z' | b'X' | b'x')))
+}
+
+/// Waits up to 20 s for `profile`'s desktop browser (`pid`) to finish
+/// exiting after a direct `hermes computer-use screen stop`. Production's
+/// idle stop closes Chromium first and waits for its process to exit
+/// (`desktop::close_browser`); a direct `screen stop` pulls Xvnc out from
+/// under Chromium, which closes its DevTools port a moment before its
+/// process exits, and Hermes' `browser_launcher._alive` checks the process
+/// itself (`proc.poll() is None`), so a browse in that gap reuses the dead
+/// endpoint (FIN-1033).
+async fn wait_for_browser_exit(c: &Container, profile: &str, pid: u64) {
+    let t = Instant::now();
+    // bounded: Chromium leaves with its display
+    while (pid_running(c, pid) || !desktop_browser(c, profile).is_null()) && t.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!pid_running(c, pid) && desktop_browser(c, profile).is_null(), "desktop stop closes its Chromium (pid {pid})");
+}
+
 /// Run the Browser icon through the desktop's own launcher and environment.
 fn open_browser_icon(c: &Container, profile: &str) {
     const SCRIPT: &str = r#"import ctypes, os, sys, time
@@ -2428,6 +2552,7 @@ async fn the_hermes_desktop() {
     eprintln!("desktop: the browser's reply: {:?}", fake.with(|w| reply(w, &turn)));
     let rect = browser_shown(&c, &mut watcher, "the first browse").await;
     let started = chromium(&c);
+    let before_pid = desktop_browser(&c, "juniper--k3x9")["pid"].as_u64().expect("the first browse's browser pid");
     eprintln!("desktop: the browser's window at {rect:?} in the watcher's frame; chromium {started}; the container holds {} MiB", anon_mib(&c));
     assert!(started.contains(" --no-sandbox --disable-dev-shm-usage "), "the image's Chromium, with the flags a container needs: {started}");
     // and the desktop's Browser icon, a person's after Take over, starts the
@@ -2445,6 +2570,7 @@ async fn the_hermes_desktop() {
     eprintln!("desktop: stopped: {stopped:?}");
     let ended = tokio::time::timeout(Duration::from_secs(15), watcher.frame()).await.map(|r| r.map(|f| f.len()));
     assert!(matches!(ended, Ok(Err(_))), "the watcher's stream ends with its display: {ended:?}");
+    wait_for_browser_exit(&c, "juniper--k3x9", before_pid).await;
     let t = Instant::now();
     let mut again = Viewer::open(&base, "watcher", "juniper--k3x9", Duration::from_secs(30)).await.unwrap_or_else(|e| panic!("the watcher, back: {e}\n{}", c.logs()));
     eprintln!("desktop: the watcher back on a desktop started for it in {} ms", t.elapsed().as_millis());
@@ -2533,12 +2659,8 @@ async fn a_regular_browser_is_shared_by_the_desktop_and_tools() {
     cookie_on_disk(&c, profile, "fragment_browser_probe").await;
     let stopped = c.exec_code(&["env", "HERMES_HOME=/data/hermes", "/command/s6-setuidgid", "hermes", "hermes", "-p", profile, "computer-use", "screen", "stop"]);
     assert_eq!(stopped.0, 0, "desktop stop: {stopped:?}");
-    let t = Instant::now();
-    // bounded: Chromium leaves with its display
-    while !desktop_browser(&c, profile).is_null() && t.elapsed() < Duration::from_secs(20) {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert!(desktop_browser(&c, profile).is_null(), "desktop stop closes its Chromium");
+    let first_pid = first["pid"].as_u64().expect("the first browser's pid");
+    wait_for_browser_exit(&c, profile, first_pid).await;
     let _back = Viewer::open(&base, "watcher", profile, Duration::from_secs(30)).await.unwrap();
     open_browser_icon(&c, profile); // A person starts this browser before any tool.
     let human_first = desktop_browser(&c, profile);
@@ -3154,6 +3276,214 @@ async fn a_browser_the_agent_runs_keeps_its_databases_in_its_work() {
     assert_eq!(dbs("/data/hermes/").trim(), "", "none of its databases is under Hermes' home");
     assert!(!dbs("/tmp/").trim().is_empty(), "the regular browser's headless throwaway profile stays in the container's /tmp");
     assert!(dbs("/data/work/juniper--k3x9/home/").trim().is_empty(), "a headless throwaway profile is not saved as the agent's work");
+    unhold(&c);
+}
+
+// ---- a disk (docs/computers.md, "A disk") ----
+
+/// SIGTERM, as a disk's sleep sends it once drained (cell `stop_disk`),
+/// then its exit waited for at most `bound`: how long it took and its
+/// code, or `None` while it still runs (`docker wait` would wait for ever
+/// on the container `a_disk_computer_that_browsed_exits_at_its_signal`
+/// pins).
+async fn stopped_within(c: &Container, bound: Duration) -> Option<(Duration, i64)> {
+    let t = Instant::now();
+    assert!(Command::new(docker()).args(["kill", "--signal", "TERM", &c.id]).output().expect("docker runs").status.success());
+    // bounded by `bound`
+    while t.elapsed() < bound {
+        let out = Command::new(docker()).args(["inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", &c.id]).output().expect("docker runs");
+        if let Some(code) = String::from_utf8_lossy(&out.stdout).trim().strip_prefix("false ") {
+            return Some((t.elapsed(), code.parse().unwrap_or(-1)));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    None
+}
+
+/// Each process `c` still runs, by its host pid: its state and what it
+/// waits in.
+fn still_running(c: &Container) -> String {
+    let out = Command::new(docker()).args(["top", &c.id, "-eo", "pid,stat,wchan:32,args"]).output().expect("docker runs");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A container that cannot exit for a process stuck writing to its frozen
+/// `/data` (what the lane below pins): that file system thawed from inside
+/// its mount namespace, so the write fails, the process ends, and the
+/// container can go (otherwise not even `docker rm -f` removes it).
+fn thaw_data(c: &Container) {
+    let out = Command::new(docker()).args(["top", &c.id, "-eo", "pid"]).output().expect("docker runs");
+    let Some(pid) = String::from_utf8_lossy(&out.stdout).lines().nth(1).map(|l| l.trim().to_string()) else { return };
+    let thawed = Command::new(docker()).args(["run", "--rm", "--privileged", "--pid=host", "--entrypoint", "nsenter", &hermes_tag(), "-t", &pid, "-m", "fsfreeze", "-u", "/data"]).output().expect("docker runs");
+    eprintln!("disk: thawed /data of {} by its process {pid}: {}", &c.id[..12], String::from_utf8_lossy(&thawed.stderr).trim());
+}
+
+/// Goal (FIN-1175; preview, 2026-12-08: a computer on a disk whose agent
+/// had opened a page in its browser never exited at its sleep's signal,
+/// and every Restart or sleep then waited out the unsaved bound, 30
+/// minutes): a disk's guest whose agent browsed exits promptly at its
+/// signal, its disk unmounted (not frozen), its life's head clean, and its
+/// next life mounts what it shipped with nothing to replay. Before, Hermes'
+/// browser (started in a session of its own, its profile on `/data`)
+/// outlived the boot's stop of the gateway: FPAC's unmount found `/data`
+/// busy and froze it, the browser's write at s6's SIGTERM then waited
+/// uninterruptibly, and the container's init could not exit. Method: the
+/// real image and FPAC's daemon, privileged (FUSE, a loop device), on a
+/// folder standing in for the platform's route (`support::fpac`); the
+/// owner's ask as on preview, the agent's `browser_exec`; held, then
+/// signalled, as a disk's sleep does.
+#[tokio::test]
+#[ignore = "needs Docker (privileged: FUSE, loop devices): cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_disk_computer_that_browsed_exits_at_its_signal() {
+    if support::platform() != "linux/amd64" {
+        eprintln!("disk: skipped on {}: the image's FPAC has no arm64 build (images/hermes/Dockerfile)", support::platform());
+        return;
+    }
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let fake = Fake::start("0.0.0.0:0", &["juniper"]).await;
+    let model = Model::start("0.0.0.0:0").await;
+    let chat = fake.chat("disk", &["juniper"]);
+    let remote = support::fpac::Remote::start(&PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fpac-remote")).await;
+    let forwarder = support::fpac::Forwarder::start(&docker(), &hermes_tag(), &remote);
+    let route = format!("fpac.fragment.internal:{}", forwarder.ip);
+    let on_disk = || Container::run_with(Runtime::Hosted, &hermes_tag(), fake.addr.port(), model.addr.port(), &[("FRAGMENT_DISK", "fpac")], &["--privileged", "--add-host", &route]);
+
+    let c = on_disk();
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    assert!(c.exec_out(&["cat", "/proc/mounts"]).lines().any(|l| l.contains(" /data ext4 ")), "/data is its disk: {}", c.exec_out(&["cat", "/run/fpac/log"]));
+    let browsed = tool_said(&fake, &chat, &c, "browse: https://example.com").await;
+    assert!(desktop_browser(&c, "juniper--k3x9").is_object(), "its browser runs: {browsed}");
+    // the last write before its stop, which its next life reads back exactly
+    let written = format!("written {} ms before its stop", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    assert!(c.exec(&["sh", "-c", &format!("printf %s '{written}' > /data/hermes/last-write")]));
+    assert!(hold(&c).is_some(), "held, as its sleep holds it first; the container said:\n{}", c.logs());
+    let Some((took, code)) = stopped_within(&c, Duration::from_secs(60)).await else {
+        let stuck = still_running(&c);
+        thaw_data(&c);
+        panic!("no exit within 60 s of its signal; still running:\n{stuck}\nthe container said:\n{}", c.logs());
+    };
+    let flushed = events_since(&c.logs(), 0).into_iter().find(|e| e["event"] == "boot.disk_flushed").unwrap_or_else(|| panic!("no disk_flushed; the container said:\n{}", c.logs()));
+    eprintln!("disk: exited {code} {:.1} s after its signal; {flushed}", took.as_secs_f64());
+    assert_eq!(code, 0, "{}", c.logs());
+    assert!(took < Duration::from_secs(30), "promptly: {took:?}");
+    assert_eq!((&flushed["flushed"], &flushed["unmounted"], &flushed["left"]), (&json!(true), &json!(true), &json!([])), "unmounted, nothing left: {flushed}");
+    assert!(flushed["termed"].as_u64().is_some_and(|n| n > 0), "its browser, among others, ended before its daemon's signal: {flushed}");
+    let head = remote.head().expect("its life posted a head");
+    assert!(head.starts_with("1 ") && head.ends_with(" clean"), "its life's head, clean: {head}");
+    drop(c);
+    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+
+    // its next life mounts what that one shipped, nothing to replay
+    remote.life(2);
+    let c = on_disk();
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat again", |w| w.live_sockets() >= 2).await;
+    let opened = c.exec_out(&["sh", "-c", "grep '\"fpac\":\"opened\"' /run/fpac/log"]);
+    let opened: serde_json::Value = serde_json::from_str(opened.trim()).unwrap_or_else(|e| panic!("its daemon's open: {e}: {opened:?}"));
+    assert_eq!((&opened["new"], &opened["replayed"]), (&json!(false), &json!(0)), "the disk as its last life left it, clean: {opened}");
+    assert_eq!(c.exec_out(&["cat", "/data/hermes/last-write"]), written, "its last write before its stop, shipped");
+    assert!(c.exec(&["test", "-d", "/data/hermes/profiles/juniper--k3x9/bot-desktop/browser-profile/Default"]), "its browser's profile came back on its disk");
+}
+
+/// Starts distro Chromium in `c` as the hermes user with Hermes' home,
+/// headless, no profile named, by `how` (`chromium`, from `PATH`; or the
+/// browser itself, past Debian's launcher), waits for its three databases
+/// under `under` and kills it, as a tool's timeout does.
+fn headless_killed(c: &Container, how: &str, under: &str) {
+    let script = format!(
+        "export HOME=/data/hermes; {how} --headless --no-sandbox --disable-dev-shm-usage --remote-debugging-port=0 about:blank >/dev/null 2>&1 & pid=$!; i=0; until [ \"$(find {under} -name '*.db' 2>/dev/null | wc -l)\" -ge 3 ] || [ $i -ge 300 ]; do sleep 0.1; i=$((i+1)); done; kill -KILL $pid; sleep 1; find {under} -name '*.db' | wc -l"
+    );
+    let made = c.exec_out(&["/command/s6-setuidgid", "hermes", "sh", "-c", &script]);
+    assert!(made.trim().parse::<u32>().is_ok_and(|n| n >= 3), "{how} made its three databases under {under}: {made:?}");
+}
+
+/// Goal (a teammate's computer, 2026-12-08: from 04:50 every hold failed,
+/// "more than 128 databases", each save then unheld, its agents stalled
+/// 20 s at each): throwaway browser profiles never fail a hold, never ride
+/// in a save, and never outlive a start. Distro Chromium started headless
+/// with no profile named keeps one (`scoped_dir*`, three SQLite databases)
+/// in its caller's `~/.config/chromium-headless`, removed only on a clean
+/// exit; Hermes' launcher keeps its own of each life. That computer's
+/// holds found 33 and 9 of them, 104 of the 128 databases a hold copies at
+/// most. Method: /data as that computer had it, leaked profiles made by
+/// the browser itself and copied past the bound; the hold answers (an
+/// image before this failed here, as that computer did), copying none of
+/// them, and the save leaves them out; `chromium` from `PATH`, killed,
+/// leaves nothing more in Hermes' home (the image's hook); a wake from a
+/// save that still has them (an older image's) passes its check and its
+/// start removes them.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn throwaway_browser_profiles_never_fail_a_hold() {
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let fake = Fake::start("0.0.0.0:0", &["juniper"]).await;
+    let model = Model::start("0.0.0.0:0").await;
+    let chat = fake.chat("throwaway", &["juniper"]);
+    let c = Container::run_on(Runtime::Hosted, &hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat", |w| w.live_sockets() >= 2).await;
+    let leaked = "/data/hermes/.config/chromium-headless /data/hermes/.cache/chromium-headless /data/hermes/profiles/juniper--k3x9/cache/browser/chromium";
+    let profiles = |c: &Container| c.exec_out(&["sh", "-c", &format!("find {leaked} -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort")]);
+
+    // as an image before this left them: the browser itself, past the
+    // launcher, killed; copies of it past the hold's bound, and one in
+    // Hermes' own throwaway profiles
+    headless_killed(&c, "/usr/lib/chromium/chromium", "/data/hermes/.config/chromium-headless");
+    let copies = "cd /data/hermes/.config/chromium-headless && src=$(ls -d scoped_dir* | head -1) && for i in $(seq 0 44); do cp -a \"$src\" scoped_dirleak$i; done && mkdir -p -m 700 /data/hermes/profiles/juniper--k3x9/cache/browser/chromium && cp -a \"$src\" /data/hermes/profiles/juniper--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab";
+    assert!(c.exec(&["/command/s6-setuidgid", "hermes", "sh", "-c", copies]), "the leaked profiles copied");
+    let before: Vec<String> = profiles(&c).lines().map(str::to_string).collect();
+    let dbs = c.exec_out(&["sh", "-c", &format!("find {leaked} -name '*.db' | wc -l")]).trim().parse::<usize>().unwrap();
+    assert!(dbs > 128, "past the hold's bound with them: {dbs} databases in {} profiles", before.len());
+
+    let left_out = hold(&c).unwrap_or_else(|| panic!("no answer to the hold: {:?}; {}", c.exec_out(&["cat", "/run/computer/unheld"]), told(&fake, &chat, &c)));
+    let held = held_event(&c).unwrap_or_else(|| panic!("no held event; the container said:\n{}", c.logs()));
+    let manifest: serde_json::Value = serde_json::from_str(&c.exec_out(&["cat", "/data/held-copies/manifest.json"])).expect("the hold's manifest");
+    let copied: Vec<&str> = manifest["copies"].as_array().unwrap().iter().filter_map(|c| c["path"].as_str()).collect();
+    eprintln!("throwaway: {} profiles, {dbs} databases in them; held {held}", before.len());
+    assert!(!copied.is_empty() && copied.iter().all(|p| !p.contains("chromium-headless") && !p.contains("/cache/browser/chromium/")), "none of them copied: {copied:?}");
+    for pattern in ["/hermes/.config/chromium-headless/scoped_dir*/", "/hermes/.cache/chromium-headless/scoped_dir*/", "/hermes/profiles/*/cache/browser/chromium/*/"] {
+        assert!(left_out.iter().any(|l| l == pattern), "the save leaves out {pattern}: {left_out:?}");
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("throwaway");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let held_save = dir.join("held.tar");
+    // tar's --exclude never matches a pattern ending in `/` (gitignore's
+    // "a directory"): these name directories alone, so without it
+    let whole: Vec<String> = left_out.iter().map(|l| l.trim_end_matches('/').to_string()).collect();
+    save_data(&c, &whole, &held_save);
+    let listed = Command::new("tar").arg("-tf").arg(&held_save).output().expect("tar runs");
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    // Hermes' databases ride as the hold's copies, the live files left out
+    assert!(listed.lines().any(|l| l == "./held-copies/manifest.json") && !listed.lines().any(|l| l.contains("chromium-headless/scoped_dir") || l.contains("cache/browser/chromium/0a1b")), "the save has the hold's copies and none of them");
+    // the save as an image before this took it: them in it, hot
+    let older: Vec<String> = left_out.iter().filter(|l| !l.contains("chromium-headless") && !l.contains("cache/browser/chromium")).cloned().collect();
+    let save = dir.join("older.tar");
+    save_data(&c, &older, &save);
+    unhold(&c);
+
+    // `chromium` as an agent's script names it, killed: its profile in /tmp
+    headless_killed(&c, "chromium", "/tmp/fragment-chromium-*/");
+    assert_eq!(profiles(&c).lines().map(str::to_string).collect::<Vec<_>>(), before, "nothing more in Hermes' home");
+    let tmp = c.exec_out(&["sh", "-c", "find /tmp/fragment-chromium-*/config/chromium-headless -maxdepth 1 -name 'scoped_dir*' | wc -l"]);
+    assert_eq!(tmp.trim(), "1", "its throwaway profile went to /tmp");
+    assert!(Command::new(docker()).args(["kill", "--signal", "KILL", &c.id]).output().expect("docker runs").status.success());
+    drop(c);
+    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+
+    // the next life, woken from that save: its check passes, its start
+    // removes them before anything runs, and Hermes follows its chat
+    let c = Container::run_on(Runtime::Hosted, &hermes_tag(), fake.addr.port(), model.addr.port(), &[("RESTORE_PENDING", "1")]);
+    c.restore(&save);
+    assert_eq!(profiles(&c).lines().map(str::to_string).collect::<Vec<_>>(), before, "the save carries them");
+    let (code, said) = c.exec_code(&["/usr/local/bin/computer-check"]);
+    assert_eq!(code, 0, "the save checks: {said}");
+    assert!(c.exec(&["touch", "/run/computer/restored"]));
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat again", |w| w.live_sockets() >= 2).await;
+    assert_eq!(profiles(&c).trim(), "", "the start removed them");
+    let removed: Vec<serde_json::Value> = events_since(&c.logs(), 0).into_iter().filter(|e| e["event"].as_str().is_some_and(|n| n.starts_with("boot.throwaway"))).collect();
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!((removed[0]["event"].as_str(), removed[0]["profiles"].as_u64()), (Some("boot.throwaway_removed"), Some(before.len() as u64)), "{removed:?}");
+    eprintln!("throwaway: the start removed {} profiles in {} ms", before.len(), removed[0]["ms"]);
+    assert!(hold(&c).is_some(), "and the next hold answers");
     unhold(&c);
 }
 
@@ -5858,7 +6188,7 @@ async fn an_agent_runs_on_its_owners_model() {
     // the deployment's models change while it runs (a release): its view
     // names the new id, and the next turn's calls name it, nothing restarted
     let next = "z-ai/glm-5.4-flash";
-    fake.with(|w| w.computer["models"]["cheap"] = json!(next));
+    fake.with(|w| w.computer["models"]["choices"][0]["id"] = json!(next));
     let t = Instant::now();
     while !config().contains(&format!("  default: \"{next}\"\n")) {
         assert!(t.elapsed() < Duration::from_secs(30), "the profile never named the new id; its config:\n{}", config());

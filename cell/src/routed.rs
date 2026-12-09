@@ -65,12 +65,23 @@ pub struct Signed {
     /// before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mandate: Option<String>,
+    /// A fragment's site session's: the life it was signed in to (its
+    /// npub, registry/calls.rs `LiveSession::life`). The fragment takes it
+    /// only as its own life's (`fragment_core::site_signin::its_life`): a
+    /// name made again since knows no one. None for every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<String>,
 }
 
 impl Signed {
     /// Who signed, acting as themselves.
     pub fn new(identity: Identity, key: Option<String>) -> Signed {
-        Signed { identity, key, acting_for: None, mandated: false, mandate: None }
+        Signed { identity, key, acting_for: None, mandated: false, mandate: None, life: None }
+    }
+
+    /// Who a fragment's site session names, signed in to the life it names.
+    pub fn of_site(live: calls::LiveSession) -> Signed {
+        Signed { life: live.life, ..Signed::new(live.identity, None) }
     }
 
     /// Whom an agent's request acts for when that is not its owner, proven
@@ -122,8 +133,8 @@ impl Credential {
                 let identity = crate::ask_registry(env, &calls::Resolve { key: key.clone() }).await?;
                 Ok(Some(Signed::new(identity, Some(key))))
             }
-            Credential::Session(token) => Ok(site_session(env, token, fragment, false).await?.map(|live| Signed::new(live.identity, None))),
-            Credential::Frame(token) => Ok(site_session(env, token, fragment, true).await?.map(|live| Signed::new(live.identity, None))),
+            Credential::Session(token) => Ok(site_session(env, token, fragment, false).await?.map(Signed::of_site)),
+            Credential::Frame(token) => Ok(site_session(env, token, fragment, true).await?.map(Signed::of_site)),
         }
     }
 }
@@ -293,20 +304,12 @@ pub(crate) fn internal_stream(path: &str, method: Method, headers: &[(&str, &str
 }
 
 /// Stamps a call into a platform object with this release
-/// (`release::HEADER`), and when it was deployed (`release::DEPLOYED`),
-/// which no release reads now: an object of a release before this one read
-/// it to restart onto a newer caller's, so it stays on the wire until none
-/// can be live (docs/technical-debt-ledger.md).
+/// (`release::HEADER`).
 fn stamp(req: &Request, env: &Env) -> CellResult<()> {
     // its release alone (`config::Release`), not the cell's whole `Config`:
     // an object's own module calls out too, and carries no `Config`
     let ours = crate::config::Release::from_env(env);
-    let headers = req.headers();
-    headers.set(release::HEADER, &ours.deploy_id)?;
-    match ours.deployed_at {
-        Some(at) => headers.set(release::DEPLOYED, &at.to_string())?,
-        None => headers.delete(release::DEPLOYED)?,
-    }
+    req.headers().set(release::HEADER, &ours.deploy_id)?;
     Ok(())
 }
 
@@ -318,7 +321,11 @@ fn stamp(req: &Request, env: &Env) -> CellResult<()> {
 pub(crate) fn refused(req: &Request, own: &str) -> worker::Result<Option<Response>> {
     let caller = req.headers().get(release::HEADER)?;
     let Err(skew) = release::admit(caller.as_deref(), own) else { return Ok(None) };
-    console_log!("{}", serde_json::json!({ "event": "release.refused", "caller": skew.caller, "callee": skew.callee, "path": req.path() }));
+    // its route's first segment, never its path (a site's file is a
+    // person's: FIN-1108)
+    let path = req.path();
+    let route = path.trim_start_matches('/').split('/').next().unwrap_or_default();
+    console_log!("{}", serde_json::json!({ "event": "release.refused", "caller": skew.caller, "callee": skew.callee, "route": route }));
     let mut resp = CellError::new(ErrorCode::Deploying, skew.message()).response()?;
     resp.headers_mut().set(release::REFUSED, own)?;
     Ok(Some(resp))

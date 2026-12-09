@@ -935,8 +935,39 @@ enum ScheduleCmd {
         routine: Option<String>,
         /// An agent's routine: the chat it is done in, one the agent is in;
         /// none, its owner's home (where it reaches them as it fires)
-        #[arg(long, requires = "routine")]
+        #[arg(long, requires = "routine", conflicts_with = "new_chat")]
         chat: Option<String>,
+        /// An agent's routine: create a new dedicated chat with this title
+        /// (with the agent added) so recurring runs stay out of your home chat
+        #[arg(long, value_name = "TITLE", requires = "routine", conflicts_with = "chat")]
+        new_chat: Option<String>,
+    },
+    /// Edit one in place: change its cadence, routine text, target chat, or record
+    Edit {
+        /// [FRAGMENT] ID
+        #[arg(num_args = 1..=2, value_names = ["FRAGMENT", "ID"], required = true)]
+        args: Vec<String>,
+        /// New cron expression (five fields in UTC, at most every 15 minutes)
+        #[arg(long)]
+        cron: Option<String>,
+        /// New channel (for non-routine schedules)
+        #[arg(long, conflicts_with_all = ["routine", "chat", "new_chat", "home"])]
+        channel: Option<String>,
+        /// New record body as JSON (for non-routine schedules)
+        #[arg(long, conflicts_with_all = ["routine", "chat", "new_chat", "home"])]
+        record: Option<String>,
+        /// Updated routine instructions (keeps the existing chat unless --chat/--new-chat/--home is given)
+        #[arg(long)]
+        routine: Option<String>,
+        /// Move a routine to this chat (bare label or full name)
+        #[arg(long, conflicts_with_all = ["new_chat", "home"])]
+        chat: Option<String>,
+        /// Create a new dedicated chat with this title and move the routine there
+        #[arg(long, value_name = "TITLE", conflicts_with_all = ["chat", "home"])]
+        new_chat: Option<String>,
+        /// Move a routine back to its owner's home chat (clears its pinned chat)
+        #[arg(long)]
+        home: bool,
     },
     /// List them: each one's id, schedule, channel and record
     List {
@@ -1000,11 +1031,53 @@ fn scheduled_record(channel: Option<String>, record: Option<String>, routine: Op
 /// `fragment schedule pause|resume [FRAGMENT] ID`.
 fn set_schedule(c: &api::Client, j: bool, args: Vec<String>, paused: bool) -> Result<()> {
     let (fragment, id) = fragment_and(c.agent(), args, if paused { "pause" } else { "resume" })?;
-    let v = c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &fragment_proto::SetSchedule { paused })?)?;
+    let body = fragment_proto::SetSchedule { paused: Some(paused), ..Default::default() };
+    let v = c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)?)?;
     json_exit(j, &v);
     let s: fragment_proto::Schedule = serde_json::from_value(v["schedule"].clone()).map_err(|e| anyhow!("the platform's schedule: {e}"))?;
     print_schedule(&s);
     Ok(())
+}
+
+/// Derives a valid fragment label from a dedicated routine chat title.
+fn routine_chat_label(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 28 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() { "routine".to_string() } else { trimmed }
+}
+
+/// Creates a dedicated private chat fragment titled `title` with `agent_fragment`'s
+/// identity already added as editor, returning its full fragment name.
+fn create_routine_chat(c: &api::Client, agent_fragment: &str, title: &str) -> Result<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(usage("--new-chat needs a non-empty title"));
+    }
+    let status: FragmentStatus = c.call_as(c.get(&format!("/api/f/{agent_fragment}/status"))?)?;
+    let label = routine_chat_label(title);
+    let req = fragment_proto::CreateFragment {
+        name: String::new(),
+        label: Some(label),
+        visibility: Some(Visibility::Members),
+        template: Some("chat".into()),
+        title: Some(title.to_string()),
+        agent: Some(status.npub),
+    };
+    let created: Created = c.call_as(c.post_json("/api/fragments", &req)?)?;
+    Ok(created.name)
 }
 
 /// A schedule as `fragment schedule` prints it.
@@ -1157,26 +1230,35 @@ enum VaultCmd {
         name: String,
     },
     /// As an agent on a computer: ask your person for a secret. They get a
-    /// card on their page (and a direct link you can share in chat) with a
-    /// masked field for a new secret or Allow/Decline for one they already
-    /// keep; you never see the value. Waits for their answer (at most 10
-    /// minutes) unless `--no-wait` is given, then prints the stand-in to
-    /// send in its place, toward the hosts it works with
+    /// card on their screen (a link only for Telegram, SimpleX) with a
+    /// masked field for a new secret, or for one they already keep Allow,
+    /// Replace (a new value) and Decline (ask by its name to add a host);
+    /// you never see the value. If a provider refused the one they keep,
+    /// ask again with `--replace`
+    /// Waits for their answer (at most 10 minutes) unless `--no-wait` is
+    /// given, then prints the stand-in to send in its place, toward the
+    /// hosts it works with
     Ask {
         #[arg(value_parser = vault_name)]
         name: String,
         /// Why you need it, in one line: the card shows it
         #[arg(long, required = true)]
         why: String,
-        /// A host it would go to (repeat for more): `api.example.com`, no
-        /// scheme, port, or path. None: kept, and sent nowhere
+        /// A host it would go to (repeat per host its API uses):
+        /// `api.example.com`, no scheme, port, or path. None: kept, and
+        /// sent nowhere
         #[arg(long = "to", value_name = "HOST")]
         hosts: Vec<String>,
         /// Return immediately after creating the ask, printing its id and
-        /// platform link so you can send the link in chat and wait later
-        /// with `fragment vault wait <id>`
+        /// link (for Telegram, SimpleX: never Finite's own chat, which
+        /// shows the card); wait later with `fragment vault wait <id>`
         #[arg(long)]
         no_wait: bool,
+        /// Ask them to replace the value they keep (its provider refused
+        /// it, say): the card leads with a field for the new one. For a
+        /// name they don't keep yet, the same as any ask
+        #[arg(long)]
+        replace: bool,
     },
     /// As an agent on a computer: wait for a Vault ask you created with
     /// `fragment vault ask --no-wait` until your person answers or it
@@ -1200,13 +1282,13 @@ fn vault_ask(c: &api::Client, j: bool, ask: fragment_proto::vault::AskSecret, no
     let at: SecretAsk = c.call_as(c.post_json("/api/vault/asks", &ask)?)?;
     if no_wait {
         json_exit(j, &json!({ "ask": at }));
-        println!("asked your person for {} (id: {})", at.name, at.id);
-        println!("open: {}", at.url);
+        println!("asked your person for {} (id: {}): its card is on their screen in Finite", at.name, at.id);
+        println!("only over Telegram or SimpleX, send them its link: {}", at.url);
         println!("wait for their answer with: fragment vault wait {}", at.id);
         return Ok(());
     }
     if !j {
-        eprintln!("asked your person for {}: waiting for their answer (at most 10 minutes)\nopen: {}", at.name, at.url);
+        eprintln!("asked your person for {}: its card is on their screen in Finite; waiting for their answer (at most 10 minutes)\nonly over Telegram or SimpleX, send them its link: {}", at.name, at.url);
     }
     finish_vault_ask(c, &me, j, at)
 }
@@ -1270,7 +1352,7 @@ fn finish_vault_ask(c: &api::Client, me: &str, j: bool, mut at: fragment_proto::
         (AskState::Saved, Some(g)) => println!("{name} saved: send {} in its place, toward {}. You never see the secret itself", g.placeholder, g.hosts.join(", ")),
         (AskState::Saved, None) => println!("{name} saved, and sent nowhere yet: ask your person to say where it goes"),
         (AskState::Declined, _) => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Forbidden, msg: format!("your person declined {name}") })),
-        _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: the ask expired, or you asked again since") })),
+        _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: nobody answered its card in 10 minutes, or a newer ask by the same name replaced it. Ask your person in chat before asking again, and ask by the same name") })),
     }
     Ok(())
 }
@@ -1284,7 +1366,14 @@ fn vault_ask_id(id: &str) -> Result<String, String> {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum ConnectionCmd {
+    /// List the connected accounts this agent may use for a multi-account
+    /// provider (email, nickname, default, access, scopes — never tokens).
+    Accounts {
+        /// The connection's name, as Settings' Connections lists it (e.g. google)
+        provider: String,
+    },
     /// Call the connected service's API: the service's placeholder is
     /// found in the environment and sent as a bearer token, which the
     /// computer swaps for a short-lived one on the way to that service's
@@ -1328,6 +1417,10 @@ enum ConnectionCmd {
         /// computer: any token of the service's)
         #[arg(long)]
         env: Option<String>,
+        /// Target a specific connected account by email, nickname, or id
+        /// when this agent has access to several accounts for `provider`
+        #[arg(long)]
+        account: Option<String>,
         /// Seconds the call may take (default 120; a large file takes more)
         #[arg(long)]
         timeout: Option<u64>,
@@ -1607,6 +1700,13 @@ fn json_exit(j: bool, data: &impl Serialize) {
     }
 }
 
+/// Preserves a `fragment_core::schedule::check` refusal's platform error code
+/// (`invalid_request`, `too_large`, `forbidden`, exit 1) instead of turning it
+/// into `invalid_usage` (exit 2).
+fn schedule_refusal(e: fragment_core::schedule::Refusal) -> anyhow::Error {
+    anyhow::Error::new(CodedError { code: Code::of(e.code()), msg: e.to_string() })
+}
+
 /// A mistake in how the command was called: `invalid_usage`, exit 2.
 fn usage(msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(CodedError { code: Code::InvalidUsage, msg: msg.into() })
@@ -1813,8 +1913,12 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         // a connected service's API, never the platform's: no host, no key
-        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, timeout } } => {
-            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, timeout }).map_err(|e| usage(format!("{e:#}")))?;
+        Cmd::Connection { sub: ConnectionCmd::Accounts { provider } } => {
+            let status = connected::run_accounts(&provider).map_err(|e| usage(format!("{e:#}")))?;
+            std::process::exit(status);
+        }
+        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, account, timeout } } => {
+            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, account, timeout }).map_err(|e| usage(format!("{e:#}")))?;
             std::process::exit(status);
         }
         Cmd::Operator { sub: OperatorCmd::Key { path } } => {
@@ -2937,7 +3041,7 @@ fn run(cli: Cli) -> Result<()> {
                 json_exit(j, &v);
                 println!("{}", if v.removed { format!("secret {name} removed") } else { format!("no secret {name}") });
             }
-            VaultCmd::Ask { name, why, hosts, no_wait } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts }, no_wait)?,
+            VaultCmd::Ask { name, why, hosts, no_wait, replace } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts, replace }, no_wait)?,
             VaultCmd::Wait { id } => vault_wait(&c, j, &id)?,
         },
         Cmd::Inbox { name, payload, source } => {
@@ -3270,15 +3374,143 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Schedule { sub } => match sub {
-            ScheduleCmd::Add { fragment, cron, channel, record, routine, chat } => {
+            ScheduleCmd::Add { fragment, cron, channel, record, routine, chat, new_chat } => {
                 let fragment = schedule_fragment(c.agent(), fragment, "add")?;
-                let (channel, record) = scheduled_record(channel, record, routine, chat)?;
-                let v: fragment_proto::ScheduleAdded = c.call_as(c.post_json(&format!("/api/f/{fragment}/schedules"), &fragment_proto::AddSchedule { cron, channel, record })?)?;
+                let existing_chat = chat.map(|ch| c.fragment(&ch)).transpose()?;
+                // Validate cron/channel/record before creating any `--new-chat`
+                // fragment so invalid arguments never leave orphan chats behind.
+                let preview_chat = existing_chat.clone().or_else(|| new_chat.as_ref().map(|_| "routine-chat--a2b3".to_string()));
+                let (preview_ch, preview_rec) = scheduled_record(channel.clone(), record.clone(), routine.clone(), preview_chat)?;
+                fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                    cron: cron.clone(),
+                    channel: preview_ch,
+                    record: preview_rec,
+                })
+                .map_err(schedule_refusal)?;
+                let created_chat = match new_chat {
+                    Some(title) => Some(create_routine_chat(&c, &fragment, &title)?),
+                    None => None,
+                };
+                let resolved_chat = existing_chat.or_else(|| created_chat.clone());
+                let (channel, record) = scheduled_record(channel, record, routine, resolved_chat.clone())?;
+                let v: fragment_proto::ScheduleAdded = c
+                    .post_json(&format!("/api/f/{fragment}/schedules"), &fragment_proto::AddSchedule { cron, channel, record })
+                    .and_then(|req| c.call_as(req))
+                    .map_err(|e| match &created_chat {
+                        Some(ch) => e.context(format!("created chat {ch}; retry with --chat {ch}")),
+                        None => e,
+                    })?;
                 json_exit(j, &v);
                 println!("{} schedule #{} on {fragment}: {}, on {}", if v.replayed { "already had" } else { "added" }, v.schedule.id, v.schedule.said, v.schedule.channel);
+                if let Some(ch) = resolved_chat {
+                    println!("chat {ch}");
+                }
                 if let Some(at) = v.schedule.next_at {
                     println!("next {}", chrono_like(at.max(0) as u64 / 1000));
                 }
+            }
+            ScheduleCmd::Edit { args, cron, channel, record, routine, chat, new_chat, home } => {
+                let (fragment, id) = fragment_and(c.agent(), args, "edit")?;
+                let routine_edit = routine.is_some() || chat.is_some() || new_chat.is_some() || home;
+                if !routine_edit && cron.is_none() && channel.is_none() && record.is_none() {
+                    return Err(usage("say what to change: --cron, --routine, --chat, --new-chat, --home, --channel, or --record"));
+                }
+                let resolved_existing_chat = chat.map(|ch| c.fragment(&ch)).transpose()?;
+                let mut created_chat: Option<String> = None;
+                let v = if routine_edit {
+                    let numeric_id: i64 = id.parse().map_err(|_| usage(format!("a schedule's id is a number, not {id:?}")))?;
+                    let mut attempts = 0;
+                    let edit_res: Result<Value> = loop {
+                        let list: fragment_proto::ScheduleList = match c.get(&format!("/api/f/{fragment}/schedules")).and_then(|req| c.call_as(req)) {
+                            Ok(l) => l,
+                            Err(e) => break Err(e),
+                        };
+                        let Some(current) = list.schedules.into_iter().find(|s| s.id == numeric_id) else {
+                            break Err(anyhow!("no schedule #{id} on {fragment}"));
+                        };
+                        let original_record = current.record.clone();
+                        let mut obj = match current.record {
+                            Value::Object(map) if map.get("kind").and_then(Value::as_str) == Some("routine") => map,
+                            _ if routine.is_some() => {
+                                let mut map = serde_json::Map::new();
+                                map.insert("kind".into(), json!("routine"));
+                                map
+                            }
+                            _ => break Err(usage(format!("schedule #{id} is not a routine; pass --routine or --record instead"))),
+                        };
+                        if let Some(ref text) = routine {
+                            obj.insert("text".into(), json!(text));
+                        }
+                        let target_channel = if current.channel == "tasks" { None } else { Some("tasks".to_string()) };
+                        // Validate merged schedule before creating `--new-chat`.
+                        let mut preview = obj.clone();
+                        if home {
+                            preview.remove("chat");
+                        } else if let Some(ref ch) = resolved_existing_chat {
+                            preview.insert("chat".into(), json!(ch));
+                        } else if let Some(ref ch) = created_chat {
+                            preview.insert("chat".into(), json!(ch));
+                        } else if new_chat.is_some() {
+                            preview.insert("chat".into(), json!("routine-chat--a2b3"));
+                        }
+                        if let Err(e) = fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                            cron: cron.clone().unwrap_or_else(|| current.cron.clone()),
+                            channel: target_channel.clone().unwrap_or_else(|| current.channel.clone()),
+                            record: Value::Object(preview),
+                        }) {
+                            break Err(schedule_refusal(e));
+                        }
+                        if home {
+                            obj.remove("chat");
+                        } else if let Some(ref ch) = resolved_existing_chat {
+                            obj.insert("chat".into(), json!(ch));
+                        } else if let Some(ref title) = new_chat {
+                            let ch = match &created_chat {
+                                Some(existing) => existing.clone(),
+                                None => match create_routine_chat(&c, &fragment, title) {
+                                    Ok(made) => {
+                                        created_chat = Some(made.clone());
+                                        made
+                                    }
+                                    Err(e) => break Err(e),
+                                },
+                            };
+                            obj.insert("chat".into(), json!(ch));
+                        }
+                        let body = fragment_proto::SetSchedule {
+                            paused: None,
+                            cron: cron.clone(),
+                            channel: target_channel,
+                            record: Some(Value::Object(obj)),
+                            if_record: Some(original_record),
+                        };
+                        let put_res = c
+                            .put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)
+                            .and_then(|req| c.call(req));
+                        match put_res {
+                            Ok(v) => break Ok(v),
+                            Err(e) if attempts < 2 && e.downcast_ref::<CodedError>().is_some_and(|ce| ce.code == Code::Conflict) => {
+                                attempts += 1;
+                                continue;
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    edit_res.map_err(|e| match &created_chat {
+                        Some(ch) => e.context(format!("created chat {ch}; retry with --chat {ch}")),
+                        None => e,
+                    })?
+                } else {
+                    let parsed_record = match record {
+                        Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| usage(format!("--record is the record's body as JSON: {e}")))?),
+                        None => None,
+                    };
+                    let body = fragment_proto::SetSchedule { paused: None, cron, channel, record: parsed_record, if_record: None };
+                    c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)?)?
+                };
+                json_exit(j, &v);
+                let s: fragment_proto::Schedule = serde_json::from_value(v["schedule"].clone()).map_err(|e| anyhow!("the platform's schedule: {e}"))?;
+                print_schedule(&s);
             }
             ScheduleCmd::List { fragment } => {
                 let fragment = schedule_fragment(c.agent(), fragment, "list")?;
@@ -3527,6 +3759,30 @@ mod tests {
         assert_eq!(code_of(fragment_and(None, words(&["a--k3x9", "b", "c"]), "rm")), Code::InvalidUsage);
         assert_eq!(code_of(scheduled_record(None, None, None, None)), Code::InvalidUsage);
         assert_eq!(code_of(scheduled_record(some("pings"), some("{not json"), None, None)), Code::InvalidUsage);
+    }
+
+    /// Goal (FIN-1081): local schedule preflight preserves the platform error
+    /// contract (`invalid_request`, `too_large`, `forbidden` with exit status 1)
+    /// rather than downgrading refusals to `invalid_usage` (exit 2).
+    #[test]
+    fn schedule_preflight_preserves_refusal_codes_and_exit_status() {
+        let check_case = |cron: &str, channel: &str, record: Value, want_code: Code, want_json: &str| {
+            let err = fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                cron: cron.into(),
+                channel: channel.into(),
+                record,
+            })
+            .map_err(schedule_refusal)
+            .expect_err("must refuse");
+            let code = classify_err(&err);
+            assert_eq!(code, want_code);
+            assert_eq!(code.as_str(), want_json);
+            assert_eq!(code.exit_status(), 1);
+        };
+        check_case("*/5 * * * *", "tasks", json!({ "kind": "routine", "text": "look again" }), Code::InvalidRequest, "invalid_request");
+        let huge = "x".repeat(fragment_proto::limits::RECORD_SCHEDULE_BODY_MAX_BYTES + 1);
+        check_case("0 9 * * *", "tasks", json!({ "kind": "routine", "text": huge }), Code::TooLarge, "too_large");
+        check_case("0 9 * * *", "chat", json!({ "text": "hi", "relayed": { "via": "telegram" } }), Code::Forbidden, "forbidden");
     }
 
     /// Goal: the agent mode is on only when the computer names an agent, and
@@ -3802,6 +4058,8 @@ mod tests {
         assert!(parses(&["fragment", "vault", "list"]) && parses(&["fragment", "vault", "rm", "linear"]));
         assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com"]));
         assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com", "--no-wait"]));
+        assert!(parses(&["fragment", "vault", "ask", "cloudflare", "--replace", "--why", "the API refused the key you gave", "--to", "api.cloudflare.com"]));
+        assert!(!parses(&["fragment", "vault", "ask", "cloudflare", "--replace=yes", "--why", "x"]), "a flag, no value of its own");
         assert!(parses(&["fragment", "vault", "wait", "0123456789abcdef0123456789abcdef"]));
         assert!(!parses(&["fragment", "vault", "wait", "not-an-id"]), "vault wait requires 32 lower-case hex");
         assert!(parses(&["fragment", "inbox", "x--k3x9", "--payload", "{}"]));

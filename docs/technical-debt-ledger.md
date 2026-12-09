@@ -9,25 +9,47 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 
 ## A move's chat is a meta row
 
-- **Shortcut:** the chat a move's Yes named for its import (FIN-702) is
-  kept in the Migrations object's `meta`, `chat:<old>`, not in a `chat`
-  column of `moves` (cell/src/migrations.rs `chat_key`). A Yes that binds
-  its agent writes it (or lets one go) in its transaction; a move that
-  lets its agent go, or is forgotten, lets it go; the routine reads it,
-  letting go one that holds the import no more, and the offer reads it.
+- **Shortcut:** two per-move hints are kept in the Migrations object's
+  `meta` rather than columns of `moves`: the chat a move's Yes named for
+  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`)
+  and whether staff's retry began from a finished upgrade waiting for
+  `retire` (FIN-1136, `repair:<old>`, `repair_key`). A Yes writes
+  `chat:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
+  `retiring` move sets `repair:<old>`; leaving the import/held cycle or
+  forgetting the move clears it; `routine` reads both.
 - **Why:** a Migrations step would have the object refuse the release
   before, and production keeps its rollback (docs/MODEL.md, "Schemas").
-  The release before reads no such row: its routines name no chat and
-  run in the agent's home, and its `/move` opens the agent's own chat,
-  as before this release.
+  A release before `chat:<old>` ignores it (its routines name no chat and
+  its `/move` opens the agent's own chat); the release before `repair:<old>`
+  already reads `chat:<old>` and ignores `repair:<old>` (its routines send
+  the plain import sentence while preserving chat routing).
 - **Risk:** a move forgotten under the release before (a rollback) leaves
-  its row behind: a move listed again under that old id names that chat
-  in its offer until its Yes writes or lets it go, and nothing opens it
-  meanwhile (an askable row has no Open chat).
+  its row behind: `chat:<old>` clears on the next Yes, and `repair:<old>`
+  clears on Yes or any exit out of `asked`/`staging`/`importing`/`held`.
 - **Delete when:** the next Migrations step that makes its release
   forward only lands, and by 2027-03-31 with a step of its own if none
-  has. That step adds `moves.chat`, copies each `chat:<old>` row into it
-  and deletes them, and `chat_key` goes.
+  has. That step adds `moves.chat` and `moves.repair`, copies each meta
+  row into them and deletes them, and `chat_key` / `repair_key` go.
+
+## Two install lines name a CLI release by hand
+
+- **Shortcut:** `README.md` and `docs/self-host/install.md` fetch the CLI
+  from its exact release on GitHub, v0.15.26 (`PINNED_CLI` in
+  xtask/src/main.rs), not from a platform's `/cli/` as every other
+  install line does (`cli_download`, cell/src/lib.rs).
+- **Why:** both are read on GitHub as soon as they merge, before
+  finite.chat runs a release that serves `/cli/` (and while a rollback
+  could still go back to one that doesn't), and a box on a release packed
+  before `/cli/` has no such route.
+- **Risk:** their readers install v0.15.26 while a newer CLI is out. It
+  works: an older client reads every newer answer (`cargo xtask wire`),
+  and a released CLI tells its person when finite.chat names a newer one.
+  A box's people get no such notice.
+- **Delete when:** production has served `/cli/` for a week with no
+  rollback target before it, and a box release names its CLI
+  (`Manifest::cli`), by 2026-12-31: the README fetches from
+  `https://finite.chat/cli/`, the self-host guide from
+  `https://chat.example.net/cli/`, and `PINNED_CLI` goes.
 
 ## The root lock's ws is newer than miniflare asks for
 
@@ -44,25 +66,33 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `ws` is 8.23.0 or later. Then drop the override, and the lock keeps
   miniflare's.
 
-## A deleted fragment's owner-named repo stays at code.storage
+## Repos that deletes left stay at code.storage
 
-- **Shortcut:** a delete takes a fragment's code.storage repo only when
-  the repo is named by that life's own key (`fragment_core::ended::
-  repo_goes`, the `RepoOfLife` meta). Fragments made before that naming
-  have repos named by their owner's identity, and a delete leaves those,
-  as it left every repo before. A wipe takes them all.
-- **Why:** a release from before that naming, rolled back to, names a
-  repo by its owner. Its create of a deleted name, by the same owner,
-  would find that repo while its delete was still to come (held, or
-  backing off), and the delete would then take the new life's files
-  (FIN-538, a review of #1369).
-- **Risk:** a deleted fragment made before that naming keeps its files
-  at code.storage, out of everyone's reach on the platform (404), until
-  the sweep.
-- **Delete when:** no rollback can reach a release that names repos by
-  their owner (the rollout's fence past it). Then a sweep deletes the
-  repos no live fragment names (FIN-540), and `repo_goes` takes every
-  deleted life's repo.
+- **Shortcut:** a delete once left a fragment's code.storage repo when
+  the repo was named by its owner, not by its life's key (a fragment made
+  before 2026-11-18): a release rolled back to named repos so, and its
+  create of the name would have found one whose delete was still to come
+  (FIN-538). No rollback reaches such a release now, so a delete takes its
+  repo however it is named (cell/src/ended.rs, FIN-1176), but the repos
+  deletes left before that stay.
+- **Risk:** their files stay at code.storage, out of everyone's reach on
+  the platform (404).
+- **Delete when:** a sweep deletes the repos no live fragment names
+  (FIN-540).
+
+## A fragment still marks a repo named by its life's key
+
+- **Shortcut:** create and a seed still set the `repo_of_life` meta beside
+  a repo named by the life's key, and the ops `repo` lever still clears it
+  (cell/src/fragment.rs `MetaKey::RepoOfLife`), though nothing in this
+  release reads it: a delete takes its repo however it is named.
+- **Why:** the release before FIN-1176's, rolled back to, deletes only a
+  repo so marked. Without the mark, a fragment made meanwhile and deleted
+  after the rollback would keep its files at code.storage.
+- **Risk:** none: a meta row nothing reads.
+- **Delete when:** production runs the release that stopped reading it
+  (no rollback wanted past it), by 2026-12-31: create, the seed and the
+  lever stop writing it, and `MetaKey::RepoOfLife` goes.
 
 ## An agent's ask of its person is polled
 
@@ -80,11 +110,12 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 ## The app's yes to a fragment names no life
 
 - **Shortcut:** a yes given on the platform's own page ("Continue to X as
-  you?") names the life of the name it asked about, and holds only while
-  that is still the name's (`Mint::life`, `site_signin::still_its_life`;
+  you?") names the life it asked about (its npub), and is refused once
+  another life holds the name (`Mint::life`, `fragment_core::site_signin`;
   FIN-678). The iPhone app asks the person itself and then signs
   `POST /api/f/{name}/session` with `consent: true`, which names no life,
-  so its yes is taken for whatever life holds the name as it is sent.
+  so its yes is taken for whatever life holds the name as it is sent
+  (auth.rs `mint_for` asks the fragment first).
 - **Why:** naming the life there is a change to that route's body and to
   the app, which shows its own confirmation; the platform's page was
   fixed first (Codex on #1548).
@@ -93,6 +124,56 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   yes, signs in to the new fragment, which learns who they are.
 - **Delete when:** the app sends the life its first ask answered (the
   route's answer carries it), and the route refuses a yes naming none.
+
+## Sign-in rows from before lives were kept
+
+- **Shortcut:** a fragment's site sessions, redemptions and remembered
+  yeses name the life they are its (its npub, Registry step 20;
+  `fragment_core::site_signin`). Rows made before that name none. The
+  registry binds each to the life holding its name, once, a batch of
+  names on each run of its alarm (registry/signin.rs `bind_lives`, by the
+  `*_unbound` indexes), and until it does such a row is taken for the
+  life asking (`site_signin::its_life` with none). Three things keep that
+  window safe, and go with it: a create still forgets every row of its
+  name (`site_signin::FORGETS`, the create's call to the registry), so an
+  unbound row is always its name's life's; a delete also forgets its
+  name's unbound rows (`FORGETS_LIFE`); and the router passes an unbound
+  frame session on unresolved (cell/src/lib.rs `site`), so the fragment
+  asks for it within its own life (fragment.rs `identified`).
+- **Why:** nobody is signed out, and no yes is forgotten, at the deploy
+  that began naming lives.
+- **Risk:** none known: the rules above leave an unbound row no other
+  life to act for. The window only costs the code above.
+- **Delete when:** production has run this release and its log says the
+  binding left nothing: `signin-lives` lines (one each run while a name is
+  left, `waiting` counting names whose fragment did not answer) stop while
+  people still sign in, by 2026-12-22. Then a Registry step forgets any
+  unbound row left and drops the `*_unbound` indexes and `site_lives`;
+  `its_life` takes a row's life only, the create asks the registry
+  nothing, `UNBOUND`, `BINDS`, `FORGETS_UNBOUND` and `bind_lives` go, and
+  the router passes every frame session resolved.
+
+## Vault grants from before lives were kept
+
+- **Shortcut:** a Vault grant names the life it was granted to
+  (`Secret::lives`, FIN-678). One from before names none: it binds to
+  the first life of its name that uses it (`fragment_core::vault::
+  LifeUse::Binds`, vault.rs `bind_legacy`), and a fragment's delete marks
+  each such grant to its name as the ended life's (fragment.rs
+  `forget_grants`, `vault/ended`), so the name made again binds none. The
+  registry asks every person's Vault, once, to bind them all to the life
+  holding each name (registry/vaults.rs, Registry step 21's
+  `vault_binds`; vault.rs `bind_all`).
+- **Why:** no agent or app lost a grant at the deploy that began naming
+  lives.
+- **Risk:** a grant whose life ended before deletes marked it, its name
+  made again since, binds to the new life, as `Binds` does today:
+  nothing recorded which life it was granted to.
+- **Delete when:** production's log says the sweep is done (a
+  `vault-binds` line with `done: true`), by 2026-12-22. Then a Registry
+  step drops `vault_binds`; a grant naming no life is used by none;
+  `LifeUse::Binds`, `bind_legacy`, `rules::ended`, `vault/ended`,
+  fragment.rs `forget_grants`, `bind_all` and the sweep go.
 
 ## Seats held before their history began have no entry
 
@@ -366,18 +447,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   Dynamic Worker). Then set a per-call budget again, beside `APP_CPU_MS`,
   and turn `capability-cost`'s across-calls check into its refusal.
 
-## Every call still carries its release's deploy time
-
-- **Shortcut:** an object of a release before #826 read
-  `x-fragment-release-deployed` to restart onto a newer caller's
-  release, so `routed::stamp` still sets it on every call into an object
-  (`fragment_core::release::DEPLOYED`, never renamed), though no release
-  reads it now.
-- **Risk:** none beyond a header's bytes on each internal call.
-- **Delete when:** no release from before #826 can be live (it has
-  reached production, and a rollback past it is no longer allowed); then
-  drop it from `stamp`, the constant, and MODEL.md's truth-map row.
-
 ## Hermes' explicit auxiliary vision overrides native image routing
 
 - **Shortcut:** Hermes' explicit auxiliary backend turns images into text
@@ -611,6 +680,23 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** upstream starts its worker clean:
   `hermes_tool_workers_start_clean`'s first assertion then fails, saying
   so.
+
+## Hermes' steps are timed by their names
+
+- **Shortcut:** Hermes logs nothing of how long its gateway's start and
+  a turn's steps take, which is most of a wake's wait (FIN-1203). The
+  image's `start_timing.py` (installed at preload) wraps a few of its
+  functions by name, private ones among them (`GatewayRunner`'s start
+  steps, `RelayAdapter.connect`, `AIAgent.__init__`,
+  `_build_system_prompt`), and writes one `hermes.step` line per call,
+  for each step's first three calls in a start.
+- **Risk:** an upstream rename leaves a step untimed; the start says so
+  once (`hermes.timing_missing`), and `a_cold_wake_by_its_steps` fails on
+  it. The wrappers only time: each calls the function it wraps with what
+  it was given.
+- **Delete when:** Hermes logs its own start and turn steps on stderr, or
+  FIN-1203's gateway-start and first-turn wins are settled and nothing
+  reads these lines.
 
 ## Hermes keeps its providers' variable names from its terminal
 
@@ -889,15 +975,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   the `plan` command goes, operators comp or end seats instead, and the
   e2e makes guests through seats.
 
-## A paid org pack is still credited, though none is sold
-
-- **Shortcut:** orgs pay out of band now (decision 66), but `pack_paid`
-  (cell/src/billing.rs) still grants a Checkout whose `fragment_payer`
-  names an org, so one opened on preview before #736 is not lost.
-- **Risk:** none: nothing opens such a Checkout.
-- **Delete when:** three days (Stripe's retries) have passed since #736
-  reached preview (2026-10-30): then the org arm of `pack_paid` goes.
-
 ## A fragment's git repository is not metered, and storage is sampled daily
 
 - **Shortcut:** `sample_storage` (cell/src/meter.rs) samples SQLite and
@@ -1082,14 +1159,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** the sidecar answers an intercepted name without
   asking public DNS (a draft upstream issue awaits Paul); then the fleet
   var, `computer_internet` and the lane's drop go.
-
-## The dev proxy may answer an early refusal with its own 500
-
-- **Shortcut:** the e2e accepts miniflare's 500 for an early 413
-  locally, saying so (crates/e2e/src/lanes/control.rs).
-- **Risk:** a weaker local check; none in production.
-- **Delete when:** the hosted lane checks the 413 itself, or miniflare
-  passes the early answer through.
 
 ## The hosted lane runs part of the suite, and not from CI
 
@@ -1406,12 +1475,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** the router strips the platform's cookie names from an
   app's answer, with an e2e app that tries.
 
-## Neither domain sends HSTS
-
-- **Shortcut:** no answer carries `Strict-Transport-Security`.
-- **Risk:** a first visit can be held to http; no cookie is sent there.
-- **Delete when:** both zones send HSTS, checked by the hosted lane.
-
 ## Preview cards drive Browser Rendering over a CDP client of our own
 
 - **Shortcut:** a card's shot (cell/src/card.rs `take`, `Cdp`) drives a
@@ -1438,16 +1501,21 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 
 ## The computer's view carries two fixed routes beside the list
 
-- **Shortcut:** the view's `models` keeps `cheap`, `medium`, `fallback`,
-  `vision` and `routes.{cheap,medium}` (fragment_core::models
-  `VIEW_ROUTES`, `Models::ids_by_name`): each the route of that name,
-  else the deployment's default, and the default's fallback and vision.
-  An image's bridge decodes them as required fields.
-- **Risk:** the only place code names a route; an older image runs an
-  agent on a route of any other name on the default, silently.
+- **Shortcut:** beside its list of routes (`choices`, `default`), the
+  view's `models` keeps `cheap`, `medium`, `fallback`, `vision` and
+  `routes.{cheap,medium}` (fragment_core::models `VIEW_ROUTES`,
+  `Models::ids_by_name`; fragment_proto `ModelIds`, `TierRoutes`,
+  `TierRoute`): each the route of that name, else the deployment's
+  default, and the default's fallback and vision. An image older than
+  the list (FIN-1185) decodes them as required fields, and nothing else.
+- **Risk:** the only place the cell's code names a route; an older image
+  runs an agent on a route of any other name on the default, silently, so
+  production's config offers no third route until production's pinned
+  image reads the list.
 - **Delete when:** every deployment's pinned image (production, preview,
-  each self-hosted box's) reads the view's list of routes; then the view
-  drops the two and their fields.
+  each self-hosted box's) reads `choices`, and by 2027-01-31; then the
+  view drops the five fields, `TierRoutes`, `TierRoute` and
+  `VIEW_ROUTES`'s use in `ids_by_name`.
 
 ## Model configs of the four-slot shape are read through a converter
 
@@ -1460,28 +1528,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** fragment-deploy's `preview.jsonc` and
   `production.jsonc`, deploy/example.jsonc, docs/self-host.md and the
   e2e's configs name routes; then `legacy` goes and its tests read lists.
-
-## A config naming no transcription slot is given Workers AI's Whisper
-
-- **Shortcut:** xtask gives a deployment's `models` that names no
-  `transcription` slot Workers AI's Whisper large v3 turbo at its 46.63
-  neurons a minute (crates/devstack/src/models.rs
-  `TRANSCRIPTION_UNTIL_NAMED`, in `cell`, which deploy.rs reads a config's
-  `models` with; a config naming no `models` is read as `{}`), where every
-  deployment transcribed before the slot was its config's (FIN-742). The
-  cell names no transcription model: without the slot it transcribes
-  nothing.
-- **Why:** preview's and production's configs name no slot yet, and a
-  config naming one is refused by a release from before it, so the code
-  lands first and the configs follow.
-- **Risk:** a model named in tooling, not config, until the configs
-  name it; a box's models file without the slot is given a model its node
-  cannot run; and a deployment with a private route refuses every memo on
-  it, as it is not private, until its config names a private slot.
-- **Delete when:** fragment-deploy's `preview.jsonc` and
-  `production.jsonc` name `models.transcription`, and production runs a
-  release that reads it (no rollback past it). Then `models::cell` adds
-  nothing, and a config without the slot transcribes nothing.
 
 ## An older bridge reads the state's snapshot, not its log
 
@@ -1523,15 +1569,14 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 ## A Vault row keeps the move's claim column
 
 - **Shortcut:** the move of a secret out of a Vault (`fromVault`) is gone
-  (FIN-615, PR 13), but the Vault's `secrets.claim` column it used stays:
-  a locked schema step made it, and a row a move claimed before still
-  holds its claim. Nothing reads it now; a value set again still clears
-  it (`VaultCell::put`), so a release before PR 13, rolled back to, never
-  sees a claim on a value set since.
-- **Risk:** none: a column read by nothing. A rollback to a release
-  before PR 13 reads a claim left by a move cut short, as it did then.
-- **Delete when:** no release before PR 13 can be rolled back to (one
-  production release after it): a schema step that drops the column.
+  (FIN-615, PR 13, in production since 2026-11-30), and so is a set
+  value's clearing of the claim a move left (FIN-1176): no release that
+  reads a claim can be rolled back to. The column, `secrets.claim`, stays:
+  the release before this one still clears it as it sets a value, and a
+  step that drops it is forward only.
+- **Risk:** none: a column nothing reads or writes.
+- **Delete when:** production runs a release that writes no claim (no
+  rollback wanted past it), by 2026-12-31: a Vault step drops the column.
 
 ## An app that needs its owner's key says so only in its run
 

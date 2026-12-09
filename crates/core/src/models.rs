@@ -716,10 +716,12 @@ fn private_closed(models: &Models) -> Result<(), String> {
 
 /// The names of the two routes the computer's view carried before it
 /// carried the list (`ModelIds::cheap`, `medium` and `routes`): an image
-/// older than the list decodes them and nothing else, so each is the route
-/// of that name, else the default (`Models::ids_by_name`). Debt
-/// (docs/technical-debt-ledger.md): gone once every deployment's pinned
-/// image reads the list.
+/// older than the list (`ModelIds::choices`) decodes them and nothing
+/// else, so each is the route of that name, else the default
+/// (`Models::ids_by_name`). Debt (docs/technical-debt-ledger.md): gone
+/// once every deployment's pinned image reads the list, by 2027-01-31.
+/// The old configs' tiers (`legacy`) are named by it too, a debt of their
+/// own.
 pub const VIEW_ROUTES: [&str; 2] = ["cheap", "medium"];
 
 /// A deployment's `models` as configs named them before 2026-11-17 (four
@@ -997,25 +999,33 @@ impl Models {
         self.slots[d.slot].fallback.unwrap_or(d.slot)
     }
 
-    /// Each route's model ids as a computer's guest and its owner's
+    /// The deployment's routes as a computer's guest and its owner's
     /// Settings read them in its view (`GET /api/computer`'s and `GET
-    /// /api/computers`' `models`): the two routes it carried before the
-    /// list (`VIEW_ROUTES`), each its label, whether it is private, its
-    /// fallback's and vision model's ids, the effort its turns think at,
-    /// and its Deep (its id, effort and fallback's id); the default route's
-    /// fallback and vision ids as the deployment's; and the ids of the
-    /// models that read images.
+    /// /api/computers`' `models`): every route in the config's order
+    /// (`choices`), each its name, label, whether it is private, its
+    /// model's, fallback's and vision model's ids, the effort its turns
+    /// think at, and its Deep (its id, effort and fallback's id); the
+    /// default route's name; and the ids of the models that read images.
+    /// Beside them, for an image older than the list, the two routes it
+    /// reads (`VIEW_ROUTES`, each the route of that name, else the
+    /// default) and the default route's fallback and vision ids as the
+    /// deployment's: debt (docs/technical-debt-ledger.md, "The computer's
+    /// view carries two fixed routes beside the list").
     pub fn ids_by_name(&self) -> fragment_proto::computer::ModelIds {
-        use fragment_proto::computer::{ModelIds, RouteMode, TierRoute, TierRoutes};
+        use fragment_proto::computer::{ModelIds, RouteChoice, RouteMode, TierRoute, TierRoutes};
         let id = |at: usize| self.slots[at].upstream.model().to_string();
         let reasoning = |at: usize| self.slots[at].opts.reasoning.map(str::to_string);
-        let route = |at: usize| {
-            let r = &self.routes[at];
-            let s = &self.slots[r.slot];
-            let deep = r.deep.map(|d| RouteMode { id: id(d), reasoning: reasoning(d), fallback: self.slots[d].fallback.map(id) });
-            TierRoute { label: r.label.clone(), private: s.private, fallback: id(s.fallback.unwrap_or(r.slot)), vision: id(r.vision), reasoning: reasoning(r.slot), deep }
-        };
-        let [cheap, medium] = VIEW_ROUTES.map(|name| self.route_named(name).unwrap_or(self.default));
+        let choices: Vec<RouteChoice> = self
+            .routes
+            .iter()
+            .map(|r| {
+                let s = &self.slots[r.slot];
+                let deep = r.deep.map(|d| RouteMode { id: id(d), reasoning: reasoning(d), fallback: self.slots[d].fallback.map(id) });
+                RouteChoice { name: r.name.clone(), label: r.label.clone(), private: s.private, id: id(r.slot), fallback: id(s.fallback.unwrap_or(r.slot)), vision: id(r.vision), reasoning: reasoning(r.slot), deep }
+            })
+            .collect();
+        let [cheap, medium] = VIEW_ROUTES.map(|name| &choices[self.route_named(name).unwrap_or(self.default)]);
+        let older = |c: &RouteChoice| TierRoute { label: c.label.clone(), private: c.private, fallback: c.fallback.clone(), vision: c.vision.clone(), reasoning: c.reasoning.clone(), deep: c.deep.clone() };
         let mut images: Vec<String> = Vec::new();
         for s in self.slots.iter().filter(|s| s.images) {
             if !images.iter().any(|id| id == s.upstream.model()) {
@@ -1023,12 +1033,14 @@ impl Models {
             }
         }
         ModelIds {
-            cheap: id(self.routes[cheap].slot),
-            medium: id(self.routes[medium].slot),
+            cheap: cheap.id.clone(),
+            medium: medium.id.clone(),
             fallback: id(self.view_fallback()),
             vision: id(self.routes[self.default].vision),
-            routes: Some(TierRoutes { cheap: route(cheap), medium: route(medium) }),
+            routes: Some(TierRoutes { cheap: older(cheap), medium: older(medium) }),
             images: Some(images),
+            default: Some(self.routes[self.default].name.clone()),
+            choices,
         }
     }
 
@@ -1943,6 +1955,15 @@ mod tests {
         DEFAULTS.capped(n)
     }
 
+    /// The view as an image older than its list reads it (`ids_by_name`):
+    /// without `choices` and `default`.
+    fn older(models: &Models) -> Value {
+        let mut view = serde_json::to_value(models.ids_by_name()).unwrap();
+        let o = view.as_object_mut().unwrap();
+        assert!(o.remove("choices").is_some() && o.remove("default").is_some(), "the view lists its routes");
+        view
+    }
+
     /// A config of the shape before routes were a list, read as xtask
     /// reads it (`legacy`).
     fn old_parse(text: &str, book: &PriceBook, loopback: bool) -> Result<Models, String> {
@@ -2114,11 +2135,11 @@ mod tests {
         assert!(["openrouter.ai", "zdr", "cheap", "fallback", "vision", "workers_ai"].iter().all(|w| !text.contains(w)), "ids alone: {text}");
         let route = |fallback: &str, vision: &str| json!({ "private": false, "fallback": fallback, "vision": vision });
         assert_eq!(
-            serde_json::to_value(routed.ids_by_name()).unwrap(),
+            older(&routed),
             json!({ "cheap": OPENROUTER_FLASH, "medium": OPENROUTER_FLASH, "fallback": DEEPSEEK_FLASH, "vision": DEEPSEEK_FLASH, "images": [], "routes": { "cheap": route(DEEPSEEK_FLASH, DEEPSEEK_FLASH), "medium": route(DEEPSEEK_FLASH, DEEPSEEK_FLASH) } })
         );
         assert_eq!(
-            serde_json::to_value(d.ids_by_name()).unwrap(),
+            older(d),
             json!({ "cheap": DEEPSEEK_FLASH, "medium": MEDIUM_MODEL, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH, "images": [], "routes": { "cheap": route(INKLING_SMALL, DEEPSEEK_FLASH), "medium": route(INKLING_SMALL, DEEPSEEK_FLASH) } })
         );
         // a reader of the view before its routes (a pinned image's) reads it still
@@ -3015,9 +3036,10 @@ mod tests {
     /// in its order, with its own fallback, vision and Deep; an agent on it
     /// runs its model, its calls priced as that model's row (Inkling's on
     /// Workers AI, its fallback's at its ceiling); a call saying it falls
-    /// back within it. The view's two routes stay what an older image
-    /// reads. Method: `three_routes`, and the route named by its name, by
-    /// its model's id with it said, and the aliases.
+    /// back within it. The view lists every route and names the default
+    /// (FIN-1185), and its two routes beside the list stay what an older
+    /// image reads. Method: `three_routes`, and the route named by its
+    /// name, by its model's id with it said, and the aliases.
     #[test]
     fn a_deployment_lists_its_routes() {
         let book = PriceBook::defaults();
@@ -3052,10 +3074,28 @@ mod tests {
         assert_eq!(reached, ["inkling", "inkling_or", "inkling_deep", "private_deep", "cheap"], "Inkling, its fallback, its Deep; and an older image's stall, which names the view's fallback (Private's) and falls back as it does");
         // an id two routes run is the caller's route's; a caller on another route runs the first that does
         assert_eq!(m.named(Some(INKLING_SMALL), Some(0)), Ok(Named::Route(2)));
-        // the view: the two routes an older image reads, as they were
+        // the view lists every route in the config's order, each as itself, and names the default
         let view = serde_json::to_value(m.ids_by_name()).unwrap();
+        let deep = |id: &str, fallback: &str| json!({ "id": id, "reasoning": "max", "fallback": fallback });
+        assert_eq!(
+            (view["default"].clone(), view["choices"].clone()),
+            (
+                json!("cheap"),
+                json!([
+                    { "name": "cheap", "label": "Private (recommended)", "private": true, "id": FINITE_PRIVATE_FLASH, "fallback": "deepseek-v4-1-flash", "vision": FINITE_PRIVATE_FLASH, "reasoning": "high", "deep": deep("deepseek-v4-1-flash", FINITE_PRIVATE_FLASH) },
+                    { "name": "medium", "label": "Standard", "private": false, "id": OPENROUTER_FLASH, "fallback": DEEPSEEK_FLASH, "vision": DEEPSEEK_FLASH, "reasoning": "high", "deep": deep("deepseek/deepseek-v4.1-flash", DEEPSEEK_FLASH) },
+                    { "name": "american", "label": "American", "private": false, "id": INKLING_SMALL, "fallback": "thinkingmachines/inkling-2-small", "vision": INKLING_SMALL, "reasoning": "high", "deep": deep(INKLING_SMALL, "thinkingmachines/inkling-2-small") },
+                ])
+            )
+        );
+        // beside it, the two routes an older image reads, as they were: each the list's route of that name
         assert_eq!((view["cheap"].clone(), view["medium"].clone()), (json!(FINITE_PRIVATE_FLASH), json!(OPENROUTER_FLASH)));
-        assert!(view["routes"].get("american").is_none(), "the list is the next PR's: the view is unchanged");
+        for (at, name) in [(0, "cheap"), (1, "medium")] {
+            let mut listed = view["choices"][at].clone();
+            listed.as_object_mut().unwrap().retain(|k, _| k != "name" && k != "id");
+            assert_eq!(view["routes"][name], listed, "{name}");
+        }
+        assert!(view["routes"].get("american").is_none(), "an older image reads no third route");
         // a list of routes passes `legacy` as it is
         assert_eq!(legacy(&three_routes()), Ok(three_routes()));
     }
@@ -3861,6 +3901,8 @@ mod tests {
         assert_eq!((t.upstream.model(), t.price), ("@cf/openai/whisper-large-v3-turbo", crate::transcribe::Price::Neurons { milli_a_minute: 46_630 }));
         assert!(m.slots.iter().all(|s| s.name != crate::transcribe::TRANSCRIPTION), "no chat slot");
         assert_eq!(m.cost_keys(), Models::defaults().cost_keys(), "the same rows whatever the slots");
+        // a catalog leaves room for these and the platform's own (Codex on PR 4)
+        assert_eq!(m.cost_keys().len() + crate::price::platform_keys().len(), crate::price::KEYS_RESERVED);
         let listed = legacy(&json!({ "transcription": whisper })).unwrap();
         assert_eq!(listed["transcription"], whisper, "the old shape's lifted, as embeddings'");
         let local = json!({ "transcription": { "provider": "openai", "base_url": "http://127.0.0.1:18092/v1", "model": "whisper-large-v3", "price": { "audio_minute": 0.006 } } });
@@ -3998,7 +4040,10 @@ mod golden {
             };
             steps.insert(step.unwrap_or("(none)").into(), ran);
         }
+        // the view as an image older than its list reads it: the list is
+        // added (`a_deployment_lists_its_routes`), the rest as it was
         let mut view = serde_json::to_value(models.ids_by_name()).unwrap();
+        view.as_object_mut().unwrap().retain(|k, _| k != "choices" && k != "default");
         if let Some(images) = view["images"].as_array_mut() {
             images.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         }

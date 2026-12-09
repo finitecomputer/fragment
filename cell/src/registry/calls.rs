@@ -544,6 +544,11 @@ pub(crate) enum TestHook {
     /// itself (`{ends}`, each null when it never does), which no route
     /// shows.
     CompEnds(String),
+    /// Whether the sweep asking every person's Vault to bind its grants
+    /// from before lives is still under way (`{sweeping}`, registry/
+    /// vaults.rs); a place (an npub, or any text that sorts among them)
+    /// sets it going again from there, its next run now.
+    VaultBinds(Option<String>),
 }
 
 /// `TestHook::E2eSignIn`: who, and the paid calls they are lent (the
@@ -640,6 +645,10 @@ pub(crate) enum SigninsHook {
     /// Every connect import whose outcome was unknown is let go, as its
     /// while running out (`connection_accounts::Deciding`).
     ForgetUncertainImports,
+    /// This fragment's site sessions, redemptions and yeses name no life,
+    /// as rows from before lives were kept do (docs/technical-debt-ledger.md,
+    /// "Sign-in rows from before lives were kept").
+    AsBeforeLives(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -650,6 +659,8 @@ pub(crate) struct SigninCounts {
     /// CLI codes waiting to be typed, and the people with wrong ones counted.
     pub cli_codes: u64,
     pub cli_misses: u64,
+    /// Site sessions, redemptions and yeses that name no life yet.
+    pub unbound: u64,
 }
 
 impl Call for TestHook {
@@ -779,12 +790,16 @@ pub(crate) struct ConnectionFences {
     pub subject: String,
 }
 
-/// The providers fenced whole, and each account fenced alone, at most
-/// `connection_signin::ACCOUNT_FENCES_MAX` a provider.
+/// The providers fenced whole, each account fenced alone, and owner-chosen
+/// account preferences (nicknames and per-provider defaults).
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct FencedProviders {
     pub providers: Vec<String>,
     pub accounts: Vec<FencedAccount>,
+    #[serde(default)]
+    pub nicknames: Vec<AccountNickname>,
+    #[serde(default)]
+    pub defaults: Vec<ProviderDefault>,
 }
 
 /// One account a disconnect fenced: its provider, and its identifier.
@@ -792,6 +807,52 @@ pub(crate) struct FencedProviders {
 pub(crate) struct FencedAccount {
     pub provider: String,
     pub identifier: String,
+}
+
+/// An owner-chosen nickname for one of their connected accounts.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct AccountNickname {
+    pub provider: String,
+    pub account: String,
+    pub nickname: String,
+}
+
+/// An owner-chosen default account id for a multi-account provider.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ProviderDefault {
+    pub provider: String,
+    pub account: String,
+}
+
+/// How an account's nickname changes on `SetConnectionAccountPref`.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", content = "value", rename_all = "snake_case")]
+pub(crate) enum NicknameOp {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// `POST /connection/account-pref`: set or clear an owner-chosen nickname
+/// and/or default account for one of their connected accounts at `provider`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SetConnectionAccountPref {
+    pub issuer: String,
+    pub subject: String,
+    pub provider: String,
+    pub account: String,
+    pub nickname: NicknameOp,
+    pub default: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OkAnswer {
+    pub ok: bool,
+}
+
+impl Call for SetConnectionAccountPref {
+    const PATH: &'static str = "/connection/account-pref";
+    type Answer = OkAnswer;
 }
 
 impl Call for ConnectionFences {
@@ -894,18 +955,13 @@ pub(crate) struct LiveSession {
     /// page its answers may show in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedder: Option<String>,
-    /// A fragment's session: the name's life as the registry counted it as
-    /// it answered (`site_signin::LIFE_OF`). The router passes it with a
-    /// frame's identity it resolved, and the fragment drops that identity
-    /// once it is not its own life's (`SITE_LIFE_HEADER`).
+    /// A fragment's session: the life it was signed in to (its npub,
+    /// `fragment_core::site_signin`), which the fragment holds it to
+    /// (`routed::Signed::life`); none for the platform's, or one from before
+    /// lives were kept, until the registry binds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub life: Option<u64>,
+    pub life: Option<String>,
 }
-
-/// The name's life a router-resolved identity was answered in (`LiveSession::life`):
-/// a fragment whose own life (`MetaKey::SiteLife`, 0 before the count) is
-/// another treats the request as nobody's. Only the router sets it.
-pub(crate) const SITE_LIFE_HEADER: &str = "x-fragment-site-life";
 
 impl Call for Session {
     const PATH: &'static str = "/session";
@@ -931,26 +987,19 @@ impl Call for EndSession {
 
 /// `POST /session/forget`: a fragment's name begins a life (its create,
 /// before the life is written: `ended` none) or ended one (its delete,
-/// naming the life it counted). The registry forgets every site and frame
-/// session, unspent redemption and remembered yes the name keys
-/// (`fragment_core::site_signin`): a create always, counting the name's
-/// next life in the same turn; a delete only while its life is still the
-/// name's, so a life made since keeps its own. Answers the name's life.
+/// naming the life it ended, its npub). The registry forgets the site and
+/// frame sessions, unspent redemptions and remembered yeses of the name's
+/// earlier lives (a create's), or of the life that ended (a delete's), so
+/// a life made since keeps its own (`fragment_core::site_signin`).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ForgetSite {
     pub fragment: String,
-    pub ended: Option<u64>,
-}
-
-/// The name's life as the registry counts it (`site_signin::LIFE_OF`).
-#[derive(Serialize, Deserialize)]
-pub(crate) struct SiteLife {
-    pub life: u64,
+    pub ended: Option<String>,
 }
 
 impl Call for ForgetSite {
     const PATH: &'static str = "/session/forget";
-    type Answer = SiteLife;
+    type Answer = ();
 }
 
 /// `POST /logout`: the platform session ends, and every site session made
@@ -1010,16 +1059,14 @@ pub(crate) struct Mint {
     /// person is asked to accept it rather than signed in as a stranger.
     #[serde(default)]
     pub invite_first: bool,
-    /// A member's mint (`Consent::Member`): the name's life (`Minted::life`,
-    /// or an invite's answer) read before the fragment was asked whether it
-    /// knows them. It mints only while that is still the name's life
-    /// (`site_signin::still_its_life`). A yes on the platform's page
-    /// (`Consent::Given`) names the life the page asked about, and holds
-    /// only while it is still the name's; the app's yes, which shows the
-    /// person no page of ours, names none (docs/technical-debt-ledger.md).
-    /// Any other mint names none.
+    /// The life it mints for (its npub, `fragment_core::site_signin`): a
+    /// member's (`Consent::Member`), the life the fragment answered as it
+    /// said it knows them (or an invite's claim); a yes's (`Consent::Given`),
+    /// the life it was given to, which the yes is kept for. Each is the
+    /// fragment's word, and required. A remembered yes's names none: it
+    /// mints for the life the yes was given to (`Minted::life`).
     #[serde(default)]
-    pub life: Option<u64>,
+    pub life: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1036,10 +1083,12 @@ pub(crate) struct Minted {
     /// that route passes it (registry/invites.rs `waiting_on`).
     #[serde(default)]
     pub invite: Option<serde_json::Value>,
-    /// The name's life as the mint read it, before anything else: what a
-    /// member's mint after it names (`Mint::life`). No default: an answer
-    /// without it is no answer (0 is a life, one no create counted).
-    pub life: u64,
+    /// The life its redemption is for (its npub): the one the mint named,
+    /// or a remembered yes's, which the router holds to the life the
+    /// fragment answers beside it. None with no redemption, or for a yes
+    /// from before lives were kept, until the registry binds it.
+    #[serde(default)]
+    pub life: Option<String>,
 }
 
 impl Call for Mint {

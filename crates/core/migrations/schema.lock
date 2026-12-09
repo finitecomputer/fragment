@@ -40,11 +40,15 @@ step Registry 15 connection_imports 862960381fb11120
 step Registry 16 site_signins_by_fragment d3140ee480634970
 step Registry 17 site_lives 72cfce28f7369f0d
 step Registry 18 access_asks c9c3db9d29bef9b9
+step Registry 19 connection_account_prefs 6c5ec4b30f387730
+step Registry 20 site_signin_lives eb7b1c7d2b1f1457
+step Registry 21 vault_binds 5e5547e1d44a894a
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
 step Principal 4 memberships_pinned e55965f09c24b2e1
 step Principal 5 microphone ba1fffd2665f9d35
+step Principal 6 notice_acks caa27a17b029ca39
 step Ledger 1 baseline 6d5c6ebad64a53b2
 step Ledger 2 uses b9ed112a7c91d546
 step Ledger 3 spend_slots 50a6b5e96c1ded82
@@ -64,6 +68,7 @@ step Vault 1 baseline ecff84048657043f
 step Vault 2 claims b4b34835457aa761
 step Vault 3 receipts aab376e7e37d5735
 step Vault 4 own_keys 0f4a7b23fc8ee018
+step Vault 5 spaced_values_forward_only 0c3fd1e81e7965c3
 step Migrations 1 baseline dcdbff021844dd7c
 step Migrations 2 opened_manifest 8ba2596d7c018f5c
 step Migrations 3 routine_generation ad1b55b48c743941
@@ -158,16 +163,19 @@ Registry index cli_codes_created: CREATE INDEX cli_codes_created ON cli_codes (c
 Registry index cli_codes_key: CREATE INDEX cli_codes_key ON cli_codes (key)
 Registry table cli_misses: CREATE TABLE cli_misses ( identity TEXT PRIMARY KEY, misses INTEGER NOT NULL, since INTEGER NOT NULL)
 Registry index cli_misses_since: CREATE INDEX cli_misses_since ON cli_misses (since)
+Registry table connection_account_defaults: CREATE TABLE connection_account_defaults ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider))
 Registry table connection_account_fences: CREATE TABLE connection_account_fences ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, identifier TEXT NOT NULL, fenced_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, identifier))
+Registry table connection_account_nicknames: CREATE TABLE connection_account_nicknames ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, nickname TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, account))
 Registry table connection_disconnects: CREATE TABLE connection_disconnects ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, account))
 Registry table connection_fences: CREATE TABLE connection_fences ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, fenced_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider))
 Registry table connection_imports: CREATE TABLE connection_imports ( id INTEGER PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, until INTEGER NOT NULL)
 Registry table connection_signins: CREATE TABLE connection_signins ( state TEXT PRIMARY KEY, session TEXT NOT NULL, provider TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, config TEXT NOT NULL, sealed TEXT NOT NULL, expires_at INTEGER NOT NULL, intent TEXT NOT NULL DEFAULT 'connect', account TEXT, access TEXT NOT NULL DEFAULT 'read')
 Registry index connection_signins_expires: CREATE INDEX connection_signins_expires ON connection_signins (expires_at)
 Registry index connection_signins_session: CREATE INDEX connection_signins_session ON connection_signins (session)
-Registry table consents: CREATE TABLE consents ( identity TEXT NOT NULL, fragment TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (identity, fragment))
+Registry table consents: CREATE TABLE consents ( identity TEXT NOT NULL, fragment TEXT NOT NULL, at INTEGER NOT NULL, life TEXT, PRIMARY KEY (identity, fragment))
 Registry index consents_at: CREATE INDEX consents_at ON consents (identity, at)
 Registry index consents_fragment: CREATE INDEX consents_fragment ON consents (fragment)
+Registry index consents_unbound: CREATE INDEX consents_unbound ON consents (fragment) WHERE life IS NULL
 Registry table e2e_days: CREATE TABLE e2e_days ( day INTEGER PRIMARY KEY, people INTEGER NOT NULL, paid_calls INTEGER NOT NULL)
 Registry table identities: CREATE TABLE identities ( id TEXT PRIMARY KEY, kind TEXT NOT NULL, owner TEXT, created_at INTEGER NOT NULL, held TEXT)
 Registry index identities_owner: CREATE INDEX identities_owner ON identities (owner) WHERE owner IS NOT NULL
@@ -205,15 +213,17 @@ Registry table plan_syncs: CREATE TABLE plan_syncs ( person TEXT PRIMARY KEY, si
 Registry index plan_syncs_due: CREATE INDEX plan_syncs_due ON plan_syncs (due)
 Registry table public_addresses: CREATE TABLE public_addresses ( label TEXT PRIMARY KEY, fragment TEXT NOT NULL, npub TEXT NOT NULL UNIQUE )
 Registry table quantity_syncs: CREATE TABLE quantity_syncs ( org TEXT PRIMARY KEY, since INTEGER NOT NULL, due INTEGER NOT NULL, tries INTEGER NOT NULL)
-Registry table redemptions: CREATE TABLE redemptions ( hash TEXT PRIMARY KEY, session TEXT NOT NULL, fragment TEXT NOT NULL, return_to TEXT NOT NULL, expires_at INTEGER NOT NULL, embedder TEXT)
+Registry table redemptions: CREATE TABLE redemptions ( hash TEXT PRIMARY KEY, session TEXT NOT NULL, fragment TEXT NOT NULL, return_to TEXT NOT NULL, expires_at INTEGER NOT NULL, embedder TEXT, life TEXT)
 Registry index redemptions_expires: CREATE INDEX redemptions_expires ON redemptions (expires_at)
 Registry index redemptions_fragment: CREATE INDEX redemptions_fragment ON redemptions (fragment)
 Registry index redemptions_session: CREATE INDEX redemptions_session ON redemptions (session, expires_at)
-Registry table sessions: CREATE TABLE sessions ( hash TEXT PRIMARY KEY, identity TEXT NOT NULL, fragment TEXT, parent TEXT, workos_sid TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, embedder TEXT, device_key TEXT)
+Registry index redemptions_unbound: CREATE INDEX redemptions_unbound ON redemptions (fragment) WHERE life IS NULL
+Registry table sessions: CREATE TABLE sessions ( hash TEXT PRIMARY KEY, identity TEXT NOT NULL, fragment TEXT, parent TEXT, workos_sid TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, embedder TEXT, device_key TEXT, life TEXT)
 Registry index sessions_device_key: CREATE UNIQUE INDEX sessions_device_key ON sessions (device_key) WHERE device_key IS NOT NULL
 Registry index sessions_expires: CREATE INDEX sessions_expires ON sessions (expires_at)
 Registry index sessions_fragment: CREATE INDEX sessions_fragment ON sessions (fragment) WHERE fragment IS NOT NULL
 Registry index sessions_parent_fragment: CREATE INDEX sessions_parent_fragment ON sessions (parent, fragment, created_at) WHERE parent IS NOT NULL
+Registry index sessions_unbound: CREATE INDEX sessions_unbound ON sessions (fragment) WHERE fragment IS NOT NULL AND life IS NULL
 Registry table site_lives: CREATE TABLE site_lives ( fragment TEXT PRIMARY KEY, life INTEGER NOT NULL )
 Registry table stripe_cancels: CREATE TABLE stripe_cancels ( subscription TEXT PRIMARY KEY, org TEXT NOT NULL, why TEXT NOT NULL, since INTEGER NOT NULL, due INTEGER NOT NULL, tries INTEGER NOT NULL)
 Registry index stripe_cancels_org: CREATE INDEX stripe_cancels_org ON stripe_cancels (org)
@@ -223,6 +233,7 @@ Registry index subjects_identity: CREATE INDEX subjects_identity ON subjects (id
 Registry table trial_codes: CREATE TABLE trial_codes ( id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL, days INTEGER NOT NULL, capacity INTEGER NOT NULL, expires_at INTEGER, active INTEGER NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL)
 Registry table trial_uses: CREATE TABLE trial_uses ( person TEXT PRIMARY KEY, code TEXT NOT NULL, at INTEGER NOT NULL, expires_at INTEGER NOT NULL, subscription TEXT, attempts TEXT)
 Registry index trial_uses_code: CREATE INDEX trial_uses_code ON trial_uses (code, expires_at)
+Registry table vault_binds: CREATE TABLE vault_binds ( one INTEGER PRIMARY KEY CHECK (one = 1), after TEXT NOT NULL)
 Registry table wipe_revokes: CREATE TABLE wipe_revokes ( identity TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, tries INTEGER NOT NULL, first_ms INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (identity, provider, account))
 Registry table wiped_agents: CREATE TABLE wiped_agents ( identity TEXT NOT NULL, agent TEXT NOT NULL, PRIMARY KEY (identity, agent))
 Registry table wiped_orgs: CREATE TABLE wiped_orgs ( identity TEXT NOT NULL, org TEXT NOT NULL, ended INTEGER NOT NULL, canceled INTEGER NOT NULL, lapsed INTEGER NOT NULL, PRIMARY KEY (identity, org))
@@ -235,6 +246,8 @@ Principal table export_tail: CREATE TABLE export_tail (export TEXT NOT NULL, n I
 Principal table exports: CREATE TABLE exports ( id TEXT PRIMARY KEY, person TEXT NOT NULL, state TEXT NOT NULL, started_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER, size INTEGER, error TEXT, job TEXT, upload TEXT, requests INTEGER NOT NULL DEFAULT 0, downloads INTEGER NOT NULL DEFAULT 0, gone_at INTEGER, metered INTEGER NOT NULL DEFAULT 0)
 Principal table listed: CREATE TABLE listed (fragment TEXT PRIMARY KEY, records TEXT NOT NULL)
 Principal table memberships: CREATE TABLE memberships ( fragment TEXT PRIMARY KEY, role TEXT, incarnation INTEGER NOT NULL, version INTEGER NOT NULL, sharing TEXT, face TEXT, archived INTEGER NOT NULL DEFAULT 0, searched TEXT, dock INTEGER NOT NULL DEFAULT 1, pinned INTEGER NOT NULL DEFAULT 0, microphone INTEGER NOT NULL DEFAULT 0)
+Principal table notice_acks: CREATE TABLE notice_acks ( id TEXT PRIMARY KEY, read_at INTEGER, dismissed_at INTEGER )
+Principal index notice_acks_time: CREATE INDEX notice_acks_time ON notice_acks (COALESCE(dismissed_at, read_at, 0))
 Principal table person_own: CREATE TABLE person_own (name TEXT PRIMARY KEY, value INTEGER NOT NULL)
 Principal table search_entries: CREATE TABLE search_entries ( id INTEGER PRIMARY KEY, fragment TEXT NOT NULL, n INTEGER NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL, UNIQUE (fragment, n))
 Principal index search_entries_at: CREATE INDEX search_entries_at ON search_entries (at, id)

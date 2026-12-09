@@ -63,15 +63,16 @@
 //!   root (`/data`), and `read <path>`: that file's text, or `none` (what a
 //!   save kept, and left out);
 //! - `think <text>`: one model call through the computer's model intercept
-//!   (`$FRAGMENT_MODEL`, the cheap tier, as the agent): the reply is the
-//!   model's answer; `think as <key> <text>` names its agent by its key
-//!   alone, `Authorization: Bearer <key>`, as an OpenAI SDK does; `think on
-//!   <model> <text>` names `<model>` (a model's id, or any name) instead of
-//!   the cheap tier;
+//!   (`$FRAGMENT_MODEL`, naming no model: the deployment's default route,
+//!   as the agent): the reply is the model's answer; `think as <key>
+//!   <text>` names its agent by its key alone, `Authorization: Bearer
+//!   <key>`, as an OpenAI SDK does; `think on <model> <text>` names
+//!   `<model>` (a model's id, or any name);
 //! - `models`: what the intercept lists (`GET /v1/models`, no agent named:
-//!   as Hermes' `/model` asks it) and what the computer's view names by the
-//!   route's names (`GET /api/computer`'s `models`): the reply is `models:
-//!   <ids, comma between>; given: <the view's, as JSON>`;
+//!   as Hermes' `/model` asks it) and the deployment's routes as the
+//!   computer's view lists them (`GET /api/computer`'s `models`, as this
+//!   image reads them): the reply is `models: <ids, comma between>; given:
+//!   <the view's, as JSON>`;
 //! - `transcribe <words> [as <key>] [header <agent>]`: a voice memo that
 //!   says `<words>` (a WAV the Workers AI fake reads them from) sent through
 //!   the intercept as an OpenAI SDK sends one, `POST
@@ -109,9 +110,9 @@
 //!   linked`, `door said <seq>`, `door bound`, `door poked <what>` (and
 //!   `, its share link shown` when the answer holds it), or `door
 //!   refused: <why>`;
-//! - `vault-ask <name> <host|-> <why>`: its person asked for a secret
-//!   with the fragment CLI, `fragment vault ask <name> --to <host> --why
-//!   <why>` (`-`: no host), as the agent,
+//! - `vault-ask [--replace] <name> <host|-> <why>`: its person asked for a
+//!   secret with the fragment CLI, `fragment vault ask <name> --to <host>
+//!   --why <why> [--replace]` (`-`: no host), as the agent,
 //!   the turn waiting on their card: the reply is `vault-asked <state>
 //!   <placeholder, or none>`, or `vault-ask refused: <why>`;
 //! - `ask <agent> <words>`: another agent of its computer asked `<words>`
@@ -560,7 +561,7 @@ trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
 
 /// One model call, `said` as the user's message, on `on` (a model's id or
-/// a name; the cheap tier unless named), as `agent`, named by its
+/// a name; none named, the default route), as `agent`, named by its
 /// `x-fragment-agent`, or by `key` alone (`Authorization: Bearer <key>`):
 /// the answer's text.
 async fn think(agent: &str, key: Option<&str>, on: Option<&str>, said: &str) -> Result<String, String> {
@@ -570,7 +571,11 @@ async fn think(agent: &str, key: Option<&str>, on: Option<&str>, said: &str) -> 
 
     let model = std::env::var("FRAGMENT_MODEL").map_err(|_| "no FRAGMENT_MODEL".to_string())?;
     let base = crate::net::Base::parse(&model)?;
-    let body = serde_json::json!({ "model": on.unwrap_or("cheap"), "messages": [{ "role": "user", "content": said }] }).to_string();
+    let mut body = serde_json::json!({ "messages": [{ "role": "user", "content": said }] });
+    if let Some(on) = on {
+        body["model"] = on.into();
+    }
+    let body = body.to_string();
     let named = match key {
         Some(k) => ("authorization", format!("Bearer {k}")),
         None => ("x-fragment-agent", agent.to_string()),
@@ -684,16 +689,24 @@ async fn ask_another(agent: &crate::runtime::Agent, chat: &str, turn: &str, rest
 /// CLI a minute past: this a little more.
 const VAULT_ASK_WAIT: Duration = Duration::from_secs(12 * 60);
 
-/// `vault-ask <name> <host|-> <why>`: the CLI's ask, as the agent
-/// (`vault-ask-nowait`: `--no-wait`, answered with the ask's id and link).
+/// `vault-ask [--replace] <name> <host|-> <why>`: the CLI's ask, as the
+/// agent (`vault-ask-nowait`: `--no-wait`, answered with the ask's id and
+/// link; `--replace`: a secret its person keeps, asked to be replaced).
 async fn vault_ask(agent: &crate::runtime::Agent, rest: &str, no_wait: bool) -> String {
+    let (replace, rest) = match rest.trim().strip_prefix("--replace ") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
     let mut words = rest.trim().splitn(3, char::is_whitespace);
     let (Some(name), Some(host), Some(why)) = (words.next(), words.next(), words.next()) else {
-        return "say `vault-ask <name> <host|-> <why>`".into();
+        return "say `vault-ask [--replace] <name> <host|-> <why>`".into();
     };
     let mut args = vec!["--json", "vault", "ask", name, "--why", why.trim()];
     if host != "-" {
         args.extend(["--to", host]);
+    }
+    if replace {
+        args.push("--replace");
     }
     if no_wait {
         args.push("--no-wait");

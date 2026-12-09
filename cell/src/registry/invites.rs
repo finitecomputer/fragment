@@ -81,9 +81,9 @@ impl Call for NoticesOf {
 
 /// `POST /invites/answer`: the asker's yes (`yes`) or no to `fragment`'s
 /// invite waiting on an email of theirs. Answers the role they hold there
-/// after a yes, none after a no, and the name's life as it read it before
-/// the fragment claimed it (`life`, which a member's mint after a yes
-/// names: calls.rs `Mint::life`); 404 when none waits (taken back,
+/// after a yes, and the life the fragment claimed it in (its npub, which a
+/// member's mint after it names: calls.rs `Mint::life`); none after a no;
+/// 404 when none waits (taken back,
 /// answered, run out). One call for both: the cell's Wasm carries one
 /// round trip, not two.
 #[derive(Serialize, Deserialize)]
@@ -98,7 +98,7 @@ pub(crate) struct AnswerInvite {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct InviteAnswered {
     pub role: Option<Role>,
-    pub life: u64,
+    pub life: Option<String>,
 }
 
 impl Call for AnswerInvite {
@@ -258,7 +258,7 @@ impl RegistryCell {
     pub(super) async fn tell_person(&self, person: &str) {
         // their notices changed (the one frame: `GET /api/notices` again)
         if let Err(e) = crate::principal::ask(&self.env, person, &crate::principal::calls::Changed {}).await {
-            console_error!("{}", serde_json::json!({ "invites-told": person, "failed": e.message, "code": e.code }));
+            console_error!("{}", serde_json::json!({ "invites-told": person, "code": e.code }));
         }
     }
 
@@ -376,8 +376,6 @@ impl RegistryCell {
     async fn answer_invite(&self, b: AnswerInvite) -> CellResult<InviteAnswered> {
         let who = self.invitee_by(&b.by, b.acting_for.as_deref())?;
         let email = self.invite_to(&who.id, &b.fragment)?;
-        // read before the fragment claims it: the life that claim is made in
-        let life = self.site_life(&b.fragment)?;
         let answer = InviteAnswer { email: email.clone(), identity: who.id.clone(), agents: self.agents_of(&who.id)?, yes: b.yes };
         let met = match crate::fragment::call(&self.env, &b.fragment, &answer).await {
             Ok(met) => Some(met),
@@ -390,8 +388,11 @@ impl RegistryCell {
         self.forget(&email, &b.fragment)?;
         self.tell_person(&who.id).await;
         match (b.yes, met) {
-            (false, _) => Ok(InviteAnswered { role: None, life }),
-            (true, Some(met)) => Ok(InviteAnswered { role: Some(met.ok_or_else(|| CellError::host(format!("{}'s claim named no role", b.fragment)))?), life }),
+            (false, _) => Ok(InviteAnswered { role: None, life: None }),
+            (true, Some(met)) => {
+                let claimed = met.ok_or_else(|| CellError::host(format!("{}'s claim named no role", b.fragment)))?;
+                Ok(InviteAnswered { role: Some(claimed.role), life: Some(claimed.life) })
+            }
             (true, None) => Err(CellError::new(ErrorCode::NotFound, format!("the invite to {} is gone: it was taken back, or it was deleted", b.fragment)).because(Reason::Gone)),
         }
     }
@@ -457,7 +458,7 @@ impl RegistryCell {
     /// met, or none waiting there, its invite is forgotten here, and its
     /// kept claim with it; failed, its claim is kept, due after its
     /// backoff, or, past its tries, left to its person's next sign-in.
-    fn claimed(&self, email: &str, fragment: &str, failed: i64, answer: CellResult<Option<Role>>) -> CellResult<()> {
+    fn claimed<T>(&self, email: &str, fragment: &str, failed: i64, answer: CellResult<T>) -> CellResult<()> {
         let failure = match answer {
             Ok(_) => None,
             Err(e) if e.code == ErrorCode::NotFound => None,
@@ -465,7 +466,7 @@ impl RegistryCell {
         };
         if let Some(e) = failure {
             let failed = failed.saturating_add(1);
-            console_error!("{}", serde_json::json!({ "invite-claim": fragment, "tries": failed, "failed": e.message, "code": e.code }));
+            console_error!("{}", serde_json::json!({ "invite-claim": fragment, "tries": failed, "code": e.code }));
             return match backoff::claim_retry_ms(failed) {
                 Some(wait) => self.exec(
                     "INSERT INTO invite_claims (email, fragment, due, failed) VALUES (?, ?, ?, ?)
