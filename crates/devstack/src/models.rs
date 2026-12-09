@@ -12,22 +12,13 @@ use serde_json::Value;
 /// name in the store.
 pub type SlotKeys = Vec<(String, String)>;
 
-/// The transcription slot a deployment's `models` is given when it names
-/// none (`cell`): Workers AI's Whisper large v3 turbo, at its 46.63
-/// neurons a minute (developers.cloudflare.com/workers-ai/platform/pricing,
-/// read 2026-10-07), where every deployment transcribed before its slot was
-/// its config's. Debt (docs/technical-debt-ledger.md): gone once
-/// fragment-deploy's configs name `models.transcription`.
-pub const TRANSCRIPTION_UNTIL_NAMED: &str = r#"{"provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": {"neurons_a_minute": 46.63}}"#;
-
 /// A deployment config's `models`: the cell's (`FRAGMENT_MODELS`, its
 /// routes over its slots, each slot's upstream less its key) and the store
 /// secret each slot on an OpenAI-compatible API names for its key. Such a
 /// slot names one; a Workers AI slot names none. A config naming the four
 /// slots of before 2026-11-17 is read as the routes it meant
-/// (`fragment_core::models::legacy`: debt, docs/technical-debt-ledger.md),
-/// and one naming no `transcription` slot is given
-/// `TRANSCRIPTION_UNTIL_NAMED` (debt too).
+/// (`fragment_core::models::legacy`: debt, docs/technical-debt-ledger.md).
+/// One naming no `transcription` slot transcribes nothing.
 /// Checked as the cell checks them (`fragment_core::models::Models::parse`),
 /// on no local address unless `local` (a local fleet's models file, whose
 /// egress reaches this machine). `cargo xtask dev --real-agent` reads one
@@ -37,9 +28,6 @@ pub fn cell(models: &Value, local: bool) -> Result<(Value, SlotKeys)> {
     let mut keys = vec![];
     let Some(top) = cell.as_object_mut() else { bail!("models is an object: its default, routes and slots") };
     let transcription = fragment_core::transcribe::TRANSCRIPTION;
-    if !top.contains_key(transcription) {
-        top.insert(transcription.into(), serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).expect("the slot is JSON"));
-    }
     let mut rows: Vec<(String, String, &mut Value)> = vec![];
     for (key, value) in top.iter_mut() {
         if key == fragment_core::embed::EMBEDDINGS || key == transcription {
