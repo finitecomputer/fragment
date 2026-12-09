@@ -607,7 +607,7 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "held": held["costMicros"], "done": done["costMicros"], "rows": rows }),
     );
 
-    // ---- FIN-1112: quiet 20% low-credit warning (visible with ?inbox=1, hidden from legacy, clears on top-up)
+    // ---- FIN-1112: quiet 20% low-credit warning (every client is told it, its own `quiet: true` keeping it to an inbox; clears on top-up)
     let v = ledger(api, &owner);
     let included = m(&v, "includedGrantedMicros");
     let target_spend = (m(&v, "balanceMicros") - included / 10).max(USD);
@@ -619,20 +619,13 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         let b = m(&ledger(api, &owner), "balanceMicros");
         b > 0 && b <= included / 5
     });
-    let inbox_low = api.signed(&owner, "GET", "/api/notices?field=1&inbox=1", None)?;
-    let legacy_low = api.signed(&owner, "GET", "/api/notices?field=1", None)?;
-    let low_hit = inbox_low.body["notices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|n| n["kind"] == "credit_low")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let legacy_saw_low = legacy_low.body["notices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|n| n["kind"] == "credit_low");
+    // the shell's read, and a client's that asks nothing more (iOS's): one
+    // answer, the quiet notice in both (`?inbox=1` gated it until 2026-12-08)
+    let shell_low = api.signed(&owner, "GET", "/api/notices?field=1", None)?;
+    let plain_low = api.signed(&owner, "GET", "/api/notices", None)?;
+    let low_of = |r: &crate::api::Reply| r.body["notices"].as_array().into_iter().flatten().find(|n| n["kind"] == "credit_low").cloned().unwrap_or(Value::Null);
+    let low_hit = low_of(&shell_low);
+    let plain_hit = low_of(&plain_low);
     let low_billing_ok = low_hit["actions"]
         .as_array()
         .into_iter()
@@ -642,14 +635,14 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
     // an absence check by saying nothing
     let listed = |r: &crate::api::Reply| r.status == 200 && r.body["notices"].is_array();
     command(&owner_id, "grant", json!({ "id": "g-low-clear", "micros": included / 2, "by": op_id, "why": "above 20% again" }))?;
-    let inbox_after_topup = api.signed(&owner, "GET", "/api/notices?field=1&inbox=1", None)?;
-    let cleared_after_topup = !inbox_after_topup.body["notices"]
+    let after_topup = api.signed(&owner, "GET", "/api/notices?field=1", None)?;
+    let cleared_after_topup = !after_topup.body["notices"]
         .as_array()
         .into_iter()
         .flatten()
         .any(|n| n["kind"] == "credit_low");
     s.ok(
-        "crossing at or below 20% of monthly credit surfaces a quiet, dismissible credit_low notice via ?inbox=1 with a #settings-billing link, stays hidden from legacy callers, and clears after top-up",
+        "crossing at or below 20% of monthly credit surfaces a quiet, dismissible credit_low notice with a #settings-billing link, the same to a client that asks with no parameter, and clears after top-up",
         run_low["status"] == "succeeded"
             && low_hit["id"].as_str().is_some_and(|id| id.starts_with("credit_low:"))
             && low_hit["level"] == "warn"
@@ -657,12 +650,12 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
             && low_hit["dismissible"] == true
             && !low_hit["read"].as_bool().unwrap_or(false)
             && low_billing_ok
-            && listed(&inbox_low)
-            && listed(&legacy_low)
-            && !legacy_saw_low
-            && listed(&inbox_after_topup)
+            && listed(&shell_low)
+            && listed(&plain_low)
+            && plain_hit == low_hit
+            && listed(&after_topup)
             && cleared_after_topup,
-        json!({ "low_hit": low_hit, "legacy_saw_low": legacy_saw_low, "statuses": [inbox_low.status, legacy_low.status, inbox_after_topup.status], "after_topup": inbox_after_topup.body }),
+        json!({ "low_hit": low_hit, "plain_hit": plain_hit, "statuses": [shell_low.status, plain_low.status, after_topup.status], "after_topup": after_topup.body }),
     );
 
     // ---- zero credit: agents and AI steps stop; fragments keep taking writes
