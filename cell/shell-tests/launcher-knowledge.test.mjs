@@ -7,11 +7,28 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { knowledgeIn, knownAt, knownOf } from "../shell/launcher.js";
 
-const row = (name, kind, archived = false) => ({ name, kind, ...(archived ? { archived } : {}) });
+const row = (name, kind, archived = false, previewAt = null, chatRelease = kind === "chat") => ({
+  name,
+  kind,
+  ...(archived ? { archived } : {}),
+  ...(previewAt != null ? { previewAt } : {}),
+  ...(chatRelease ? { chatRelease: true } : {}),
+});
 
-test("the question asks their brains and Session Archive, in their list's order, never an archived one nor anything else", () => {
-  const list = [row("todo--a1b2", "app"), row("product--c3d4", "brain"), row("talk--e5f6", "chat"), row("old--g7h8", "brain", true), row("archive--j2k3", "sessions"), row("me--m4n5", "agent"), row("sales--p6q7", "brain")];
-  assert.deepEqual(knowledgeIn(list), ["product--c3d4", "archive--j2k3", "sales--p6q7"]);
+test("the question asks brains and Session Archive first, then active chat-release chats newest-first, never archived ones, connectors, nor apps/agents", () => {
+  const list = [
+    row("todo--a1b2", "app"),
+    row("product--c3d4", "brain"),
+    row("older--e5f6", "chat", false, 100, true),
+    row("telegram--t1g2", "chat", false, 999, false),
+    row("old--g7h8", "brain", true),
+    row("archive--j2k3", "sessions"),
+    row("me--m4n5", "agent"),
+    row("newer--c8d9", "chat", false, 500, true),
+    row("archived-chat--z1y2", "chat", true, 900, true),
+    row("sales--p6q7", "brain"),
+  ];
+  assert.deepEqual(knowledgeIn(list), ["product--c3d4", "archive--j2k3", "sales--p6q7", "newer--c8d9", "older--e5f6"]);
   assert.deepEqual(knowledgeIn([row("todo--a1b2", "app")]), []);
 });
 
@@ -29,6 +46,8 @@ test("a brain's page opens in the desktop at that page; an archive's conversatio
   assert.deepEqual(knownAt({ source: "sessions/hermes-20260930_101500_rb12cd.json" }, "sessions"), { chat: "/?s=hermes-20260930_101500_rb12cd" });
   // a source of the archive that is no conversation: its list
   assert.deepEqual(knownAt({ source: "index/chat.json" }, "sessions"), { chat: "/" });
+  // a live chat opens in the middle column
+  assert.deepEqual(knownAt({ source: "chat/0000" }, "chat"), { chat: "/" });
 });
 
 // Alex on #885: the answer comes (200) though a fragment of it failed; that
@@ -75,4 +94,26 @@ test("a page's matches are one row: its best (the first the merge ranked) with h
     ["product--c3d4", "wiki/c.md", "c", 0],
   ]);
   assert.equal(knownOf({ results }, 2).hits.length, 2);
+});
+
+test("live chat hits across multiple chat/* buckets fold into one row per chat, without folding brain pages under chat/", () => {
+  const results = [
+    { fragment: "launch--a1b2", source: "chat/0001", title: "Chat", snippet: "Friday — translation arrives Thursday." },
+    { fragment: "launch--a1b2", source: "chat/0000", title: "Chat", snippet: "Can we ship Thursday?" },
+    { fragment: "other--c3d4", source: "chat/0000", title: "Chat", snippet: "Other chat hit" },
+    { fragment: "notes--e5f6", source: "chat/wiki/alpha.md", title: "Alpha", snippet: "Brain page 1" },
+    { fragment: "notes--e5f6", source: "chat/wiki/beta.md", title: "Beta", snippet: "Brain page 2" },
+  ];
+  const kinds = new Map([
+    ["launch--a1b2", "chat"],
+    ["other--c3d4", "chat"],
+    ["notes--e5f6", "brain"],
+  ]);
+  const k = knownOf({ results, fragments: [] }, 5, kinds);
+  assert.deepEqual(k.hits.map((h) => [h.fragment, h.source, h.more]), [
+    ["launch--a1b2", "chat/0001", 1],
+    ["other--c3d4", "chat/0000", 0],
+    ["notes--e5f6", "chat/wiki/alpha.md", 0],
+    ["notes--e5f6", "chat/wiki/beta.md", 0],
+  ]);
 });

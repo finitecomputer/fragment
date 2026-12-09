@@ -203,6 +203,7 @@ class Call {
     this.principal = meta.principal;
     this.agent = meta.agent ?? null;
     this.role = meta.role;
+    this.via = meta.via ?? "call";
     this.#channels = new Set(meta.channels || []);
     this.#effects = mutation ? [] : null;
   }
@@ -512,6 +513,15 @@ export class App extends AuthorApp {
       delete: (source) => answered(cap.delete(source)),
       query: (question) => answered(cap.query(question)),
       status: () => answered(cap.status()),
+    };
+  }
+
+  // Forward-only reads of this fragment's own declared channels through the
+  // CHANNELS capability (authoritative records with platform-stamped `author`).
+  get channels() {
+    const cap = this.env.CHANNELS;
+    return {
+      read: (channel, opts = {}) => cap.read(String(channel), opts),
     };
   }
 

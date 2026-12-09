@@ -351,7 +351,7 @@ impl FragmentCell {
         match inv.decl.kind {
             OpKind::Query => {
                 // a query publishes nothing, so it is told no channels
-                let meta = json!({ "principal": told, "agent": agent, "role": inv.role });
+                let meta = json!({ "principal": told, "agent": agent, "role": inv.role, "via": inv.via.as_str() });
                 match facet.query(inv.op, &input_text, &meta).await? {
                     Answer::Ran(q) => bounded(Answered { result: q.result, replayed: false }),
                     Answer::Refused(why) => Err(refused(why, inv.op)),
@@ -362,6 +362,7 @@ impl FragmentCell {
                     "principal": told,
                     "agent": agent,
                     "role": inv.role,
+                    "via": inv.via.as_str(),
                     "channels": self.declared_channel_names()?,
                 });
                 self.mutate(&facet, &inv, &input_sha, &input_text, meta).await

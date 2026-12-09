@@ -17,8 +17,13 @@ code:
                                   "turn.prompt.closed", "turn.asked", "turn.end"],
                         "fields": ["asks", "outcome"] } }
 },
-"operations": { "notify_reply": { "kind": "job" } },
-"triggers": [{ "channel": "chat", "from": "agent", "run": "notify_reply" }]
+"operations": { "notify_reply": { "kind": "job" }, "index_chat": { "kind": "job" }, "sync_index": { "kind": "query", "role": "editor", … } },
+"triggers": [
+  { "channel": "chat", "from": "agent", "run": "notify_reply" },
+  { "channel": "chat", "run": "index_chat", "coalesce": true },
+  { "installed": true, "run": "index_chat" },
+  { "woke": true, "run": "index_chat" }
+]
 ```
 
 - `chat` holds what is said: people's messages, agents' replies, Stop,

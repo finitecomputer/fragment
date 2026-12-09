@@ -32,19 +32,27 @@ pub fn across(q: String, fragments: Vec<String>, limit: Option<usize>, mode: Opt
 }
 
 /// What `--all` asks: the caller's brains and Session Archive (not one
-/// they archived), at most `IN_MAX` of them by name, and how many more
-/// there were.
+/// they archived) sorted by name, followed by their most recently active
+/// chats (FIN-1116), at most `IN_MAX` of them, and how many more there were.
 pub fn all(list: &FragmentList) -> (Vec<String>, usize) {
-    let mut names: Vec<String> = list
+    let mut primary: Vec<String> = list
         .fragments
         .iter()
         .filter(|f| matches!(f.kind, FragmentKind::Brain | FragmentKind::Sessions) && !f.archived)
         .map(|f| f.name.clone())
         .collect();
-    names.sort();
-    let left = names.len().saturating_sub(IN_MAX);
-    names.truncate(IN_MAX);
-    (names, left)
+    primary.sort();
+    let mut chats: Vec<(i64, String)> = list
+        .fragments
+        .iter()
+        .filter(|f| f.kind == FragmentKind::Chat && f.chat_release && !f.archived)
+        .map(|f| (f.preview_at.unwrap_or(0), f.name.clone()))
+        .collect();
+    chats.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    primary.extend(chats.into_iter().map(|(_, name)| name));
+    let left = primary.len().saturating_sub(IN_MAX);
+    primary.truncate(IN_MAX);
+    (primary, left)
 }
 
 /// `asked`, each fragment named in full (a bare label resolved), asked.
@@ -155,26 +163,42 @@ mod tests {
     }
 
     #[test]
-    fn all_is_your_brains_and_archive_by_name() {
-        let row = |name: &str, kind: FragmentKind, archived: bool| {
+    fn all_is_your_brains_and_archive_by_name_then_active_chats() {
+        let row = |name: &str, kind: FragmentKind, archived: bool, preview_at: Option<i64>, chat_release: bool| {
             let mut f: ListedFragment = serde_json::from_value(json!({ "name": name, "role": "owner" })).unwrap();
             f.kind = kind;
             f.role = Role::Owner;
             f.archived = archived;
+            f.preview_at = preview_at;
+            f.chat_release = chat_release;
             f
         };
         let list = FragmentList {
             fragments: vec![
-                row("zeta--k3x9", FragmentKind::Brain, false),
-                row("chat--k3x9", FragmentKind::Chat, false),
-                row("archive--k3x9", FragmentKind::Sessions, false),
-                row("old--k3x9", FragmentKind::Brain, true),
-                row("todo--k3x9", FragmentKind::App, false),
+                row("zeta--k3x9", FragmentKind::Brain, false, None, false),
+                row("older-chat--k3x9", FragmentKind::Chat, false, Some(100), true),
+                row("connector-chat--k3x9", FragmentKind::Chat, false, Some(999), false),
+                row("newer-chat--k3x9", FragmentKind::Chat, false, Some(500), true),
+                row("archived-chat--k3x9", FragmentKind::Chat, true, Some(900), true),
+                row("archive--k3x9", FragmentKind::Sessions, false, None, false),
+                row("old--k3x9", FragmentKind::Brain, true, None, false),
+                row("todo--k3x9", FragmentKind::App, false, None, false),
             ],
             limits: None,
         };
-        assert_eq!(all(&list), (vec!["archive--k3x9".to_string(), "zeta--k3x9".to_string()], 0));
-        let many = FragmentList { fragments: (0..IN_MAX + 3).map(|i| row(&format!("b{i:02}--k3x9"), FragmentKind::Brain, false)).collect(), limits: None };
+        assert_eq!(
+            all(&list),
+            (
+                vec![
+                    "archive--k3x9".to_string(),
+                    "zeta--k3x9".to_string(),
+                    "newer-chat--k3x9".to_string(),
+                    "older-chat--k3x9".to_string(),
+                ],
+                0
+            )
+        );
+        let many = FragmentList { fragments: (0..IN_MAX + 3).map(|i| row(&format!("b{i:02}--k3x9"), FragmentKind::Brain, false, None, false)).collect(), limits: None };
         let (names, left) = all(&many);
         assert_eq!((names.len(), left, names[0].as_str()), (IN_MAX, 3, "b00--k3x9"));
     }

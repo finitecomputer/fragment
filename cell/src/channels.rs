@@ -1149,6 +1149,17 @@ impl FragmentCell {
         Ok(ChannelPage { channel: channel.to_string(), records, next, more })
     }
 
+    /// The app facet's `CHANNELS` capability (`/call/channels/read`): reads a
+    /// forward page of one of this fragment's own declared channels, with
+    /// platform-stamped `author`.
+    pub(crate) fn app_channel_read(&self, req: &crate::fragment::calls::ChannelsRead) -> CellResult<ChannelPage> {
+        if self.declared_channel(&req.channel)?.is_none() {
+            return Err(CellError::new(ErrorCode::NotFound, format!("no channel named {:?}", req.channel)));
+        }
+        let limit = req.limit.unwrap_or(limits::CHANNEL_PAGE).clamp(1, limits::CHANNEL_PAGE);
+        self.channel_page(&req.channel, req.after.max(0), None, limit)
+    }
+
     /// Up to `n` records of `channel` past `cursor`: after it, ascending,
     /// or before it, descending (`back`).
     fn read_batch(&self, channel: &str, cursor: i64, back: bool, n: usize) -> CellResult<Vec<ChannelRecord>> {

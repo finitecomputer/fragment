@@ -1437,9 +1437,11 @@ does not ship is never answered from its repo (Serving).
 - `triggers` (at most `TRIGGERS_MAX`) start runs of a mutation or a job an
   editor may call: `{"cron": "0 9 * * *", "run": op}` (five fields, UTC,
   1 = Sunday); `{"channel": "inbox" | <app channel>, "run": op, "from"?:
-  "person" | "agent", "kinds"?: [...]}` (each new record, of that kind's
+  "person" | "agent", "kinds"?: [...], "coalesce"?: true}` (each new record, of that kind's
   members only with `from`, and only of those kinds with `kinds`: a body's
-  `kind`, 1 to `TRIGGER_KINDS_MAX`, named as `listed`'s are, each once); `{"files": "notes/**", "run": op}` (a move of `main` changing a
+  `kind`, 1 to `TRIGGER_KINDS_MAX`, named as `listed`'s are, each once; with
+  `coalesce: true`, skips starting duplicate runs while a run is already queued
+  or a channel-triggered run is inside its coalesce window); `{"files": "notes/**", "run": op}` (a move of `main` changing a
   matching path: `*`, `**`, `?`, a trailing `/`); `{"installed": true,
   "run": op}` (once per install of new code: a deploy moving `live`, or a
   blessed template's changed release, at the fragment's next request; its
@@ -1519,7 +1521,9 @@ does not ship is never answered from its repo (Serving).
 `app.mjs` exports `class App extends DurableObject` with a method per
 operation, called `(input, call)`: `call.principal` (an identity, `anon:…`,
 or the fragment's own npub for its triggered runs; for an agent's call
-`for` someone, them), `call.agent` (that agent, else null), `call.role`.
+`for` someone, them), `call.agent` (that agent, else null), `call.role`,
+`call.via` (`"call"` for a direct call, `"job"` for a `job.call`, `"channel"`
+for a webhook's `answer` query).
 
 **Who did it.** An app stores `call.principal` beside what it did and
 shows that person when its page draws: by email through `__people`
@@ -1566,7 +1570,9 @@ at its pin; writes land on `main` as commits the cell makes.
   (`[{path, size, blob?}]`), `stat(path)` (`{path, size, sha, commit}`)
   from anything async. A file over `FILE_READ_MAX_BYTES` (a blob) is 413;
   the site serves it. An absent file is `null`. (`this.searchIndex`, the
-  fragment's own search index, beside it: A fragment's search.)
+  fragment's own search index, and `this.channels.read(channel, {after, limit})`,
+  forward-only cursor reads of its own declared channels with platform-stamped
+  `author`, sit beside it: A fragment's search.)
 - In a mutation, `call.files.write(path, content)` and `remove(path)`
   (a string, `Uint8Array` or `ArrayBuffer`; at most `FILE_WRITES_MAX` files
   and `FILE_WRITE_MAX_BYTES`, each an effect; a path of at most

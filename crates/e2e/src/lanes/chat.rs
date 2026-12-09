@@ -696,8 +696,14 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let triggers = api.signed(&owner, "GET", &format!("/api/f/{chat_name}/triggers"), None)?;
     s.ok(
-        "its trigger starts the job for its agents' records alone",
-        triggers.body["triggers"] == json!([{ "channel": "chat", "from": "agent", "run": "notify_reply", "paused": false }]),
+        "its triggers start notify_reply for agents and coalesced/backfill index_chat for live search",
+        triggers.body["triggers"]
+            == json!([
+                { "channel": "chat", "from": "agent", "run": "notify_reply", "paused": false },
+                { "channel": "chat", "run": "index_chat", "coalesce": true, "paused": false },
+                { "installed": true, "run": "index_chat", "paused": false },
+                { "woke": true, "run": "index_chat", "paused": false }
+            ]),
         &triggers,
     );
     s.commit(&made, &[("app.mjs", Some(b"export class App { notify_reply() { return { pushed: 99 }; } }\n"))]);

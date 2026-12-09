@@ -8821,12 +8821,18 @@ fn knowledge_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Per
     b.eval(page, ASKS)?;
     // none of theirs: nothing asked, no Knowledge
     let listed = shell(api, me.session, "GET", "/api/fragments", None, &[])?;
-    let theirs: Vec<String> = listed.body["fragments"].as_array().into_iter().flatten().filter(|f| (f["kind"] == "brain" || f["kind"] == "sessions") && f["archived"] != true).filter_map(|f| f["name"].as_str().map(str::to_string)).collect();
+    let theirs: Vec<String> = listed.body["fragments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| matches!(f["kind"].as_str(), Some("brain" | "sessions" | "chat")) && f["archived"] != true)
+        .filter_map(|f| f["name"].as_str().map(str::to_string))
+        .collect();
     if theirs.is_empty() {
         launch(b, "ferry timetable")?;
         std::thread::sleep(std::time::Duration::from_millis(1200));
         let none = b.eval(page, "window.__knowledge.length === 0 && !document.querySelector('.search-known')")?;
-        s.ok("with no brain or Session Archive of theirs, typing asks no knowledge question and shows no Knowledge", none == true, b.eval(page, "window.__knowledge")?);
+        s.ok("with no brain, Session Archive, or active chat of theirs, typing asks no knowledge question and shows no Knowledge", none == true, b.eval(page, "window.__knowledge")?);
     }
     // a brain, its page in its own index (as its sync writes one), and an archived one
     let brain = |label: &str, title: &str| -> Result<String> {
@@ -8861,6 +8867,45 @@ fn knowledge_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Per
         open && shown && seen["heading"] == "Knowledge" && seen["label"] == "Ferry timetable › Winter" && seen["snippet"].as_str().is_some_and(|t| t.contains("ferry")) && seen["from"] == "Field notes" && ins.contains(&notes.as_str()) && !ins.contains(&old.as_str()) && asked["q"] == "ferry timetable",
         json!({ "seen": seen, "asked": asked }),
     );
+    // a live chat indexes its own Q+A exchanges and shows right beside the brain under Knowledge (FIN-1116)
+    let made_chat = shell(api, me.session, "POST", "/api/fragments", Some(&json!({ "label": format!("{}-launch", me.first), "template": "chat", "title": "Launch plan" })), &[])?;
+    anyhow::ensure!(made_chat.status == 200, "the live chat was not made: {}", made_chat.text);
+    let live_chat = made_chat.body["name"].as_str().unwrap_or_default().to_string();
+    let chat_installed = s.eventually(wait, || {
+        shell(api, me.session, "GET", &format!("/api/f/{live_chat}/status"), None, &[]).is_ok_and(|r| r.body["code"]["operations"]["index_chat"]["kind"] == "job")
+    });
+    anyhow::ensure!(chat_installed, "live chat {live_chat} did not install index_chat");
+    let posted_chat = shell(
+        api,
+        me.session,
+        "POST",
+        &format!("/api/f/{live_chat}/channels/chat"),
+        Some(&json!({ "id": "k1", "body": { "text": "The ferry timetable shifts to Friday — translation arrives Thursday night." } })),
+        &[],
+    )?;
+    anyhow::ensure!(posted_chat.status == 200, "posting to live chat {live_chat}: {}", posted_chat.text);
+    let chat_indexed = s.eventually(wait, || {
+        shell(api, me.session, "POST", "/api/search", Some(&json!({ "q": "ferry timetable translation", "in": [&live_chat] })), &[])
+            .is_ok_and(|r| r.status == 200 && r.body["results"].as_array().is_some_and(|h| !h.is_empty()))
+    });
+    let chat_in_list = b.until(page, &format!("!!document.querySelector({})", js(&format!("#chats [data-key=\"chat:{live_chat}\"]"))), wait);
+    launch(b, "ferry timetable")?;
+    let chat_row = format!(".search-known [data-fragment={}][data-source=\"chat/0000\"]", js(&live_chat));
+    let both_shown = b.until(page, &format!("!!document.querySelector({}) && !!document.querySelector({})", js(&row), js(&chat_row)), wait);
+    let chat_seen = b.eval(page, &format!("(() => {{ const r = document.querySelector({}); return r && {{ label: r.querySelector('.label')?.textContent, snippet: r.querySelector('.agent-preview')?.textContent }}; }})()", js(&chat_row)))?;
+    // clicking the live-chat Knowledge row opens that live chat in the middle column
+    b.eval(page, &format!("(document.querySelector({}).click(), true)", js(&chat_row)))?;
+    let chat_opened = b.until(page, &format!("!document.getElementById('search-dialog').open && [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {}", js(&live_chat)), wait);
+    s.ok(
+        "a live chat's Q+A exchange shows right beside a brain under Knowledge in ⌘K and opens the live chat when clicked",
+        chat_indexed && chat_in_list && both_shown && chat_seen["label"] == "Launch plan" && chat_seen["snippet"].as_str().is_some_and(|t| t.contains("translation")) && chat_opened,
+        json!({ "indexed": chat_indexed, "listed": chat_in_list, "both": both_shown, "chat_seen": chat_seen, "opened": chat_opened }),
+    );
+    let _ = shell(api, me.session, "DELETE", &format!("/api/f/{live_chat}"), None, &[]);
+    let _ = b.until(page, &format!("!document.querySelector({})", js(&format!("#chats [data-key=\"chat:{live_chat}\"]"))), wait);
+    // reopen ⌘K on "ferry timetable" so the brain-click check below runs cleanly
+    launch(b, "ferry timetable")?;
+    let _ = b.until(page, &format!("!!document.querySelector({})", js(&row)), wait);
     // pressed: the brain, in the desktop, at that page
     b.eval(page, &format!("(document.querySelector({}).click(), true)", js(&row)))?;
     let pane = format!("#stack .pane[data-key={}] iframe", js(&format!("app:{notes}")));
@@ -8888,17 +8933,16 @@ fn knowledge_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Per
     // every fragment of it failed: no hits, each named, never nothing found
     b.eval(page, &doctor_once("(a) => { a.results = []; a.fragments = a.fragments.map((f) => ({ ...f, state: 'failed', message: 'the index did not answer' })); }"))?;
     launch(b, "ferry timetable")?;
-    let all_failed = b.until(page, "document.querySelector('.search-known-failed')?.textContent === 'Not searched: Field notes' && !document.querySelector('.search-known .search-result')", wait);
+    let all_failed = b.until(page, "(() => { const t = document.querySelector('.search-known-failed')?.textContent ?? ''; return t.startsWith('Not searched:') && t.includes('Field notes') && !document.querySelector('.search-known .search-result'); })()", wait);
     let not_none = b.eval(page, "document.getElementById('search-status').textContent !== 'Nothing found.'")?;
     s.ok("an answer whose every fragment failed names them as not searched, no hits, and never says nothing was found", all_failed && not_none == true, b.eval(page, "document.getElementById('search-results').innerText")?);
-    // every fragment searched, none holding the words (the meaning leg finds
-    // the nearest whatever is asked, so the answer is made so): no Knowledge
+    // every fragment searched (or an empty live chat with no index yet), none holding the words: no Knowledge
     let answered = b.eval(page, "window.__answers.length")?.as_u64().unwrap_or(0);
     b.eval(page, &doctor_once("(a) => { a.results = []; }"))?;
     launch(b, "ferry timetable")?;
     let came = b.until(page, &format!("window.__answers.length > {answered}"), wait);
     std::thread::sleep(std::time::Duration::from_millis(300));
-    let quiet = b.eval(page, "(() => { const a = window.__answers.at(-1); return a?.fragments.every((f) => f.state === 'searched') && !document.querySelector('.search-known'); })()")?;
+    let quiet = b.eval(page, "(() => { const a = window.__answers.at(-1); return a?.fragments.every((f) => f.state === 'searched' || f.state === 'no_index') && !document.querySelector('.search-known'); })()")?;
     s.ok("an answer every fragment searched with no hits shows no Knowledge", came && quiet == true, b.eval(page, "window.__answers.at(-1)?.fragments ?? null")?);
     b.eval(page, "(document.getElementById('search-dialog').close(), true)")?;
     // the brains go, so the desktop is as the steps after it expect: empty

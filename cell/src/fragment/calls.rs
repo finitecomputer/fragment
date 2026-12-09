@@ -594,7 +594,33 @@ impl Call for SearchStatus {
     type Answer = worker::Response;
 }
 
+/// The app facet's `Channels` capability (entry.mjs `Channels`): reads a
+/// forward page of one of this fragment's own declared channels, author-stamped
+/// by the platform, so jobs like live-chat indexing drain via a durable cursor
+/// instead of duplicating records into app SQLite.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ChannelsRead {
+    pub channel: String,
+    #[serde(default)]
+    pub after: i64,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+impl Call for ChannelsRead {
+    const PATH: &'static str = "/call/channels/read";
+    type Answer = fragment_proto::ChannelPage;
+}
+
 /// The capabilities' calls: each is one of the app facet's subrequests
 /// (ops.rs `facet_calls_lever`).
-pub(crate) const CAPABILITIES: [&str; 7] =
-    [FilesRead::PATH, FilesList::PATH, FilesStat::PATH, search::Upsert::PATH, search::Delete::PATH, search::Query::PATH, SearchStatus::PATH];
+pub(crate) const CAPABILITIES: [&str; 8] = [
+    FilesRead::PATH,
+    FilesList::PATH,
+    FilesStat::PATH,
+    search::Upsert::PATH,
+    search::Delete::PATH,
+    search::Query::PATH,
+    SearchStatus::PATH,
+    ChannelsRead::PATH,
+];

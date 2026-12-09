@@ -12,10 +12,29 @@
     }
   },
   "operations": {
-    "notify_reply": { "kind": "job" }
+    "notify_reply": { "kind": "job" },
+    "index_chat": { "kind": "job" },
+    "sync_index": {
+      "kind": "query",
+      "role": "editor",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "full": { "type": "boolean" },
+          "speakers": {
+            "type": "object",
+            "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 128 }
+          }
+        }
+      }
+    }
   },
   "triggers": [
-    { "channel": "chat", "from": "agent", "run": "notify_reply" }
+    { "channel": "chat", "from": "agent", "run": "notify_reply" },
+    { "channel": "chat", "run": "index_chat", "coalesce": true },
+    { "installed": true, "run": "index_chat" },
+    { "woke": true, "run": "index_chat" }
   ],
   "meta": { "title": "Chat", "description": "A chat with your agents: replies stream in, their steps and approvals show as cards, files and voice memos go both ways, and a reply reaches you while you're away." }
 }

@@ -1395,11 +1395,30 @@ impl FragmentCell {
         let ops = self.channel_triggers(record)?;
         let own = self.own_key()?;
         let input = app_input(record);
+        let now = js::now_ms();
+        // Coalesced channel triggers stay under TRIGGERED_RUNS_PER_HOUR (120/hr)
+        // during sustained bursts while the running job drains via a cursor:
+        // 35 s window caps sustained bursts at <= ~102 runs/hr.
+        const COALESCE_WINDOW_MS: i64 = 35_000;
         let mut started = vec![];
-        for (i, op) in ops.iter().enumerate() {
+        for (i, (op, coalesce)) in ops.iter().enumerate() {
             if i + 1 == ops.len() {
                 // after the record, its deliveries, and the runs before this one are written
                 self.test_countdown(MetaKey::TestFailTriggers, "the trigger step failed before its last run started")?;
+            }
+            if *coalesce {
+                // Only suppress when an automated triggered run (`channel`, `installed`,
+                // `woke`) is already queued OR a channel-triggered run (which holds the
+                // 35 s cursor dwell) is actively running. Manual `call` runs (which may
+                // exit early without scanning) and non-dwelling running `installed`/`woke`
+                // runs never suppress a fresh channel post.
+                let active = self.count_of(
+                    "SELECT COUNT(*) AS n FROM runs WHERE op = ? AND ((status = 'queued' AND via IN ('channel', 'installed', 'woke')) OR (status = 'running' AND via = 'channel' AND created_at > ?))",
+                    vec![op.as_str().into(), SqlStorageValue::Integer(now - COALESCE_WINDOW_MS)],
+                )?;
+                if active > 0 {
+                    continue;
+                }
             }
             let call_id = format!("record:{}:{}:{op}", record.channel, record.seq);
             let sha = crate::ops::input_sha(op, &fragment_proto::canonical_json(&input));
