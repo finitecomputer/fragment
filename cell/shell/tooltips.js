@@ -22,6 +22,8 @@ function hide() {
 function show(button) {
   if (active === button) return;
   hide();
+  // a button with a menu of its own on hover (comments.js) shows that instead
+  if (button.hasAttribute("data-hover-menu")) return;
   // Suppress the browser's duplicate tooltip but retain the original label.
   if (button.title) {
     button.dataset.actionTitle = button.title;

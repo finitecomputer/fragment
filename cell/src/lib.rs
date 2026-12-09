@@ -49,6 +49,7 @@ mod config;
 mod connections;
 mod custody;
 mod channels;
+mod comments;
 mod computer;
 mod deliveries;
 mod diagnose;
