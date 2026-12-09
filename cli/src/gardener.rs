@@ -536,7 +536,7 @@ mod tests {
     const AGENT: &str = "wren--k3x9";
 
     fn schedule(id: i64, when: Option<Value>) -> Value {
-        let mut s = json!({ "id": id, "cron": "0 9 * * *", "said": "Every day at 09:00 UTC", "channel": "tasks", "record": { "kind": "routine", "text": "Water the plants" }, "created_by": "npub1bob", "created_at": 1, "paused": false });
+        let mut s = json!({ "id": id, "cron": "0 9 * * *", "said": "Every day at 09:00 UTC", "channel": "tasks", "record": { "kind": "routine", "text": "Water the plants" }, "createdBy": "npub1bob", "createdAt": 1, "paused": false });
         if let Some(w) = when {
             s["when"] = w;
         }
