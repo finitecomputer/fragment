@@ -49,6 +49,10 @@ impl ComputerCell {
     /// `fpac` reads its disk's row; `fpac-head {head}`, asleep, makes
     /// `head` its disk's newest, the head it had the one before, as a life
     /// whose last head will not open leaves it;
+    /// `clean-age {ms?}` keeps its disk's cleaner off objects younger than
+    /// `ms` alone (none: a day); `clean` makes its cleaner's pass now;
+    /// `compact {ms?}` its disk's compaction now (`compact_ask`), its head
+    /// posted `ms` after the cleaner's answer (a wake meanwhile wins);
     /// `stored {ms?, on?}` reads its count of what it keeps in the bucket as
     /// it stands; `ms` puts its last count that much earlier (a day passing)
     /// and, as `on: true`, has its alarm count and send at once (its pause
@@ -422,6 +426,49 @@ impl ComputerCell {
                 v["alarm"] = json!(self.alarm_due().await?);
                 Ok(v)
             }
+            "clean-age" => {
+                // its disk's cleaner keeps objects younger than `ms` (a test
+                // fleet's disk has nothing a day old); none: the day again
+                match b.ms {
+                    Some(ms) => self.set_meta(MetaKey::CleanAge, &ms.to_string())?,
+                    None => self.delete_meta(MetaKey::CleanAge)?,
+                }
+                Ok(json!({ "computer": id, "cleanAgeMs": b.ms }))
+            }
+            "clean" => {
+                // its disk's cleaner's pass now, as its alarm asks it: none
+                // when one may not run (awake, its head not clean, no
+                // cleaner), and never during its storage's turn
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count or a cleaner's pass is under way: ask again"));
+                }
+                let Some(ask) = self.clean_ask(&id)? else { return Ok(json!({ "computer": id, "cleaned": null })) };
+                self.counting.set(true);
+                let _ends = Ends(self.counting.clone());
+                let done = crate::cleaner::ask(&self.env, &ask).await?;
+                Ok(json!({ "computer": id, "cleaned": done, "delete": ask.delete }))
+            }
+            "compact" => {
+                // its disk's compaction now, as its alarm asks it after a
+                // cleaner's pass: none when one may not run; `ms`, its head
+                // posted that long after its answer, on its clock (a wake
+                // meanwhile wins)
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count or a cleaner's pass is under way: ask again"));
+                }
+                let Some(ask) = self.compact_ask(&id)? else { return Ok(json!({ "computer": id, "compacted": null })) };
+                self.counting.set(true);
+                let _ends = Ends(self.counting.clone());
+                let done = crate::cleaner::ask_compact(&self.env, &ask).await?;
+                if let Some(ms) = b.ms.filter(|ms| *ms > 0) {
+                    self.wait_clock(i64::from(ms)).await;
+                }
+                let head = match &done.head {
+                    Some(line) => self.disk_head(ask.epoch, line)?,
+                    None => Value::Null,
+                };
+                Ok(json!({ "computer": id, "epoch": ask.epoch, "compacted": done, "head": head }))
+            }
             "stored" => {
                 let stored = match (b.on, b.ms) {
                     // counted here, its row kept owed as after a send that failed (its alarm pauses)
@@ -446,7 +493,9 @@ impl ComputerCell {
                     (None, None) => self.stored()?,
                 };
                 let owed = stored.owed_batch(&id).map(|b| b.rows);
-                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed }))
+                // and its disk's writes, as charged up to and owed
+                let written = written_of(&self.sql())?.map(|w| json!({ "settled": w.settled, "open": w.open.iter().map(|(e, o)| json!([e, o.bytes, o.objects, o.newer_at])).collect::<Vec<_>>(), "n": w.n, "owed": w.owed_batch(&id).map(|b| b.rows) }));
+                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed, "written": written }))
             }
             // its last count's disk bytes, as a test fleet sets them (no
             // test writes a disk tens of GB big): what its owner's view

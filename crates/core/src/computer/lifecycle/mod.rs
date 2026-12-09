@@ -105,7 +105,8 @@ impl From<Retry> for (i64, bool) {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lifecycle {
     pub phase: Phase,
-    /// The last start's generation.
+    /// The last start's generation, or a life the platform took since
+    /// (`mint`).
     generation: u64,
     keepalives: u32,
     /// Port tabs open. A tab holds it only by its use (`Event::TabUsed`),
@@ -242,6 +243,12 @@ pub struct Lifecycle {
     /// and asks again, and is heard (Codex on #1552).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_asked_ms: Option<i64>,
+    /// The start that slept, while the platform has taken lives past it
+    /// (`mint`): a page that read it before asks a restart of it, still its
+    /// owner's to make (`restarts`). None once a start takes a newer one,
+    /// and in a lifecycle stored before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minted_past: Option<u64>,
 }
 
 impl Default for Lifecycle {
@@ -330,6 +337,7 @@ impl Lifecycle {
             disk: false,
             export_due_ms: None,
             saved_asked_ms: None,
+            minted_past: None,
         }
     }
 
@@ -352,6 +360,19 @@ impl Lifecycle {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// A life of the platform's own while it sleeps (its disk's compaction,
+    /// `computer::compact`): the next start's number, taken, so every later
+    /// start's is higher and the head's rules fence it out. Only asleep
+    /// with no start due; none otherwise.
+    pub fn mint(&mut self) -> Option<u64> {
+        if !matches!(self.phase, Phase::Asleep { retry: None }) {
+            return None;
+        }
+        self.minted_past.get_or_insert(self.generation);
+        self.generation += 1;
+        Some(self.generation)
     }
 
     /// The running start, when one is running (starting, awake, or going

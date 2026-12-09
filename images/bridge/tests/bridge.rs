@@ -19,23 +19,44 @@ const WAIT: u64 = 8_000;
 /// The scripted agent's pace between drafts, as `support::script`'s.
 const PACE: Duration = Duration::from_millis(15);
 
-/// New modes are optional on the wire; when present, every model id and
-/// effort must be safe before the boot writes a profile from the view.
+/// The view's routes (FIN-1185): its list, in its order, and its default,
+/// read whatever their names; a route's modes optional on the wire. Every
+/// model id, route's name and effort must be safe before the boot writes a
+/// profile from the view, and the default one of the list. A view with no
+/// list (a cell older than it) still reads, listing none.
 #[tokio::test]
-async fn model_modes_accept_old_views_and_reject_invalid_routes() {
-    use fragment_bridge::api::{Api, Reasoning};
+async fn model_routes_read_any_names_and_reject_invalid_ones() {
+    use fragment_bridge::api::{Api, Reasoning, ROUTES_MAX};
     let fake = Fake::start("127.0.0.1:0", &[]).await;
     let api = Api::new(&fake.url()).unwrap();
     let old = api.computer(false).await.unwrap().models.unwrap();
-    assert!(old.routes.as_ref().unwrap().cheap.deep.is_none());
+    assert!(old.choices[0].deep.is_none());
     fake.with(|w| {
-        let cheap = &mut w.computer["models"]["routes"]["cheap"];
+        let models = &mut w.computer["models"];
+        models["choices"].as_array_mut().unwrap().push(json!({ "name": "glm_private", "label": "GLM-5.3 (private)", "private": true, "id": "glm-5-3", "fallback": "deepseek-v4-1-flash", "vision": "glm-5-3" }));
+        let cheap = &mut models["choices"][0];
         cheap["reasoning"] = json!("high");
         cheap["deep"] = json!({ "id": "deepseek-v4-1-flash", "reasoning": "max", "fallback": "z-ai/glm-5.3-flash" });
     });
     let modes = api.computer(false).await.unwrap().models.unwrap();
-    assert_eq!(modes.routes.unwrap().cheap.deep.unwrap().reasoning, Some(Reasoning::Max));
+    assert_eq!(modes.choices[0].deep.as_ref().unwrap().reasoning, Some(Reasoning::Max));
+    let names: Vec<&str> = modes.choices.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!((names, modes.default.as_deref()), (vec!["cheap", "medium", "glm_private"], Some("cheap")), "every route, in the view's order");
     let valid = fake.with(|w| w.computer.clone());
+    for (bad, why) in [
+        (json!({ "default": "Cheap", "choices": [{ "name": "Cheap", "id": "x", "fallback": "x" }] }), "a name no route takes"),
+        (json!({ "default": "nope", "choices": [{ "name": "cheap", "id": "x", "fallback": "x" }] }), "a default not listed"),
+        (json!({ "choices": [{ "name": "cheap", "id": "x", "fallback": "x" }] }), "no default"),
+        (json!({ "default": "cheap", "choices": [{ "name": "cheap", "id": "a b", "fallback": "x" }] }), "an id no model has"),
+        (json!({ "default": "r0", "choices": (0..=ROUTES_MAX).map(|n| json!({ "name": format!("r{n}"), "id": "x", "fallback": "x" })).collect::<Vec<_>>() }), "past ROUTES_MAX"),
+    ] {
+        fake.with(|w| w.computer["models"] = bad.clone());
+        assert!(api.computer(false).await.is_err(), "refused: {why}");
+    }
+    fake.with(|w| w.computer["models"] = json!({ "cheap": "a", "medium": "b", "fallback": "c", "vision": "d" }));
+    let older = api.computer(false).await.unwrap().models.unwrap();
+    assert!(older.choices.is_empty() && older.default.is_none(), "a cell older than the list: none listed");
+    fake.with(|w| w.computer = valid.clone());
     for images in [json!(["valid/model"]), json!([])] {
         fake.with(|w| w.computer["models"]["images"] = images.clone());
         assert!(api.computer(false).await.is_ok());
@@ -47,13 +68,13 @@ async fn model_modes_accept_old_views_and_reject_invalid_routes() {
     for field in ["id", "fallback", "reasoning"] {
         fake.with(|w| {
             w.computer = valid.clone();
-            w.computer["models"]["routes"]["cheap"]["deep"][field] = json!("invalid value");
+            w.computer["models"]["choices"][0]["deep"][field] = json!("invalid value");
         });
         assert!(api.computer(false).await.is_err(), "an invalid Deep {field} is refused");
     }
     fake.with(|w| {
         w.computer = valid;
-        w.computer["models"]["routes"]["cheap"]["reasoning"] = json!("medium");
+        w.computer["models"]["choices"][0]["reasoning"] = json!("medium");
     });
     assert!(api.computer(false).await.is_err(), "an unknown Fast effort is refused");
     fake.with(|w| w.computer.as_object_mut().unwrap().remove("models"));
@@ -2586,9 +2607,41 @@ async fn held_it_claims_nothing() {
     bridge.stop().await;
 }
 
+/// Goal (FIN-1176; the finding of #1801): a hold whose removal the
+/// platform lost holds no longer than the lifetime it carries. A message is
+/// kept, unclaimed and unrun, while the hold stands (answered), and is
+/// claimed and run once its end passes, the file still there, its answer
+/// taken back. Before, the bridge held while the file existed: the message
+/// waited for good, and its agent answered nothing.
+#[tokio::test]
+async fn a_hold_past_its_end_holds_no_more() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("held-past-its-end");
+    let runs = support::Runs::default();
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::counting(support::script(), &runs));
+    following(&fake, 2).await;
+    std::fs::write(support::hold_path(&dir), "4000\n").expect("the hold, its lifetime in it");
+    let end = std::fs::metadata(support::hold_path(&dir)).and_then(|m| m.modified()).expect("its write time").duration_since(std::time::UNIX_EPOCH).expect("after the epoch").as_millis() as u64 + 4_000;
+    let one = fake.say(&chat, &person("paul"), json!({ "text": "one" }));
+    let t = turn_of("juniper", &chat, seq(&one));
+    fake.until(WAIT, "the bridge holding the computer awake for it", |w| keepalive_opens(w) == 1).await;
+    support::until(WAIT, "its answer to the hold", || support::held(&dir)).await;
+    tokio::time::sleep(Duration::from_millis(end.saturating_sub(fragment_bridge::log::now_ms()).saturating_sub(500))).await;
+    assert_eq!(runs.of(&t), 0, "held to its end: not run");
+    fake.with(|w| assert_eq!(work_posts(w, &chat), 0, "held to its end: nothing claimed"));
+    fake.until(WAIT, "its end once the hold's end passed", |w| !ends_of(w, &chat, &t).is_empty()).await;
+    assert!(fragment_bridge::log::now_ms() >= end, "not before its end");
+    assert_eq!(runs.all(), vec![t.clone()], "run once, past the hold's end");
+    assert!(support::hold_path(&dir).exists() && !support::held(&dir), "its file still there, its answer taken back");
+    bridge.stop().await;
+}
+
 /// Goal (FIN-1134): while `/run/computer/saving` remains up after
 /// `/run/computer/hold` is released (backing up `/data/work`), the bridge
-/// still claims and answers new messages immediately (P9 preserved).
+/// still claims and answers new messages immediately (P9 preserved): the
+/// marker, with its save's lifetime in it (FIN-1176), is the load watcher's
+/// alone.
 #[tokio::test]
 async fn saving_without_hold_still_claims_turns() {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
@@ -2596,7 +2649,7 @@ async fn saving_without_hold_still_claims_turns() {
     let dir = support::dir("saving-claims");
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
     following(&fake, 2).await;
-    std::fs::write(dir.join("saving"), b"").expect("saving marker");
+    std::fs::write(dir.join("saving"), format!("{}\n", 15 * 60_000)).expect("saving marker");
     let one = fake.say(&chat, &person("paul"), json!({ "text": "during work backup" }));
     let t = turn_of("juniper", &chat, seq(&one));
     fake.until(WAIT, "turn claimed and ended while saving marker exists without hold", |w| !ends_of(w, &chat, &t).is_empty()).await;
