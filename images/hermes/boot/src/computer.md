@@ -51,9 +51,10 @@ Inspect and test the result before you tell your owner it is done.
 ## Past conversations
 
 `session_search` sees only this computer's other chats since it started,
-never the one you are in. For anything older (your owner's Session
-Archive, chats imported from elsewhere) and their brains, run
-`fragment search --all "<words>"`, or `--in <fragment>` for one.
+never the one you are in. For live chats, your owner's Session Archive
+(chats imported from elsewhere) and brains, run
+`fragment search --all "<words>"`, `--chats "<words>"` (up to 8 words),
+or `--in <fragment>`.
 
 ## Later, and again
 

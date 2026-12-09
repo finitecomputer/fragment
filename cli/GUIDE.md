@@ -798,12 +798,13 @@ by their words and their meaning, several as one, by anyone who may read
 each:
 
 ```
-fragment search "what did we decide about the ferry" --in my-sessions         # one fragment
+fragment search "what did we decide about the ferry" --in my-sessions         # one fragment (or a chat)
 fragment search "launch readiness" --in executive,research,delivery         # a parent brain and its sources, as one
-fragment search "launch" --all                                               # your brains and Session Archive (32 at most, by name)
+fragment search "launch" --all                                               # your brains, Session Archive, and live chats
+fragment search "ferry" --chats                                              # live chat messages directly (1-8 keywords, newest first)
 fragment search ferry --in my-sessions --mode lexical --limit 5              # words alone; hybrid (default), semantic
 fragment search ferry --in my-sessions --field kind=chat --after 2026-10-01
-fragment search ferry --in my-sessions --json    # {results: [{fragment, rank, source, section, …, snippet}], fragments: [{name, state}], semantic}
+fragment search ferry --in my-sessions --json    # {results: [{fragment, rank, source, section, …, snippet}], fragments: [{name, state}], semantic, messages?}
 ```
 
 - Each result is a section of one of their sources (a conversation's
@@ -1316,7 +1317,7 @@ fragment whoami                          fragment call <name> <op> [--input JSON
 fragment keys [list|rotate|revoke <npub>]
 fragment ledger [grant <who> <usd> --why W [--id ID]]
 fragment quote [<name> <amount>…]        # what a job would cost, and what is left
-fragment export [--out FILE]             fragment channel <name> [<channel>] [--after N] [--follow]
+fragment export [--out FILE]             fragment channel <name> [<channel>] [--after N | --before N] [--limit N] [--follow]
 fragment session import <path> [--kind K] [--layout L]   # an agent's past conversations, into your Session Archive
 fragment home survey <source> [--layout L]   # what an import of an agent's home would bring
 fragment home extract <source> <path>... --to <dir> [--layout L]
@@ -1366,7 +1367,7 @@ fragment archive|unarchive <name>        # your own lists only
 fragment guide|skill
 fragment ask <agent> <text> [--chat C] [--wait [S] | --return-to CHAT] [--id ID]
 fragment mcp <name> [--write]            # its described operations as an MCP server's tools, over stdio
-fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
+fragment search "<query>" --in <name>[,<name>…] | --all | --chats  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C]   # an agent's routine, on its tasks; no --chat: its owner's home

@@ -959,7 +959,7 @@ mod tests {
         agent.post_json_by_id("/api/f/garden.paul/ops/add", &serde_json::json!({ "id": "x", "input": {} })).unwrap();
         agent.get("/api/f/garden.paul/channels/chat?after=3").unwrap();
         agent.get("/api/ledger").unwrap();
-        // a search across fragments names `for`; the launcher's search never
+        // search routes (`POST /api/search` and `GET /api/search`) name `for`
         agent.post_json("/api/search", &serde_json::json!({ "q": "x", "in": ["garden--k3x9"] })).unwrap();
         agent.get("/api/search?q=x").unwrap();
         let key = Client::new(&server.url, crate::auth::fixed(7));
@@ -970,7 +970,7 @@ mod tests {
         for (i, (method, path, pairs, auth, named)) in seen.iter().take(7).enumerate() {
             assert_eq!(named.as_deref(), Some("juniper.paul"), "request {i} ({method} {path}) names its agent");
             assert!(auth.is_none(), "request {i} carries no signature of its own: {auth:?}");
-            let honored = matches!(path.as_str(), "/api/fragments" | "/api/f/garden.paul/ops/add" | "/api/f/garden.paul/channels/chat") || (method == "POST" && path == "/api/search");
+            let honored = matches!(path.as_str(), "/api/fragments" | "/api/f/garden.paul/ops/add" | "/api/f/garden.paul/channels/chat") || (matches!(method.as_str(), "GET" | "POST") && path == "/api/search");
             assert_eq!(for_of(pairs), honored.then(|| "id:paul".to_string()), "{method} {path}");
         }
         assert_eq!(seen[3].2.iter().find(|(k, _)| k == "after").map(|(_, v)| v.as_str()), Some("3"), "a query of its own is kept beside `for`");
@@ -991,12 +991,12 @@ mod tests {
         for yes in ["/api/f/x--k3x9.paul/status", "/api/f/x--k3x9.paul/ops/add", "/f/x.paul/__live", "/api/fragments", "/api/fragments?x=1", "/api/invites", "/api/invites/x--k3x9/accept"] {
             assert!(honors_for("GET", yes), "{yes}");
         }
-        for no in ["/api/identities/me", "/api/ledger", "/api/search?q=a", "/api/fragments/x.paul/archived", "/api/computers", "/api/fx", "/api/invitesx"] {
+        for no in ["/api/identities/me", "/api/ledger", "/api/fragments/x.paul/archived", "/api/computers", "/api/fx", "/api/invitesx"] {
             assert!(!honors_for("GET", no), "{no}");
         }
-        // a search across fragments takes it; the launcher's search never
+        // both search routes honor `for`; other `/api/search*` paths never
         assert!(honors_for("POST", "/api/search"));
-        assert!(!honors_for("GET", "/api/search?q=a") && !honors_for("POST", "/api/searchx"));
+        assert!(honors_for("GET", "/api/search?q=a") && !honors_for("POST", "/api/searchx") && !honors_for("GET", "/api/searchx"));
         // a move's copy into a fragment, often its owner's; no other stage route
         assert!(honors_for("POST", "/api/migrations/stages/o1.p1.1/copy?into=x--k3x9&offset=0&bytes=1"));
         for no in ["/api/migrations/stages/o1.p1.1/open", "/api/migrations/stages/o1.p1.1/done", "/api/migrations/stages/o1.p1.1/zip"] {

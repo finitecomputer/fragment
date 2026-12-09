@@ -307,7 +307,7 @@ impl PrincipalCell {
                 reply::<MarkSeen>(Ok(seen))
             }
             SearchBatch::PATH => reply::<SearchBatch>(self.take_entries(decode(&body)?)),
-            Search::PATH => reply::<Search>(self.search(&decode::<Search>(&body)?.q)),
+            Search::PATH => reply::<Search>(self.search(decode(&body)?)),
             // their export (export.rs): the router's, for the signer
             ExportStart::PATH => reply::<ExportStart>(self.start_export(&decode::<ExportStart>(&body)?.person).await),
             ExportNow::PATH => reply::<ExportNow>(self.export_now()),
@@ -795,11 +795,17 @@ impl PrincipalCell {
     /// `GET /api/search?q=`: the fragments whose title or label hold every
     /// word, then the newest messages that do, from fragments this person
     /// holds a role on now (a row's role is its fence: a removal arrives as
-    /// its row's change, newer than any delivery before it).
-    fn search(&self, q: &str) -> CellResult<SearchAnswer> {
-        let query = Query::parse(q).map_err(|e| CellError::invalid(e.to_string()))?;
+    /// its row's change, newer than any delivery before it). When `fragments`
+    /// is named, both lists are fenced to those fragments before `LIMIT`.
+    fn search(&self, req: Search) -> CellResult<SearchAnswer> {
+        let query = Query::parse(&req.q).map_err(|e| CellError::invalid(e.to_string()))?;
         let Some(fts) = query.fts() else {
             return Ok(SearchAnswer { fragments: vec![], messages: vec![] });
+        };
+        let scope_json = match &req.fragments {
+            Some(names) if names.is_empty() => return Ok(SearchAnswer { fragments: vec![], messages: vec![] }),
+            Some(names) => Some(serde_json::to_string(names).expect("names serialize")),
+            None => None,
         };
         // each row's name and face alone (its title read as a list reads
         // it: `listed`), then the whole rows of the first few they match
@@ -808,7 +814,17 @@ impl PrincipalCell {
             name: String,
             face: Option<String>,
         }
-        let rows: Vec<Named> = self.typed("SELECT fragment AS name, face FROM memberships WHERE role IS NOT NULL ORDER BY fragment", vec![])?;
+        let active_flag = SqlStorageValue::Integer(i64::from(req.active_only));
+        let rows: Vec<Named> = match &scope_json {
+            Some(scope) => self.typed(
+                "SELECT fragment AS name, face FROM memberships WHERE role IS NOT NULL AND (? = 0 OR archived = 0) AND fragment IN (SELECT value FROM json_each(?)) ORDER BY fragment",
+                vec![active_flag.clone(), scope.as_str().into()],
+            )?,
+            None => self.typed(
+                "SELECT fragment AS name, face FROM memberships WHERE role IS NOT NULL AND (? = 0 OR archived = 0) ORDER BY fragment",
+                vec![active_flag.clone()],
+            )?,
+        };
         let named: Vec<String> = rows
             .into_iter()
             .filter(|r| query.names(&r.name, r.face.as_deref().and_then(|f| crate::json_text::<Face>(f).ok()).and_then(|f| f.title).as_deref()))
@@ -828,16 +844,57 @@ impl PrincipalCell {
         // the newest hits' places, then the snippets of those alone, in one
         // statement (each hit's rowid comes from a column, an INTEGER: a
         // bound number reaches SQLite as a REAL, which FTS5 takes as no
-        // rowid bound at all)
-        let hits: Vec<Hit> = self.typed(
-            "WITH hits AS (SELECT e.id AS id, e.fragment AS fragment, e.channel AS channel, e.seq AS seq, e.at AS at
-               FROM search_text JOIN search_entries e ON e.id = search_text.rowid
-               JOIN memberships m ON m.fragment = e.fragment AND m.role IS NOT NULL
-               WHERE search_text MATCH ? ORDER BY e.at DESC, e.id DESC LIMIT ?)
-             SELECT h.fragment AS fragment, h.channel AS channel, h.seq AS seq, h.at AS at, snippet(search_text, 0, '', '', '…', 24) AS snippet
-             FROM hits h JOIN search_text ON search_text.rowid = h.id WHERE search_text MATCH ? ORDER BY h.at DESC, h.id DESC",
-            vec![fts.as_str().into(), SqlStorageValue::Integer(limits::SEARCH_MESSAGES_MAX as i64), fts.as_str().into()],
-        )?;
+        // rowid bound at all). Time bounds and active-only run before LIMIT.
+        let after_val = req.after.map_or(SqlStorageValue::Null, SqlStorageValue::Integer);
+        let before_val = req.before.map_or(SqlStorageValue::Null, SqlStorageValue::Integer);
+        let hits: Vec<Hit> = match &scope_json {
+            Some(scope) => self.typed(
+                "WITH hits AS (SELECT e.id AS id, e.fragment AS fragment, e.channel AS channel, e.seq AS seq, e.at AS at
+                   FROM search_text JOIN search_entries e ON e.id = search_text.rowid
+                   JOIN memberships m ON m.fragment = e.fragment AND m.role IS NOT NULL
+                   WHERE search_text MATCH ?
+                     AND (? = 0 OR m.archived = 0)
+                     AND (? IS NULL OR e.at >= ?)
+                     AND (? IS NULL OR e.at < ?)
+                     AND e.fragment IN (SELECT value FROM json_each(?))
+                   ORDER BY e.at DESC, e.id DESC LIMIT ?)
+                 SELECT h.fragment AS fragment, h.channel AS channel, h.seq AS seq, h.at AS at, snippet(search_text, 0, '', '', '…', 24) AS snippet
+                 FROM hits h JOIN search_text ON search_text.rowid = h.id WHERE search_text MATCH ? ORDER BY h.at DESC, h.id DESC",
+                vec![
+                    fts.as_str().into(),
+                    active_flag,
+                    after_val.clone(),
+                    after_val,
+                    before_val.clone(),
+                    before_val,
+                    scope.as_str().into(),
+                    SqlStorageValue::Integer(limits::SEARCH_MESSAGES_MAX as i64),
+                    fts.as_str().into(),
+                ],
+            )?,
+            None => self.typed(
+                "WITH hits AS (SELECT e.id AS id, e.fragment AS fragment, e.channel AS channel, e.seq AS seq, e.at AS at
+                   FROM search_text JOIN search_entries e ON e.id = search_text.rowid
+                   JOIN memberships m ON m.fragment = e.fragment AND m.role IS NOT NULL
+                   WHERE search_text MATCH ?
+                     AND (? = 0 OR m.archived = 0)
+                     AND (? IS NULL OR e.at >= ?)
+                     AND (? IS NULL OR e.at < ?)
+                   ORDER BY e.at DESC, e.id DESC LIMIT ?)
+                 SELECT h.fragment AS fragment, h.channel AS channel, h.seq AS seq, h.at AS at, snippet(search_text, 0, '', '', '…', 24) AS snippet
+                 FROM hits h JOIN search_text ON search_text.rowid = h.id WHERE search_text MATCH ? ORDER BY h.at DESC, h.id DESC",
+                vec![
+                    fts.as_str().into(),
+                    active_flag,
+                    after_val.clone(),
+                    after_val,
+                    before_val.clone(),
+                    before_val,
+                    SqlStorageValue::Integer(limits::SEARCH_MESSAGES_MAX as i64),
+                    fts.as_str().into(),
+                ],
+            )?,
+        };
         assert!(hits.len() <= limits::SEARCH_MESSAGES_MAX, "a search answers a bounded page");
         let messages = hits
             .into_iter()

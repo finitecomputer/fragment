@@ -431,8 +431,8 @@ pub(crate) enum MetaKey {
     /// waiting for its gap's end (`<at> <role>`; listed.rs `listed_send`).
     ListedSentAt,
     ListedDue,
-    /// The channels its people's search holds, as the rows last named
-    /// them (search.rs `search_fence`): a JSON array of names.
+    /// The channels its members' search holds, as the rows last named
+    /// them (search.rs `search_fence`): `v2:<JSON array of names>`.
     Searched,
     /// Whether this life may have written its search index (searchable.rs):
     /// set before its first upsert is sent. Unset, a search answers

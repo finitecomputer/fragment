@@ -172,8 +172,8 @@ the request is the agent's own: it acts as itself, as if it named no `for`
 agent's role. The principal stays the agent; an operation called `for`
 someone sees `call.principal` as them and `call.agent` as the agent. `for`
 is honoured on `/api/f/{name}/…`, on `GET` and `POST /api/fragments` (a
-`POST` for anyone but the agent's owner is 403), on `POST /api/search`
-(each fragment asked decides as on its own route), on
+`POST` for anyone but the agent's owner is 403), on `GET` and `POST /api/search`
+(`GET` searches the asker's reachable fragments and strips personal view fields; `POST` asks each named fragment as on its own route), on
 `/api/models/v1/…`, and on a move's `POST
 /api/migrations/stages/{stage}/copy` (the fragment it copies into decides
 as on its blob upload); anywhere else 400. A person naming `for` is 403; two, or one that is no
@@ -1024,7 +1024,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `PUT /api/fragments/{name}/pinned` | the same | `SetPinned` → `Pinned`: whether they pinned it, as archiving is (nothing is pinned until pinned); their list's sockets are told. It goes when they leave, or the fragment is made again. Not for `for` |
 | `PUT /api/fragments/{name}/microphone` | the same | `SetMicrophone` → `Microphone`: their yes to its page using their microphone (none until they say yes), which the shell asks behind a press in its page (One ask) and lends its frames by (`ListedFragment.microphone`); on a chat of the release's chat template, their one yes for every such chat. Their list's sockets are told. It goes when they leave, or the fragment is made again. Not for `for` |
 | `PUT /api/fragments/{name}/seen` | the same | no body → `Seen` (`unread: 0`): they have seen its messages up to the newest their search holds; it never goes back. Any body 400. Not for `for` |
-| `GET /api/search?q=` | any signer | → `SearchAnswer` (docs/wire, `search.find`; Search). `q` once, at most `SEARCH_QUERY_MAX_BYTES` and `SEARCH_QUERY_WORDS_MAX` words (400). Not for `for` |
+| `GET /api/search?q=` | any signer, `for` too | → `SearchAnswer` (docs/wire, `search.find`; Search). `q` once, at most `SEARCH_QUERY_MAX_BYTES` and `SEARCH_QUERY_WORDS_MAX` words (400); optional `in` (at most 32 comma-separated full fragment names). An agent's `?for=<id>` (or mandate) searches the asker's list fenced to fragments the agent reaches for them (`reachable`), with personal view fields stripped |
 | `POST /api/search` | any signer, `for` too | `Across {q, in, limit?, mode?, fields?, after?, before?}` → `FoundAcross {results, fragments, semantic}`: one question asked of several fragments' indexes (Search across fragments) |
 | `GET /api/access` | a person | Sharing, "Who has access to what" |
 | `DELETE /api/f/{name}` | the owner (never an agent) | → `{ok, deleted}` once it is gone: 404 to everyone, out of its owner's list, its name free. Its members' lists, app database and blobs go after, by its alarm (`fragment_core::ended`: retried, a part refused or failing ten tries held and tried daily). An agent fragment's agent leaves its computer and is named by it no more. Its code.storage repo is deleted by the same alarm, retried and held as the rest, whether it is named by the life's own key (Names) or by its owner (a fragment made before that naming). An owner-named repo a delete left before deletes took them waits for a sweep (FIN-540). A life made again under the name, even before that delete, has a fresh repo of its own and is untouched by the old one's cleanup. Nothing reaches copies outside the platform: what an agent's computer synced, or exports people downloaded |
@@ -1090,9 +1090,9 @@ the list is (cell/src/search.rs, `fragment_core::search`).
   `text`, its first `SEARCH_TEXT_MAX_BYTES`. Only channels every member may
   read (`viewer` or weaker) are searched, never `events`, `ops` or `inbox`.
   Titles and labels are searched from the list. Files are not.
-- **Who gets it.** A fragment sends its messages to its members who are
-  not agents, from an outbox, in batches; one who joins gets what it still
-  logs.
+- **Who gets it.** A fragment sends its messages to its members (people
+  and agents alike), from an outbox, in batches; one who joins gets what
+  it still logs.
 - **The fence.** A list takes a fragment's messages only while its row for
   that fragment names a role, at the fragment's incarnation, each once.
   Leaving, a delete, or a channel tightened past `viewer` drops its

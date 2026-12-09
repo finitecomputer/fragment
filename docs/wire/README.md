@@ -36,8 +36,9 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 - Credentials: NIP-98, the shell's session
 - Query `for` (`string`, optional): An agent's: the identity it acts for. The rows are the fragments that identity holds a role on where the agent or its owner is a member, each with the role the agent acts with there, `owned` on that identity's own, and no `listed`.
+- Query `archived` (`string`, optional): Pass `false` to exclude archived fragments server-side.
 - Answer: [`FragmentList`](#fragmentlist)
-- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
 #### `fragments.microphone`
 
@@ -118,12 +119,16 @@ A signer's search over their own list.
 
 #### `search.find`
 
-`GET /api/search`: Search the signer's own list: titles and names, then messages.
+`GET /api/search`: Search the signer's list (or an asker's reachable fragments, for an agent): titles and names, then messages.
 
 - Credentials: NIP-98, the shell's session
 - Query `q` (`string`, required): What to look for, once: words, each in a match as a word or a word's start.
+- Query `in` (`string`, optional): Comma-separated full fragment names to narrow the search to (at most 32).
+- Query `after` (`string`, optional): Only messages at or after this UTC date (YYYY-MM-DD) or RFC 3339 timestamp.
+- Query `before` (`string`, optional): Only messages before this UTC date (YYYY-MM-DD) or RFC 3339 timestamp.
+- Query `archived` (`string`, optional): Pass `false` to exclude archived fragments before the result limit.
 - Answer: [`SearchAnswer`](#searchanswer)
-- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 500 `schema_refused`; 503 `deploying`
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
 ### members
 
