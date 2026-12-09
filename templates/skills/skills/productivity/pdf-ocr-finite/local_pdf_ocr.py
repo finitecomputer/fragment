@@ -70,6 +70,36 @@ def _page_has_large_image(page: pymupdf.Page, area_ratio: float = 0.40) -> bool:
     return False
 
 
+def _norm_line(line: str) -> str:
+    return " ".join(fold(line).split())
+
+
+def _merge_text_and_ocr(existing_text: str, ocr_text: str) -> tuple[str, str]:
+    """Combine selectable text and OCR text, preserving each visible line once."""
+    if not existing_text:
+        return "ocr", ocr_text
+    if not ocr_text:
+        return "text", existing_text
+
+    existing_lines = existing_text.splitlines()
+    seen_norms = {_norm_line(line) for line in existing_lines if line.strip()}
+    existing_joined = _norm_line(existing_text)
+
+    extra_lines: list[str] = []
+    for raw_line in ocr_text.splitlines():
+        norm = _norm_line(raw_line)
+        if not norm:
+            continue
+        if norm in seen_norms or (len(norm) >= 8 and norm in existing_joined):
+            continue
+        seen_norms.add(norm)
+        extra_lines.append(raw_line.strip())
+
+    if not extra_lines:
+        return "text", existing_text
+    return "mixed", f"{existing_text}\n\n" + "\n".join(extra_lines)
+
+
 def _ocr_png_item(
     item: tuple[int, str, bytes, str, str, int],
 ) -> tuple[int, str, str]:
@@ -89,11 +119,8 @@ def _ocr_png_item(
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"tesseract failed on page {idx + 1}: {err or proc.returncode}")
     ocr_text = proc.stdout.decode("utf-8", errors="replace").strip()
-    if existing_text and ocr_text:
-        return (idx + 1, "mixed", f"{existing_text}\n\n{ocr_text}")
-    if existing_text:
-        return (idx + 1, "text", existing_text)
-    return (idx + 1, "ocr", ocr_text)
+    mode, merged = _merge_text_and_ocr(existing_text, ocr_text)
+    return (idx + 1, mode, merged)
 
 
 def _ensure_tesseract() -> str:
@@ -133,7 +160,6 @@ def extract_pdf(
     pages_spec: str | None = None,
     dpi: int = 220,
     min_text_chars: int = 40,
-    mixed_text_max_chars: int = 300,
     force_ocr: bool = False,
     workers: int = 0,
     lang: str = "eng",
@@ -155,11 +181,8 @@ def extract_pdf(
         for idx in indices:
             page = doc[idx]
             text = "" if force_ocr else page.get_text("text").strip()
-            needs_ocr = (
-                force_ocr
-                or len(text) < min_text_chars
-                or (len(text) < mixed_text_max_chars and _page_has_large_image(page))
-            )
+            # Always OCR large embedded images regardless of selectable caption/note length.
+            needs_ocr = force_ocr or len(text) < min_text_chars or _page_has_large_image(page)
             if not needs_ocr:
                 text_results[idx] = (idx + 1, "text", text)
             else:
