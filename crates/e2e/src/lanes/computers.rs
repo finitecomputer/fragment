@@ -1160,6 +1160,91 @@ fn told_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) -
     Ok(added)
 }
 
+/// The awake checks (FIN-1198; docs/computers.md, "Awake holds"), each
+/// skipped off the stub and the fakes.
+const AWAKE_CHECKS: [&str; 6] = [
+    "an agent asks, from a turn, to keep its computer awake for a job (fragment awake): its hold, its end two hours on",
+    "an ask for longer than 8 hours, with no reason, or as an agent not on the computer, is refused before its computer keeps anything",
+    "its owner is told, in its agent's chat: the agent's words, when it can sleep again, and Stop; asked again sooner, its end stays",
+    "held past its idle wait (its clock moved on 30 minutes after its turn), it stays awake, saved as a turn is, still told",
+    "its owner's Stop ends the hold and it sleeps at once, told no more; no one else stops it, and a Stop again is nothing",
+    "the agent's own end lets it sleep too: its hold and its notice gone",
+];
+
+/// The awake checks: an agent's hold, from the stub's fetch in a turn,
+/// through its owner's notice, its idle wait passed, and its owner's Stop
+/// and the agent's end. Starts awake, after a turn; ends awake, after one.
+/// Answers how many replies of its agent it added.
+fn awake_checks(s: &mut Suite, api: &Api, c: &Crashing, stranger: &crate::Keys, say: &dyn Fn(u32, &str) -> Result<crate::api::Reply>) -> Result<usize> {
+    let replies = || agent_replies(&records(api, c.owner, c.chat, "chat"), c.identity);
+    let base = replies().len();
+    let mut added = 0;
+    // one fetch from a turn, and its reply's words
+    let mut fetch = |s: &Suite, n: u32, verb: &str, body: Value, agent: &str| -> Result<String> {
+        say(n, &format!("fetch http://api.fragment.internal/api/computer/awake with {agent} in x-fragment-agent {verb} {body}"))?;
+        added += 1;
+        let want = base + added;
+        s.eventually(c.wake, || replies().len() >= want);
+        Ok(replies().get(want - 1).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default())
+    };
+    let held = |said: &str| said.strip_prefix("fetched 200: ").and_then(|j| serde_json::from_str::<Value>(j).ok()).unwrap_or(Value::Null);
+    let told = || -> Result<Value> {
+        let r = api.signed(c.owner, "GET", "/api/notices", None)?;
+        anyhow::ensure!(r.status == 200 && r.body["notices"].is_array(), "its owner's notices: {r}");
+        Ok(r.body["notices"].as_array().into_iter().flatten().find(|n| n["kind"] == "awake").cloned().unwrap_or(Value::Null))
+    };
+    let two_hours = 2 * 3_600_000;
+    let said = fetch(s, 800, "posting", json!({ "reason": "an e2e crawl", "forMs": two_hours }), c.agent)?;
+    let first = held(&said);
+    let until = first["until"].as_i64().unwrap_or(0);
+    s.ok(AWAKE_CHECKS[0], first["since"].as_i64().is_some_and(|since| until - since == two_hours) && first.get("alwaysOn").is_none(), &said);
+    let long = fetch(s, 801, "posting", json!({ "reason": "an e2e crawl", "forMs": 9 * 3_600_000 }), c.agent)?;
+    let bare = fetch(s, 802, "posting", json!({ "reason": "", "forMs": two_hours }), c.agent)?;
+    let nobody = fetch(s, 803, "posting", json!({ "reason": "an e2e crawl", "forMs": two_hours }), "nobody--k3x9")?;
+    s.ok(AWAKE_CHECKS[1], long.starts_with("fetched 400") && bare.starts_with("fetched 400") && nobody.starts_with("fetched 404"), json!([long, bare, nobody]));
+    let n = told()?;
+    let stop = format!("/api/computers/{}/awake/stop", c.id);
+    let again = held(&fetch(s, 804, "posting", json!({ "reason": "the crawl, part two", "forMs": 3_600_000 }), c.agent)?);
+    s.ok(
+        AWAKE_CHECKS[2],
+        n["agent"] == c.agent
+            && n["level"] == "info"
+            && n["text"].as_str().is_some_and(|t| t.contains("an e2e crawl"))
+            && n["until"]["at"] == until
+            && n["actions"][0]["label"] == "Stop"
+            && n["actions"][0]["post"] == stop.as_str()
+            && n["actions"][0]["body"] == json!({ "agent": c.agent })
+            && again["until"] == until
+            && told()?["text"].as_str().is_some_and(|t| t.contains("the crawl, part two")),
+        json!({ "notice": n, "again": again }),
+    );
+    // its turn over, its clock moved on past its idle wait: still awake,
+    // and its job saved as a turn's work is (every 15 minutes)
+    let idle = s.eventually(Duration::from_secs(30), || saves_of(api, c.id)["keepalives"] == 0);
+    let before = newest_save(api, c.id)["id"].clone();
+    let moved = idle && clock_on(api, c.id, 30 * 60_000).is_ok();
+    let saved = moved && s.eventually(SAVE_TAKEN, || newest_save(api, c.id)["id"] != before);
+    std::thread::sleep(Duration::from_secs(3));
+    let phase_then = phase(api, c.owner, c.id);
+    s.ok(AWAKE_CHECKS[3], saved && phase_then == "awake" && told()?["until"]["at"] == until, json!({ "idle": idle, "moved": moved, "saved": saved, "phase": phase_then }));
+    // its owner's Stop: it sleeps at once (its turn's idle wait long past)
+    let theirs = api.signed(stranger, "POST", &stop, Some(&json!({ "agent": c.agent })))?;
+    let stopped = api.signed(c.owner, "POST", &stop, Some(&json!({ "agent": c.agent })))?;
+    let asleep = stopped.status == 200 && s.eventually(Duration::from_secs(120), || phase(api, c.owner, c.id) == "asleep");
+    let twice = api.signed(c.owner, "POST", &stop, Some(&json!({ "agent": c.agent })))?;
+    s.ok(
+        AWAKE_CHECKS[4],
+        theirs.status == 404 && asleep && told()?.is_null() && twice.status == 200 && twice.body["phase"] == "asleep",
+        json!({ "theirs": theirs.status, "stopped": [stopped.status, &stopped.body["phase"]], "asleep": asleep, "twice": [twice.status, &twice.body["phase"]] }),
+    );
+    // woken by its next turn, the agent asks, then ends its own hold
+    let asked = held(&fetch(s, 805, "posting", json!({ "reason": "a short build", "forMs": 3_600_000 }), c.agent)?);
+    let shown = told()?;
+    let ended = fetch(s, 806, "deleting", json!({}), c.agent)?;
+    s.ok(AWAKE_CHECKS[5], asked["until"].is_i64() && shown["agent"] == c.agent && ended == "fetched 200: {}" && told()?.is_null(), json!({ "asked": asked, "shown": shown, "ended": ended }));
+    Ok(added)
+}
+
 /// The disk checks (docs/computers.md, "What its owner is told"), each
 /// skipped off the stub and the fakes.
 const DISK_CHECKS: [&str; 5] = [
@@ -3867,8 +3952,9 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         replies_so_far += recovery_checks(s, api, &crashing, &stranger, &|n, text| say(n, text))?;
         disk_checks(s, api, &crashing)?;
         replies_so_far += told_checks(s, api, &crashing, &|n, text| say(n, text))?;
+        replies_so_far += awake_checks(s, api, &crashing, &stranger, &|n, text| say(n, text))?;
     } else {
-        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()) {
+        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()).chain(AWAKE_CHECKS.iter()) {
             s.skip(label, "it needs the stub's scripted runtime, and the fakes to hold a model call and count runs");
         }
     }

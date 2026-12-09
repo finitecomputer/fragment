@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use fragment_core::computer::Wake;
 use fragment_core::connection_accounts::Held;
-use fragment_proto::computer::{ComputerView, ProviderState};
+use fragment_proto::computer::{AwakeHeld, ComputerView, ProviderState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -183,6 +183,35 @@ pub(crate) struct Worked {}
 impl Call for Worked {
     const PATH: &'static str = "/computer/worked";
     type Answer = Done;
+}
+
+/// One of its agents asks it to stay awake for a job its turns leave
+/// running (FIN-1198; `egress_api`'s `/api/computer/awake`), its ask checked
+/// (`awake_ask_refused`): a hold it keeps, or a 409 why not.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Awake {
+    pub agent: String,
+    pub reason: String,
+    pub for_ms: i64,
+}
+
+impl Call for Awake {
+    const PATH: &'static str = "/computer/awake";
+    type Answer = AwakeHeld;
+}
+
+/// One of its agents ends its awake hold (`fragment awake --end`), held or
+/// not.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AwakeEnd {
+    pub agent: String,
+}
+
+impl Call for AwakeEnd {
+    const PATH: &'static str = "/computer/awake-end";
+    type Answer = AwakeHeld;
 }
 
 /// Its owner's seat, as the registry pushes it (registry/orgs.rs).

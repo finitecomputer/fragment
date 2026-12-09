@@ -171,6 +171,17 @@ pub enum Event {
     /// Its owner's export stopped waiting for that save (its wait ran out):
     /// the ask goes, so no later moment takes a save nobody waits for.
     ExportDropped,
+    /// One of its agents asks to keep it awake for a job (FIN-1198;
+    /// `AwakeHold`), `for_ms` from now, saying why (`awake_ask_refused`
+    /// checked first). Taken only awake, from its agents' work (a keepalive
+    /// open: a turn, or its runtime's own work), else `Step::refused` says
+    /// why. Asked again, its end moves later, never earlier. An always-on
+    /// computer keeps nothing: it stays awake anyway.
+    AwakeAsked { agent: String, reason: String, for_ms: i64 },
+    /// An agent's awake hold ends: its own end (`fragment awake --end`), or
+    /// its owner's Stop. One it has none of is nothing. It sleeps as it
+    /// would have with none, no idle wait after it.
+    AwakeEnded { agent: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,7 +231,8 @@ pub enum SaveNote {
 pub struct Step {
     pub actions: Vec<Action>,
     pub alarm_ms: Option<i64>,
-    /// Why a wake started nothing (it won't wake).
+    /// Why what was asked did nothing: a wake (it won't wake), an awake
+    /// hold (not from its agents' work).
     pub refused: Option<String>,
     /// A life (a start that came up) ended with this event: the DO tells
     /// its `Saves` before it performs the actions (the next start reads it).

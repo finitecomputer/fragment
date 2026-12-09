@@ -4,7 +4,7 @@
 //! is literally true.
 
 use fragment_proto::computer::ComputerNotice;
-use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel};
+use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, Until};
 use serde_json::{Map, Value};
 
 use crate::computer::limits::SET_ASIDE_KEPT_MS;
@@ -162,6 +162,16 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
         ComputerNotice::Unreached { dns_since: Some(since), .. } => Notice {
             text: Some(format!("For {}, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work.", span(f.now_ms.saturating_sub(*since)))),
             ..notice("unreached:dns".into(), "unreached", NoticeLevel::Warn, "Your computer can't look up web addresses".into())
+        },
+        // what its agent asked, in its agent's open chat (FIN-1198): calm,
+        // its agent's own words, its countdown, and Stop, which lets it
+        // sleep as it would have with no hold
+        ComputerNotice::Awake { agent, reason, since, until } => Notice {
+            text: Some(format!("Your agent asked, for: {reason}")),
+            until: Some(Until { at: *until, said: "It can sleep again".into() }),
+            actions: vec![NoticeAction::post("Stop", at("awake/stop"), body("agent", agent.as_str())).done("Your computer can sleep now")],
+            agent: Some(agent.clone()),
+            ..notice(format!("awake:{agent}:{since}"), "awake", NoticeLevel::Info, "Your computer is staying awake".into())
         },
         ComputerNotice::Unreached { from, to, .. } => {
             let (from, to) = (from.unwrap_or(f.now_ms), to.unwrap_or(f.now_ms));

@@ -2,6 +2,7 @@ mod api;
 mod apps;
 mod ask;
 mod auth;
+mod awake;
 mod blobs;
 mod codestorage;
 mod connected;
@@ -472,6 +473,20 @@ enum Cmd {
     Schedule {
         #[command(subcommand)]
         sub: ScheduleCmd,
+    },
+    /// As an agent on a computer, from a turn: keep it awake for a job your
+    /// turn leaves running (a build, a crawl), up to 8 hours at a time. Its
+    /// owner sees why, and can stop it. `--end` lets it sleep again
+    Awake {
+        /// Why it stays awake, in one line its owner reads
+        #[arg(conflicts_with = "end")]
+        reason: Option<String>,
+        /// For how long: 90m, 2h, 1h30m (asking again moves the end later)
+        #[arg(long = "for", value_name = "TIME", conflicts_with = "end")]
+        time: Option<String>,
+        /// End your hold: it sleeps as it would have
+        #[arg(long)]
+        end: bool,
     },
     /// An agent's home brought here from wherever it ran: what an import
     /// would bring (`survey`), and its files copied out (`extract`)
@@ -2510,6 +2525,11 @@ fn run(cli: Cli) -> Result<()> {
                 report.print();
             }
             std::process::exit(report.exit_code());
+        }
+        Cmd::Awake { reason, time, end } => {
+            let held = awake::run(&c, reason, time, end)?;
+            json_exit(j, &held);
+            println!("{}", awake::said(&held, jiff::Timestamp::now().as_millisecond()));
         }
         Cmd::Read { name, path } => {
             let r = c.get(&format!("/api/f/{name}/file?path={}", api::encode_q(&path)))?;
