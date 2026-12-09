@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 import os
 import sys
@@ -14,6 +15,10 @@ from typing import Any
 
 API_BASE = "https://api.firecrawl.dev"
 USER_AGENT = "finite-deep-web-research-finite/1.0"
+
+
+class TransportError(Exception):
+    """Raised on network, timeout, HTTP transport, or truncated/malformed read failures."""
 
 
 def api_key() -> str:
@@ -29,7 +34,7 @@ def api_key() -> str:
     return token
 
 
-def api_request(
+def _http_request(
     method: str,
     path: str,
     payload: dict[str, Any] | None = None,
@@ -52,16 +57,38 @@ def api_request(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, json.loads(raw) if raw.strip() else {}
+            try:
+                body = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError as exc:
+                raise TransportError(f"Malformed JSON response from Firecrawl: {exc}") from exc
+            return resp.status, body
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException) as read_exc:
+            raise TransportError(f"HTTP {exc.code} response read failed: {read_exc}") from read_exc
         try:
             body = json.loads(raw) if raw.strip() else {"error": raw}
         except json.JSONDecodeError:
             body = {"error": raw}
         return exc.code, body
     except urllib.error.URLError as exc:
-        print(f"Firecrawl network error: {exc.reason}", file=sys.stderr)
+        raise TransportError(f"Firecrawl network error: {exc.reason}") from exc
+    except (TimeoutError, OSError, http.client.HTTPException) as exc:
+        raise TransportError(f"Firecrawl transport/read error: {exc}") from exc
+
+
+def api_request(
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    timeout: int = 90,
+) -> tuple[int, dict[str, Any]]:
+    try:
+        return _http_request(method, path, payload=payload, extra_headers=extra_headers, timeout=timeout)
+    except TransportError as exc:
+        print(str(exc), file=sys.stderr)
         raise SystemExit(1)
 
 
@@ -132,13 +159,29 @@ def cmd_alexandria_run(args: argparse.Namespace) -> None:
         raise SystemExit(2)
     payload = build_alexandria_run_payload(args.provider, args.capability, options)
     request_id = args.request_id or str(uuid.uuid4())
-    status, body = api_request(
-        "POST",
-        "/v2/scrape",
-        payload,
-        extra_headers={"x-request-id": request_id},
-        timeout=120,
-    )
+    try:
+        status, body = _http_request(
+            "POST",
+            "/v2/scrape",
+            payload,
+            extra_headers={"x-request-id": request_id},
+            timeout=120,
+        )
+    except TransportError as exc:
+        print(
+            f"{exc} (retry safely with the same --request-id {request_id})",
+            file=sys.stderr,
+        )
+        emit(
+            {
+                "requestId": request_id,
+                "status": 0,
+                "error": str(exc),
+                "retryWith": f"--request-id {request_id}",
+            },
+            500,
+        )
+        return
     emit({"requestId": request_id, "status": status, "response": body}, status)
 
 
@@ -152,6 +195,7 @@ def cmd_batch_scrape(args: argparse.Namespace) -> None:
     if not args.urls:
         print("At least one URL is required", file=sys.stderr)
         raise SystemExit(2)
+    api_key()  # Fail fast once before spawning worker threads.
     urls = args.urls[: args.max_pages]
     skipped = args.urls[args.max_pages :]
     if skipped:
@@ -163,9 +207,12 @@ def cmd_batch_scrape(args: argparse.Namespace) -> None:
 
     def _scrape_one(url: str) -> dict[str, Any]:
         payload = build_scrape_payload(url)
-        status, body = api_request("POST", "/v2/scrape", payload, timeout=args.poll_timeout)
+        try:
+            status, body = _http_request("POST", "/v2/scrape", payload, timeout=args.poll_timeout)
+        except TransportError as exc:
+            return {"url": url, "status": 0, "error": str(exc)}
         entry: dict[str, Any] = {"url": url, "status": status}
-        if status < 400 and isinstance(body, dict):
+        if 200 <= status < 400 and isinstance(body, dict):
             entry["data"] = body.get("data", body)
         else:
             entry["error"] = body
@@ -175,8 +222,8 @@ def cmd_batch_scrape(args: argparse.Namespace) -> None:
     with ThreadPoolExecutor(max_workers=workers) as ex:
         results = list(ex.map(_scrape_one, urls))
 
-    succeeded = [r for r in results if r["status"] < 400]
-    failed = [r for r in results if r["status"] >= 400]
+    succeeded = [r for r in results if 200 <= r["status"] < 400]
+    failed = [r for r in results if not (200 <= r["status"] < 400)]
     out: dict[str, Any] = {
         "success": len(failed) == 0,
         "completed": len(succeeded),
@@ -186,6 +233,7 @@ def cmd_batch_scrape(args: argparse.Namespace) -> None:
     }
     if failed:
         out["errors"] = [{"url": r["url"], "status": r["status"], "error": r["error"]} for r in failed]
+        out["retryUrls"] = [r["url"] for r in failed]
     if skipped:
         out["skippedUrls"] = skipped
     emit(out, 200 if succeeded else 500)
