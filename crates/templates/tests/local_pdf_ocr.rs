@@ -128,6 +128,26 @@ with tempfile.NamedTemporaryFile(suffix=".pdf") as tf:
     out2 = buf2.getvalue()
     assert "Matched pages for ['$482.50']: 1/4" in out2, out2
     assert "## Page 2 (mixed)" in out2 and "RCPT-LONG-2" in out2, out2
+
+    # 3. On-demand installer must use exact pinned Debian package versions
+    install_cmds = []
+    which_calls = {"n": 0}
+    def fake_which(name):
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        if name == "tesseract":
+            which_calls["n"] += 1
+            return None if which_calls["n"] == 1 else "/usr/bin/tesseract"
+        return None
+    def fake_install_run(cmd, stdout=None, stderr=None, env=None, check=False):
+        install_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+    mod.shutil.which = fake_which
+    mod.subprocess.run = fake_install_run
+    assert mod._ensure_tesseract() == "/usr/bin/tesseract"
+    assert len(install_cmds) == 1
+    assert mod.TESSERACT_OCR_PKG in install_cmds[0], install_cmds[0]
+    assert mod.TESSERACT_ENG_PKG in install_cmds[0], install_cmds[0]
 "###;
 
     let out = Command::new("python3")

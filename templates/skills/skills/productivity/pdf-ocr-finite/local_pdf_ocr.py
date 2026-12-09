@@ -20,6 +20,9 @@ MAX_AUTO_WORKERS = 2  # Matches production container 2 vCPU / 6 GiB RAM budget.
 MAX_WORKERS = 4
 MIN_DPI = 72
 MAX_DPI = 400
+# Exact Debian Trixie pins (identical on amd64 and arm64 in the pinned Hermes image).
+TESSERACT_OCR_PKG = "tesseract-ocr=5.5.0-1+b1"
+TESSERACT_ENG_PKG = "tesseract-ocr-eng=1:4.1.0-2"
 
 
 def fold(text: str) -> str:
@@ -139,15 +142,15 @@ def _ensure_tesseract() -> str:
         "install",
         "-y",
         "--no-install-recommends",
-        "tesseract-ocr",
-        "tesseract-ocr-eng",
+        TESSERACT_OCR_PKG,
+        TESSERACT_ENG_PKG,
     ]
     if os.geteuid() != 0 and shutil.which("sudo"):
         cmd = ["sudo", "-n", "DEBIAN_FRONTEND=noninteractive", *cmd]
 
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
-    print("Installing tesseract-ocr on demand...", file=sys.stderr)
+    print(f"Installing {TESSERACT_OCR_PKG} and {TESSERACT_ENG_PKG} on demand...", file=sys.stderr)
     proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, check=False)
     tesseract_bin = shutil.which("tesseract")
     if proc.returncode != 0 or not tesseract_bin:
@@ -155,7 +158,7 @@ def _ensure_tesseract() -> str:
         raise FileNotFoundError(
             "tesseract is not installed and automatic install failed"
             + (f": {err}" if err else "")
-            + ". Install manually with: sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng"
+            + f". Install manually with: sudo apt-get install -y --no-install-recommends {TESSERACT_OCR_PKG} {TESSERACT_ENG_PKG}"
         )
     return tesseract_bin
 
