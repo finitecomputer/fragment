@@ -1354,12 +1354,13 @@ fragment vault list                      fragment vault rm <secret>
 fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused
 fragment vault wait <id>                 # wait for an ask created with --no-wait and print its stand-in
 fragment deploy <name> [--dir D] [--note N]
-fragment read <name> <path>              # one file at main, as a viewer may
+fragment read <name> <path> [--at <ref>]   # one file at main (or at a commit SHA / live), as a viewer may
 fragment write <name> <path> --text T | --from FILE|- [--message M]
 fragment write <name> <path>... --dir D [--message M]   # several files from D, one commit: all land or none
 fragment blob put <name> <file>          # prints its sha256: its pages read it at __blob/<sha256>
 fragment offload <path> --into <name>    # a file or folder off this disk: copied, checked, removed, a note in its place
 fragment offload --back <path>           # back from its note, checked; the fragment keeps its copy
+fragment log <name> [--limit N]          # commit history on main (1 to 100, default 30), as a viewer may
 fragment drafts <name>                   fragment rollback <name> [--to <sha>]
 fragment rm <name> [--yes]               # for everyone in it; a terminal asks for its name typed back, unless --yes
 fragment archive|unarchive <name>        # your own lists only
