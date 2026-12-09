@@ -1378,10 +1378,15 @@ Any other path is 404, unmetered.
   models by those ids and reads them again while awake: a change of the
   deployment's `models` is a deploy, no new image, and an id no slot runs
   is refused (400). The route's names keep working.
-- **Each route.** The view's `models.routes` names the routes `cheap` and
-  `medium` (each the route of that name, else the deployment's default:
-  what an image older than the list reads): its label, whether it is
-  private, and its fallback's and vision model's ids.
+- **Each route.** The view's `models.choices` lists every route of the
+  deployment's, in its config's order (FIN-1185): its `name` (what
+  `agent.json`'s `tier` stores and `x-fragment-tier` says), its `label`,
+  whether it is `private`, and the ids of its model, its fallback and its
+  vision model; `models.default` names the default route, which an agent
+  naming no route, or one not listed, runs on. Beside them, for an image
+  older than the list, `cheap`, `medium`, `fallback`, `vision` and
+  `routes.{cheap,medium}` (each the route of that name, else the
+  default; docs/technical-debt-ledger.md).
 - **A slot's own fallback.** A call that fails before answering is made
   once more on its slot's fallback, however it named the slot, and never
   a third time. A call that streams nothing is the runtime's own to give
@@ -1395,7 +1400,7 @@ Any other path is 404, unmetered.
   tools call (web search, `x_search`, image generation), and an owner's
   own model.
 - **Fast and Deep** (decision 65). Each route runs Fast, its own slot, for
-  its agents' turns, and Deep for their delegates. `models.routes` carries
+  its agents' turns, and Deep for their delegates. `models.choices` carries
   each route's `reasoning` (Fast's effort) and `deep` (`{id, reasoning?,
   fallback?}`), absent when the deployment names none; an image copies
   them into each profile, and one that reads neither runs delegates on
@@ -1569,13 +1574,13 @@ agent; their account pays.
   Fast model of such a provider, and `reasoning` its effort; `model.deep`
   (`{provider?, id, reasoning?}`) its delegates', inheriting Fast's
   provider and effort when unnamed. It runs on them while its credentials
-  hold that provider with a `modelBase`; otherwise on its tier. A Deep it
+  hold that provider with a `modelBase`; otherwise on its route. A Deep it
   cannot use leaves its delegates on its own Fast, never on a platform
   Deep.
 - Its owner is shown the same rule: the view's `modelProviders`, per
   agent, are the providers whose models it may run now, and the agent's
   page shows `agent.json`'s model only while its provider is one of them,
-  else its tier's model id. An image that does not follow this rule is
+  else its route's model id. An image that does not follow this rule is
   not shown truly.
 - The platform holds no runtime code for it: the catalog row says what a
   provider offers, and the view says where its models are.
@@ -1643,19 +1648,23 @@ What our Hermes image guarantees beyond the contract:
   the computer runs loses its desktop within 10 s, its profile retired at
   the next start; switched back, its profile is written again.
 - **Its `agent.json`**, read at boot and every 10 s while awake (a change
-  is the next turn's, nothing restarted): `tier` (`cheap` unless it says
-  `medium`; `high` only with `FRAGMENT_HIGH_TIER=on`, decision 23),
+  is the next turn's, nothing restarted): `tier`, the name of the route
+  it runs on (the view's `models.default` when it names none the view
+  lists, said in its log as `profile.route_unknown`, never to the agent),
   `model` and `reasoning` (above, "An agent's own model"), and `home`
   (docs/api.md, "An agent's home"), which its system prompt tells it. Its
   bridge reads `runtime` (docs/bridge.md, "Which runtime runs an agent").
-- **Its models by their ids**, from the view: its tier's Fast as its
-  profile's model and its Deep as Hermes' `delegation.model`, each with
-  its own effort and fallback (none is Fast's chain). A stalled call
-  switches to its route's fallback after Hermes' own stale detector and
-  one retry; the next turn starts on its tier again. Every call names its
-  agent (`x-fragment-agent`, or the key `agent:<agent fragment>` where a
-  client takes no header)
-  and a tier agent's tier.
+- **Its models by their ids**, from the view's `models.choices`: its
+  route's Fast as its profile's model and its Deep as Hermes'
+  `delegation.model`, each with its own effort and fallback (none is
+  Fast's chain). A stalled call switches to its route's fallback after
+  Hermes' own stale detector and one retry; the next turn starts on its
+  route again. Every call names its agent (`x-fragment-agent`, or the key
+  `agent:<agent fragment>` where a client takes no header) and a route
+  agent's route (`x-fragment-tier`). A view that lists no routes (a cell
+  older than the list, only after a rollback past it) leaves each profile
+  as it was last written, and a new one with no model until a view lists
+  them, said as `profile.routes_unlisted`.
 - **Its work** is `/data/work/<profile>`: its terminal's working
   directory, its `~`, its temp files and its browser's profile are all
   there, so what its tools write is never Hermes' home. Its Chromium
