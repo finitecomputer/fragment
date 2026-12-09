@@ -5133,13 +5133,18 @@ impl ComputerCell {
         }
         let pair = WebSocketPair::new()?;
         // tagged with its container's start: an earlier start's is told nothing
-        let generation = format!("n{}", self.lifecycle()?.generation());
+        let life = self.lifecycle()?;
+        let generation = format!("n{}", life.generation());
         self.state.accept_websocket_with_tags(&pair.server, &["notices", &generation]);
         pair.server.send_with_str(VIEW_CHANGED)?;
         // then the wakes it was not open to hear, for its agents still:
         // the chat that woke it is read first, not at its turn in the
-        // read of every chat this opening makes
-        let unheard = self.unheard.borrow_mut().take();
+        // read of every chat this opening makes. Only a running start's
+        // socket takes them, as `to_guest` tells only one.
+        let unheard = match life.running() {
+            Some(_) => self.unheard.borrow_mut().take(),
+            None => vec![],
+        };
         if !unheard.is_empty() {
             let runs = self.agents_run().unwrap_or_default();
             for (_, frame) in unheard.iter().filter(|(agent, _)| runs.contains(agent)) {
