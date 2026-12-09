@@ -66,25 +66,33 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `ws` is 8.23.0 or later. Then drop the override, and the lock keeps
   miniflare's.
 
-## A deleted fragment's owner-named repo stays at code.storage
+## Repos that deletes left stay at code.storage
 
-- **Shortcut:** a delete takes a fragment's code.storage repo only when
-  the repo is named by that life's own key (`fragment_core::ended::
-  repo_goes`, the `RepoOfLife` meta). Fragments made before that naming
-  have repos named by their owner's identity, and a delete leaves those,
-  as it left every repo before. A wipe takes them all.
-- **Why:** a release from before that naming, rolled back to, names a
-  repo by its owner. Its create of a deleted name, by the same owner,
-  would find that repo while its delete was still to come (held, or
-  backing off), and the delete would then take the new life's files
-  (FIN-538, a review of #1369).
-- **Risk:** a deleted fragment made before that naming keeps its files
-  at code.storage, out of everyone's reach on the platform (404), until
-  the sweep.
-- **Delete when:** no rollback can reach a release that names repos by
-  their owner (the rollout's fence past it). Then a sweep deletes the
-  repos no live fragment names (FIN-540), and `repo_goes` takes every
-  deleted life's repo.
+- **Shortcut:** a delete once left a fragment's code.storage repo when
+  the repo was named by its owner, not by its life's key (a fragment made
+  before 2026-11-18): a release rolled back to named repos so, and its
+  create of the name would have found one whose delete was still to come
+  (FIN-538). No rollback reaches such a release now, so a delete takes its
+  repo however it is named (cell/src/ended.rs, FIN-1176), but the repos
+  deletes left before that stay.
+- **Risk:** their files stay at code.storage, out of everyone's reach on
+  the platform (404).
+- **Delete when:** a sweep deletes the repos no live fragment names
+  (FIN-540).
+
+## A fragment still marks a repo named by its life's key
+
+- **Shortcut:** create and a seed still set the `repo_of_life` meta beside
+  a repo named by the life's key, and the ops `repo` lever still clears it
+  (cell/src/fragment.rs `MetaKey::RepoOfLife`), though nothing in this
+  release reads it: a delete takes its repo however it is named.
+- **Why:** the release before FIN-1176's, rolled back to, deletes only a
+  repo so marked. Without the mark, a fragment made meanwhile and deleted
+  after the rollback would keep its files at code.storage.
+- **Risk:** none: a meta row nothing reads.
+- **Delete when:** production runs the release that stopped reading it
+  (no rollback wanted past it), by 2026-12-31: create, the seed and the
+  lever stop writing it, and `MetaKey::RepoOfLife` goes.
 
 ## An agent's ask of its person is polled
 
