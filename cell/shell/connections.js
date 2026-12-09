@@ -1432,8 +1432,10 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     s.append(tags, el("p", "muted", doors ? kind.said : `Couldn't read your ${kind.title} chats.`));
     const rows = agentsNow().map((a) => {
       // an agent whose SimpleX is a connector's (its computer's moved into
-      // one: docs/bridge.md, "SimpleX") has that connector's row
-      const its = kind === SIMPLEX && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
+      // one: docs/bridge.md, "SimpleX") has that connector's row; while its
+      // doors are unread, Try again, never its computer's (a connector is
+      // labelled as its computer's SimpleX chat is, and is no link there)
+      const its = kind === SIMPLEX && doors && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
       if (its) return its;
       const connector = boundOf(kind.door, a.fragment);
       const busy = making.has(`${kind.door} ${a.fragment}`);

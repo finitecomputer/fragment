@@ -419,3 +419,13 @@ test("where its computer keeps an agent's SimpleX, its row is its computer's; Te
   w.draw("telegram");
   assert.ok(!w.rows().includes(kept));
 });
+
+test("while its doors are unread, SimpleX's row is Try again, never its computer's: its connector may be what looks like its computer's chat (FIN-947)", async () => {
+  const kept = { tag: "div", className: "settings-line its-computer", textContent: "", children: [], dataset: {}, hidden: false };
+  for (const w of [world({ refuse: new Set(["keyed-chat--j9k2"]), computerRow: () => kept }), world({ listed: false, computerRow: () => kept })]) {
+    await w.telegram.readConnectors();
+    w.draw("simplex");
+    assert.ok(!w.rows().includes(kept));
+    assert.deepEqual(w.shown(), [["Try again"], ["Try again"]]);
+  }
+});
