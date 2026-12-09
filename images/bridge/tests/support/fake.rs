@@ -193,6 +193,11 @@ pub struct World {
     /// Every call is answered at least this much later: the platform's
     /// hop from a computer, which the fake on this host otherwise hides.
     pub hop_ms: u64,
+    /// Notices sent while no notices socket was open, said as the next
+    /// opens, after its `computer`, one per chat (the cell's `Unheard`).
+    unheard: Vec<((String, String, String), String)>,
+    /// While set, those are dropped, as a cell before it did.
+    pub drop_unheard: bool,
     /// Records per `__live` page (the platform's is 1000).
     pub page: usize,
     /// Each agent's door, by its fragment: the nonce of the link ticket its
@@ -304,6 +309,11 @@ impl World {
             let notice = json!({ "type": "posted", "agent": agent, "fragment": fragment, "channel": channel, "seq": seq });
             for (_, tx) in &self.notices {
                 let _ = tx.send(Message::text(notice.to_string()));
+            }
+            if self.notices.is_empty() && !self.drop_unheard {
+                let chat = (agent.clone(), fragment.to_string(), channel.to_string());
+                self.unheard.retain(|(c, _)| *c != chat);
+                self.unheard.push((chat, notice.to_string()));
             }
             self.notices_sent.push((agent, fragment.to_string(), channel.to_string(), seq));
         }
@@ -828,6 +838,9 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                     // it opens saying the view changed, as the cell's does
                     if !w.notices_say_no_view {
                         let _ = tx.send(Message::text(json!({ "type": "computer" }).to_string()));
+                    }
+                    for (_, notice) in std::mem::take(&mut w.unheard) {
+                        let _ = tx.send(Message::text(notice));
                     }
                     w.notices.push((id, tx));
                     w.notices_open = 1;

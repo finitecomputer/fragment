@@ -990,6 +990,23 @@ fn read_by_notice(s: &mut Suite, id: &str) -> Result<()> {
     Ok(())
 }
 
+const WAKE_HEARD: &str = "its wake's notice came as its new start's notices socket opened, before its turn: the platform held it while asleep, and the chat that woke it was read at once";
+
+/// A record that wakes it asleep is said on its notices socket as it opens
+/// (docs/computers.md, `Unheard`): the guest's log (its new container's)
+/// has its first notice before the turn it handed for that record.
+fn wake_heard(s: &mut Suite, id: &str) -> Result<()> {
+    if s.hosted() || s.on_celld() {
+        s.skip(WAKE_HEARD, "it reads the guest's own log, which only a local run's Docker keeps");
+        return Ok(());
+    }
+    let log = s.guest_log(id)?.unwrap_or_default();
+    let at = |event: &str| log.find(&format!(r#""event":"{event}""#));
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains(r#""event":"notices."#) || l.contains(r#""event":"turn.handed""#)).take(8).collect();
+    s.ok(WAKE_HEARD, matches!((at("notices.first"), at("turn.handed")), (Some(n), Some(t)) if n < t), json!(lines));
+    Ok(())
+}
+
 /// A deployment's stop and its start again, for its running computers
 /// (admin/running.rs: what a self-hosted box's `fragment-box stop` asks
 /// before its runtime stops, and its `run` once it is up again): each
@@ -3910,6 +3927,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         woke && replies.last().is_some_and(|r| if scripted { echoed(r, "are you there") } else { said_something(r) }),
         json!(replies),
     );
+    wake_heard(s, &id)?;
     fail_queue(0)?;
     let r = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None)?;
     s.ok("awake again", r.body["phase"] == "awake", &r);
