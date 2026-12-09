@@ -786,8 +786,8 @@ authority; after it, its disk is, as a computer made on one.
   (`moving::COPY_ROOM_BYTES`): on a container of about 17.4 GB free under
   Hermes' image, a restored `/data` up to about 14 GB moves. With less,
   either step waits for a later sleep, no try spent, its line saying it
-  waits for room; the cell reads its disk at once, so its owner is told
-  it is filling (`disk_filling`, above: a copy needs less than the room
+  waits for room; the cell reads its disk then (within that pass's time,
+  else at a later sleep's wait), so its owner is told it is filling (`disk_filling`, above: a copy needs less than the room
   where that is told, which the bridge asserts at build) and the glance
   counts it. Room its agent makes (`fragment offload`) moves it at a
   later sleep.
