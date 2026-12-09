@@ -6,8 +6,9 @@
 //! else starts nothing. Anyone else is refused. The shell's reads say who
 //! may choose it and where an agent runs. Taken off the platform it
 //! answers nothing, and put back it answers again. In the shell, an
-//! operator's New agent offers it, and one made so needs no computer and
-//! answers in its own chat. Valid and invalid.
+//! operator's New agent offers it, and one made so needs no computer,
+//! answers in its own chat, and leaves the roster when removed. Valid and
+//! invalid.
 
 use std::time::{Duration, Instant};
 
@@ -208,8 +209,19 @@ fn shell_ui(s: &mut Suite, api: &Api, op: &Keys, session: &str, juniper: &str) -
             && drawn,
         json!({ "agent": agent, "chat": chat, "hosted": hosted, "joined": joined, "runtime": runtime, "computers": computers.body, "shown": shown, "work": work, "drawn": drawn }),
     );
-    let off = api.signed(op, "DELETE", &format!("/api/platform/agents/{agent}"), None)?;
-    anyhow::ensure!(off.status == 200, "Rowan taken off at the end: {off}");
+    // removed (Settings' Remove deletes its fragment): it leaves the
+    // roster with no reload, and their other agent on the platform stays
+    let removed = api.signed(op, "DELETE", &format!("/api/f/{agent}"), None)?;
+    b.viewport(&page, 1280, 900, false)?;
+    b.until(&page, "!document.getElementById('layout').classList.contains('narrow') && document.getElementById('settings').getBoundingClientRect().width > 0", wait);
+    b.click(&page, "#settings")?;
+    let rowan = js(&format!("#settings-page [data-agent-face=\"{agent}\"]"));
+    let gone = b.until(&page, &format!("!document.querySelector({rowan}) && !!document.querySelector({card})"), wait);
+    s.ok(
+        "removed, it leaves the operator's Settings with no reload, and their other agent on the platform stays",
+        removed.status == 200 && gone,
+        json!({ "removed": removed.status, "gone": gone }),
+    );
     Ok(())
 }
 
