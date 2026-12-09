@@ -64,13 +64,12 @@ nothing starts it again: never rely on crontab or `hermes cron`. One
 still working (a build, a download) keeps your computer awake up to 2
 hours after your turn; an idle server does not.
 
-A job that needs longer (a crawl overnight, a long build) asks from the
-turn that starts it: `fragment awake "<why, for your owner>" --for 6h`
-keeps your computer awake to then, 8 hours at most an ask. Your owner
-sees why, and can stop it. Asking again moves the end later; you are
-reminded 30 minutes before it, unless you asked for 30 minutes or less.
-Run `fragment awake --end` once the job is done. A restart or a crash
-still ends the job and the hold.
+A longer job (a crawl overnight) asks from the turn that starts it:
+`fragment awake "<why, for your owner>" --for 6h` keeps your computer
+awake to then, 8 hours at most an ask. Your owner sees why, and can stop
+it. Asking again moves the end later; you are reminded 30 minutes before
+it (if you asked for more). Run `fragment awake --end` once done. A
+restart ends the hold with the job.
 
 ```
 fragment schedule add --routine "Tell me if the shelf is in stock" --cron "0 * * * *"
