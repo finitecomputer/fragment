@@ -1,7 +1,7 @@
 // The passkey door's page (passkeys.rs): sign in, enroll from an invite,
-// add a passkey, recover with a code. Served by the door itself from its
-// own origin; it loads nothing else. The browser's WebAuthn does the
-// ceremony; the door checks it.
+// add a passkey, get new recovery codes, recover with a code. Served by
+// the door itself from its own origin; it loads nothing else. The
+// browser's WebAuthn does the ceremony; the door checks it.
 "use strict";
 
 const main = document.querySelector("main");
@@ -65,7 +65,7 @@ function showCodes(codes, next) {
   box.hidden = false;
   box.querySelector("pre").textContent = codes.join("\n");
   const a = box.querySelector("a");
-  a.href = next;
+  if (a) a.href = next;
 }
 
 const signin = document.getElementById("signin");
@@ -102,13 +102,24 @@ add?.addEventListener("submit", (ev) => {
   });
 });
 
+const newcodes = document.getElementById("newcodes");
+newcodes?.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  run(newcodes, async () => {
+    const begun = await post("/passkeys/codes/begin", { email: newcodes.email.value });
+    const done = await post("/passkeys/codes/finish", { flow: begun.flow, credential: await get(begun.options) });
+    say("New recovery codes are made: the old ones no longer work.");
+    showCodes(done.recovery_codes);
+  });
+});
+
 const recover = document.getElementById("recover");
 recover?.addEventListener("submit", (ev) => {
   ev.preventDefault();
   run(recover, async () => {
     const begun = await post("/passkeys/recover/begin", { email: recover.email.value, code: recover.code.value });
     await post("/passkeys/recover/finish", { flow: begun.flow, credential: await create(begun.options) });
-    say("A new passkey is made, and that code is spent.");
+    say("A new passkey is made, and that code is spent. Your other passkeys no longer work.");
   });
 });
 

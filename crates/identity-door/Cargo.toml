@@ -33,8 +33,12 @@ hmac = "0.12"
 ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # passkeys (passkeys.rs): the WebAuthn relying party, Kanidm's maintained
-# crate, not a hand-rolled one; it links the system's OpenSSL
-webauthn-rs = "0.6"
+# crate, not a hand-rolled one; it links the system's OpenSSL. Its
+# `danger-allow-state-serialisation` lets a ceremony's state ride in the
+# browser, as its docs allow when the state is sealed and each is answered
+# once: the door seals it (state.rs) and keeps the ones spent
+# (passkeys.rs `spend`). It adds no crate.
+webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
 # an invite asked for by the door's inviter (passkeys.rs `asked_invite`):
 # signed by NIP-98, checked by the cell's own verifier; its key named as
 # the platform names keys (an npub or 64 hex)

@@ -150,7 +150,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     let page = b.open_watched("about:blank")?;
     let phone = b.authenticator(&page)?;
     let ada = "ada@home.e2e.test";
-    let (asked, _, _) = ask(api, port, inviter, ada, "embed")?;
+    let (asked, _, _) = ask(port, inviter, ada, "embed")?;
     let invite = asked.body["invite"].as_str().unwrap_or("").to_string();
     b.navigate(&page, &invite)?;
     anyhow::ensure!(ready(&mut b, &page), "the invite's page is ready");
