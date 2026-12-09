@@ -747,6 +747,15 @@ mod tests {
             assert_eq!(bound, classes, "every one of the cell's classes");
             assert!(a["durable_objects"]["bindings"].as_array().unwrap().iter().all(|b| b["script_name"] == v["name"]), "each by the cell's script: {a}");
         }
+        // each config a node writes beside the project's own is one git
+        // ignores: a `--no-build` deploy ships only a clean checkout's build
+        // (`build::checkout_commit_at`), which a dev run leaves clean
+        let (cell, [admin, cleaner]) = celld_config(&dir).unwrap();
+        for written in [crate::local_config(&dir), crate::admin_local_config(&dir), crate::cleaner_local_config(&dir), cell, admin, cleaner] {
+            let path = crate::cell_dir().join(written.file_name().unwrap());
+            let ignored = std::process::Command::new("git").args(["check-ignore", "-q"]).arg(&path).current_dir(crate::cell_dir()).status().unwrap();
+            assert!(ignored.success(), "{} is a file git ignores", path.display());
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
