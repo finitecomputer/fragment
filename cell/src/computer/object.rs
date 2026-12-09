@@ -14,6 +14,7 @@ use fragment_core::computer::{
     SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_CLEAN_MS, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
 };
 use fragment_core::computer::fpac;
+use fragment_core::computer::written::{self, Written};
 use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
 use fragment_core::ledger::uses;
 use fragment_core::ledger::{Meter, Month, Spend};
@@ -416,6 +417,9 @@ enum MetaKey {
     /// What it last counted of what it keeps in the bucket, and the row
     /// that count left owed to its owner's ledger (`fragment_core::computer::Stored`).
     Stored,
+    /// What its disk's writes were charged up to, and its row owed
+    /// (`fragment_core::computer::written::Written`, a text of its own).
+    Written,
     /// The test lever's age floor for its disk's cleaner (`clean-age`), in ms:
     /// a test fleet's disk has nothing a day old.
     CleanAge,
@@ -476,6 +480,7 @@ impl MetaKey {
             MetaKey::MoveFail => "move_fail",
             MetaKey::MoveStep => "move_step",
             MetaKey::Stored => "stored",
+            MetaKey::Written => "written",
             MetaKey::CleanAge => "clean_age",
             MetaKey::Cleaned => "cleaned",
             MetaKey::Clock => "clock",
@@ -857,6 +862,48 @@ async fn send_stored(env: &Env, sql: &SqlStorage, id: &str, owner: &str, mut sto
     Ok(stored)
 }
 
+/// What its disk's writes were charged up to (`Written`): none when it has
+/// no row, or one this release does not read (logged), so its next count
+/// starts afresh and charges nothing. A read that failed is an error.
+fn written_of(sql: &SqlStorage) -> CellResult<Option<Written>> {
+    let rows: Vec<Value> = sql.exec("SELECT value FROM meta WHERE key = ?", vec![MetaKey::Written.key().into()])?.to_array()?;
+    let Some(text) = rows.first().and_then(|r| r["value"].as_str()) else { return Ok(None) };
+    Ok(Written::read(text).or_else(|| {
+        console_error!("computer written: an unread row, counted afresh: {text}");
+        None
+    }))
+}
+
+/// Its disk's writes as charged kept, unless it was wiped since (as
+/// `set_stored_of`).
+fn set_written_of(sql: &SqlStorage, written: &Written) -> CellResult<()> {
+    let kept = sql.exec(
+        "INSERT INTO meta (key, value) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM wiped) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        vec![MetaKey::Written.key().into(), written.text().into()],
+    )?;
+    if kept.rows_written() == 0 {
+        return Err(wiped_computer());
+    }
+    Ok(())
+}
+
+/// Sends the row its disk's writes owe to `owner`'s ledger, and forgets it
+/// once the ledger has it, charged now or before, or refused for good
+/// (logged); a ledger that did not answer keeps it owed (as `send_stored`,
+/// its row's time in real time).
+async fn send_written(env: &Env, sql: &SqlStorage, id: &str, owner: &str, clock: Clock) -> CellResult<()> {
+    let Some(mut written) = written_of(sql)? else { return Ok(()) };
+    let Some(batch) = written.owed_batch(id).map(|b| clock.real(b)) else { return Ok(()) };
+    match crate::ledger::ask(env, owner, &batch).await {
+        Ok(metered) if metered.refused.is_empty() => {}
+        Ok(metered) => console_error!("computer written: {} refused: {:?}", batch.batch, metered.refused.first().map(|r| &r.why)),
+        Err(e) if e.refused.is_some() => console_error!("computer written: {} refused: {:?}", batch.batch, e.code),
+        Err(e) => return Err(e.into()),
+    }
+    written.took();
+    set_written_of(sql, &written)
+}
+
 /// What a count reads of its computer before it awaits anything
 /// (`ComputerCell::count_task`).
 struct Count {
@@ -865,6 +912,12 @@ struct Count {
     saves_bytes: u64,
     /// Its computer's clock, which its count's time reads.
     clock: Clock,
+    /// How long after a newer life a life's writes settle
+    /// (`written::SETTLE_MS`; a test fleet's `clean-age`, less).
+    settle_ms: i64,
+    /// Its newest start: every life before it was followed by a newer one,
+    /// whether or not that one wrote.
+    began: u64,
 }
 
 impl Count {
@@ -873,15 +926,29 @@ impl Count {
     /// not fit it is not counted this time: its count's time moves on
     /// nothing but the whole of it.
     async fn counted(&self, env: &Env, sql: &SqlStorage, mut stored: Stored) -> CellResult<Stored> {
+        // its disk's objects by life, FPAC's names alone: what each life wrote
+        let mut lives = Vec::new();
+        let mut by_life = |name: &str, size: u64| {
+            if let Some(epoch) = fpac::object_epoch(name) {
+                written::Life::add(&mut lives, epoch, size);
+            }
+        };
         let disk = match &self.disk {
             // the listing's own bound is real time, as js.rs reads it
-            Some(prefix) => js::blob_bytes_under(env, js::BLOBS, prefix, STORED_LIST_PAGES, js::now_ms() + STORED_LIST_MS)
+            Some(prefix) => js::blob_bytes_under(env, js::BLOBS, prefix, STORED_LIST_PAGES, js::now_ms() + STORED_LIST_MS, &mut by_life)
                 .await?
                 .ok_or_else(|| CellError::host(format!("its disk was not listed whole in one pass ({STORED_LIST_PAGES} pages, {STORED_LIST_MS} ms): not counted this time")))?,
             None => 0,
         };
-        stored.count(self.clock.now(), self.saves_bytes, disk);
+        let now = self.clock.now();
+        stored.count(now, self.saves_bytes, disk);
         set_stored_of(sql, &stored)?;
+        // and what its disk's lives wrote since the last count, from the same
+        // listing (none with no disk listed), from its row as it is now: a
+        // row owed sent before the listing is taken (Codex on PR 4)
+        if self.disk.is_some() {
+            set_written_of(sql, &Written::count_settling(written_of(sql)?.as_ref(), &lives, now, self.settle_ms, self.began))?;
+        }
         Ok(stored)
     }
 }
@@ -1844,7 +1911,9 @@ impl ComputerCell {
         }
         let now = self.now();
         let stored = self.stored()?;
-        let due = if self.counting.get() { now + STORED_PASS_MS } else if stored.owed_from_ms.is_some() { i64::MIN } else { stored.due_ms() };
+        // a row owed, its storage's or its disk writes', is sent at once
+        let owed = stored.owed_from_ms.is_some() || written_of(&self.sql())?.is_some_and(|w| w.owed.is_some());
+        let due = if self.counting.get() { now + STORED_PASS_MS } else if owed { i64::MIN } else { stored.due_ms() };
         Ok(Some(due.max(self.stored_retry_ms.get()).max(now)))
     }
 
@@ -1970,7 +2039,7 @@ impl ComputerCell {
             Some(ms) if self.cfg.test_hooks => ms,
             _ => fragment_core::computer::clean::CLEAN_AGE_MS_MIN,
         };
-        Ok(Some(crate::cleaner::Clean { computer: id.to_string(), head: head.encode(), back: disk.back.map(|b| b.encode()), age_ms_min, delete: self.cfg.disk_cleaner_deletes, until_ms: js::now_ms() + STORED_CLEAN_MS }))
+        Ok(Some(crate::cleaner::Clean { computer: id.to_string(), head: head.encode(), back: disk.back.map(|b| b.encode()), age_ms_min, delete: self.cfg.disk_cleaner_deletes, until_ms: js::now_ms() + STORED_CLEAN_MS, charged: Some(written_of(&self.sql())?.map_or(0, |w| w.settled)) }))
     }
 
     /// A count of what it keeps in the bucket, as a task holding its own
@@ -1991,17 +2060,32 @@ impl ComputerCell {
             self.set_meta(MetaKey::Stored, &stored.text())?;
         }
         let clock = self.clock();
-        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes(), clock };
+        // a test fleet's `clean-age` settles its lives' writes as soon: its
+        // disk has nothing a day old (as the cleaner's age floor)
+        let settle_ms = match self.meta(MetaKey::CleanAge)?.and_then(|ms| ms.parse().ok()) {
+            Some(ms) if self.cfg.test_hooks => ms,
+            _ => written::SETTLE_MS,
+        };
+        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes(), clock, settle_ms, began: self.lifecycle()?.generation() };
         let (env, sql, counting) = (self.env.clone(), self.sql(), self.counting.clone());
         counting.set(true);
         Ok(Box::pin(async move {
             let _ends = Ends(counting);
+            // its disk writes' row owed goes before its listing, which may
+            // fail on a disk grown past one pass (Codex on this change's
+            // first head): best effort, tried again after the count
+            if send {
+                if let Err(e) = send_written(&env, &sql, &id, &owner, clock).await {
+                    console_error!("computer written: not sent before its count: {:?}", e.code);
+                }
+            }
             // a row owed goes before any count after it: the count is the next pass's
             if stored.owed_from_ms.is_none() && clock.now() >= stored.due_ms() {
                 stored = count.counted(&env, &sql, stored).await?;
             }
             if send {
                 stored = send_stored(&env, &sql, &id, &owner, stored, clock).await?;
+                send_written(&env, &sql, &id, &owner, clock).await?;
             }
             Ok(stored)
         }))
