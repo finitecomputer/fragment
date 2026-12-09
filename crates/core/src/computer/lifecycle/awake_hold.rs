@@ -26,11 +26,22 @@ pub struct AwakeHold {
     pub reminded: bool,
 }
 
+impl AwakeHold {
+    /// Its reminder's key (`Action::Remind`): its start and its end, so a
+    /// later end asked is reminded of again, and a replay posts nothing new.
+    pub fn reminder_key(&self) -> String {
+        format!("awake:{}:{}", self.since_ms, self.until_ms)
+    }
+}
+
 /// What an agent is told `AWAKE_REMIND_MS` before its hold's end: a turn of
-/// its own, in its owner's home, which may say nothing.
-pub fn awake_reminder(reason: &str) -> String {
+/// its own, in its owner's home, which may say nothing. The platform's
+/// words alone: the routine is asked as its owner, and the hold's reason is
+/// its agent's, which a turn of another's may have put there (their words,
+/// never its owner's ask).
+pub fn awake_reminder() -> String {
     format!(
-        "Your computer stays awake for {} more minutes, then it can sleep. You asked it to stay awake for: \"{reason}\". If that job is still running and needs longer, run `fragment awake \"<why>\" --for <time>` now. If it is done, run `fragment awake --end`. Tell your person only what they need to know; say nothing otherwise.",
+        "Your computer stays awake for {} more minutes, then it can sleep: the awake hold you asked for (`fragment awake`) ends then. If the job you asked it for is still running and needs longer, run `fragment awake \"<why>\" --for <time>` now. If it is done, run `fragment awake --end`. Tell your person only what they need to know; say nothing otherwise.",
         AWAKE_REMIND_MS / 60_000
     )
 }
@@ -99,8 +110,16 @@ impl Lifecycle {
         }
         for h in self.awake.iter_mut().filter(|h| !h.reminded && now_ms >= h.until_ms - AWAKE_REMIND_MS) {
             h.reminded = true;
-            step.actions.push(Action::Remind { agent: h.agent.clone(), key: format!("awake:{}:{}", h.since_ms, h.until_ms), text: awake_reminder(&h.reason) });
+            step.actions.push(Action::Remind { agent: h.agent.clone(), key: h.reminder_key(), text: awake_reminder() });
         }
+    }
+
+    /// Whether a reminder (`Action::Remind`) is of a hold held still, as its
+    /// DO posts it: one its owner stopped, its agent ended or asked a later
+    /// end of meanwhile (heard while an action before it was under way) is
+    /// not, and is posted never.
+    pub fn awake_reminds_of(&self, agent: &str, key: &str) -> bool {
+        self.awake_holds().any(|h| h.agent == agent && h.reminder_key() == key)
     }
 
     /// An awake hold asked or ended (`Event::AwakeAsked`, `AwakeEnded`).

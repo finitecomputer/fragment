@@ -332,8 +332,9 @@ fn its_owner_is_told_of_a_hold_with_stop() {
 
 /// Goal (FIN-1198, approved on 2026-12-09: one reminder a hold): its agent
 /// is reminded of its hold's end `AWAKE_REMIND_MS` before it, once, as a
-/// routine on its own `tasks` keyed by its hold and its end, which says its
-/// reason and how to ask again or end; replayed, the same key. Asked again
+/// routine on its own `tasks` keyed by its hold and its end, which says how
+/// to ask again or end in the platform's words, never the hold's reason
+/// (its agent's, asked as its owner); replayed, the same key. Asked again
 /// later, the new end is reminded of again; asked with no more than
 /// `AWAKE_REMIND_MS` left, or again so, nothing (the asking turn knows).
 /// A hold stored before reminders is reminded once. Method: each event at
@@ -350,9 +351,21 @@ fn its_agent_is_reminded_once_before_its_end() {
     assert!(reminds(&l.apply(Event::Alarm, due - 1)).is_empty(), "not a ms before");
     let at_due = reminds(&l.apply(Event::Alarm, due));
     let key = format!("awake:{}:{until}", T + 11_000);
-    assert_eq!(at_due, vec![Action::Remind { agent: JUNIPER.into(), key: key.clone(), text: awake_reminder("an overnight crawl") }]);
+    assert_eq!(at_due, vec![Action::Remind { agent: JUNIPER.into(), key: key.clone(), text: awake_reminder() }]);
     let Action::Remind { text, .. } = &at_due[0] else { unreachable!() };
-    assert!(text.contains("30 more minutes") && text.contains("\"an overnight crawl\"") && text.contains("fragment awake --end") && text.contains("--for <time>"), "{text}");
+    assert!(text.contains("30 more minutes") && text.contains("fragment awake --end") && text.contains("--for <time>"), "{text}");
+    assert!(!text.contains("crawl"), "the platform's words, never its agent's reason, in a routine asked as its owner: {text}");
+    assert_eq!(key, l.awake[0].reminder_key());
+    // as its DO posts it: of a hold held still, never one ended or moved
+    // meanwhile (an owner's Stop heard while a save before it was under way)
+    assert!(l.awake_reminds_of(JUNIPER, &key) && !l.awake_reminds_of(FRED, &key));
+    let mut stopped = l.clone();
+    stopped.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: Some(T + 11_000) }, due + 10);
+    assert!(!stopped.awake_reminds_of(JUNIPER, &key), "stopped meanwhile: posted never");
+    let mut moved = l.clone();
+    moved.apply(Event::Opened { socket: Socket::Keepalive }, due + 10);
+    ask(&mut moved, JUNIPER, 2 * HOUR, due + 20);
+    assert!(!moved.awake_reminds_of(JUNIPER, &key), "a later end asked meanwhile: its own reminder, not this one");
     assert!(reminds(&l.apply(Event::Alarm, due + 1)).is_empty() && reminds(&l.apply(Event::Alarm, due + 60_000)).is_empty(), "once");
     // stored, read again: reminded still, never again
     let text = serde_json::to_string(&l).unwrap();
@@ -368,7 +381,7 @@ fn its_agent_is_reminded_once_before_its_end() {
     let s = ask(&mut l, JUNIPER, 2 * HOUR, due + 240_000);
     l.apply(Event::Closed { socket: Socket::Keepalive }, due + 250_000);
     assert!(reminds(&s).is_empty() && l.awake[0].until_ms == later && !l.awake[0].reminded, "{l:?}");
-    assert_eq!(reminds(&l.apply(Event::Alarm, later - AWAKE_REMIND_MS)), vec![Action::Remind { agent: JUNIPER.into(), key: format!("awake:{}:{later}", T + 11_000), text: awake_reminder("an overnight crawl") }]);
+    assert_eq!(reminds(&l.apply(Event::Alarm, later - AWAKE_REMIND_MS)), vec![Action::Remind { agent: JUNIPER.into(), key: format!("awake:{}:{later}", T + 11_000), text: awake_reminder() }]);
     // a hold asked with no more than AWAKE_REMIND_MS left: never reminded
     let mut l = Lifecycle::new();
     started(&mut l, T);

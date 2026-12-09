@@ -28,7 +28,7 @@ const CHECKS: [&str; 8] = [
     "an ask for longer than 8 hours, with no reason, or as an agent not on the computer, is refused before its computer keeps anything",
     "its owner is told: the agent's words, when it can sleep again, and Stop, on the agent's chat; asked again sooner, its end stays",
     "held past its idle wait (its clock moved on 30 minutes after its turn), it stays awake, its work saved, still told",
-    "its agent is reminded once, 30 minutes before its end: a routine on its own tasks, as its owner's ask, its words and how to ask again or end",
+    "its agent is reminded once, 30 minutes before its end: a routine on its own tasks, as its owner's ask, how to ask again or end in the platform's words, never its own",
     "its owner's page shows the hold docked in the agent's chat, at 1280 and 390 px, light and dark",
     "its owner's Stop, pressed on that page, ends the hold and it sleeps at once, told no more; no one else stops it, a Stop of an older hold's notice ends none newer, and a Stop again is nothing",
     "the agent's own end (fragment awake --end) lets it sleep too: its hold and its notice gone",
@@ -175,7 +175,7 @@ pub fn awake(s: &mut Suite, api: &Api) -> Result<()> {
     let words = reminder["body"]["text"].as_str().unwrap_or_default();
     s.ok(
         CHECKS[4],
-        came && all.len() == 1 && reminder["body"].get("chat").is_none() && words.contains("\"the crawl, part two\"") && words.contains("fragment awake --end") && phase(api, &owner, &id) == "awake",
+        came && all.len() == 1 && reminder["body"].get("chat").is_none() && !words.contains("crawl") && words.contains("fragment awake --end") && phase(api, &owner, &id) == "awake",
         json!({ "moved": moved, "routines": all }),
     );
     // its turn's idle wait passed, still held (its end 9 minutes on)
