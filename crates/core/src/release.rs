@@ -48,14 +48,6 @@ pub fn model_not_dispatched(code: fragment_proto::ErrorCode, refused_by: Option<
     code == fragment_proto::ErrorCode::Deploying && refused_by.is_some_and(valid)
 }
 
-/// The header a call into a platform object carries when its caller's
-/// release was deployed in (`FRAGMENT_DEPLOYED_AT`, whole seconds since
-/// 1970, set by `cargo xtask deploy`), beside `HEADER`. No release reads it
-/// now: one before this restarted an object onto a newer caller's release
-/// by it, so it stays on every call, and is never renamed, until no such
-/// release can be live (docs/technical-debt-ledger.md).
-pub const DEPLOYED: &str = "x-fragment-release-deployed";
-
 /// A deploy time's most digits: seconds since 1970 until the year 33658.
 pub const DEPLOYED_MAX_DIGITS: usize = 12;
 
@@ -121,9 +113,9 @@ impl Skew {
     }
 }
 
-/// A deploy time as a call or a deployment names it (`DEPLOYED`,
-/// `FRAGMENT_DEPLOYED_AT`): 1 to `DEPLOYED_MAX_DIGITS` ASCII digits, or
-/// `None`, as a call from before deploy times were named carries none.
+/// A deploy time as a deployment names it (`FRAGMENT_DEPLOYED_AT`, whole
+/// seconds since 1970, set by `cargo xtask deploy`): 1 to
+/// `DEPLOYED_MAX_DIGITS` ASCII digits, else `None`.
 pub fn deployed(v: &str) -> Option<u64> {
     if v.is_empty() || v.len() > DEPLOYED_MAX_DIGITS || !v.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -218,7 +210,6 @@ mod tests {
     fn the_refusal_between_releases_keeps_its_names() {
         assert_eq!(HEADER, "x-fragment-release");
         assert_eq!(REFUSED, "x-fragment-release-refused");
-        assert_eq!(DEPLOYED, "x-fragment-release-deployed");
         assert_eq!(fragment_proto::ErrorCode::Deploying.status(), 503);
         assert_eq!(serde_json::to_value(fragment_proto::ErrorCode::Deploying).unwrap(), "deploying");
     }

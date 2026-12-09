@@ -291,37 +291,57 @@ async fn a_join_is_followed_without_a_listing() {
     bridge.stop().await;
 }
 
+/// A burst's notices (`a_burst_of_notices_is_two_reads`): each record moves
+/// the engine's cursor, its state synced to disk each time, so a slow disk
+/// takes seconds for a thousand.
+const BURST: u32 = 100;
+// fewer than a page, so each read of the burst is one page asked (a read
+// asks for the next page whenever one comes back full): the fake counts pages
+const _: () = assert!(BURST < fragment_bridge::limits::CATCHUP_PAGE_RECORDS);
+
 /// Goal (FIN-1133): notices that come while a chat is read fold into one
-/// read after it, however many come: a burst of a thousand records, each
-/// with its notice, is two reads at most. Method: the chat's reads held
-/// while a thousand records of a kind no turn starts at are written at
-/// once, so the burst all comes while its first read is under way (on a
-/// slow machine a read could otherwise end between notices, each then a
-/// read of its own), then let go.
+/// read after it, however many come: a burst of records, each with its
+/// notice, is two reads, and the chat's next message one more. Method,
+/// with no clock: the chat's reads held; the burst's first record, whose
+/// notice starts a read, which waits at the hold; the rest of the burst,
+/// then a record in a second chat. The bridge takes notices in the order
+/// its one socket brings them, so once that second chat is read, every
+/// notice of the burst was taken while the first read waited. Then the
+/// hold let go. Records of a kind no turn starts at. Before, the test
+/// counted a thousand records' reads after a fixed wait: a full page is
+/// two pages asked, so a fast machine counted three, and a slow one passed
+/// only because it was still feeding the records to its engine.
 #[tokio::test]
-async fn a_burst_of_notices_is_two_reads_at_most() {
+async fn a_burst_of_notices_is_two_reads() {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
     let talk = fake.chat("talk", &["juniper"]);
+    let mark = fake.chat("mark", &["juniper"]);
     let dir = support::dir("notices-burst");
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
-    following(&fake, 2).await;
-    let before = fake.with(|w| w.reads_of(&talk, "chat"));
+    following(&fake, 3).await;
+    let (before, marked) = fake.with(|w| (w.reads_of(&talk, "chat"), w.reads_of(&mark, "chat")));
     fake.with(|w| {
         w.hold_reads_of.insert(talk.clone());
-        for n in 0..1000 {
+        w.append(&talk, "chat", &person("paul"), json!({ "kind": "note", "n": 0 }));
+    });
+    fake.until(WAIT, "the burst's first read held", |w| w.reads_held == 1).await;
+    fake.with(|w| {
+        for n in 1..BURST {
             w.append(&talk, "chat", &person("paul"), json!({ "kind": "note", "n": n }));
         }
+        w.append(&mark, "chat", &person("paul"), json!({ "kind": "note" }));
     });
-    fake.until(WAIT, "a thousand notices sent", |w| w.notices_sent.iter().filter(|n| n.1 == talk).count() == 1000).await;
-    // every notice taken while the first read is held
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    fake.until(WAIT, "the second chat read, after every notice of the burst", |w| w.reads_of(&mark, "chat") > marked).await;
+    let held = fake.with(|w| (w.reads_held, w.reads_of(&talk, "chat")));
+    assert_eq!(held, (1, before), "the burst's first read still held, and no other");
     fake.with(|w| w.hold_reads_of.remove(&talk));
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let reads = fake.with(|w| w.reads_of(&talk, "chat")) - before;
-    assert!((1..=2).contains(&reads), "a thousand notices, {reads} reads");
-    // and it reads on as ever
+    fake.until(WAIT, "the first read and the one the burst owes", |w| w.reads_of(&talk, "chat") >= before + 2).await;
+    // and it reads on as ever: the next message is read after any read
+    // still owed (a chat's reads are one at a time, in order)
     fake.say(&talk, &person("paul"), json!({ "text": "still there?" }));
     fake.until(WAIT, "its reply", |w| replies(w, &talk).len() == 1).await;
+    let reads = fake.with(|w| w.reads_of(&talk, "chat")) - before;
+    assert_eq!(reads, 3, "{BURST} notices are two reads, and the next message one more");
     bridge.stop().await;
 }
 
