@@ -3197,7 +3197,10 @@ impl ComputerCell {
         // its first signal's time, a stop kept for its flush already begun
         let kept = self.flush_kept_for(generation);
         let mut signalled = self.flushing_since(generation);
-        let within = |since: i64| fpac::flush_wait_ms(since, self.now(), kept) > 0;
+        // what it keeps now: its exit wait alone once its final flush
+        // landed, nothing left to ship (FIN-1194)
+        let keeps = || fpac::flush_keeps_ms(kept, self.flushed(generation));
+        let within = |since: i64| fpac::flush_wait_ms(since, self.now(), keeps()) > 0;
         if self.container_running().await {
             if signalled.is_none() && !look {
                 // the lever's outage of its route, from this signal
@@ -3224,7 +3227,7 @@ impl ComputerCell {
             // a look waits for nothing; a stop, its exit wait, never past what it keeps
             let wait = match (look, signalled) {
                 (true, _) => 0,
-                (false, Some(since)) => fpac::flush_wait_ms(since, self.now(), kept),
+                (false, Some(since)) => fpac::flush_wait_ms(since, self.now(), keeps()),
                 (false, None) => DISK_EXIT_WAIT_MS,
             };
             exited = wait > 0 && self.call("exited", &[JsValue::from_f64(wait as f64)]).await.ok().and_then(|r| r.as_bool()) == Some(true);
@@ -3262,8 +3265,7 @@ impl ComputerCell {
             Some((d, status, ms)) if d == generation => (status, ms),
             _ => (None, 0),
         };
-        // its final flush posts a clean head of its own life
-        let clean = self.disk().ok().flatten().and_then(|d| d.head).is_some_and(|h| h.epoch == generation && h.clean);
+        let clean = self.flushed(generation);
         // its stop's time from its first signal, a stop kept for its flush too
         let facts = SleepFacts { generation, unshipped: status.map(|s| s.unshipped_bytes), misses: status.map(|s| s.misses), refetches: status.map(|s| s.refetches), drain_ms, stop_ms: self.now() - signalled.unwrap_or(t0), exited, clean };
         console_log!("{}", start_line::sleep_line(id, &facts));
@@ -3276,6 +3278,13 @@ impl ComputerCell {
         // a final flush that posted no clean head: its last moments' writes
         // may not have shipped, and its life ends unsaved, saying so
         Some(if clean { Event::Asleep { generation } } else { Event::AsleepUnshipped { generation } })
+    }
+
+    /// Whether start `generation`'s final flush landed: its disk's head is
+    /// that life's own, marked clean (FPAC marks it only once its last
+    /// flush shipped everything).
+    fn flushed(&self, generation: u64) -> bool {
+        self.disk().ok().flatten().and_then(|d| d.head).is_some_and(|h| h.epoch == generation && h.clean)
     }
 
     /// When start `generation`'s disk's sleep first signalled its guest
@@ -3322,8 +3331,7 @@ impl ComputerCell {
     /// alarm's look: Codex on #1552).
     fn stopped(&self, generation: u64) -> Event {
         let on_disk = self.lifecycle().is_ok_and(|l| l.disk());
-        let clean = || self.disk().ok().flatten().and_then(|d| d.head).is_some_and(|h| h.epoch == generation && h.clean);
-        if on_disk && !clean() {
+        if on_disk && !self.flushed(generation) {
             Event::AsleepUnshipped { generation }
         } else {
             Event::Asleep { generation }

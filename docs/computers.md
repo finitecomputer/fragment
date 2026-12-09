@@ -692,15 +692,20 @@ the deployment does not put on disks.
   process left holding `/data` made FPAC freeze it instead, and that
   process's next write waited beyond any signal, so its container never
   exited (FIN-1175). The DO waits for the container to exit
-  (`DISK_EXIT_WAIT_MS`), destroys it, and logs its sleep's line. A final
-  flush that cannot land (its store unreachable: FPAC tries again) keeps
-  the container (FIN-783): signalled once (its runtime's idle stop moved
-  past its guest's wait first, so that safety net doesn't cut it short),
-  each wait for its exit never past what it keeps, its stop looked at
-  every minute, until the flush lands and it exits, or what it keeps
-  passes from that signal: the unsaved bound its start told its guest
-  (`fpac::flush_kept_ms`: never under its exit wait, at most five
-  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), and its
+  (`DISK_EXIT_WAIT_MS`, 150 s from its signal), destroys it, and logs its
+  sleep's line. Past that wait, only a final flush that has not landed
+  keeps the container: once that life's head is posted clean (FPAC marks
+  it only after its last flush shipped everything), nothing is left to
+  ship, and a guest still up is destroyed (FIN-1194:
+  `fpac::flush_keeps_ms`). A final flush that cannot land (its store
+  unreachable: FPAC tries again) keeps the container (FIN-783): signalled
+  once (its runtime's idle stop moved past its guest's wait first, so
+  that safety net doesn't cut it short), each wait for its exit never
+  past what it keeps, its stop looked at every minute, until it exits,
+  or the flush lands (its head clean: a guest still up is destroyed at
+  that look), or what it keeps passes from that signal: the unsaved
+  bound its start told its guest (`fpac::flush_kept_ms`: never under its
+  exit wait, at most five hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), and its
   daemon asks its storage again until it answers (FPAC v0.1.1: its final
   checkpoint's map page loads too), so the platform's destroy, not the
   guest, ends one that never lands; a destroy
@@ -1161,7 +1166,9 @@ ends, at most 512 bytes:
 read them (left out when unread); `drainMs` the wait, `stopMs` the
 signal to the container gone; `exited`, its guest exited within
 `DISK_EXIT_WAIT_MS`; `clean`, its head after it is that life's and marks
-a clean sleep (the next mount replays nothing).
+a clean sleep (the next mount replays nothing). Unexited and clean is a
+guest that stayed up past a flush that landed, destroyed once its exit
+wait passed.
 
 ### Bounds
 

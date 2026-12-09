@@ -245,6 +245,44 @@ pub async fn write_at_stop() {
     }
 }
 
+/// How long `linger-at-stop` keeps its bridge up past its disk's final
+/// flush, in seconds (0: not asked), and when that ends, once its first
+/// exit path reached it.
+static LINGER_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LINGER_UNTIL: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
+/// The most `linger-at-stop` asks: past any unsaved bound a lane runs.
+const LINGER_S_MAX: u64 = 3_600;
+
+/// `linger-at-stop <seconds>`: its bridge stays up that long past its
+/// disk's final flush, at most `LINGER_S_MAX`, as a guest that has shipped
+/// everything and posted its clean head but does not exit (FIN-1194's
+/// lane). The stub's bridge is its container's init, so its container
+/// stays up with it, until the platform destroys it.
+fn linger_at_stop(rest: &str) -> String {
+    match rest.parse::<u64>() {
+        Ok(s) if (1..=LINGER_S_MAX).contains(&s) => {
+            LINGER_S.store(s, std::sync::atomic::Ordering::SeqCst);
+            format!("linger at stop: {s} s")
+        }
+        _ => format!("say `linger-at-stop <seconds>`, 1 to {LINGER_S_MAX}"),
+    }
+}
+
+/// The wait `linger-at-stop` asked for, made now (its bridge's stop, past
+/// its final flush): every exit path that reaches it waits until the same
+/// end, counted from the first. Nothing when none was asked.
+pub async fn linger() {
+    let s = LINGER_S.load(std::sync::atomic::Ordering::SeqCst);
+    if s == 0 {
+        return;
+    }
+    let until = *LINGER_UNTIL.get_or_init(|| {
+        crate::ev!("script.linger_at_stop", { "s": s });
+        tokio::time::Instant::now() + Duration::from_secs(s)
+    });
+    tokio::time::sleep_until(until).await;
+}
+
 /// `fill-data <path> <MiB> [text]`: a file of that many MiB under the data
 /// root, at most `FILL_MIB_MAX`, of bytes that do not compress, or with
 /// `text` of numbered lines that do.
@@ -1128,6 +1166,9 @@ async fn turn(cfg: ScriptConfig, ts: TurnStart, mut rx: mpsc::Receiver<Heard>, e
     if let Some(rest) = ts.text.strip_prefix("at-stop ") {
         reply = at_stop(&cfg.data, rest.trim());
     }
+    if let Some(rest) = ts.text.strip_prefix("linger-at-stop ") {
+        reply = linger_at_stop(rest.trim());
+    }
     if let Some(rest) = ts.text.strip_prefix("fill-data ") {
         reply = fill_data(&cfg.data, rest.trim()).await;
     }
@@ -1367,6 +1408,16 @@ mod tests {
         for bad in ["ftp://a.test/x", "a.test/x", "https://:443/x", "https://a.test:x/"] {
             assert!(fetch_url(bad).is_err(), "{bad}");
         }
+    }
+
+    /// `linger-at-stop`'s seconds: 1 to `LINGER_S_MAX`; anything else is
+    /// refused, saying how.
+    #[test]
+    fn linger_at_stop_takes_its_seconds_within_its_bound() {
+        for bad in ["", "0", "-1", "x", "1.5", "3601"] {
+            assert!(linger_at_stop(bad).starts_with("say `linger-at-stop"), "{bad}");
+        }
+        assert_eq!(linger_at_stop("2400"), "linger at stop: 2400 s");
     }
 
     /// A rule is a word said, never text a word carries: `slowly` and
