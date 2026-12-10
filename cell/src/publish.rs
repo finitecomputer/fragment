@@ -21,9 +21,10 @@ use crate::js;
 const DEPLOY_ATTEMPTS: usize = 5;
 
 /// Where a deploy left `live`, and whether `live` moved from where the
-/// deploy found it. One that found main's files live already (live at
-/// main's tip, or a restore of it after a rollback) commits nothing and
-/// leaves it where it was: `moved` false.
+/// deploy found it (by the deploy, by its template's seed in the same
+/// call, or by another writer meanwhile). One that found main's files live
+/// already (live at main's tip, or a restore of it after a rollback)
+/// commits nothing and leaves it where it was: `moved` false.
 pub(crate) struct WentLive {
     pub(crate) tip: String,
     pub(crate) moved: bool,
@@ -303,9 +304,12 @@ impl FragmentCell {
     /// merge: `Cs::promote_live`), each guarded against a `live` that moved
     /// meanwhile. Answers the new tip, and whether live moved.
     pub(crate) async fn go_live(&self, principal: &str, message: &str) -> CellResult<WentLive> {
-        // (a deploy before its template's first commit lands that first: `repo_ready`)
+        // a deploy before its template's first commit lands that first, and
+        // the seed's own deploy makes live (`repo_ready`): this call made it
+        let seeds = self.stage()?.waits_template();
         let repo = self.repo_ready().await?;
-        self.go_live_in(&repo, principal, message).await
+        let went = self.go_live_in(&repo, principal, message).await?;
+        Ok(WentLive { moved: went.moved || seeds, ..went })
     }
 
     /// [`Self::go_live`] in `repo`, made: the template's seed's own.
@@ -332,12 +336,20 @@ impl FragmentCell {
                 }
             };
             if let Some(tip) = moved {
-                // the pin follows now; failing that, the poll backstop
-                if let Err(e) = self.interpret(&["live"]).await {
-                    self.event("deploy.refresh-failed", &e.message, json!({ "live": tip }));
-                    self.may_lag().await?;
-                }
-                return Ok(WentLive { moved: found.as_ref() != Some(&tip), tip });
+                // the pin follows now, reading live as it stands under the
+                // plane lock (another's rollback meanwhile included);
+                // failing that, the poll backstop
+                let stands = match self.interpret(&["live"]).await {
+                    Ok(read) => read.into_iter().find(|(which, _)| which == "live").and_then(|(_, pin)| pin.to),
+                    Err(e) => {
+                        self.event("deploy.refresh-failed", &e.message, json!({ "live": tip }));
+                        self.may_lag().await?;
+                        None
+                    }
+                };
+                // live not where this deploy found it, by its step or another's
+                let moved = found.as_ref() != Some(&tip) || stands.is_some_and(|s| found.as_ref() != Some(&s));
+                return Ok(WentLive { moved, tip });
             }
         }
         Err(CellError::new(ErrorCode::UpstreamFailed, format!("live kept moving under {DEPLOY_ATTEMPTS} deploys; try again")))
