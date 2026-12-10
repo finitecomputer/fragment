@@ -2542,8 +2542,9 @@ self-hosted box names the release it was packed with
 ### Operations as MCP tools (`fragment mcp`)
 
 `fragment mcp <fragment> [--write]` serves a fragment's described
-operations as MCP tools over stdio (cli/src/mcp.rs, which states the
-mapping; cli/GUIDE.md, "Your operations as tools"). The platform serves
+operations as MCP tools over stdio (cli/src/mcp.rs; `fragment_core::tools`
+states the mapping, which the platform's agent offers from too;
+cli/GUIDE.md, "Your operations as tools"). The platform serves
 nothing new for it: it reads `GET status` and calls `POST ops/{op}`, and
 its `fragment-search` and `fragment-quote` tools `POST /api/search` and
 `POST /api/ledger/quote`, signed as every CLI request is.
@@ -2829,7 +2830,13 @@ it, else one that mentions its name or label, else, naming no agent, it
 when it is the chat's first agent (`fragment_core::heard`, as the bridge
 reads them). Its records are the chat-records contract's
 (docs/chat-records.md): `turn.start`, its draft, its reply and `turn.end`,
-each signed by its agent fragment as a computer's guest's are.
+each signed by its agent fragment as a computer's guest's are. Its tools
+only read (`fragment_core::tools::agent`): the fragments it may, one's
+status and the queries it may call there, a query, a file, a search
+across fragments and a quote, each a call of this API through its
+egress, whom it is for decided as a computer's agent's calls are
+(`mandate::signs`: its owner, as an editor at most, or the asker whose
+turn is open).
 
 | method & path | who | body → answer |
 | --- | --- | --- |
