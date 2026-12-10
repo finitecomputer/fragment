@@ -616,16 +616,20 @@ struct Warmed {
 /// `parts` (at least one) contiguous parts at once, and keeps none of it.
 /// None when there is no such file.
 fn warm(link: &Path, max: u64, parts: u64) -> Result<Option<Warmed>, String> {
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
     let t = Instant::now();
     let said = |e: std::io::Error| format!("{}: {e}", link.display());
-    // looked at before it is opened: a pipe's open would wait for a writer
-    let m = match std::fs::metadata(link) {
+    // opened without waiting (a pipe's open would wait for a writer), then
+    // looked at: what is read is what was looked at, whatever the link
+    // names by then
+    let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(link) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Ok(m) if !m.is_file() => return Err(format!("{}: not a file", link.display())),
         r => r.map_err(said)?,
     };
-    let f = std::fs::File::open(link).map_err(said)?;
+    let m = f.metadata().map_err(said)?;
+    if !m.is_file() {
+        return Err(format!("{}: not a file", link.display()));
+    }
     let version = std::fs::read_link(link).ok().and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
     let len = m.len().min(max);
     let each = len.div_ceil(parts.max(1)).max(1);
@@ -2538,6 +2542,14 @@ mod tests {
 
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&versions, &link).unwrap();
+        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap_err().ends_with("not a file"));
+        // a pipe no one writes: refused at once, never waited on
+        let pipe = versions.join("pipe");
+        let c = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid C string, for this call alone.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
         assert!(warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap_err().ends_with("not a file"));
 
         std::fs::remove_file(&link).unwrap();
