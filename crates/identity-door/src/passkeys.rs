@@ -762,27 +762,30 @@ mod tests {
         assert!(matches!(p.add_finish(&made, &Device::new().create(&options), 1_001), Err(PasskeyError::Refused(_))), "and makes one passkey");
         assert_eq!(sign_in(&p, &laptop, "hu@example.com", 1_002).unwrap().email, "hu@example.com");
 
+        // one add every 100 s, as a person's devices come: no flow
+        // spent here holds back the next, so the limit is what refuses
         let mut devices = vec![phone, laptop];
+        let mut now = 1_100;
         while devices.len() < PASSKEYS_MAX {
             let next = Device::long();
-            let (flow, options) = p.add_begin("hu@example.com", 1_003).unwrap();
-            let (made, options) = p.add_prove(&flow, &devices[0].get(&options), 1_003).unwrap();
-            p.add_finish(&made, &next.create(&options), 1_003).unwrap();
+            let (flow, options) = p.add_begin("hu@example.com", now).unwrap();
+            let (made, options) = p.add_prove(&flow, &devices[0].get(&options), now).unwrap();
+            p.add_finish(&made, &next.create(&options), now).unwrap();
             devices.push(next);
+            now += 100;
         }
-        let (flow, options) = p.add_begin("hu@example.com", 1_004).unwrap();
-        let (made, options) = p.add_prove(&flow, &devices[1].get(&options), 1_004).unwrap();
-        assert!(matches!(p.add_finish(&made, &Device::new().create(&options), 1_004), Err(PasskeyError::Refused(_))), "past PASSKEYS_MAX");
+        let (flow, options) = p.add_begin("hu@example.com", now).unwrap();
+        let (made, options) = p.add_prove(&flow, &devices[1].get(&options), now).unwrap();
+        let past = p.add_finish(&made, &Device::new().create(&options), now);
+        assert!(matches!(past, Err(PasskeyError::Refused(why)) if why.contains("as many passkeys")), "past PASSKEYS_MAX: {past:?}");
 
-        let (flow, _) = p.signin_begin(begun(), "hu@example.com", 1_005).unwrap();
+        let (flow, _) = p.signin_begin(begun(), "hu@example.com", now).unwrap();
         assert!(flow.len() < FLOW_BYTES_MAX * 9 / 10, "a sign-in's flow for PASSKEYS_MAX passkeys: {} bytes", flow.len());
         eprintln!("a sign-in's flow for {PASSKEYS_MAX} passkeys, {} of them with 1023-byte ids: {} bytes", PASSKEYS_MAX - 2, flow.len());
         let again = restarted(&p);
         assert_eq!(again.store.read().unwrap().by_email("hu@example.com").unwrap().passkeys.len(), PASSKEYS_MAX);
-        // two flows spent per passkey added fill the account's list: its
-        // next sign-in waits until they could no longer open
-        assert!(matches!(sign_in(&again, devices.last().unwrap(), "hu@example.com", 1_006), Err(PasskeyError::Refused(why)) if why.contains("try again")));
-        assert!(sign_in(&again, devices.last().unwrap(), "hu@example.com", 1_004 + FLOW_TTL_S).is_ok(), "a passkey added signs in after a restart");
+        assert!(sign_in(&again, devices.last().unwrap(), "hu@example.com", now + 1).is_ok(), "a passkey added signs in after a restart");
+        eprintln!("accounts.json, one such account: {} bytes", std::fs::metadata(d.join("accounts.json")).unwrap().len());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
