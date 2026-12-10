@@ -390,8 +390,8 @@ fn base_path(shared: &Shared) -> String {
     shared.config.public_url.path().trim_end_matches('/').to_string()
 }
 
-/// A passkey door's script and invite page: `GET /passkeys.js`, `GET
-/// /invite/<token>`.
+/// A passkey door's pages and script: `GET /passkeys.js`, `GET
+/// /passkeys` (add one), `GET /invite/<token>`.
 fn passkey_route(shared: &Shared, passkeys: &Passkeys, method: &Method, path: &str, _req: &Request<Incoming>) -> Option<Response<Full<Bytes>>> {
     if method != Method::GET {
         return None;
@@ -403,6 +403,7 @@ fn passkey_route(shared: &Shared, passkeys: &Passkeys, method: &Method, path: &s
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
             Some(resp)
         }
+        "/passkeys" => Some(html(StatusCode::OK, pages::manage(&base))),
         _ => {
             let invite = path.strip_prefix("/invite/")?;
             if invite.len() != INVITE_BYTES || !invite.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -532,6 +533,18 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 passkeys.enroll_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 let next = shared.config.clients.first().and_then(|c| c.redirect_uris.first()).map(|u| format!("{}/", u.origin().ascii_serialization())).unwrap_or_default();
                 json!({ "continue": next })
+            }
+            "/passkeys/add/begin" => {
+                let (flow, options) = passkeys.add_begin(need(&step.email, "an email")?, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/add/prove" => {
+                let (flow, options) = passkeys.add_prove(flow(&step.flow)?, &credential(&step.credential)?, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/add/finish" => {
+                passkeys.add_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
+                json!({ "ok": true })
             }
             _ => return Err(PasskeyError::Refused("no such step")),
         })

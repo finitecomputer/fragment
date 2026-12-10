@@ -1,5 +1,5 @@
-//! The passkey door's pages: sign in, and enroll from an invite. Each is
-//! one small HTML page and the door's own script (door.js), from the
+//! The passkey door's pages: sign in, enroll from an invite, and add a
+//! passkey. Each is one small HTML page and the door's own script (door.js), from the
 //! door's own origin, nothing loaded from anywhere else; every value in
 //! them is escaped.
 
@@ -35,7 +35,8 @@ pub fn signin(base: &str, sealed: &str, hint: Option<&str>) -> String {
         &[("base", base), ("state", sealed)],
         &format!(
             "<form id=\"signin\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Email\" value=\"{hint}\" required>\
-<button>Sign in with your passkey</button></form>"
+<button>Sign in with your passkey</button></form><p><a href=\"{}/passkeys\">Add a passkey on another device</a></p>",
+            esc(base)
         ),
     )
 }
@@ -53,6 +54,16 @@ pub fn enroll(base: &str, invite: &str, email: &str) -> String {
     )
 }
 
+/// Another passkey, approved by one of the account's own.
+pub fn manage(base: &str) -> String {
+    page(
+        "Passkeys",
+        &[("base", base)],
+        "<form id=\"add\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Email\" required>\
+<button>Add a passkey (use one you have first)</button></form>",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +78,6 @@ mod tests {
         assert_eq!(p.matches("<script").count(), 1, "one script, the door's own");
         let e = enroll("/__door", "tok", "a<b@example.com");
         assert!(e.contains("a&lt;b@example.com") && e.contains("data-invite=\"tok\""));
-        assert!(!p.contains("http") && !e.contains("http"), "nothing loaded from elsewhere");
+        assert!(!p.contains("http") && !e.contains("http") && !manage("/__door").contains("http"), "nothing loaded from elsewhere");
     }
 }
