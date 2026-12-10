@@ -32,7 +32,22 @@ hkdf = "0.12"
 hmac = "0.12"
 ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# passkeys (passkeys.rs): the WebAuthn relying party, Kanidm's maintained
+# crate, not a hand-rolled one; its signatures are checked by RustCrypto's
+# p256, ecdsa and rsa (crypto-glue), no OpenSSL. Its
+# `danger-allow-state-serialisation` lets a ceremony's state ride in the
+# browser, as its docs allow when the state is sealed and each is answered
+# once: the door seals it (state.rs), and each account keeps the sign-ins
+# it answered lately (passkeys.rs `spend`).
+webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
+# an invite asked for by the door's inviter (passkeys.rs `asked_invite`):
+# signed by NIP-98, checked by the cell's own verifier; its key named as
+# the platform names keys (an npub or 64 hex)
+fragment-nip98 = { path = "../nip98" }
+fragment-core = { path = "../core" }
 
 [dev-dependencies]
 # the OpenID Connect provider, faked (strict, or shaped as tsidp)
 fragment-fakes = { path = "../fakes" }
+# an inviter's asks, signed with fixed keys
+fragment-nip98 = { path = "../nip98", features = ["signer"] }
