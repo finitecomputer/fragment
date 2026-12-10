@@ -799,10 +799,14 @@ names no life yet (docs/technical-debt-ledger.md).
 
 A top-level GET or HEAD navigation whose `Accept` names `text/html`, that
 no session admits (401), goes to `<platform>/auth/fragment?name=&return=`
-(`302`, `no-store`). Any other platform refusal a browser navigates to on a
-fragment's origin is a small page with the refusal's status ("You need to
-sign in", "You don't have access to X" with Request access: Asking for
-access, "This link has changed"); an API
+(`302`, `no-store`). So does one the fragment refuses (403) to the person
+its session there names while an invite to it waits on their emails and
+the fragment does not know them (FIN-1092): that page shows the invite
+first, whatever they opened before. Only their own invites are looked
+for; anyone else is refused as below. Any other platform refusal a
+browser navigates to on a fragment's origin is a small page with the
+refusal's status ("You need to sign in", "You don't have access to X"
+with Request access: Asking for access, "This link has changed"); an API
 call, fetch, operation, socket, or a request not asking for HTML keeps the
 JSON error. An app's own answers pass as they are (the fragment marks its
 refusals with `x-fragment-refusal`, dropped before any answer leaves).

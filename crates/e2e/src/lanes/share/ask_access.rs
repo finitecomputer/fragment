@@ -51,7 +51,7 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
         ("sec-fetch-mode", "navigate".to_string()),
         ("sec-fetch-site", "none".to_string()),
     ];
-    let r = api.call(Call { method: "GET", url: api.site_url(&name, ""), cookie: Some(format!("fragment_site={cookie}")), extra: navigation, ..Call::default() })?;
+    let r = api.call(Call { method: "GET", url: api.site_url(&name, ""), cookie: Some(format!("fragment_site={cookie}")), extra: navigation.clone(), ..Call::default() })?;
     s.ok(
         "a fragment refuses someone not in it (403) with Request access, a link to the platform's page for it",
         r.status == 403 && r.text.contains("You don't have access to") && r.text.contains(&format!("{platform}/auth/fragment/ask?name={name}&amp;return=")),
@@ -127,6 +127,26 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
         "its Share as editor is the owner's own invite to the requester's email, which waits for their yes, mailed to them; the request is gone from the owner's notices",
         shared.status == 200 && shared.body["invited"]["email"] == ann_email.as_str() && shared.body["invited"]["role"] == "editor" && !s.mail.sent_to(&ann_email).is_empty() && told()?.is_empty(),
         &shared,
+    );
+    // ---- invited after they opened it (FIN-1092): its address, their
+    // session there kept, shows the invite, not Request access; anyone
+    // else who said yes to it is refused there as before
+    let opened = |cookie: &str| api.call(Call { method: "GET", url: api.site_url(&name, ""), cookie: Some(format!("fragment_site={cookie}")), extra: navigation.clone(), ..Call::default() });
+    let r = opened(&cookie)?;
+    let to_invite = r.header("location").strip_prefix(platform.as_str()).unwrap_or_default().to_string();
+    s.ok(
+        "invited after they opened it, its address sends them to the invite (the fragment's sign-in, back to the page they opened), not Request access",
+        r.status == 302 && to_invite.starts_with(&format!("/auth/fragment?name={name}&return=%2F")),
+        &r,
+    );
+    let r = with_session(api, "GET", &to_invite, &ann_session)?;
+    s.ok("where it waits for their yes: You're invited, with Accept and open", r.status == 200 && r.text.contains("You're invited") && r.text.contains("Accept and open"), &r);
+    let (_, cal_session) = person(api)?;
+    let r = opened(&site_cookie(api, &cal_session, &name)?)?;
+    s.ok(
+        "someone else who said yes to it, not invited, is still refused there (403) with Request access, sent nowhere",
+        r.status == 403 && r.text.contains("You don't have access to") && r.text.contains(&format!("{platform}/auth/fragment/ask?name={name}&amp;return=")) && r.header("location").is_empty(),
+        &r,
     );
     let r = with_session(api, "GET", &page, &ann_session)?;
     s.ok("their request page, an invite waiting, sends them to it (the fragment's sign-in)", r.status == 302 && r.header("location").starts_with(&format!("/auth/fragment?name={name}&return=")), &r);

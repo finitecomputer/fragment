@@ -3,7 +3,9 @@
 //! address, or the link its invite mailed them, is asked there to accept
 //! it, and then is on the page they asked for, signed in as a member: not
 //! told they have no access until they find the invite in the platform's
-//! list and open the fragment again.
+//! list and open the fragment again. That holds when they opened it before
+//! the invite came, signed in there still: its refusal sends them here
+//! (auth.rs `refused_by_fragment`, FIN-1092).
 //!
 //! The page is the platform's (decision R4: a fragment's page never grants
 //! anything), with a sharing page's protections (share.rs): unframed, a

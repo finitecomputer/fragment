@@ -1185,7 +1185,9 @@ async fn served(req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, re
     let fetched = fetched(&req)?;
     let page = shows_page(&req, fetched)?;
     match site(req, env, cfg, url, name, rest, fetched, page, identity).await {
-        Err(e) if page && auth::is_refusal(e.code) => auth::refused(cfg, url, name, rest, fetched.framed, &e),
+        // the router's own refusals; the fragment's are answered in `site`,
+        // which looks for an invite waiting (`auth::refused_by_fragment`)
+        Err(e) if page && auth::is_refusal(e.code) => auth::refused(cfg, url, name, rest, fetched.framed, false, &e),
         answered => answered,
     }
 }
@@ -1278,7 +1280,7 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
         resp = match page {
             true => {
                 let e: ErrorBody = resp.read_json().await?;
-                auth::refused(cfg, url, name, rest, fetched.framed, &CellError::new(e.error, e.message))?
+                auth::refused_by_fragment(&req, env, cfg, url, name, rest, fetched.framed, &CellError::new(e.error, e.message)).await?
             }
             false => unmarked(resp)?,
         };
