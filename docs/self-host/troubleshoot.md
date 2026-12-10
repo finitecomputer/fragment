@@ -313,9 +313,12 @@ stops one unsaved:
 The work lost is what the computer did since its last save: an agent's
 computer saves once its work ends and every 15 minutes while it works.
 
-**Fix:** none for the work already lost. A UPS keeps a power cut from
-reaching the box ([prepare.md](prepare.md)). For saves that fail, send
-Finite the end of Fragment's log (`journalctl -u fragment-box -n 200`).
+**Fix:** none for the work already lost. A message an agent was
+answering when its computer stopped may never get a reply: if it has
+none, send the message again. The notice says so too. A UPS keeps a
+power cut from reaching the box ([prepare.md](prepare.md)). For saves
+that fail, send Finite the end of Fragment's log (`journalctl -u
+fragment-box -n 200`).
 
 ### Each stop of Fragment ends `failed`, with `usage: fragment-box run`
 

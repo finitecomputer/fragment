@@ -307,7 +307,9 @@ steps; its "no reply yet" waits until it is up):
   start, told until its owner says they saw it. None when nothing was
   done on the lost life after that save (Paul, 2026-10-23). When nothing
   that may change its files ran after it (no turn, no port tab used:
-  `unchanged`), it says where it went back to and no loss. When its
+  `unchanged`), it says where it went back to and no loss. Otherwise it
+  also asks its owner to send again a message no agent replied to: a turn
+  cut with its computer is not always taken up again. When its
   newest save didn't fit its disk (`tooBig`), it says so, where it went
   back to, and that the newer files are kept and can still be exported.
 - `awake`: one of its agents keeps it awake (below, "Awake holds"): its
