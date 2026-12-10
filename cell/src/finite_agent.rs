@@ -110,7 +110,10 @@ pub(crate) fn tell<'a, C: Call>(env: &'a Env, identity: &'a str, call: &C) -> im
 /// A runtime object's request as its agent (entry.mjs's `FiniteAgent`):
 /// `api`, the platform's API or a fragment's routes, and `model`, the model
 /// route, each as a computer's guest's is (computer/egress.rs `as_agent`),
-/// from the platform. A class with a static method, as `ComputerEgress` is.
+/// from the platform; `vendor`, an operator key's host, its key placed by
+/// the platform (`egress_vendor`); and `tools`, what its owner's skills
+/// declare (`declared_tools`). A class with a static method, as
+/// `ComputerEgress` is.
 // exported by the cell's build alone (lib.rs, "One Worker, several Wasm modules")
 #[cfg_attr(feature = "cell", wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
 pub struct PlatformEgress;
@@ -122,6 +125,8 @@ impl PlatformEgress {
         let answered = match route.as_str() {
             "api" => crate::computer::egress::as_agent(req, &env, &ctx, host::PLATFORM, false).await,
             "model" => crate::computer::egress::egress_model(req, &env, &ctx, host::PLATFORM).await,
+            "vendor" => crate::computer::egress::egress_vendor(req, &env, &ctx).await,
+            "tools" => declared_tools(&req, &env).await,
             r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
         };
         // a refusal keeps its words for the runtime that asked, as a
@@ -129,6 +134,42 @@ impl PlatformEgress {
         let resp = answered.or_else(|e| e.unmarked_response().map_err(CellError::from)).unwrap_or_else(|_| Response::error("egress failed", 500).expect("a plain response"));
         resp.into()
     }
+}
+
+/// The agent fragment a runtime object's request names (`x-fragment-agent`).
+pub(crate) fn calling_agent(req: &Request) -> CellResult<String> {
+    req.headers().get(crate::computer::AGENT_HEADER)?.filter(|a| valid_fragment_name(a)).ok_or_else(|| CellError::invalid("name the agent that calls (x-fragment-agent)"))
+}
+
+/// Whose `agent` is, in its fragment's word while the platform is its
+/// host: its identity, and its owner (as their ledger and list are named).
+pub(crate) async fn whose(env: &Env, agent: &str) -> CellResult<(String, String)> {
+    let who = crate::fragment::ask(env, agent, "computer/identity", &json!({ "host": host::PLATFORM })).await?;
+    match (who["identity"].as_str(), who["owner"].as_str()) {
+        (Some(identity), Some(owner)) => Ok((identity.to_string(), fragment_core::npub::display(owner))),
+        _ => Err(CellError::host(format!("{agent} named no identity and owner"))),
+    }
+}
+
+/// `tools`: what its agent's owner's skills declare
+/// (fragment_core::tools::declared), as its host reads it for it, as
+/// Hermes' boot installs a computer's skills: their skills fragment, picked
+/// from their own list as Hermes picks it, and the release's index of the
+/// blessed skills' (none without one). Whoever asks the agent, it has the
+/// same tools, as a computer's agent has its skills; what a call spends is
+/// its owner's lend's to say (`egress_vendor`).
+async fn declared_tools(req: &Request, env: &Env) -> CellResult<Response> {
+    use fragment_core::tools::declared;
+    let agent = calling_agent(req)?;
+    let (_, owner) = whose(env, &agent).await?;
+    let theirs: fragment_proto::FragmentList = crate::principal::ask(env, &owner, &crate::principal::calls::List::default()).await?;
+    if declared::pick(&theirs.fragments).is_none() {
+        return crate::json_answer(&declared::Index::default());
+    }
+    let bytes = crate::assets::read(env, &fragment_templates::TOOLS_INDEX).await?;
+    let headers = Headers::new();
+    headers.set("content-type", "application/json")?;
+    Ok(Response::from_bytes(bytes)?.with_headers(headers))
 }
 
 /// `GET|PUT|DELETE /api/platform/agents/{fragment}` (the router resolved

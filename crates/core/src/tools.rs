@@ -25,6 +25,7 @@ use fragment_proto::{OpDecl, OpKind, Role};
 use serde_json::{json, Value};
 
 pub mod agent;
+pub mod declared;
 
 /// The search tool's name.
 pub const SEARCH: &str = "fragment-search";

@@ -7,7 +7,10 @@
 //! may choose it and where an agent runs. Taken off the platform it
 //! answers nothing, and put back it answers again. Its tools read what
 //! its owner may, as them: their brain searched and described, and
-//! someone else's refused. In the shell, an operator's New agent offers
+//! someone else's refused. Its owner's skills give it the web's tools: a
+//! search goes to its vendor with the operator's key, is charged to its
+//! owner, and on someone else's ask reaches no vendor unless its owner
+//! lends their credit. In the shell, an operator's New agent offers
 //! it, and one made so needs no computer, answers in its own chat, and
 //! leaves the roster when removed. Valid and invalid.
 
@@ -18,7 +21,9 @@ use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
 use super::computers::{turn_of, work_of, QUEUE_DRAIN};
+use super::credentials::charge_for;
 use super::jobs::records;
+use super::ledger::{charged, entries, usage};
 use crate::api::Api;
 use crate::{Need, Suite};
 
@@ -147,13 +152,15 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
     // the scripted model calls the tool a message names, then quotes its
     // answer's first line
     s.ai.transcripts(true);
-    let called = |id: &str, tool: &str, args: Value| -> Result<(String, Vec<Value>)> {
-        let seq = say(id, json!({ "text": format!("call: {tool} {args}") }))?;
-        let turn = turn_of(&agent, &chat, "chat", seq);
-        let work = ended(api, &op, &chat, &turn);
-        let reply = records(api, &op, &chat, "chat").into_iter().find(|r| r["principal"] == identity.as_str() && r["body"]["turn"] == turn.as_str());
+    let called_in = |place: &str, who: &Keys, id: &str, tool: &str, args: Value| -> Result<(String, Vec<Value>)> {
+        let r = api.signed(who, "POST", &format!("/api/f/{place}/channels/chat"), Some(&json!({ "id": id, "body": { "text": format!("call: {tool} {args}") } })))?;
+        anyhow::ensure!(r.status == 200, "the message {id}: {r}");
+        let turn = turn_of(&agent, place, "chat", r.body["record"]["seq"].as_i64().context("a post answers its record's seq")?);
+        let work = ended(api, &op, place, &turn);
+        let reply = records(api, &op, place, "chat").into_iter().find(|r| r["principal"] == identity.as_str() && r["body"]["turn"] == turn.as_str());
         Ok((reply.and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default(), work))
     };
+    let called = |id: &str, tool: &str, args: Value| called_in(&chat, &op, id, tool, args);
     let (found, work) = called("plat-5", "fragment-search", json!({ "q": "queen paint", "in": [brain] }))?;
     s.ok(
         "asked in a chat, it searches its owner's brain as them, and answers with what it found",
@@ -171,6 +178,77 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
         "a fragment its owner may not read is refused, and it says so",
         refused.starts_with(&format!("scripted: the tool ran: Get /api/f/{their_agent}/status?for=")) && refused.contains(": 403 "),
         json!({ "reply": refused }),
+    );
+
+    // ---- the web's tools, its owner's skills': a vendor's call through
+    // the operator's key for its host, charged to its owner as they lend it
+    let before = s.upstream.seen().len();
+    let (unskilled, _) = called("plat-8", "web-search", json!({ "query": "queen marking colours" }))?;
+    let unskilled_unsent = s.upstream.seen().len() == before;
+    let skills = api.create_with(&op, json!({ "label": "skills", "template": "skills", "title": "Skills" }))?;
+    anyhow::ensure!(skills.status == 200, "its owner's skills: {skills}");
+    let before = s.upstream.seen().len();
+    let (searched, work) = called("plat-9", "web-search", json!({ "query": "queen marking colours" }))?;
+    let seen = s.upstream.seen();
+    let sent = seen.get(before).cloned().unwrap_or(Value::Null);
+    s.ok(
+        "its owner's skills give it the web's tools: a search goes to the vendor's host with the operator's key and the skill's fixed fields, nothing of the platform's, the key hidden in what it reads",
+        !unskilled.starts_with("scripted: the tool ran: ")
+            && unskilled_unsent
+            && seen.len() == before + 1
+            && sent["host"] == "api.firecrawl.dev"
+            && sent["method"] == "POST"
+            && sent["path"] == "/v2/search"
+            && sent["auth"]["authorization"] == "Bearer fc-e2e-631b"
+            && sent["agent"].is_null()
+            && sent["body"].as_str().and_then(|b| serde_json::from_str::<Value>(b).ok()) == Some(json!({ "query": "queen marking colours", "limit": 5 }))
+            && searched.starts_with("scripted: the tool ran: ")
+            && searched.contains("{{firecrawl}}")
+            && !searched.contains("fc-e2e-631b")
+            && work.iter().any(|r| r["body"]["kind"] == "turn.end" && r["body"]["outcome"] == "idle"),
+        json!({ "without": unskilled, "sent": sent, "reply": searched }),
+    );
+    let credits = fragment_fakes::upstream::FIRECRAWL_SEARCH_CREDITS;
+    let rows = || entries(api, &op_id, "key:platform:");
+    let settled = s.eventually(Duration::from_secs(20), || rows().iter().any(|r| charged(r).is_some()));
+    let rows = rows();
+    let charge = charge_for("firecrawl:credit", credits as i64);
+    s.ok(
+        "the search is charged to its owner's ledger: the credits its answer says, as their agent's, on no computer",
+        settled
+            && rows.len() == 1
+            && *usage(&rows[0]) == json!({ "kind": "key", "key": "firecrawl:credit", "units": credits })
+            && rows[0]["entry"]["row"]["agent"] == identity.as_str()
+            && rows[0]["entry"]["row"]["computer"].is_null()
+            && charged(&rows[0]) == Some(charge),
+        json!({ "charge": charge, "rows": rows }),
+    );
+    // someone else's ask, in a chat of theirs (in its owner's own, anyone's
+    // ask is its owner's: FIN-896), spends its owner's credit only as they
+    // lend it there
+    let hers = api.create_with(&ivy, json!({ "label": "plat-ivy-chat", "template": "chat", "title": "Ivy's" }))?;
+    let hers = hers.body["name"].as_str().context("Ivy's chat's name")?.to_string();
+    let shared = api.share(&hers, &op_id, "editor")?;
+    // the agent in her chat itself, as a lever leaves one (a membership
+    // from before decision 64, as the computers lane's Ben's chat has)
+    let joined = api.share(&hers, &identity, "editor")?;
+    let unlent = api.signed(&op, "PUT", &format!("/api/f/{hers}/members/{identity}/lend"), Some(&json!({ "spend": false, "accounts": false })))?;
+    let before = s.upstream.seen().len();
+    let (asked, _) = called_in(&hers, &ivy, "plat-10", "web-search", json!({ "query": "swarm season" }))?;
+    let unreached = s.upstream.seen().len() == before;
+    let card = records(api, &op, &hers, "work").into_iter().rev().find(|r| r["author"] == "platform" && r["body"]["kind"] == "ask").unwrap_or(Value::Null);
+    s.ok(
+        "on someone else's ask in their chat, its owner's credit not lent there, the search reaches no vendor, charges nothing, and asks its owner on a card",
+        shared.status == 200
+            && joined.status == 200
+            && unlent.status == 200
+            && unreached
+            && asked.contains(": 403 ")
+            && asked.contains("Asked your owner, on a card in the chat")
+            && card["body"]["asks"] == op_id.as_str()
+            && card["body"]["asker"] == ivy_id.as_str()
+            && entries(api, &op_id, "key:platform:").len() == 1,
+        json!({ "reply": asked, "card": card, "shared": shared.status, "joined": joined.status, "unlent": unlent.status }),
     );
     s.ai.transcripts(false);
     shell_ui(s, api, &op, &op_session, &agent)?;
