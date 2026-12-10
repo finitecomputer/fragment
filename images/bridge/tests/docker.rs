@@ -1578,10 +1578,23 @@ async fn an_agent_of_another_runtime_gets_no_hermes_profile() {
     // the restart, its start's first read of every agent.json failed
     let unread_before = c.logs().matches("\"boot.runtimes_unread\"").count();
     c.sigterm();
-    fake.with(|w| w.fail_agent_json = 3);
+    // Hermes' steps held at maple's files (its profile, then the
+    // retirements): the bridge's first ready file names every agent
+    // before them, maple with no runtime yet (the last life's file named
+    // it Hermes')
+    fake.with(|w| {
+        w.fail_agent_json = 3;
+        w.hold_files_of.insert("maple--k3x9".into());
+    });
     c.start();
     let t = Instant::now();
-    while !(ready(&c).contains("juniper--k3x9") && ready(&c).contains("rowan--k3x9") && ready(&c).contains("maple--k3x9")) {
+    while !(ready(&c).contains(r#""juniper--k3x9":"claude""#) && ready(&c).contains(r#""rowan--k3x9":"claude""#) && ready(&c).contains("maple--k3x9") && !ready(&c).contains(r#""maple--k3x9":"#)) {
+        assert!(t.elapsed() < Duration::from_secs(120), "the bridge's first ready file after the restart: {}", ready(&c));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // maple ready for Hermes once its steps are done, the retirements among them
+    fake.with(|w| w.hold_files_of.remove("maple--k3x9"));
+    while !ready(&c).contains(r#""maple--k3x9":"hermes""#) {
         assert!(t.elapsed() < Duration::from_secs(120), "the ready file after the restart: {}", ready(&c));
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
