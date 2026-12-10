@@ -359,13 +359,17 @@ pub async fn run_turn(
     let mut model_config = ModelConfig::new(&config.model_id);
     model_config.max_tokens = config.max_tokens;
 
-    // a stop while the host lists its tools ends the turn before it starts
-    let listed = std::pin::pin!(BoundedTools::offered(tools, config.tools));
-    let offered = match futures::future::select(listed, std::pin::pin!(cancel.cancelled())).await {
+    // a stop while the host lists its tools ends the turn before it
+    // starts, whatever the listing came to
+    let listing = std::pin::pin!(BoundedTools::offered(tools, config.tools));
+    let stop = std::pin::pin!(cancel.cancelled());
+    let listed = futures::future::select(listing, stop).await;
+    if cancel.is_cancelled() {
+        return Ok(TurnResult { answer: String::new(), model_calls: 0, stream_chunks: 0, stopped: true, bounded: false });
+    }
+    let offered = match listed {
         futures::future::Either::Left((offered, _)) => offered?,
-        futures::future::Either::Right(_) => {
-            return Ok(TurnResult { answer: String::new(), model_calls: 0, stream_chunks: 0, stopped: true, bounded: false });
-        }
+        futures::future::Either::Right(_) => unreachable!("not cancelled"),
     };
     let (max_calls, passes_max) = match offered {
         // each pass is one step of the machine: a model call, or its tool
@@ -847,6 +851,31 @@ mod tests {
         stop.cancel();
         let ran = tokio::time::timeout(std::time::Duration::from_secs(5), turn_with(vec![says("never")], &TurnConfig::new("medium"), Arc::new(Listing), stop)).await;
         let (res, transport, _) = ran.expect("the turn ends").unwrap();
+        assert!(res.stopped, "{res:?}");
+        assert!(transport.requests.lock().unwrap().is_empty(), "no model call");
+    }
+
+    /// The host's tools, failing to list as the turn is stopped.
+    struct Failing(CancellationToken);
+
+    #[async_trait]
+    impl ToolProvider for Failing {
+        async fn tools(&self) -> Result<Vec<ToolSpec>> {
+            self.0.cancel();
+            anyhow::bail!("the listing failed")
+        }
+
+        async fn call(&self, _name: &str, _arguments: serde_json::Map<String, Value>) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    /// Goal: a stop while the host lists its tools is a stop, even if the
+    /// listing then fails.
+    #[tokio::test]
+    async fn a_stop_is_a_stop_whatever_the_listing_comes_to() {
+        let stop = CancellationToken::new();
+        let (res, transport, _) = turn_with(vec![says("never")], &TurnConfig::new("medium"), Arc::new(Failing(stop.clone())), stop).await.unwrap();
         assert!(res.stopped, "{res:?}");
         assert!(transport.requests.lock().unwrap().is_empty(), "no model call");
     }
