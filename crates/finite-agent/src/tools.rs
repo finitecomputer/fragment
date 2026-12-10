@@ -111,17 +111,32 @@ fn words(text: String, error: bool) -> CallToolResult {
     }
 }
 
-/// `text` cut to its first `max` bytes at a character's edge, saying so.
+/// `text` in at most `max` bytes: as it is, or its start cut at a
+/// character's edge with a note saying so, the note counted in `max` (a
+/// bound too small for any note has none).
 pub(crate) fn cut(text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
     }
-    let mut end = max;
+    let total = text.len();
+    // the note's longest: the bytes kept are no more digits than the total
+    let note_max = format!("\n[cut: the first {total} of {total} bytes]").len();
+    let mut end = max.saturating_sub(note_max);
     // bounded: a character is at most 4 bytes
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n[cut: the first {end} of {} bytes]", &text[..end], text.len())
+    match max >= note_max {
+        true => format!("{}\n[cut: the first {end} of {total} bytes]", &text[..end]),
+        false => {
+            let mut end = max;
+            // bounded: a character is at most 4 bytes
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_owned()
+        }
+    }
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -132,6 +147,10 @@ impl<S: MaybeSend + MaybeSync> OiToolProvider<S> for BoundedTools {
     }
 
     async fn call(&self, _session: &S, _request_id: &str, call: CallToolRequestParams, emit: &Emitter) -> Result<CallToolResult, ErrorData> {
+        // stopped while an earlier call of the same answer ran: no more start
+        if emit.cancel_token().is_cancelled() {
+            return Ok(words("Stopped.".to_owned(), true));
+        }
         let made = self.calls.fetch_add(1, Ordering::SeqCst);
         if made >= self.limits.calls {
             return Ok(words(format!("Not run: this turn has made its {} tool calls. Answer with what you have.", self.limits.calls), true));
@@ -155,10 +174,20 @@ mod tests {
 
     #[test]
     fn a_result_is_cut_at_a_characters_edge_and_says_so() {
-        assert_eq!(cut("short".into(), 8), "short", "under the bound: as it is");
-        assert_eq!(cut("exactly8".into(), 8), "exactly8", "at the bound: as it is");
-        // é is 2 bytes: 9 bytes, cut at 8 lands inside it
-        assert_eq!(cut("abcdefgé".into(), 8), "abcdefg\n[cut: the first 7 of 9 bytes]");
-        assert_eq!(cut("abcdefghij".into(), 8), "abcdefgh\n[cut: the first 8 of 10 bytes]");
+        assert_eq!(cut("short".into(), 64), "short", "under the bound: as it is");
+        let exact = "x".repeat(64);
+        assert_eq!(cut(exact.clone(), 64), exact, "at the bound: as it is");
+        let long = cut("x".repeat(100), 64);
+        assert_eq!(long, format!("{}\n[cut: the first 30 of 100 bytes]", "x".repeat(30)));
+        // é is 2 bytes: the edge before it, never inside it
+        let accented = cut("é".repeat(100), 64);
+        assert!(accented.starts_with(&"é".repeat(15)) && accented.ends_with("of 200 bytes]"), "{accented}");
+        // the note counts: nothing cut is longer than its bound
+        for max in [0, 1, 8, 30, 40, 64, 1000, 12 * 1024] {
+            for text in ["x".repeat(13_000), "é".repeat(7_000), "€".repeat(5_000)] {
+                let kept = cut(text.clone(), max);
+                assert!(kept.len() <= max && text.starts_with(kept.split("\n[cut:").next().unwrap_or("")), "{max}: {}", kept.len());
+            }
+        }
     }
 }

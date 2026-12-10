@@ -243,6 +243,34 @@ impl Operation<AgentSession, AgentEffect> for MaxCallsOp {
     }
 }
 
+/// oi-kit's `ToolOperation`, which runs nothing after a model answer that
+/// broke (an error after its calls): the turn ends on the error, as one
+/// with no tools does.
+struct ToolsOp(ToolOperation<AgentSession>);
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+impl Operation<AgentSession, AgentEffect> for ToolsOp {
+    fn name(&self) -> &'static str {
+        Operation::<AgentSession, AgentEffect>::name(&self.0)
+    }
+
+    async fn finalize_cancellation(&self, session: &AgentSession, conversation: &Conversation, emit: &Emitter) -> Vec<AgentEffect> {
+        self.0.finalize_cancellation(session, conversation, emit).await
+    }
+
+    async fn inference_tools(&self, session: &AgentSession) -> Result<Vec<rmcp::model::Tool>> {
+        Operation::<AgentSession, AgentEffect>::inference_tools(&self.0, session).await
+    }
+
+    async fn run(&self, session: &AgentSession, conversation: &Conversation, emit: &Emitter) -> Result<OperationResult<AgentEffect>> {
+        if trailing_error(conversation).is_some() {
+            return not_applicable();
+        }
+        self.0.run(session, conversation, emit).await
+    }
+}
+
 /// A turn offered no tools: a call the model sent malformed, which the
 /// `InferenceRunner` leaves (it answers a name not offered), answered as
 /// unknown so the model answers in words. Offered tools, `ToolOperation`
@@ -331,10 +359,20 @@ pub async fn run_turn(
     let mut model_config = ModelConfig::new(&config.model_id);
     model_config.max_tokens = config.max_tokens;
 
-    let offered = BoundedTools::offered(tools, config.tools).await?;
-    let max_calls = match offered {
-        Some(_) => config.tools.model_calls,
-        None => config.max_model_calls,
+    // a stop while the host lists its tools ends the turn before it starts
+    let listed = std::pin::pin!(BoundedTools::offered(tools, config.tools));
+    let offered = match futures::future::select(listed, std::pin::pin!(cancel.cancelled())).await {
+        futures::future::Either::Left((offered, _)) => offered?,
+        futures::future::Either::Right(_) => {
+            return Ok(TurnResult { answer: String::new(), model_calls: 0, stream_chunks: 0, stopped: true, bounded: false });
+        }
+    };
+    let (max_calls, passes_max) = match offered {
+        // each pass is one step of the machine: a model call, or its tool
+        // calls' answers, so two a model call and a few to end on
+        Some(_) => (config.tools.model_calls, 2 * config.tools.model_calls + 8),
+        // as before tools: a turn of words takes one or two
+        None => (config.max_model_calls, 16),
     };
     let mut operations: Vec<Arc<dyn Operation<AgentSession, AgentEffect>>> = vec![
         Arc::new(SystemPromptOp(system_prompt)),
@@ -344,7 +382,7 @@ pub async fn run_turn(
         }),
     ];
     match offered {
-        Some(offered) => operations.push(Arc::new(ToolOperation::new().with_provider(Arc::new(offered)))),
+        Some(offered) => operations.push(Arc::new(ToolsOp(ToolOperation::new().with_provider(Arc::new(offered))))),
         None => operations.push(Arc::new(UnknownToolsOp)),
     }
     let inference = InferenceRunner::<AgentSession, AgentEffect>::new(provider, model_config);
@@ -362,10 +400,6 @@ pub async fn run_turn(
     let mut stopped = false;
     let mut bounded = false;
 
-    // each pass is one step of the machine: a model call, or its tool calls'
-    // answers, so two a model call and a few to end on (16 for a turn
-    // offered none, as before tools)
-    let passes_max = 2 * max_calls + 8;
     for pass in 0..passes_max {
         let session = runtime.load(session_id).await?;
         let (step_tx, mut step_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -719,9 +753,11 @@ mod tests {
     #[tokio::test]
     async fn a_long_result_is_cut_before_the_model_reads_it() {
         let notes = Notes::answering(&"x".repeat(100));
-        let config = TurnConfig { tools: ToolLimits { result_bytes: 16, ..ToolLimits::default() }, ..TurnConfig::new("medium") };
+        let config = TurnConfig { tools: ToolLimits { result_bytes: 64, ..ToolLimits::default() }, ..TurnConfig::new("medium") };
         let (_, transport, _) = turn_with(vec![asks(&[("a", "search", "{}")]), says("ok")], &config, notes, CancellationToken::new()).await.unwrap();
-        assert_eq!(tool_answers(&transport, 1)[0].1, format!("{}\n[cut: the first 16 of 100 bytes]", "x".repeat(16)));
+        let read = tool_answers(&transport, 1)[0].1.clone();
+        assert_eq!(read, format!("{}\n[cut: the first 30 of 100 bytes]", "x".repeat(30)));
+        assert!(read.len() <= 64, "the note within the bound: {}", read.len());
     }
 
     /// Goal: a turn offered tools has its own bound on model calls (not a
@@ -774,6 +810,83 @@ mod tests {
         let (res, transport, _) = turn_with(responses, &TurnConfig::new("medium"), notes, stop).await.unwrap();
         assert!(res.stopped, "{res:?}");
         assert_eq!(transport.requests.lock().unwrap().len(), 1, "no model call after the stop");
+    }
+
+    /// Goal: a stop while one tool runs starts none of the others the
+    /// model asked for in the same answer.
+    #[tokio::test]
+    async fn a_stop_starts_no_further_tool() {
+        let stop = CancellationToken::new();
+        let notes = Arc::new(Notes { names: vec!["search"], answer: String::new(), calls: Mutex::new(vec![]), stop: Some(stop.clone()) });
+        let two = asks(&[("a", "search", r#"{"query":"1"}"#), ("b", "search", r#"{"query":"2"}"#)]);
+        let (res, _, _) = turn_with(vec![two, says("never")], &TurnConfig::new("medium"), notes.clone(), stop).await.unwrap();
+        assert!(res.stopped, "{res:?}");
+        assert_eq!(notes.calls.lock().unwrap().len(), 1, "the second never started");
+    }
+
+    /// The host's tools, still being listed when the turn is stopped.
+    struct Listing;
+
+    #[async_trait]
+    impl ToolProvider for Listing {
+        async fn tools(&self) -> Result<Vec<ToolSpec>> {
+            futures::future::pending::<()>().await;
+            Ok(vec![])
+        }
+
+        async fn call(&self, _name: &str, _arguments: serde_json::Map<String, Value>) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    /// Goal: a stop while the host lists its tools stops the turn, with no
+    /// model call.
+    #[tokio::test]
+    async fn a_stop_while_tools_are_listed_stops_the_turn() {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let ran = tokio::time::timeout(std::time::Duration::from_secs(5), turn_with(vec![says("never")], &TurnConfig::new("medium"), Arc::new(Listing), stop)).await;
+        let (res, transport, _) = ran.expect("the turn ends").unwrap();
+        assert!(res.stopped, "{res:?}");
+        assert!(transport.requests.lock().unwrap().is_empty(), "no model call");
+    }
+
+    /// Goal: a model's answer that breaks after naming a tool runs no tool,
+    /// and no model call follows: the turn ends on the error.
+    #[tokio::test]
+    async fn a_broken_answer_runs_no_tool() {
+        let notes = Notes::answering("found");
+        let mut broken = asks(&[("a", "search", r#"{"query":"q"}"#)]);
+        broken.insert(1, r#"data: {"error":{"message":"upstream failed","type":"server_error"}}"#.to_owned());
+        let ran = turn_with(vec![broken, says("never")], &TurnConfig::new("medium"), notes.clone(), CancellationToken::new()).await;
+        let said = ran.as_ref().map(|(r, _, _)| format!("{r:?}")).unwrap_or_else(|e| format!("{e:#}"));
+        assert!(notes.calls.lock().unwrap().is_empty(), "nothing ran: {said}");
+        let calls = ran.as_ref().map(|(_, t, _)| t.requests.lock().unwrap().len()).unwrap_or(1);
+        assert_eq!(calls, 1, "no model call after the error: {said}");
+    }
+
+    /// Goal: a model that names its calls the same in each answer (as some
+    /// do, `functions.search:0`) has each call run and answered.
+    #[tokio::test]
+    async fn a_call_id_used_again_is_still_run() {
+        let notes = Notes::answering("found");
+        let rounds = vec![asks(&[("functions.search:0", "search", r#"{"query":"1"}"#)]), asks(&[("functions.search:0", "search", r#"{"query":"2"}"#)]), says("Both found.")];
+        let (res, transport, _) = turn_with(rounds, &TurnConfig::new("medium"), notes.clone(), CancellationToken::new()).await.unwrap();
+        assert_eq!(res.answer, "Both found.");
+        let asked: Vec<Value> = notes.calls.lock().unwrap().iter().map(|(_, a)| a["query"].clone()).collect();
+        assert_eq!(asked, [serde_json::json!("1"), serde_json::json!("2")]);
+        assert_eq!(tool_answers(&transport, 2).len(), 2, "each call answered, under an id of its own");
+    }
+
+    /// Goal: a toolless turn keeps its 16 steps whatever its bound on model
+    /// calls, as before tools.
+    #[tokio::test]
+    async fn a_toolless_turn_keeps_its_sixteen_steps() {
+        let ask = |n: u32| asks(&[(&format!("tc{n}"), "run_code", "{not json")]);
+        let config = TurnConfig { max_model_calls: 18, ..TurnConfig::new("medium") };
+        let ran = turn_with((0..20).map(ask).collect(), &config, Arc::new(NoTools), CancellationToken::new()).await;
+        let err = ran.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("exceeded 16"), "{err}");
     }
 
     /// Goal: a host offering two tools of one name is an error, before any
