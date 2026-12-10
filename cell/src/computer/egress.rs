@@ -22,6 +22,7 @@ use crate::error::{CellError, CellResult};
 use crate::fragment::json_response;
 use crate::js;
 use fragment_core::gather::Gathered;
+use fragment_core::host::Host;
 
 use super::*;
 
@@ -177,7 +178,6 @@ impl ComputerEgress {
 /// token names the code.storage the guest can reach: its egress's, on a
 /// local fleet (`egress_codestorage`).
 async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, epoch: Option<u64>, model_call: bool) -> CellResult<Response> {
-    let cfg = Config::from_env(env);
     let url = req.url()?;
     let path = url.path().to_string();
     match path.as_str() {
@@ -283,6 +283,23 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         }
         _ => {}
     }
+    as_agent(req, env, ctx, computer, model_call).await
+}
+
+/// A request as the agent its `x-fragment-agent` names, from `host` (the
+/// text of a computer whose guest sent it, or of the platform, whose
+/// runtime object did: `PlatformEgress`): the agent fragment signs it
+/// (NIP-98) only while that is its host (runs_on.rs `hosted_on`), and the
+/// router answers it as it would from the internet.
+pub(crate) async fn as_agent(mut req: Request, env: &Env, ctx: &Context, host: &str, model_call: bool) -> CellResult<Response> {
+    let cfg = Config::from_env(env);
+    let url = req.url()?;
+    let path = url.path().to_string();
+    let computer = match Host::parse(host) {
+        Some(Host::Computer(computer)) => Some(computer),
+        Some(Host::Platform) => None,
+        None => return Err(CellError::host(format!("{host:?} is no host"))),
+    };
     let agent = req.headers().get(AGENT_HEADER)?.ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "name the agent this acts as (x-fragment-agent)"))?;
     if !fragment_proto::valid_fragment_name(&agent) {
         return Err(CellError::invalid("x-fragment-agent names an agent fragment (<label>--<suffix>)"));
@@ -317,15 +334,15 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         _ if blob_put => vec![],
         _ => crate::read_body(&mut req, EGRESS_BODY_MAX_BYTES).await?,
     };
-    // a wake subscription is this computer's to ask for, for an agent it
-    // runs: the agent fragment that signs for it names its identity, and
-    // each record wakes that agent (runs_on.rs)
+    // a wake subscription is its host's to ask for, for an agent it runs:
+    // the agent fragment that signs for it names its identity, and each
+    // record wakes that agent (runs_on.rs)
     if method == Method::Post && path.ends_with("/subscriptions") {
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             if v["wake"] == true {
                 let fragment = target_fragment(&path).ok_or_else(|| CellError::invalid("a wake subscription is on a fragment"))?;
                 let channel = v["channel"].as_str().ok_or_else(|| CellError::invalid("name a channel"))?;
-                let who = crate::fragment::ask(env, &agent, "computer/identity", &json!({ "computer": computer })).await?;
+                let who = crate::fragment::ask(env, &agent, "computer/identity", &json!({ "host": host })).await?;
                 let identity = who["identity"].as_str().ok_or_else(|| CellError::host("the agent fragment named no identity"))?;
                 let body = json!({ "agent": agent, "identity": identity, "channel": channel });
                 return json_response(&crate::fragment::ask(env, &fragment, "computer/subscribe", &body).await?);
@@ -337,7 +354,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         env,
         &agent,
         "computer/sign",
-        &json!({ "computer": computer, "method": method.as_ref(), "url": target, "payload": payload, "fragment": target_fragment(&path) }),
+        &json!({ "host": host, "method": method.as_ref(), "url": target, "payload": payload, "fragment": target_fragment(&path) }),
     )
     .await {
         // Only the model's signing preflight, before route() can dispatch
@@ -398,13 +415,14 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
     // docs/migrations.md). Each said in a line: a stalled move's computer
     // shows whether it was held. A hold that fails costs the read nothing:
     // the import's next word holds it.
-    if path.starts_with("/api/migrations/stages/") && answered.headers().has(crate::migrations::HEARD)? {
+    if let Some(computer) = computer.as_deref().filter(|_| path.starts_with("/api/migrations/stages/")).filter(|_| answered.headers().has(crate::migrations::HEARD).unwrap_or(false)) {
         match tell(env, computer, &calls::Worked {}).await {
             Ok(_) => console_log!("{}", json!({ "computer": computer, "import": "held" })),
             Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.code })),
         }
     }
-    if let Some(api) = fragment_core::codestorage::guest_api(&cfg.codestorage().api).filter(|_| storage_token && answered.status_code() == 200) {
+    // a computer's guest, which reaches code.storage on a local fleet through it
+    if let Some(api) = fragment_core::codestorage::guest_api(&cfg.codestorage().api).filter(|_| computer.is_some() && storage_token && answered.status_code() == 200) {
         let mut token: fragment_proto::StorageToken = answered.read_json().await?;
         token.api = api;
         return json_response(&token);
@@ -467,7 +485,7 @@ async fn egress_codestorage(mut req: Request, env: &Env) -> CellResult<Response>
 /// here, naming no agent (Hermes' `/model` asks it with no key and no
 /// header of ours): the ids every agent here may name
 /// (`Models::listed`), unmetered. Any other path is 404, unmetered.
-async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str) -> CellResult<Response> {
+pub(crate) async fn egress_model(mut req: Request, env: &Env, ctx: &Context, host: &str) -> CellResult<Response> {
     let (route, max) = match (req.method(), req.path().as_str()) {
         (Method::Post, "/v1/chat/completions") => ("/api/models/v1/chat/completions", crate::models::MODEL_BODY_MAX_BYTES),
         (Method::Post, "/v1/audio/transcriptions") => ("/api/models/v1/audio/transcriptions", fragment_core::transcribe::BODY_MAX_BYTES),
@@ -485,11 +503,13 @@ async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str
             headers.set(k, &v)?;
         }
     }
+    // its query goes on: `fragment`, the place the call is spent in (its cap)
+    let query = req.url()?.query().map(|q| format!("?{q}")).unwrap_or_default();
     let body = crate::read_body(&mut req, max).await?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(headers).with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
-    let api = Request::new_with_init(&format!("http://api.fragment.internal{route}"), &init)?;
-    egress_api(api, env, ctx, computer, None, true).await
+    let api = Request::new_with_init(&format!("http://api.fragment.internal{route}{query}"), &init)?;
+    as_agent(api, env, ctx, host, true).await
 }
 
 /// Whether `p` is its agent's person's Vault's: a key's placeholder whose

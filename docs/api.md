@@ -2818,6 +2818,24 @@ plainly: docs/computers.md, "Calls an operator key never goes on"), 403
 $5 of its agents' calls on them in an hour, then each doubling, its owner's
 ledger tells them so (`spending`, docs/ledger.md, "Usage").
 
+### An agent on the platform (decision 15)
+
+An agent's host is one of its owner's computers or the platform
+(`fragment_core::host`). While the deployment runs agents on the platform
+(`platform_agents`, `FRAGMENT_PLATFORM_AGENTS=on`; otherwise these routes
+are 404, as if they were none), an operator may put an agent of their own
+there. It answers in a chat it is a member of: a record whose `to` names
+it, else one that mentions its name or label, else, naming no agent, it
+when it is the chat's first agent (`fragment_core::heard`, as the bridge
+reads them). Its records are the chat-records contract's
+(docs/chat-records.md): `turn.start`, its draft, its reply and `turn.end`,
+each signed by its agent fragment as a computer's guest's are.
+
+| method & path | who | body → answer |
+| --- | --- | --- |
+| `PUT /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}`: it runs on the platform, its own key the agent's identity (`identity`, its npub), an editor of its own fragment. Again, the same. Anyone else 403; one running on a computer 409 (take it off there first) |
+| `DELETE /api/platform/agents/{fragment}` | the same | → `{agent, host: null}`: it signs nothing for the platform from now on, and what its runtime object kept (its turns, its memory index) is deleted. One not on the platform: the same, nothing changed |
+
 ### An agent's awake hold (FIN-1198)
 
 An agent keeps its computer awake for a job its turn leaves running

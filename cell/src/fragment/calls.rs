@@ -318,10 +318,10 @@ impl Call for AgentJoined {
 
 /// Record `seq` of `channel` in `fragment`, for agent `identity`, this
 /// agent fragment's, posted at `at` (ms), from the outbox of a fragment it
-/// follows (deliveries.rs `wake`): the computer it runs on is woken, told
-/// which chat has news (runs_on.rs `agent_wake`). Answers whether one was:
-/// none for an agent that runs on none. 404 for an agent that is not this
-/// fragment's (made again since).
+/// follows (deliveries.rs `wake`): handed to its host (runs_on.rs
+/// `agent_wake`), a computer's guest told which chat has news. Answers
+/// whether one took it: none for an agent with no host. 404 for an agent
+/// that is not this fragment's (made again since).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AgentWake {
     pub identity: String,

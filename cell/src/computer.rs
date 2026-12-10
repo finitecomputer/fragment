@@ -58,7 +58,7 @@ use worker::*;
 use crate::config::Config;
 
 pub(crate) mod calls;
-mod egress;
+pub(crate) mod egress;
 #[cfg(feature = "computer")]
 mod object;
 pub use egress::ComputerEgress;

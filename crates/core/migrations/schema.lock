@@ -25,6 +25,7 @@ step Fragment 18 owner_ask ce03b0eb0765b1cb
 step Fragment 19 call_grants 5b7fc33bf052d70d
 step Fragment 20 schedule_when e383620e09a5729d
 step Fragment 21 agent_wakes_forward_only 2cc3f0053fe69468
+step Fragment 22 agent_host_forward_only 862e8b39bb0ddb5f
 step Registry 1 baseline fd5a79e5c834a15d
 step Registry 2 connection_signins e9d1f862c2e3e4ed
 step Registry 3 trial_hold_attempts 07e123e05a049abe
@@ -80,6 +81,7 @@ step Migrations 4 people_by_person 87d4690491d35ee6
 step Migrations 5 people_comped edd3cbbee6194f4f
 step Migrations 6 withdrawn_why 4d666c2bbef4f282
 step Migrations 7 waiting_forward_only 18ed5cf065932299
+step FiniteAgent 1 baseline 60fc0c1442e28da8
 
 Fragment table asks: CREATE TABLE asks ( agent TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, asker TEXT NOT NULL, proven INTEGER NOT NULL, at INTEGER NOT NULL, turn TEXT, until INTEGER, carried TEXT, PRIMARY KEY (agent, channel, seq))
 Fragment index asks_turn: CREATE INDEX asks_turn ON asks (agent, turn) WHERE turn IS NOT NULL
@@ -102,7 +104,7 @@ Fragment table delivery_outbox: CREATE TABLE delivery_outbox ( id INTEGER PRIMAR
 Fragment index delivery_outbox_due: CREATE INDEX delivery_outbox_due ON delivery_outbox (next_at)
 Fragment index delivery_outbox_waiting: CREATE INDEX delivery_outbox_waiting ON delivery_outbox (id) WHERE attempts > 0
 Fragment table ended: CREATE TABLE ended ( incarnation INTEGER PRIMARY KEY, name TEXT NOT NULL, npub TEXT NOT NULL, facet TEXT NOT NULL, ended_at INTEGER NOT NULL, stored INTEGER NOT NULL DEFAULT 1, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, search INTEGER NOT NULL DEFAULT 0)
-Fragment table ended_agents: CREATE TABLE ended_agents ( incarnation INTEGER PRIMARY KEY, identity TEXT NOT NULL, computer TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL)
+Fragment table ended_agents: CREATE TABLE ended_agents ( incarnation INTEGER PRIMARY KEY, identity TEXT NOT NULL, host TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL)
 Fragment table ended_doors: CREATE TABLE ended_doors ( incarnation INTEGER PRIMARY KEY, door TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL)
 Fragment table ended_errors: CREATE TABLE ended_errors ( incarnation INTEGER NOT NULL, part TEXT NOT NULL, error TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (incarnation, part))
 Fragment table ended_index: CREATE TABLE ended_index ( incarnation INTEGER NOT NULL, principal TEXT NOT NULL, version INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, PRIMARY KEY (incarnation, principal))
@@ -317,3 +319,15 @@ Migrations index people_person: CREATE INDEX people_person ON people (person)
 Migrations table routines: CREATE TABLE routines (stage TEXT PRIMARY KEY, agent TEXT NOT NULL, tries INTEGER NOT NULL, next_ms INTEGER NOT NULL)
 Migrations table sweeps: CREATE TABLE sweeps (prefix TEXT PRIMARY KEY, at_ms INTEGER NOT NULL)
 Migrations table uploads: CREATE TABLE uploads (stage TEXT PRIMARY KEY, upload_id TEXT NOT NULL, created_ms INTEGER NOT NULL, manifest_sha256 TEXT, zip_bytes INTEGER, manifest TEXT)
+
+FiniteAgent table chat_index_mv: CREATE TABLE chat_index_mv ( chat_id TEXT PRIMARY KEY, chat_title TEXT NOT NULL, scope TEXT NOT NULL, message_count INTEGER NOT NULL, first_id INTEGER NOT NULL, last_id INTEGER NOT NULL, first_at_ms INTEGER NOT NULL, last_at_ms INTEGER NOT NULL, last_user_id INTEGER, last_user_text TEXT )
+FiniteAgent table log: CREATE TABLE log ( id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, chat_title TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'private', kind TEXT NOT NULL, text TEXT NOT NULL, bytes INTEGER NOT NULL, at_ms INTEGER NOT NULL )
+FiniteAgent index idx_log_chat_id: CREATE INDEX idx_log_chat_id ON log(chat_id, id)
+FiniteAgent index idx_log_scope: CREATE INDEX idx_log_scope ON log(scope, id)
+FiniteAgent trigger log_ai: CREATE TRIGGER log_ai AFTER INSERT ON log BEGIN INSERT INTO log_fts(rowid, text, chat_title, chat_id) VALUES (new.id, new.text, new.chat_title, new.chat_id); INSERT INTO chat_index_mv( chat_id, chat_title, scope, message_count, first_id, last_id, first_at_ms, last_at_ms, last_user_id, last_user_text ) VALUES ( new.chat_id, new.chat_title, new.scope, 1, new.id, new.id, new.at_ms, new.at_ms, CASE WHEN new.kind = 'user' THEN new.id ELSE NULL END, CASE WHEN new.kind = 'user' THEN substr(new.text, 1, 240) ELSE NULL END ) ON CONFLICT(chat_id) DO UPDATE SET chat_title = excluded.chat_title, message_count = chat_index_mv.message_count + 1, last_id = excluded.last_id, last_at_ms = excluded.last_at_ms, last_user_id = COALESCE(excluded.last_user_id, chat_index_mv.last_user_id), last_user_text = COALESCE(excluded.last_user_text, chat_index_mv.last_user_text); END
+FiniteAgent table log_fts: CREATE VIRTUAL TABLE log_fts USING fts5( text, chat_title, chat_id, content='log', content_rowid='id', tokenize='porter unicode61' )
+FiniteAgent table tree_nodes: CREATE TABLE tree_nodes ( level INTEGER NOT NULL, idx INTEGER NOT NULL, first_id INTEGER NOT NULL, last_id INTEGER NOT NULL, text TEXT NOT NULL, bytes INTEGER NOT NULL, needs_compact INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (level, idx) )
+FiniteAgent index idx_tree_nodes_pending: CREATE INDEX idx_tree_nodes_pending ON tree_nodes(level, needs_compact, idx)
+FiniteAgent table turns: CREATE TABLE turns ( fragment TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, agent TEXT NOT NULL, identity TEXT NOT NULL, owner TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, woken_at INTEGER NOT NULL, next_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, end_body TEXT, ended_at INTEGER, PRIMARY KEY (fragment, channel, seq, at))
+FiniteAgent index turns_by_state: CREATE INDEX turns_by_state ON turns (state, next_at)
+FiniteAgent table view_state: CREATE TABLE view_state ( slot INTEGER PRIMARY KEY, level INTEGER NOT NULL, idx INTEGER NOT NULL )
