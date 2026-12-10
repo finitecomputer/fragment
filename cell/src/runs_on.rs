@@ -459,6 +459,16 @@ impl FragmentCell {
                 }
                 Ok(json!({ "ok": true }))
             }
+            // whether it runs on `host`, for its owner: its agent's identity
+            // when it does
+            "hosted" => {
+                let b: Assign = crate::json_body(body)?;
+                if self.must(MetaKey::Owner)? != b.owner {
+                    return Err(CellError::new(ErrorCode::Forbidden, "only the agent fragment's owner asks where it runs"));
+                }
+                let here = self.meta(MetaKey::Host)?.as_deref() == Some(b.host.as_str());
+                Ok(json!({ "identity": if here { self.meta(MetaKey::AgentIdentity)? } else { None } }))
+            }
             "identity" => {
                 let body: Value = crate::json_body(body)?;
                 self.hosted_on(body["host"].as_str().unwrap_or(""))?;

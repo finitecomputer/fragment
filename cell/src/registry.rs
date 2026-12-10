@@ -529,6 +529,8 @@ impl RegistryCell {
             agents,
             subjects: self.subjects_of(&who.id)?,
             created,
+            // the router's to say, which reads the deployment (lib.rs `identities`)
+            platform_agents: None,
         })
     }
 

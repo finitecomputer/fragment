@@ -1961,6 +1961,11 @@ pub struct IdentityView {
     /// Whether this answer made it (a registration's replay answers false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
+    /// `true` on a person's own `GET /api/identities/me` when they may put
+    /// an agent on the platform (docs/cloudflare-v1.md, decision 15): one of
+    /// the deployment's operators, while it runs agents there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_agents: Option<bool>,
 }
 
 /// `PUT /api/f/<name>/members/<npub>` (owner)

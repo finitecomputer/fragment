@@ -2756,7 +2756,7 @@ const { connectionsSection } = createConnections({
   api, el, section, named, seg, computer: () => state.computer, getAgents: () => state.agents,
   computerIs: (v) => {
     computerIs(v);
-    state.agents = new Map((state.computer?.agents ?? []).map((x) => [x.identity, x]));
+    state.agents = agentsNow();
   },
   asks, isOpen: () => state.page === "Settings", reopenSettings,
 });
@@ -2770,9 +2770,11 @@ const onboarding = createOnboarding({
   api, ui: { $, el, notice },
   account: { person: () => state.me, isGuest: () => state.guest, setGuest, told: () => state.notices.length },
   fragments: { allFragments: () => state.fragments, chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg },
-  computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed, agents: () => state.agents, computerOf, computerIs },
+  // the first run is put off while their agents could not be read: their
+  // computer's, or an operator's on the platform (`readPlatformAgents`)
+  computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
   navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME },
-  reads: () => reads, load, skillsFragment, rosterChanged,
+  reads: () => reads, load, skillsFragment, rosterChanged, platformHosted: (fragment, identity) => platformHosted(fragment, identity),
 });
 const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirstAgent, resumeFirstRun, creatingAgent } = onboarding;
 
@@ -2791,6 +2793,46 @@ async function shellRead(path) {
   try { return { value: await api("GET", path) }; }
   catch (error) { return { error, deploying: error.status === 503 && error.code === "deploying" }; }
 }
+// A person's agents: their computer's, and, for an operator, those on the
+// platform (docs/cloudflare-v1.md, decision 15), which no computer lists.
+// Each agent fragment of theirs no computer runs is asked once a page
+// whether it runs there (`GET /api/platform/agents/{name}`, its answer
+// kept in `answered`; one made there is answered as it is, `platformHosted`).
+// One whose fragment is gone from their list (Remove) goes with it; one
+// taken off the platform another way is listed until the page is read
+// again. Until each is answered, their agents are unread (`platformUnread`).
+const platform = { agents: new Map(), answered: new Set(), reading: new Set() };
+const unhosted = () => {
+  const onComputer = new Set((state.computer?.agents ?? []).map((a) => a.fragment));
+  return state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name));
+};
+const platformUnread = () => !!state.me?.platformAgents && unhosted().some((f) => !platform.answered.has(f.name));
+async function readPlatformAgents() {
+  if (!state.me?.platformAgents) return;
+  const listed = (name) => state.fragments.some((f) => f.name === name);
+  for (const [id, a] of platform.agents) {
+    if (!listed(a.fragment)) platform.agents.delete(id);
+  }
+  const unasked = unhosted().filter((f) => !platform.answered.has(f.name) && !platform.reading.has(f.name));
+  await Promise.all(unasked.map(async (f) => {
+    platform.reading.add(f.name);
+    try {
+      const hosted = await api("GET", `/api/platform/agents/${seg(f.name)}`);
+      // one removed while it was asked is not put back
+      if (hosted?.identity && listed(f.name)) platformHosted(f.name, hosted.identity);
+      else platform.answered.add(f.name);
+    } catch {
+      // asked again by the next read
+    } finally {
+      platform.reading.delete(f.name);
+    }
+  }));
+}
+function platformHosted(fragment, identity) {
+  platform.answered.add(fragment);
+  platform.agents.set(identity, { fragment, identity, label: labelOf(fragment), owner: state.me?.id });
+}
+const agentsNow = () => new Map([...(state.computer?.agents ?? []).map((a) => [a.identity, a]), ...platform.agents]);
 async function load(changed = false) {
   const mine = ++reads.asked;
   const noticeTicket = ++reads.noticesAsked;
@@ -2844,7 +2886,8 @@ async function load(changed = false) {
     // newer than the one it brings: the next read brings the computer on
     if (asks.current(taken)) {
       state.computer = computers.computers?.[0] ?? null;
-      state.agents = new Map((state.computer?.agents ?? []).map((a) => [a.identity, a]));
+      await readPlatformAgents();
+      state.agents = agentsNow();
       renderDiagnose();
     }
     state.support = computers.support ?? null;
