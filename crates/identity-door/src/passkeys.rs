@@ -208,6 +208,11 @@ fn token() -> String {
     hex::encode(random_code())
 }
 
+/// What an account at `PASSKEYS_MAX` is told.
+const FULL: PasskeyError = PasskeyError::Refused("this account holds as many passkeys as it may");
+/// What an account whose spent list is full is told (`SPENT_MAX`).
+const BUSY: PasskeyError = PasskeyError::Refused("this account signed in many times just now: try again in a few minutes");
+
 /// What a flow's token says once it is spent, or past its life.
 const GONE: PasskeyError = PasskeyError::Refused("this sign-in expired or was already answered: start again");
 
@@ -221,9 +226,23 @@ fn spend(a: &mut Account, flow: Spent, now_s: i64) -> Result<(), PasskeyError> {
         return Err(GONE);
     }
     if a.spent.len() >= SPENT_MAX {
-        return Err(PasskeyError::Refused("this account signed in many times just now: try again in a few minutes"));
+        return Err(BUSY);
     }
     a.spent.push(flow);
+    Ok(())
+}
+
+/// Whether `a` could keep another passkey now: under `PASSKEYS_MAX`, with
+/// room in its spent list for the new passkey's own flow. `keep` decides
+/// under the lock; this refuses first, so a device is never asked to make
+/// a passkey the door would refuse.
+fn add_room(a: &Account, now_s: i64) -> Result<(), PasskeyError> {
+    if a.passkeys.len() >= PASSKEYS_MAX {
+        return Err(FULL);
+    }
+    if a.spent.iter().filter(|s| now_s.saturating_sub(s.at_s) < FLOW_TTL_S).count() >= SPENT_MAX {
+        return Err(BUSY);
+    }
     Ok(())
 }
 
@@ -418,17 +437,21 @@ impl Passkeys {
 
     pub fn add_begin(&self, email: &str, now_s: i64) -> Result<(String, RequestChallengeResponse), PasskeyError> {
         let a = self.account(&self.store.read()?, email)?;
+        add_room(&a, now_s)?;
         let (rcr, auth) = self.webauthn.start_passkey_authentication(&a.passkeys).map_err(webauthn_error)?;
         Ok((self.seal(Flow::AddProve { account: a.id, auth }, now_s)?, rcr))
     }
 
     /// The account's own passkey answered: the new passkey's ceremony, its
-    /// existing ones excluded (a device makes one per account).
+    /// existing ones excluded (a device makes one per account). Refused
+    /// here, before the device makes one, when the door could not keep it
+    /// (`add_room`).
     pub fn add_prove(&self, flow: &str, credential: &PublicKeyCredential, now_s: i64) -> Result<(String, CreationChallengeResponse), PasskeyError> {
         let (spent, Flow::AddProve { account, auth }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not a passkey's approval: start again"));
         };
         let a = self.prove(spent, account, credential, &auth, now_s)?;
+        add_room(&a, now_s)?;
         let exclude = a.passkeys.iter().map(|p| p.cred_id().clone()).collect();
         let (ccr, reg) = self.webauthn.start_passkey_registration(a.id, &a.email, &a.email, Some(exclude)).map_err(webauthn_error)?;
         Ok((self.seal(Flow::AddMake { account: a.id, reg }, now_s)?, ccr))
@@ -453,7 +476,7 @@ impl Passkeys {
             }
             let a = st.by_id_mut(account).ok_or(PasskeyError::Refused("that account is gone"))?;
             if a.passkeys.len() >= PASSKEYS_MAX {
-                return Err(PasskeyError::Refused("this account holds as many passkeys as it may"));
+                return Err(FULL);
             }
             spend(a, flow, now_s)?;
             a.passkeys.push(passkey);
@@ -773,10 +796,12 @@ mod tests {
         assert_eq!(sign_in(&p, &laptop, "hu@example.com", 1_002).unwrap().email, "hu@example.com");
 
         // one add every 100 s, as a person's devices come: no flow
-        // spent here holds back the next, so the limit is what refuses
+        // spent here holds back the next, so the limit is what refuses;
+        // the last two race, and the door keeps only the one it has room
+        // for
         let mut devices = vec![phone, laptop];
         let mut now = 1_100;
-        while devices.len() < PASSKEYS_MAX {
+        while devices.len() < PASSKEYS_MAX - 1 {
             let next = Device::long();
             let (flow, options) = p.add_begin("hu@example.com", now).unwrap();
             let (made, options) = p.add_prove(&flow, &devices[0].get(&options), now).unwrap();
@@ -784,10 +809,18 @@ mod tests {
             devices.push(next);
             now += 100;
         }
-        let (flow, options) = p.add_begin("hu@example.com", now).unwrap();
-        let (made, options) = p.add_prove(&flow, &devices[1].get(&options), now).unwrap();
-        let past = p.add_finish(&made, &Device::new().create(&options), now);
-        assert!(matches!(past, Err(PasskeyError::Refused(why)) if why.contains("as many passkeys")), "past PASSKEYS_MAX: {past:?}");
+        let (one, options) = p.add_begin("hu@example.com", now).unwrap();
+        let (one, one_options) = p.add_prove(&one, &devices[0].get(&options), now).unwrap();
+        let (other, options) = p.add_begin("hu@example.com", now).unwrap();
+        let (other, other_options) = p.add_prove(&other, &devices[0].get(&options), now).unwrap();
+        let next = Device::long();
+        p.add_finish(&one, &next.create(&one_options), now).unwrap();
+        devices.push(next);
+        let raced = p.add_finish(&other, &Device::new().create(&other_options), now);
+        assert!(matches!(raced, Err(PasskeyError::Refused(why)) if why.contains("as many passkeys")), "the race's loser, at PASSKEYS_MAX: {raced:?}");
+        now += 100;
+        let past = p.add_begin("hu@example.com", now);
+        assert!(matches!(past, Err(PasskeyError::Refused(why)) if why.contains("as many passkeys")), "past PASSKEYS_MAX, before any passkey is asked: {past:?}");
 
         let (flow, _) = p.signin_begin(begun(), "hu@example.com", now).unwrap();
         assert!(flow.len() < FLOW_BYTES_MAX * 9 / 10, "a sign-in's flow for PASSKEYS_MAX passkeys: {} bytes", flow.len());
@@ -796,6 +829,50 @@ mod tests {
         assert_eq!(again.store.read().unwrap().by_email("hu@example.com").unwrap().passkeys.len(), PASSKEYS_MAX);
         assert!(sign_in(&again, devices.last().unwrap(), "hu@example.com", now + 1).is_ok(), "a passkey added signs in after a restart");
         eprintln!("accounts.json, one such account: {} bytes", std::fs::metadata(d.join("accounts.json")).unwrap().len());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: an approval leaves room for what it approves: with one slot
+    // left in the account's spent list, the approval takes it, and the new
+    // passkey is refused before the device is asked to make one.
+    #[test]
+    fn an_approval_with_no_room_asks_for_no_passkey() {
+        let (p, d) = door("room");
+        let phone = Device::new();
+        enroll(&p, &phone, "jo@example.com", 1_000);
+        for _ in 0..SPENT_MAX - 1 {
+            sign_in(&p, &phone, "jo@example.com", 1_001).unwrap();
+        }
+        let (flow, options) = p.add_begin("jo@example.com", 1_002).unwrap();
+        let refused = p.add_prove(&flow, &phone.get(&options), 1_002);
+        assert!(matches!(&refused, Err(PasskeyError::Refused(why)) if why.contains("try again")), "{:?}", refused.err());
+        assert!(p.add_begin("jo@example.com", 1_001 + FLOW_TTL_S).is_ok(), "once the list empties");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: the state file's bound holds every account the door may keep,
+    // each at its worst (`PASSKEYS_MAX` passkeys with the longest
+    // credential id WebAuthn allows, `SPENT_MAX` flows, the longest
+    // email), and every open invite. So no account, nor any number of
+    // them, fills the file for another's sign-in.
+    #[test]
+    fn the_file_holds_every_account_at_its_worst() {
+        let (p, d) = door("worst");
+        let passkeys = (0..PASSKEYS_MAX)
+            .map(|_| {
+                let (options, reg) = p.webauthn.start_passkey_registration(Uuid::new_v4(), "x", "x", None).unwrap();
+                p.webauthn.finish_passkey_registration(&Device::long().create(&options), &reg).unwrap()
+            })
+            .collect();
+        let email = format!("{}@{}.com", "a".repeat(64), "b".repeat(EMAIL_BYTES_MAX - 69));
+        assert_eq!(email.len(), EMAIL_BYTES_MAX);
+        let spent = (0..SPENT_MAX).map(|_| Spent { id: token(), at_s: i64::MIN }).collect();
+        let worst = Account { id: Uuid::new_v4(), email: email.clone(), created_at_s: i64::MIN, passkeys, spent };
+        let invite = Invite { token_sha256: sha256_hex("t"), email, expires_at_s: i64::MIN };
+        let (account, invite) = (serde_json::to_vec(&worst).unwrap().len() as u64, serde_json::to_vec(&invite).unwrap().len() as u64);
+        let file = store::ACCOUNTS_MAX as u64 * (account + 1) + store::INVITES_MAX as u64 * (invite + 1) + 64;
+        eprintln!("the worst account: {account} bytes; the worst file: {file} bytes, of {}", store::FILE_BYTES_MAX);
+        assert!(file <= store::FILE_BYTES_MAX, "{file} bytes past FILE_BYTES_MAX");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
