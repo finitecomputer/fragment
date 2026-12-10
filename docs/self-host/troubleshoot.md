@@ -247,7 +247,9 @@ macOS 15 on.
 
 ### An agent can't open the platform or its own apps from its computer
 
-The agent reports an error such as "unexpected eof".
+The agent reports an error such as "unexpected eof". If every public
+website fails too, each after a few minutes, the box's DNS is out
+([below](#an-agents-web-requests-hang-for-minutes-then-fail)).
 
 **Cause:** see what the engine's latest start said, in the box:
 
@@ -276,6 +278,94 @@ sudo systemctl stop fragment-box
 sudo systemctl restart sandcastle-engine
 sudo systemctl start fragment-box
 ```
+
+### An agent's web requests hang for minutes, then fail
+
+The agent says a web page or download failed after two or three
+minutes, with an error such as `unexpected eof while reading`, `TLS
+connect error` or `Connection timed out`. Every public website fails,
+not just one. The site and chats keep working, and so do the agent's
+other tools.
+
+**Cause:** the box can't look up names: its DNS is out. Agents'
+computers reach the web through the box, which asks the Mac to look
+each name up, and the Mac asks the DNS servers in its network settings,
+usually your router's. When none answers, each request waits about two
+and a half minutes for that lookup, then fails with an error that names
+TLS, not DNS. The box's own names, such as `chat.example.net`, are in
+its `/etc/hosts`, so the site and chats keep working.
+
+While DNS is out:
+
+- if your models come from a hosted provider, agents may not answer at
+  all, since the box looks the provider's name up too;
+- the nightly backup, its off-site copy and the certificate's renewal
+  may fail. Each tries again at its next run.
+
+**Check:** on Studio A, as `fragment`:
+
+```sh
+scutil --dns | grep 'nameserver\[' | sort -u
+curl -sS -o /dev/null -m 10 -w '%{http_code}\n' https://example.com
+```
+
+The first lists the DNS servers macOS knows: your network's, and
+Tailscale's `100.100.100.100` if it's there. The second prints `200`
+when the Mac can look names up. With DNS out, it says `Could not
+resolve host`, or that resolving timed out.
+
+Then in the box:
+
+```sh
+resolvectl query example.com
+curl -sS -o /dev/null -m 10 -w '%{http_code}\n' https://example.com
+```
+
+`resolvectl` prints the name's addresses within a second or two, and
+`curl` prints `200`. With DNS out, `resolvectl` fails with `resolve call
+failed`, and `curl` fails as on the Mac.
+
+**Fix:** if the Mac's own check fails, fix its DNS:
+
+- If its servers are your router's, or your network's own resolver,
+  that resolver is down or unreachable: restart it, or ask whoever runs
+  your network.
+- If someone set the Mac's DNS servers by hand and they no longer
+  answer, set working ones, or clear them to use the router's again.
+  In System Settings, that's Network, the Mac's connection, Details,
+  DNS. Over SSH, `networksetup -listallnetworkservices` names the
+  Mac's connections. With yours in place of `Ethernet`, this shows the
+  servers set by hand, then sets one, `192.0.2.53` here:
+
+  ```sh
+  networksetup -getdnsservers "Ethernet"
+  sudo networksetup -setdnsservers "Ethernet" 192.0.2.53
+  ```
+
+  `sudo networksetup -setdnsservers "Ethernet" empty` clears them, so
+  the Mac uses the servers your router hands out.
+
+Run the Mac's check again until it prints `200`.
+
+If the Mac's check passes but the box's still fails a few minutes later,
+restart the VM ([operate.md](operate.md#start-stop-and-restart)).
+
+**Once DNS is back:** nothing needs a restart: not Fragment, the engine
+or the VM. The box looks names up again within seconds. To clear any
+failed answer it kept, in the box:
+
+```sh
+sudo resolvectl flush-caches
+```
+
+A request that was already waiting when DNS came back still fails at
+the end of its wait. Ask the agent to try again.
+
+**To confirm it's fixed:** run the box's check again: `resolvectl`
+prints addresses, and `curl` prints `200`. Then ask an agent to open a
+web page, such as `https://example.com`: it answers within seconds. The
+next day, check that the backup, its off-site copy and the certificate's
+renewal succeeded ([operate.md](operate.md#the-daily-health-check)).
 
 ### A person's `fragment sync` or `deploy --dir` can't connect
 
