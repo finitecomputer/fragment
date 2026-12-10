@@ -3,9 +3,20 @@
 Shortcuts are allowed only through this ledger (engineering style §1).
 Each entry says what the shortcut is, where and why, its risk, and the
 condition that deletes it. An entry without a delete condition is
-unfinished design, not debt. From 2026-12-02, a PR that adds or changes
-an entry for code kept for older releases, moves or rollbacks also names
-the date by which it goes (AGENTS.md, "Rules and approvals").
+unfinished design, not debt.
+
+**Retirements.** An entry that is a second way to do one job, a path
+kept for older releases, clients or rollbacks, or a move's leftovers is a
+retirement: it is to be deleted, by a date. Its last line is
+`**Retire by:**` and a date (`YYYY-MM-DD`), or `after "<another entry's
+title>"` when that one must go first, then the Linear issue doing its
+work once there is one. The date lives here alone: the issue links the
+entry, and a comment in the code names the entry (AGENTS.md, "Rules and
+approvals"). `cargo xtask check` warns, never fails, for each date passed
+and for each entry waiting on one the ledger no longer holds
+(xtask/src/retire.rs). Moving a date is a PR that says why. A vendor's
+workaround that waits on someone else's fix, a gap waiting on a feature
+we have not scheduled, and a move still under way carry no date.
 
 ## A bridge reads every chat and its view every 30 s while notices are refused
 
@@ -29,6 +40,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   notices for a week with no rollback target before them, by 2027-01-31:
   a refused socket is asked again on the backoff, as a failed one is,
   the view is read only when told, and `NOTICES_REFUSED_SWEEP_MS` goes.
+- **Retire by:** 2027-01-31.
 
 ## A move's chat is a meta row
 
@@ -53,6 +65,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   forward only lands, and by 2027-03-31 with a step of its own if none
   has. That step adds `moves.chat` and `moves.repair`, copies each meta
   row into them and deletes them, and `chat_key` / `repair_key` go.
+- **Retire by:** 2027-03-31.
 
 ## Two install lines name a CLI release by hand
 
@@ -73,6 +86,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   (`Manifest::cli`), by 2026-12-31: the README fetches from
   `https://finite.chat/cli/`, the self-host guide from
   `https://chat.example.net/cli/`, and `PINNED_CLI` goes.
+- **Retire by:** 2026-12-31.
 
 ## The root lock's ws is newer than miniflare asks for
 
@@ -116,6 +130,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** production runs the release that stopped reading it
   (no rollback wanted past it), by 2026-12-31: create, the seed and the
   lever stop writing it, and `MetaKey::RepoOfLife` goes.
+- **Retire by:** 2026-12-31 (FIN-1176).
 
 ## An agent's ask of its person is polled
 
@@ -175,6 +190,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `its_life` takes a row's life only, the create asks the registry
   nothing, `UNBOUND`, `BINDS`, `FORGETS_UNBOUND` and `bind_lives` go, and
   the router passes every frame session resolved.
+- **Retire by:** 2026-12-22.
 
 ## Vault grants from before lives were kept
 
@@ -197,6 +213,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   step drops `vault_binds`; a grant naming no life is used by none;
   `LifeUse::Binds`, `bind_legacy`, `rules::ended`, `vault/ended`,
   fragment.rs `forget_grants`, `bind_all` and the sweep go.
+- **Retire by:** 2026-12-22.
 
 ## Seats held before their history began have no entry
 
@@ -215,6 +232,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** no seat row is left without an entry (each changed
   since, or a carry pass wrote one), and no statement reads a month
   before the history began.
+- **Retire by:** 2027-02-28: a carry pass once December's statements
+  are out.
 
 ## No mail without Email Sending
 
@@ -280,6 +299,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   the release its rollback would go to (one production deploy after the
   first that writes it), by 2027-01-31. Then a marker with no lifetime
   is none, and `SAVING_MARKER_MAX_AGE_MS` goes.
+- **Retire by:** 2027-01-31.
 
 ## A computer's lifecycle reads its old flags
 
@@ -302,6 +322,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   14 days. The log sees only computers something touched, so cutting on
   it leaves one dormant since before FIN-395 C to lose that start, which
   its owner can make again: say so when cutting.
+- **Retire by:** 2027-01-15: one sweep of every computer (FIN-527)
+  retires this entry and the next three.
 
 ## A computer owes its agents' fragments the grant rows they had not taken
 
@@ -326,6 +348,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   and `taken`, `Owed`, `hand_over` and both levers go. The log sees only
   computers something touched, so its silence alone is not enough: say
   so if cutting on it.
+- **Retire by:** 2027-01-15 (FIN-527's sweep).
 
 ## An older CLI renames by its fragment.json
 
@@ -345,6 +368,9 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `face.changed` event from `fragment.json`. Then a Fragment step deletes
   the `title_read` rows, and the manifest route's title and mark,
   `title_read` and `title_from_read` go.
+- **Retire by:** 2027-01-15: one count of the images every computer runs
+  or is pinned to retires this entry and the three others waiting on an
+  older image.
 
 ## A repo whose create's answer is lost can outlive its life
 
@@ -393,6 +419,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `own-handover` go, its removals may, and `GET /api/connections` asks
   the computer and the Vault at once (it asks the Vault after the
   computer's hand-over until then).
+- **Retire by:** 2027-01-15 (FIN-527's sweep).
 
 ## A computer owes its owner's ledger its months of uses
 
@@ -417,6 +444,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `uses_later`, `hand_over_uses`, `TakeUses`, `/take-uses` and the lever
   go; a Ledger step may drop its `uses_taken:` rows. The log sees only
   computers something touched, so its silence alone is not enough.
+- **Retire by:** 2027-01-15 (FIN-527's sweep).
 
 ## The bridge copies the platform's file bounds; the app, an older platform's
 
@@ -477,6 +505,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** they are counted and narrowed. Then drop the sheet's
   switch for an agent's link (share.rs `alone_now`) and the
   `legacy-visibility` lever.
+- **Retire by:** 2027-01-31: the operators narrow the ones `fragment
+  operator reach` lists.
 
 ## An app facet's subrequests are the account's, for the facet's life
 
@@ -845,6 +875,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Risk:** none, but code: no release writes these names any more.
 - **Delete when:** the release after this one reaches production, so no
   queued row of the old names is left (`REF_KEEP_MS` has passed since).
+- **Retire by:** 2026-12-31: likely met already (FIN-616's charges
+  merged 2026-11-21).
 
 ## A vendor whose answer says no cost is charged an estimate
 
@@ -902,6 +934,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Risk:** a dead restore costs the wait and a restore.
 - **Delete when:** Cloudflare fixes #362 and a preview round shows no
   `snapshot: "dead"`, or snapshots go (`FRAGMENT_COMPUTER_SNAPSHOTS=off`).
+- **Retire by:** after "Archive saves beside FPAC disks": a computer on a
+  disk starts from no snapshot.
 
 ## An export can fail when its computer saves three times as it is copied
 
@@ -910,6 +944,35 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Risk:** a busy person's export of a large `/data` fails.
 - **Delete when:** the Computer DO holds a save until its export has
   copied it, with a test that saves three times mid-copy.
+
+## Archive saves beside FPAC disks
+
+- **Shortcut:** a computer keeps `/data` two ways. A computer on a disk
+  (docs/computers.md, "A disk") keeps it in FPAC's checksummed blocks: a
+  wake mounts it, with no restore, gate or snapshot, and it is saved only
+  for its owner's export (taken awake, as that export asks). Every other
+  computer is saved whole at each sleep and restored whole at each wake
+  (its three saves, `cell/backups.mjs`, the restore gate, room to
+  restore).
+  Production puts no computer on a disk (`computers.disks` is empty
+  there), and a computer moves onto one only at a sleep (FIN-851).
+- **Why:** disks went to preview first (FIN-744): a computer moves onto
+  one only once its image can, and production keeps the path it has run
+  on until disks are turned on there.
+- **Risk:** every fix to keeping a computer's files is two fixes, and
+  three in the fortnight to 2026-12-08 went to the save path alone
+  (#1563, #1773, #1797). A wake restores the whole disk before its agent
+  answers.
+- **Delete when:** production puts computers on disks, every computer of
+  production and preview is on one (one that has not woken since is woken
+  and put to sleep, which moves it: the operators' `POST
+  /api/admin/computers/wake`, then `POST
+  /api/admin/computers/sleep-running`), and a month has passed with no
+  way back to saves. Then a sleep's save, a wake's restore and its gate,
+  and room to restore go, and "A wake from a snapshot waits for its guest
+  to be heard (#362)" with them. An export's save stays.
+- **Retire by:** 2027-03-31: disks on in production by 2027-01-31, every
+  computer moved by 2027-02-28.
 
 ## A SimpleX door's object is JavaScript in the cell's Worker
 
@@ -945,6 +1008,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   simplex-move`, which moves each, its staged chats too), and the bridge's
   SimpleX module, its door key, its handover and the signed-record route
   are deleted (D5), 30 days after the last move.
+- **Retire by:** 2027-01-31 (FIN-947): new links only on doors first,
+  then the moves, then D5.
 
 ## SimpleX retains the computer's root trust and rewindable state
 
@@ -962,6 +1027,10 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   browser test of linking. **Delete when:** core resource limits,
   searchable voice text without double transcription, and browser
   coverage of linking and attribution close those gaps.
+- **Retire by:** after "Two SimpleX doors: the computer's, and the
+  connector's": no computer runs SimpleX then. Its core's upgrade and
+  rollback, and voice text for search, are the door's too: filed again
+  for it then.
 
 ## An app reads another as its viewer only for its owner, alone
 
@@ -1003,6 +1072,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   takes as its claim unanswered, and its turn would never run.
 - **Risk:** none but one arm of code that nothing new calls.
 - **Delete when:** every computer runs an image from FIN-615 PR 8 on.
+- **Retire by:** 2027-01-15 (the images count, as for "An older CLI
+  renames by its fragment.json").
 
 ## A card's answer resumes nothing
 
@@ -1044,6 +1115,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** the ledger's monthly allowance replaces plans' rules:
   the `plan` command goes, operators comp or end seats instead, and the
   e2e makes guests through seats.
+- **Retire by:** 2027-03-31, with the billing rebuild (FIN-1090).
 
 ## A fragment's git repository is not metered, and storage is sampled daily
 
@@ -1230,6 +1302,27 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   asking public DNS (a draft upstream issue awaits Paul); then the fleet
   var, `computer_internet` and the lane's drop go.
 
+## A computer pins the platform's names in its hosts file
+
+- **Shortcut:** on Cloudflare, a container's DNS asks the public
+  resolvers first even for a name the platform intercepts, and answers
+  it only once they reply: from a location where they did not, every
+  lookup of `model.fragment.internal` and `backups.sandbox.internal`
+  failed for most of an hour (2026-12-04, FIN-1065). So each start names
+  the runtime's address for those names (`FRAGMENT_INTERNAL_PIN`), and
+  the image's first program writes them into `/etc/hosts` before anything
+  looks one up (images/bridge/src/hosts.rs, #1730; docs/computers.md,
+  "The platform's names"). A self-hosted box names none.
+- **Risk:** it leans on the runtime's intercepts matching a request's
+  name at any address, which we measured (preview, 2026-12-04) and
+  Cloudflare does not document; its background check (`check`) pins the
+  resolvers' answer when it differs, and says so. An agent with root can
+  rewrite the file, and then waits on public DNS until its next start.
+- **Delete when:** the same upstream fix as "The e2e's computers have no
+  internet": the runtime answers an intercepted name without asking
+  public DNS. Then `FRAGMENT_INTERNAL_PIN`, hosts.rs and the image's call
+  of it go.
+
 ## The hosted lane runs part of the suite, and not from CI
 
 - **Shortcut:** local workerd has no CPU, memory or subrequest limits
@@ -1350,6 +1443,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   2026-10-19 (preview.finite.build, finite.chat) has been woken by
   `fragment operator wake`, each answering ready; `adopt` and the wake
   route then go together.
+- **Retire by:** 2027-01-31: one wake pass on each deployment, an
+  operator's to run.
 
 ## An app facet's operation ledger has no schema version
 
@@ -1589,6 +1684,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   each self-hosted box's) reads `choices`, and by 2027-01-31; then the
   view drops the five fields, `TierRoutes`, `TierRoute` and
   `VIEW_ROUTES`'s use in `ids_by_name`.
+- **Retire by:** 2027-01-31 (FIN-1185), self-hosted boxes too.
 
 ## Model configs of the four-slot shape are read through a converter
 
@@ -1601,6 +1697,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** fragment-deploy's `preview.jsonc` and
   `production.jsonc`, deploy/example.jsonc, docs/self-host.md and the
   e2e's configs name routes; then `legacy` goes and its tests read lists.
+- **Retire by:** 2027-01-15.
 
 ## An older bridge reads the state's snapshot, not its log
 
@@ -1620,6 +1717,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   the snapshot is in the format it wrote.
 - **Delete when:** no computer can be pinned to an image whose bridge
   predates the log.
+- **Retire by:** 2027-01-15 (the images count, as for "An older CLI
+  renames by its fragment.json").
 
 ## A Telegram setup in a tab of its own offers no Vault bot
 

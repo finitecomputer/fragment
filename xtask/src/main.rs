@@ -173,6 +173,7 @@ mod inputs;
 mod js_syntax;
 mod prepare;
 mod remote_loads;
+mod retire;
 #[cfg(test)]
 mod markdown_dom;
 #[cfg(test)]
@@ -1042,6 +1043,8 @@ fn check() -> Result<()> {
             .env("CARGO_ENCODED_RUSTFLAGS", build::CELL_TARGET_FLAGS.join("\x1f"))
             .current_dir(Path::new(&devstack::cell_dir())))?;
     }
+    // last, so its warnings are the last lines a reader sees; never fails
+    retire::warn(&root);
     Ok(())
 }
 
@@ -1070,7 +1073,7 @@ const INSTALL_FROM: &str = "{{platform}}/cli/";
 /// The exact release the README and the self-host guide fetch, on GitHub,
 /// until finite.chat and a box release serve `/cli/`
 /// (docs/technical-debt-ledger.md, "Two install lines name a CLI release
-/// by hand"; goes by 2026-12-31).
+/// by hand", which says by when it goes).
 const PINNED_CLI: &str = "https://github.com/finitecomputer/fragment/releases/download/v0.15.26/";
 /// Each copy of the install, and where it fetches from.
 const INSTALL_COPIES: [(&str, &str); 4] = [
