@@ -229,7 +229,9 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
     let hers = api.create_with(&ivy, json!({ "label": "plat-ivy-chat", "template": "chat", "title": "Ivy's" }))?;
     let hers = hers.body["name"].as_str().context("Ivy's chat's name")?.to_string();
     let shared = api.share(&hers, &op_id, "editor")?;
-    let joined = api.signed(&op, "PUT", &format!("/api/f/{hers}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
+    // the agent in her chat itself, as a lever leaves one (a membership
+    // from before decision 64, as the computers lane's Ben's chat has)
+    let joined = api.share(&hers, &identity, "editor")?;
     let unlent = api.signed(&op, "PUT", &format!("/api/f/{hers}/members/{identity}/lend"), Some(&json!({ "spend": false, "accounts": false })))?;
     let before = s.upstream.seen().len();
     let (asked, _) = called_in(&hers, &ivy, "plat-10", "web-search", json!({ "query": "swarm season" }))?;
