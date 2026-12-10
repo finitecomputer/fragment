@@ -11,6 +11,8 @@
 //!                          SIGTERM, the agents followed as they change
 //!                          (agents.rs)
 //! hermes-boot readahead    warm the page cache with the gateway's files
+//! hermes-boot claude-warm  (main's, on a disk, for a Claude agent) read
+//!                          the person's Claude Code once
 //! hermes-boot screen-start <agent>
 //!                          (the bridge's, when a viewer finds an agent's
 //!                          screen down) that agent's desktop
@@ -89,6 +91,9 @@ const OLD_HOOK: &str = "hooks/fragment-bot-chat";
 const BRIDGE_RESTARTS_MAX: u32 = 10;
 /// Readahead reads at most this many files.
 const READAHEAD_FILES_MAX: usize = 5_000;
+/// `claude-warm` reads at most this much of Claude Code's program (one
+/// version: about 230–300 MB).
+const CLAUDE_WARM_BYTES_MAX: u64 = 1 << 30;
 /// The computer's agents are read again this often while awake: one
 /// assigned meanwhile has its profile, and is run, within about this
 /// (docs/computers.md). One `GET /api/computer`, answered by the Computer
@@ -113,6 +118,12 @@ fn home() -> PathBuf {
     PathBuf::from(env("HERMES_HOME").unwrap_or_else(|| "/data/hermes".into()))
 }
 
+/// Claude Code's link in Hermes' home, naming the version it runs
+/// (docs/computers.md, "Claude Code in our Hermes image").
+fn claude_bin() -> PathBuf {
+    home().join(".local/bin/claude")
+}
+
 fn fail(why: &str) -> ! {
     ev!("boot.failed", { "why": why });
     std::process::exit(1);
@@ -124,6 +135,7 @@ fn main() {
         Some("pre-init") => pre_init(),
         Some("main") => tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a runtime").block_on(boot_main()),
         Some("readahead") => readahead(),
+        Some("claude-warm") => claude_warm(),
         Some("screen-start") => screen_start(args.get(2).map(String::as_str)),
         Some("build-info") => build_info(),
         Some("copy") => copy(&args[2..]),
@@ -131,7 +143,7 @@ fn main() {
         Some("quick-check") => quick_check(&args[2..]),
         Some("sqlite-report") => sqlite_report(&args[2..]),
         Some("move") => move_step(&args[2..]),
-        _ => fail("hermes-boot pre-init | main | readahead | screen-start | build-info | copy | check-restore | quick-check | sqlite-report | move"),
+        _ => fail("hermes-boot pre-init | main | readahead | claude-warm | screen-start | build-info | copy | check-restore | quick-check | sqlite-report | move"),
     }
 }
 
@@ -567,6 +579,70 @@ fn readahead() -> ! {
         }
     }
     std::process::exit(0);
+}
+
+/// Claude Code's program, the version its link names, read once beside the
+/// boot (`boot_main`, on a disk, for a Claude agent), as Hermes' user. Its
+/// first start after a wake otherwise reads it off the disk a miss at a
+/// time (4–14 s on preview). Read in order, the disk's daemon fetches it
+/// ahead on eight connections into its cache, on this container's own disk,
+/// so the agent's first turn runs it from there. Nothing installed, nothing
+/// read; one it updates to while awake was written here, so it is local too.
+fn claude_warm() -> ! {
+    match warm(&claude_bin(), CLAUDE_WARM_BYTES_MAX) {
+        Ok(None) => {}
+        Ok(Some(w)) => ev!("claude.warmed", { "version": w.version, "bytes": w.bytes, "ms": w.ms }),
+        Err(e) => ev!("claude.warm_failed", { "error": e }),
+    }
+    std::process::exit(0);
+}
+
+/// What `warm` read: the version its link names (its file's name), how
+/// much, and how long it took.
+#[derive(Debug)]
+struct Warmed {
+    version: Option<String>,
+    bytes: u64,
+    ms: u64,
+}
+
+/// Reads the regular file `link` names to its end, at most `max` bytes, and
+/// keeps none of it. None when there is no such file.
+fn warm(link: &Path, max: u64) -> Result<Option<Warmed>, String> {
+    use std::io::Read;
+    let t = Instant::now();
+    match std::fs::metadata(link) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", link.display())),
+        Ok(m) if !m.is_file() => return Err(format!("{}: not a file", link.display())),
+        Ok(_) => {}
+    }
+    let version = std::fs::read_link(link).ok().and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
+    let f = std::fs::File::open(link).map_err(|e| format!("{}: {e}", link.display()))?;
+    let mut f = f.take(max);
+    let mut buf = vec![0u8; 1 << 20];
+    let mut bytes = 0u64;
+    // bounded by `max`
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => bytes += n as u64,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("{}: {e}", link.display())),
+        }
+    }
+    Ok(Some(Warmed { version, bytes, ms: t.elapsed().as_millis() as u64 }))
+}
+
+/// Starts `claude-warm` as Hermes' user, waited for off the boot's path.
+fn spawn_claude_warm() {
+    let warm = tokio::process::Command::new("/command/s6-setuidgid").args(["hermes", &format!("{OPT}/bin/hermes-boot"), "claude-warm"]).spawn();
+    match warm {
+        Ok(mut child) => {
+            tokio::spawn(async move { child.wait().await });
+        }
+        Err(e) => ev!("claude.warm_failed", { "error": e.to_string() }),
+    }
 }
 
 /// An agent's desktop, as a viewer that finds its screen down asks for it
@@ -1140,7 +1216,7 @@ fn spawn_bridge(card_timeout_s: u64) -> Option<Child> {
         // agent's desktop, whose home is Hermes' (its gateway's), so it lands
         // in /data, on the image's PATH; run as Hermes' user, signed in as
         // the person signed in there. Until they install it, a turn says how.
-        .env("BRIDGE_CLAUDE_BIN", home().join(".local/bin/claude"))
+        .env("BRIDGE_CLAUDE_BIN", claude_bin())
         .env("BRIDGE_CLAUDE_HOME", home())
         // The restore already happened: the bridge reads /data at once.
         .env_remove("RESTORE_PENDING");
@@ -1786,6 +1862,11 @@ async fn boot_main() {
         tokio::time::sleep(Duration::from_millis(backoff.next_ms())).await;
     };
     let hermes_agents = agents::hermes(&agents);
+    // On a disk, Claude Code's program comes off it beside the rest of the
+    // boot, for a Claude agent's first turn (`claude_warm`)
+    if fragment_bridge::disk::wanted() && agents::any_of_claude(&agents) {
+        spawn_claude_warm();
+    }
     let mut credential_env = computer.credential_env.clone();
     let mut route = hermes::Route::new(&model, computer.models.as_ref());
     ev!("boot.model_ids", { "given": computer.models.is_some(), "ids": route.ids });
@@ -2373,6 +2454,46 @@ mod tests {
         assert!(!ready_needs_publish(std::slice::from_ref(&a2), &restored, &failed, ready_now.as_deref()));
         let restored_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ready_path).expect("restored")).expect("json");
         assert_eq!(restored_json["runtimes"][&a2.fragment], "hermes");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Goal: Claude Code's program, as its link names it, is read whole once
+    /// (`claude-warm`). Valid: the version the link names, read to its end;
+    /// a file in place of the link is read too. Invalid: no install reads
+    /// nothing; a link to what is no file is refused. Bound: no more than
+    /// `max` is read.
+    #[test]
+    fn claude_warm_reads_the_version_its_link_names() {
+        let root = std::env::temp_dir().join(format!("hermes-boot-claude-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let versions = root.join(".local/share/claude/versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        std::fs::create_dir_all(root.join(".local/bin")).unwrap();
+        let link = root.join(".local/bin/claude");
+        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap().is_none(), "nothing installed, nothing read");
+
+        std::fs::write(versions.join("2.1.316"), vec![7u8; 3 << 20]).unwrap();
+        std::fs::write(versions.join("2.1.317"), vec![7u8; 5]).unwrap();
+        std::os::unix::fs::symlink(versions.join("2.1.316"), &link).unwrap();
+        let w = warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap().unwrap();
+        assert_eq!((w.version.as_deref(), w.bytes), (Some("2.1.316"), 3 << 20));
+        assert_eq!(warm(&link, 1 << 20).unwrap().unwrap().bytes, 1 << 20, "at most max");
+
+        // updated while awake: the next start reads the version it names now
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(versions.join("2.1.317"), &link).unwrap();
+        let w = warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap().unwrap();
+        assert_eq!((w.version.as_deref(), w.bytes), (Some("2.1.317"), 5));
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&versions, &link).unwrap();
+        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap_err().ends_with("not a file"));
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"#!/bin/sh\n").unwrap();
+        let w = warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap().unwrap();
+        assert_eq!((w.version, w.bytes), (None, 10));
 
         let _ = std::fs::remove_dir_all(&root);
     }
