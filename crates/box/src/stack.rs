@@ -35,7 +35,7 @@ use anyhow::{Context, Result};
 use fragment_devstack as devstack;
 use serde_json::json;
 
-use fragment_core::computer::{ALARM_WALL_MS, SAVE_DEADLINE_MS, STARTS_OWED_MAX, START_DEADLINE_MS};
+use fragment_core::computer::{ALARM_WALL_MS, SAVE_DEADLINE_MS, START_DEADLINE_MS};
 
 use crate::config::{read_secret, Config};
 use crate::release::Release;
@@ -469,19 +469,20 @@ pub const HANDLER_BUDGET_VAR: &str = "CELLD_HANDLER_BUDGET_S";
 /// - Each of a computer's drives fits one Durable Object alarm's wall
 ///   (`ALARM_WALL_MS`, Cloudflare's 15 minutes): a start from a save
 ///   (`START_DEADLINE_MS`), or a sleep's hold, save and stop.
-/// - An alarm runs one drive. A request runs its own, then each start
-///   its events leave due, one after another as each falls back to an
-///   older save (`STARTS_OWED_MAX` at most: the cell's `drive_answering`),
-///   since on Cloudflare nothing ends a request that waits.
+/// - A request runs one such drive, as an alarm does: each start its
+///   events leave due (a fallback past a save that would not restore) is
+///   made by an alarm of its own, never in the request that woke it (the
+///   cell's `drive_after`).
 ///
 /// Cut short, such a start fails at its deadline though its restore
-/// worked. The minute leaves the cell to end its own drives first, as on
-/// Cloudflare. celld's queue leases grow with it (its
+/// worked. The minute leaves the cell to end its own drive first, as on
+/// Cloudflare, and covers a request's short drives beside it (a record's
+/// `Posted` before its wake). celld's queue leases grow with it (its
 /// `lease_duration_ms`), and a lease ends only when it expires: a message
 /// in flight as celld stops comes back after this.
-pub const HANDLER_BUDGET_S: u64 = ((1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64 + 60_000) / 1_000;
+pub const HANDLER_BUDGET_S: u64 = (ALARM_WALL_MS as u64 + 60_000) / 1_000;
 const _: () = assert!(START_DEADLINE_MS <= ALARM_WALL_MS && SAVE_DEADLINE_MS <= ALARM_WALL_MS, "a start, and a save, fit one alarm's wall");
-const _: () = assert!(HANDLER_BUDGET_S * 1_000 > (1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64, "a request's drives fit one handler");
+const _: () = assert!(HANDLER_BUDGET_S * 1_000 > ALARM_WALL_MS as u64, "a request's drive fits one handler");
 
 /// celld's setting for public-only egress, and the one naming the local
 /// services beside it.
@@ -626,7 +627,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)?["image"].as_str().unwrap_or_default());
     println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
     println!("  egress:    public addresses only, and the box's own {}", tools.settings.iter().find(|(k, _)| k == SERVICES_VAR).map_or("", |(_, v)| v.as_str()));
-    println!("  handlers:  up to {HANDLER_BUDGET_S} s each (a request's starts, each one alarm's wall, and a minute)");
+    println!("  handlers:  up to {HANDLER_BUDGET_S} s each (one alarm's wall, and a minute)");
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
     match (&config.public_inbox, &inbox) {
@@ -1068,19 +1069,21 @@ mod tests {
     }
 
     /// Goal: the node's celld gives each handler more than the longest any
-    /// of the cell's runs: a request that wakes a computer, its start and
-    /// each fallback past a save that would not restore, every one up to
-    /// an alarm's wall; not celld's default 300 s, which cut even one.
+    /// of the cell's runs: one drive, a request's as an alarm's, up to an
+    /// alarm's wall (a request that wakes a computer makes its start, each
+    /// fallback past a save that would not restore its alarm's); not
+    /// celld's default 300 s, which cut a start from a big save, nor six
+    /// walls, which kept a queue's message 91 minutes after a stop.
     /// Valid: the budget is among what the node starts with, its egress
     /// beside it.
     #[test]
-    fn the_node_gives_handlers_a_requests_starts() {
+    fn the_node_gives_handlers_one_alarms_wall() {
         let root = scratch();
         let config = config(&root);
         let settings = celld_settings(&config).unwrap();
         let budget: u64 = settings.iter().find(|(k, _)| k == HANDLER_BUDGET_VAR).map(|(_, v)| v.parse().unwrap()).expect("the budget is set");
-        assert_eq!(budget, 5_460, "six drives of 15 minutes, and a minute");
-        assert!(budget * 1_000 > (1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64 && budget > 300);
+        assert_eq!(budget, 960, "one drive of 15 minutes, and a minute");
+        assert!(budget * 1_000 > ALARM_WALL_MS as u64 && budget > 300);
         assert_eq!(settings[..2], egress_settings(&config).unwrap()[..], "the egress beside it");
         // FIN-1077: its computers outlive the node's process, for its next start
         assert!(settings.contains(&(KEEP_VAR.to_string(), "1".to_string())), "the node keeps its computers: {settings:?}");
