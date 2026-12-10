@@ -521,8 +521,9 @@ fn text_of(content: &Value) -> String {
 ///   may quote an earlier command);
 /// - `narrate: <command>`, as `run:`: the same call, with `NARRATION` as
 ///   its text in the same answer (`Reply::Narrated`);
-/// - `call: <tool> <its arguments' JSON>`, when the call offers that tool
-///   (the platform's agent's, say): it, called with them;
+/// - a line `call: <tool> <its arguments' JSON>`, when the call offers that
+///   tool (the platform's agent's, which puts its turn's context before a
+///   person's words): it, called with them;
 /// - a user message with an image: what is seen of it (`describe_image`):
 ///   `scripted: I see an image, a 1456x816 PNG`;
 /// - otherwise `scripted: <the message's first line> [<user messages in
@@ -560,7 +561,7 @@ pub fn transcript_reply(body: &Value) -> Reply {
         let question = parts.next().unwrap_or_default();
         return Reply::Tools(vec![("clarify".into(), json!({ "questions": [{ "question": question, "choices": parts.collect::<Vec<_>>() }] }))]);
     }
-    let called = newest.strip_prefix("call: ").and_then(|r| r.split_once(' ')).filter(|(tool, _)| offered(tool));
+    let called = std::iter::once(newest.as_str()).chain(lines.iter().rev().copied()).find_map(|l| l.strip_prefix("call: ")).and_then(|r| r.split_once(' ')).filter(|(tool, _)| offered(tool));
     if let Some((tool, Ok(args))) = called.map(|(tool, args)| (tool, serde_json::from_str::<Value>(args))) {
         return Reply::Tools(vec![(tool.into(), args)]);
     }
@@ -2206,6 +2207,8 @@ mod tests {
         let search = json!([{ "type": "function", "function": { "name": "fragment-search" } }]);
         let call = json!({ "messages": [{ "role": "user", "content": "call: fragment-search {\"q\": \"queen\"}" }], "tools": search });
         assert!(matches!(transcript_reply(&call), Reply::Tools(c) if c == vec![("fragment-search".to_string(), json!({ "q": "queen" }))]));
+        let framed = json!({ "messages": [{ "role": "user", "content": "[Turn context: now=2026-12-10T16:34:52.838Z | scope=owner]\n\ncall: fragment-search {\"q\": \"queen\"}" }], "tools": search });
+        assert!(matches!(transcript_reply(&framed), Reply::Tools(c) if c == vec![("fragment-search".to_string(), json!({ "q": "queen" }))]), "after the platform's agent's context");
         assert!(matches!(transcript_reply(&say("call: fragment-search {}")), Reply::Text(t) if t == "scripted: call: fragment-search {} [1]"), "a tool not offered is words");
         let image = json!({ "messages": [{ "role": "user", "content": [{ "type": "text", "text": "look" }, { "type": "image_url", "image_url": { "url": png_url() } }] }] });
         assert!(matches!(transcript_reply(&image), Reply::Text(t) if t == "scripted: I see an image, a 1x1 PNG"));
