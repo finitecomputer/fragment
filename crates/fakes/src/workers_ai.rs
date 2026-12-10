@@ -521,6 +521,8 @@ fn text_of(content: &Value) -> String {
 ///   may quote an earlier command);
 /// - `narrate: <command>`, as `run:`: the same call, with `NARRATION` as
 ///   its text in the same answer (`Reply::Narrated`);
+/// - `call: <tool> <its arguments' JSON>`, when the call offers that tool
+///   (the platform's agent's, say): it, called with them;
 /// - a user message with an image: what is seen of it (`describe_image`):
 ///   `scripted: I see an image, a 1456x816 PNG`;
 /// - otherwise `scripted: <the message's first line> [<user messages in
@@ -557,6 +559,10 @@ pub fn transcript_reply(body: &Value) -> Reply {
         let mut parts = asked.split('|').map(str::trim);
         let question = parts.next().unwrap_or_default();
         return Reply::Tools(vec![("clarify".into(), json!({ "questions": [{ "question": question, "choices": parts.collect::<Vec<_>>() }] }))]);
+    }
+    let called = newest.strip_prefix("call: ").and_then(|r| r.split_once(' ')).filter(|(tool, _)| offered(tool));
+    if let Some((tool, Ok(args))) = called.map(|(tool, args)| (tool, serde_json::from_str::<Value>(args))) {
+        return Reply::Tools(vec![(tool.into(), args)]);
     }
     if newest.contains("look at your screen") {
         let listed = body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "tool_search" && t["function"]["description"].as_str().is_some_and(|d| d.contains("computer_use"))));
@@ -2196,6 +2202,11 @@ mod tests {
         let asked = json!({ "messages": [{ "role": "user", "content": "[paul] clarify: Which pot? | clay | plastic" }], "tools": clarify });
         assert!(matches!(transcript_reply(&asked), Reply::Tools(c) if c == vec![("clarify".to_string(), json!({ "questions": [{ "question": "Which pot?", "choices": ["clay", "plastic"] }] }))]));
         assert!(matches!(transcript_reply(&say("[paul] clarify: Which pot? | clay")), Reply::Text(t) if t == "scripted: clarify: Which pot? | clay [1]"), "without the tool, only words");
+        // any tool offered, called with the arguments it is given
+        let search = json!([{ "type": "function", "function": { "name": "fragment-search" } }]);
+        let call = json!({ "messages": [{ "role": "user", "content": "call: fragment-search {\"q\": \"queen\"}" }], "tools": search });
+        assert!(matches!(transcript_reply(&call), Reply::Tools(c) if c == vec![("fragment-search".to_string(), json!({ "q": "queen" }))]));
+        assert!(matches!(transcript_reply(&say("call: fragment-search {}")), Reply::Text(t) if t == "scripted: call: fragment-search {} [1]"), "a tool not offered is words");
         let image = json!({ "messages": [{ "role": "user", "content": [{ "type": "text", "text": "look" }, { "type": "image_url", "image_url": { "url": png_url() } }] }] });
         assert!(matches!(transcript_reply(&image), Reply::Text(t) if t == "scripted: I see an image, a 1x1 PNG"));
         // without a terminal tool, `run:` is only words

@@ -12,7 +12,6 @@ use std::sync::Arc;
 use finite_agent::memory::{clip_utf8, AccessScope, ExtractiveCompactor, HybridConfig, MemoryEngine};
 use finite_agent::provider::{ProviderDialect, ProviderErrorReexport, SseLineStream, StreamTransport, StreamingOpenAiProvider, ThinkingEffort};
 use finite_agent::sql::{validate_readonly_sql, Row, Sql, Val};
-use finite_agent::tools::NoTools;
 use finite_agent::turn::{run_turn, DraftSink, TurnConfig, TurnInput};
 use finite_agent::{anyhow, async_trait, CancellationToken};
 use fragment_core::heard::{self, Me, Member, Message};
@@ -30,6 +29,8 @@ use crate::config::Release;
 use crate::error::{CellError, CellResult};
 use crate::js;
 use crate::routed::Call;
+
+mod tools;
 
 /// The turns one alarm runs, one after another, before the next alarm.
 const TURNS_PER_ALARM: usize = 4;
@@ -647,7 +648,7 @@ impl FiniteAgentCell {
             Err(e) => return Err(e),
         };
         let system = format!(
-            "You are {}, an agent on Fragment, answering in a chat. You have no tools: answer in words.\n\n{}",
+            "You are {}, an agent on Fragment, answering in a chat. Your tools read the fragments you may, as the person you answer: find one with fragment-list, see what it offers with fragment-describe, then search, read or query it. They change nothing. Answer in words.\n\n{}",
             if t.name.is_empty() { &t.agent } else { &t.name },
             clip_utf8(&soul, SOUL_MAX_BYTES)
         );
@@ -666,7 +667,9 @@ impl FiniteAgentCell {
         let drafts = Arc::new(Drafts { egress: egress.clone(), path: draft.clone(), turn: id.to_string(), last: Cell::new(0) });
         let now = String::from(js_sys::Date::new(&JsValue::from_f64(asked_at as f64)).to_iso_string());
         let input = TurnInput { system: &system, scope: &scope, chat_id: &t.fragment, chat_title: &title, now_iso: &now, user_message: &message.text };
-        let ran = run_turn(input, &TurnConfig::new(DEFAULT_ROUTE), memory.clone(), provider, Arc::new(NoTools), drafts, cut.clone()).await;
+        #[allow(clippy::arc_with_non_send_sync)]
+        let tools = Arc::new(tools::FragmentTools { egress: egress.clone() });
+        let ran = run_turn(input, &TurnConfig::new(DEFAULT_ROUTE), memory.clone(), provider, tools, drafts, cut.clone()).await;
         if cut.is_cancelled() {
             return Ok(Outcome::Stopped);
         }

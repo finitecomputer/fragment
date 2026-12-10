@@ -5,10 +5,11 @@
 //! claim, its reply drafted then posted, and its end; what is for someone
 //! else starts nothing. Anyone else is refused. The shell's reads say who
 //! may choose it and where an agent runs. Taken off the platform it
-//! answers nothing, and put back it answers again. In the shell, an
-//! operator's New agent offers it, and one made so needs no computer,
-//! answers in its own chat, and leaves the roster when removed. Valid and
-//! invalid.
+//! answers nothing, and put back it answers again. Its tools read what
+//! its owner may, as them: their brain searched and described, and
+//! someone else's refused. In the shell, an operator's New agent offers
+//! it, and one made so needs no computer, answers in its own chat, and
+//! leaves the roster when removed. Valid and invalid.
 
 use std::time::{Duration, Instant};
 
@@ -135,6 +136,43 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
         started == [turn.as_str(), later.as_str()] && ![elsewhere, unheard].iter().any(|seq| started.contains(&turn_of(&agent, &chat, "chat", *seq).as_str())),
         json!(all_work),
     );
+
+    // ---- its tools: asked in a chat, it reads what its owner may, as
+    // them (their role, at most an editor's), and nothing else
+    let brain = api.create_with(&op, json!({ "label": "plat-bees", "template": "brain", "title": "Bees" }))?;
+    let brain = brain.body["name"].as_str().context("the brain's name")?.to_string();
+    let note = json!({ "source": "hives/queen.md", "revision": "r1", "title": "Queen", "sections": [{ "id": "s0", "text": "Mark the queen with a dot of paint each spring." }] });
+    let indexed = api.signed(&op, "POST", &format!("/api/f/{brain}/search/upsert"), Some(&note))?;
+    anyhow::ensure!(indexed.status == 200, "the brain's note indexed: {indexed}");
+    // the scripted model calls the tool a message names, then quotes its
+    // answer's first line
+    s.ai.transcripts(true);
+    let called = |id: &str, tool: &str, args: Value| -> Result<(String, Vec<Value>)> {
+        let seq = say(id, json!({ "text": format!("call: {tool} {args}") }))?;
+        let turn = turn_of(&agent, &chat, "chat", seq);
+        let work = ended(api, &op, &chat, &turn);
+        let reply = records(api, &op, &chat, "chat").into_iter().find(|r| r["principal"] == identity.as_str() && r["body"]["turn"] == turn.as_str());
+        Ok((reply.and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default(), work))
+    };
+    let (found, work) = called("plat-5", "fragment-search", json!({ "q": "queen paint", "in": [brain] }))?;
+    s.ok(
+        "asked in a chat, it searches its owner's brain as them, and answers with what it found",
+        found.starts_with(&format!("scripted: the tool ran: 1. {brain} hives/queen.md #s0")) && work.iter().any(|r| r["body"]["kind"] == "turn.end" && r["body"]["outcome"] == "idle"),
+        json!({ "reply": found, "work": work }),
+    );
+    let (described, _) = called("plat-6", "fragment-describe", json!({ "fragment": brain }))?;
+    s.ok(
+        "it reads its owner's brain with their role, at most an editor's",
+        described == format!("scripted: the tool ran: {brain}: a brain \"Bees\", its visibility members, your role editor."),
+        json!({ "reply": described }),
+    );
+    let (refused, _) = called("plat-7", "fragment-describe", json!({ "fragment": their_agent }))?;
+    s.ok(
+        "a fragment its owner may not read is refused, and it says so",
+        refused.starts_with(&format!("scripted: the tool ran: Get /api/f/{their_agent}/status: 40")),
+        json!({ "reply": refused }),
+    );
+    s.ai.transcripts(false);
     shell_ui(s, api, &op, &op_session, &agent)?;
     let off = api.signed(&op, "DELETE", &format!("/api/platform/agents/{agent}"), None)?;
     anyhow::ensure!(off.status == 200, "taken off at the end: {off}");
