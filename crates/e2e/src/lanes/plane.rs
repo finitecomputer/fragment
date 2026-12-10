@@ -135,6 +135,7 @@ pub fn deploy(s: &mut Suite, api: &Api) -> Result<()> {
     std::fs::write(site.join("site/index.html"), "<h1>v1 marker</h1>")?;
     let out = s.cli(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap(), "--note", "first"]);
     s.ok("deploy prints the fragment's own origin", text(&out).contains(&format!("live: {}", api.site_url(&name, "").trim_end_matches('/'))), text(&out));
+    s.ok("a deploy that changes something says nothing of nothing changing", !text(&out).contains("Nothing changed"), text(&out));
     let st = s.cli_json(api, &home, &["status", &name, "--json"])?;
     s.ok("after a deploy live is main's tip", st["pins"]["live"].is_string() && st["pins"]["live"] == st["pins"]["main"], &st);
     s.ok("the site serves the deploy", page(api).contains("v1 marker"), page(api));
@@ -154,10 +155,33 @@ pub fn deploy(s: &mut Suite, api: &Api) -> Result<()> {
         None
     };
 
+    // a deploy of the files live holds already moves nothing and makes no
+    // commit, and says so: its answer's `changed: false`, and a line in
+    // words beside live's URL (an agent read such a deploy as an update)
+    let deploys = |s: &Suite| s.cli_json(api, &home, &["drafts", &name, "--json"]).map(|d| d["deploys"].as_array().map_or(0, Vec::len));
+    let before = deploys(s)?;
+    let same = s.cli_json(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap(), "--json"])?;
+    let st_same = s.cli_json(api, &home, &["status", &name, "--json"])?;
+    let after = deploys(s)?;
+    s.ok(
+        "a deploy of the files live holds already answers changed: false, and moves nothing: live, main and the deploys listed are as they were",
+        same["changed"] == false && same["liveTip"] == st["pins"]["live"] && st_same["pins"] == st["pins"] && after == before,
+        json!({ "deploy": same, "pins": [&st["pins"], &st_same["pins"]], "deploys": [before, after] }),
+    );
+    let out = s.cli(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap()]);
+    s.ok(
+        "and says so in words, live's URL beside it",
+        out.status.success()
+            && text(&out).contains(&format!("Nothing changed: live is still {}", &live1[..12.min(live1.len())]))
+            && text(&out).contains(&format!("live: {}", api.site_url(&name, "").trim_end_matches('/'))),
+        text(&out),
+    );
+
     std::fs::write(site.join("site/index.html"), "<h1>v2 marker</h1>")?;
-    s.cli(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap()]);
+    let moved = s.cli_json(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap(), "--json"])?;
     let st2 = s.cli_json(api, &home, &["status", &name, "--json"])?;
     s.ok("a second deploy moves live", st2["pins"]["live"] != st["pins"]["live"], &st2);
+    s.ok("and answers changed: true, naming the new live", moved["changed"] == true && moved["liveTip"] == st2["pins"]["live"], &moved);
     s.ok("the site follows live", page(api).contains("v2 marker"), page(api));
     if cards {
         let second = super::site::card_showing(s, api, &keys, &name, st2["pins"]["live"].as_str().unwrap_or(""));
@@ -216,6 +240,17 @@ pub fn deploy(s: &mut Suite, api: &Api) -> Result<()> {
     };
     let ok = rolled_back(s) && deployed(s, "v2 marker");
     s.ok("a deploy after a rollback with main unchanged since serves main again (a restore of main's tip)", ok, page(api));
+    let restored = s.cli_json(api, &home, &["status", &name, "--json"])?;
+    let again = s.cli_json(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap(), "--json"])?;
+    let st_again = s.cli_json(api, &home, &["status", &name, "--json"])?;
+    s.ok(
+        "and a deploy again changes nothing: live holds main's files already, though not main's tip (its restore is refused as no change)",
+        again["changed"] == false
+            && restored["pins"]["live"] != restored["pins"]["main"]
+            && again["liveTip"] == restored["pins"]["live"]
+            && st_again["pins"] == restored["pins"],
+        json!({ "deploy": again, "pins": [&restored["pins"], &st_again["pins"]] }),
+    );
     let back = rolled_back(s);
     std::fs::write(site.join("site/index.html"), "<h1>v3 marker</h1>")?;
     let ok = back && deployed(s, "v3 marker");
