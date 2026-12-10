@@ -4,7 +4,7 @@
 //! is literally true.
 
 use fragment_proto::computer::ComputerNotice;
-use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel};
+use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, Until};
 use serde_json::{Map, Value};
 
 use crate::computer::limits::SET_ASIDE_KEPT_MS;
@@ -18,6 +18,9 @@ pub struct Facts<'a> {
     pub always_on: bool,
     /// Where its owner gets help when it won't start (`support_url_ok`).
     pub support: Option<&'a str>,
+    /// The deployment's changelog fragment URL (`changelog_fragment`), linked
+    /// from update notices as "What's new".
+    pub changelog: Option<&'a str>,
     pub now_ms: i64,
 }
 
@@ -31,6 +34,13 @@ fn body(key: &str, value: impl Into<Value>) -> Value {
     let mut m = Map::new();
     m.insert(key.to_string(), value.into());
     Value::Object(m)
+}
+
+/// An awake notice's Stop: `{agent, since}` (`AwakeStop`), that hold's.
+fn stop_hold(agent: &str, since: i64) -> Value {
+    let mut b = body("agent", agent);
+    b["since"] = since.into();
+    b
 }
 
 /// The OK of a notice that its newest save did not fit its disk:
@@ -139,14 +149,27 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
         // of the disk")
         ComputerNotice::Update { version, room_first: true } => Notice {
             text: Some("Make room first: ask your agent to move big files to storage. Until then your computer stays as it is.".into()),
-            actions: vec![NoticeAction::post("Later", at("notices/later"), body("version", version.as_str()))],
+            actions: [
+                f.changelog.map(|base| NoticeAction::open("What's new", format!("{base}#{version}"))),
+                Some(NoticeAction::post("Later", at("notices/later"), body("version", version.as_str()))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             ..notice(format!("update:{version}:room"), "update", NoticeLevel::Info, "An update is ready for your computer".into())
         },
         ComputerNotice::Update { version, room_first: false } => Notice {
             // never restarted behind their agents' backs; an always-on
             // computer never sleeps, so never updates by itself
             text: Some(format!("Restart to get it; your chats and work are kept.{}", if f.always_on { "" } else { " It also updates by itself the next time your computer sleeps." })),
-            actions: vec![restart("Restart"), NoticeAction::post("Later", at("notices/later"), body("version", version.as_str()))],
+            actions: [
+                Some(restart("Restart")),
+                f.changelog.map(|base| NoticeAction::open("What's new", format!("{base}#{version}"))),
+                Some(NoticeAction::post("Later", at("notices/later"), body("version", version.as_str()))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             ..notice(format!("update:{version}"), "update", NoticeLevel::Info, "An update is ready for your computer".into())
         },
         ComputerNotice::DiskFilling { room, .. } => Notice {
@@ -162,6 +185,17 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
         ComputerNotice::Unreached { dns_since: Some(since), .. } => Notice {
             text: Some(format!("For {}, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work.", span(f.now_ms.saturating_sub(*since)))),
             ..notice("unreached:dns".into(), "unreached", NoticeLevel::Warn, "Your computer can't look up web addresses".into())
+        },
+        // what its agent asked, in its agent's open chat (FIN-1198): calm,
+        // its agent's own words, its countdown, and Stop, which ends the
+        // hold at once: it then sleeps as it would have with none (an open
+        // chat's wait still applies), so its words promise no "now"
+        ComputerNotice::Awake { agent, reason, since, until } => Notice {
+            text: Some(format!("Your agent asked, for: {reason}")),
+            until: Some(Until { at: *until, said: "It can sleep again".into() }),
+            actions: vec![NoticeAction::post("Stop", at("awake/stop"), stop_hold(agent, *since)).done("Stopped. Your computer will sleep once it's idle.")],
+            agent: Some(agent.clone()),
+            ..notice(format!("awake:{agent}:{since}"), "awake", NoticeLevel::Info, "Your computer is staying awake".into())
         },
         ComputerNotice::Unreached { from, to, .. } => {
             let (from, to) = (from.unwrap_or(f.now_ms), to.unwrap_or(f.now_ms));
@@ -200,7 +234,7 @@ mod tests {
     const MIN: i64 = 60_000;
 
     fn facts() -> Facts<'static> {
-        Facts { computer: "computer:0123456789abcdef01234567", generation: 7, always_on: false, support: Some("mailto:help@example.com"), now_ms: 100 * MIN }
+        Facts { computer: "computer:0123456789abcdef01234567", generation: 7, always_on: false, support: Some("mailto:help@example.com"), changelog: None, now_ms: 100 * MIN }
     }
 
     fn post(n: &Notice) -> Vec<(String, String, serde_json::Value)> {
@@ -275,6 +309,10 @@ mod tests {
         assert_eq!(post(update)[1], ("Later".into(), format!("{at}/notices/later"), json!({ "version": "0123456789ab" })));
         let always = said(&[ComputerNotice::Update { version: "0123456789ab".into(), room_first: false }], &Facts { always_on: true, ..facts() });
         assert_eq!(always[0].text.as_deref(), Some("Restart to get it; your chats and work are kept."), "an always-on computer never sleeps");
+        let with_changelog = said(&[ComputerNotice::Update { version: "0123456789ab".into(), room_first: false }], &Facts { changelog: Some("https://changelog--k3x9.finite.place"), ..facts() });
+        assert_eq!(with_changelog[0].actions.len(), 3);
+        assert_eq!(with_changelog[0].actions[1].label, "What's new");
+        assert_eq!(with_changelog[0].actions[1].open.as_deref(), Some("https://changelog--k3x9.finite.place#0123456789ab"));
         // its save may not restore beside the new image: room first, no restart
         let waits = &said(&[ComputerNotice::Update { version: "0123456789ab".into(), room_first: true }], &f)[0];
         assert_eq!(waits.text.as_deref(), Some("Make room first: ask your agent to move big files to storage. Until then your computer stays as it is."));
@@ -331,5 +369,26 @@ mod tests {
         assert_eq!(wont_start("the image's check of the save failed"), "Its saved files didn't pass their check.");
         assert_eq!(wont_start("Restore of archive 4 failed"), "Its save couldn't be restored.");
         assert_eq!(wont_start("the image would not pull"), "It couldn't start.");
+    }
+
+    /// Goal: a changelog configured at a path of its own
+    /// (`https://docs.example.com/releases/`) is opened at that path, as
+    /// written: the inbox's View full changelog at it (`NoticeList.changelog`,
+    /// the target resolved), an update's What's new at it with the version as
+    /// its anchor. A host that serves only `/releases/` answers both. One at
+    /// a path with no slash is kept as written too, and one at its root is
+    /// its origin.
+    #[test]
+    fn a_changelog_at_a_path_is_opened_at_that_exact_path() {
+        use crate::notice::ChangelogTarget;
+        let opened = |configured: &str| {
+            let base = ChangelogTarget::parse(configured).expect("an https URL").resolve(|_| unreachable!("not a fragment"));
+            let update = said(&[ComputerNotice::Update { version: "0123456789ab".into(), room_first: false }], &Facts { changelog: Some(&base), ..facts() });
+            let whats_new = update[0].actions.iter().find(|a| a.label == "What's new").and_then(|a| a.open.clone()).expect("What's new");
+            (base, whats_new)
+        };
+        assert_eq!(opened("https://docs.example.com/releases/"), ("https://docs.example.com/releases/".into(), "https://docs.example.com/releases/#0123456789ab".into()));
+        assert_eq!(opened("https://docs.example.com/releases"), ("https://docs.example.com/releases".into(), "https://docs.example.com/releases#0123456789ab".into()));
+        assert_eq!(opened("https://changelog.example.com/"), ("https://changelog.example.com".into(), "https://changelog.example.com#0123456789ab".into()));
     }
 }

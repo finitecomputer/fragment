@@ -34,6 +34,8 @@
 
 // public: only the admin Worker's build calls its router (`fetch` below)
 pub mod admin;
+// public: only the cleaner Worker's build calls its route (`fetch` below)
+pub mod cleaner;
 mod across;
 mod ai;
 mod address;
@@ -60,6 +62,7 @@ mod cs;
 mod error;
 mod export;
 mod files;
+mod finite_agent;
 mod fragment;
 mod glance;
 mod icon;
@@ -125,6 +128,9 @@ pub use computer::ComputerCell;
 pub use computer::ComputerEgress;
 #[cfg(feature = "cell")]
 pub use email_chute::InboundEmail;
+#[cfg(feature = "finite_agent")]
+pub use finite_agent::FiniteAgentCell;
+pub use finite_agent::PlatformEgress;
 pub use fragment::FragmentCell;
 pub use principal::PrincipalCell;
 pub use ledger::LedgerCell;
@@ -162,7 +168,9 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // `queue`) and every object class. The operators' admin is the same crate
 // built with the `admin` feature, a Worker of its own (admin.rs): its
 // `fetch` is the admin's router, and it exports no class, reaching the
-// cell's objects through bindings to the cell's script. Only the exports
+// cell's objects through bindings to the cell's script. The disks' cleaner
+// is a third (`cleaner`, cleaner.rs: FIN-783), which binds the bucket
+// alone and exports no class either. Only the exports
 // differ, each cfg'd here or at its class (its export and its object
 // impl: "exported by the cell's build alone"), never the code they call:
 // link-time optimization keeps in each Wasm only what its exports reach,
@@ -177,7 +185,8 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // One Worker, several Wasm modules (FIN-983): an object no other object's
 // isolate needs is a Wasm module of its own in the cell's Worker, the
 // crate built with its feature alone (`search_index`: SearchIndex;
-// `computer`: the Computer, its egress staying the cell's), which
+// `computer`: the Computer, its egress staying the cell's; `finite_agent`:
+// the platform's runtime objects, their egress the cell's too), which
 // entry.mjs imports at its object's first start. An isolate that hosts
 // none of its objects never instantiates it, and it deploys with the cell
 // in one upload, its class and storage where they were, so a deploy stays
@@ -185,11 +194,13 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // into its module alone (`#[cfg(feature = "search_index")]`), its callers'
 // into the cell's. A build is one of these, never two at once.
 #[cfg(any(
-    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer")),
-    all(feature = "admin", any(feature = "search_index", feature = "computer")),
-    all(feature = "search_index", feature = "computer"),
+    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent")),
+    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent")),
+    all(feature = "search_index", any(feature = "computer", feature = "cleaner", feature = "finite_agent")),
+    all(feature = "computer", any(feature = "cleaner", feature = "finite_agent")),
+    all(feature = "cleaner", feature = "finite_agent"),
 ))]
-compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index` or `computer` (xtask/src/build.rs)");
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer`, `cleaner` or `finite_agent` (xtask/src/build.rs)");
 
 #[cfg(feature = "cell")]
 #[event(queue)]
@@ -236,6 +247,16 @@ fn strict_transport(resp: Response, scheme: &str) -> Result<Response> {
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     match admin::route(req, &env).await {
+        Ok(resp) => Ok(resp),
+        Err(e) => e.response(),
+    }
+}
+
+/// The cleaner Worker's `fetch` (cleaner.rs): a sleeping computer's pass.
+#[cfg(feature = "cleaner")]
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    match cleaner::route(req, &env).await {
         Ok(resp) => Ok(resp),
         Err(e) => e.response(),
     }
@@ -455,13 +476,13 @@ async fn signer_of(env: &Env, req: &Request, url: &Url, payload: Payload<'_>, ma
         if let Some(named) = &acting_for {
             permit::may_act_for(identity.kind, identity.owner.as_deref(), named).map_err(|r| refused(r.message()))?;
         }
-        return Ok(Signed { identity, key, acting_for, mandated: false, mandate: None });
+        return Ok(Signed { identity, key, acting_for, mandated: false, mandate: None, life: None });
     };
     let m = fragment_core::mandate::open(&keys::mandate_keys(env).await?, &text, js::now_ms()).map_err(|r| refused(r.message()))?;
     if identity.kind != IdentityKind::Agent || m.agent != identity.id {
         return Err(refused("a mandate is carried only by the agent it names"));
     }
-    Ok(Signed { identity, key, acting_for: Some(m.asker), mandated: true, mandate: Some(text) })
+    Ok(Signed { identity, key, acting_for: Some(m.asker), mandated: true, mandate: Some(text), life: None })
 }
 
 /// Who is asking a site request, unresolved: a signature names its key
@@ -964,7 +985,14 @@ async fn identities(mut req: Request, env: &Env, ctx: &Context, url: &Url, rest:
         }
         (Method::Get, [id]) => {
             let identity = named_identity(id)?;
-            json_answer(&ask_registry(env, &calls::View { identity, by: by() }).await?)
+            let mut view = ask_registry(env, &calls::View { identity, by: by() }).await?;
+            // whether they may put an agent on the platform: an operator,
+            // while the deployment runs agents there (finite_agent.rs)
+            let cfg = Config::from_env(env);
+            if *id == "me" && cfg.platform_agents && orgs::is_operator(cfg, &view)? {
+                view.platform_agents = Some(true);
+            }
+            json_answer(&view)
         }
         (Method::Post, [id, "keys"]) => {
             let identity = named_identity(id)?;
@@ -1210,16 +1238,27 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     // page's origin (`bound`). Only the platform's page has one (its mint
     // names it): a session for any other is no one's, so no answer names
     // another page.
+    // Its identity goes with the life it was signed in to, which the
+    // fragment holds it to (`Signed::life`). One from before lives were
+    // kept names none, and is passed on unresolved for the fragment to ask
+    // for within its own life (docs/technical-debt-ledger.md, "Sign-in
+    // rows from before lives were kept").
     let platform = cfg.platform();
-    let (mut signed, mut framed, mut site_life) = (None, Framed::Stranger, None);
+    let (mut signed, mut framed) = (None, Framed::Stranger);
     if let (true, Some(Credential::Frame(token))) = (fetched.framed, &credential) {
+        let mut unbound = false;
         if let Some(live) = routed::site_session(env, token.clone(), name, true).await? {
             if live.embedder.as_deref() == Some(platform.as_str()) {
-                site_life = live.life;
-                (signed, framed) = (Some(Signed::new(live.identity, None)), Framed::Session);
+                framed = Framed::Session;
+                match live.life {
+                    Some(_) => signed = Some(Signed::of_site(live)),
+                    None => unbound = true,
+                }
             }
         }
-        credential = None;
+        if !unbound {
+            credential = None;
+        }
     }
     // an upload from no one is refused here, its bytes never forwarded
     if upload.is_some() && signed.is_none() && credential.is_none() {
@@ -1235,12 +1274,7 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
         Some(_) => req.inner().body().map(worker::wasm_bindgen::JsValue::from),
         None => bytes_body(body),
     };
-    let mut extra = identity.map(|id| vec![(address::IDENTITY_HEADER.to_string(), id.to_string())]).unwrap_or_default();
-    // the life its frame's identity was answered in: the fragment keeps it
-    // only while that is its own (a name made again since knows no one)
-    if let Some(life) = site_life {
-        extra.push((crate::registry::calls::SITE_LIFE_HEADER.to_string(), life.to_string()));
-    }
+    let extra = identity.map(|id| vec![(address::IDENTITY_HEADER.to_string(), id.to_string())]).unwrap_or_default();
     let mut resp = forward(env, &req, body, Forward { routed, inner: format!("/serve/{rest}"), extra }).await?;
     // the fragment's own refusal, never its app's answer
     if resp.headers().has(serve::REFUSAL)? {
@@ -1655,7 +1689,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         // a signer's own connections, computers and Vault (vault.rs: theirs
         // alone, never an agent's): one body read and one signature checked
         // for the three, each its module's to answer
-        (method, ["api", area @ ("connections" | "computers" | "vault"), rest @ ..]) => {
+        (method, ["api", area @ ("connections" | "computers" | "vault" | "platform"), rest @ ..]) => {
             let area = *area;
             let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
             let who = signer(env, &req, &url, &body).await?;
@@ -1663,6 +1697,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             match area {
                 "connections" => connections::route(&req, env, &url, &who, method, &rest, &body).await,
                 "computers" => computer::route(env, &who.identity.id, who.identity.kind, method, &rest, &body).await,
+                "platform" => finite_agent::route(env, &who, method, &rest).await,
                 _ => vault::route(env, &url, &who, method, &rest, &body).await,
             }
         }

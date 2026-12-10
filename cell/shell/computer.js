@@ -623,7 +623,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     card.setAttribute("aria-label", n.title);
     const head = el("div", "ask-head");
     const mark = el("span", "ask-mark");
-    mark.append(icon("lock"));
+    // a secret's field is locked; any other card is its agent's word
+    mark.append(icon(n.field ? "lock" : "agent"));
     const words = el("div", "ask-words");
     words.append(el("strong", null, n.title));
     if (n.text) words.append(el("p", null, n.text));

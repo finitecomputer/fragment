@@ -71,9 +71,10 @@ person's fragment so labelled.
 | `POST /api/test/people` | `{after?}` → `{people: [{identity, email}], next}`, 100 a page |
 | `POST /api/test/ledger` | `{identity, op, …}` |
 | `POST /api/test/keys` | `{fragment, op, plaintext \| sealed}` |
+| `POST /api/test/vault` | `{person, op}` → `{changed}` (`as-before-lives` leaves every grant of their Vault's naming no life, as a release before lives were kept set them; `bind` binds them, as the registry's sweep asks it to) |
 | `POST /api/test/list` | `{identity, op}` |
 | `POST /api/test/fragment` | `{fragment, op, …}` |
-| `POST /api/test/computer` | `{computer, op, times?, on?, ms?, freeze?, offsetMs?, generation?, agent?, row?, provider?, key?, total?, free?, data?, save?, head?, epoch?, step?}` (`fpac` reads a disk's row, its last fallback and its move's state; `fpac-head {head}`, asleep, makes `head` its newest; `fpac-objects {epoch}` lists what that life put in the bucket; `fpac-status` reads its running daemon's count, which `kill` reads too, just before its signal; `fpac-saves`, on a computer made on a disk and never started, makes it one with saves, as one made before its deployment put computers on disks; `fpac-move-fail {step}` fails its next move onto a disk at `copy`, `flush`, `mismatch`, `check` or `cut`; `stored {ms?, on?}` reads its count of what it keeps; `ms` puts its last count that much earlier and, as `on: true`, has its alarm count and send at once; `on: false` counts here instead, keeping the row owed; `clock {ms?}`, a local fleet's alone (403 on a branch, whose computers bill real time), moves the computer's clock on `ms` as that much time passing would, and reads `{now, offset, alarm}` on it: everything the computer decides by reads its clock (its lifecycle, its alarm, its saves' and counts' times, the levers' waits, its container host's bounds), so a test drives a deadline rather than wait it out; `saves` reads its `now` and `alarm` too) |
+| `POST /api/test/computer` | `{computer, op, times?, on?, ms?, freeze?, offsetMs?, generation?, agent?, row?, provider?, key?, total?, free?, data?, save?, head?, epoch?, step?}` (`fpac` reads a disk's row, its last fallback and its move's state; `fpac-head {head}`, asleep, makes `head` its newest; `fpac-objects {epoch}` lists what that life put in the bucket; `fpac-status` reads its running daemon's count, which `kill` reads too, just before its signal; `fpac-saves`, on a computer made on a disk and never started, makes it one with saves, as one made before its deployment put computers on disks; `fpac-move-fail {step}` fails its next move onto a disk at `copy`, `flush`, `mismatch`, `check` or `cut`; `stored {ms?, on?}` reads its count of what it keeps; `ms` puts its last count that much earlier and, as `on: true`, has its alarm count and send at once; `on: false` counts here instead, keeping the row owed; its answer's `written` is what its disk's writes were charged up to (`epoch`, `bytes`, `objects`) and their rows owed; `clock {ms?}`, a local fleet's alone (403 on a branch, whose computers bill real time), moves the computer's clock on `ms` as that much time passing would, and reads `{now, offset, alarm}` on it: everything the computer decides by reads its clock (its lifecycle, its alarm, its saves' and counts' times, the levers' waits, its container host's bounds), so a test drives a deadline rather than wait it out; `saves` reads its `now` and `alarm` too) |
 | `POST /api/test/door` | `{door, op, agent?, key?, text?, n?, message?, files?, bytes?, type?, sha?}`: a SimpleX door's (cell/door.mjs; `door` a connector's door id, `fragment_core::door::door_id`, or a fragment's name for a door the lever starts): `start`, `state`, `link`, `unlink`, `reply` (`files` as its connector names them), `deliveries`, `deliver` (`message` as its runner delivers one, on to its connector's inbox), `file` (`bytes`, base64, typed `type`, held as its runner gives a file → `{sha256, size}`; or `sha`: what it holds under that name, hashed again → `{sha256, size, type}`), `stop`, `kill`, `rollback`, `corrupt`, `lose`, `files` (its files' keys in the bucket, ended or not); an ended door answers all but `start` and `files` 410; on a preview, `e2e-` doors alone |
 | `POST /api/test/export` | `{identity, op, steps?}` |
 | `POST /api/test/mail` | `{to, subject, text}` → `{messageId}` |
@@ -354,7 +355,7 @@ signer's key, 64 hex>]`.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
-| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}]}`; anyone else 404 |
+| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise |
 | `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added (at most `KEYS_PER_IDENTITY_MAX`, revoked ones counted); a person is mailed (Mail). Held by someone else, or revoked: 409 |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, for good. An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
@@ -520,8 +521,6 @@ same routes.
 | `PUT /api/admin/people/{npub}/computer/image` | the same | `{image}` → `ComputerView`, pinned as its owner's `PUT /api/computers/{id}/image` pins it; logged (`pin`). An image the deployment lacks 400; no computer 404 |
 | `POST /api/admin/people/{npub}/simplex-move` | the same | `{agent, act: "plan" \| "go" \| "back"}`: the move of an agent's SimpleX link from its person's computer into a SimpleX connector of theirs, on a door of its own (docs/bridge.md, "SimpleX"; cell/src/simplex_move.rs), the same contact in their app, its databases carried. `plan` → `{blocked?, record, awake, link}`, nothing changed (the CLI words the next step from `record.step`). `go` takes its next steps, each recorded in its computer's object, so again it goes on from where it stopped: the connector made and bound as the person (as Settings' Set up does), its inbox's secret set; its computer's link handed over and its save given to the door (its SHA-256 checked as stored), the agent's computer door closed; the connector's `connect`; once the door is linked, its `check`, and the person's old SimpleX chat archived → `{record: {step: "done", …}}`. A staged chat (finite.computer's, never kept) stops at `offered`: its person keeps it, or starts a new chat, on the connector's setup page. `back`, from wherever it stopped: its door's planned stop (once what it took reached its connector: 409 until then) and newest save placed on its computer (its door key taken again; what its door took and had not sent is sent from there), then the connector, once it has published what its door delivered (409 until then), unbound and archived, its history kept, and the old chat unarchived. Its computer asleep, 409 (an always-on computer wakes by itself: ask again); a link not bound, one busy (its agent working in that chat, files or messages on their way), one too large for a door's save, or a deployment that runs no doors, 409 or 413 with its reason, nothing changed. Logged (`simplex-move`) |
 | `POST /api/admin/people/{npub}/computer/start-from` | the same | `{save}` (a save's `number`, as its view lists it) → `ComputerView`: its next start restores that save, and each newer save is set aside (its `setAside`: when), kept `SET_ASIDE_KEPT_MS` (30 days) past the rotation and read by its owner's export, never restored by a start (docs/computers.md, "Saves and what a wake restores"). One that won't wake is asleep after it, its strikes counted anew, so its next wake or restart starts it; nothing starts by itself. Again, the same. Logged (`start-from`, with the saves set aside). Running (starting, awake or going to sleep) 409; a save it does not keep, or one found unusable, 400; no computer 404 |
-| `POST /api/admin/computers/sleep-running` | the same | → `{computers: [{person, computer, generation, phase, outcome, save?, why?, again?}], ms}`: every running computer (starting, awake or going to sleep) put to sleep as its owner's `POST /api/computers/{id}/sleep` puts it, 32 at a time, each followed until its sleep ends: `saved` (its sleep ended, and the life it slept from lost nothing: no `went_back` for it; `save`, its newest save's number), `not_saved` (with its `why`) or `failed` (`why`); past 14 minutes together (a sleep's steps at most), `timed_out`, its sleep left running. Nothing is asked to start; one that starts again meanwhile (always on, or woken by its owner) is put to sleep again once the rest have (`again`), and a second pass never hides a first one's loss. A self-hosted box's stop asks it (docs/self-host.md, "The box"). Logged (`sleep-running`, with the counts) |
-| `POST /api/admin/computers/wake` | the same | `{people: [npub]}` → `{computers: [{person, computer, outcome, phase?, generation?, why?}], ms}`: each one's computer woken as its owner's `POST /api/computers/{id}/wake` wakes it, 32 at a time, within a start's deadline together (15 minutes): `awake`, `not_awake`, `failed` (`why`) or `timed_out`. A self-hosted box's start asks it for the people its stop put to sleep, and asks again at its next start for any not `awake`. A name that is no npub 400. Logged (`wake`) |
 | `GET /api/admin/orgs?after=` | the same | → `AdminOrgs {orgs: [AdminOrg {id, name, createdAt, status, customer, subscription, periodEnd, cancelAtEnd, admins, paidSeats, compedSeats, pending, invoiced?}], next}` |
 | `GET /api/admin/health` | the same | → `AdminHealth {orgsPaying, orgsLapsed, seatsPaid, seatsComped, planPushesQueued, quantityPushesQueued, failing: [{queue, target, tries, due}], lastEventAt, oldestCopyAt}` |
 | `GET /api/admin/glance?dayStart=` | the same | → `AdminGlance {at, signups: {hour, today, week, total}, signedIn: {day, week}, newPeople: [{npub, email, joinedAt, lastSignInAt, seat, agentAt, computer, computerUp}], logs: {state: "notConfigured"} \| {state: "failed", why} \| {state: "read", at, whyKept?, computersAwakeNow, computersAwakeToday, computersAwakeWeek, trouble: [{computer, kind: wont_wake \| saves_failing \| disk_filling, lines, npub, email, why?: {at, text}}], whyUnread?}}`: the registry's people (signups since `dayStart`, the operator's midnight, at most a day and an hour ago, else 400; unnamed, UTC's), and what the deployment's Workers Logs say, its own Worker's lines alone (`FRAGMENT_WORKER_NAME`: an account holds other deployments), read with its read-only key (`observability_read`; docs/secrets.md), which the admin Worker alone holds, three queries at once, and never from a person's own objects (`fragment_core::glance`). A read is kept two minutes in the admin's cache (`LOGS_FRESH_MS`; its data center's) and answered with when it was read (`at`); past that it is read again, and a read that fails stands on the one kept, up to an hour old (`LOGS_KEPT_MS`), with why (`whyKept`). The newest 50 people; trouble in the last day, the most lines first, a failed save's row with `why`: the reason its newest line gave, and when, if that line is among the day's newest such lines read (`fragment_core::glance::WHYS_READ_MAX`; the platform's words, short, a person's paths left out: `glance::why`; when those lines can't be read, `whyUnread` says why, and the rest stands). A fleet with test levers counts its e2e people too |
@@ -799,17 +798,18 @@ a visitor there. The yes is kept per person and fragment (their newest
 is deleted.
 
 A fragment's site and frame sessions, their redemptions and its yeses are
-its life's alone (`fragment_core::site_signin`). Any create of its name
-forgets them before the new life is written, and the registry counts the
-name's lives: a sign-in as a member, or after an invite's yes, is minted
-only for the life that knew the person, and a delete forgets only its own
-life's rows, never a newer one's. A name made again knows no one an
-earlier life knew until they sign in again, or say yes again: the yes
-page names the life it asked about, and a yes to it once the name was
+its life's alone (`fragment_core::site_signin`): each names the life it
+is for by its npub, the fragment's word, and acts for that life only. A
+sign-in as a member, or after an invite's yes, is minted for the life
+that knew the person; a remembered yes signs them in only to the life it
+was given to; a delete forgets its own life's rows, never a newer one's,
+and a create forgets the name's earlier ones. A name made again knows no
+one an earlier life knew until they sign in again, or say yes again: the
+yes page names the life it asked about, and a yes to it once the name was
 made again is refused (409), as is one naming none (400: a page from
-before pages named it); a site or frame request whose session the
-registry answered in another life of the name is nobody's there. The
-iPhone app's yes names no life yet (docs/technical-debt-ledger.md).
+before pages named a life's npub); a site or frame request whose session
+names another life of the name is nobody's there. The iPhone app's yes
+names no life yet (docs/technical-debt-ledger.md).
 
 ### Opening a fragment by its URL (docs/cloudflare-v1.md, R4)
 
@@ -1043,7 +1043,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `GET /api/search?q=` | any signer | → `SearchAnswer` (docs/wire, `search.find`; Search). `q` once, at most `SEARCH_QUERY_MAX_BYTES` and `SEARCH_QUERY_WORDS_MAX` words (400). Not for `for` |
 | `POST /api/search` | any signer, `for` too | `Across {q, in, limit?, mode?, fields?, after?, before?}` → `FoundAcross {results, fragments, semantic}`: one question asked of several fragments' indexes (Search across fragments) |
 | `GET /api/access` | a person | Sharing, "Who has access to what" |
-| `DELETE /api/f/{name}` | the owner (never an agent) | → `{ok, deleted}` once it is gone: 404 to everyone, out of its owner's list, its name free. Its members' lists, app database and blobs go after, by its alarm (`fragment_core::ended`: retried, a part refused or failing ten tries held and tried daily). An agent fragment's agent leaves its computer and is named by it no more. Its code.storage repo is deleted by the same alarm, retried and held as the rest, when it is named by the life's own key (Names). A repo named by its owner (a fragment made before that naming) stays: a rolled-back release names repos so, and its create of the name would find one whose delete was still to come. Those wait for a sweep once no rollback can reach such a release (FIN-540). A life made again under the name, even before that delete, has a fresh repo of its own and is untouched by the old one's cleanup. Nothing reaches copies outside the platform: what an agent's computer synced, or exports people downloaded |
+| `DELETE /api/f/{name}` | the owner (never an agent) | → `{ok, deleted}` once it is gone: 404 to everyone, out of its owner's list, its name free. Its members' lists, app database and blobs go after, by its alarm (`fragment_core::ended`: retried, a part refused or failing ten tries held and tried daily). An agent fragment's agent leaves its computer and is named by it no more. Its code.storage repo is deleted by the same alarm, retried and held as the rest, whether it is named by the life's own key (Names) or by its owner (a fragment made before that naming). An owner-named repo a delete left before deletes took them waits for a sweep (FIN-540). A life made again under the name, even before that delete, has a fresh repo of its own and is untouched by the old one's cleanup. Nothing reaches copies outside the platform: what an agent's computer synced, or exports people downloaded |
 | `GET /api/f/{name}/status` | viewer | → `FragmentStatus` (docs/wire, `fragments.status`), as the caller's role sees it: the share link's and the inbox's tokens only for those who hold them |
 | `GET /api/f/{name}/manifest` | viewer | → `fragment.json` at main; none 404 |
 | `GET /api/f/{name}/members` | viewer | → `MemberList` (docs/wire, `members.list`); to the owner, and their agent for them, each person's `email` too, as the share sheet shows it (decision 48); on a connector bound as an agent's door, that agent's row says its `door` while it is open (An agent's doors) |
@@ -1081,13 +1081,14 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
 | `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first, each one whose channel the asker may read (Scheduled records) |
-| `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record}` → `{schedule, replayed}`; a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
-| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused}` → `{schedule}`; a resume past the overdraft 402; one whose channel the asker may not read 404 |
+| `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record, when?}` → `{schedule, replayed}`; optional `when` (`{fragment?, op, input?, field}`) guards each tick via a read-only query as the schedule's asker (bound to the target's life `npub`); a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
+| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused?, cron?, channel?, record?}` (at least one) → `{schedule}`; editing content validates `cron`/`channel`/`record` and records the editing caller's `asker`, its `when` guard kept as it is; a resume or edit past the overdraft 402; one whose channel the asker may not read 404 |
+| `POST /api/f/{name}/schedules/{id}/fire` | editor, and only the schedule's asker (in person or through their own agent) | `{force?}` → `{fired, skipped, reason?, record?, schedule}`: triggers a scheduled record immediately between cron ticks; evaluates any `when` guard live as the schedule's asker (`force: true` bypasses `when.field` truthiness while still enforcing live access and role checks); anyone else 403; past the overdraft 402 |
 | `DELETE /api/f/{name}/schedules/{id}` | editor | → `{ok, removed}`; none 404 |
 | `GET /api/f/{name}/database?table=&offset=` | the owner (never an agent) | its app's database, for an export (`__dump`, cell/platform.mjs). No `table`: `{schema: [{type, name, table, sql}], tables}`, the platform's own tables left out. A `table`: `{table, offset, rows, next}`, at most 1000 rows and about 4 MiB from `offset`, each a JSON object (a blob `{"$base64"}`); not in the schema 404. No app code: 404 `no_code` |
 | `POST /api/f/{name}/inbox` | the inbox token, or the secret its code's `inbox` names (Apps) | the token in `x-fragment-inbox-token` or `?t=`, or, when its code names an inbox, its secret in its header or its HMAC signature (and no token: 403 otherwise, saying why a signature is refused); JSON `{source?, payload}` (any other JSON, or text, is the payload), at most 64 KiB → `{ok, seq, runs}`, or its `answer` query's. Bad token 403; `INBOX_PENDING_MAX` pending 429 |
-| `POST /api/f/{name}/subscriptions` | a member who may read the channel | `{channel, url}` → `{id, channel, url}`: each new record POSTed to `url` as `{type: "record", fragment, channel, record}` (unsigned: the URL is the capability; egress-checked; at most 32 a fragment; a 404 or 410 drops it; a removed member's go; each record is sent only while its subscriber, as itself, reads the channel as declared then: its role, lowered by its hold where it is an agent beside its person, asked when it subscribes, when the outbox queues the record, and again by the queue's consumer before each send and retry; one lowered or held, or a channel raised or dropped by a deploy, is sent nothing, the subscription kept: `fragment_core::subscription`). `{channel, wake: true}` in place of `url`, from a computer's egress alone (400 from anywhere else), wakes its computer instead (docs/computers.md) |
-| `GET /api/f/{name}/subscriptions` | a member (the owner sees all) | → `{subscriptions: [{id, principal, channel, url, createdAt}]}` |
+| `POST /api/f/{name}/subscriptions` | a member who may read the channel | `{channel, url}` → `{id, channel, url}`: each new record POSTed to `url` as `{type: "record", fragment, channel, record}` (unsigned: the URL is the capability; egress-checked; at most 32 a fragment; a 404 or 410 drops it; a removed member's go; each record is sent only while its subscriber, as itself, reads the channel as declared then: its role, lowered by its hold where it is an agent beside its person, asked when it subscribes, when the outbox queues the record, and again by the queue's consumer before each send and retry; one lowered or held, or a channel raised or dropped by a deploy, is sent nothing, the subscription kept: `fragment_core::subscription`). `{channel, wake: true}` in place of `url`, from a computer's egress alone (400 from anywhere else), wakes its agent instead: each record goes to the agent's own fragment, which wakes the computer it runs on (docs/computers.md) |
+| `GET /api/f/{name}/subscriptions` | a member (the owner sees all) | → `{subscriptions: [{id, principal, channel, url, wake, createdAt}]}`: an agent's wake has no `url` |
 | `DELETE /api/f/{name}/subscriptions/{id}` | its subscriber, or the owner | → `{ok, removed}` |
 | `GET /api/f/{name}/channels` | viewer | → `{channels: [{name, read, post, signedIn, from, listed, seq}]}`: `events`, `ops`, `inbox`, and the app's (Apps) |
 | `GET /api/f/{name}/channels/{channel}?after=\|before=&limit=` | the channel's reader | → `ChannelPage` (docs/wire, `channels.read`): at most `CHANNEL_PAGE` records and, past its first record, `CHANNEL_HTTP_PAGE_MAX_BYTES` of bodies, always ascending. Both cursors, or a bad cursor or limit, 400 |
@@ -1384,6 +1385,8 @@ parent brain and its sources, or a person's brains and Session Archive.
   statistics are not in the answer.
 - The body is at most 16 KiB; the question is checked as a fragment's
   search checks it, before anything is embedded or asked.
+- Its waits, in `Server-Timing`: `auth`, embedding (`gate`, `key`, `embed`
+  when semantic), `fanout`, `frag_p50`, `frag_max`, and `total`.
 
 ## Apps
 
@@ -2303,18 +2306,38 @@ routine is one, on its own agent fragment's `tasks` (decision 38).
   Questions and answers), else 403; `channel` declared, taking posts, and not
   only from one kind of member (`from`), else `invalid_request`, and the
   caller holding its post role, else 403; at most `RECORD_SCHEDULES_MAX` a fragment.
-- The same schedule again, asked by the same one, answers the one there
-  (`replayed: true`; `schedule::SAME_SCHEDULE`). Someone else's identical
-  one is theirs, kept beside it, since a schedule fires as its asker: one
-  added after its maker left fires. One kept before askers is its maker's.
-  Paused, it fires nothing and has no `nextAt`; resumed, it fires from its
-  next minute. Events: `schedule.added`, `.paused`, `.resumed`,
-  `.removed`.
+- **Pre-fire guard (`when`)** (`ScheduleWhen`, Fragment step 20): an
+  optional `{fragment?, op, input?, field}` evaluated before each tick
+  appends its record. At creation time, the platform verifies that the
+  schedule's asker can read `op` (strictly a `query`) on `fragment` (or
+  this fragment when omitted) and binds cross-fragment guards to the
+  target's current life (`npub`). Before each fire, the platform runs
+  `POST /api/reads/{op}` as the schedule's asker with that life pin and
+  appends the record only when `field` (1–8 dot-separated segments) in
+  the query's JSON answer is truthy (`true`, finite number `> 0`, or
+  non-empty string/array/object). When falsy, the tick skips cleanly
+  (`schedule.skipped`, zero wakeup) without updating `lastAt`; when the
+  asker lost access or the target was recreated, it logs
+  `schedule.unfired` and skips cleanly.
+- **Manual trigger (`POST /api/f/{name}/schedules/{id}/fire`)**: editors
+  may trigger a schedule immediately between ticks (`{force?: bool}`).
+  When `when` is set, `force: false` skips without appending when
+  `when.field` is falsy; `force: true` bypasses `when.field` while still
+  enforcing live membership and target access.
+- The same schedule again (including the same `when`), asked by the same
+  one, answers the one there (`replayed: true`; `schedule::SAME_SCHEDULE`).
+  Someone else's identical one is theirs, kept beside it, since a schedule
+  fires as its asker: one added after its maker left fires. One kept
+  before askers is its maker's. Paused, it fires nothing and has no
+  `nextAt`; resumed, it fires from its next minute. Events:
+  `schedule.added`, `.paused`, `.resumed`, `.removed`, `.skipped`,
+  `.fired`.
 
-A `Schedule` is `{id, cron, said, channel, record, createdBy, createdAt,
-paused, nextAt?, lastAt?}`: `said` the schedule in words, `nextAt` and
-`lastAt` in ms. A page reads them at `__schedules`. `fragment schedule
-add|list|pause|resume|rm` (with `--routine` for an agent's) calls these.
+A `Schedule` is `{id, cron, said, channel, record, when?, createdBy,
+createdAt, paused, nextAt?, lastAt?}`: `said` the schedule in words,
+`nextAt` and `lastAt` in ms. A page reads them at `__schedules`.
+`fragment schedule add|list|pause|resume|fire|rm` (with `--routine` for
+an agent's, and `--when-*` for a pre-fire guard) calls these.
 
 ## Serving
 
@@ -2463,7 +2486,8 @@ none. Its variables follow `prefers-color-scheme` through `light-dark()`
 `"dark"` on `<html>`): `--bg`, `--fg`, `--muted`, `--faint`, `--line`,
 `--line-strong`, `--surface`, `--soft`, `--accent`, `--on-accent`,
 `--success`, `--danger`, `--font`, `--font-display`, `--font-mono`,
-`--text-sm`, `--text-lg`, `--text-xl`, `--radius`. Their names hold across
+`--text-sm`, `--text-lg`, `--text-xl`, `--radius`, and `--main-max`
+(optional, defaulting to `40rem` on `:where(main)`). Their names hold across
 releases; their values and the base styles may change. Base styles use
 `:where()`, so a page's rules win. It imports its fonts from the
 fragment's own origin (`__fonts/fonts.css`): no page of the platform's
@@ -2720,9 +2744,12 @@ in place. Their pages are told when notices change (`watch`'s `changed`).
 
 | method & path | who | answer |
 | --- | --- | --- |
-| `GET /api/notices[?field=1][&inbox=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice]}`: their ledger's (out of credit, and with `inbox=1` a quiet 20% low-credit warning), their Vault's, their computer's (none while they have none), then the registry's (their seat, their invites, then the requests for access to their fragments), then the move's offers; `inbox=1` includes `quiet: true` notices so legacy clients without an inbox never show them in the top band |
+| `GET /api/notices[?field=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice], changelog?}`: their ledger's (out of credit, or a quiet warning at 20% of a seat's monthly credit), their Vault's, their computer's (none while they have none; an update's has "What's new" when `changelog_fragment` is set), then the registry's (their seat, invites, access requests, and operator broadcasts eligible by audience and join time), then the move's offers. Its `quiet: true` notices are sent to every client, asked with `field=1` or not: one belongs in a notifications inbox alone (the shell's), never a banner, and a client with no inbox shows none of them (iOS) |
 | `POST /api/notices/read` | a person (an agent 403) | `MarkNoticesRead {ids}` (at most 100) → `{ok: true}`; records `read_at` in `PrincipalCell` and notifies open tabs |
 | `POST /api/notices/dismiss` | a person (an agent 403) | `DismissNotice {id}` → `{ok: true}`; records `dismissed_at` in `PrincipalCell` (hides `dismissible: true` notices) and notifies open tabs |
+| `GET /api/admin/notifications` | an operator | → `AnnouncementList {announcements}`: newest broadcasts (active and retracted) |
+| `POST /api/admin/notifications` | an operator | `AnnouncementCreate {title, text?, audience?, level?, quiet?, actionLabel?, actionOpen?, expiresAt?}` → `Announcement` |
+| `DELETE /api/admin/notifications/{id}` | an operator | retracts the broadcast (`retractedAt`) so no one sees it → `Announcement` |
 
 ## The finite.computer move (docs/migrations.md)
 
@@ -2770,11 +2797,12 @@ share of the disk").
 | `GET /api/computers` | a person | → `{computers: [ComputerView], support}`, `support` `FRAGMENT_SUPPORT_URL` or `null` |
 | `GET /api/computers/{id}` | its owner (anyone else 404) | → `ComputerView`. Their pages are told when it changes (`watch`'s `changed`) |
 | `POST /api/computers/{id}/files/delete` | its owner | `FileAsk {path}` → `ComputerView`: one regular file of its work (`work/…`, as its `sizes` names it) removed in its container, its disk read again (docs/computers.md, "Room to restore"). 400 a path outside its work or with a `.` or `..` part; 404 none there, a folder or a link; 409 not awake |
-| `POST /api/computers/{id}/wake` | its owner | → the view once awake; 503 `wont_wake` when it would not start |
+| `POST /api/computers/{id}/wake` | its owner | → the view once its start is up; 503 `wont_wake` when it would not start. It waits for that one start alone: one that falls back (past a save that would not restore, a snapshot that came up dead, or the container before it still running) answers `starting`, the start after it made by its alarm; follow the view (`GET`) to `awake`, or `wont_wake` |
 | `POST /api/computers/{id}/sleep` | its owner | → the view once asleep, or awake with its `why` when its save failed; within the sum of its steps' bounds (`SLEEP_STEPS_MS`), at most 14 minutes |
 | `POST /api/computers/{id}/restart` | its owner | `{generation?}` → the view once the restart is under way, its start owed to its alarm: `phase` `starting` (`generation` the start it restarted until that start is made). Running, it answers after its save (done or failed) and its stop; asleep or `wont_wake`, at once; going to sleep, at once with `sleeping` (that sleep is the restart's, its start owed at its end). The start is fresh from the image and its newest good save; follow the view (`GET`) to `awake` with a newer `generation`, or `wont_wake`. `generation` names the start the owner saw: one already restarted is not restarted again (the view as it is). At zero credit 402, a guest 403 |
 | `POST /api/computers/{id}/notices/seen` | its owner | `{life}` → the view, that `went_back` notice told no more; a `life` past the newest, or 0, 400 |
 | `POST /api/computers/{id}/notices/later` | its owner | `{version}` → the view, that update put off; not its next start's, or not 12 hex, 400 |
+| `POST /api/computers/{id}/awake/stop` | its owner | `AwakeStop {agent, since}` → the view, that agent's awake hold asked at `since` ended (an `awake` notice's Stop): it sleeps as it would have with none. None held, or one asked since (an older notice's Stop), the view as it is |
 | `PUT /api/computers/{id}/diagnose` | its owner | `{on}` → the view: `on`, its owner lets Finite diagnose it for a day from now (`diagnoseUntil`, `fragment_core::computer::DIAGNOSE_MS`), when its log lines may say what its agents did (each model call's agent, path, status and timing; a path or host reached, a credential's name, a file left out of a save, an error's words), never what was said (`fragment_core::diagnose`; its health, named by its id, is logged always); off, no call begun after says it (one under way does, as its answer begins). Its running start's intercepts are armed again with it; one that does not take it keeps the flag as it was, and the answer is an error |
 | `PUT /api/computers/{id}/image` | its owner | `{image}` → the view: its next start's image; one the deployment lacks 400 |
 | `PUT /api/computers/{id}/agents/{fragment}` | the owner of both | → the view: the agent fragment runs on it, its own key the agent's identity, an editor of its own fragment. Again, nothing changes |
@@ -2805,6 +2833,36 @@ plainly: docs/computers.md, "Calls an operator key never goes on"), 403
 `not_connected`, or the ledger's 402 or 403. No shared key pauses: past
 $5 of its agents' calls on them in an hour, then each doubling, its owner's
 ledger tells them so (`spending`, docs/ledger.md, "Usage").
+
+### An agent on the platform (decision 15)
+
+An agent's host is one of its owner's computers or the platform
+(`fragment_core::host`). While the deployment runs agents on the platform
+(`platform_agents`, `FRAGMENT_PLATFORM_AGENTS=on`; otherwise these routes
+are 404, as if they were none), an operator may put an agent of their own
+there. It answers in a chat it is a member of: a record whose `to` names
+it, else one that mentions its name or label, else, naming no agent, it
+when it is the chat's first agent (`fragment_core::heard`, as the bridge
+reads them). Its records are the chat-records contract's
+(docs/chat-records.md): `turn.start`, its draft, its reply and `turn.end`,
+each signed by its agent fragment as a computer's guest's are.
+
+| method & path | who | body → answer |
+| --- | --- | --- |
+| `GET /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}` while it runs on the platform, else `{agent, host: null}`: the shell lists an operator's agents on the platform so, beside their computer's. Anyone else 403 |
+| `PUT /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}`: it runs on the platform, its own key the agent's identity (`identity`, its npub), an editor of its own fragment. Again, the same. Anyone else 403; one running on a computer 409 (take it off there first) |
+| `DELETE /api/platform/agents/{fragment}` | the same | → `{agent, host: null}`: it signs nothing for the platform from now on, and what its runtime object kept (its turns, its memory index) is deleted. One not on the platform: the same, nothing changed |
+
+### An agent's awake hold (FIN-1198)
+
+An agent keeps its computer awake for a job its turn leaves running
+(docs/computers.md, "Awake holds"), from its computer's guest, as the
+agent its `x-fragment-agent` names (`fragment awake`):
+
+| method & path | body → answer |
+| --- | --- |
+| `POST /api/computer/awake` | `AwakeAsk {reason, forMs}` → `AwakeHeld {since, until}`: its hold, its end moved later if it held one, or `{alwaysOn: true}` (none kept). 400 a reason that is empty, over 120 characters or more than one line, or `forMs` outside 1 minute to 8 hours; 404 an agent not on this computer; 409 not awake, not asked from a turn (no keepalive open), or 16 holds kept |
+| `DELETE /api/computer/awake` | → `AwakeHeld {}`: its hold ended, held or not; 404 an agent not on this computer |
 
 ### An agent's routines (decision 38)
 

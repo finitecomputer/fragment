@@ -63,6 +63,140 @@ export const SHELVES = {
   brains: { title: "Brains", noun: "brain", empty: "No brains yet. Ask your agent to start one.", ask: "brains" },
 };
 export const shelfOf = (f) => (f.kind === "brain" ? "brains" : "apps");
+export const GARDENER_CADENCES = [
+  ["off", "Off"],
+  ["hourly", "Hourly"],
+  ["daily", "Daily"],
+  ["weekly", "Weekly"],
+];
+
+// Live Gardener health (`FIN-720`): derived from `gardener_status` and the
+// brain's current member list (matching `fragment_core::permit::decide`) so
+// incomplete schedule installation, leaving, or losing editor access flags
+// reassignment/recovery immediately.
+export function gardenerHealth(status, members) {
+  if (!status || status.error) return { state: "unknown", needsGardener: false, reason: null };
+  if (status.cadence === "off") return { state: "off", needsGardener: false, reason: null };
+  if (!status.agent) {
+    return { state: "needs_gardener", needsGardener: true, reason: "No Gardener is assigned. Pick an agent to resume." };
+  }
+  if (status.scheduleId == null) {
+    return {
+      state: "incomplete",
+      needsGardener: true,
+      reason: "Gardener is configured, but its schedule is not installed yet. Save settings again to install it.",
+    };
+  }
+  if (Array.isArray(members)) {
+    const isEditor = (r) => r === "owner" || r === "editor";
+    const ownerRow = status.agentOwner ? members.find((m) => m.principal === status.agentOwner) : null;
+    const agentRow = status.agentIdentity ? members.find((m) => m.principal === status.agentIdentity) : null;
+    if (status.agentOwner) {
+      // Mirrors `as_whom` + `permit::decide`: when the owner is a member,
+      // the agent acts for them and is capped by `ownerRow.role`; only when
+      // the owner is not a member does the agent act on its own row.
+      const effectiveRole = ownerRow ? ownerRow.role : agentRow?.role;
+      if (!isEditor(effectiveRole)) {
+        return {
+          state: "needs_gardener",
+          needsGardener: true,
+          reason: "The Gardener's owner no longer has editor access to this brain. Pick a new Gardener.",
+        };
+      }
+    } else if (status.agentIdentity && !isEditor(agentRow?.role)) {
+      return {
+        state: "needs_gardener",
+        needsGardener: true,
+        reason: "The designated Gardener agent no longer has editor access to this brain. Pick a new Gardener.",
+      };
+    }
+  }
+  return { state: "active", needsGardener: false, reason: null };
+}
+
+function relativeTime(at, now = Date.now()) {
+  const diff = Math.max(0, now - at);
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+// Concise Gardener readout for a brain row and its Gardener panel:
+// `"Last gardened 2h ago · 3 pending"`, `"Gardener needs reassignment · 3 pending"`,
+// `"Gardener schedule not installed · 3 pending"`, or empty on a brand-new
+// empty brain with Gardener off.
+export function gardenerSummaryLine(status, health, now = Date.now()) {
+  if (!status || status.error) return "";
+  const pending = Number(status.pending ?? 0);
+  const pendingText = `${pending} pending`;
+  if (health?.state === "incomplete") return `Gardener schedule not installed · ${pendingText}`;
+  if (health?.needsGardener) return `Gardener needs reassignment · ${pendingText}`;
+  const last = typeof status.lastGardenedAt === "number" ? `Last gardened ${relativeTime(status.lastGardenedAt, now)}` : "Never gardened";
+  if (status.cadence === "off") {
+    if (pending === 0 && !status.lastGardenedAt) return "";
+    return `Gardener off · ${pendingText}`;
+  }
+  return `${last} · ${pendingText}`;
+}
+
+// What a brain's Gardener answer may have the shell do. Any app may say it
+// is a brain, so its answers are its own code's: the shell installs a
+// schedule only on the agent the person chose, and only one guarded by this
+// brain's own `gardener_check`; and it replaces or fires only a schedule it
+// reads on that agent with that guard, never one the answer merely names (a
+// schedule id on another fragment, or on an agent made again since).
+const opId = (prefix) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+export const guardsGardenerOf = (schedule, brain) => schedule?.when?.fragment === brain && schedule?.when?.op === "gardener_check";
+async function gardenerScheduleOn(api, agent, id, brain) {
+  const list = await api("GET", `/api/f/${seg(agent)}/schedules`);
+  return (list?.schedules ?? []).some((s) => s.id === id && guardsGardenerOf(s, brain));
+}
+
+// After `gardener_configure` answered `out` for `brain`, with `agent` the
+// person's choice: installs and binds the new schedule, then removes the one
+// it replaces. Answers what it installed, if anything.
+export async function applyGardener(api, brain, agent, out) {
+  let installed = null;
+  if (out?.cadence !== "off" && out?.schedule && out?.agent) {
+    if (out.agent !== agent || !guardsGardenerOf(out.schedule, brain)) {
+      throw new Error("This brain answered with a schedule for another agent or brain; nothing was installed.");
+    }
+    // Install and bind the new schedule BEFORE removing the previous one so a
+    // failed install never leaves an active brain without a fallback routine.
+    const added = await api("POST", `/api/f/${seg(agent)}/schedules`, out.schedule);
+    if (!added?.schedule?.id) throw new Error("Gardener schedule did not return an id.");
+    try {
+      await api("POST", `/api/f/${seg(brain)}/ops/gardener_configure`, {
+        id: opId("gsid"),
+        input: { brain, scheduleId: added.schedule.id, expectedRevision: out.revision },
+      });
+      installed = { agent, id: added.schedule.id };
+    } catch (err) {
+      await api("DELETE", `/api/f/${seg(agent)}/schedules/${added.schedule.id}`).catch(() => {});
+      throw err;
+    }
+  }
+  if (out?.previousAgent && out?.previousScheduleId) {
+    const same = installed && installed.agent === out.previousAgent && installed.id === out.previousScheduleId;
+    if (!same && (await gardenerScheduleOn(api, out.previousAgent, out.previousScheduleId, brain).catch(() => false))) {
+      await api("DELETE", `/api/f/${seg(out.previousAgent)}/schedules/${out.previousScheduleId}`).catch(() => {});
+    }
+  }
+  return installed;
+}
+
+// "Garden now": fires the brain's Gardener schedule, once it is read on its
+// agent as this brain's.
+export async function fireGardener(api, brain, agent, id, force) {
+  if (!(await gardenerScheduleOn(api, agent, id, brain))) {
+    throw new Error("This brain's Gardener schedule is not on its agent. Save its Gardener settings again.");
+  }
+  return api("POST", `/api/f/${seg(agent)}/schedules/${id}/fire`, { force });
+}
 // what a row is, said beside it where its page's title does not say so
 const kindWord = (f) => (f.kind === "app" || f.kind === "brain" ? "" : "Other");
 const owns = (f) => f.role === "owner";
@@ -248,6 +382,8 @@ export function createAppsPage(page, h, shelf = "apps") {
   // and the agent it speaks to for its owner when it is a door (the
   // owner's), as the server says now; and a removal asked (a second press)
   const reach = new Map();
+  const gardeners = new Map();
+  const gardenerDrafts = new Map();
   const confirming = new Map();
   // a delete's confirm: the name typed so far, kept across the row's redraws
   const typed = new Map();
@@ -328,6 +464,281 @@ export function createAppsPage(page, h, shelf = "apps") {
         reach.set(f.name, read);
       }));
       if (!asks.current(mine)) return;
+      render();
+    }
+  }
+  async function readGardener(f) {
+    const [status, members] = await Promise.all([
+      h.api("POST", `/api/f/${seg(f.name)}/ops/gardener_status`, { id: opId("gs"), input: { brain: f.name } })
+        .then((r) => r.result ?? null, (e) => ({ error: e.message })),
+      h.api("GET", `/api/f/${seg(f.name)}/members`).then((r) => r.members ?? null, () => null),
+    ]);
+    return { status, members };
+  }
+  async function loadGardeners() {
+    if (shelf !== "brains") return;
+    const mine = asks.now(ask);
+    const rows = h.state.fragments.filter(onShelf);
+    for (let offset = 0; offset < rows.length; offset += 8) {
+      await Promise.all(rows.slice(offset, offset + 8).map(async (f) => {
+        const read = await readGardener(f);
+        if (!asks.current(mine)) return;
+        gardeners.set(f.name, read);
+      }));
+      if (!asks.current(mine)) return;
+      render();
+    }
+  }
+  function ownAgentList() {
+    const list = [...(h.state.agents?.values?.() ?? [])];
+    const primary = h.primaryAgent?.()?.fragment;
+    list.sort((a, b) => (a.fragment === primary ? -1 : b.fragment === primary ? 1 : a.fragment.localeCompare(b.fragment)));
+    return list;
+  }
+  function defaultAgentForGardener() {
+    return h.primaryAgent?.()?.fragment ?? ownAgentList()[0]?.fragment ?? "";
+  }
+  // Reads displayed Gardener values without creating a sticky draft during
+  // passive renders, so live updates from teammates always show through on
+  // fields the user has not explicitly edited.
+  function gardenerValues(name, status) {
+    const draft = gardenerDrafts.get(name);
+    const edits = draft?.edits ?? {};
+    const cadence = Object.hasOwn(edits, "cadence") ? edits.cadence : (status?.cadence ?? "off");
+    const agent = Object.hasOwn(edits, "agent")
+      ? edits.agent
+      : (status?.agent ?? (cadence !== "off" ? defaultAgentForGardener() : ""));
+    const digestChat = Object.hasOwn(edits, "digestChat") ? edits.digestChat : (status?.digestChat ?? "");
+    return { cadence, agent, digestChat, draft };
+  }
+  function editGardener(name, status, patch) {
+    const prev = gardenerDrafts.get(name);
+    const baseRevision = prev ? prev.baseRevision : Number(status?.revision ?? 0);
+    const edits = { ...(prev?.edits ?? {}), ...patch };
+    const baseline = {
+      cadence: status?.cadence ?? "off",
+      agent: status?.agent ?? "",
+      digestChat: status?.digestChat ?? "",
+    };
+    for (const key of Object.keys(edits)) {
+      if (edits[key] === baseline[key]) delete edits[key];
+    }
+    if (Object.keys(edits).length === 0) gardenerDrafts.delete(name);
+    else gardenerDrafts.set(name, { baseRevision, edits });
+  }
+  function gardenerLine(f) {
+    if (shelf !== "brains") return null;
+    const g = gardeners.get(f.name);
+    if (!g?.status || g.status.error) return null;
+    const health = gardenerHealth(g.status, g.members);
+    const line = gardenerSummaryLine(g.status, health);
+    if (!line) return null;
+    return h.el("span", `app-row-meta app-gardener-line${health.needsGardener ? " warn" : ""}`, line);
+  }
+  function gardenerPanel(f) {
+    const name = f.name;
+    const box = h.el("section", "app-gardener");
+    const g = gardeners.get(name);
+    if (!g) {
+      box.append(h.el("p", "muted", "Loading Gardener status…"));
+      return box;
+    }
+    if (!g.status || g.status.error) {
+      box.append(h.el("p", "muted", g.status?.error ?? "Gardener status could not be read."));
+      return box;
+    }
+    const status = g.status;
+    const health = gardenerHealth(status, g.members);
+    const head = h.el("div", "app-gardener-head");
+    head.append(h.el("h2", null, "Gardener"));
+    const pending = Number(status.pending ?? 0);
+    const last = typeof status.lastGardenedAt === "number" ? `Last gardened ${relativeTime(status.lastGardenedAt)}` : "Never gardened";
+    head.append(h.el("span", "muted", `${last} · ${pending} pending`));
+    box.append(head);
+    if (status.lastSummary) box.append(h.el("p", "app-gardener-summary", status.lastSummary));
+    if (health.needsGardener) box.append(h.el("p", "settings-warning", health.reason));
+
+    if (!edits(f)) {
+      const digest = status.digestChat ? h.titleOf(status.digestChat) : "None (quiet — wiki only)";
+      const who = status.agent ? h.titleOf(status.agent) : "None";
+      box.append(h.el("p", "muted", `Cadence: ${status.cadence} · Gardener: ${who} · Digest: ${digest}`));
+      return box;
+    }
+
+    const values = gardenerValues(name, status);
+    const doing = busy.get(name)?.kind;
+    const disabled = doing === "gardener" || doing === "garden-now";
+
+    const cadenceField = h.el("div", "app-gardener-field");
+    cadenceField.append(h.el("span", null, "Cadence"));
+    const cadenceRow = h.el("div", "app-gardener-cadence");
+    cadenceRow.setAttribute("role", "group");
+    cadenceRow.setAttribute("aria-label", "Gardener cadence");
+    for (const [key, label] of GARDENER_CADENCES) {
+      const b = h.el("button", null, label);
+      b.type = "button";
+      b.dataset.cadence = key;
+      b.dataset.gardenerControl = `${name}:cadence:${key}`;
+      b.setAttribute("aria-pressed", String(values.cadence === key));
+      b.disabled = disabled;
+      b.onclick = () => {
+        const patch = { cadence: key };
+        if (key !== "off" && !values.agent) patch.agent = defaultAgentForGardener();
+        editGardener(name, status, patch);
+        render();
+      };
+      cadenceRow.append(b);
+    }
+    cadenceField.append(cadenceRow);
+    box.append(cadenceField);
+
+    const controls = h.el("div", "app-gardener-controls");
+    const agentField = h.el("label", "app-gardener-field");
+    agentField.append(h.el("span", null, "Designated Gardener"));
+    const agentSelect = h.el("select");
+    agentSelect.dataset.gardenerAgent = name;
+    agentSelect.dataset.gardenerControl = `${name}:agent`;
+    agentSelect.disabled = disabled;
+    const mine = ownAgentList();
+    if (!values.agent) {
+      const opt = h.el("option", null, mine.length ? "Pick an agent…" : "No agents available");
+      opt.value = "";
+      agentSelect.append(opt);
+    }
+    if (values.agent && !mine.some((a) => a.fragment === values.agent)) {
+      const opt = h.el("option", null, `${h.titleOf(values.agent)} (teammate's agent)`);
+      opt.value = values.agent;
+      agentSelect.append(opt);
+    }
+    const primaryFrag = h.primaryAgent?.()?.fragment;
+    for (const a of mine) {
+      const opt = h.el("option", null, `${h.titleOf(a.fragment)}${a.fragment === primaryFrag ? " (primary)" : ""}`);
+      opt.value = a.fragment;
+      agentSelect.append(opt);
+    }
+    agentSelect.value = values.agent;
+    agentSelect.onchange = () => { editGardener(name, status, { agent: agentSelect.value }); render(); };
+    agentField.append(agentSelect);
+
+    const chatField = h.el("label", "app-gardener-field");
+    chatField.append(h.el("span", null, "Post digest to chat"));
+    const chatSelect = h.el("select");
+    chatSelect.dataset.gardenerChat = name;
+    chatSelect.dataset.gardenerControl = `${name}:chat`;
+    chatSelect.disabled = disabled;
+    const quietOpt = h.el("option", null, "None (quiet — wiki only)");
+    quietOpt.value = "";
+    chatSelect.append(quietOpt);
+    const chats = h.state.fragments.filter((x) => x.kind === "chat" && !x.archived);
+    if (values.digestChat && !chats.some((c) => c.name === values.digestChat)) {
+      const opt = h.el("option", null, h.titleOf(values.digestChat));
+      opt.value = values.digestChat;
+      chatSelect.append(opt);
+    }
+    for (const c of chats) {
+      const opt = h.el("option", null, h.titleOf(c.name));
+      opt.value = c.name;
+      chatSelect.append(opt);
+    }
+    chatSelect.value = values.digestChat;
+    chatSelect.onchange = () => { editGardener(name, status, { digestChat: chatSelect.value }); render(); };
+    chatField.append(chatSelect);
+
+    controls.append(agentField, chatField);
+    box.append(controls);
+
+    const dirty = Boolean(values.draft) || health.state === "incomplete";
+    const actions = h.el("div", "app-gardener-actions");
+    const saveLabel = doing === "gardener" ? "Saving…" : health.state === "incomplete" && !values.draft ? "Install schedule" : "Save";
+    const save = button(saveLabel, "gardener-save", () => saveGardener(name), disabled || !dirty || (values.cadence !== "off" && !values.agent));
+    save.className = "primary";
+    save.dataset.gardenerControl = `${name}:save`;
+    const runLabel = doing === "garden-now" ? "Triggering…" : pending > 0 ? "Garden now" : "Garden now (force)";
+    const canRun = !disabled && !health.needsGardener && Boolean(status.agent || values.agent);
+    const run = button(runLabel, "garden-now", () => gardenNow(name, pending === 0), !canRun);
+    run.dataset.gardenerControl = `${name}:run`;
+    actions.append(save, run);
+    box.append(actions);
+    box.append(h.el("p", "muted app-reach-note", "Runs only when new captures are pending ($0 on quiet days). One designated Gardener per brain avoids conflicting wiki edits."));
+    return box;
+  }
+  async function saveGardener(name) {
+    const f = h.state.fragments.find((x) => x.name === name);
+    const g = gardeners.get(name);
+    if (!f || !g?.status) return;
+    const status = g.status;
+    const health = gardenerHealth(status, g.members);
+    const values = gardenerValues(name, status);
+    const edits = values.draft?.edits ?? {};
+    const baseRevision = values.draft ? values.draft.baseRevision : Number(status.revision ?? 0);
+    const mine = ownAgentList();
+    const operation = beginBusy(name, "gardener");
+    say(name, "");
+    render();
+    try {
+      const payload = { brain: name, expectedRevision: baseRevision };
+      if (Object.hasOwn(edits, "cadence")) payload.cadence = edits.cadence;
+      else if (health.state === "incomplete") payload.cadence = status.cadence;
+      if (Object.hasOwn(edits, "digestChat")) payload.digestChat = edits.digestChat || null;
+      const needsAgent = values.cadence !== "off" && !status.agent && values.agent;
+      if (Object.hasOwn(edits, "agent") || needsAgent) {
+        const nextAgent = Object.hasOwn(edits, "agent") ? edits.agent : values.agent;
+        payload.agent = nextAgent || null;
+        const chosen = mine.find((a) => a.fragment === nextAgent);
+        if (chosen) {
+          payload.agentIdentity = chosen.identity;
+          payload.agentOwner = h.state.me?.id ?? null;
+        }
+      }
+      const res = await h.api("POST", `/api/f/${seg(name)}/ops/gardener_configure`, { id: opId("gc"), input: payload });
+      const out = res.result;
+      // the agent the person chose here, or the one the panel showed them
+      await applyGardener(h.api, name, Object.hasOwn(payload, "agent") ? payload.agent : status.agent, out);
+      gardenerDrafts.delete(name);
+      gardeners.set(name, await readGardener(f));
+      say(name, out?.cadence === "off" ? "Gardener turned off." : "Gardener updated.");
+    } catch (e) {
+      if (/conflict:/i.test(String(e?.message ?? ""))) gardenerDrafts.delete(name);
+      gardeners.set(name, await readGardener(f).catch(() => g));
+      say(name, e.message);
+    } finally {
+      endBusy(name, operation);
+      render();
+    }
+  }
+  async function gardenNow(name, force = false) {
+    const f = h.state.fragments.find((x) => x.name === name);
+    const g = gardeners.get(name);
+    if (!f || !g?.status) return;
+    const status = g.status;
+    const health = gardenerHealth(status, g.members);
+    if (health.needsGardener) {
+      say(name, health.reason);
+      render();
+      return;
+    }
+    const operation = beginBusy(name, "garden-now");
+    say(name, "");
+    render();
+    try {
+      if (status.agent && status.scheduleId) {
+        const res = await fireGardener(h.api, name, status.agent, status.scheduleId, force);
+        say(name, res.fired ? "Gardener triggered." : (res.reason ?? "No pending captures to garden."));
+      } else {
+        const agent = status.agent || gardenerValues(name, status).agent || defaultAgentForGardener();
+        if (!agent) throw new Error("Pick a Gardener agent first.");
+        if (!force && Number(status.pending ?? 0) === 0) {
+          say(name, "No pending captures to garden.");
+        } else {
+          await h.api("POST", `/api/f/${seg(agent)}/channels/tasks`, { id: opId("garden"), body: status.manualRecord });
+          say(name, "Gardener triggered.");
+        }
+      }
+      gardeners.set(name, await readGardener(f));
+    } catch (e) {
+      say(name, e.message);
+    } finally {
+      endBusy(name, operation);
       render();
     }
   }
@@ -489,6 +900,14 @@ export function createAppsPage(page, h, shelf = "apps") {
     } else if (expanded.get(name) === "email" && f) {
       loadEmail(name, true);
     }
+    if (expanded.get(name) === "gardener" && f) {
+      const mine = asks.now(ask);
+      readGardener(f).then((read) => {
+        if (!asks.current(mine)) return;
+        gardeners.set(name, read);
+        render();
+      });
+    }
   }
 
   async function loadEmail(name, force = false) {
@@ -589,6 +1008,8 @@ export function createAppsPage(page, h, shelf = "apps") {
     const about = [kindWord(f), owns(f) ? "" : ROLE[f.role] ?? f.role].filter(Boolean).join(" · ");
     if (about) text.append(h.el("span", "app-row-meta", about));
     if (owns(f)) text.append(whoLine(f));
+    const gardenerSaid = gardenerLine(f);
+    if (gardenerSaid) text.append(gardenerSaid);
     const reachSaid = reaches(f) && reachLine(f);
     if (reachSaid) text.append(reachSaid);
     const head = h.el("div", "app-row-head");
@@ -626,6 +1047,7 @@ export function createAppsPage(page, h, shelf = "apps") {
       return b;
     };
     if (!f.archived && edits(f)) tools.append(tab("Appearance", "appearance"));
+    if (shelf === "brains" && !f.archived) tools.append(tab("Gardener", "gardener"));
     if (edits(f) && reaches(f)) tools.append(tab("Reaches", "reach"));
     if (f.kind === "brain" && !f.archived) tools.append(tab("Email", "email"));
     tools.append(tab(owns(f) ? "Sharing" : "People", "sharing"));
@@ -655,6 +1077,9 @@ export function createAppsPage(page, h, shelf = "apps") {
         }
       } else if (section === "sharing") {
         panel.dataset.shareEditor = name;
+      } else if (section === "gardener") {
+        panel.dataset.gardenerEditor = name;
+        panel.append(gardenerPanel(f));
       } else if (section === "reach") {
         panel.append(reachPanel(f));
       } else if (section === "address") {
@@ -676,7 +1101,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     const words = said.get(name);
     if (words) { const p = h.el("p", "app-row-said", words); p.setAttribute("role", "status"); item.append(p); }
     const edit = editing.get(name);
-    item.dataset.shows = JSON.stringify([f, doing ?? null, archiving(name), words ?? null, card?.url ?? null, address ?? null, shots.has(name), section ?? null, edit ? [true, edit.saving] : null, item.querySelector(".app-row-access")?.textContent ?? null, reach.get(name) ?? null, confirming.get(name) ?? null]);
+    item.dataset.shows = JSON.stringify([f, doing ?? null, archiving(name), words ?? null, card?.url ?? null, address ?? null, shots.has(name), section ?? null, edit ? [true, edit.saving] : null, item.querySelector(".app-row-access")?.textContent ?? null, reach.get(name) ?? null, gardeners.get(name) ?? null, gardenerDrafts.get(name) ?? null, confirming.get(name) ?? null]);
     item.dataset.art = artReadiness(item);
     return item;
   }
@@ -1154,8 +1579,9 @@ export function createAppsPage(page, h, shelf = "apps") {
       wrap.append(head, tabs, chips, list, folded);
       page.replaceChildren(wrap);
     }
-    // a delete's name being typed keeps its focus when its row is drawn anew
+    // a delete's name being typed or a Gardener control keeps its focus when its row is drawn anew
     const typing = document.activeElement?.closest?.("[data-delete-confirm]")?.dataset.deleteConfirm;
+    const gardenerFocus = document.activeElement?.closest?.("[data-gardener-control]")?.dataset.gardenerControl;
     if (access?.error && !page.querySelector(".apps-access-failed")) page.querySelector(".apps-intro").after(h.el("p", "settings-warning apps-access-failed", `Who has access did not load: ${access.error}`));
     if (!access?.error) page.querySelector(".apps-access-failed")?.remove();
     choices(tabs, view.tabs, view.tab, ({ key, text, count }) => {
@@ -1184,6 +1610,8 @@ export function createAppsPage(page, h, shelf = "apps") {
     mountEditors();
     const input = typing && page.querySelector(`[data-delete-confirm="${CSS.escape(typing)}"] input`);
     if (input && document.activeElement !== input) input.focus();
+    const gardenerControl = gardenerFocus && page.querySelector(`[data-gardener-control="${CSS.escape(gardenerFocus)}"]`);
+    if (gardenerControl && !gardenerControl.disabled && document.activeElement !== gardenerControl) gardenerControl.focus();
     hold();
   }
 
@@ -1313,6 +1741,7 @@ export function createAppsPage(page, h, shelf = "apps") {
       const reading = cards.load(true).catch(() => {});
       const urls = loadAddresses(true);
       loadReach().catch(() => {});
+      loadGardeners().catch(() => {});
       if (await loadAccess()) render();
       await reading;
       await urls;
@@ -1329,6 +1758,7 @@ export function createAppsPage(page, h, shelf = "apps") {
       addressEditors.clear();
       emailEditors.clear();
       emailInfo.clear();
+      gardenerDrafts.clear();
       editing.clear();
       confirming.clear();
       typed.clear();
@@ -1347,6 +1777,7 @@ export function createAppsPage(page, h, shelf = "apps") {
       if (!shown) return;
       render();
       cards.load().catch(() => {});
+      loadGardeners().catch(() => {});
       if (await loadAccess()) render();
     },
   };

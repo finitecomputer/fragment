@@ -26,8 +26,10 @@ pub fn computer_on(project: &Path) -> String {
 }
 
 /// A stand-in for the sandcastle engine on `socket`: healthy, holding one
-/// computer of the running box's (`computer`), and recording every request
-/// it is sent.
+/// computer of the running box's (`computer`) and an image builder of
+/// celld's whose celld is gone (its owner's label, as the fork's
+/// krun_build.rs writes it, naming a pid past `pid_max`), and recording
+/// every request it is sent.
 pub fn engine(socket: &Path, computer: String) -> Arc<Mutex<Vec<String>>> {
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
     let listener = UnixListener::bind(socket).unwrap();
@@ -60,7 +62,8 @@ pub fn engine(socket: &Path, computer: String) -> Arc<Mutex<Vec<String>>> {
             seen.lock().unwrap().push(ask.clone());
             let (status, body) = match ask.as_str() {
                 "GET /v1/health" => (200, "{}".to_string()),
-                "GET /v1/containers" => (200, format!(r#"[{{"name":"{computer}"}}]"#)),
+                "GET /v1/containers" => (200, format!(r#"[{{"name":"{computer}"}},{{"name":"celld-builder"}}]"#)),
+                "GET /v1/containers/celld-builder" => (200, r#"{"name":"celld-builder","labels":{"celld-builder":"4194305-1"}}"#.to_string()),
                 a if a.starts_with("POST /v1/containers/") && a.ends_with("/destroy") => (200, "{}".to_string()),
                 _ => (404, "{}".to_string()),
             };

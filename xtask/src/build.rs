@@ -50,7 +50,21 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// 1.90 MB on 2026-12-08, once its lines went through `diagnose` (FIN-1108,
 /// #1793) and serde_json became 1.0.157 (#1783): each fit alone, together
 /// 1,977 bytes past 1.9 MB.
-pub const COMPUTER_WASM_MAX_BYTES: u64 = 1_950_000;
+/// 2.5 MB on 2026-12-09: master's module reached 1,951,106 bytes, and an
+/// awake hold (FIN-1198) adds about 23 KB more. Its size is negligible next
+/// to a computer's other startup costs (the image pull, the container's
+/// boot), so the budget leaves room for a long while, and no clarity is
+/// traded for its bytes.
+pub const COMPUTER_WASM_MAX_BYTES: u64 = 2_500_000;
+
+/// The most FiniteAgent's own Wasm module may be, raw (cell/src/lib.rs,
+/// "One Worker, several Wasm modules"): every isolate's start compiles it,
+/// and one that hosts an agent on the platform instantiates it beside the
+/// cell's. It holds the platform's runtime (crates/finite-agent: oi-kit's
+/// turn, the memory engine) and reads its deployment through
+/// `config::Release`, never `Config` (guards.rs,
+/// `the_platform_runtime_stays_its_own`).
+pub const FINITE_AGENT_WASM_MAX_BYTES: u64 = 3_200_000;
 
 /// The variable that says what a release build does with a Wasm over its
 /// budget (`OverBudget`).
@@ -115,6 +129,22 @@ pub const SEARCH_INDEX_BUILD: &str = "build/search-index";
 /// The Computer's module's build, in the cell's `build/` as SearchIndex's
 /// is: cell/entry.mjs imports it from there.
 pub const COMPUTER_BUILD: &str = "build/computer";
+
+/// FiniteAgent's module's build, in the cell's `build/` as SearchIndex's
+/// is: cell/entry.mjs imports it from there.
+pub const FINITE_AGENT_BUILD: &str = "build/finite-agent";
+
+/// The most the disks' cleaner Worker's Wasm may be, raw: the crate's build
+/// with its `cleaner` feature alone (cell/src/cleaner.rs), which reaches R2, FPAC's
+/// format and own store (its deletes' plan, and its compaction run in
+/// rounds) and none of the cell's objects (FIN-783): 0.36 MB when it came
+/// (2026-12-01), 0.5 MB once it compacted (2026-12-02, FPAC's store about
+/// 125 KB of it). Raised for compaction with the coordinator's word: its own
+/// Worker, run at most once a day per sleeping disk, so paid only when used.
+pub const CLEANER_WASM_MAX_BYTES: u64 = 650_000;
+
+/// The cleaner Worker's build, in the cell's `build/`, as the admin's.
+pub const CLEANER_BUILD: &str = "build/cleaner";
 
 /// The cell's code generation for wasm32, beside the paths it remaps: Wasm
 /// SIMD (`simd128`, which V8 and workerd run), for the search index's int8
@@ -186,7 +216,8 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     let flags = encoded_rustflags(given, &ours);
     run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
     let size = wasm_built(&out, &local, profile, over, &Wasm::CELL)?;
-    // the admin Worker and SearchIndex's module: the same crate and flags,
+    // the admin Worker, SearchIndex's module, the Computer's, FiniteAgent's
+    // and the disks' cleaner Worker: the same crate and flags,
     // each its own feature alone, after the cell's (whose build clears `build/`)
     let other = |out_dir: &str, feature: &str| -> Result<()> {
         let built = crate::devstack::outside_cargo("worker-build")
@@ -204,12 +235,16 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     let search_size = wasm_built(&dir.join(SEARCH_INDEX_BUILD), &local, profile, over, &Wasm::SEARCH_INDEX)?;
     other(COMPUTER_BUILD, "computer")?;
     let computer_size = wasm_built(&dir.join(COMPUTER_BUILD), &local, profile, over, &Wasm::COMPUTER)?;
+    other(FINITE_AGENT_BUILD, "finite_agent")?;
+    let finite_size = wasm_built(&dir.join(FINITE_AGENT_BUILD), &local, profile, over, &Wasm::FINITE_AGENT)?;
+    other(CLEANER_BUILD, "cleaner")?;
+    let cleaner_size = wasm_built(&dir.join(CLEANER_BUILD), &local, profile, over, &Wasm::CLEANER)?;
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
     // a commit's build only if its tree held that commit throughout
     let made_from = made_from.filter(|c| checkout_commit().as_ref() == Some(c));
     building.finish(made_from.as_deref())?;
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; the Computer's module: {computer_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; the Computer's module: {computer_size}; FiniteAgent's module: {finite_size}; the cleaner Worker: {cleaner_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
         profile.name(),
         t0.elapsed(),
         bytes as f64 / 1e6,
@@ -269,6 +304,18 @@ impl Wasm {
         max_bytes: COMPUTER_WASM_MAX_BYTES,
         limit: "COMPUTER_WASM_MAX_BYTES",
         why: "every isolate's start compiles the Computer's module, and one that hosts a computer instantiates it beside the cell's: it holds the object and what the object reaches (not its egress, the cell's), and reads its deployment through `config::Computer`, not the cell's `Config`",
+    };
+    const FINITE_AGENT: Wasm = Wasm {
+        file: "cell/build/finite-agent/index_bg.wasm",
+        max_bytes: FINITE_AGENT_WASM_MAX_BYTES,
+        limit: "FINITE_AGENT_WASM_MAX_BYTES",
+        why: "every isolate's start compiles FiniteAgent's module, and one that hosts an agent on the platform instantiates it beside the cell's: it holds the platform's runtime and what its object reaches (not its egress, the cell's), and reads its deployment through `config::Release`, not the cell's `Config`",
+    };
+    const CLEANER: Wasm = Wasm {
+        file: "cell/build/cleaner/index_bg.wasm",
+        max_bytes: CLEANER_WASM_MAX_BYTES,
+        limit: "CLEANER_WASM_MAX_BYTES",
+        why: "the cleaner Worker reaches the bucket and FPAC's format alone: one past this reaches more of the crate than its pass needs",
     };
 }
 
@@ -743,6 +790,30 @@ mod tests {
         assert!(super::Wasm::COMPUTER.file.starts_with("cell/") && super::Wasm::COMPUTER.file.ends_with(&format!("{}/{}", super::COMPUTER_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
     }
 
+    /// FiniteAgent's module is held to its own budget, under the cell's,
+    /// and its refusal names its own file and limit.
+    #[test]
+    fn the_finite_agent_module_is_held_to_its_own_budget() {
+        const _: () = assert!(super::FINITE_AGENT_WASM_MAX_BYTES < super::CELL_WASM_MAX_BYTES, "an object's module is smaller than the cell");
+        let max = super::FINITE_AGENT_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::FINITE_AGENT, max, super::OverBudget::Refuse).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::FINITE_AGENT, max + 1, super::OverBudget::Refuse).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/finite-agent/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, FINITE_AGENT_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::FINITE_AGENT.file.starts_with("cell/") && super::Wasm::FINITE_AGENT.file.ends_with(&format!("{}/{}", super::FINITE_AGENT_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
+    /// The cleaner Worker is held to its own budget, under the admin's: it
+    /// reaches the bucket and FPAC's format alone (FIN-783).
+    #[test]
+    fn the_cleaner_is_held_to_its_own_budget() {
+        const _: () = assert!(super::CLEANER_WASM_MAX_BYTES < super::ADMIN_WASM_MAX_BYTES, "the cleaner is smaller than the admin");
+        let max = super::CLEANER_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::CLEANER, max, super::OverBudget::Refuse).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::CLEANER, max + 1, super::OverBudget::Refuse).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/cleaner/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, CLEANER_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::CLEANER.file.starts_with("cell/") && super::Wasm::CLEANER.file.ends_with(&format!("{}/{}", super::CLEANER_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
     /// Goal: CI's build (`FRAGMENT_WASM_BUDGET=warn`) goes on past every
     /// budget, and says so loudly; a developer's (unset) refuses. Valid: a
     /// size within its budget reads the same either way; one over it warns,
@@ -757,7 +828,7 @@ mod tests {
             let said = super::OverBudget::from_value(Some(typo)).unwrap_err().to_string();
             assert_eq!(said, format!("FRAGMENT_WASM_BUDGET is warn or unset (refuse), not {typo:?}"));
         }
-        for w in [&super::Wasm::CELL, &super::Wasm::ADMIN, &super::Wasm::SEARCH_INDEX, &super::Wasm::COMPUTER] {
+        for w in [&super::Wasm::CELL, &super::Wasm::ADMIN, &super::Wasm::SEARCH_INDEX, &super::Wasm::COMPUTER, &super::Wasm::CLEANER] {
             let max = w.max_bytes;
             assert_eq!(super::within_budget(w, max, Warn).unwrap(), super::within_budget(w, max, Refuse).unwrap(), "{}", w.file);
             let refused = super::within_budget(w, max + 1, Refuse).unwrap_err().to_string();

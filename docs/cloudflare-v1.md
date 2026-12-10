@@ -12,15 +12,17 @@ The platform is **fragments and computers**, plus only what those two
 need: identity, sign-in, metering and credentials. It stays as thin and
 generic as it can.
 
-- We run **Hermes** on computers today, and chat with it through a
-  fragment. Hermes is not a platform concept: its image, the bridge in
-  that image, and the chat and agent templates are data the platform
-  runs. The platform contains no Hermes code.
+- **The platform has one runtime of its own, as it has one model
+  route. Images bring the others** (decision 15). We run **Hermes** on
+  computers today, and chat with it through a fragment. Hermes is not a
+  platform concept: its image, the bridge in that image, and the chat
+  and agent templates are data the platform runs. The platform contains
+  no Hermes code.
 - Anything not expressible as a fragment or a computer is listed, with
   its reason, in `SPECIAL-CASE-INVENTORY.md`. A thing is platform only
   when that is a security win, or it is the thin shell users can't
   break. Platform pages use the same public APIs as fragments.
-- A change that teaches the platform about one agent runtime, one
+- A change that teaches the platform about an image's runtime, one
   template or one vendor is a design bug. Move it into an image, a
   template or a skill.
 
@@ -147,12 +149,25 @@ computers) returns once this product works.
     runs. The default size is 2 vCPU and 6 GiB (`2vcpu-6gib`).
 14. **An agent is a fragment** (kind `agent`) with its own identity: its
     repo (`SOUL.md`, `memories/`, `skills/`, its avatar), SQLite, cron,
-    members, page and cap. The computer that runs it is its cell meta
-    (`MetaKey::Computer`), not its repo.
-15. **An agent runs on the runtime its `agent.json` names** (`runtime`,
-    `hermes` when it names none). Under Hermes it is a profile, checked
-    out from its fragment and committed back; one Hermes gateway serves
-    every profile (`gateway.multiplex_profiles`).
+    members, page and cap. Its host, one of its owner's computers or the
+    platform, is its cell meta (`MetaKey::Host`), not its repo.
+15. **The platform has one runtime of its own, as it has one model
+    route. Images bring the others** (Paul, 2026-12-09). An agent's
+    runtime is what thinks for it, and its host is where that runs: one
+    of its owner's computers, whose image brings the runtime its
+    `agent.json` names (`runtime`, `hermes` when it names none), or the
+    platform, which runs its own. A record for an agent goes to its
+    agent fragment, which hands the turn to its host, the one place the
+    two hosts differ (cell/src/runs_on.rs). On a computer under Hermes
+    an agent is a profile, checked out from its fragment and committed
+    back; one Hermes gateway serves every profile
+    (`gateway.multiplex_profiles`). On the platform it runs in its
+    runtime object, a `FiniteAgent` of its own for each agent life whose
+    code is a Wasm module of its own (72), keeping only what is derived
+    (its turns, a memory index), and acting as a member signed by its
+    agent fragment, its model calls on its agent's route (One Pipe). Only
+    an operator puts an agent there, while the deployment's switch is on
+    (`platform_agents`; cell/src/finite_agent.rs).
 16. **Making an agent** gives it a job (`SOUL.md`); it names itself and
     draws its picture, which its owner may change. Nothing technical asks
     the person: Hermes' approvals are off, and an agent asks its owner
@@ -263,15 +278,17 @@ computers) returns once this product works.
 
 ### The generic pieces
 
-39. **A subscription wakes a computer.** A record on a channel its bridge
-    follows wakes it. It stays awake while the guest's keepalive socket
-    to the Computer DO is open, or a port tab's page speaks (container
-    traffic does not count; Paul, 2026-11-18: a tab merely open holds
-    nothing), then sleeps after `computer::IDLE_MS`. Its owner's shell
-    pre-wakes it as they pick a chat or open the launcher, held as any
-    wake is; a page opening, reconnecting, or anything its presence says
-    (a page sets its own) does not. An agent added to
-    a fragment wakes it with `{kind: "joined"}` on its `tasks`.
+39. **A record wakes its agent.** A record on a channel an agent follows
+    goes to the agent's own fragment, which wakes the computer it runs
+    on: no other fragment knows where an agent runs. A computer stays
+    awake while the guest's keepalive socket to the Computer DO is open,
+    or a port tab's page speaks (container traffic does not count; Paul,
+    2026-11-18: a tab merely open holds nothing), then sleeps after
+    `computer::IDLE_MS`. Its owner's shell pre-wakes it as they pick a
+    chat or open the launcher, held as any wake is; a page opening,
+    reconnecting, or anything its presence says (a page sets its own)
+    does not. An agent added to a fragment is told by its own fragment,
+    with `{kind: "joined"}` on its `tasks`, which wakes its computer.
 40. **Blessed templates run the platform's release.** A chat, agent, brain
     or skills fragment runs its template's code from the release, so one
     deploy updates them all. Forking makes the code your own.

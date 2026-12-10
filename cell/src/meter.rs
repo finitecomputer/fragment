@@ -245,8 +245,8 @@ impl FragmentCell {
 
     /// A storage sample when one is due (`STORAGE_EVERY_MS` since the last,
     /// or since the fragment was made), or now (`force`): its SQLite as
-    /// `sqlite`, its blobs as `r2`, each its bytes × the hours since the
-    /// last sample. Its app facet's database is not sampled: only the
+    /// `sqlite` (with what the platform keeps for its agent), its blobs as
+    /// `r2`, each its bytes × the hours since the last sample. Its app facet's database is not sampled: only the
     /// app's own realm can say its size, and asking would load its code
     /// (a dynamic worker) every day (docs/technical-debt-ledger.md).
     pub(crate) fn sample_storage(&self, force: bool) -> CellResult<()> {
@@ -258,7 +258,10 @@ impl FragmentCell {
             return Ok(());
         }
         let elapsed = u128::try_from(now - since).unwrap_or(0);
-        let sqlite = self.sql().database_size() as u64;
+        // an agent's own fragment counts what the platform keeps for its
+        // agent with its own (runs_on.rs `agent_wake`)
+        let host_bytes = self.meta(MetaKey::HostBytes)?.and_then(|b| b.parse::<u64>().ok()).unwrap_or(0);
+        let sqlite = self.sql().database_size() as u64 + host_bytes;
         let blobs = self.rows("SELECT COALESCE(SUM(size), 0) AS n FROM blobs", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
         let key = self.meter_key()?;
         for (class, name, bytes) in [(StorageClass::Sqlite, "sqlite", sqlite), (StorageClass::R2, "r2", blobs)] {

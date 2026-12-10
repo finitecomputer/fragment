@@ -45,7 +45,10 @@ pub fn support_url_ok(url: &str) -> bool {
 ///   takes the new version anyway;
 /// - `disk_filling`: a read found its disk with at most `ROOM_TOLD_MAX` of
 ///   room (`disk::room`: what a restore of its save leaves), and none since
-///   found clearly more (`disk_clear`).
+///   found clearly more (`disk_clear`);
+/// - `awake`: each of its agents' awake holds, while it is awake (FIN-1198):
+///   why, and until when, with Stop. Its alarm comes at each one's end,
+///   which drops it.
 pub fn notices(life: &Lifecycle, saves: &Saves, images: &Images, rules: &Rules) -> Vec<ComputerNotice> {
     let mut out = Vec::with_capacity(5);
     if let Phase::Failed { why, .. } = &life.phase {
@@ -108,6 +111,8 @@ pub fn notices(life: &Lifecycle, saves: &Saves, images: &Images, rules: &Rules) 
         out.push(ComputerNotice::DiskFilling { total: d.total, free: d.free, room: crate::computer::disk::room(&d) });
     }
     assert!(out.len() <= 5, "one notice of each kind at most");
+    // what it does for its agents, after what is wrong: at most one an agent
+    out.extend(life.awake_holds().map(|h| ComputerNotice::Awake { agent: h.agent.clone(), reason: h.reason.clone(), since: h.since_ms, until: h.until_ms }));
     out
 }
 

@@ -173,6 +173,7 @@ mod inputs;
 mod js_syntax;
 mod prepare;
 mod remote_loads;
+mod retire;
 #[cfg(test)]
 mod markdown_dom;
 #[cfg(test)]
@@ -517,6 +518,11 @@ fn dev(args: &[String]) -> Result<()> {
             Some(f) => println!("  models:       {} on {}'s models (its key: {}); the rest on the Workers AI fake at {}", f.slots.join(", "), f.from.display(), dev_agent::MODEL_KEY_FILE_ENV, ai.url),
             None => println!("  models:       {} (the Workers AI fake: echoes, never a real model; --real-agent for real ones)", ai.url),
         },
+    }
+    // models read from a file that names no transcription slot transcribe nothing
+    let models = real.as_ref().map(|r| &r.models).or(file.as_ref().map(|f| &f.models));
+    if models.is_some_and(|m| serde_json::from_str::<serde_json::Value>(m).ok().and_then(|v| v.get(fragment_core::transcribe::TRANSCRIPTION).cloned()).is_none()) {
+        println!("  transcription: none (its models name no `transcription` slot: a voice memo's transcription answers 404)");
     }
     println!("  seats:        {} (the Stripe fake: its Checkout is a Pay button)", stripe.url);
     match &openbao {
@@ -1015,10 +1021,23 @@ fn check() -> Result<()> {
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
         .current_dir(&root))?;
-    // the cell's build, then the admin Worker's, SearchIndex's module's and
-    // the Computer's (cell/src/lib.rs, "Two Workers, one crate"): each its
-    // own exports, and the object's code linted in its own build
-    for features in [&[][..], &["--no-default-features", "--features", "admin"], &["--no-default-features", "--features", "search_index"], &["--no-default-features", "--features", "computer"]] {
+    // the platform's runtime, a workspace of its own (crates/finite-agent:
+    // oi-kit's serde_json features stay out of the root's)
+    let engine = root.join("crates/finite-agent");
+    run(devstack::outside_cargo("cargo").args(["test"]).current_dir(&engine))?;
+    run(devstack::outside_cargo("cargo").args(["clippy", "--all-targets", "--", "-D", "warnings"]).current_dir(&engine))?;
+    // the cell's build, then the admin Worker's, SearchIndex's module's, the
+    // Computer's, FiniteAgent's and the disks' cleaner Worker's
+    // (cell/src/lib.rs, "Two Workers, one crate"): each its own exports, and
+    // the object's code linted in its own build
+    for features in [
+        &[][..],
+        &["--no-default-features", "--features", "admin"],
+        &["--no-default-features", "--features", "search_index"],
+        &["--no-default-features", "--features", "computer"],
+        &["--no-default-features", "--features", "finite_agent"],
+        &["--no-default-features", "--features", "cleaner"],
+    ] {
         run(devstack::outside_cargo("cargo")
             .args(["clippy", "--target", "wasm32-unknown-unknown"])
             .args(features)
@@ -1026,6 +1045,8 @@ fn check() -> Result<()> {
             .env("CARGO_ENCODED_RUSTFLAGS", build::CELL_TARGET_FLAGS.join("\x1f"))
             .current_dir(Path::new(&devstack::cell_dir())))?;
     }
+    // last, so its warnings are the last lines a reader sees; never fails
+    retire::warn(&root);
     Ok(())
 }
 
@@ -1054,7 +1075,7 @@ const INSTALL_FROM: &str = "{{platform}}/cli/";
 /// The exact release the README and the self-host guide fetch, on GitHub,
 /// until finite.chat and a box release serve `/cli/`
 /// (docs/technical-debt-ledger.md, "Two install lines name a CLI release
-/// by hand"; goes by 2026-12-31).
+/// by hand", which says by when it goes).
 const PINNED_CLI: &str = "https://github.com/finitecomputer/fragment/releases/download/v0.15.26/";
 /// Each copy of the install, and where it fetches from.
 const INSTALL_COPIES: [(&str, &str); 4] = [

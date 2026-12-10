@@ -90,16 +90,17 @@ Every change is checked against this table.
 | Tree index (path, size, SHA per pinned commit) | derived from git | the cell's copy names its pinned SHA; moved by the platform's own moves, a writer's refresh after its push, or the poll backstop |
 | Manifest and declared operations | `fragment.json` in git | the cell's copy at the pin; an invalid one keeps the last good and says why (`status.code.error`) |
 | Members, roles, invites | the fragment's supervisor | grants and revokes transactional, each in `events`; the registry's copy of an invite waiting on an email (decision 63) is a pointer the fragment overrules |
+| Which life of a name a thing is | the life's npub, its one identity: the fragment's `meta` `npub` (`life_key`; an agent's identity is the npub of the same key) | every record kept for one life names it by its npub and acts for it alone: sign-in rows, Vault grants (`Secret::lives`), requests for access, public addresses. Nothing counts a name's lives |
 | Requests for access | the registry (`registry/asks.rs`) | kept against the life asked (its npub) and the owner it named; they grant nothing: the owner's invite answers one (FIN-502), and a life's end takes its own alone |
 | How far a fragment's making has got (claimed, made, its template's repo, commit, deploy, install, landed) | its supervisor's `meta` rows and its template's commit key, read by `fragment_core::seed::stage`; a blessed fragment's repo is made at its first file | none: never stored, so a restart, or an older release, reads the same stage |
 | Cell state (supervisor tables, the operation ledger, channels, the app's SQL) | the Durable Objects' own storage | none |
 | A fragment's search index | what its app writes (`…/search/upsert`), held in a `SearchIndex` object of the life's own (docs/api.md, A fragment's search) | a projection its app writes again whole when asked (a new embeddings space empties it); the supervisor holds who reads it, the forgets still to send, and whether the life wrote one (`MetaKey::Search`) |
 | The wire's shapes: what each route a client calls takes and answers, and its socket frames | `crates/proto`'s types and `src/routes.rs` | `docs/wire` (OpenAPI 3.1 and its reference) and `crates/proto/wire.lock`, which `cargo xtask wire` writes and `cargo xtask check` holds to proto and to master's facts; docs/api.md says what they mean |
 | A platform object's schema | its class's steps, `crates/core/migrations/<class>/` (Schemas, below) | each object's `_schema`, which refuses code whose steps differ; `schema.lock`, which `cargo xtask check` holds the tree to |
-| The release a call between objects was made by | the caller's `FRAGMENT_DEPLOY_ID` (Calls between releases, below) | stamped on each call and checked first by the object; never stored. Its deploy time (`FRAGMENT_DEPLOYED_AT`) is stamped too, read by no release (the debt ledger) |
+| The release a call between objects was made by | the caller's `FRAGMENT_DEPLOY_ID` (Calls between releases, below) | stamped on each call and checked first by the object; never stored |
 | The release a platform page runs | the page as answered (its `fragment-release` meta), and each answer's `x-fragment-deploy` | the page reloads once they differ, at a safe moment, never in a loop (docs/api.md, The shell, "A new release") |
 | A chat's unsent words | the chat's page | its origin's `localStorage` (`fragment.chat.draft.v1`), for the principal it was typed as alone; emptied as sent, and when its person signs out |
-| Identities and keys, a person's own key (sealed), sign-ins and verified emails, agents' owners, sessions | the registry (decisions 45 to 50) | an npub never changes; an email names at most one person; no session or cache outlives a revocation (a key's site sessions, through `sessions.device_key`, its own); a fragment's site sessions and its yeses are its life's, forgotten when a create of its name begins a new one, and a member is minted only for the life that knew them (`site_lives`, `fragment_core::site_signin`); cookies hold tokens, the registry their hashes |
+| Identities and keys, a person's own key (sealed), sign-ins and verified emails, agents' owners, sessions | the registry (decisions 45 to 50) | an npub never changes; an email names at most one person; no session or cache outlives a revocation (a key's site sessions, through `sessions.device_key`, its own); a fragment's site sessions, their redemptions and its yeses each name the life they are its (its npub), and act for it alone (`fragment_core::site_signin`); cookies hold tokens, the registry their hashes |
 | Public addresses | the registry's `public_addresses`: one label, one fragment npub, never reassigned | the router resolves them there and the fragment checks the npub; a delete or wipe keeps the reservation |
 | A person's wipe | the registry's `wipes` (docs/api.md, "Operators: wiping a person") | a wiped person's ledger, list and computer each keep one row saying so |
 | Secrets | the object that owns each, sealed; the deployment's own in its Secrets Store (docs/secrets.md) | never in a repo, a log, a command line, or an app's env |
@@ -130,11 +131,13 @@ Every change is checked against this table.
 | Which connectors may be linked, and each one's relay targets | the deployment's `connectors` (`FRAGMENT_CONNECTORS`; absent, `connectors::Policy::default`) | none: every door and relay asks `Policy::authorize` at the time |
 | An agent's colour | its identity, through one function (`agent-color.js`) | none: never stored |
 | The model route's models, its routes (name, label, default) and each route's Fast and Deep | the deployment's `models` (`FRAGMENT_MODELS`) | ids only, in each computer's view and its owner's; `GET /v1/models` reads the config |
-| A computer's agents | the Computer DO's `agents` | the agent fragment's `computer` and the registry's `agent_fragments`; a delete unassigns it (cell/src/ended.rs) |
+| A computer's agents | the Computer DO's `agents` | the agent fragment's `host` and the registry's `agent_fragments`; a delete unassigns it (cell/src/ended.rs) |
+| Where an agent runs: one of its owner's computers, or the platform (`fragment_core::host`) | the agent fragment's `meta` `host` (decision 15), set by its owner's assign (an agent on the platform only by an operator, while the deployment's `platform_agents` is on) | a computer's `agents` above; a record for the agent goes to its fragment, which hands the turn to its host and signs only for it |
+| A platform-hosted agent's turns, and its memory index of what it has read | its runtime object, a `FiniteAgent` of its agent life (cell/src/finite_agent.rs) | derived: the agent's self stays in its fragment, its words in the chats; leaving the platform, its fragment's end or its person's wipe deletes all of it (`Forget`); its storage is counted with its agent fragment's (`host_bytes`) |
 | What a person's agents used of each provider, by month | their ledger's `uses` (`fragment_core::ledger::uses`), counted after each swap's answer, best effort | none; a computer's months from before the move (Computer step 7) are owed, taken once by id, then forgotten |
 | What a person's agents' calls on shared keys cost this last hour | their ledger's `spend_slots` (`fragment_core::ledger::uses::spend`), counted with each swap's uses | its `spending` notice, worked out on read, told at each step |
 | A computer's XFTP relays | the Computer DO: leases in memory, the day's bytes in `relay_day` | none |
-| A fragment's scheduled records | its supervisor's `record_schedules` (docs/api.md, "Scheduled records") | each fire appended once, keyed by schedule and minute; a computer keeps none |
+| A fragment's scheduled records | its supervisor's `record_schedules` (docs/api.md, "Scheduled records") | each fire appended once, keyed by schedule and minute; optional `when` guard (`Fragment` step 20) runs a read-only query as the schedule's asker before firing; a computer keeps none |
 | Money | each payer's ledger (docs/ledger.md) | meters batch rows to it, idempotently; each isolate's gate keeps an answer a minute at most |
 | A job's paid AI answer | the supervisor's `paid` receipts, by incarnation, run and step | its charge in the meter outbox (`step:<key>`), charged once; no provider call once a receipt exists, nor a video's while its attempt's call is in `making` |
 | Audit trail | the `events` channel | pin moves recorded as events |
@@ -179,9 +182,7 @@ later steps' columns.
 A deploy does not move the Worker and its objects at one instant, so
 every call into a platform object carries its caller's release
 (`FRAGMENT_DEPLOY_ID`, the deploy's commit), and the object admits only
-its own (`fragment_core::release`). Each call also carries when its
-release was deployed (`release::DEPLOYED`), which no release reads now
-(the debt ledger).
+its own (`fragment_core::release`).
 
 - **The caller** calls an object only through `routed::send` and
   `send_again`, the JavaScript through `InternalRoute.request` (xtask's
@@ -216,7 +217,8 @@ release was deployed (`release::DEPLOYED`), which no release reads now
   step 7, a move waiting for staff; Fragment step 9, an inbox's JSON
   `inbox_secret`, FIN-508; Computer step 5, an agent's grants taken by
   its fragment, #1309; Vault step 5, a value with a space inside,
-  FIN-1144).
+  FIN-1144; Fragment step 21, a wake subscription that names its agent;
+  Fragment step 22, an agent's `computer` renamed its `host`).
 
 A deploy is all at once (a gradual deployment would refuse between its
 two versions), and done when every object class answers it within 90 s
