@@ -155,7 +155,9 @@ const PLATFORM_DESCRIPTION: &str = "You are an agent on a Fragment computer: wha
 /// 2026-10-22: the computer's page's "Files your owner sends you" took it
 /// past 16 KiB, which it had all but reached. 21 KiB since 2026-11-18:
 /// what a sleep ends took it past 20 KiB, which it had reached exactly.
-pub const PLATFORM_MAX_BYTES: usize = 21 * 1024;
+/// 22 KiB since 2026-12-09: how a long job keeps its computer awake
+/// (FIN-1198) took it past 21 KiB, which it had all but reached.
+pub const PLATFORM_MAX_BYTES: usize = 22 * 1024;
 
 /// The platform skill: `cli_skill` (what `fragment skill` prints, a skill
 /// named `fragment`) with the computer's page before its body, and the
@@ -1104,6 +1106,10 @@ mod tests {
         let hours = fragment_bridge::limits::LEFT_RUNNING_HOLD_MS / 3_600_000;
         assert_eq!(hours * 3_600_000, fragment_bridge::limits::LEFT_RUNNING_HOLD_MS, "a bound in whole hours");
         let held = format!("keeps your computer awake up to {hours} hours after your turn; an idle server does not");
+        // and a longer job keeps it awake itself, for a while, from its turn (FIN-1198)
+        for said in ["`fragment awake \"<why, for your owner>\" --for 6h` keeps your computer awake to then, 8 hours at most an ask", "Your owner sees why, and can stop it", "you are reminded 30 minutes before it (if you asked for more)", "A restart ends the hold with the job", "`fragment awake --end`"] {
+            assert!(page.contains(said), "computer.md says {said}");
+        }
         for said in ["A sleep or a restart ends every process you started (a server, a background command, a loop), and nothing starts it again: never rely on crontab or `hermes cron`", "a schedule on yourself, kept through every restart and sleep", "What should run without you (frequent checks, or for others) is an app", &held] {
             assert!(page.contains(said), "computer.md says {said}");
         }
