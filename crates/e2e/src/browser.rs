@@ -1035,6 +1035,12 @@ impl Browser {
         r["authenticatorId"].as_str().map(str::to_string).context("WebAuthn.addVirtualAuthenticator named no authenticator")
     }
 
+    /// The device gone, its passkeys with it (a lost phone).
+    pub fn lose_authenticator(&mut self, page: &Page, id: &str) -> Result<()> {
+        self.send("WebAuthn.removeVirtualAuthenticator", json!({ "authenticatorId": id }), Some(&page.session))?;
+        Ok(())
+    }
+
     /// How many passkeys the device holds.
     pub fn passkeys_on(&mut self, page: &Page, id: &str) -> Result<usize> {
         let r = self.send("WebAuthn.getCredentials", json!({ "authenticatorId": id }), Some(&page.session))?;
