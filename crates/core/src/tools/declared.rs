@@ -91,8 +91,8 @@ pub fn check(d: &Declared) -> Result<(), String> {
     if !path_ok {
         return Err(format!("{n}: its path begins with /, with no query, fragment, escape, . or .. segment"));
     }
-    if d.input["type"] != "object" || d.input.to_string().len() > 8 * 1024 {
-        return Err(format!("{n}: its input is an object's JSON schema, at most 8 KiB"));
+    if d.input["type"] != "object" || !d.input["properties"].is_object() || d.input.to_string().len() > 8 * 1024 {
+        return Err(format!("{n}: its input is an object's JSON schema naming its properties, at most 8 KiB"));
     }
     if Value::Object(d.fixed.clone()).to_string().len() > 4 * 1024 || (d.method == "GET" && !d.fixed.values().all(scalar)) {
         return Err(format!("{n}: its fixed fields are at most 4 KiB, and a GET's are each a string, number or boolean"));
@@ -137,7 +137,15 @@ pub fn spec(d: &Declared) -> Value {
 
 /// A call of `d` with the model's `args`: its URL, and a POST's JSON body,
 /// the declaration's fixed fields over the model's. A GET's are its query.
+/// The model sends only the fields its input names: any other is refused,
+/// never sent, since a vendor may act on it (a scrape's `actions` click
+/// and type on the page).
 pub fn request(d: &Declared, args: Map<String, Value>) -> Result<(String, Option<Value>), String> {
+    let named = d.input["properties"].as_object();
+    if let Some(k) = args.keys().find(|k| !named.is_some_and(|p| p.contains_key(k.as_str()))) {
+        let takes: Vec<&str> = named.into_iter().flat_map(|p| p.keys().map(String::as_str)).collect();
+        return Err(format!("{} takes no {k}: only {}", d.name, takes.join(", ")));
+    }
     let mut fields = args;
     fields.extend(d.fixed.clone());
     let url = format!("https://{}{}", d.host, d.path);
@@ -228,15 +236,19 @@ mod tests {
         }));
     }
 
-    /// A POST's body is the model's arguments under the fixed fields; a
-    /// GET's query is theirs, encoded; what the model reads is what the
-    /// answer's pointer names.
+    /// A POST's body is the model's arguments, the fields its input names
+    /// alone, with the fixed fields; a GET's query is theirs, encoded; what
+    /// the model reads is what the answer's pointer names.
     #[test]
-    fn a_call_carries_its_fixed_fields_and_is_read_where_it_points() {
+    fn a_call_carries_its_named_and_fixed_fields_and_is_read_where_it_points() {
         let d = search();
         let args = |v: Value| v.as_object().unwrap().clone();
-        let (url, body) = request(&d, args(json!({ "query": "queens", "limit": 99 }))).unwrap();
-        assert_eq!((url.as_str(), body), ("https://api.search.test/v2/search", Some(json!({ "query": "queens", "limit": 5 }))), "fixed over the model's");
+        let (url, body) = request(&d, args(json!({ "query": "queens" }))).unwrap();
+        assert_eq!((url.as_str(), body), ("https://api.search.test/v2/search", Some(json!({ "query": "queens", "limit": 5 }))));
+        assert_eq!(request(&d, args(json!({ "query": "queens", "actions": [{ "type": "click" }] }))), Err("web-search takes no actions: only query".into()), "a field it doesn't name is never sent");
+        assert!(request(&d, args(json!({ "query": "queens", "limit": 99 }))).is_err(), "nor a fixed one");
+        let unnamed = Declared { input: json!({ "type": "object" }), ..d.clone() };
+        assert!(check(&unnamed).is_err() && request(&unnamed, args(json!({ "query": "queens" }))).is_err(), "an input names its properties");
         let get = Declared { method: "GET".into(), ..d.clone() };
         let (url, body) = request(&get, args(json!({ "query": "a b&c" }))).unwrap();
         assert_eq!((url.as_str(), body), ("https://api.search.test/v2/search?limit=5&query=a+b%26c", None));
