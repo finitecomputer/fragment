@@ -68,9 +68,20 @@ pub struct StateKey([u8; 32]);
 
 impl StateKey {
     pub fn of(secret: &[u8]) -> StateKey {
+        StateKey::derived(secret, b"v1")
+    }
+
+    /// The key a passkey ceremony's flow is sealed with (passkeys.rs): of
+    /// the same secret, but another key, so neither opens what the other
+    /// sealed.
+    pub fn of_flows(secret: &[u8]) -> StateKey {
+        StateKey::derived(secret, b"passkey flows v1")
+    }
+
+    fn derived(secret: &[u8], info: &[u8]) -> StateKey {
         assert!(secret.len() >= SECRET_MIN_BYTES, "the door's secret is checked at start");
         let mut key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(b"fragment identity door state"), secret).expand(b"v1", &mut key).expect("32 bytes is a valid HKDF-SHA256 length");
+        Hkdf::<Sha256>::new(Some(b"fragment identity door state"), secret).expand(info, &mut key).expect("32 bytes is a valid HKDF-SHA256 length");
         StateKey(key)
     }
 
@@ -154,6 +165,7 @@ mod tests {
         assert_eq!(key.open(&format!("{body}.{}", "A".repeat(43)), 1_000), Err(StateError::Forged));
         assert_eq!(key.open("nothing", 1_000), Err(StateError::Malformed));
         assert_eq!(key.open(&"a".repeat(STATE_BYTES_MAX + 1), 1_000), Err(StateError::Malformed));
+        assert_eq!(StateKey::of_flows(SECRET).open(&sealed, 1_000), Err(StateError::Forged), "a flow's key opens no sign-in's state");
     }
 
     /// Goal: the platform's state at its bound (1 KiB, printable) seals;

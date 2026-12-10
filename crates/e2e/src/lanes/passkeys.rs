@@ -1,0 +1,192 @@
+//! Passkeys at the identity door (crates/identity-door/src/passkeys.rs),
+//! the `passkeys` section, after `door`: a private home's door (TEE
+//! milestone 1) signs its people in by their passkeys alone. Its accounts
+//! are its own, each made from an invite that only the deployment's
+//! inviter asks for (NIP-98). The node is started again as a box bound to
+//! that door, as in `door`, and plain after.
+//!
+//! Goal: only the inviter's signed ask makes an invite, once; the invite
+//! makes the person's passkey on their device and sends them on to the
+//! platform; the person signs in to the platform with that passkey alone;
+//! a door restarted keeps its accounts.
+//! Method: Chrome, its WebAuthn virtual authenticator as the person's
+//! device (a platform authenticator that verifies its user), driving the
+//! door's own pages at `http://localhost:<port>` (a passkey's relying
+//! party is a name, never an address); the inviter's asks over HTTP.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use fragment_identity_door::passkeys::PasskeysConfig;
+use fragment_identity_door::{Client, Config, Door};
+use fragment_nip98::Keys;
+use serde_json::{json, Value};
+
+use crate::api::{url_enc, Api, Reply};
+use crate::browser::{Lease, Page};
+use crate::{Need, Suite, DOOR_CLIENT, DOOR_KEY};
+
+/// The door's own secret (its state's seal, its verifiers and nonces).
+const DOOR_SECRET: &[u8] = b"the e2e passkey door's own secret, thirty-two bytes or more";
+const WAIT: Duration = Duration::from_secs(20);
+
+fn now_s() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn door_on(port: u16, state: &Path, inviter: &Keys, callback: &str) -> Result<Door> {
+    let url = format!("http://localhost:{port}");
+    let passkeys = PasskeysConfig {
+        rp_id: "localhost".into(),
+        origin: reqwest::Url::parse(&url)?,
+        rp_name: "Fragment".into(),
+        state_dir: state.to_path_buf(),
+        inviter: Some(inviter.pubkey_hex().to_string()),
+    };
+    let client = Client::with_secret(DOOR_CLIENT, DOOR_KEY, &[callback])?;
+    Ok(Door::start(Config::with_passkeys(([127, 0, 0, 1], port).into(), &url, DOOR_SECRET.to_vec(), passkeys, vec![client])?)?)
+}
+
+/// The inviter's ask (or another's) for `email`'s invite: its answer, and
+/// the request's header and body, to send again.
+fn ask(port: u16, by: &Keys, email: &str, nonce: &str) -> Result<(Reply, String, Vec<u8>)> {
+    // signed for the door's public URL; sent to its address
+    let signed_for = format!("http://localhost:{port}/passkeys/invites");
+    let body = serde_json::to_vec(&json!({ "email": email, "nonce": nonce }))?;
+    let header = by.header("POST", &signed_for, &body, now_s());
+    let r = send_ask(port, Some(&header), &body)?;
+    Ok((r, header, body))
+}
+
+/// An ask sent to the door itself: the suite's `Api` sends every call to
+/// the node, whatever its URL names.
+fn send_ask(port: u16, header: Option<&str>, body: &[u8]) -> Result<Reply> {
+    let mut req = reqwest::blocking::Client::builder().timeout(WAIT).build()?.post(format!("http://127.0.0.1:{port}/passkeys/invites")).header("content-type", "application/json").body(body.to_vec());
+    if let Some(h) = header {
+        req = req.header("authorization", h);
+    }
+    let resp = req.send()?;
+    let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+    let bytes = resp.bytes()?.to_vec();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(Reply { status, body: serde_json::from_str(&text).unwrap_or(Value::Null), text, bytes, headers })
+}
+
+/// Waits for the door's page to answer (its script marks it ready).
+fn ready(b: &mut Lease, page: &Page) -> bool {
+    b.until(page, "document.querySelector('main')?.dataset.ready === '1'", WAIT)
+}
+
+/// What the door's page said last, and whether it said it as a refusal.
+fn said(b: &mut Lease, page: &Page) -> (String, bool) {
+    let v = b.eval(page, "(() => { const p = document.getElementById('said'); return [p?.textContent || '', p?.className === 'bad']; })()").unwrap_or(Value::Null);
+    (v[0].as_str().unwrap_or("").to_string(), v[1].as_bool().unwrap_or(false))
+}
+
+/// The person signs in to the platform in the browser, through the door,
+/// with the passkey on whichever device the browser has: the session the
+/// platform then set, if any.
+fn sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str) -> Result<Option<String>> {
+    // signed out of the platform first, so this session is this sign-in's
+    b.clear_cookies()?;
+    b.navigate(page,&format!("{}/auth/login?return=/x&login_hint={}", api.base, url_enc(email)))?;
+    let at_door = b.until(page, &format!("location.origin === '{door}' && document.querySelector('main')?.dataset.ready === '1'"), WAIT);
+    anyhow::ensure!(at_door, "the platform's sign-in reached the door's page: {:?}", b.eval(page, "location.href"));
+    b.eval(page, "document.querySelector('#signin button').click()")?;
+    b.until(page, &format!("location.origin === '{}'", api.base), WAIT);
+    let session = b.cookies()?.into_iter().find(|c| c["name"] == "fragment_session" && c["domain"] == "127.0.0.1").and_then(|c| c["value"].as_str().map(str::to_string)).filter(|v| !v.is_empty());
+    Ok(session)
+}
+
+pub(super) fn passkeys(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section("passkeys", &[Need::Node, Need::Chrome]) {
+        return Ok(());
+    }
+    let inviter = Keys::generate();
+    let state = s.dir("passkeys-door");
+    // the door keeps its state to itself, whatever the umask made
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let port = crate::devstack::free_port()?;
+    let callback = format!("{}/auth/callback", api.base);
+    let door = door_on(port, &state, &inviter, &callback)?;
+    s.stop()?;
+    let node = s.start_through_door(&format!("http://localhost:{port}"))?;
+    let checked = cases(s, &node, port, &state, &inviter, door);
+    // the node as the sections after expect it, whatever the cases did
+    s.stop()?;
+    s.start(false)?;
+    checked
+}
+
+fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door: Door) -> Result<()> {
+    let door_url = format!("http://localhost:{port}");
+    let callback = format!("{}/auth/callback", api.base);
+    let ada = "ada@home.e2e.test";
+
+    // only the inviter's signed ask makes an invite, and only once
+    let (asked, header, body) = ask(port, inviter, ada, "first")?;
+    let invite = asked.body["invite"].as_str().unwrap_or("").to_string();
+    let again = send_ask(port, Some(&header), &body)?;
+    let (stranger, _, _) = ask(port, &Keys::generate(), "bo@home.e2e.test", "first")?;
+    let unsigned = send_ask(port, None, &serde_json::to_vec(&json!({ "email": "cy@home.e2e.test" }))?)?;
+    s.ok(
+        "the inviter's signed ask makes a new email's invite at the door; the same ask again, another key's, and an unsigned one make none (401)",
+        asked.status == 200 && invite.starts_with(&format!("{door_url}/invite/")) && again.status == 401 && stranger.status == 401 && unsigned.status == 401,
+        format!("{asked} / {again} / {stranger} / {unsigned}"),
+    );
+
+    let Some(mut b) = s.browser()? else {
+        s.ok("Chrome is installed for the door's passkeys (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let page = b.open("about:blank")?;
+    let phone = b.authenticator(&page)?;
+
+    // the invite makes the passkey, and sends the person on to the platform
+    b.navigate(&page, &invite)?;
+    anyhow::ensure!(ready(&mut b, &page), "the invite's page is ready");
+    b.eval(&page, "document.querySelector('#enroll button').click()")?;
+    let shown = b.until(&page, "!document.getElementById('made').hidden", WAIT);
+    let next = b.eval(&page, "document.querySelector('#made a').href")?;
+    let on_phone = b.passkeys_on(&page, &phone)?;
+    s.ok(
+        "the invite's page makes the person's passkey on their device (Chrome's virtual authenticator) and sends them on to the platform",
+        shown && on_phone == 1 && next.as_str() == Some(&format!("{}/", api.base)),
+        json!({ "said": said(&mut b, &page).0, "continue": next, "passkeys on the device": on_phone }),
+    );
+    b.navigate(&page, &invite)?;
+    let used = b.eval(&page, "document.title")?;
+    s.ok("the invite is used: its page is gone", used == "No such invite", &used);
+
+    // the passkey alone signs the person in to the platform
+    let session = sign_in(&mut b, &page, api, &door_url, ada)?;
+    let me = match &session {
+        Some(s) => super::signin::who(api, s)?,
+        None => Value::Null,
+    };
+    let id = me["id"].as_str().unwrap_or("").to_string();
+    s.ok(
+        "the person signs in to the platform through the door with their passkey alone: a session for their email",
+        me["kind"] == "person" && me["email"] == ada && !id.is_empty(),
+        &me,
+    );
+    let (has, _, _) = ask(port, inviter, ada, "second")?;
+    s.ok(
+        "the inviter's ask for an email that has an account makes no invite: it points to the sign-in",
+        has.status == 200 && has.body["invite"].is_null() && has.body["signIn"].as_str().is_some_and(|u| u.starts_with(&door_url)),
+        &has,
+    );
+
+    // a door restarted keeps its accounts and their passkeys
+    drop(door);
+    let door = door_on(port, state, inviter, &callback)?;
+    let after = sign_in(&mut b, &page, api, &door_url, ada)?;
+    let me = match &after {
+        Some(s) => super::signin::who(api, s)?,
+        None => Value::Null,
+    };
+    s.ok("a door restarted keeps its accounts: the person signs in again with their passkey", me["id"] == id.as_str(), &me);
+    drop(door);
+    Ok(())
+}
