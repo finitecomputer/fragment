@@ -1,0 +1,18 @@
+# cargo-deny's policy for bench/memory's Cargo.lock: the memory eval
+# harness, run by hand, never shipped. As the root's deny.toml, which says
+# how this list is kept; docs/security/dependency-scanning.md.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+unsound = "all"
+unmaintained = "workspace"
+yanked = "warn"
+unused-ignored-advisory = "deny"
+ignore = [
+    # crypto-bigint 0.5.5 (through k256/p256 0.13 in fragment-nip98 / fragment-core),
+    # also tracked in the root workspace; here only in the local eval harness.
+    { id = "RUSTSEC-2026-0387", reason = "eval harness only; needs k256/p256 0.14 migration: FIN-636" },
+]

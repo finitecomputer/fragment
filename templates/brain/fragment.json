@@ -161,7 +161,7 @@
     "ack_captures": {
       "kind": "mutation",
       "role": "editor",
-      "description": "Mark ingested captures as synthesized (or reset synthesized=false) after the Gardener updates wiki/, index.md, and log.md.",
+      "description": "Mark ingested captures as synthesized (or reset synthesized=false) after the Gardener updates wiki/, index.md, and log.md; optional summary records the Gardener's latest run.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -171,7 +171,54 @@
           "upToId": { "type": "integer", "minimum": 1 },
           "wiki": { "type": "string", "minLength": 1, "maxLength": 64 },
           "source": { "type": "string", "minLength": 1, "maxLength": 64 },
-          "synthesized": { "type": "boolean" }
+          "synthesized": { "type": "boolean" },
+          "summary": { "type": ["string", "null"], "maxLength": 500 }
+        }
+      }
+    },
+    "gardener_status": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Read this brain's designated Gardener config, cadence, digest chat, last gardened timestamp/summary, live pending capture count, and schedule specification.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "brain": { "type": ["string", "null"], "maxLength": 128 }
+        }
+      }
+    },
+    "gardener_configure": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Configure or reassign this brain's designated Gardener (cadence: off|hourly|daily|weekly, agent fragment, optional digestChat). Pass auto=true to enable the default daily Gardener once on first chute without overwriting explicit settings.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "cadence": { "type": "string", "enum": ["off", "hourly", "daily", "weekly"] },
+          "agent": { "type": ["string", "null"], "maxLength": 128 },
+          "agentIdentity": { "type": ["string", "null"], "maxLength": 128 },
+          "agentOwner": { "type": ["string", "null"], "maxLength": 128 },
+          "digestChat": { "type": ["string", "null"], "maxLength": 128 },
+          "scheduleId": { "type": ["integer", "null"], "minimum": 1 },
+          "expectedRevision": { "type": "integer", "minimum": 0 },
+          "resetAuto": { "type": "boolean" },
+          "brain": { "type": ["string", "null"], "maxLength": 128 },
+          "auto": { "type": "boolean" }
+        }
+      }
+    },
+    "gardener_check": {
+      "kind": "query",
+      "role": "editor",
+      "description": "Pre-fire guard query for the Gardener schedule: requires editor role and returns due=true only when gardening is enabled, the requesting agent is the designated Gardener, and pending > 0.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "agent": { "type": ["string", "null"], "maxLength": 128 },
+          "revision": { "type": ["integer", "null"], "minimum": 0 }
         }
       }
     }

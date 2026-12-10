@@ -321,6 +321,12 @@ pub mod limits {
     /// a channel record's `RECORD_BODY_MAX_BYTES`, and every fire stores
     /// it again.
     pub const RECORD_SCHEDULE_BODY_MAX_BYTES: usize = 4 * 1024;
+    /// A scheduled record's optional pre-fire `when` guard (`ScheduleWhen`):
+    /// dotted field path length, maximum path segments, and canonical JSON
+    /// input size.
+    pub const SCHEDULE_WHEN_FIELD_MAX_BYTES: usize = 128;
+    pub const SCHEDULE_WHEN_FIELD_SEGMENTS_MAX: usize = 8;
+    pub const SCHEDULE_WHEN_INPUT_MAX_BYTES: usize = 1024;
     /// Sign-ins begun and not yet finished that the platform keeps when the
     /// fleet does not say (`FRAGMENT_SIGNINS_PENDING_MAX`): each is good for
     /// ten minutes, so the oldest is let go only past about 166 starts a
@@ -1955,6 +1961,11 @@ pub struct IdentityView {
     /// Whether this answer made it (a registration's replay answers false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
+    /// `true` on a person's own `GET /api/identities/me` when they may put
+    /// an agent on the platform (docs/cloudflare-v1.md, decision 15): one of
+    /// the deployment's operators, while it runs agents there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_agents: Option<bool>,
 }
 
 /// `PUT /api/f/<name>/members/<npub>` (owner)
@@ -2409,6 +2420,11 @@ pub struct ChannelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub asker: Option<String>,
+    /// The schedule id that fired this record (`record_schedules.id`; FIN-1081),
+    /// stamped only on platform-appended schedule fires. Absent on all other records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub schedule: Option<i64>,
     /// Proof that its asker asked the agent reading it (docs/api.md, "Who
     /// asked: mandates"): on a channel read by an agent member as itself,
     /// a record a person wrote to it (or a door relayed for them, or a
@@ -2741,27 +2757,87 @@ pub struct SetPaused {
     pub paused: bool,
 }
 
+/// Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`,
+/// `Schedule.when`): before a tick appends its record, the platform runs
+/// read-only query `op` on `fragment` (or this fragment when omitted) as the
+/// schedule's asker, and fires only when `field` in the query's JSON answer is
+/// truthy (`true`, a finite number > 0, or a non-empty string, array, or object).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScheduleWhen {
+    /// Target fragment (`<label>--<suffix>`). Omit to query this fragment itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub fragment: Option<String>,
+    /// Declared `query` operation on the target fragment.
+    pub op: String,
+    /// Optional JSON object passed as input to the query (defaults to `{}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub input: Option<Value>,
+    /// Dotted JSON field path in the query result (e.g. `"pending"` or `"counts.due"`).
+    pub field: String,
+}
+
 /// `POST /api/f/<name>/schedules` (editor): a scheduled record (docs/api.md,
 /// "Scheduled records"): at each minute `cron` names (UTC), the fragment
-/// appends `record` to its channel `channel`, as itself.
+/// appends `record` to its channel `channel`, as itself (when `when`, if set,
+/// matches).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AddSchedule {
     pub cron: String,
     pub channel: String,
     pub record: Value,
+    /// Optional pre-fire query guard evaluated as the schedule's asker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub when: Option<ScheduleWhen>,
 }
 
-/// `PUT /api/f/<name>/schedules/<id>` (editor): a schedule paused (it fires
-/// no more until resumed) or resumed (from its next minute after now).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` (editor): update a schedule's pause
+/// state, cron, channel, and/or record in place (at least one field must be named).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetSchedule {
-    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub record: Option<Value>,
+    /// Optional optimistic-concurrency guard: when set, the server rejects the
+    /// update with `409 Conflict` if the stored record no longer matches.
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub if_record: Option<Value>,
+}
+
+/// `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled
+/// record immediately outside its regular cron tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FireSchedule {
+    /// When true, bypass the `when.field` truthiness check while still
+    /// enforcing live target access and role checks.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// A scheduled record, as a fragment's viewers read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
     pub id: i64,
@@ -2771,30 +2847,69 @@ pub struct Schedule {
     pub channel: String,
     /// The record's body each fire appends.
     pub record: Value,
+    /// Optional pre-fire query guard, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub when: Option<ScheduleWhen>,
     /// Who added it (an editor).
     pub created_by: String,
     pub created_at: i64,
     pub paused: bool,
     /// When it fires next (ms since the epoch); none while paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub next_at: Option<i64>,
     /// When it last fired; none before its first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub last_at: Option<i64>,
 }
 
 /// `GET /api/f/<name>/schedules` (viewer): oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ScheduleList {
     pub schedules: Vec<Schedule>,
 }
 
 /// An add's answer: the schedule, and whether the same one was there
-/// already (the same cron, channel and record: added again, it is that one).
+/// already (the same cron, channel, record, and `when` guard: added again,
+/// it is that one).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ScheduleAdded {
     pub schedule: Schedule,
     pub replayed: bool,
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduleUpdated {
+    pub schedule: Schedule,
+}
+
+/// `DELETE /api/f/<name>/schedules/<id>` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduleRemoved {
+    pub ok: bool,
+    pub removed: i64,
+}
+
+/// `POST /api/f/<name>/schedules/<id>/fire` answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduleFired {
+    pub fired: bool,
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub record: Option<ChannelRecord>,
+    pub schedule: Schedule,
 }
 
 /// `POST /api/f/<name>/replay` (editor): runs a held or blocked run again
@@ -3106,6 +3221,7 @@ mod tests {
             kind: "said".into(),
             body: RawValue::from_string(stored.into()).unwrap(),
             asker: None,
+            schedule: None,
             mandate: None,
         };
         let text = serde_json::to_string(&record).unwrap();
@@ -3483,5 +3599,15 @@ mod tests {
         assert_eq!(ErrorCode::ConflictingBody.status(), 409);
         assert_eq!(serde_json::to_value(ErrorCode::Deploying).unwrap(), "deploying");
         assert_eq!(ErrorCode::Deploying.status(), 503, "a deploy going out is tried again, as a 503 is");
+    }
+
+    #[test]
+    fn set_schedule_distinguishes_omitted_record_from_json_null() {
+        let omitted: SetSchedule = serde_json::from_str(r#"{"cron":"0 * * * *"}"#).unwrap();
+        assert_eq!(omitted.record, None);
+        assert_eq!(omitted.if_record, None);
+        let null_rec: SetSchedule = serde_json::from_str(r#"{"record":null,"if_record":null}"#).unwrap();
+        assert_eq!(null_rec.record, Some(Value::Null));
+        assert_eq!(null_rec.if_record, Some(Value::Null));
     }
 }

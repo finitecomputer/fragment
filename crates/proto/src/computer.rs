@@ -90,38 +90,70 @@ pub struct ComputerAgent {
     pub key: Option<String>,
 }
 
-/// The model route's models' ids by the route's names
-/// (`fragment_core::models::Models::ids_by_name`): what a call may name
-/// each slot by besides its name.
+/// The deployment's model routes as a computer's guest and its owner's
+/// Settings read them (`fragment_core::models::Models::ids_by_name`):
+/// every route, in its config's order, and which is the default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelIds {
     /// Model ids declared image-capable by the deployment. Absent on old cells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
+    /// The two routes an image older than `choices` reads
+    /// (`fragment_core::models::VIEW_ROUTES`): `cheap`, `medium`, the
+    /// default route's `fallback` and `vision`, and `routes`. Debt
+    /// (docs/technical-debt-ledger.md, "The computer's view carries two
+    /// fixed routes beside the list"); nothing new reads them, and they go
+    /// once every pinned image reads `choices`, by 2027-01-31.
     pub cheap: String,
     pub medium: String,
     pub fallback: String,
     pub vision: String,
-    /// Each tier's route, as Settings offers it (2026-10-24; add-only: a
-    /// reader that does not know it offers the tiers by their names, and
-    /// an agent's runtime names `fallback` and `vision` as before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routes: Option<TierRoutes>,
+    /// Every route the deployment lists, in its config's order (FIN-1185,
+    /// 2026-12-08; add-only: a reader older than it reads the two above).
+    /// Settings offers each labelled one, and an agent runs on the one its
+    /// `agent.json`'s `tier` names, else on `default`. Empty from a cell
+    /// before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<RouteChoice>,
+    /// The default route's name: what an agent naming none, or one not
+    /// listed, runs on. None from a cell before `choices`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
 }
 
-/// The two tiers' routes (`ModelIds::routes`).
+/// A route as the view lists it (`ModelIds::choices`): its name (what
+/// `agent.json`'s `tier` stores and a call's `x-fragment-tier` says), what
+/// Settings calls it (none: its name), whether it is private (every model
+/// its agents reach is), its model's id (its Fast), its fallback's and
+/// vision model's ids, the effort its turns think at, and its Deep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteChoice {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub private: bool,
+    pub id: String,
+    pub fallback: String,
+    pub vision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep: Option<RouteMode>,
+}
+
+/// The two tiers' routes (`ModelIds::routes`), each a `RouteChoice` as an
+/// image older than the list reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierRoutes {
     pub cheap: TierRoute,
     pub medium: TierRoute,
 }
 
-/// A tier's route: what Settings names it (the deployment's `label` for
-/// it; none, it is offered by its tier's name alone, as before), whether
-/// it is private (every model its agents reach is), the ids of its
-/// fallback and its vision model, and its modes (Paul, 2026-10-27; both
-/// add-only): the effort its turns think at, its Fast's, when the
-/// deployment names one, and its Deep, which its agents' delegates run on.
+/// A tier's route as an image older than the list reads it: a
+/// `RouteChoice` without its name and id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,9 +168,9 @@ pub struct TierRoute {
     pub deep: Option<RouteMode>,
 }
 
-/// A route's mode beside its tier's own (`TierRoute::deep`): its model's
-/// id, the effort it thinks at when the deployment names one, and its
-/// fallback's id, when it has one.
+/// A route's Deep (`RouteChoice::deep`), which its agents' delegates run
+/// on (Paul, 2026-10-27): its model's id, the effort it thinks at when the
+/// deployment names one, and its fallback's id, when it has one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteMode {
     pub id: String,
@@ -548,6 +580,12 @@ pub struct ComputerView {
     /// before the move, restored, holds no mark of it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub simplex_moved: Vec<String>,
+    /// The guest's view only: a part of it went unread (its owner's Vault,
+    /// or their connections' states, did not answer), so its agents'
+    /// credentials may be short of what they hold. Nothing tells its guest
+    /// when they answer again, so it reads its view again shortly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 /// What takes a computer's disk (docs/computers.md, "Room to
@@ -858,6 +896,48 @@ pub enum ComputerNotice {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<i64>,
     },
+    /// One of its agents keeps it awake for a job (FIN-1198;
+    /// docs/computers.md, "Awake holds"), saying why (`reason`, its own
+    /// words), since `since` until `until` at most. Its owner may stop it
+    /// (`POST …/awake/stop {agent}`).
+    Awake { agent: String, reason: String, since: i64, until: i64 },
+}
+
+/// `POST /api/computer/awake`, its guest's, as one of its agents
+/// (`x-fragment-agent`): keep this computer awake for `forMs` from now, for
+/// the job `reason` names, which its owner reads (FIN-1198).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwakeAsk {
+    pub reason: String,
+    #[serde(rename = "forMs")]
+    pub for_ms: i64,
+}
+
+/// What an awake ask, or its end (`DELETE /api/computer/awake`), leaves:
+/// the agent's hold, its first ask and its end (none once ended), and
+/// whether its computer is always on (it stays awake anyway, keeping none).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwakeHeld {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_on: bool,
+}
+
+/// `POST /api/computers/{id}/awake/stop`: its owner stops the awake hold
+/// of its agent `agent` asked at `since` (an `awake` notice's Stop). A Stop
+/// on an older hold's notice ends none asked since; one naming no `since`
+/// ends whichever it holds (its agent's own end, `fragment awake --end`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwakeStop {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
 }
 
 /// `PUT /api/computers/{id}/diagnose`: its owner lets Finite diagnose it

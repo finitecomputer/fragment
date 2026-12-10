@@ -64,19 +64,25 @@ nothing starts it again: never rely on crontab or `hermes cron`. One
 still working (a build, a download) keeps your computer awake up to 2
 hours after your turn; an idle server does not.
 
+A longer job (a crawl overnight) asks from the turn that starts it:
+`fragment awake "<why, for your owner>" --for 6h` keeps your computer
+awake to then, 8 hours at most an ask. Your owner sees why, and can stop
+it. Asking again moves the end later; you are reminded 30 minutes before
+it (if you asked for more). Run `fragment awake --end` once done. A
+restart ends the hold with the job.
+
 ```
 fragment schedule add --routine "Tell me if the shelf is in stock" --cron "0 * * * *"
 fragment schedule list
-fragment schedule pause|resume|rm <id>
+fragment schedule edit|pause|resume|rm <id>
 ```
 
-`--cron` is five fields in UTC (weekdays by name: `mon-fri`), at most
-every 15 minutes. It comes to you from your owner in their home, where
-you reach them (your system prompt says which chat; their SimpleX when
-they chose it): leave `--chat` out for a reminder or anything to tell
-them. `--chat <chat>` keeps it in that chat (this one is your session's
-source). What should run without you (frequent checks, or for others) is
-an app with a cron trigger and a job.
+`--cron` is five UTC fields (`mon-fri`), at most every 15 minutes. Leave
+`--chat` out for your owner's home chat; use `--chat <chat>` or
+`--new-chat "<Title>"` to keep frequent checks out of home. Update
+routines on feedback with `schedule edit <id>` (each fire names `#<id>`),
+or keep richer playbooks on a Brain page. What should run without you
+(frequent checks, or for others) is an app with a cron trigger and a job.
 
 A routine may end with exactly `[SILENT]` when there is nothing to tell:
 nothing is posted. Say so in its text ("…; if nothing changed, answer

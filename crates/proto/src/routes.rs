@@ -20,8 +20,9 @@ use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, R
 use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
-    Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, Pinned, PostRecord, Posted, PostsHeld,
-    PostsHeldAsk, PutCallGrant, PutDraft, SearchAnswer, Seen, SetArchived, SetDock, SetMicrophone, Microphone, SetPinned,
+    AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
+    Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
+    SetDock, SetMicrophone, SetPinned,
 };
 use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
 
@@ -164,11 +165,12 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 8] = [
+pub const TAGS: [(&str, &str); 9] = [
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
     ("members", "Who is in a fragment."),
+    ("schedules", "A fragment's scheduled records, with optional pre-fire guards and manual triggers."),
     ("channels", "A fragment's channels: its records, read, posted and drafted."),
     ("live", "A fragment's live socket: records as they are appended, presence, drafts and queries."),
     ("migrations", "The move of finite.computer's agents (docs/migrations.md): the mover's roster, mailbox and reports, a person's answers to the offer to bring an old agent over, and a new agent's stage. Removable, with the move."),
@@ -239,13 +241,6 @@ pub const ROUTES: &[Route] = &[
                 required: false,
                 schema: shape::<String>,
                 doc: "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
-            },
-            Param {
-                name: "inbox",
-                at: ParamAt::Query,
-                required: false,
-                schema: shape::<String>,
-                doc: "`1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.",
             },
         ],
         request: None,
@@ -393,6 +388,56 @@ pub const ROUTES: &[Route] = &[
         request: None,
         answer: Answer::Json(ty::<CallGrantRemoved>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "schedules.list",
+        method: Method::Get,
+        path: "/api/f/{name}/schedules",
+        summary: "A fragment's scheduled records whose channels the caller may read, oldest first.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<ScheduleList>()),
+        errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
+        operation: "schedules.add",
+        method: Method::Post,
+        path: "/api/f/{name}/schedules",
+        summary: "Add a scheduled record (with an optional generic pre-fire `when` query guard) on a postable channel.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: Some(Body::Json(ty::<AddSchedule>())),
+        answer: Answer::Json(ty::<ScheduleAdded>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, TooLarge, BudgetUsedUp],
+    },
+    Route {
+        operation: "schedules.remove",
+        method: Method::Delete,
+        path: "/api/f/{name}/schedules/{id}",
+        summary: "Remove a scheduled record.",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param { name: "id", at: ParamAt::Path, required: true, schema: shape::<i64>, doc: "The schedule's numeric id." },
+        ],
+        request: None,
+        answer: Answer::Json(ty::<ScheduleRemoved>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "schedules.fire",
+        method: Method::Post,
+        path: "/api/f/{name}/schedules/{id}/fire",
+        summary: "Trigger a scheduled record immediately, evaluating any `when` guard (or bypassing its field check when `force` is true while still enforcing target access).",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param { name: "id", at: ParamAt::Path, required: true, schema: shape::<i64>, doc: "The schedule's numeric id." },
+        ],
+        request: Some(Body::Json(ty::<FireSchedule>())),
+        answer: Answer::Json(ty::<ScheduleFired>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, BudgetUsedUp],
     },
     Route {
         operation: "members.list",

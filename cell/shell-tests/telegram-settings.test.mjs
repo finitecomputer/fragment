@@ -419,3 +419,26 @@ test("where its computer keeps an agent's SimpleX, its row is its computer's; Te
   w.draw("telegram");
   assert.ok(!w.rows().includes(kept));
 });
+
+test("while its doors are unread, SimpleX's row is Try again, never its computer's: its connector may be what looks like its computer's chat (FIN-947)", async () => {
+  const kept = { tag: "div", className: "settings-line its-computer", textContent: "", children: [], dataset: {}, hidden: false };
+  for (const w of [world({ refuse: new Set(["keyed-chat--j9k2"]), computerRow: () => kept }), world({ listed: false, computerRow: () => kept })]) {
+    await w.telegram.readConnectors();
+    w.draw("simplex");
+    assert.ok(!w.rows().includes(kept));
+    assert.deepEqual(w.shown(), [["Try again"], ["Try again"]]);
+  }
+});
+
+test("nor while a chat with reach the list holds now is unread (another tab's connector, its read under way): its Set up, never its computer's, until it is read (FIN-947)", async () => {
+  const kept = { tag: "div", className: "settings-line its-computer", textContent: "", children: [], dataset: {}, hidden: false };
+  const w = world({ computerRow: (a) => (a.fragment === "maple--a1b2" ? kept : null) });
+  await w.telegram.readConnectors();
+  w.list.push({ name: "maple-simplex--n9p4", kind: "chat", role: "owner", sharing: { reach: true } });
+  w.draw("simplex");
+  assert.ok(!w.rows().includes(kept));
+  assert.deepEqual(w.shown(), [["Set up"], ["Set up"]]);
+  await w.telegram.readConnectors();
+  w.draw("simplex");
+  assert.equal(w.rows()[0], kept, "read, and bound to no agent: its computer's again");
+});

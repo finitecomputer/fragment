@@ -58,7 +58,9 @@ beside it the operators' admin Worker, as on Cloudflare: its local config
 `wrangler.admin.celld.jsonc`, co-hosted with `celld dev --with`. The
 cell's `ADMIN` binding reaches it, and its bindings of the cell's classes
 (`script_name`) reach the cell's objects; the admin hosts none and runs
-none of their code. The stack needs the fork's selfhost line with
+none of their code. The disks' cleaner Worker is co-hosted the same way
+(`wrangler.cleaner.celld.jsonc`, a second `--with`), the cell's `CLEANER`
+binding its one caller, binding the cell's blobs' bucket alone. The stack needs the fork's selfhost line with
 finitecomputer/celld#35 (`durable-object-script-name-v1`; a celld without
 it refuses to start the pair) and finitecomputer/celld#38 (the Cache API).
 Its node's settings are celld's
@@ -80,7 +82,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | `durable_objects`: Migrations, and R2 `STAGE` | yes | off | the finite.computer move: unconfigured (`FRAGMENT_MIGRATIONS_MOVER` unset), as on any deployment but finite.chat's |
 | `migrations` (`new_sqlite_classes`, v1 to v4) | yes | works | |
 | `durable_objects.code_update_strategy` | accepted, no effect | works | celld reads the bindings alone; `celld dev` deploys once (`--no-watch`), and the e2e's reload restarts the node |
-| `services` (`ADMIN`: the operators' admin Worker) | yes, `Fetcher`, to the admin co-hosted beside the cell (`celld dev --with`) | works | the admin binds every one of the cell's classes by `script_name` (crates/devstack `pair_admin`): the cell's objects, as on Cloudflare |
+| `services` (`ADMIN`: the operators' admin Worker; `CLEANER`: the disks' cleaner) | yes, `Fetcher`, to each co-hosted beside the cell (`celld dev --with`) | works | the admin binds every one of the cell's classes by `script_name` (crates/devstack `pair_admin`): the cell's objects, as on Cloudflare |
 | `worker_loaders` (`LOADER`) and facets (`ctx.facets`) | yes | works | apps' facets, their databases capped past the cell's own (`CELLD_FACET_MAX_BYTES`), loaded code locked down (`CELLD_DYNAMIC_LOCKDOWN`); `facets.abort` releases a brain's facet (found 51, fixed in the fork) |
 | `workflows` (`JOBS`) | yes, durable | works | a sleep is an alarm, so a job sleeping through a crash wakes (local workerd's does not) |
 | `queues` (`DELIVERIES`, `METERS`, the dead letters) | yes | works | |
@@ -188,8 +190,10 @@ during a start.
   docs/technical-debt-ledger.md). A box keeps them
   (`CELLD_KEEP_CONTAINERS=1`, crates/box `KEEP_VAR`): each agent's
   computer object takes its own back at the next start, and celld reaps
-  one no object claims within 45 minutes; `fragment-box run` removes only
-  an image build its node left (`Engine::remove_orphan_builder`).
+  one no object claims within 45 minutes. `fragment-box run` removes
+  nothing on the engine: a box builds no image, so its node never starts
+  celld's image builder, and celld reaps one a killed celld left when its
+  next build session takes its turn (the fork's krun_build.rs).
 - **Skips on celld,** each a gap of celld's:
   - a turn's keepalive across a deploy: the e2e's reload of `celld dev`
     restarts its node, which reaps its VMs. A deploy to a running celld
@@ -220,8 +224,10 @@ block alone, as its config writes it, checked as a deploy checks it
 (`devstack::models::cell`) but for its URLs, which may be this machine's
 (`http://127.0.0.1:<port>`, as a local fleet's egress reaches it). The key
 its OpenAI-compatible slots name is the value in `FRAGMENT_MODEL_KEY_FILE`
-(one; a server that takes none still gets a word). Slots it leaves out,
-and image steps, stay on the Workers AI fake. It is `--real-agent`'s
+(one; a server that takes none still gets a word). Text and embedding
+slots it leaves out, and image steps, stay on the Workers AI fake; a file
+naming no `transcription` slot transcribes nothing, so name one (below,
+the fake's Whisper). It is `--real-agent`'s
 models without our Hermes image, and the two are one or the other. A
 self-hosted model names its price in its slot, zero for the box's own:
 
@@ -229,7 +235,9 @@ self-hosted model names its price in its slot, zero for the box's own:
 {
   "cheap":  { "provider": "openai", "base_url": "http://127.0.0.1:18087/v1", "key": "local-key", "model": "local-27b",
               "price": { "input": 0, "output": 0 } },
-  "medium": { … the same }
+  "medium": { … the same },
+  "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo",
+                     "price": { "neurons_a_minute": 46.63 } }
 }
 ```
 
@@ -278,10 +286,8 @@ shape, so any server that answers that API serves it.
                      "model": "whisper-large-v3", "price": { "request": 0 }, "private": true }
   ```
 
-  The code names no transcription model. A config that names none is given
-  Workers AI's Whisper for now (the debt ledger), which a box without
-  Workers AI cannot run, and a box whose routes are private refuses: its
-  agents' voice memos fail.
+  The code names no transcription model. A config that names none
+  transcribes nothing.
 
 Not yet: a job's decisions (`ai.decide`, Clef) and its image step
 (`ai.image`, FLUX) still name Workers AI's models in code; they become
@@ -442,9 +448,12 @@ Rolling back).
   `secrets/` (host secret, operator key, the door's secret and client
   secret, each made at the first start), `openbao/`, `node/` (the cell's
   project as celld runs it: its configs, a link `cell` to the release's
-  cell, celld's state in `.celld/dev`), `logs/`, and between a stop and
-  the next start `asleep-at-stop.json` (below). Only `logs/` can be
-  lost.
+  cell, celld's state in `.celld/dev`) and `logs/`. Only `logs/` can be
+  lost. A box that ran an earlier release may also hold
+  `asleep-at-stop.json` and `asleep-at-stop.lock`, the list an older
+  stop left of computers to wake: the unit's fix deletes them
+  (self-host/troubleshoot.md), or a rollback to such a release wakes
+  those computers once.
 - **`activate` and `rollback`** switch `<prefix>/current` between
   releases, each verified file by file first; a rollback to a release of
   another schema is refused, as production's rollout refuses one
@@ -476,35 +485,33 @@ Rolling back).
   setting is refused by `box pack` and by `fragment-box`, never run open.
 - **Handlers:** celld cuts a JavaScript handler at 300 s by default,
   which would cut a computer's save or a start from a save mid-way. The
-  box gives each 5,460 s (`CELLD_HANDLER_BUDGET_S`, crates/box
-  `HANDLER_BUDGET_S`): the longest any of the cell's handlers runs, a
-  request that wakes a computer, its start and each fallback past a save
-  that would not restore (`STARTS_OWED_MAX`), each within one Durable
-  Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
-  Cloudflare's 15 minutes), and a minute. celld's queue leases grow with
-  it, and end only when they expire: a message in flight as celld stops
-  comes back up to 91 minutes later.
-- **A stop saves first.** The unit's `ExecStop`, `fragment-box stop`,
-  runs before its SIGINT reaches celld, by the running release's own
-  binary (`/proc/$MAINPID/exe`: after `activate` or `rollback`, `current`
-  names another release, which may have no `stop`, or a cell without the
-  route). It asks the cell, signed with
-  the box's operator key, to put every running computer to sleep as its
-  owner would (`POST /api/admin/computers/sleep-running`,
-  cell/src/admin/running.rs), so what each did since its last save is
-  saved, and logs what became of each. It keeps whose computers it put
-  to sleep in `asleep-at-stop.json`, and the next `run`, once ready,
-  wakes them (`POST /api/admin/computers/wake`). Hosted Cloudflare needs
-  none of it: a deploy doesn't stop containers. A sleep, not a restart:
-  a restart owes its start at once, which began on the node being
-  stopped and was cut short with it. One that starts again anyway
-  (always on, or opened by its owner) while the others sleep is put to
-  sleep again once they have, so what a stop can still cut short is the
-  moment's work before celld stops; the next start goes back to its
-  save. The unit gives a stop 15 minutes
-  (`TimeoutStopSec`), and the sleeps 14 at most, one sleep's steps; a
-  computer past that is said to have timed out, and stops with the
-  rest.
+  box gives each 960 s (`CELLD_HANDLER_BUDGET_S`, crates/box
+  `HANDLER_BUDGET_S`): the longest any of the cell's handlers runs, one
+  Durable Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
+  Cloudflare's 15 minutes), and a minute. A request runs one drive within
+  that wall, as an alarm does: a request that wakes a computer makes its
+  start, and each fallback past a save that would not restore is made by
+  the computer's alarm, one an alarm, while the wake answers `starting`.
+  celld's queue leases grow with the budget (a lease is its admission
+  wait, the budget and its settlement's, about 16 minutes in all), and end
+  only when they expire: a message in flight as celld stops comes back up
+  to about 16 minutes later.
+- **A stop leaves the computers running.** The unit's stop is its
+  SIGINT to Fragment's processes. celld keeps its containers
+  (`CELLD_KEEP_CONTAINERS`, seam 2's Cleanup), so each agent's computer
+  runs on through a restart of Fragment, saved or not, and its own
+  computer object takes it back at the next start, as after a crash.
+  Nothing asks every computer anything as the box stops: a computer is
+  its agent's, and only its own object starts, saves or stops it. Hosted
+  Cloudflare is the same: a deploy doesn't stop containers. A stop of
+  the engine or of the box's VM (an engine upgrade, a reboot, a power
+  cut) ends the computers with it. At the next start each computer
+  object finds its container gone and goes on from its last save: one
+  whose work had ended lost nothing, and counts as having slept; one at
+  work starts again at once, without what it did since its last save. An
+  awake computer saves once its work ends and every 15 minutes while it
+  works (`SAVE_EVERY_MS`, docs/computers.md, Lifecycle): about 15
+  minutes of work, more by a save's own time when one was under way.
 
 ## Running it
 
