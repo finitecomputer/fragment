@@ -1,10 +1,10 @@
 //! Channel subscriptions (phase 7): a member asks the fragment to deliver
-//! each new record of a channel it may read to a URL, or to wake the
-//! computer it runs on (runs_on.rs). Records go out through the delivery
-//! outbox and queue (deliveries.rs) as `{type: "record", fragment,
-//! channel, record}` (`fragment_proto::Delivery`), unsigned: the URL is
-//! the subscriber's capability; a computer's wake goes from the outbox to
-//! the computer itself. A member's subscriptions end with its membership.
+//! each new record of a channel it may read to a URL, or, an agent, to be
+//! woken (runs_on.rs). Records go out through the delivery outbox and
+//! queue (deliveries.rs) as `{type: "record", fragment, channel, record}`
+//! (`fragment_proto::Delivery`), unsigned: the URL is the subscriber's
+//! capability; an agent's wake goes from the outbox to the agent's own
+//! fragment. A member's subscriptions end with its membership.
 //! Whether a subscriber may read its channel is asked when it subscribes
 //! and again for each delivery, when the outbox is drained and when the
 //! queue's consumer is about to send it (`Deliverable`): one lowered
@@ -67,8 +67,8 @@ impl FragmentCell {
         json_response(&json!({ "id": id, "channel": channel, "url": url }))
     }
 
-    /// `principal`'s subscription to `channel` at `url` (a receiver's, or a
-    /// computer's wake: runs_on.rs), made once: the same three again answer
+    /// `principal`'s subscription to `channel` at `url` (a receiver's, or an
+    /// agent's wake: runs_on.rs), made once: the same three again answer
     /// the same id.
     pub(crate) fn add_subscription(&self, principal: &str, channel: &str, url: &str) -> CellResult<i64> {
         let existing = self.rows("SELECT id FROM subs WHERE principal = ? AND channel = ? AND url = ?", vec![principal.into(), channel.into(), url.into()])?;
@@ -99,9 +99,13 @@ impl FragmentCell {
             .iter()
             .map(|r| {
                 let url = r["url"].as_str().unwrap_or("");
-                // a computer's wake subscription has no URL anyone fetches (runs_on.rs)
-                let wake = url.starts_with("computer:");
-                json!({ "id": r["id"], "principal": npub::display(r["principal"].as_str().unwrap_or("")), "channel": r["channel"], "url": (!wake).then_some(url), "wake": wake, "createdAt": r["created_at"] })
+                // an agent's wake subscription has no URL anyone fetches
+                // (runs_on.rs); nor has one from before wakes went to
+                // agents, shown as no wake so its agent's computer makes it
+                // again (until 2027-01-31: docs/technical-debt-ledger.md)
+                let wake = url.starts_with(crate::runs_on::WAKE_PREFIX);
+                let fetched = !wake && !url.starts_with(crate::runs_on::COMPUTER_WAKE_PREFIX);
+                json!({ "id": r["id"], "principal": npub::display(r["principal"].as_str().unwrap_or("")), "channel": r["channel"], "url": fetched.then_some(url), "wake": wake, "createdAt": r["created_at"] })
             })
             .collect();
         json_response(&json!({ "subscriptions": subs }))
@@ -222,22 +226,24 @@ impl FragmentCell {
         // the agent's own `tasks`, posted to as that agent (another's post
         // there is another's words)
         let own_tasks = record.channel == crate::runs_on::TASKS && self.meta(MetaKey::AgentIdentity)?.is_some_and(|a| npub::display(&a) == npub::display(&record.principal));
-        // An agent's own words wake no computer for it: it was awake to post
-        // them. Everyone else's wake each computer subscribed, its guest
-        // told which chat has news (docs/computers.md, "A wake
-        // subscription"): another agent's of the same computer too (an ask
-        // the CLI posts as one agent is another's to answer, and no bridge
-        // saw it posted), and the agent's own that are not its words: a
-        // record on its own fragment's `tasks` (an ask's answer its bridge
-        // posts there as it; another fragment's channel of that name is no
-        // agent's) and one its door relays (its owner's words). The poster is the
-        // record's as stored, not as answered: the fragment's own key (its
-        // cron's, the platform's records) is shown as its npub, which on an
-        // agent's fragment is its agent's identity, yet it is no agent
-        // posting, and wakes it.
+        // An agent's own words wake it not (nor, by a subscription from
+        // before wakes went to agents, its computer, until 2027-01-31:
+        // docs/technical-debt-ledger.md): it was awake to post them.
+        // Everyone else's wake each agent subscribed, its guest told which
+        // chat has news (docs/computers.md, "A wake subscription"): another
+        // agent's of the same computer too (an ask the CLI posts as one
+        // agent is another's to answer, and no bridge saw it posted), and
+        // the agent's own that are not its words: a record on its own
+        // fragment's `tasks` (an ask's answer its bridge posts there as it;
+        // another fragment's channel of that name is no agent's) and one
+        // its door relays (its owner's words). The poster is the record's
+        // as stored, not as answered: the fragment's own key (its cron's,
+        // the platform's records) is shown as its npub, which on an agent's
+        // fragment is its agent's identity, yet it is no agent posting, and
+        // wakes it.
         self.exec(
             "INSERT INTO delivery_outbox (kind, sub, channel, seq, next_at) SELECT 'record', id, channel, ?, ? FROM subs WHERE channel = ? \
-             AND NOT (url LIKE 'computer:%' AND principal IS (SELECT principal FROM records WHERE channel = ? AND seq = ? \
+             AND NOT ((url LIKE 'agent:%' OR url LIKE 'computer:%') AND principal IS (SELECT principal FROM records WHERE channel = ? AND seq = ? \
                AND ? = 0 AND json_type(body, '$.relayed') IS NULL))",
             vec![
                 SqlStorageValue::Integer(record.seq),

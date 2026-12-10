@@ -3968,7 +3968,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };
-    // its wake goes from the chat's outbox to the computer itself, never
+    // its wake goes from the chat's outbox to its agent's fragment, never
     // through the delivery queue: with every queue send of the chat's
     // failing, the record wakes it all the same
     let fail_queue = |times: u32| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": chat_name, "op": "fail-deliveries", "times": times })));
@@ -4001,6 +4001,47 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         "its restored /data knew what it had run: nothing runs twice",
         replies.len() == replies_so_far && again == ran,
         format!("runs {ran:?} -> {again:?}; {}", json!(replies)),
+    );
+
+    // a wake subscription from before wakes went to agents names the
+    // computer it wakes (docs/technical-debt-ledger.md, "Wake subscriptions
+    // that name a computer"): listed as none, it wakes it all the same, and
+    // its guest makes it again, as its agent's, in its place, as it follows
+    let agent_wakes = |api: &Api| -> Vec<Value> {
+        let r = api.signed(&owner, "GET", &format!("/api/f/{chat_name}/subscriptions"), None);
+        let subs = r.map(|r| r.body["subscriptions"].as_array().cloned().unwrap_or_default()).unwrap_or_default();
+        subs.into_iter().filter(|x| x["principal"] == identity.as_str() && x["channel"] == "chat").collect()
+    };
+    let before = agent_wakes(api);
+    std::thread::sleep(QUEUE_DRAIN);
+    let mut last = Value::Null;
+    let slept = s.eventually(Duration::from_secs(90), || {
+        let r = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})));
+        last = r.as_ref().map(|r| r.body.clone()).unwrap_or(Value::Null);
+        last["phase"] == "asleep"
+    });
+    let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": chat_name, "op": "legacy-wake", "principal": identity, "computer": id })))?;
+    let listed = agent_wakes(api);
+    s.ok(
+        "asleep, its agent's wake subscription made one from before wakes went to agents (the test fleet's lever), naming its computer: listed as none, with no URL",
+        slept && r.status == 200 && r.body["subs"] == 1 && listed.len() == 1 && listed[0]["wake"] == false && listed[0]["url"].is_null(),
+        json!([last, r.body, listed]),
+    );
+    let said = api.signed(&owner, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": "legacy-wake", "body": { "text": "still there" } })))?;
+    replies_so_far += 1;
+    let woke = s.eventually(wake, || agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).len() == replies_so_far);
+    let replies = agent_replies(&records(api, &owner, &chat_name, "chat"), &identity);
+    s.ok(
+        "a record wakes it by that subscription, and it answers",
+        said.status == 200 && woke && replies.last().is_some_and(|r| if scripted { echoed(r, "still there") } else { said_something(r) }),
+        json!(replies),
+    );
+    let remade = s.eventually(wake, || agent_wakes(api).first().is_some_and(|x| x["wake"] == true));
+    let listed = agent_wakes(api);
+    s.ok(
+        "and its guest, following the chat, made it again as its agent's, in its place (its id kept)",
+        remade && listed.len() == 1 && listed[0]["url"].is_null() && listed[0]["id"] == before.first().map_or(Value::Null, |b| b["id"].clone()),
+        json!({ "before": before, "now": listed }),
     );
 
     // its saves, awake and at sleep; then a crash wakes it from its last

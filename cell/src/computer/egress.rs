@@ -317,8 +317,9 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         _ if blob_put => vec![],
         _ => crate::read_body(&mut req, EGRESS_BODY_MAX_BYTES).await?,
     };
-    // a wake subscription is this computer's to ask for: the agent fragment
-    // that signs for it also records which computer it wakes
+    // a wake subscription is this computer's to ask for, for an agent it
+    // runs: the agent fragment that signs for it names its identity, and
+    // each record wakes that agent (runs_on.rs)
     if method == Method::Post && path.ends_with("/subscriptions") {
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             if v["wake"] == true {
@@ -326,7 +327,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
                 let channel = v["channel"].as_str().ok_or_else(|| CellError::invalid("name a channel"))?;
                 let who = crate::fragment::ask(env, &agent, "computer/identity", &json!({ "computer": computer })).await?;
                 let identity = who["identity"].as_str().ok_or_else(|| CellError::host("the agent fragment named no identity"))?;
-                let body = json!({ "computer": computer, "identity": identity, "channel": channel });
+                let body = json!({ "agent": agent, "identity": identity, "channel": channel });
                 return json_response(&crate::fragment::ask(env, &fragment, "computer/subscribe", &body).await?);
             }
         }

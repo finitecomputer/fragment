@@ -1393,13 +1393,13 @@ the debt ledger's ("Awake holds") until long jobs run elsewhere.
     platform's names"). Its owner is told (its `unreached` notice). The
     route logs one line of it naming no computer (`"guest": "reach"`).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
-  sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
-  computer on each new record but that agent's own words (it was awake
-  to post them): another agent's of the same computer wakes it too (an
-  ask the CLI posts as one agent is another's to answer), and so does
-  the agent's own record on its own fragment's `tasks` (an ask's answer,
-  which its bridge posts there as it) or one its door relays (its owner's
-  words).
+  sent as an agent to `POST /f/<fragment>/api/subscriptions`, sends each
+  new record but that agent's own words (it was awake to post them) to the
+  agent's own fragment, which wakes the computer it runs on (decision 39):
+  another agent's of the same computer wakes it too (an ask the CLI posts
+  as one agent is another's to answer), and so does the agent's own record
+  on its own fragment's `tasks` (an ask's answer, which its bridge posts
+  there as it) or one its door relays (its owner's words).
   Only a computer's egress can ask for one, as a member who may read the
   channel; it goes with the membership. No record is pushed into the
   guest: each wake tells its notices socket which chat has news
@@ -1411,8 +1411,8 @@ the debt ledger's ("Awake holds") until long jobs run elsewhere.
   …/subscriptions`).
 - **An agent added to a fragment wakes its computer** (Paul, 2026-10-03:
   to hide a wake's latency): the agent fragment posts `{kind: "joined",
-  fragment}` on its `tasks` once for that membership, and the computer
-  wakes, so the guest follows the new chat before anyone speaks there.
+  fragment}` on its `tasks` once for that membership, and wakes the
+  computer, so the guest follows the new chat before anyone speaks there.
 - What a guest follows, and the records' shapes, are docs/chat-records.md's.
   A record from before the agent's membership's `addedAt` is not for it.
 

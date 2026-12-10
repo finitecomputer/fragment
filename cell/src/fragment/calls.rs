@@ -294,8 +294,7 @@ impl Call for TurnsIn {
 /// Agent `identity`, this agent fragment's, was added to `fragment`, its
 /// membership made at `at` (runs_on.rs `flush_joined`): when it runs on a
 /// computer, its `tasks` say so (once by the membership: a retry posts
-/// nothing twice). Answers the computer it runs on, for its caller to wake;
-/// none for an agent that runs on none, or is not this fragment's.
+/// nothing twice), and that computer is woken.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AgentJoined {
     pub identity: String,
@@ -305,7 +304,9 @@ pub(crate) struct AgentJoined {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct JoinedAnswer {
-    pub computer: Option<String>,
+    /// Whether it heard: false for an agent that runs on no computer, or
+    /// is not this fragment's.
+    pub told: bool,
     /// Whether its `tasks` say so: false where it declares none to post to.
     pub posted: bool,
 }
@@ -313,6 +314,26 @@ pub(crate) struct JoinedAnswer {
 impl Call for AgentJoined {
     const PATH: &'static str = "/call/agent-joined";
     type Answer = JoinedAnswer;
+}
+
+/// Record `seq` of `channel` in `fragment`, for agent `identity`, this
+/// agent fragment's, posted at `at` (ms), from the outbox of a fragment it
+/// follows (deliveries.rs `wake`): the computer it runs on is woken, told
+/// which chat has news (runs_on.rs `agent_wake`). Answers whether one was:
+/// none for an agent that runs on none. 404 for an agent that is not this
+/// fragment's (made again since).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AgentWake {
+    pub identity: String,
+    pub fragment: String,
+    pub channel: String,
+    pub seq: i64,
+    pub at: Option<i64>,
+}
+
+impl Call for AgentWake {
+    const PATH: &'static str = "/call/agent-wake";
+    type Answer = bool;
 }
 
 /// The invite waiting on `email` here, answered by the person `identity`,
