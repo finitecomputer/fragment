@@ -80,7 +80,7 @@ const PORT_HEADER: &str = "x-fragment-computer-port";
 const SESSION_HEADER: &str = "x-fragment-computer-session";
 const SIGNER_HEADER: &str = "x-fragment-computer-signer";
 /// The header the guest names the agent it acts as with (docs/computers.md).
-const AGENT_HEADER: &str = "x-fragment-agent";
+pub(crate) const AGENT_HEADER: &str = "x-fragment-agent";
 /// The cookies that sign a browser in to a computer's origin: a top-level
 /// visit's (SameSite=Lax), and a frame's in the platform's page (the
 /// shell's tab onto a port: SameSite=None, partitioned). Each is

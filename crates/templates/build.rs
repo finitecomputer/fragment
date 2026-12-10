@@ -140,6 +140,26 @@ fn main() {
                 files.push((format!("site/{}", b.rel), b.path));
             }
         }
+        // the tools its skills declare (fragment_core::tools::declared):
+        // each skill's `tools.json`, joined as they are into one index at
+        // its root, which the platform's agent reads in one file (a skill's
+        // own is checked by tests/declared_tools.rs)
+        if name == "skills" {
+            let mut declared: Vec<(String, PathBuf)> = files.iter().filter(|(rel, _)| rel.starts_with("skills/") && rel.ends_with("/tools.json")).cloned().collect();
+            declared.sort();
+            let skills: Vec<String> = declared
+                .iter()
+                .map(|(rel, path)| {
+                    let tools = fs::read_to_string(path).unwrap_or_else(|e| panic!("templates/skills/{rel}: {e}"));
+                    let skill = rel.strip_suffix("/tools.json").expect("filtered so");
+                    format!("{{\"skill\":{skill:?},\"tools\":{}}}", tools.trim())
+                })
+                .collect();
+            let index = out_dir.join("tools-index.json");
+            fs::write(&index, format!("{{\"skills\":[{}]}}\n", skills.join(","))).expect("write tools-index.json");
+            built.push((name.clone(), "tools-index.json".into()));
+            files.push(("tools-index.json".into(), index));
+        }
         files.sort();
         let mut release = Sha256::new();
         let mut entries = Vec::new();
@@ -212,7 +232,7 @@ fn main() {
     }
     built.sort();
     shell_bundled.sort();
-    src.push_str("/// The files a page's build made or named anew (build.rs, bundle.rs): where (`shell`, or a template), and path.\n");
+    src.push_str("/// The files a page's build made or named anew (build.rs, bundle.rs), and the skills' index of declared tools: where (`shell`, or a template), and path.\n");
     src.push_str("pub static BUILT: &[(&str, &str)] = &[\n");
     for (at, rel) in &built {
         src.push_str(&format!("    ({at:?}, {rel:?}),\n"));

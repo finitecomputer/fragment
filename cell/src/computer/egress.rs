@@ -655,7 +655,7 @@ pub(crate) async fn egress_vendor(mut req: Request, env: &Env, ctx: &Context) ->
         return Err(CellError::invalid("a vendor is called over https"));
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let agent = req.headers().get(AGENT_HEADER)?.filter(|a| fragment_proto::valid_fragment_name(a)).ok_or_else(|| CellError::invalid("name the agent that calls (x-fragment-agent)"))?;
+    let agent = crate::finite_agent::calling_agent(&req)?;
     let (row, placeholder, placed) = swap::platform_call(&cfg.providers, &host).map_err(|e| CellError::new(ErrorCode::Forbidden, e))?;
     if row.calls_an_hour.is_some() {
         return Err(CellError::new(ErrorCode::Forbidden, format!("{}'s calls are counted an hour on a computer: a platform agent doesn't call it", row.name)));
@@ -668,11 +668,7 @@ pub(crate) async fn egress_vendor(mut req: Request, env: &Env, ctx: &Context) ->
         Method::Get | Method::Head => vec![],
         _ => crate::read_body(&mut req, EGRESS_BODY_MAX_BYTES).await?,
     };
-    // whose it is: its fragment's word, while the platform is its host
-    let who = crate::fragment::ask(env, &agent, "computer/identity", &json!({ "host": fragment_core::host::PLATFORM })).await?;
-    let (Some(identity), Some(owner)) = (who["identity"].as_str().map(str::to_string), who["owner"].as_str().map(str::to_string)) else {
-        return Err(CellError::host(format!("{agent} named no identity and owner")));
-    };
+    let (identity, owner) = crate::finite_agent::whose(env, &agent).await?;
     let asked_at = js::now_ms();
     let ask = json!({ "computer": fragment_core::host::PLATFORM, "identity": identity });
     let grants: fragment_core::grants::Grants = crate::routed::ask_object(env, "FRAGMENT", &agent, "computer/grants", &ask).await?;
