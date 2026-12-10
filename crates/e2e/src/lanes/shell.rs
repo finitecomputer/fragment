@@ -3639,10 +3639,10 @@ fn computer_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: 
     let _ = b.screenshot(page, &shots.join("computer-went-back-390.png"));
     b.viewport(page, 1280, 800, false)?;
     s.ok(
-        "Restart in the notice restarts it once, back to its last save, and the notice says, calmly, since when changes on it weren't kept, to send again a message no agent answered (FIN-1097), with an OK",
+        "Restart in the notice restarts it once, back to its last save, and the notice says, calmly, since when changes on it weren't kept, that an agent answering then may carry on, and to send the message again if none does (FIN-1097), with an OK",
         back && v["generation"].as_u64() == Some(generation + 1)
             && v["restored"]["rollback"] == true
-            && said.as_str().is_some_and(|t| t.contains("Changes ") && t.contains("weren't kept") && t.contains("Your chats are all here") && t.contains("hasn't replied, send your message again") && !t.contains("unexpectedly")),
+            && said.as_str().is_some_and(|t| t.contains("Changes ") && t.contains("weren't kept") && t.contains("Your chats are all here") && t.contains("it may carry on by itself") && t.contains("send your message again") && !t.contains("unexpectedly")),
         json!({ "said": said, "view": v }),
     );
     super::computers::lever_with(api, &id, json!({ "op": "fail-saves", "times": 0 }))?;

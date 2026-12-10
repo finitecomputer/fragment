@@ -307,11 +307,15 @@ steps; its "no reply yet" waits until it is up):
   start, told until its owner says they saw it. None when nothing was
   done on the lost life after that save (Paul, 2026-10-23). When nothing
   that may change its files ran after it (no turn, no port tab used:
-  `unchanged`), it says where it went back to and no loss. Otherwise it
-  also asks its owner to send again a message no agent replied to: a turn
-  cut with its computer is not always taken up again. When its
+  `unchanged`), it says where it went back to and no loss. When its
   newest save didn't fit its disk (`tooBig`), it says so, where it went
   back to, and that the newer files are kept and can still be exported.
+  Otherwise, once it is back (not `pending`), it also says that an agent
+  answering then may carry on by itself, and to send the message again if
+  a minute later there is no reply and no work on one: a cut turn is
+  taken up again by itself when its bridge can, and a message sent again
+  meanwhile would run after it, but a turn cut with its computer is not
+  always taken up.
 - `awake`: one of its agents keeps it awake (below, "Awake holds"): its
   agent, in that agent's chat, the agent's own words, the time it can sleep
   again, and Stop (`POST /api/computers/{id}/awake/stop {agent, since}`, that hold's).

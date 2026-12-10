@@ -113,7 +113,7 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
                     let back_to = since.map_or("an older save".to_string(), |since| format!("its save from {since} before it stopped"));
                     format!("It went back to {back_to}. The newer files are kept for {} days: you can still export them in Settings.", SET_ASIDE_KEPT_MS / (24 * 60 * 60_000))
                 }
-                (None, unchanged, _, true) => format!("Nothing on it was saved yet, so it will start fresh. Your chats are all here.{}", ask_again(*unchanged)),
+                (None, _, _, true) => "Nothing on it was saved yet, so it will start fresh. Your chats are all here.".into(),
                 (None, unchanged, _, false) => format!("Nothing on it was saved yet, so it started fresh. Your chats are all here.{}", ask_again(*unchanged)),
                 // nothing ran on it after that save that may change its
                 // files: where it went back to, and no loss (a warning only
@@ -126,7 +126,7 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
                 (Some(_), false, since, pending) => {
                     let lost = since.map_or("on it since its last save".to_string(), |since| format!("made in the {since} before it stopped"));
                     match pending {
-                        true => format!("When it starts again, changes {lost} won't be there. Your chats are all here.{}", ask_again(false)),
+                        true => format!("When it starts again, changes {lost} won't be there. Your chats are all here."),
                         false => format!("Changes {lost} weren't kept. Your chats are all here.{}", ask_again(false)),
                     }
                 }
@@ -207,17 +207,19 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
     }
 }
 
-/// What a lost life's notice adds when a turn may have run on it after its
-/// save (not `unchanged`): a message its agent was answering then may never
-/// be answered, since its computer came back from before it (FIN-1097, a
-/// Mac's power cut on a box, a container lost on Cloudflare). Some such
-/// turns are taken up again by themselves, so it asks only for one with no
-/// reply.
+/// What a lost life's notice adds once its computer is back (not
+/// `pending`) when a turn may have run on it after its save (not
+/// `unchanged`): a message its agent was answering then may never be
+/// answered, as its computer came back from before it (FIN-1097: a Mac's
+/// power cut on a box). Its bridge takes a cut turn up again by itself
+/// when it can (FIN-501), and a message sent again while it does runs
+/// after it, twice over, so it asks for one only with no reply and no
+/// work on one; never while it is still stopped.
 fn ask_again(unchanged: bool) -> &'static str {
     if unchanged {
         ""
     } else {
-        " If an agent was answering you when it stopped and hasn't replied, send your message again."
+        " If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again."
     }
 }
 
@@ -284,17 +286,19 @@ mod tests {
         };
         let told = back(false, Some(2), Some(60 * MIN));
         assert_eq!((told.level, told.title.as_str(), told.id.as_str()), (NoticeLevel::Info, "Your computer restarted", "went_back:6"));
-        assert_eq!(told.text.as_deref(), Some("Changes made in the 40 minutes before it stopped weren't kept. Your chats are all here. If an agent was answering you when it stopped and hasn't replied, send your message again."));
+        assert_eq!(told.text.as_deref(), Some("Changes made in the 40 minutes before it stopped weren't kept. Your chats are all here. If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again."));
         assert_eq!(post(&told), vec![("OK".into(), format!("{at}/notices/seen"), json!({ "life": 6 }))]);
-        assert_eq!(back(true, Some(2), Some(60 * MIN)).text.as_deref(), Some("When it starts again, changes made in the 40 minutes before it stopped won't be there. Your chats are all here. If an agent was answering you when it stopped and hasn't replied, send your message again."));
-        assert_eq!(back(true, Some(2), None).text.as_deref(), Some("When it starts again, changes on it since its last save won't be there. Your chats are all here. If an agent was answering you when it stopped and hasn't replied, send your message again."));
+        assert_eq!(back(true, Some(2), Some(60 * MIN)).text.as_deref(), Some("When it starts again, changes made in the 40 minutes before it stopped won't be there. Your chats are all here."));
+        assert_eq!(back(true, Some(2), None).text.as_deref(), Some("When it starts again, changes on it since its last save won't be there. Your chats are all here."));
         // a turn may have run after its save, and its message may never be
-        // answered (FIN-1097): its owner is asked to send it again
-        assert_eq!(back(false, None, None).text.as_deref(), Some("Nothing on it was saved yet, so it started fresh. Your chats are all here. If an agent was answering you when it stopped and hasn't replied, send your message again."));
-        assert_eq!(back(true, None, None).text.as_deref(), Some("Nothing on it was saved yet, so it will start fresh. Your chats are all here. If an agent was answering you when it stopped and hasn't replied, send your message again."));
+        // answered (FIN-1097): once it's back, its owner is asked to send it
+        // again if no reply and no work on one shows; while it's still
+        // stopped, not yet (its bridge may take the turn up when it starts)
+        assert_eq!(back(false, None, None).text.as_deref(), Some("Nothing on it was saved yet, so it started fresh. Your chats are all here. If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again."));
+        assert_eq!(back(true, None, None).text.as_deref(), Some("Nothing on it was saved yet, so it will start fresh. Your chats are all here."));
         // a loss within a minute of its save reads as words too (the e2e's shot: "in the a minute")
         let quick = said(&[ComputerNotice::WentBack { life: 6, cause: LossCause::Crash, ended_at: Some(20 * MIN + 30_000), pending: false, save: Some(2), saved_at: Some(20 * MIN), at: None, unchanged: false, too_big: false }], &f);
-        assert_eq!(quick[0].text.as_deref(), Some("Changes made in the 1 minute before it stopped weren't kept. Your chats are all here. If an agent was answering you when it stopped and hasn't replied, send your message again."));
+        assert_eq!(quick[0].text.as_deref(), Some("Changes made in the 1 minute before it stopped weren't kept. Your chats are all here. If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again."));
         assert_eq!(back(true, None, Some(60 * MIN)).title, "Your computer stopped");
         // no turn ran and no port tab was used after its save (11-18: a
         // tab left open overnight was told as 11 hours of changes lost):
