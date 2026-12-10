@@ -76,11 +76,11 @@ RUN --mount=type=cache,id=stub-cli-registry,target=/usr/local/cargo/registry \
  && cargo build --release --locked -p fragment-cli \
  && mkdir -p /out && cp target/release/fragment /out/
 
-# A computer's disk's daemon (docs/computers.md, "A disk"): fpac v0.1.3's
+# A computer's disk's daemon (docs/computers.md, "A disk"): fpac v0.1.4's
 # static x86_64 build, named by its SHA-256 (FPAC's docs/release.md), as
 # our Hermes image takes it.
 FROM alpine:3.20 AS fpac
-ADD --checksum=sha256:11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d https://github.com/finitecomputer/fpac/releases/download/v0.1.3/fpac-11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d /fpac
+ADD --checksum=sha256:ab2632398d0823c000b606bb9e1af6bb92bb5c348040466a2a591b82595e4c56 https://github.com/finitecomputer/fpac/releases/download/v0.1.4/fpac-ab2632398d0823c000b606bb9e1af6bb92bb5c348040466a2a591b82595e4c56 /fpac
 
 # Alpine's busybox for the few commands the Computer DO runs in a container
 # (`true` while it polls, `touch` for the restore marker), and its mke2fs
@@ -128,18 +128,13 @@ ARG STUB_VERSION=1
 RUN echo "$STUB_VERSION" > /opt/fragment/screen/version.txt
 # Its answer to a save's hold names `*.scratch` as what the save leaves out
 # (docs/computers.md, "The hold"): nothing it keeps another way, only so the
-# platform's lanes can see a save leave out what a guest names. It reads its
-# computer's view every 5 s, where an image's bridge reads it every minute
-# (images/bridge limits.rs `COMPUTER_EVERY_MS`): the lanes that wait on a
-# read (a filling disk told to its agent, an agent's new runtime followed)
-# wait seconds, not a minute each. A read is one small call. It asks public
-# DNS every 5 s (BRIDGE_DNS_CHECK_MS), where an image asks every 5 minutes
-# (images/bridge hosts.rs): the lanes see its owner told in seconds.
+# platform's lanes can see a save leave out what a guest names. It asks
+# public DNS every 5 s (BRIDGE_DNS_CHECK_MS), where an image asks every 5
+# minutes (images/bridge hosts.rs): the lanes see its owner told in seconds.
 ENV BRIDGE_RUNTIME=script \
     BRIDGE_PINS_HOSTS=1 \
     BRIDGE_DNS_CHECK_MS=5000 \
     BRIDGE_MOUNTS_DISK=1 \
-    BRIDGE_COMPUTER_EVERY_MS=5000 \
     BRIDGE_HELD_LEAVE_OUT=*.scratch \
     BRIDGE_STATE_DIR=/data/bridge \
     BRIDGE_MEDIA_DIR=/tmp/bridge-media \

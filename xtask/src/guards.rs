@@ -111,6 +111,27 @@ mod tests {
         assert_eq!(uses(&object, "crate::config::Computer::from_env(&env)"), BTreeMap::from([("computer/object.rs".to_string(), 1)]), "it reads its settings once, as it starts");
     }
 
+    /// Goal: the platform's runtime is a module of its own (cell/src/lib.rs,
+    /// "One Worker, several Wasm modules"): its object reads its release
+    /// (`config::Release`), never the cell's whole `Config` or its router,
+    /// and its engine (crates/finite-agent) depends on no crate of
+    /// Fragment's or of Workers', so it runs in host tests. Method: the
+    /// sources and the engine's manifest, read.
+    #[test]
+    fn the_platform_runtime_stays_its_own() {
+        let files = cell_sources();
+        let object: BTreeMap<String, String> = files.into_iter().filter(|(path, _)| path.starts_with("finite_agent/object")).collect();
+        assert!(object.contains_key("finite_agent/object.rs"), "FiniteAgent's object is finite_agent/object.rs");
+        for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
+            assert!(uses(&object, needle).is_empty(), "FiniteAgent's object names no {needle}");
+        }
+        let manifest = std::fs::read_to_string(crate::devstack::repo_root().join("crates/finite-agent/Cargo.toml")).expect("the engine's manifest reads");
+        let deps: Vec<&str> = manifest.lines().map(str::trim).filter(|l| !l.starts_with('#') && l.contains('=')).collect();
+        for dep in deps {
+            assert!(!dep.starts_with("fragment") && !dep.starts_with("worker"), "the engine depends on no crate of Fragment's or Workers': {dep}");
+        }
+    }
+
     /// Goal: a platform object's schema changes only through its class's
     /// steps (crates/core/migrations, run by fragment_core::migrate), which
     /// the schema lock holds: no statement of the cell's makes, alters or
@@ -179,6 +200,7 @@ mod tests {
             ("ledger.rs", "LedgerCell", "cell"),
             ("computer/object.rs", "ComputerCell", "computer"),
             ("search_index/object.rs", "SearchIndexCell", "search_index"),
+            ("finite_agent/object.rs", "FiniteAgentCell", "finite_agent"),
             ("vault.rs", "VaultCell", "cell"),
             ("migrations.rs", "MigrationsCell", "cell"),
         ];
@@ -256,7 +278,9 @@ mod tests {
     /// bounds them: its `ATTACHMENT_MAX_BYTES` is proto's `BLOB_MAX_BYTES`
     /// (a computer's files never meet a zone's limit) and its
     /// `ATTACHMENTS_MAX` is `FILES_PER_MESSAGE`; it asks a chat of at most
-    /// `HELD_IDS_MAX` post ids at once, as the platform answers. Its
+    /// `HELD_IDS_MAX` post ids at once, as the platform answers; and it
+    /// reads a page of a channel cut where the platform cuts one
+    /// (`CHANNEL_PAGE_MAX_BYTES`: `CHANNEL_HTTP_PAGE_MAX_BYTES`). Its
     /// `HERMES_MEDIA_MAX_BYTES` is Hermes' own, and no platform limit.
     /// Method: its file, read and evaluated.
     #[test]
@@ -265,6 +289,7 @@ mod tests {
         assert_eq!(constant(&bridge, "pub const", "ATTACHMENT_MAX_BYTES", ": u64 = "), fragment_proto::limits::BLOB_MAX_BYTES as i64);
         assert_eq!(constant(&bridge, "pub const", "ATTACHMENTS_MAX", ": usize = "), i64::from(fragment_proto::limits::FILES_PER_MESSAGE));
         assert_eq!(constant(&bridge, "pub const", "HELD_IDS_MAX", ": usize = "), fragment_proto::limits::HELD_IDS_MAX as i64);
+        assert_eq!(constant(&bridge, "pub const", "CHANNEL_PAGE_MAX_BYTES", ": usize = "), fragment_proto::limits::CHANNEL_HTTP_PAGE_MAX_BYTES as i64);
     }
 
     /// Goal: a SimpleX door carries a reply's files as the platform bounds a

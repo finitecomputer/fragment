@@ -250,12 +250,20 @@ impl FragmentCell {
 
     /// `POST /api/f/<name>/ops/<op>`: a signed caller. `reads`: `POST
     /// /api/f/<name>/reads/<op>`, what another app's `job.read` asks as its
-    /// owner (FIN-615, PR 16b): a query alone.
-    pub(crate) async fn api_op(&self, caller: &Caller, op: &str, body: OpCall, reads: bool) -> CellResult<Response> {
+    /// owner (FIN-615, PR 16b): a query alone. `depth`: hop depth carried by
+    /// internal `job.invoke` calls (0 for external callers). `report_kind`:
+    /// attach `x-fragment-op-kind` for internal `job.invoke` callers.
+    pub(crate) async fn api_op(&self, caller: &Caller, op: &str, body: OpCall, reads: bool, depth: u32, report_kind: bool) -> CellResult<Response> {
         let who = self.caller_id(caller)?.to_string();
         let facts = self.facts()?;
-        let result = self.call_op(caller, &facts, &who, false, op, body, reads).await?;
-        json_response(&result)
+        let (result, kind) = self.call_op_with_kind(caller, &facts, &who, false, op, body, reads, depth).await?;
+        let mut resp = json_response(&result)?;
+        if report_kind {
+            if let Some(kind) = kind {
+                resp.headers_mut().set(crate::jobs::OP_KIND_HEADER, kind.as_str())?;
+            }
+        }
+        Ok(resp)
     }
 
     /// Checks and runs one call from outside. `principal` is who the ledger
@@ -265,6 +273,21 @@ impl FragmentCell {
     /// caller may see the fragment (`api_op`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_op(&self, caller: &Caller, facts: &Facts, principal: &str, link: bool, op: &str, body: OpCall, reads: bool) -> CellResult<Answered> {
+        Ok(self.call_op_with_kind(caller, facts, principal, link, op, body, reads, 0).await?.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_op_with_kind(
+        &self,
+        caller: &Caller,
+        facts: &Facts,
+        principal: &str,
+        link: bool,
+        op: &str,
+        body: OpCall,
+        reads: bool,
+        depth: u32,
+    ) -> CellResult<(Answered, Option<OpKind>)> {
         // A browser's post (`fragment.post`) takes the call's door on the
         // site, `__op/channels/<channel>` with the body as the input, and so
         // its checks: JSON only, and a session or an anonymous principal.
@@ -272,13 +295,14 @@ impl FragmentCell {
         if let Some(channel) = op.strip_prefix(SITE_POST_PREFIX).filter(|_| caller.site) {
             let (record, replayed) = self.post(caller, facts, principal, link, channel, &body.id, &body.input).await?;
             let result = serde_json::value::to_raw_value(&record).expect("a record serializes");
-            return Ok(Answered { result, replayed });
+            return Ok((Answered { result, replayed }, None));
         }
         let standing = self.standing(caller, link)?;
         // Whether the caller can see the fragment at all comes before
         // anything about its operations.
         decide(facts.visibility, standing, Action::Read(Role::Public))?;
         let decl = self.declared(op)?;
+        let kind = decl.kind;
         if reads && decl.kind != OpKind::Query {
             return Err(CellError::new(ErrorCode::Forbidden, format!("{op} is no query: an app reads another app's queries alone")));
         }
@@ -302,13 +326,13 @@ impl FragmentCell {
         }
         let asker = caller.signed.as_ref().and_then(|s| s.acting_for.as_deref());
         let other = caller.signed.as_ref().and_then(|s| s.other_asker());
-        let inv = Invocation { principal, asker, other, role, op, decl, id: body.id, input: body.input, depth: 0, via: Via::Call, trigger: None };
+        let inv = Invocation { principal, asker, other, role, op, decl, id: body.id, input: body.input, depth, via: Via::Call, trigger: None };
         let result = self.invoke(inv).await?;
         // a job's run, queued, starts after the answer; a query queues nothing
         if writes {
             self.later();
         }
-        Ok(result)
+        Ok((result, Some(kind)))
     }
 
     /// Runs an admitted call: a query or a mutation in the facet, or a job's
@@ -866,6 +890,15 @@ impl FragmentCell {
                 let id = body["schedule"].as_i64().ok_or_else(|| CellError::invalid("legacy-schedule names a schedule's id"))?;
                 let n = self.rows("UPDATE record_schedules SET asker = NULL WHERE id = ? RETURNING id", vec![SqlStorageValue::Integer(id)])?.len();
                 json!({ "schedules": n })
+            }
+            Some("legacy-wake") => {
+                // an agent's wake subscriptions here from before wakes went
+                // to agents (Fragment step 21, 2026-12-09): each naming the
+                // computer it wakes, as such rows were left (runs_on.rs)
+                let principal = body["principal"].as_str().ok_or_else(|| CellError::invalid("legacy-wake names an agent's principal"))?;
+                let computer = body["computer"].as_str().filter(|c| c.starts_with(crate::runs_on::COMPUTER_WAKE_PREFIX)).ok_or_else(|| CellError::invalid("legacy-wake names a computer"))?;
+                let n = self.rows("UPDATE subs SET url = ? WHERE principal = ? AND url LIKE 'agent:%' RETURNING id", vec![computer.into(), principal.into()])?.len();
+                json!({ "subs": n })
             }
             Some("records") => {
                 // posts filled in as a member made them (channels.rs `fill_records`)

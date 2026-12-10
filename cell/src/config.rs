@@ -93,10 +93,6 @@ pub struct Config {
     /// fragments are `<name>--<branch>.<suffix>`, beside the other
     /// branches' in one zone.
     host_label_suffix: Option<String>,
-    /// `FRAGMENT_COMPUTER_IMAGE`: the image a new computer is pinned to (a
-    /// name in wrangler.jsonc's `containers` images). Unset, the deployment
-    /// makes no computers.
-    pub computer_image: Option<String>,
     /// `FRAGMENT_UPLOAD_MAX_BYTES` (the deploy config's `upload_max_bytes`;
     /// default `limits::UPLOAD_MAX_BYTES_DEFAULT`, at most
     /// `limits::BLOB_MAX_BYTES`): the zone's request limit, the most one
@@ -108,6 +104,11 @@ pub struct Config {
     /// addresses (dev and e2e fleets, which call local fakes). Never on a
     /// shared fleet.
     pub egress_local: bool,
+    /// `FRAGMENT_PLATFORM_AGENTS=on` (the deploy config's
+    /// `platform_agents`): operators may run an agent on the platform
+    /// (finite_agent.rs). Off, its route is none, and its class and module
+    /// are deployed and never used (Paul, 2026-12-09: dark in production).
+    pub platform_agents: bool,
     /// `FRAGMENT_EGRESS_ALLOW` (the deploy config's `egress_allow`, comma
     /// separated): the local hosts an operator opens to jobs, push
     /// endpoints and subscriptions (a self-hosted org's intranet), never
@@ -146,6 +147,9 @@ pub struct Config {
     /// a push service may refuse one it cannot reach (Apple's answers 403
     /// `BadJwtToken`).
     pub platform_url: String,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (optional): the deployment's public
+    /// changelog fragment, as a local fragment name or external `https://` URL.
+    pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
     /// `FRAGMENT_INBOX_URL` (optional): where outside senders reach apps'
     /// inboxes (`POST <it>/api/f/<name>/inbox`), when that is not the
     /// platform's origin: a self-hosted box's public inbox, the one route
@@ -309,7 +313,9 @@ pub struct Computer {
     pub connectors: fragment_core::connectors::Policy,
     pub models: fragment_core::models::Models,
     pub book: fragment_core::price::PriceBook,
-    /// `FRAGMENT_COMPUTER_IMAGE`, as `Config`'s.
+    /// `FRAGMENT_COMPUTER_IMAGE`: the image a new computer is pinned to (a
+    /// name in wrangler.jsonc's `containers` images). Unset, the deployment
+    /// makes no computers.
     pub computer_image: Option<String>,
     /// `FRAGMENT_COMPUTER_SNAPSHOTS=off`: computers sleep without a
     /// container snapshot and wake from their image and backup (local
@@ -345,6 +351,9 @@ pub struct Computer {
     /// a `mailto:` address (`fragment_core::computer::support_url_ok`).
     /// Unset, the shell shows them what to tell whoever runs it.
     pub support_url: Option<String>,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (the deploy config's `changelog_fragment`):
+    /// where update notices link "What's new".
+    pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
     codestorage: CodeStorageConfig,
     workos: Option<WorkOsConfig>,
     host_suffix: String,
@@ -394,6 +403,7 @@ impl Computer {
                 assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
                 u
             }),
+            changelog_fragment: changelog_fragment(env),
             codestorage: codestorage(env),
             workos: workos(env),
             host_suffix: host_suffix(env),
@@ -422,6 +432,17 @@ impl Computer {
         let platform = url::Url::parse(&self.platform_url).ok()?;
         let port = platform.port().map(|p| format!(":{p}")).unwrap_or_default();
         Some(format!("{}://{label}{}.{suffix}{port}", platform.scheme(), self.host_label_suffix()))
+    }
+
+    /// Resolved URL of the configured changelog fragment, on the platform's
+    /// scheme and port (for local fragment names) or as configured (for external URLs).
+    pub fn changelog_url(&self) -> Option<String> {
+        let target = self.changelog_fragment.as_ref()?;
+        let platform = url::Url::parse(&self.platform_url).ok()?;
+        let port = platform.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let suffix = &self.host_suffix;
+        let branch = self.host_label_suffix();
+        Some(target.resolve(|name| format!("{}://{name}{branch}.{suffix}{port}", platform.scheme())))
     }
 }
 
@@ -646,7 +667,6 @@ impl Config {
             codestorage: codestorage(env),
             host_suffix,
             host_label_suffix,
-            computer_image: var(env, "FRAGMENT_COMPUTER_IMAGE"),
             uploads: {
                 let upload_max_bytes = var(env, "FRAGMENT_UPLOAD_MAX_BYTES")
                     .map(|v| v.parse::<u64>().ok().filter(|n| (1..=limits::BLOB_MAX_BYTES).contains(n)).unwrap_or_else(|| panic!("FRAGMENT_UPLOAD_MAX_BYTES is 1 to {} bytes, not {v:?}", limits::BLOB_MAX_BYTES)))
@@ -659,6 +679,7 @@ impl Config {
             },
             poll_interval_ms: var(env, "FRAGMENT_POLL_INTERVAL_S").and_then(|s| s.parse::<i64>().ok()).filter(|s| *s >= 1).unwrap_or(300) * 1000,
             egress_local,
+            platform_agents: var(env, "FRAGMENT_PLATFORM_AGENTS").is_some_and(|v| v == "on"),
             egress_allow,
             delivery_retry_s: pinned_retry_s.unwrap_or(10),
             delivery_retry_max_s: pinned_retry_s.unwrap_or(3600),
@@ -681,6 +702,7 @@ impl Config {
                 },
             }),
             platform_url,
+            changelog_fragment: changelog_fragment(env),
             inbox_url: inbox_url(env),
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
@@ -871,6 +893,19 @@ impl Config {
         let branch = self.host_label_suffix.as_deref().unwrap_or("");
         format!("{}://{host}{branch}.{}{port}", arrived.scheme(), self.host_suffix)
     }
+
+    /// Resolved URL of the configured changelog fragment for a request arriving
+    /// at `arrived`, or `None` when no changelog fragment is configured.
+    pub fn changelog_url(&self, arrived: &url::Url) -> Option<String> {
+        self.changelog_fragment.as_ref().map(|target| target.resolve(|name| self.origin(arrived, name)))
+    }
+}
+
+/// `FRAGMENT_CHANGELOG_FRAGMENT`, optional: a local fragment name or external `https://` URL.
+fn changelog_fragment(env: &Env) -> Option<fragment_core::notice::ChangelogTarget> {
+    var(env, "FRAGMENT_CHANGELOG_FRAGMENT").map(|c| {
+        fragment_core::notice::ChangelogTarget::parse(&c).unwrap_or_else(|| panic!("FRAGMENT_CHANGELOG_FRAGMENT is not a fragment name or https:// URL: {c:?}"))
+    })
 }
 
 /// `FRAGMENT_DEFAULT_PLAN`, `guest` when unset. Any other value is the

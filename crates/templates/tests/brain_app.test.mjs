@@ -652,3 +652,582 @@ it("the search bench's parity fixtures are what the brain writes for them", asyn
   if (process.env.BENCH_PARITY_WRITE) writeFileSync(golden, JSON.stringify(got, null, 1) + "\n");
   assert.deepEqual(got, JSON.parse(readFileSync(golden, "utf8")));
 });
+
+// ---- Brain Ingest v1 tests (FIN-1121) ----
+
+// Fake `job` harness over our in-memory `files` + `app`: enforces `expect: null`
+// atomically on `writeBatch`, counts commits, records calls, and runs `changed`
+// just like the supervisor's file trigger + job.call.
+function jobHarness(app, fs, { onBeforeWriteBatch, run = 1 } = {}) {
+  let commits = 0;
+  const changedCalls = [];
+  const job = {
+    run,
+    async call(op, input) {
+      if (op === "changed") {
+        changedCalls.push(input);
+        if (input?.paths?.length) app.mark({ paths: input.paths, full: false }, EDITOR);
+        return { queued: true };
+      }
+      return app[op](input, EDITOR);
+    },
+    files: {
+      list: (prefix = "") => fs.list(prefix),
+      read: async (path) => (fs.at.has(path) ? fs.at.get(path) : null),
+      stat: async (path) => (fs.at.has(path) ? { path, size: Buffer.byteLength(fs.at.get(path)), sha: "blob", commit: `c-existing` } : null),
+      writeBatch: async (entries) => {
+        if (onBeforeWriteBatch) await onBeforeWriteBatch(entries);
+        for (const e of entries) {
+          if (e.expect === null && fs.at.has(e.path)) {
+            throw new Error(`conflict: ${e.path} is blob existing (expected absent)`);
+          }
+        }
+        commits++;
+        const commit = `commit-${commits}`;
+        for (const e of entries) fs.at.set(e.path, e.content);
+        // Mirror the platform's single `files` trigger per git commit.
+        app.mark({ paths: entries.map((e) => e.path), full: false }, EDITOR);
+        return { commit };
+      },
+    },
+  };
+  return { job, get commits() { return commits; }, changedCalls };
+}
+
+it("ingest batches up to 16 items into 1 git commit, deduplicates retries, and never overwrites raw/", async () => {
+  const { app, fs, ix } = await brain({ "eng/index.md": "# Engineering\n" });
+  const h = jobHarness(app, fs);
+  const items = Array.from({ length: 16 }, (_, i) => ({
+    source: "linear",
+    externalId: `FIN-${1000 + i}`,
+    wiki: "eng",
+    title: `Issue ${i}`,
+    url: `https://linear.app/finite/issue/FIN-${1000 + i}`,
+    occurredAt: "2026-12-07T10:00:00Z",
+    markdown: `# Issue ${i}\n\nBody for issue ${i} with keyword xylophone${i}.`,
+    origin: "linear-chute--a1b2",
+  }));
+  const first = await app.ingest({ items }, h.job);
+  assert.equal(h.commits, 1, "all 16 items land in a single git commit");
+  assert.equal(first.commit, "commit-1");
+  assert.equal(first.created, 16);
+  assert.equal(first.skipped_duplicate, 0);
+  assert.equal(first.rejected, 0);
+  assert.equal(first.items.length, 16);
+  for (const r of first.items) {
+    assert.equal(r.status, "created");
+    assert.equal(r.commit, "commit-1");
+    assert.match(r.path, /^eng\/raw\/linear\/2026-12-07-fin-\d+-[0-9a-f]{12}\.md$/);
+    assert.ok(fs.at.has(r.path));
+  }
+  await settle(app);
+  assert.ok(ix.text(first.items[0].path).includes("xylophone0"));
+
+  // Exact replay of the same 16 items: 0 new git commits, all skipped_duplicate.
+  const replay = await app.ingest({ items }, h.job);
+  assert.equal(h.commits, 1, "replayed batch makes no new git commit");
+  assert.equal(replay.commit, null);
+  assert.equal(replay.created, 0);
+  assert.equal(replay.skipped_duplicate, 16);
+  assert.equal(replay.rejected, 0);
+  assert.deepEqual(
+    replay.items.map((r) => [r.status, r.path, r.commit]),
+    first.items.map((r) => ["skipped_duplicate", r.path, "commit-1"]),
+  );
+});
+
+it("ingest enforces strict path safety, existing wikis, and safe frontmatter quoting", async () => {
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n" });
+  const h = jobHarness(app, fs);
+  const res = await app.ingest(
+    {
+      items: [
+        { source: "linear", externalId: "FIN-1", wiki: "../etc", title: "Bad wiki", markdown: "x" },
+        { source: "linear", externalId: "FIN-2", wiki: "site", title: "System wiki", markdown: "x" },
+        { source: "linear", externalId: "FIN-3", wiki: "applib", title: "System applib", markdown: "x" },
+        { source: "linear", externalId: "FIN-4", wiki: "missing", title: "Missing wiki", markdown: "x" },
+        { source: "assets", externalId: "FIN-5", wiki: "eng", title: "Reserved source", markdown: "x" },
+        { source: "a/b", externalId: "FIN-6", wiki: "eng", title: "Slash source", markdown: "x" },
+        { source: "linear", externalId: "../escape", wiki: "eng", title: "Traversal id", markdown: "x" },
+        { source: "linear", externalId: ".hidden", wiki: "eng", title: "Hidden id", markdown: "x" },
+        { source: "linear", externalId: "ok-1", wiki: "eng", title: "Bad date", occurredAt: "2026-02-31", markdown: "x" },
+        {
+          source: "email",
+          externalId: "msg:42@example.com",
+          wiki: "eng",
+          title: 'Hello\n---\nevil: true',
+          url: "https://mail.example/42",
+          occurredAt: "2026-12-07",
+          markdown: "# Valid\n\nSafe content.",
+        },
+      ],
+    },
+    h.job,
+  );
+  assert.equal(res.rejected, 9);
+  assert.equal(res.created, 1);
+  assert.equal(h.commits, 1);
+  for (let i = 0; i < 9; i++) {
+    assert.equal(res.items[i].status, "rejected", `item ${i} rejected`);
+    assert.ok(res.items[i].reason);
+  }
+  const okItem = res.items[9];
+  assert.equal(okItem.status, "created");
+  const raw = fs.at.get(okItem.path);
+  // Newlines stripped and JSON-quoted so frontmatter cannot be injected.
+  assert.ok(raw.includes('title: "Hello --- evil: true"'), raw);
+});
+
+it("mutable source snapshots preserve raw/ immutability and index only the latest snapshot", async () => {
+  const { app, fs, ix } = await brain({ "eng/index.md": "# Engineering\n" });
+  const h = jobHarness(app, fs);
+  const v1 = await app.ingest(
+    {
+      items: [
+        {
+          source: "linear",
+          externalId: "FIN-1121",
+          wiki: "eng",
+          title: "Brain Ingest v1",
+          occurredAt: "2026-12-06T09:00:00Z",
+          markdown: "# Draft\n\nStale token obsidian_v1_only.",
+        },
+      ],
+    },
+    h.job,
+  );
+  await settle(app);
+  const p1 = v1.items[0].path;
+  assert.ok(ix.text(p1).includes("obsidian_v1_only"));
+
+  // Mutable update arrives: different markdown -> new immutable snapshot file.
+  const v2 = await app.ingest(
+    {
+      items: [
+        {
+          source: "linear",
+          externalId: "FIN-1121",
+          wiki: "eng",
+          title: "Brain Ingest v1 (Updated)",
+          occurredAt: "2026-12-07T09:00:00Z",
+          markdown: "# Updated\n\nFresh token emerald_v2_latest.",
+        },
+      ],
+    },
+    h.job,
+  );
+  const p2 = v2.items[0].path;
+  assert.notEqual(p1, p2);
+  assert.equal(v2.items[0].superseded, p1);
+  assert.ok(fs.at.has(p1), "v1 snapshot stays untouched in git raw/");
+  assert.ok(fs.at.has(p2), "v2 snapshot written to git raw/");
+  await settle(app);
+  assert.equal(ix.text(p1), null, "v1 snapshot is removed from search index");
+  assert.ok(ix.text(p2).includes("emerald_v2_latest"), "v2 snapshot is indexed");
+
+  // Full rebuild still skips v1 and keeps only v2 in search!
+  await app.reindex({ full: true }, EDITOR);
+  await settle(app);
+  assert.equal(ix.text(p1), null, "full reindex does not re-index superseded v1");
+  assert.ok(ix.text(p2).includes("emerald_v2_latest"), "full reindex keeps latest v2");
+});
+
+it("ingest handles concurrent deterministic-path conflicts cleanly without overwriting", async () => {
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n" });
+  let racedOnce = false;
+  const h = jobHarness(app, fs, {
+    onBeforeWriteBatch: async (entries) => {
+      if (!racedOnce) {
+        racedOnce = true;
+        // Simulate another concurrent ingest committing entries[0] right before us.
+        fs.at.set(entries[0].path, entries[0].content);
+      }
+    },
+  });
+  const res = await app.ingest(
+    {
+      items: [
+        { source: "slack", externalId: "C1:100.1", wiki: "eng", title: "Msg 1", occurredAt: "2026-12-07", markdown: "first" },
+        { source: "slack", externalId: "C1:100.2", wiki: "eng", title: "Msg 2", occurredAt: "2026-12-07", markdown: "second" },
+      ],
+    },
+    h.job,
+  );
+  assert.equal(res.items[0].status, "skipped_duplicate");
+  assert.equal(res.items[1].status, "created");
+  assert.equal(res.created, 1);
+  assert.equal(res.skipped_duplicate, 1);
+  assert.equal(h.commits, 1);
+});
+
+it("pending_captures and ack_captures track Gardener progress including reverse state", async () => {
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n", "ops/index.md": "# Ops\n" });
+  const h = jobHarness(app, fs);
+  await app.ingest(
+    {
+      items: [
+        { source: "linear", externalId: "FIN-1", wiki: "eng", title: "One", occurredAt: "2026-12-07", markdown: "one" },
+        { source: "email", externalId: "m-2", wiki: "ops", title: "Two", occurredAt: "2026-12-07", markdown: "two" },
+        { source: "linear", externalId: "FIN-1", wiki: "eng", title: "One v2", occurredAt: "2026-12-07", markdown: "one updated" },
+      ],
+    },
+    h.job,
+  );
+  const all = app.pending_captures({});
+  assert.equal(all.pending, 3);
+  assert.equal(all.captures.length, 3);
+  assert.equal(all.captures[0].latest, false);
+  assert.equal(all.captures[0].supersededBy, all.captures[2].path);
+  assert.equal(all.captures[2].latest, true);
+
+  const engOnly = app.pending_captures({ wiki: "eng", source: "linear" });
+  assert.equal(engOnly.pending, 2);
+  assert.equal(engOnly.captures.length, 2);
+
+  const ack1 = app.ack_captures({ ids: [all.captures[0].id, all.captures[2].id] });
+  assert.equal(ack1.updated, 2);
+  assert.equal(ack1.remaining, 1);
+  assert.equal(app.pending_captures({}).captures.length, 1);
+  assert.equal(app.pending_captures({ includeSynthesized: true }).captures.length, 3);
+
+  // Reverse state: re-queue a capture with synthesized: false.
+  const unack = app.ack_captures({ ids: [all.captures[2].id], synthesized: false });
+  assert.equal(unack.updated, 1);
+  assert.equal(unack.remaining, 2);
+});
+
+it("ingest avoids slug-normalization collisions for distinct entities with identical content", async () => {
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n" });
+  const h = jobHarness(app, fs);
+  const res = await app.ingest(
+    {
+      items: [
+        { source: "linear", externalId: "foo_bar", wiki: "eng", title: "Same", occurredAt: "2026-12-07", markdown: "identical body" },
+        { source: "linear", externalId: "foo-bar", wiki: "eng", title: "Same", occurredAt: "2026-12-07", markdown: "identical body" },
+      ],
+    },
+    h.job,
+  );
+  assert.equal(res.created, 2);
+  assert.equal(res.skipped_duplicate, 0);
+  assert.equal(res.rejected, 0);
+  assert.notEqual(res.items[0].path, res.items[1].path);
+  assert.ok(fs.at.has(res.items[0].path));
+  assert.ok(fs.at.has(res.items[1].path));
+  assert.equal(app.pending_captures({}).pending, 2);
+});
+
+it("ingest rejects a pre-existing unrelated file at a derived path instead of treating it as a duplicate", async () => {
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n" });
+  // First compute what path an item would derive on a scratch brain.
+  const scratch = await brain({ "eng/index.md": "# Engineering\n" });
+  const sample = { source: "linear", externalId: "FIN-77", wiki: "eng", title: "Real", occurredAt: "2026-12-07", markdown: "real body" };
+  const derivedPath = (await scratch.app.ingest({ items: [sample] }, jobHarness(scratch.app, scratch.fs).job)).items[0].path;
+
+  // Place an unrelated file at that exact path in our target brain.
+  fs.at.set(derivedPath, "---\ntype: source\nsource_kind: \"linear\"\nexternal_id: \"OTHER\"\ncontent_hash: \"sha256:0000\"\n---\n\nUnrelated\n");
+  const h = jobHarness(app, fs);
+  const res = await app.ingest({ items: [sample] }, h.job);
+  assert.equal(res.created, 0);
+  assert.equal(res.skipped_duplicate, 0);
+  assert.equal(res.rejected, 1);
+  assert.match(res.items[0].reason, /different content/);
+  assert.equal(h.commits, 0);
+  assert.equal(app.pending_captures({}).pending, 0);
+});
+
+it("delayed duplicate or stale git recovery never rolls back latest_captures from v2 to v1", async (t) => {
+  const tick = clock(t);
+  const { app, fs, ix } = await brain({ "eng/index.md": "# Engineering\n" });
+  const h1 = jobHarness(app, fs, { run: 1 });
+  const v1 = await app.ingest(
+    { items: [{ source: "linear", externalId: "FIN-88", wiki: "eng", title: "V1", occurredAt: "2026-12-06", markdown: "stale_v1_token" }] },
+    h1.job,
+  );
+  tick(5000);
+  const h2 = jobHarness(app, fs, { run: 2 });
+  const v2 = await app.ingest(
+    { items: [{ source: "linear", externalId: "FIN-88", wiki: "eng", title: "V2", occurredAt: "2026-12-07", markdown: "fresh_v2_token" }] },
+    h2.job,
+  );
+  await settle(app);
+  const p1 = v1.items[0].path;
+  const p2 = v2.items[0].path;
+  assert.equal(ix.text(p1), null);
+  assert.ok(ix.text(p2).includes("fresh_v2_token"));
+
+  // Replay an older ingest_record for already-recorded v1: must NOT roll back latest_captures.
+  const rec = app.ingest_record({
+    capturedAt: Date.now() - 10_000,
+    items: [{
+      wiki: "eng",
+      source: "linear",
+      externalId: "FIN-88",
+      contentHash: v1.items[0].contentHash,
+      path: p1,
+      title: "V1",
+      url: null,
+      occurredAt: "2026-12-06",
+      origin: null,
+      commit: v1.items[0].commit,
+    }],
+  });
+  assert.deepEqual(rec.supersededPaths, []);
+  await settle(app);
+  assert.equal(ix.text(p1), null, "v1 stays evicted");
+  assert.ok(ix.text(p2).includes("fresh_v2_token"), "v2 stays indexed as latest");
+  const latest = app.pending_captures({ wiki: "eng", source: "linear" }).captures.find((c) => c.latest);
+  assert.equal(latest.path, p2);
+});
+
+it("a newer snapshot recovered from git after interruption advances latest_captures and evicts v1", async (t) => {
+  const tick = clock(t);
+  const { app, fs, ix } = await brain({ "eng/index.md": "# Engineering\n" });
+  const h1 = jobHarness(app, fs, { run: 1 });
+  const v1 = await app.ingest(
+    { items: [{ source: "linear", externalId: "FIN-99", wiki: "eng", title: "V1", occurredAt: "2026-12-06", markdown: "older_v1_token" }] },
+    h1.job,
+  );
+  await settle(app);
+  const p1 = v1.items[0].path;
+  assert.ok(ix.text(p1).includes("older_v1_token"));
+
+  tick(5000);
+  const v2Item = { source: "linear", externalId: "FIN-99", wiki: "eng", title: "V2", occurredAt: "2026-12-07", markdown: "newer_v2_token" };
+  // Run 2 commits v2 to git, then crashes before ingest_record.
+  let crashed = false;
+  const h2Attempt1 = jobHarness(app, fs, {
+    run: 2,
+    onBeforeWriteBatch: async (entries) => {
+      if (!crashed) {
+        crashed = true;
+        fs.at.set(entries[0].path, entries[0].content);
+        // Mirror the platform's file trigger firing when the git commit landed.
+        app.mark({ paths: [entries[0].path], full: false }, EDITOR);
+        throw new Error("simulated crash after git commit before ingest_record");
+      }
+    },
+  });
+  await assert.rejects(() => app.ingest({ items: [v2Item] }, h2Attempt1.job), /simulated crash/);
+
+  // Attempt 2 replays run 2, recovers v2 from git, records it, advances latest_captures, and evicts v1!
+  const h2Attempt2 = jobHarness(app, fs, { run: 2 });
+  const recovered = await app.ingest({ items: [v2Item] }, h2Attempt2.job);
+  const p2 = recovered.items[0].path;
+  assert.equal(recovered.items[0].status, "skipped_duplicate");
+  assert.notEqual(p1, p2);
+  await settle(app);
+  assert.equal(ix.text(p1), null, "v1 is evicted from search after newer v2 is recovered");
+  assert.ok(ix.text(p2).includes("newer_v2_token"), "recovered newer v2 is indexed as latest");
+  const latest = app.pending_captures({ wiki: "eng", source: "linear" }).captures.find((c) => c.latest);
+  assert.equal(latest.path, p2);
+});
+
+it("explicit replay of a partially committed ingest run across UTC midnight keeps its anchored date even after >10000 runs", async (t) => {
+  const realNow = Date.now;
+  let now = Date.UTC(2026, 11, 7, 23, 59, 59); // 2026-12-07T23:59:59Z
+  Date.now = () => now;
+  t.after(() => (Date.now = realNow));
+
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n" });
+  const items = [
+    { source: "email", externalId: "m-1", wiki: "eng", title: "One", markdown: "body one" },
+    { source: "email", externalId: "m-2", wiki: "eng", title: "Two", markdown: "body two" },
+  ];
+
+  // Attempt 1 crashes right after writing only the first file to git (before ingest_record).
+  let crashed = false;
+  const hAttempt1 = jobHarness(app, fs, {
+    run: 42,
+    onBeforeWriteBatch: async (entries) => {
+      if (!crashed) {
+        crashed = true;
+        fs.at.set(entries[0].path, entries[0].content);
+        throw new Error("simulated crash before commit");
+      }
+    },
+  });
+  await assert.rejects(() => app.ingest({ items }, hAttempt1.job), /simulated crash/);
+
+  // Clock crosses UTC midnight to 2026-12-08 and >10,000 other runs occur before attempt 2 replays run 42!
+  now = Date.UTC(2026, 11, 8, 0, 1, 0);
+  app.ingest_plan({ run: 20_000, items: [] });
+  const hAttempt2 = jobHarness(app, fs, { run: 42 });
+  const res = await app.ingest({ items }, hAttempt2.job);
+  assert.equal(res.skipped_duplicate, 1, "already-written file recovered cleanly");
+  assert.equal(res.created, 1, "remaining file committed");
+  assert.equal(res.rejected, 0);
+  assert.match(res.items[0].path, /\/2026-12-07-/, "first item kept anchored UTC date from attempt 1");
+  assert.match(res.items[1].path, /\/2026-12-07-/, "second item kept anchored UTC date from attempt 1");
+  assert.equal(app.pending_captures({}).pending, 2);
+});
+
+it("empty brain defaults Gardener to off and gardener_check is false until enabled with pending captures", async () => {
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n" });
+  const initial = app.gardener_status({ brain: "eng-brain--a1b2" });
+  assert.equal(initial.cadence, "off");
+  assert.equal(initial.cron, null);
+  assert.equal(initial.agent, null);
+  assert.equal(initial.digestChat, null);
+  assert.equal(initial.pending, 0);
+  assert.equal(initial.schedule, null);
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4" }).due, false);
+
+  // Auto-enable on first chute defaults to daily, quiet (digestChat: null), and still skips when pending == 0.
+  const auto = app.gardener_configure(
+    { auto: true, brain: "eng-brain--a1b2", agent: "juniper--c3d4", agentIdentity: "npub1juniper", agentOwner: "npub1alice" },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(auto.changed, true);
+  assert.equal(auto.cadence, "daily");
+  assert.equal(auto.cron, "0 9 * * *");
+  assert.equal(auto.digestChat, null);
+  assert.equal(auto.autoEnabled, true);
+  assert.equal(auto.schedule.channel, "tasks");
+  assert.equal(auto.schedule.record.chat, undefined, "quiet by default omits chat");
+  assert.match(auto.schedule.record.text, /\[SILENT\]/);
+  assert.deepEqual(auto.schedule.when, {
+    fragment: "eng-brain--a1b2",
+    op: "gardener_check",
+    input: { agent: "juniper--c3d4", revision: 1 },
+    field: "due",
+  });
+  assert.deepEqual(app.gardener_check({ agent: "juniper--c3d4", revision: 1 }), {
+    due: false,
+    pending: 0,
+    active: true,
+    designated: true,
+    revision: 1,
+    revisionMatches: true,
+    cadence: "daily",
+    agent: "juniper--c3d4",
+  });
+
+  // Calling auto-enable a second time is a no-op and never overwrites existing Gardener config.
+  const secondAuto = app.gardener_configure(
+    { auto: true, brain: "eng-brain--a1b2", agent: "other--e5f6" },
+    { principal: "npub1bob", role: "editor" },
+  );
+  assert.equal(secondAuto.changed, false);
+  assert.equal(secondAuto.agent, "juniper--c3d4");
+
+  // Ingesting a capture makes gardener_check return due=true for the designated Gardener only.
+  const h = jobHarness(app, fs);
+  await app.ingest(
+    { items: [{ source: "email", externalId: "m-1", wiki: "eng", title: "Hello", occurredAt: "2026-12-07", markdown: "body" }] },
+    h.job,
+  );
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4" }).due, true);
+  assert.equal(app.gardener_check({ agent: "other--e5f6" }).due, false, "non-designated agent never collides");
+
+  // Acknowledging captures with a summary updates lastGardenedAt, lastSummary, and resets due to false.
+  const pending = app.pending_captures({});
+  app.ack_captures({ ids: [pending.captures[0].id], summary: "Synthesized 1 email into eng/wiki/hello.md" });
+  const afterAck = app.gardener_status({ brain: "eng-brain--a1b2" });
+  assert.equal(afterAck.pending, 0);
+  assert.ok(typeof afterAck.lastGardenedAt === "number" && afterAck.lastGardenedAt > 0);
+  assert.equal(afterAck.lastSummary, "Synthesized 1 email into eng/wiki/hello.md");
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4" }).due, false);
+});
+
+it("gardener_configure supports cadence changes, digestChat, reassignment, and explicit off that resists auto-enable", async () => {
+  const { app } = await brain({ "eng/index.md": "# Engineering\n" });
+
+  // Enabling without an agent is refused.
+  assert.throws(() => app.gardener_configure({ cadence: "daily" }, { principal: "npub1alice", role: "owner" }), /designated agent/);
+
+  const set = app.gardener_configure(
+    {
+      brain: "eng-brain--a1b2",
+      cadence: "hourly",
+      agent: "juniper--c3d4",
+      agentIdentity: "npub1juniper",
+      agentOwner: "npub1alice",
+      digestChat: "support-chat--9999",
+      scheduleId: 12,
+    },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(set.cadence, "hourly");
+  assert.equal(set.cron, "0 * * * *");
+  assert.equal(set.digestChat, "support-chat--9999");
+  assert.equal(set.scheduleId, 12);
+  assert.equal(set.schedule.record.chat, "support-chat--9999");
+  assert.match(set.schedule.record.text, /concise digest/);
+
+  // Reassigning clears stale agent metadata and returns previousAgent / previousScheduleId for cleanup.
+  const reassigned = app.gardener_configure(
+    { brain: "eng-brain--a1b2", cadence: "weekly", agent: "wren--7777", agentOwner: "npub1bob", digestChat: null },
+    { principal: "npub1bob", role: "editor" },
+  );
+  assert.equal(reassigned.previousAgent, "juniper--c3d4");
+  assert.equal(reassigned.previousScheduleId, 12);
+  assert.equal(reassigned.cadence, "weekly");
+  assert.equal(reassigned.cron, "0 9 * * mon");
+  assert.equal(reassigned.agent, "wren--7777");
+  assert.equal(reassigned.digestChat, null);
+  assert.equal(reassigned.scheduleId, null);
+
+  // Turning off explicitly prevents subsequent auto-enable calls from turning it back on.
+  const off = app.gardener_configure({ brain: "eng-brain--a1b2", cadence: "off" }, { principal: "npub1alice", role: "owner" });
+  assert.equal(off.cadence, "off");
+  assert.equal(off.explicitlyDisabled, true);
+  assert.equal(off.schedule, null);
+  const resisted = app.gardener_configure({ auto: true, brain: "eng-brain--a1b2", agent: "juniper--c3d4" }, { principal: "npub1alice", role: "owner" });
+  assert.equal(resisted.changed, false);
+  assert.equal(resisted.cadence, "off");
+});
+
+it("gardener_configure enforces revision CAS, neutralizes stale revisions, and rolls back failed auto-enable", async () => {
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n" });
+  const h = jobHarness(app, fs);
+  await app.ingest(
+    { items: [{ source: "email", externalId: "m-rev", wiki: "eng", title: "Rev", occurredAt: "2026-12-07", markdown: "body" }] },
+    h.job,
+  );
+
+  // Auto-enable followed by failed schedule install rolls back cleanly without setting explicitlyDisabled.
+  const a1 = app.gardener_configure(
+    { auto: true, brain: "eng-brain--k3x9", agent: "juniper--c3d4", expectedRevision: 0 },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(a1.revision, 1);
+  assert.equal(a1.scheduleId, null);
+  const rolled = app.gardener_configure(
+    { brain: "eng-brain--k3x9", resetAuto: true, expectedRevision: 1 },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(rolled.changed, true);
+  assert.equal(rolled.cadence, "off");
+  assert.equal(rolled.explicitlyDisabled, false);
+  assert.equal(rolled.revision, 2);
+
+  // Next auto-enable retries cleanly!
+  const a2 = app.gardener_configure(
+    { auto: true, brain: "eng-brain--k3x9", agent: "juniper--c3d4", expectedRevision: 2 },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(a2.changed, true);
+  assert.equal(a2.revision, 3);
+  // Schedule-only commit preserves revision=3 and rejects stale expectedRevision.
+  assert.throws(
+    () => app.gardener_configure({ brain: "eng-brain--k3x9", scheduleId: 99, expectedRevision: 2 }, { principal: "npub1alice", role: "owner" }),
+    /conflict:/,
+  );
+  const bound = app.gardener_configure({ brain: "eng-brain--k3x9", scheduleId: 99, expectedRevision: 3 }, { principal: "npub1alice", role: "owner" });
+  assert.equal(bound.revision, 3);
+  assert.equal(bound.scheduleId, 99);
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4", revision: 3 }).due, true);
+
+  // Reassign to wren (rev 4), then back to juniper (rev 5): stale schedule from rev 3 throws (refusing even force: true)!
+  const rev4 = app.gardener_configure({ brain: "eng-brain--k3x9", agent: "wren--7777", expectedRevision: 3 }, { principal: "npub1bob", role: "editor" });
+  assert.equal(rev4.revision, 4);
+  const rev5 = app.gardener_configure({ brain: "eng-brain--k3x9", agent: "juniper--c3d4", expectedRevision: 4 }, { principal: "npub1alice", role: "owner" });
+  assert.equal(rev5.revision, 5);
+  assert.throws(
+    () => app.gardener_check({ agent: "juniper--c3d4", revision: 3 }),
+    /stale Gardener schedule revision 3/,
+    "old revision schedule throws so even force: true never revives it",
+  );
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4", revision: 5 }).due, true);
+});

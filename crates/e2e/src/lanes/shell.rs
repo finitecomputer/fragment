@@ -1472,6 +1472,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.until(&page, "document.getElementById('chat-title').textContent === 'Reader'", wait);
     let _ = s.eventually(wait, || b.eval_in_frame(&page, &reader_chat, "!!document.querySelector('.msg.agent:not(.streaming)')").ok() == Some(Value::Bool(true)));
     unread_ui(s, api, &mut b, &page, &me, &reader_chat, &shots)?;
+    gardener_ui(s, api, &mut b, &session)?;
     new_chat_ui(s, api, &mut b, &page, &me, &reader_chat, &shots)?;
     launch_late_ui(s, api, &mut b, &page, &me, &reader_chat, &shots)?;
     launch_straight_ui(s, api, &mut b, &page, &me, &reader_chat)?;
@@ -1569,9 +1570,9 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
         &text[..text.len().min(600)],
     );
     // SimpleX: its connector's on any seat (D3), and its computer's where an
-    // always-on computer whose image does it keeps it (its links, and a
-    // moved chat to keep there, until they move to doors: D4); the stub's
-    // bridge never says its image does
+    // always-on computer whose image does it keeps a link made there before
+    // (until it moves to a door: D4; a new link is a door, FIN-947); the
+    // stub's bridge never says its image does
     const CONNECTOR_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for]:not([data-simplex-computer])";
     const COMPUTER_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for][data-simplex-computer]";
     let computers = shell(api, &session, "GET", "/api/computers", None, &[])?;
@@ -1591,19 +1592,30 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
         &tags,
     );
     // its bridge says its image does (the lever, as `?simplex=1` would) on a
-    // $200 seat, its computer kept on: its computer's row; its holder lets it
-    // sleep (Billing's box, Settings left open): its connector's; kept on
-    // again, its computer's; its image no longer doing it, its connector's,
-    // through the list's socket, with what was typed elsewhere on them kept
-    // (Alex's review), and nothing else redrawn
+    // $200 seat, its computer kept on. A link made there before doors (its
+    // SimpleX chat, as its computer makes one as it links) keeps its
+    // computer's row, Open and Set up, until it moves to a door; its holder
+    // lets it sleep (Billing's box, Settings left open): its connector's;
+    // kept on again, its computer's; its image no longer doing it, its
+    // connector's, through the list's socket, with what was typed elsewhere
+    // on them kept (Alex's review), and nothing else redrawn
+    let first_agent = own_named(api, &session, &first_label)?;
     let op_session = api.sign_in("operator@e2e.test")?;
     let _ = api.approve(&op_session, &s.operator);
     let on = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": true }))?;
     let comped = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": email, "kind": "seat_always_on" })))?;
+    let made = shell(api, &session, "POST", "/api/fragments", Some(&json!({ "label": format!("{first_label}-simplex"), "template": "chat", "title": "SimpleX" })), &[])?;
+    anyhow::ensure!(made.status == 200, "its SimpleX chat: {made}");
+    let sx = made.body["name"].as_str().unwrap_or("").to_string();
+    let joined = shell(api, &session, "PUT", &format!("/api/f/{sx}/members/{first_id}"), Some(&json!({ "role": "editor" })), &[])?;
+    anyhow::ensure!(joined.status == 200, "its agent in its SimpleX chat: {joined}");
     b.eval(&page, "(document.getElementById('settings').click(), true)")?;
     let box_ = "[...document.querySelectorAll('#settings-page label')].find((l) => l.textContent.includes('Let my computer sleep'))?.querySelector('input')";
-    let row_is = |which: &str| format!("!!document.querySelector({which:?}) && !document.querySelector({other:?})", other = if which == CONNECTOR_ROW { COMPUTER_ROW } else { CONNECTOR_ROW });
-    let kept_on = b.until(&page, &format!("!!({box_}) && !({box_}).checked && {}", row_is(COMPUTER_ROW)), std::time::Duration::from_secs(30));
+    // the first agent's row, the connector's or its computer's
+    let its = |row: &str| format!("document.querySelector({})", js(&format!("{row}[data-simplex-for={}]", js(&first_agent))));
+    let row_is = |which: &str| format!("(!!{} && !{})", its(which), its(if which == CONNECTOR_ROW { COMPUTER_ROW } else { CONNECTOR_ROW }));
+    let opens = format!("{}?.closest('.settings-line')?.querySelector('[data-simplex-open]')?.dataset.simplexOpen === {}", its(COMPUTER_ROW), js(&sx));
+    let kept_on = b.until(&page, &format!("!!({box_}) && !({box_}).checked && {} && {opens}", row_is(COMPUTER_ROW)), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
     let sleeps = b.until(&page, &row_is(CONNECTOR_ROW), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
@@ -1614,10 +1626,28 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let kept = b.eval(&page, "location.pathname === '/settings' && document.getElementById('build-prompt').value.endsWith('kept as typed')")?;
     b.eval(&page, "(document.getElementById('build-prompt').value = document.getElementById('build-prompt').value.replace('kept as typed', ''), true)")?;
     s.ok(
-        "an always-on computer whose image does SimpleX keeps each agent's SimpleX (its computer's Set up); let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn",
+        "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn",
         on.status == 200 && comped.status == 200 && kept_on && sleeps && back && off.status == 200 && off.body["simplex"] == false && followed && kept == json!(true),
         json!({ "on": on.body, "comped": comped.status, "keptOn": kept_on, "sleeps": sleeps, "back": back, "off": off.body, "followed": followed, "kept": kept, "simplex": b.eval(&page, "document.getElementById('settings-simplex')?.innerText ?? ''")? }),
     );
+    // A new SimpleX link is a door, whatever its computer's Sleep setting
+    // (FIN-947): its image doing SimpleX again and its computer still kept
+    // on (its link's row shows it, as the shell's view says), the agent's
+    // SimpleX chat gone, so no link made there, its row is its connector's
+    // Set up alone, and stays so
+    let again = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": true }))?;
+    let seen_on = b.until(&page, &format!("!({box_}).checked && {}", row_is(COMPUTER_ROW)), wait);
+    let gone = shell(api, &session, "DELETE", &format!("/api/f/{sx}"), None, &[])?;
+    let door = b.until(&page, &row_is(CONNECTOR_ROW), wait);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let row = b.eval(&page, &format!("(() => {{ const go = {}; return {{ only: {}, kept_on: !({box_}).checked, buttons: [...(go?.closest('.settings-line')?.querySelectorAll('button') ?? [])].map((x) => x.textContent) }}; }})()", its(CONNECTOR_ROW), row_is(CONNECTOR_ROW)))?;
+    s.ok(
+        "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's",
+        again.status == 200 && seen_on && matches!(gone.status, 200 | 204) && door && row == json!({ "only": true, "kept_on": true, "buttons": ["Set up"] }),
+        json!({ "again": again.body, "seenOn": seen_on, "gone": gone.status, "door": door, "row": row }),
+    );
+    let off = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": false }))?;
+    anyhow::ensure!(off.status == 200, "the simplex lever off: {off}");
     // as it was for what follows: its computer let sleep, no SimpleX
     shell(api, &session, "PUT", "/api/seat", Some(&json!({ "sleeps": true })), &[])?;
     let account = b.eval(&page, ACCOUNT_SEEN)?;
@@ -6066,7 +6096,8 @@ fn home_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person, 
     // A pane of its link page stands in a frame (`data-simplex`), and its
     // asks are its messages (the shell takes a message only from such a
     // frame, of its origin); the computer says its image does SimpleX, and
-    // it is kept on: Settings' SimpleX row is then the computer's own
+    // it is kept on: Settings' SimpleX row of an agent with its SimpleX chat
+    // (a link made there before) is then the computer's own
     // (`data-simplex-computer`), shown once the shell's view of it says so
     // (every seat's Settings shows SimpleX, its connector's elsewhere)
     let computer = shell(api, me.session, "GET", "/api/computers", None, &[])?.body["computers"][0]["computer"].as_str().unwrap_or("").to_string();
@@ -7370,10 +7401,17 @@ fn chat_list_home_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me:
     let shared_items = items_of(b, &theirs)?;
     // connectors with labels of their own (no `-telegram`), each bound as
     // their agent's door: its reach says so, whatever its label, in the
-    // row's ⋯ and the open chat's
+    // row's ⋯ and the open chat's. A self-hosted stack allows no Telegram,
+    // whose webhook needs inbound internet, and refuses its door
+    // (docs/self-host.md): there, SimpleX's alone.
+    let kinds: &[(&str, &str, &str)] = if s.on_celld() {
+        &[("simplex", "home-line", "Phone line")]
+    } else {
+        &[("telegram", "home-desk", "Help desk"), ("simplex", "home-line", "Phone line")]
+    };
     let mut connectors = vec![];
     let mut connector_items = serde_json::Map::new();
-    for (template, label, title) in [("telegram", "home-desk", "Help desk"), ("simplex", "home-line", "Phone line")] {
+    for &(template, label, title) in kinds {
         let r = shell(api, me.session, "POST", "/api/fragments", Some(&json!({ "label": label, "template": template, "title": title })), &[])?;
         let name = r.body["name"].as_str().unwrap_or_default().to_string();
         let linked = shell(api, me.session, "POST", &format!("/api/f/{name}/door"), Some(&json!({ "act": "link", "agent": main })), &[])?;
@@ -7392,8 +7430,12 @@ fn chat_list_home_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me:
     }
     open_row(b, page, chat, wait)?;
     s.ok(
-        "FIN-722: a Telegram and a SimpleX connector, each with a label of its own and bound as their agent's door, offer no Delete in their row's ⋯ nor the open chat's",
-        connector_items.len() == 2 && connector_items.values().all(|c| c["reach"] == true && !strings(&c["row"]).iter().any(|i| i == "Delete…") && !strings(&c["chat"]).iter().any(|i| i == "Delete…") && !strings(&c["row"]).is_empty() && !strings(&c["chat"]).is_empty()),
+        if s.on_celld() {
+            "FIN-722: a SimpleX connector with a label of its own and bound as their agent's door offers no Delete in its row's ⋯ nor the open chat's (a self-hosted stack allows no Telegram)"
+        } else {
+            "FIN-722: a Telegram and a SimpleX connector, each with a label of its own and bound as their agent's door, offer no Delete in their row's ⋯ nor the open chat's"
+        },
+        connector_items.len() == kinds.len() && connector_items.values().all(|c| c["reach"] == true && !strings(&c["row"]).iter().any(|i| i == "Delete…") && !strings(&c["chat"]).iter().any(|i| i == "Delete…") && !strings(&c["row"]).is_empty() && !strings(&c["chat"]).is_empty()),
         Value::Object(connector_items.clone()),
     );
     let zinnia_items = items_of(b, &zinnia)?;
@@ -9625,6 +9667,57 @@ fn brains_page_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str) -> Res
     anyhow::ensure!(gone["status"] == 200, "{brain} was not deleted: {gone}");
     anyhow::ensure!(b.until(page, &format!("location.pathname === '/apps' && {} && !{docked}", on_page("apps-page", app)), wait), "Apps did not open again with the brain gone");
     Ok(())
+}
+
+/// Goal: a person sets a brain's Gardener on the Brains page as they use
+/// it (apps-page.js's Gardener panel). Valid: Daily, with the main agent it
+/// picks, and Save says the Gardener is updated, and puts one schedule on
+/// that agent, guarded by the brain's own `gardener_check`. Reverse: Off
+/// and Save says it is off, and takes that schedule away. The brain is
+/// deleted after, so the checks after this one see none of theirs.
+fn gardener_ui(s: &mut Suite, api: &Api, b: &mut Browser, session: &str) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let r = shell(api, session, "POST", "/api/fragments", Some(&json!({ "label": "household", "template": "brain", "title": "Household" })), &[])?;
+    let brain = r.body["name"].as_str().unwrap_or("").to_string();
+    anyhow::ensure!(r.status == 200 && !brain.is_empty(), "making the brain: {r}");
+    let page = b.open(&format!("{}/brains", api.base))?;
+    let row = format!("document.querySelector({})", js(&format!("#brains-page .app-row[data-fragment=\"{brain}\"]")));
+    anyhow::ensure!(b.until(&page, &format!("!!{row}"), wait), "the brain's row: {}", b.eval(&page, "document.getElementById('brains-page')?.innerText ?? null")?);
+    b.eval(&page, &format!("({row}.querySelector('[data-action=\"gardener\"]').click(), true)"))?;
+    let shown = b.until(&page, &format!("!!{row}.querySelector('.app-gardener-cadence') && !!{row}.querySelector('[data-gardener-agent]')"), wait);
+    anyhow::ensure!(shown, "the Gardener panel: {}", b.eval(&page, &format!("{row}?.innerText ?? null"))?);
+    // a cadence pressed and saved: what the row says once Save is done
+    let save = |b: &mut Browser, cadence: &str| -> Result<(bool, Value)> {
+        let pick = format!("{row}.querySelector('[data-cadence=\"{cadence}\"]')");
+        let button = format!("{row}.querySelector('[data-action=\"gardener-save\"]')");
+        b.eval(&page, &format!("({pick}.click(), true)"))?;
+        let ready = b.until(&page, &format!("{pick}?.getAttribute('aria-pressed') === 'true' && !{button}?.disabled"), wait);
+        anyhow::ensure!(ready, "{cadence}, ready to save: {}", b.eval(&page, &format!("{row}?.innerText ?? null"))?);
+        b.eval(&page, &format!("({button}.click(), true)"))?;
+        let done = b.until(&page, &format!("{button}?.textContent === 'Save' && {button}.disabled && {pick}?.getAttribute('aria-pressed') === 'true' && !!{row}.querySelector('.app-row-said')"), wait);
+        Ok((done, b.eval(&page, &format!("{row}.querySelector('.app-row-said')?.textContent ?? null"))?))
+    };
+    let guarded = |agent: &str| -> Result<Vec<Value>> {
+        let r = shell(api, session, "GET", &format!("/api/f/{agent}/schedules"), None, &[])?;
+        anyhow::ensure!(r.status == 200, "the agent's schedules: {r}");
+        Ok(r.body["schedules"].as_array().into_iter().flatten().filter(|x| x["when"]["fragment"] == brain.as_str() && x["when"]["op"] == "gardener_check").cloned().collect())
+    };
+
+    let (done, said) = save(&mut *b, "daily")?;
+    let agent = b.eval(&page, &format!("{row}.querySelector('[data-gardener-agent]')?.value ?? ''"))?.as_str().unwrap_or("").to_string();
+    let on = if agent.is_empty() { Vec::new() } else { guarded(&agent)? };
+    s.ok(
+        "Daily with their main agent and Save, on the Brains page: the Gardener is updated, and that agent has one schedule, guarded by the brain's own check",
+        done && said == "Gardener updated." && on.len() == 1,
+        json!({ "said": said, "agent": agent, "schedules": on }),
+    );
+    let (done, said) = save(&mut *b, "off")?;
+    let off = if agent.is_empty() { Vec::new() } else { guarded(&agent)? };
+    s.ok("Off and Save turns the Gardener off, and takes its schedule off the agent", done && said == "Gardener turned off." && off.is_empty(), json!({ "said": said, "schedules": off }));
+
+    let gone = shell(api, session, "DELETE", &format!("/api/f/{brain}"), None, &[])?;
+    anyhow::ensure!(gone.status == 200, "deleting the brain: {gone}");
+    b.close(page)
 }
 
 /// An app created while Apps is open appears from the list, and its card is

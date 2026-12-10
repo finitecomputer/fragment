@@ -191,6 +191,20 @@ pub fn flush_kept_ms(unsaved_max_ms: i64) -> i64 {
     unsaved_max_ms.clamp(DISK_EXIT_WAIT_MS, FLUSH_KEPT_MAX_MS)
 }
 
+/// What a disk's stop keeps its container for now, from its first signal:
+/// `kept_ms` (`flush_kept_ms`) while its life's final flush has not
+/// landed; once it has (`flushed`: that life's head posted clean, which
+/// FPAC marks only after its last flush shipped everything), nothing is
+/// left to ship, so no longer than its exit wait (FIN-1194: a guest that
+/// stayed up past its flush held its stop to the unsaved bound).
+pub fn flush_keeps_ms(kept_ms: i64, flushed: bool) -> i64 {
+    if flushed {
+        kept_ms.min(DISK_EXIT_WAIT_MS)
+    } else {
+        kept_ms
+    }
+}
+
 /// How long a stop waits for its guest's exit now: its exit wait, never
 /// past what it keeps (`kept_ms` from `since_ms`); 0 once that passed.
 pub fn flush_wait_ms(since_ms: i64, now_ms: i64, kept_ms: i64) -> i64 {
@@ -518,6 +532,35 @@ mod tests {
         // the guest outwaits the platform's look and destroy, within the idle cap
         assert!(guest_flush_ms(kept) > kept + STOP_LOOK_MS + DISK_EXIT_WAIT_MS);
         assert!(guest_flush_ms(flush_kept_ms(i64::MAX)) <= IDLE_TIMEOUT_MAX_MS);
+    }
+
+    /// Goal (FIN-1194): a stop whose final flush landed keeps its
+    /// container no longer than its exit wait, whatever the unsaved bound;
+    /// one whose flush has not keeps it to that bound (FIN-783). Valid (a
+    /// landed flush, its exit wait passed: it goes), invalid (unlanded:
+    /// kept), replay (a look after its flush landed late: it goes at once),
+    /// restart (what it keeps comes from its signal's time and its head,
+    /// both stored: a new isolate decides the same).
+    #[test]
+    fn a_stop_whose_final_flush_landed_keeps_its_container_no_longer_than_its_exit_wait() {
+        let kept = flush_kept_ms(30 * 60_000);
+        let since = 1_000;
+        let within = |now: i64, flushed: bool| flush_wait_ms(since, now, flush_keeps_ms(kept, flushed)) > 0;
+        assert_eq!(flush_keeps_ms(kept, false), kept, "unlanded: the unsaved bound");
+        assert_eq!(flush_keeps_ms(kept, true), DISK_EXIT_WAIT_MS, "landed: its exit wait");
+        assert_eq!(flush_keeps_ms(DISK_EXIT_WAIT_MS, true), DISK_EXIT_WAIT_MS, "a start that recorded no bound keeps its exit wait either way");
+        // its first wait is its whole exit wait, its head not yet clean or clean already
+        assert_eq!(flush_wait_ms(since, since, flush_keeps_ms(kept, false)), DISK_EXIT_WAIT_MS);
+        assert_eq!(flush_wait_ms(since, since, flush_keeps_ms(kept, true)), DISK_EXIT_WAIT_MS);
+        // within its exit wait both keep it; past it, only an unlanded flush
+        assert!(within(since + DISK_EXIT_WAIT_MS - 1, true) && within(since + DISK_EXIT_WAIT_MS - 1, false));
+        assert!(!within(since + DISK_EXIT_WAIT_MS, true), "valid: landed, its exit wait passed, it goes");
+        assert!(within(since + DISK_EXIT_WAIT_MS, false), "invalid: unlanded, kept (FIN-783)");
+        assert!(within(since + kept - 1, false) && !within(since + kept, false), "unlanded: kept to the bound, no longer");
+        // a flush that lands late (its store back): the next look, it goes
+        assert!(!within(since + 10 * 60_000, true), "replay: landed late, gone at the next look");
+        // a look after its wait passed waits for nothing more
+        assert_eq!(flush_wait_ms(since, since + 10 * 60_000, flush_keeps_ms(kept, true)), 0);
     }
 
     #[test]

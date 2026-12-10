@@ -30,6 +30,23 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - Answer: [`Docked`](#docked)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
+#### `fragments.grant`
+
+`PUT /api/f/{name}/grants`: Grant this fragment permission to invoke one operation on another fragment as its owner; owner in person only, while this fragment is theirs alone.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`PutCallGrant`](#putcallgrant)
+- Answer: [`CallGrant`](#callgrant)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.grants`
+
+`GET /api/f/{name}/grants`: The cross-fragment operation calls (`job.invoke`) granted to this fragment.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`CallGrantList`](#callgrantlist)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
 #### `fragments.list`
 
 `GET /api/fragments`: The signer's fragments, a row each.
@@ -72,6 +89,14 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - Credentials: NIP-98, the shell's session
 - Answer: [`FragmentStatus`](#fragmentstatus)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.ungrant`
+
+`DELETE /api/f/{name}/grants/{target}/{op}`: Revoke a cross-fragment operation grant; owner in person only.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`CallGrantRemoved`](#callgrantremoved)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
 #### `fragments.watch`
 
@@ -145,6 +170,44 @@ Who is in a fragment.
 - Credentials: NIP-98, the shell's session
 - Answer: [`MemberList`](#memberlist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+### schedules
+
+A fragment's scheduled records, with optional pre-fire guards and manual triggers.
+
+#### `schedules.add`
+
+`POST /api/f/{name}/schedules`: Add a scheduled record (with an optional generic pre-fire `when` query guard) on a postable channel.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`AddSchedule`](#addschedule)
+- Answer: [`ScheduleAdded`](#scheduleadded)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 413 `too_large`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.fire`
+
+`POST /api/f/{name}/schedules/{id}/fire`: Trigger a scheduled record immediately, evaluating any `when` guard (or bypassing its field check when `force` is true while still enforcing target access).
+
+- Credentials: NIP-98, the shell's session
+- Body: [`FireSchedule`](#fireschedule)
+- Answer: [`ScheduleFired`](#schedulefired)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.list`
+
+`GET /api/f/{name}/schedules`: A fragment's scheduled records whose channels the caller may read, oldest first.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`ScheduleList`](#schedulelist)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.remove`
+
+`DELETE /api/f/{name}/schedules/{id}`: Remove a scheduled record.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`ScheduleRemoved`](#scheduleremoved)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
 ### channels
 
@@ -439,6 +502,17 @@ Each says who writes it: the cell (out: a client reads it), a client
 (in: the cell reads it), or both. An open one's readers read past a
 value they do not know; a closed object refuses a field it does not know.
 
+### `AddSchedule`
+
+in, closed. `POST /api/f/<name>/schedules` (editor): a scheduled record (docs/api.md, "Scheduled records"): at each minute `cron` names (UTC), the fragment appends `record` to its channel `channel`, as itself (when `when`, if set, matches).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `channel` | `string` | required |  |
+| `cron` | `string` | required |  |
+| `record` | `any` | required |  |
+| `when` | [`ScheduleWhen`](#schedulewhen) or `null` | optional | Optional pre-fire query guard evaluated as the schedule's asker. |
+
 ### `AnswerAsk`
 
 in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a new secret, `allow: true` to share or widen a secret they already keep, or `replace: true` with what they pasted to swap its value.
@@ -490,6 +564,35 @@ Values: `waiting`, `saved`, `declined`, `expired`.
 out, open. Who wrote a record, as the platform stamps it as it appends one, never as its caller says (FIN-615): its principal is whom it was written as, and this is what wrote the words. Only a person's or an agent's own post is its principal's own words. Open (`x-fragment-open`, docs/wire): an author this build does not know reads as `Other`.
 
 Values: `person`, `agent`, `code`, `platform`, `door`, `other`.
+
+### `CallGrant`
+
+out. One granted cross-fragment operation call (`GET /api/f/<name>/grants`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `grantedAt` | `integer` | required |  |
+| `grantedBy` | `string` | required |  |
+| `op` | `string` | required |  |
+| `target` | `string` | required |  |
+
+### `CallGrantList`
+
+out. `GET /api/f/<name>/grants` (viewer), ordered by `(target, op)`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `grants` | `array` of [`CallGrant`](#callgrant) | required |  |
+
+### `CallGrantRemoved`
+
+out. `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ok` | `boolean` | required |  |
+| `op` | `string` | required |  |
+| `target` | `string` | required |  |
 
 ### `ChannelNewest`
 
@@ -611,6 +714,14 @@ out.
 out, open. Every refusal the platform answers with, as `{"error": code, "message"}`. Open (`x-fragment-open`, docs/wire): a code this reader does not know is read by its HTTP status (the CLI's `Resp::refusal`), so one is added without breaking a shipped client.
 
 Values: `invalid_request`, `unauthenticated`, `forbidden`, `not_found`, `unknown_operation`, `no_code`, `already_exists`, `conflicting_body`, `conflict`, `too_large`, `app_failed`, `rate_limited`, `host_failed`, `upstream_failed`, `registry_unavailable`, `budget_used_up`, `storage_full`, `node_full`, `wont_wake`, `not_connected`, `schema_refused`, `deploying`.
+
+### `FireSchedule`
+
+in, closed. `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled record immediately outside its regular cron tick.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `force` | `boolean` | optional | When true, bypass the `when.field` truthiness check while still enforcing live target access and role checks. |
 
 ### `FragmentKind`
 
@@ -1053,6 +1164,7 @@ out. `GET /api/notices`: the signer's notices, the most pressing first.
 
 | field | type | | |
 | --- | --- | --- | --- |
+| `changelog` | `string` or `null` | optional | The deployment's changelog fragment URL, when configured (`changelog_fragment`). |
 | `notices` | `array` of [`Notice`](#notice) | required |  |
 
 ### `Offer`
@@ -1230,6 +1342,15 @@ out. One socket's presence (`data` is never `null` in a `hello`).
 | `id` | `string` | required |  |
 | `principal` | `string` | required |  |
 
+### `PutCallGrant`
+
+in, closed. `PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs permission to invoke `op` on `target` as this fragment's owner, while this fragment remains theirs alone (`only_you`, never written by others, not unmade). Checked live at use time.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `op` | `string` | required |  |
+| `target` | `string` | required |  |
+
 ### `PutDraft`
 
 in. `PUT /api/f/<name>/channels/<channel>/draft`, by whoever may post there: a record not written yet, as it is written (a reply as it streams), shown to the channel's readers live and never stored (a `draft` frame on `__live`); `text: null` stops it. The record its poster then writes with the same `turn` replaces it on a page.
@@ -1355,6 +1476,73 @@ out. The roster's answer: the rows it offered at once (new rows of a person boun
 | `bound` | `integer` | required |  |
 | `replay` | `boolean` | required |  |
 | `withdrawn` | `integer` | required |  |
+
+### `Schedule`
+
+out. A scheduled record, as a fragment's viewers read it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `channel` | `string` | required |  |
+| `createdAt` | `integer` | required |  |
+| `createdBy` | `string` | required | Who added it (an editor). |
+| `cron` | `string` | required |  |
+| `id` | `integer` | required |  |
+| `lastAt` | `integer` or `null` | optional | When it last fired; none before its first. |
+| `nextAt` | `integer` or `null` | optional | When it fires next (ms since the epoch); none while paused. |
+| `paused` | `boolean` | required |  |
+| `record` | `any` | required | The record's body each fire appends. |
+| `said` | `string` | required | Its schedule in words (`fragment_core::schedule::said`). |
+| `when` | [`ScheduleWhen`](#schedulewhen) or `null` | optional | Optional pre-fire query guard, when set. |
+
+### `ScheduleAdded`
+
+out. An add's answer: the schedule, and whether the same one was there already (the same cron, channel, record, and `when` guard: added again, it is that one).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `replayed` | `boolean` | required |  |
+| `schedule` | [`Schedule`](#schedule) | required |  |
+
+### `ScheduleFired`
+
+out. `POST /api/f/<name>/schedules/<id>/fire` answer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `fired` | `boolean` | required |  |
+| `reason` | `string` or `null` | optional |  |
+| `record` | [`ChannelRecord`](#channelrecord) or `null` | optional |  |
+| `schedule` | [`Schedule`](#schedule) | required |  |
+| `skipped` | `boolean` | required |  |
+
+### `ScheduleList`
+
+out. `GET /api/f/<name>/schedules` (viewer): oldest first.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `schedules` | `array` of [`Schedule`](#schedule) | required |  |
+
+### `ScheduleRemoved`
+
+out. `DELETE /api/f/<name>/schedules/<id>` answer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ok` | `boolean` | required |  |
+| `removed` | `integer` | required |  |
+
+### `ScheduleWhen`
+
+both, closed. Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`, `Schedule.when`): before a tick appends its record, the platform runs read-only query `op` on `fragment` (or this fragment when omitted) as the schedule's asker, and fires only when `field` in the query's JSON answer is truthy (`true`, a finite number > 0, or a non-empty string, array, or object).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `field` | `string` | required | Dotted JSON field path in the query result (e.g. `"pending"` or `"counts.due"`). |
+| `fragment` | `string` or `null` | optional | Target fragment (`<label>--<suffix>`). Omit to query this fragment itself. |
+| `input` | `any` | optional | Optional JSON object passed as input to the query (defaults to `{}`). |
+| `op` | `string` | required | Declared `query` operation on the target fragment. |
 
 ### `SearchAnswer`
 

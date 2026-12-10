@@ -9,6 +9,11 @@ import { providerLabel } from "./connections.js";
 // Claude Code runs, shows and chats as before. To offer it again, add back
 // ["claude", "Claude Code"].
 export const NEW_AGENT_RUNTIMES = [["hermes", "Hermes"]];
+// An operator's choice, while the deployment runs agents on the platform
+// (`GET /api/identities/me`'s `platformAgents`; docs/cloudflare-v1.md,
+// decision 15): Claude Code too, and the platform's own runtime, which
+// needs no computer.
+export const OPERATOR_RUNTIMES = [["hermes", "Hermes"], ["claude", "Claude Code"], ["finite", "FiniteAgent"]];
 // A Claude agent's model and thinking (agent.json `claude`), as the bridge
 // reads them (images/bridge, Claude's `--model` and `--effort`): Claude
 // Code's own aliases and levels; none is Claude Code's default.
@@ -448,9 +453,11 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     role.maxLength = ROLE_MAX_CHARS;
     role.placeholder = "e.g. dev";
     // its runtime, as the bridge reads it (agent.json `runtime`; none,
-    // Hermes): a choice only when there is one (`NEW_AGENT_RUNTIMES`)
-    const runs = NEW_AGENT_RUNTIMES.length > 1 ? el("select", "agent-model agent-add-runtime") : null;
-    for (const [value, text] of runs ? NEW_AGENT_RUNTIMES : []) runs.append(modelOption(value, text));
+    // Hermes): a choice only when there is one (`NEW_AGENT_RUNTIMES`; an
+    // operator's, `OPERATOR_RUNTIMES`)
+    const offered = me()?.platformAgents ? OPERATOR_RUNTIMES : NEW_AGENT_RUNTIMES;
+    const runs = offered.length > 1 ? el("select", "agent-model agent-add-runtime") : null;
+    for (const [value, text] of runs ? offered : []) runs.append(modelOption(value, text));
     const fields = el("div", "agent-fields");
     fields.append(settingLabel("Name", name), settingLabel("Role", role), ...(runs ? [settingLabel("Runs on", runs)] : []));
     const error = el("p", "form-error");
@@ -486,7 +493,7 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       event.preventDefault();
       const called = name.value.trim();
       if (!called) return name.focus();
-      const asked = { name: called, role: role.value.trim(), runtime: runs?.value ?? NEW_AGENT_RUNTIMES[0][0] };
+      const asked = { name: called, role: role.value.trim(), runtime: runs?.value ?? offered[0][0] };
       error.hidden = true;
       form.hidden = true;
       done.hidden = false;
@@ -793,8 +800,9 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       pick.value = pick.dataset.was = value;
     };
     const show = (j) => {
-      // a Claude agent's model is Claude Code's (`claudePickers`)
-      if (j?.runtime === "claude") {
+      // a Claude agent's model is Claude Code's (`claudePickers`); the
+      // platform's runs on the deployment's default route
+      if (j?.runtime === "claude" || j?.runtime === "finite") {
         fastRow.hidden = deepRow.hidden = true;
         delete fastRow.dataset.summary;
         return;

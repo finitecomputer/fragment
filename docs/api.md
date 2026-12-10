@@ -339,7 +339,7 @@ signer's key, 64 hex>]`.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
-| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}]}`; anyone else 404 |
+| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise |
 | `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added (at most `KEYS_PER_IDENTITY_MAX`, revoked ones counted); a person is mailed (Mail). Held by someone else, or revoked: 409 |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, for good. An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
@@ -1065,13 +1065,14 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
 | `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first, each one whose channel the asker may read (Scheduled records) |
-| `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record}` → `{schedule, replayed}`; a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
-| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused?, cron?, channel?, record?}` (at least one) → `{schedule}`; editing content validates `cron`/`channel`/`record` and records the editing caller's `asker`; a resume or edit past the overdraft 402; one whose channel the asker may not read 404 |
+| `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record, when?}` → `{schedule, replayed}`; optional `when` (`{fragment?, op, input?, field}`) guards each tick via a read-only query as the schedule's asker (bound to the target's life `npub`); a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
+| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused?, cron?, channel?, record?}` (at least one) → `{schedule}`; editing content validates `cron`/`channel`/`record` and records the editing caller's `asker`, its `when` guard kept as it is; a resume or edit past the overdraft 402; one whose channel the asker may not read 404 |
+| `POST /api/f/{name}/schedules/{id}/fire` | editor, and only the schedule's asker (in person or through their own agent) | `{force?}` → `{fired, skipped, reason?, record?, schedule}`: triggers a scheduled record immediately between cron ticks; evaluates any `when` guard live as the schedule's asker (`force: true` bypasses `when.field` truthiness while still enforcing live access and role checks); anyone else 403; past the overdraft 402 |
 | `DELETE /api/f/{name}/schedules/{id}` | editor | → `{ok, removed}`; none 404 |
 | `GET /api/f/{name}/database?table=&offset=` | the owner (never an agent) | its app's database, for an export (`__dump`, cell/platform.mjs). No `table`: `{schema: [{type, name, table, sql}], tables}`, the platform's own tables left out. A `table`: `{table, offset, rows, next}`, at most 1000 rows and about 4 MiB from `offset`, each a JSON object (a blob `{"$base64"}`); not in the schema 404. No app code: 404 `no_code` |
 | `POST /api/f/{name}/inbox` | the inbox token, or the secret its code's `inbox` names (Apps) | the token in `x-fragment-inbox-token` or `?t=`, or, when its code names an inbox, its secret in its header or its HMAC signature (and no token: 403 otherwise, saying why a signature is refused); JSON `{source?, payload}` (any other JSON, or text, is the payload), at most 64 KiB → `{ok, seq, runs}`, or its `answer` query's. Bad token 403; `INBOX_PENDING_MAX` pending 429 |
-| `POST /api/f/{name}/subscriptions` | a member who may read the channel | `{channel, url}` → `{id, channel, url}`: each new record POSTed to `url` as `{type: "record", fragment, channel, record}` (unsigned: the URL is the capability; egress-checked; at most 32 a fragment; a 404 or 410 drops it; a removed member's go; each record is sent only while its subscriber, as itself, reads the channel as declared then: its role, lowered by its hold where it is an agent beside its person, asked when it subscribes, when the outbox queues the record, and again by the queue's consumer before each send and retry; one lowered or held, or a channel raised or dropped by a deploy, is sent nothing, the subscription kept: `fragment_core::subscription`). `{channel, wake: true}` in place of `url`, from a computer's egress alone (400 from anywhere else), wakes its computer instead (docs/computers.md) |
-| `GET /api/f/{name}/subscriptions` | a member (the owner sees all) | → `{subscriptions: [{id, principal, channel, url, createdAt}]}` |
+| `POST /api/f/{name}/subscriptions` | a member who may read the channel | `{channel, url}` → `{id, channel, url}`: each new record POSTed to `url` as `{type: "record", fragment, channel, record}` (unsigned: the URL is the capability; egress-checked; at most 32 a fragment; a 404 or 410 drops it; a removed member's go; each record is sent only while its subscriber, as itself, reads the channel as declared then: its role, lowered by its hold where it is an agent beside its person, asked when it subscribes, when the outbox queues the record, and again by the queue's consumer before each send and retry; one lowered or held, or a channel raised or dropped by a deploy, is sent nothing, the subscription kept: `fragment_core::subscription`). `{channel, wake: true}` in place of `url`, from a computer's egress alone (400 from anywhere else), wakes its agent instead: each record goes to the agent's own fragment, which wakes the computer it runs on (docs/computers.md) |
+| `GET /api/f/{name}/subscriptions` | a member (the owner sees all) | → `{subscriptions: [{id, principal, channel, url, wake, createdAt}]}`: an agent's wake has no `url` |
 | `DELETE /api/f/{name}/subscriptions/{id}` | its subscriber, or the owner | → `{ok, removed}` |
 | `GET /api/f/{name}/channels` | viewer | → `{channels: [{name, read, post, signedIn, from, listed, seq}]}`: `events`, `ops`, `inbox`, and the app's (Apps) |
 | `GET /api/f/{name}/channels/{channel}?after=\|before=&limit=` | the channel's reader | → `ChannelPage` (docs/wire, `channels.read`): at most `CHANNEL_PAGE` records and, past its first record, `CHANNEL_HTTP_PAGE_MAX_BYTES` of bodies, always ascending. Both cursors, or a bad cursor or limit, 400 |
@@ -2180,6 +2181,25 @@ steps:
   there, and answers a query alone (`POST /api/f/{name}/reads/{op}`:
   `ops/{op}` for a query, any other kind 403 once the caller may see the
   fragment). Its `result`.
+- `job.invoke(fragment, op, input, { wait? })` (FIN-1121): another
+  fragment's operation `op` (query, mutation, or job), routed directly
+  inside the cell as this fragment's owner under an explicit per-target
+  grant (`PUT /api/f/{name}/grants`, owner in person only; `DELETE
+  /api/f/{name}/grants/{target}/{op}` revokes; `GET /api/f/{name}/grants`
+  lists; at most `CALL_GRANTS_MAX`). Works from background cron and trigger
+  runs (`own_key`) as well as direct editor/owner calls, while the source
+  fragment remains `only_you`, `!others_wrote`, and `!unmade`. Refuses runs
+  acting on someone else's mandated ask or below editor role. Bound to the
+  target's life (`npub`) at grant time and checked against live membership
+  and role on the target on every call, propagating `x-fragment-hops`
+  (`depth + 1`). For queries and mutations, resolves to the operation's
+  `result`. For jobs, resolves to `{ run, status }`, or with `{ wait: true }`
+  waits in the Workflow (without holding a DO) and resolves to the finished
+  job's `output` (throwing `StepError` if held, blocked, or timed out).
+- `job.files.writeBatch([{ path, content, expect? }])`: writes 1 to
+  `FILE_WRITES_MAX` (16) files (total at most `FILE_WRITE_MAX_BYTES`) in
+  one git commit on `main`, checking every entry's optional `expect` before
+  committing, and resolves to `{ commit }`.
 
 `job.principal`, `job.agent`, `job.role`, `job.run`, `job.attempt`, `job.via` (`call`,
 `job`, `cron`, `channel`, `files`, `installed`, `woke`) and `job.fragment` say who and which
@@ -2270,18 +2290,38 @@ routine is one, on its own agent fragment's `tasks` (decision 38).
   Questions and answers), else 403; `channel` declared, taking posts, and not
   only from one kind of member (`from`), else `invalid_request`, and the
   caller holding its post role, else 403; at most `RECORD_SCHEDULES_MAX` a fragment.
-- The same schedule again, asked by the same one, answers the one there
-  (`replayed: true`; `schedule::SAME_SCHEDULE`). Someone else's identical
-  one is theirs, kept beside it, since a schedule fires as its asker: one
-  added after its maker left fires. One kept before askers is its maker's.
-  Paused, it fires nothing and has no `nextAt`; resumed, it fires from its
-  next minute. Events: `schedule.added`, `.paused`, `.resumed`,
-  `.removed`.
+- **Pre-fire guard (`when`)** (`ScheduleWhen`, Fragment step 20): an
+  optional `{fragment?, op, input?, field}` evaluated before each tick
+  appends its record. At creation time, the platform verifies that the
+  schedule's asker can read `op` (strictly a `query`) on `fragment` (or
+  this fragment when omitted) and binds cross-fragment guards to the
+  target's current life (`npub`). Before each fire, the platform runs
+  `POST /api/reads/{op}` as the schedule's asker with that life pin and
+  appends the record only when `field` (1–8 dot-separated segments) in
+  the query's JSON answer is truthy (`true`, finite number `> 0`, or
+  non-empty string/array/object). When falsy, the tick skips cleanly
+  (`schedule.skipped`, zero wakeup) without updating `lastAt`; when the
+  asker lost access or the target was recreated, it logs
+  `schedule.unfired` and skips cleanly.
+- **Manual trigger (`POST /api/f/{name}/schedules/{id}/fire`)**: editors
+  may trigger a schedule immediately between ticks (`{force?: bool}`).
+  When `when` is set, `force: false` skips without appending when
+  `when.field` is falsy; `force: true` bypasses `when.field` while still
+  enforcing live membership and target access.
+- The same schedule again (including the same `when`), asked by the same
+  one, answers the one there (`replayed: true`; `schedule::SAME_SCHEDULE`).
+  Someone else's identical one is theirs, kept beside it, since a schedule
+  fires as its asker: one added after its maker left fires. One kept
+  before askers is its maker's. Paused, it fires nothing and has no
+  `nextAt`; resumed, it fires from its next minute. Events:
+  `schedule.added`, `.paused`, `.resumed`, `.removed`, `.skipped`,
+  `.fired`.
 
-A `Schedule` is `{id, cron, said, channel, record, createdBy, createdAt,
-paused, nextAt?, lastAt?}`: `said` the schedule in words, `nextAt` and
-`lastAt` in ms. A page reads them at `__schedules`. `fragment schedule
-add|list|pause|resume|rm` (with `--routine` for an agent's) calls these.
+A `Schedule` is `{id, cron, said, channel, record, when?, createdBy,
+createdAt, paused, nextAt?, lastAt?}`: `said` the schedule in words,
+`nextAt` and `lastAt` in ms. A page reads them at `__schedules`.
+`fragment schedule add|list|pause|resume|fire|rm` (with `--routine` for
+an agent's, and `--when-*` for a pre-fire guard) calls these.
 
 ## Serving
 
@@ -2502,8 +2542,9 @@ self-hosted box names the release it was packed with
 ### Operations as MCP tools (`fragment mcp`)
 
 `fragment mcp <fragment> [--write]` serves a fragment's described
-operations as MCP tools over stdio (cli/src/mcp.rs, which states the
-mapping; cli/GUIDE.md, "Your operations as tools"). The platform serves
+operations as MCP tools over stdio (cli/src/mcp.rs; `fragment_core::tools`
+states the mapping, which the platform's agent offers from too;
+cli/GUIDE.md, "Your operations as tools"). The platform serves
 nothing new for it: it reads `GET status` and calls `POST ops/{op}`, and
 its `fragment-search` and `fragment-quote` tools `POST /api/search` and
 `POST /api/ledger/quote`, signed as every CLI request is.
@@ -2688,9 +2729,12 @@ in place. Their pages are told when notices change (`watch`'s `changed`).
 
 | method & path | who | answer |
 | --- | --- | --- |
-| `GET /api/notices[?field=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice]}`: their ledger's (out of credit, or a quiet warning at 20% of a seat's monthly credit), their Vault's, their computer's (none while they have none), then the registry's (their seat, their invites, then the requests for access to their fragments), then the move's offers. Its `quiet: true` notices are sent to every client, asked with `field=1` or not: one belongs in a notifications inbox alone (the shell's), never a banner, and a client with no inbox shows none of them (iOS) |
+| `GET /api/notices[?field=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice], changelog?}`: their ledger's (out of credit, or a quiet warning at 20% of a seat's monthly credit), their Vault's, their computer's (none while they have none; an update's has "What's new" when `changelog_fragment` is set), then the registry's (their seat, invites, access requests, and operator broadcasts eligible by audience and join time), then the move's offers. Its `quiet: true` notices are sent to every client, asked with `field=1` or not: one belongs in a notifications inbox alone (the shell's), never a banner, and a client with no inbox shows none of them (iOS) |
 | `POST /api/notices/read` | a person (an agent 403) | `MarkNoticesRead {ids}` (at most 100) → `{ok: true}`; records `read_at` in `PrincipalCell` and notifies open tabs |
 | `POST /api/notices/dismiss` | a person (an agent 403) | `DismissNotice {id}` → `{ok: true}`; records `dismissed_at` in `PrincipalCell` (hides `dismissible: true` notices) and notifies open tabs |
+| `GET /api/admin/notifications` | an operator | → `AnnouncementList {announcements}`: newest broadcasts (active and retracted) |
+| `POST /api/admin/notifications` | an operator | `AnnouncementCreate {title, text?, audience?, level?, quiet?, actionLabel?, actionOpen?, expiresAt?}` → `Announcement` |
+| `DELETE /api/admin/notifications/{id}` | an operator | retracts the broadcast (`retractedAt`) so no one sees it → `Announcement` |
 
 ## The finite.computer move (docs/migrations.md)
 
@@ -2738,11 +2782,12 @@ share of the disk").
 | `GET /api/computers` | a person | → `{computers: [ComputerView], support}`, `support` `FRAGMENT_SUPPORT_URL` or `null` |
 | `GET /api/computers/{id}` | its owner (anyone else 404) | → `ComputerView`. Their pages are told when it changes (`watch`'s `changed`) |
 | `POST /api/computers/{id}/files/delete` | its owner | `FileAsk {path}` → `ComputerView`: one regular file of its work (`work/…`, as its `sizes` names it) removed in its container, its disk read again (docs/computers.md, "Room to restore"). 400 a path outside its work or with a `.` or `..` part; 404 none there, a folder or a link; 409 not awake |
-| `POST /api/computers/{id}/wake` | its owner | → the view once awake; 503 `wont_wake` when it would not start |
+| `POST /api/computers/{id}/wake` | its owner | → the view once its start is up; 503 `wont_wake` when it would not start. It waits for that one start alone: one that falls back (past a save that would not restore, a snapshot that came up dead, or the container before it still running) answers `starting`, the start after it made by its alarm; follow the view (`GET`) to `awake`, or `wont_wake` |
 | `POST /api/computers/{id}/sleep` | its owner | → the view once asleep, or awake with its `why` when its save failed; within the sum of its steps' bounds (`SLEEP_STEPS_MS`), at most 14 minutes |
 | `POST /api/computers/{id}/restart` | its owner | `{generation?}` → the view once the restart is under way, its start owed to its alarm: `phase` `starting` (`generation` the start it restarted until that start is made). Running, it answers after its save (done or failed) and its stop; asleep or `wont_wake`, at once; going to sleep, at once with `sleeping` (that sleep is the restart's, its start owed at its end). The start is fresh from the image and its newest good save; follow the view (`GET`) to `awake` with a newer `generation`, or `wont_wake`. `generation` names the start the owner saw: one already restarted is not restarted again (the view as it is). At zero credit 402, a guest 403 |
 | `POST /api/computers/{id}/notices/seen` | its owner | `{life}` → the view, that `went_back` notice told no more; a `life` past the newest, or 0, 400 |
 | `POST /api/computers/{id}/notices/later` | its owner | `{version}` → the view, that update put off; not its next start's, or not 12 hex, 400 |
+| `POST /api/computers/{id}/awake/stop` | its owner | `AwakeStop {agent, since}` → the view, that agent's awake hold asked at `since` ended (an `awake` notice's Stop): it sleeps as it would have with none. None held, or one asked since (an older notice's Stop), the view as it is |
 | `PUT /api/computers/{id}/diagnose` | its owner | `{on}` → the view: `on`, its owner lets Finite diagnose it for a day from now (`diagnoseUntil`, `fragment_core::computer::DIAGNOSE_MS`), when its log lines may say what its agents did (each model call's agent, path, status and timing; a path or host reached, a credential's name, a file left out of a save, an error's words), never what was said (`fragment_core::diagnose`; its health, named by its id, is logged always); off, no call begun after says it (one under way does, as its answer begins). Its running start's intercepts are armed again with it; one that does not take it keeps the flag as it was, and the answer is an error |
 | `PUT /api/computers/{id}/image` | its owner | `{image}` → the view: its next start's image; one the deployment lacks 400 |
 | `PUT /api/computers/{id}/agents/{fragment}` | the owner of both | → the view: the agent fragment runs on it, its own key the agent's identity, an editor of its own fragment. Again, nothing changes |
@@ -2773,6 +2818,42 @@ plainly: docs/computers.md, "Calls an operator key never goes on"), 403
 `not_connected`, or the ledger's 402 or 403. No shared key pauses: past
 $5 of its agents' calls on them in an hour, then each doubling, its owner's
 ledger tells them so (`spending`, docs/ledger.md, "Usage").
+
+### An agent on the platform (decision 15)
+
+An agent's host is one of its owner's computers or the platform
+(`fragment_core::host`). While the deployment runs agents on the platform
+(`platform_agents`, `FRAGMENT_PLATFORM_AGENTS=on`; otherwise these routes
+are 404, as if they were none), an operator may put an agent of their own
+there. It answers in a chat it is a member of: a record whose `to` names
+it, else one that mentions its name or label, else, naming no agent, it
+when it is the chat's first agent (`fragment_core::heard`, as the bridge
+reads them). Its records are the chat-records contract's
+(docs/chat-records.md): `turn.start`, its draft, its reply and `turn.end`,
+each signed by its agent fragment as a computer's guest's are. Its tools
+only read (`fragment_core::tools::agent`): the fragments it may, one's
+status and the queries it may call there, a query, a file, a search
+across fragments and a quote, each a call of this API through its
+egress, whom it is for decided as a computer's agent's calls are
+(`mandate::signs`: its owner, as an editor at most, or the asker whose
+turn is open).
+
+| method & path | who | body → answer |
+| --- | --- | --- |
+| `GET /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}` while it runs on the platform, else `{agent, host: null}`: the shell lists an operator's agents on the platform so, beside their computer's. Anyone else 403 |
+| `PUT /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}`: it runs on the platform, its own key the agent's identity (`identity`, its npub), an editor of its own fragment. Again, the same. Anyone else 403; one running on a computer 409 (take it off there first) |
+| `DELETE /api/platform/agents/{fragment}` | the same | → `{agent, host: null}`: it signs nothing for the platform from now on, and what its runtime object kept (its turns, its memory index) is deleted. One not on the platform: the same, nothing changed |
+
+### An agent's awake hold (FIN-1198)
+
+An agent keeps its computer awake for a job its turn leaves running
+(docs/computers.md, "Awake holds"), from its computer's guest, as the
+agent its `x-fragment-agent` names (`fragment awake`):
+
+| method & path | body → answer |
+| --- | --- |
+| `POST /api/computer/awake` | `AwakeAsk {reason, forMs}` → `AwakeHeld {since, until}`: its hold, its end moved later if it held one, or `{alwaysOn: true}` (none kept). 400 a reason that is empty, over 120 characters or more than one line, or `forMs` outside 1 minute to 8 hours; 404 an agent not on this computer; 409 not awake, not asked from a turn (no keepalive open), or 16 holds kept |
+| `DELETE /api/computer/awake` | → `AwakeHeld {}`: its hold ended, held or not; 404 an agent not on this computer |
 
 ### An agent's routines (decision 38)
 

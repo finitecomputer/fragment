@@ -61,6 +61,7 @@ mod cs;
 mod error;
 mod export;
 mod files;
+mod finite_agent;
 mod fragment;
 mod glance;
 mod icon;
@@ -124,6 +125,9 @@ use routed::{Credential, Routed, Signed};
 #[cfg(feature = "computer")]
 pub use computer::ComputerCell;
 pub use computer::ComputerEgress;
+#[cfg(feature = "finite_agent")]
+pub use finite_agent::FiniteAgentCell;
+pub use finite_agent::PlatformEgress;
 pub use fragment::FragmentCell;
 pub use principal::PrincipalCell;
 pub use ledger::LedgerCell;
@@ -178,7 +182,8 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // One Worker, several Wasm modules (FIN-983): an object no other object's
 // isolate needs is a Wasm module of its own in the cell's Worker, the
 // crate built with its feature alone (`search_index`: SearchIndex;
-// `computer`: the Computer, its egress staying the cell's), which
+// `computer`: the Computer, its egress staying the cell's; `finite_agent`:
+// the platform's runtime objects, their egress the cell's too), which
 // entry.mjs imports at its object's first start. An isolate that hosts
 // none of its objects never instantiates it, and it deploys with the cell
 // in one upload, its class and storage where they were, so a deploy stays
@@ -186,12 +191,13 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // into its module alone (`#[cfg(feature = "search_index")]`), its callers'
 // into the cell's. A build is one of these, never two at once.
 #[cfg(any(
-    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "cleaner")),
-    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "cleaner")),
-    all(feature = "search_index", any(feature = "computer", feature = "cleaner")),
-    all(feature = "computer", feature = "cleaner"),
+    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent")),
+    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent")),
+    all(feature = "search_index", any(feature = "computer", feature = "cleaner", feature = "finite_agent")),
+    all(feature = "computer", any(feature = "cleaner", feature = "finite_agent")),
+    all(feature = "cleaner", feature = "finite_agent"),
 ))]
-compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer` or `cleaner` (xtask/src/build.rs)");
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer`, `cleaner` or `finite_agent` (xtask/src/build.rs)");
 
 #[cfg(feature = "cell")]
 #[event(queue)]
@@ -976,7 +982,14 @@ async fn identities(mut req: Request, env: &Env, ctx: &Context, url: &Url, rest:
         }
         (Method::Get, [id]) => {
             let identity = named_identity(id)?;
-            json_answer(&ask_registry(env, &calls::View { identity, by: by() }).await?)
+            let mut view = ask_registry(env, &calls::View { identity, by: by() }).await?;
+            // whether they may put an agent on the platform: an operator,
+            // while the deployment runs agents there (finite_agent.rs)
+            let cfg = Config::from_env(env);
+            if *id == "me" && cfg.platform_agents && orgs::is_operator(cfg, &view)? {
+                view.platform_agents = Some(true);
+            }
+            json_answer(&view)
         }
         (Method::Post, [id, "keys"]) => {
             let identity = named_identity(id)?;
@@ -1673,7 +1686,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         // a signer's own connections, computers and Vault (vault.rs: theirs
         // alone, never an agent's): one body read and one signature checked
         // for the three, each its module's to answer
-        (method, ["api", area @ ("connections" | "computers" | "vault"), rest @ ..]) => {
+        (method, ["api", area @ ("connections" | "computers" | "vault" | "platform"), rest @ ..]) => {
             let area = *area;
             let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
             let who = signer(env, &req, &url, &body).await?;
@@ -1681,6 +1694,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             match area {
                 "connections" => connections::route(&req, env, &url, &who, method, &rest, &body).await,
                 "computers" => computer::route(env, &who.identity.id, who.identity.kind, method, &rest, &body).await,
+                "platform" => finite_agent::route(env, &who, method, &rest).await,
                 _ => vault::route(env, &url, &who, method, &rest, &body).await,
             }
         }

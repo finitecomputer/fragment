@@ -122,6 +122,16 @@ struct Deployment {
     /// (`FRAGMENT_SUPPORT_URL`): an `https:` page or a `mailto:` address
     /// (`fragment_core::computer::support_url_ok`), linked from the shell.
     support_url: Option<String>,
+    /// The deployment's public changelog fragment (`FRAGMENT_CHANGELOG_FRAGMENT`):
+    /// either a fragment name on this deployment (`changelog--xxxx`) or an
+    /// external `https://` URL (`fragment_core::notice::changelog_target_ok`).
+    changelog_fragment: Option<String>,
+    /// Whether its operators may run an agent on the platform
+    /// (`FRAGMENT_PLATFORM_AGENTS=on`; cell/src/finite_agent.rs): its own
+    /// runtime, which needs no computer. Off unless asked: the class and
+    /// its module ship in every release, dark until a deployment turns it on.
+    #[serde(default)]
+    platform_agents: bool,
     /// One file a person may send, at most (`FRAGMENT_UPLOAD_MAX_BYTES`;
     /// default `fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT`): the
     /// zone's request body limit on its Cloudflare plan, at most
@@ -802,6 +812,9 @@ fn checked(d: Deployment) -> Result<Deployment> {
     }
     if let Some(u) = d.support_url.as_deref().filter(|u| !fragment_core::computer::support_url_ok(u)) {
         bail!("support_url: {u:?} is no https: page or mailto: address of at most {} visible characters", fragment_core::computer::SUPPORT_URL_MAX_BYTES);
+    }
+    if let Some(c) = d.changelog_fragment.as_deref().filter(|c| !fragment_core::notice::changelog_target_ok(c)) {
+        bail!("changelog_fragment: {c:?} is neither a fragment name (<label>--<suffix>) nor an https:// URL of at most {} characters", fragment_core::notice::CHANGELOG_TARGET_MAX_BYTES);
     }
     if let Some(n) = d.upload_max_bytes.filter(|n| !(1..=fragment_proto::limits::BLOB_MAX_BYTES).contains(n)) {
         bail!("upload_max_bytes: {n} is not 1 to {} bytes (a blob's most)", fragment_proto::limits::BLOB_MAX_BYTES);
@@ -1798,8 +1811,14 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     if let Some(u) = &d.support_url {
         v.insert("FRAGMENT_SUPPORT_URL".into(), json!(u));
     }
+    if let Some(c) = &d.changelog_fragment {
+        v.insert("FRAGMENT_CHANGELOG_FRAGMENT".into(), json!(c.trim()));
+    }
     if let Some(n) = d.upload_max_bytes {
         v.insert("FRAGMENT_UPLOAD_MAX_BYTES".into(), json!(n.to_string()));
+    }
+    if d.platform_agents {
+        v.insert("FRAGMENT_PLATFORM_AGENTS".into(), json!("on"));
     }
     if let Some(f) = &d.mail_from {
         v.insert("FRAGMENT_MAIL_FROM".into(), json!(f.trim()));
@@ -2250,6 +2269,8 @@ mod tests {
             models: None,
             default_plan: None,
             support_url: None,
+            changelog_fragment: None,
+            platform_agents: false,
             upload_max_bytes: None,
             egress_allow: vec![],
             mail_from: None,
@@ -2951,6 +2972,29 @@ mod tests {
         }
         v["request_logs"] = json!("yes");
         assert!(load(&config_file("request-logs", &v)).is_err(), "a boolean or nothing");
+    }
+
+    /// Goal: agents run on the platform only on a deployment that asks
+    /// (`platform_agents`): its variable is `on` then, and absent otherwise,
+    /// which the cell reads as off. Method: the example config rendered
+    /// without the field, and with it false and true.
+    #[test]
+    fn platform_agents_are_on_only_when_asked() {
+        let text = fs::read_to_string(devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        let mut v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
+        let root = devstack::repo_root();
+        for (asked, on) in [(None, None), (Some(false), None), (Some(true), Some("on"))] {
+            match asked {
+                Some(a) => v["platform_agents"] = json!(a),
+                None => assert!(v.get("platform_agents").is_none(), "the example asks for none"),
+            }
+            let d = load(&config_file("platform-agents", &v)).unwrap();
+            let n = names(&d, Some("p5")).unwrap();
+            let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &root).unwrap();
+            assert_eq!(cell["vars"].get("FRAGMENT_PLATFORM_AGENTS").and_then(Value::as_str), on, "{asked:?}");
+        }
+        v["platform_agents"] = json!("on");
+        assert!(load(&config_file("platform-agents", &v)).is_err(), "a boolean or nothing");
     }
 
     #[test]
@@ -3664,6 +3708,26 @@ mod tests {
         let d = load(&config_file("support-named", &v)).unwrap();
         let n = names(&d, Some("p5")).unwrap();
         assert_eq!(worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap()["vars"]["FRAGMENT_SUPPORT_URL"], "mailto:help@example.dev");
+    }
+
+    #[test]
+    fn a_changelog_fragment_is_checked_and_rendered() {
+        let with = |c: Option<&str>| {
+            let mut d = deployment(None, None);
+            d.changelog_fragment = c.map(str::to_string);
+            checked(d)
+        };
+        assert!(with(None).is_ok());
+        assert!(with(Some("changelog--k3x9")).is_ok());
+        assert!(with(Some("https://changelog--k3x9.finite.place")).is_ok());
+        let refused = with(Some("javascript:alert(1)")).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(refused.contains("changelog_fragment:"), "{refused}");
+        let text = fs::read_to_string(devstack::repo_root().join("deploy/e2e.jsonc")).unwrap();
+        let mut v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
+        v["changelog_fragment"] = json!("changelog--k3x9");
+        let d = load(&config_file("changelog-named", &v)).unwrap();
+        let n = names(&d, Some("p5")).unwrap();
+        assert_eq!(worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap()["vars"]["FRAGMENT_CHANGELOG_FRAGMENT"], "changelog--k3x9");
     }
 
     /// A person's upload bound: the zone's, named or the default (no

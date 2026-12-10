@@ -227,6 +227,13 @@ impl Routed {
     /// as the fragment made it. The router's own forward (lib.rs) is not
     /// one: it passes a client's headers, and its body may stream through.
     pub(crate) async fn ask(&self, env: &Env, method: Method, inner: &str, body: Option<&str>, range: Option<&str>) -> CellResult<Response> {
+        self.ask_with(env, method, inner, body, range, &[]).await
+    }
+
+    /// [`Self::ask`] with internal platform headers (never forwarded from
+    /// external requests by the router), such as `x-fragment-hops` and
+    /// `x-fragment-expected-life` for `job.invoke`.
+    pub(crate) async fn ask_with(&self, env: &Env, method: Method, inner: &str, body: Option<&str>, range: Option<&str>, extra: &[(&str, &str)]) -> CellResult<Response> {
         let make = || {
             let headers = Headers::new();
             self.to_headers(&headers)?;
@@ -235,6 +242,9 @@ impl Routed {
             }
             if let Some(r) = range {
                 headers.set("range", r)?;
+            }
+            for (k, v) in extra {
+                headers.set(k, v)?;
             }
             let mut init = RequestInit::new();
             init.with_method(method.clone()).with_headers(headers);
@@ -260,11 +270,12 @@ fn marker(path: &str) -> CellResult<Option<(&'static str, &'static str)>> {
         Ok(Some((crate::wipe::WIPE_HEADER, "1")))
     } else if path.starts_with("vault/") {
         Ok(Some((crate::vault::VAULT_HEADER, "1")))
-    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") {
+    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") || path.starts_with("finite/") {
         // a search index is called by its fragment's supervisor alone:
         // the router never names one; the move's object is the router's
         // alone (its routes check who asks before they call it); a SimpleX
-        // door is called by the platform alone (cell/door.mjs)
+        // door is called by the platform alone (cell/door.mjs); an agent's
+        // runtime object by its agent fragment alone (runs_on.rs, ended.rs)
         Ok(None)
     } else {
         Err(CellError::host(format!("{path} is not an internal route")))
@@ -551,7 +562,7 @@ const PROBE_HEADER: &str = "x-fragment-probe";
 /// at a deploy), and an object of each other class named for the probe, a
 /// name no fragment, person or computer has (`__`). One that never existed
 /// is made by the probe, its schema's steps run and nothing more.
-const PROBED: [(&str, &str, &str); 9] = [
+const PROBED: [(&str, &str, &str); 10] = [
     ("Registry", "REGISTRY", crate::registry::NAME),
     ("Principal", "PRINCIPAL", "__probe"),
     ("Ledger", "LEDGER", "__probe"),
@@ -563,6 +574,8 @@ const PROBED: [(&str, &str, &str); 9] = [
     ("Migrations", "MIGRATIONS", crate::migrations::NAME),
     // a SimpleX door's (cell/door.mjs): JavaScript, its own release check
     ("SimplexDoor", "SIMPLEX_DOOR", "__probe"),
+    // an agent's runtime object on the platform (finite_agent.rs)
+    ("FiniteAgent", "FINITE_AGENT", "__probe"),
 ];
 
 /// An object's answer to a deploy's probe, the second thing its `fetch`
