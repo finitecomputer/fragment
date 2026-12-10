@@ -110,7 +110,8 @@ pub(crate) fn tell<'a, C: Call>(env: &'a Env, identity: &'a str, call: &C) -> im
 /// A runtime object's request as its agent (entry.mjs's `FiniteAgent`):
 /// `api`, the platform's API or a fragment's routes, and `model`, the model
 /// route, each as a computer's guest's is (computer/egress.rs `as_agent`),
-/// from the platform. A class with a static method, as `ComputerEgress` is.
+/// from the platform; `vendor`, an operator key's host, its key placed by
+/// the platform (`egress_vendor`). A class with a static method, as `ComputerEgress` is.
 // exported by the cell's build alone (lib.rs, "One Worker, several Wasm modules")
 #[cfg_attr(feature = "cell", wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
 pub struct PlatformEgress;
@@ -122,6 +123,7 @@ impl PlatformEgress {
         let answered = match route.as_str() {
             "api" => crate::computer::egress::as_agent(req, &env, &ctx, host::PLATFORM, false).await,
             "model" => crate::computer::egress::egress_model(req, &env, &ctx, host::PLATFORM).await,
+            "vendor" => crate::computer::egress::egress_vendor(req, &env, &ctx).await,
             r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
         };
         // a refusal keeps its words for the runtime that asked, as a

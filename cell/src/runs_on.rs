@@ -469,10 +469,12 @@ impl FragmentCell {
                 let here = self.meta(MetaKey::Host)?.as_deref() == Some(b.host.as_str());
                 Ok(json!({ "identity": if here { self.meta(MetaKey::AgentIdentity)? } else { None } }))
             }
+            // whose it is, for its host: its identity, and its owner,
+            // whom its calls are charged to
             "identity" => {
                 let body: Value = crate::json_body(body)?;
                 self.hosted_on(body["host"].as_str().unwrap_or(""))?;
-                Ok(json!({ "identity": self.must(MetaKey::AgentIdentity)? }))
+                Ok(json!({ "identity": self.must(MetaKey::AgentIdentity)?, "owner": self.must(MetaKey::Owner)? }))
             }
             "sign" => {
                 let b: Sign = crate::json_body(body)?;
