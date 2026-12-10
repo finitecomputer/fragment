@@ -152,15 +152,15 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
     // the scripted model calls the tool a message names, then quotes its
     // answer's first line
     s.ai.transcripts(true);
-    let called_by = |who: &Keys, id: &str, tool: &str, args: Value| -> Result<(String, Vec<Value>)> {
-        let r = api.signed(who, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": id, "body": { "text": format!("call: {tool} {args}") } })))?;
+    let called_in = |place: &str, who: &Keys, id: &str, tool: &str, args: Value| -> Result<(String, Vec<Value>)> {
+        let r = api.signed(who, "POST", &format!("/api/f/{place}/channels/chat"), Some(&json!({ "id": id, "body": { "text": format!("call: {tool} {args}") } })))?;
         anyhow::ensure!(r.status == 200, "the message {id}: {r}");
-        let turn = turn_of(&agent, &chat, "chat", r.body["record"]["seq"].as_i64().context("a post answers its record's seq")?);
-        let work = ended(api, &op, &chat, &turn);
-        let reply = records(api, &op, &chat, "chat").into_iter().find(|r| r["principal"] == identity.as_str() && r["body"]["turn"] == turn.as_str());
+        let turn = turn_of(&agent, place, "chat", r.body["record"]["seq"].as_i64().context("a post answers its record's seq")?);
+        let work = ended(api, &op, place, &turn);
+        let reply = records(api, &op, place, "chat").into_iter().find(|r| r["principal"] == identity.as_str() && r["body"]["turn"] == turn.as_str());
         Ok((reply.and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default(), work))
     };
-    let called = |id: &str, tool: &str, args: Value| called_by(&op, id, tool, args);
+    let called = |id: &str, tool: &str, args: Value| called_in(&chat, &op, id, tool, args);
     let (found, work) = called("plat-5", "fragment-search", json!({ "q": "queen paint", "in": [brain] }))?;
     s.ok(
         "asked in a chat, it searches its owner's brain as them, and answers with what it found",
@@ -223,27 +223,30 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
             && charged(&rows[0]) == Some(charge),
         json!({ "charge": charge, "rows": rows }),
     );
-    // someone else's ask spends its owner's credit only as they lend it
-    let shared = api.share(&chat, &ivy_id, "editor")?;
-    let lend = |spend: bool| api.signed(&op, "PUT", &format!("/api/f/{chat}/members/{identity}/lend"), Some(&json!({ "spend": spend, "accounts": false })));
-    let unlent = lend(false)?;
+    // someone else's ask, in a chat of theirs (in its owner's own, anyone's
+    // ask is its owner's: FIN-896), spends its owner's credit only as they
+    // lend it there
+    let hers = api.create_with(&ivy, json!({ "label": "plat-ivy-chat", "template": "chat", "title": "Ivy's" }))?;
+    let hers = hers.body["name"].as_str().context("Ivy's chat's name")?.to_string();
+    let shared = api.share(&hers, &op_id, "editor")?;
+    let joined = api.signed(&op, "PUT", &format!("/api/f/{hers}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
+    let unlent = api.signed(&op, "PUT", &format!("/api/f/{hers}/members/{identity}/lend"), Some(&json!({ "spend": false, "accounts": false })))?;
     let before = s.upstream.seen().len();
-    let (asked, _) = called_by(&ivy, "plat-10", "web-search", json!({ "query": "swarm season" }))?;
+    let (asked, _) = called_in(&hers, &ivy, "plat-10", "web-search", json!({ "query": "swarm season" }))?;
     let unreached = s.upstream.seen().len() == before;
-    let card = records(api, &op, &chat, "work").into_iter().rev().find(|r| r["author"] == "platform" && r["body"]["kind"] == "ask").unwrap_or(Value::Null);
-    let lent = lend(true)?;
+    let card = records(api, &op, &hers, "work").into_iter().rev().find(|r| r["author"] == "platform" && r["body"]["kind"] == "ask").unwrap_or(Value::Null);
     s.ok(
-        "on someone else's ask, with its owner's credit not lent, the search reaches no vendor, charges nothing, and asks its owner on a card",
+        "on someone else's ask in their chat, its owner's credit not lent there, the search reaches no vendor, charges nothing, and asks its owner on a card",
         shared.status == 200
+            && joined.status == 200
             && unlent.status == 200
             && unreached
             && asked.contains(": 403 ")
             && asked.contains("Asked your owner, on a card in the chat")
             && card["body"]["asks"] == op_id.as_str()
             && card["body"]["asker"] == ivy_id.as_str()
-            && entries(api, &op_id, "key:platform:").len() == 1
-            && lent.status == 200,
-        json!({ "reply": asked, "card": card, "unlent": unlent.status, "lent": lent.status }),
+            && entries(api, &op_id, "key:platform:").len() == 1,
+        json!({ "reply": asked, "card": card, "shared": shared.status, "joined": joined.status, "unlent": unlent.status }),
     );
     s.ai.transcripts(false);
     shell_ui(s, api, &op, &op_session, &agent)?;
