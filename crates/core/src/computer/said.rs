@@ -4,7 +4,7 @@
 //! is literally true.
 
 use fragment_proto::computer::ComputerNotice;
-use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel};
+use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, Until};
 use serde_json::{Map, Value};
 
 use crate::computer::limits::SET_ASIDE_KEPT_MS;
@@ -34,6 +34,13 @@ fn body(key: &str, value: impl Into<Value>) -> Value {
     let mut m = Map::new();
     m.insert(key.to_string(), value.into());
     Value::Object(m)
+}
+
+/// An awake notice's Stop: `{agent, since}` (`AwakeStop`), that hold's.
+fn stop_hold(agent: &str, since: i64) -> Value {
+    let mut b = body("agent", agent);
+    b["since"] = since.into();
+    b
 }
 
 /// The OK of a notice that its newest save did not fit its disk:
@@ -178,6 +185,17 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
         ComputerNotice::Unreached { dns_since: Some(since), .. } => Notice {
             text: Some(format!("For {}, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work.", span(f.now_ms.saturating_sub(*since)))),
             ..notice("unreached:dns".into(), "unreached", NoticeLevel::Warn, "Your computer can't look up web addresses".into())
+        },
+        // what its agent asked, in its agent's open chat (FIN-1198): calm,
+        // its agent's own words, its countdown, and Stop, which ends the
+        // hold at once: it then sleeps as it would have with none (an open
+        // chat's wait still applies), so its words promise no "now"
+        ComputerNotice::Awake { agent, reason, since, until } => Notice {
+            text: Some(format!("Your agent asked, for: {reason}")),
+            until: Some(Until { at: *until, said: "It can sleep again".into() }),
+            actions: vec![NoticeAction::post("Stop", at("awake/stop"), stop_hold(agent, *since)).done("Stopped. Your computer will sleep once it's idle.")],
+            agent: Some(agent.clone()),
+            ..notice(format!("awake:{agent}:{since}"), "awake", NoticeLevel::Info, "Your computer is staying awake".into())
         },
         ComputerNotice::Unreached { from, to, .. } => {
             let (from, to) = (from.unwrap_or(f.now_ms), to.unwrap_or(f.now_ms));
