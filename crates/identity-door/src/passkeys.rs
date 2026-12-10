@@ -354,7 +354,7 @@ impl Passkeys {
                 return Err(PasskeyError::Refused("that passkey is another account's"));
             }
             st.invites.remove(at);
-            st.accounts.push(Account { id: account, email: email.clone(), created_at_s: now_s, passkeys: vec![passkey.clone()], spent: vec![] });
+            st.accounts.push(Account { id: account, email: email.clone(), created_at_s: now_s, passkeys: vec![passkey.clone()], spent: vec![], backup: None });
             Ok(())
         })?;
         // its id, never its email: the door's log names no one
@@ -482,7 +482,7 @@ mod tests {
         assert!(p.invite("x@example.com", 30, 1_000).is_err() && p.invite("x@example.com", INVITE_TTL_MAX_S + 1, 1_000).is_err());
         p.store
             .change(|st| -> Result<(), PasskeyError> {
-                st.accounts.push(Account { id: Uuid::new_v4(), email: "cy@example.com".into(), created_at_s: 0, passkeys: vec![], spent: vec![] });
+                st.accounts.push(Account { id: Uuid::new_v4(), email: "cy@example.com".into(), created_at_s: 0, passkeys: vec![], spent: vec![], backup: None });
                 Ok(())
             })
             .unwrap();
@@ -513,7 +513,7 @@ mod tests {
 
         p.store
             .change(|st| -> Result<(), PasskeyError> {
-                st.accounts.push(Account { id: Uuid::new_v4(), email: "gil@example.com".into(), created_at_s: 0, passkeys: vec![], spent: vec![] });
+                st.accounts.push(Account { id: Uuid::new_v4(), email: "gil@example.com".into(), created_at_s: 0, passkeys: vec![], spent: vec![], backup: None });
                 Ok(())
             })
             .unwrap();
