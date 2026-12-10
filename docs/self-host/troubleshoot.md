@@ -311,8 +311,8 @@ curl -sS -o /dev/null -m 10 -w '%{http_code}\n' https://example.com
 
 The first lists the DNS servers macOS knows: your network's, and
 Tailscale's `100.100.100.100` if it's there. The second prints `200`
-when the Mac can look names up. With DNS out, it says `Could not
-resolve host`, or that resolving timed out.
+when all is well. If the Mac's DNS is out, it says `Could not resolve
+host`, or that resolving timed out.
 
 Then in the box:
 
@@ -322,10 +322,15 @@ curl -sS -o /dev/null -m 10 -w '%{http_code}\n' https://example.com
 ```
 
 `resolvectl` prints the name's addresses within a second or two, and
-`curl` prints `200`. With DNS out, `resolvectl` fails with `resolve call
-failed`, and `curl` fails as on the Mac.
+`curl` prints `200`. If the box's DNS is out, `resolvectl` fails with
+`resolve call failed`, and `curl` can't resolve the host either.
 
-**Fix:** if the Mac's own check fails, fix its DNS:
+It's DNS only when a lookup fails: `Could not resolve host`, resolving
+timed out, or `resolve call failed`. If names resolve but `curl` still
+fails, DNS is fine and this entry doesn't apply: check the Mac's
+internet connection.
+
+**Fix:** if the Mac can't resolve names, fix its DNS:
 
 - If its servers are your router's, or your network's own resolver,
   that resolver is down or unreachable: restart it, or ask whoever runs
@@ -334,21 +339,19 @@ failed`, and `curl` fails as on the Mac.
   answer, set working ones, or clear them to use the router's again.
   In System Settings, that's Network, the Mac's connection, Details,
   DNS. Over SSH, `networksetup -listallnetworkservices` names the
-  Mac's connections. With yours in place of `Ethernet`, this shows the
-  servers set by hand, then sets one, `192.0.2.53` here:
+  Mac's connections. Replace `Ethernet` with yours, and
+  `<resolver address>` with the address of a DNS server that answers:
 
   ```sh
   networksetup -getdnsservers "Ethernet"
-  sudo networksetup -setdnsservers "Ethernet" 192.0.2.53
+  sudo networksetup -setdnsservers "Ethernet" <resolver address>
   ```
 
+  The first shows the servers set by hand.
   `sudo networksetup -setdnsservers "Ethernet" empty` clears them, so
   the Mac uses the servers your router hands out.
 
 Run the Mac's check again until it prints `200`.
-
-If the Mac's check passes but the box's still fails a few minutes later,
-restart the VM ([operate.md](operate.md#start-stop-and-restart)).
 
 **Once DNS is back:** nothing needs a restart: not Fragment, the engine
 or the VM. The box looks names up again within seconds. To clear any
@@ -358,8 +361,14 @@ failed answer it kept, in the box:
 sudo resolvectl flush-caches
 ```
 
-A request that was already waiting when DNS came back still fails at
-the end of its wait. Ask the agent to try again.
+Then run the box's check again. If the Mac resolves names but
+`resolvectl` in the box still fails a few minutes later, restart the VM
+([operate.md](operate.md#start-stop-and-restart)). That stops every
+awake agent's computer, which loses what it did since its last save, so
+do it when agents are quiet.
+
+A request that was already waiting when DNS came back may still fail
+at the end of its wait. If it does, ask the agent to try again.
 
 **To confirm it's fixed:** run the box's check again: `resolvectl`
 prints addresses, and `curl` prints `200`. Then ask an agent to open a
