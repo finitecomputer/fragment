@@ -1249,8 +1249,7 @@ impl FragmentCell {
     }
 
     /// The invite waiting on `email`, met by `identity`, a person who signs
-    /// in as it and accepted it (the registry's `AnswerInvite`, a yes; or, for an
-    /// invite from before invites waited for a yes, just signed in as it):
+    /// in as it and accepted it (the registry's `AnswerInvite`, a yes):
     /// a member at the role it said, added by its maker, and a stronger
     /// role they hold kept; either way it is spent, and its owner's list
     /// counts it no more. 404 when none waits (revoked, expired, or met

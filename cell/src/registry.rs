@@ -171,9 +171,8 @@ impl DurableObject for RegistryCell {
     }
 
     /// Sign-in's sweep of expired rows (signin.rs), off every request, the
-    /// seat holders' plans pushed (orgs.rs), the invite claims a sign-in
-    /// could not make tried again (invites.rs), and every person's Vault
-    /// asked to bind its grants from before lives (vaults.rs). A failed run of any
+    /// seat holders' plans pushed (orgs.rs), and every person's Vault asked
+    /// to bind its grants from before lives (vaults.rs). A failed run of any
     /// is logged and arms its next itself; failing that too, the alarm
     /// fails and the node retries it.
     async fn alarm(&self) -> Result<Response> {
@@ -204,10 +203,6 @@ impl DurableObject for RegistryCell {
         if let Err(e) = self.comps_alarm().await {
             console_error!("the registry's comps' ends failed ({:?})", e.code);
             self.sync_later().await.map_err(|e| Error::RustError(e.message))?;
-        }
-        if let Err(e) = self.claims_alarm().await {
-            console_error!("the registry's kept invite claims failed ({:?})", e.code);
-            self.claims_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         if let Err(e) = self.vaults_alarm().await {
             console_error!("the registry's binding of Vault grants from before lives failed ({:?})", e.code);
@@ -803,10 +798,6 @@ impl RegistryCell {
             TestHook::E2ePeople(page) => Ok(json!(self.e2e_people(page.after.as_deref())?)),
             TestHook::E2eIs(identity) => Ok(json!({ "e2e": self.is_e2e(&identity)? })),
             TestHook::Schema => crate::schema::view(self.state.storage().sql(), &fragment_core::migrate::REGISTRY),
-            TestHook::InvitesBefore(email) => {
-                let made = self.rows::<Value>("UPDATE invites_waiting SET role = NULL, title = NULL, sharer = NULL WHERE email = ? RETURNING fragment", vec![email.into()])?;
-                Ok(json!({ "before": made.len() }))
-            }
             TestHook::CompEnds(email) => {
                 let ends = self.rows::<Value>("SELECT until_ms FROM org_members WHERE email = ? AND comped = 1 ORDER BY added_at, id", vec![signin::email_of(&email).unwrap_or_default().into()])?;
                 Ok(json!({ "ends": ends.iter().map(|r| r["until_ms"].clone()).collect::<Vec<_>>() }))

@@ -338,8 +338,7 @@ impl Call for AgentWake {
 
 /// The invite waiting on `email` here, answered by the person `identity`,
 /// who signs in as it, verified (registry/invites.rs): `yes`, they accept
-/// it (or, for an invite from before invites waited for a yes, signed in
-/// as it and meet it), and their `agents` come in with them (decision 64),
+/// it, and their `agents` come in with them (decision 64),
 /// at most `AGENTS_PER_OWNER_MAX`; no, they decline it. 404 when none
 /// waits. A yes answers the role they hold now, in the life the claim was
 /// made in (`Claimed`); a no, none.

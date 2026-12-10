@@ -536,10 +536,6 @@ pub(crate) enum TestHook {
     /// The steps its schema holds (schema.rs `view`), answered by a
     /// registry that refuses its schema too.
     Schema,
-    /// Makes every invite waiting on this email one mailed before invites
-    /// waited for a yes (decision 63: no role, title or sharer kept), which
-    /// a sign-in as it still meets (`{before}`: how many).
-    InvitesBefore(String),
     /// When each comped seat held by, or offered to, this email ends by
     /// itself (`{ends}`, each null when it never does), which no route
     /// shows.

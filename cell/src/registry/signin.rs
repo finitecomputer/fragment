@@ -538,8 +538,6 @@ impl RegistryCell {
         let key = PersonKey::make(&self.env).await?;
         self.sweep_by(js::now_ms() + SESSION_TTL_MS).await?;
         let done = self.finish(&b.state, &b.issuer, &signed_in.user.id, &email, claims.sid.as_deref(), key)?;
-        let person = self.person_by_email(&email)?.ok_or_else(|| CellError::host("a sign-in's email names no one after it"))?;
-        self.meet_invites(&email, &person).await?;
         self.arm_syncs().await?;
         Ok(done)
     }
@@ -658,7 +656,6 @@ impl RegistryCell {
         }
         let (identity, created) = self.person_for(levers::E2E_ISSUER, email, email, key)?;
         let token = self.new_session(&identity, None, None, None, None, js::now_ms() + SESSION_TTL_MS)?;
-        self.meet_invites(email, &identity).await?;
         self.arm_syncs().await?;
         Ok(E2eSignedIn { token, identity, created })
     }
