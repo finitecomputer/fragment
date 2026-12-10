@@ -1,7 +1,7 @@
 //! Its agent's tools (fragment_core::tools::agent), read-only, each a call
-//! of the platform's API through its egress as its agent: whom a call is
-//! for is the egress's to decide (runs_on.rs `asked`, `mandate::signs`),
-//! never the tool's, so it names no one.
+//! of the platform's API through its egress as its agent, its owner's
+//! work (`Ask::path_for`): whose it may be is the egress's to decide
+//! (runs_on.rs `asked`, `mandate::signs`), never the tool's.
 
 use finite_agent::tools::{ToolProvider, ToolSpec};
 use finite_agent::{anyhow, async_trait};
@@ -15,9 +15,15 @@ use worker::Method;
 use super::Egress;
 use crate::js;
 
-/// The platform's tools, through its agent's egress.
+/// The most of a file it reads: the engine shows its model far less
+/// (`ToolLimits::result_bytes`), and no route bounds a file's bytes.
+const FILE_READ_MAX_BYTES: usize = 64 * 1024;
+
+/// The platform's tools, through its agent's egress, for its owner (an
+/// npub).
 pub(super) struct FragmentTools {
     pub(super) egress: Egress,
+    pub(super) owner: String,
 }
 
 impl FragmentTools {
@@ -27,7 +33,7 @@ impl FragmentTools {
             "POST" => Method::Post,
             _ => Method::Get,
         };
-        self.egress.text(method, &ask.path, ask.body.as_ref()).await.map_err(|e| e.message)
+        self.egress.text(method, &ask.path_for(&self.owner), ask.body.as_ref()).await.map_err(|e| e.message)
     }
 
     async fn read<T: DeserializeOwned>(&self, ask: &Ask) -> Result<T, String> {
@@ -63,7 +69,8 @@ impl ToolProvider for FragmentTools {
                 Ok(agent::answered(&self.read::<Value>(&ask).await?))
             }
             Call::Read { path: None, .. } => Ok(agent::files(&self.read::<Value>(&first).await?)),
-            Call::Read { path: Some(_), .. } | Call::Quote(_) => self.text(&first).await,
+            Call::Read { path: Some(_), .. } => self.egress.text_within(&first.path_for(&self.owner), FILE_READ_MAX_BYTES).await.map_err(|e| e.message),
+            Call::Quote(_) => self.text(&first).await,
             Call::Search(_) => Ok(agent::found(&self.read::<FoundAcross>(&first).await?)),
         }
     }

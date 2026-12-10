@@ -154,29 +154,57 @@ impl Egress {
         }
     }
 
-    /// `method path`'s answer as text; one that is not 2xx is an error:
-    /// `invalid_request`, `forbidden` and `not_found` for a 400, 403 and
-    /// 404 (for good: `again`), `conflict` for a 409 (an id posted before
-    /// with another body), else `upstream_failed`, each in its words.
+    /// `method path`'s answer as text; one that is not 2xx is an error
+    /// (`answered`).
     async fn text(&self, method: Method, path: &str, body: Option<&Value>) -> CellResult<String> {
         let mut resp = self.send("api", method.clone(), &format!("http://api.fragment.internal{path}"), body, None).await?;
         let status = resp.status_code();
         let text = resp.text().await?;
-        let code = match status {
-            200..=299 => return Ok(text),
-            400 => ErrorCode::InvalidRequest,
-            403 => ErrorCode::Forbidden,
-            404 => ErrorCode::NotFound,
-            409 => ErrorCode::Conflict,
-            _ => ErrorCode::UpstreamFailed,
-        };
-        Err(CellError::new(code, format!("{method:?} {path}: {status} {}", clip_utf8(&text, 200))))
+        answered(&method, path, status, text)
+    }
+
+    /// `GET path`'s answer as `text`'s, read no further than its first
+    /// `max` bytes (a file's, which no route bounds): cut there at a
+    /// character's edge, bytes not UTF-8 replaced.
+    async fn text_within(&self, path: &str, max: usize) -> CellResult<String> {
+        use futures_util::StreamExt;
+        let mut resp = self.send("api", Method::Get, &format!("http://api.fragment.internal{path}"), None, None).await?;
+        let status = resp.status_code();
+        let mut bytes = Vec::new();
+        match resp.body() {
+            ResponseBody::Stream(_) => {
+                let mut chunks = resp.stream()?;
+                while bytes.len() <= max {
+                    let Some(chunk) = chunks.next().await else { break };
+                    bytes.extend(chunk?);
+                }
+            }
+            _ => bytes = resp.bytes().await?,
+        }
+        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(max)]).into_owned();
+        answered(&Method::Get, path, status, clip_utf8(&text, max).to_string())
     }
 
     async fn api_as<T: DeserializeOwned>(&self, path: &str) -> CellResult<T> {
         let text = self.text(Method::Get, path, None).await?;
         crate::json_text(&text).map_err(|e| CellError::host(format!("{path}: {e}")))
     }
+}
+
+/// An API answer's text, or, one not 2xx, an error: `invalid_request`,
+/// `forbidden` and `not_found` for a 400, 403 and 404 (for good: `again`),
+/// `conflict` for a 409 (an id posted before with another body), else
+/// `upstream_failed`, each in its words.
+fn answered(method: &Method, path: &str, status: u16, text: String) -> CellResult<String> {
+    let code = match status {
+        200..=299 => return Ok(text),
+        400 => ErrorCode::InvalidRequest,
+        403 => ErrorCode::Forbidden,
+        404 => ErrorCode::NotFound,
+        409 => ErrorCode::Conflict,
+        _ => ErrorCode::UpstreamFailed,
+    };
+    Err(CellError::new(code, format!("{method:?} {path}: {status} {}", clip_utf8(&text, 200))))
 }
 
 /// The model route, streaming (`model`), on the deployment's default route,
@@ -668,7 +696,7 @@ impl FiniteAgentCell {
         let now = String::from(js_sys::Date::new(&JsValue::from_f64(asked_at as f64)).to_iso_string());
         let input = TurnInput { system: &system, scope: &scope, chat_id: &t.fragment, chat_title: &title, now_iso: &now, user_message: &message.text };
         #[allow(clippy::arc_with_non_send_sync)]
-        let tools = Arc::new(tools::FragmentTools { egress: egress.clone() });
+        let tools = Arc::new(tools::FragmentTools { egress: egress.clone(), owner: owner.clone() });
         let ran = run_turn(input, &TurnConfig::new(DEFAULT_ROUTE), memory.clone(), provider, tools, drafts, cut.clone()).await;
         if cut.is_cancelled() {
             return Ok(Outcome::Stopped);

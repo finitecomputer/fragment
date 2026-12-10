@@ -1,13 +1,16 @@
 //! The platform's agent's tools (cell/src/finite_agent/object/tools.rs):
 //! it reads the fragments it may, each tool a call or two of the
-//! platform's API signed as it, for whoever its turn is for (runs_on.rs
-//! `asked`, `mandate::signs`: its owner, with their role at most an
-//! editor's, or the one person whose ask is open). Read-only: of a
-//! fragment's operations it calls the queries `fragment mcp` serves
-//! read-only to that role (`super::tool`), never a mutation or a job.
-//! Each answer is words for its model, compact; the engine cuts each to
-//! its turn's bound (crates/finite-agent `ToolLimits`).
+//! platform's API signed as it, its owner's work (`for`, as a computer's
+//! agent's CLI names its owner: `Ask::path_for`), whose its egress decides
+//! (runs_on.rs `asked`, `mandate::signs`: its owner's, with their role at
+//! most an editor's, or the one person's whose ask is open). Read-only: of
+//! a fragment's operations it calls the queries `fragment mcp` serves
+//! read-only to that role (`super::tool`), by the route that runs a query
+//! alone, never a mutation or a job. Each answer is words for its model,
+//! compact; the engine cuts each to its turn's bound (crates/finite-agent
+//! `ToolLimits`).
 
+use crate::mandate;
 use fragment_proto::search::{FoundAcross, Reached};
 use fragment_proto::{valid_fragment_name, valid_op_name, FragmentKind, FragmentList, FragmentStatus};
 use serde_json::{json, Map, Value};
@@ -79,6 +82,18 @@ pub struct Ask {
 impl Ask {
     fn get(path: String) -> Ask {
         Ask { method: "GET", path, body: None }
+    }
+
+    /// Its path as sent, `owner`'s work: named in `for` where the platform
+    /// honors it (`mandate::honors_for`), as a computer's agent's CLI names
+    /// its owner (cli/src/api.rs `Signer::path`), so that its egress holds
+    /// it to whose ask is open, never to the agent's own memberships.
+    pub fn path_for(&self, owner: &str) -> String {
+        if !mandate::honors_for(self.method, &self.path) {
+            return self.path.clone();
+        }
+        let sep = if self.path.contains('?') { '&' } else { '?' };
+        format!("{}{sep}for={}", self.path, url::form_urlencoded::byte_serialize(owner.as_bytes()).collect::<String>())
     }
 }
 
@@ -161,12 +176,14 @@ impl Call {
 
 /// A query's call, `id` its fresh id, once its fragment's `status` says it
 /// is one its caller may call read-only (the mapping `fragment mcp`
-/// serves); else why not, in words.
+/// serves); else why not, in words. It goes by the route that runs a
+/// query alone (`reads`), which checks its kind as it runs: a fragment
+/// that deployed it as a write since is refused there.
 pub fn query(status: &FragmentStatus, operation: &str, input: Value, id: &str) -> Result<Ask, String> {
     let name = &status.name;
     let Some(decl) = status.code.operations.get(operation) else { return Err(format!("{name} has no query {operation:?}: {DESCRIBE} lists them.")) };
     match tool(operation, decl, status.role, false) {
-        Ok(_) => Ok(Ask { method: "POST", path: format!("/api/f/{name}/ops/{operation}"), body: Some(json!({ "id": id, "input": input })) }),
+        Ok(_) => Ok(Ask { method: "POST", path: format!("/api/f/{name}/reads/{operation}"), body: Some(json!({ "id": id, "input": input })) }),
         Err(NotTool::Writes) => Err(format!("{operation} changes {name}: your tools only read.")),
         Err(NotTool::Role(r)) => Err(format!("{operation} is for {name}'s {}s, and you are its {}.", r.as_str(), status.role.as_str())),
         Err(NotTool::Undescribed) => Err(format!("{name} says nothing of what {operation} does, so it is no tool.")),
@@ -305,6 +322,23 @@ mod tests {
         assert!(Call::read("fragment-write", args(json!({}))).is_err());
     }
 
+    /// Goal: each call is its owner's work where the platform takes whom
+    /// an agent acts for, so its egress holds it to whose ask is open (a
+    /// fragment's status, the list, a file, a search, a query), and
+    /// elsewhere (a quote) it names no one.
+    #[test]
+    fn a_call_names_its_owner_where_the_platform_takes_it() {
+        let args = |v: Value| v.as_object().cloned().unwrap();
+        let sent = |name: &str, v: Value| Call::read(name, args(v)).map(|c| c.ask().path_for("npub1o"));
+        assert_eq!(sent(LIST, json!({})), Ok("/api/fragments?for=npub1o".into()));
+        assert_eq!(sent(DESCRIBE, json!({ "fragment": "bees--k3x9" })), Ok("/api/f/bees--k3x9/status?for=npub1o".into()));
+        assert_eq!(sent(READ, json!({ "fragment": "bees--k3x9", "path": "a.md" })), Ok("/api/f/bees--k3x9/file?path=a.md&for=npub1o".into()));
+        assert_eq!(sent(SEARCH, json!({ "q": "x", "in": ["bees--k3x9"] })), Ok("/api/search?for=npub1o".into()));
+        assert_eq!(sent(QUOTE, json!({ "items": [] })), Ok("/api/ledger/quote".into()), "a route that takes no one's word");
+        let read = Ask { method: "POST", path: "/api/f/bees--k3x9/reads/guide".into(), body: None };
+        assert_eq!(read.path_for("npub1o"), "/api/f/bees--k3x9/reads/guide?for=npub1o");
+    }
+
     /// Goal: a query is called only where `fragment mcp` would serve it
     /// read-only to the caller's role; a mutation, a job, a role above
     /// theirs or an undescribed one is refused in words, and nothing is
@@ -315,7 +349,7 @@ mod tests {
         let ops = json!({ "guide": op("query", "viewer"), "add": op("mutation", "editor"), "audit": op("query", "owner"), "quiet": { "kind": "query", "role": "viewer" } });
         let s = status(Role::Editor, ops);
         let asked = query(&s, "guide", json!({ "k": 1 }), "fa:1");
-        assert_eq!(asked, Ok(Ask { method: "POST", path: "/api/f/bees--k3x9/ops/guide".into(), body: Some(json!({ "id": "fa:1", "input": { "k": 1 } })) }));
+        assert_eq!(asked, Ok(Ask { method: "POST", path: "/api/f/bees--k3x9/reads/guide".into(), body: Some(json!({ "id": "fa:1", "input": { "k": 1 } })) }), "by the route that runs a query alone");
         assert!(query(&s, "add", json!({}), "fa:2").is_err_and(|e| e.contains("only read")));
         assert!(query(&s, "audit", json!({}), "fa:3").is_err_and(|e| e.contains("owners") && e.contains("editor")));
         assert!(query(&s, "quiet", json!({}), "fa:4").is_err_and(|e| e.contains("says nothing")));
