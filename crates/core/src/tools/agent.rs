@@ -43,7 +43,7 @@ pub fn offered() -> Vec<Value> {
         }),
         json!({
             "name": QUERY,
-            "description": "Call one of a fragment's queries, as fragment-describe lists them, and read its answer. Queries only read: nothing is changed.",
+            "description": "Call one of a fragment's queries, by a name fragment-describe lists, and read its answer. Queries only read: nothing is changed. A file is no query: fragment-read reads it.",
             "inputSchema": {
                 "type": "object",
                 "required": ["fragment", "operation"],
@@ -57,7 +57,7 @@ pub fn offered() -> Vec<Value> {
         }),
         json!({
             "name": READ,
-            "description": "A fragment's file at main, as text; with no `path`, its files, a path and its bytes each. A search result's source is a path you can read.",
+            "description": "A fragment's file at main, as text: a note, a page, its code. With no `path`, its files, a path and its bytes each. A search result's source is a path you can read whole.",
             "inputSchema": {
                 "type": "object",
                 "required": ["fragment"],
