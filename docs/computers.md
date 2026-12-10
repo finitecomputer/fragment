@@ -2044,11 +2044,12 @@ gates it.
   `BRIDGE_CLAUDE_HOME`: docs/bridge.md), as Hermes' user, with the
   person's sign-in, settings and auto memory, each agent in its own work
   directory.
-- **On a disk, its program comes off the disk with the boot**: a start
-  with a Claude agent reads the version its link names once, beside the
-  rest of the boot and as Hermes' user (`hermes-boot claude-warm`). The
-  disk's daemon fetches it in order into its cache on the container's own
-  disk, so the agent's first turn doesn't read it a miss at a time.
+- **On a disk, its program comes off the disk as the bridge starts**: a
+  start with a Claude agent reads the version its link names once, in
+  parts at once and as Hermes' user (`hermes-boot claude-warm`), once the
+  boot's own reads are done. The disk's daemon fetches it ahead into its
+  cache on the container's own disk, so the agent's first turn doesn't
+  read it a miss at a time.
 - **Its updates are Anthropic's**: Claude Code updates itself in the
   background, keeping the two newest versions, so a save carries one or
   two (about 270 MB each).

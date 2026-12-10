@@ -92,8 +92,11 @@ const BRIDGE_RESTARTS_MAX: u32 = 10;
 /// Readahead reads at most this many files.
 const READAHEAD_FILES_MAX: usize = 5_000;
 /// `claude-warm` reads at most this much of Claude Code's program (one
-/// version: about 230–300 MB).
+/// version: about 230–300 MB), in this many parts at once: each a
+/// sequential read the disk's daemon follows on its own, as many as it
+/// fetches ahead at once (FPAC v0.1.4's AHEAD_WINDOWS_MAX).
 const CLAUDE_WARM_BYTES_MAX: u64 = 1 << 30;
+const CLAUDE_WARM_PARTS: u64 = 4;
 /// The computer's agents are read again this often while awake: one
 /// assigned meanwhile has its profile, and is run, within about this
 /// (docs/computers.md). One `GET /api/computer`, answered by the Computer
@@ -581,15 +584,17 @@ fn readahead() -> ! {
     std::process::exit(0);
 }
 
-/// Claude Code's program, the version its link names, read once beside the
-/// boot (`boot_main`, on a disk, for a Claude agent), as Hermes' user. Its
-/// first start after a wake otherwise reads it off the disk a miss at a
-/// time (4–14 s on preview). Read in order, the disk's daemon fetches it
-/// ahead on eight connections into its cache, on this container's own disk,
-/// so the agent's first turn runs it from there. Nothing installed, nothing
-/// read; one it updates to while awake was written here, so it is local too.
+/// Claude Code's program, the version its link names, read once as the
+/// bridge starts (`boot_main`, on a disk, for a Claude agent), as Hermes'
+/// user. Its first start after a wake otherwise reads it off the disk a
+/// miss at a time (4–8 s on preview). Read in order, in parts at once, the
+/// disk's daemon fetches it ahead on many connections into its cache, on
+/// this container's own disk, and the agent's first turn waits only for
+/// what has not come yet. Begun before the boot's own reads were done, it
+/// held them up as long as it saved. Nothing installed, nothing read; a
+/// version it updates to while awake was written here, so it is local too.
 fn claude_warm() -> ! {
-    match warm(&claude_bin(), CLAUDE_WARM_BYTES_MAX) {
+    match warm(&claude_bin(), CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS) {
         Ok(None) => {}
         Ok(Some(w)) => ev!("claude.warmed", { "version": w.version, "bytes": w.bytes, "ms": w.ms }),
         Err(e) => ev!("claude.warm_failed", { "error": e }),
@@ -606,31 +611,48 @@ struct Warmed {
     ms: u64,
 }
 
-/// Reads the regular file `link` names to its end, at most `max` bytes, and
-/// keeps none of it. None when there is no such file.
-fn warm(link: &Path, max: u64) -> Result<Option<Warmed>, String> {
-    use std::io::Read;
+/// Reads the regular file `link` names, at most its first `max` bytes, in
+/// `parts` (at least one) contiguous parts at once, and keeps none of it.
+/// None when there is no such file.
+fn warm(link: &Path, max: u64, parts: u64) -> Result<Option<Warmed>, String> {
+    use std::os::unix::fs::FileExt;
     let t = Instant::now();
-    match std::fs::metadata(link) {
+    let said = |e: std::io::Error| format!("{}: {e}", link.display());
+    // looked at before it is opened: a pipe's open would wait for a writer
+    let m = match std::fs::metadata(link) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", link.display())),
         Ok(m) if !m.is_file() => return Err(format!("{}: not a file", link.display())),
-        Ok(_) => {}
-    }
+        r => r.map_err(said)?,
+    };
+    let f = std::fs::File::open(link).map_err(said)?;
     let version = std::fs::read_link(link).ok().and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
-    let f = std::fs::File::open(link).map_err(|e| format!("{}: {e}", link.display()))?;
-    let mut f = f.take(max);
-    let mut buf = vec![0u8; 1 << 20];
-    let mut bytes = 0u64;
-    // bounded by `max`
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => bytes += n as u64,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(format!("{}: {e}", link.display())),
-        }
-    }
+    let len = m.len().min(max);
+    let each = len.div_ceil(parts.max(1)).max(1);
+    let read = std::thread::scope(|s| {
+        let readers: Vec<_> = (0..len)
+            .step_by(each as usize)
+            .map(|from| {
+                let f = &f;
+                s.spawn(move || -> std::io::Result<u64> {
+                    let (mut at, to) = (from, (from + each).min(len));
+                    let mut buf = vec![0u8; 1 << 20];
+                    // bounded by `to`
+                    while at < to {
+                        let want = ((to - at) as usize).min(buf.len());
+                        match f.read_at(&mut buf[..want], at) {
+                            Ok(0) => break,
+                            Ok(n) => at += n as u64,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(at - from)
+                })
+            })
+            .collect();
+        readers.into_iter().map(|r| r.join().unwrap_or_else(|_| Err(std::io::Error::other("a reader panicked")))).sum::<std::io::Result<u64>>()
+    });
+    let bytes = read.map_err(said)?;
     Ok(Some(Warmed { version, bytes, ms: t.elapsed().as_millis() as u64 }))
 }
 
@@ -1862,11 +1884,6 @@ async fn boot_main() {
         tokio::time::sleep(Duration::from_millis(backoff.next_ms())).await;
     };
     let hermes_agents = agents::hermes(&agents);
-    // On a disk, Claude Code's program comes off it beside the rest of the
-    // boot, for a Claude agent's first turn (`claude_warm`)
-    if fragment_bridge::disk::wanted() && agents::any_of_claude(&agents) {
-        spawn_claude_warm();
-    }
     let mut credential_env = computer.credential_env.clone();
     let mut route = hermes::Route::new(&model, computer.models.as_ref());
     ev!("boot.model_ids", { "given": computer.models.is_some(), "ids": route.ids });
@@ -1950,6 +1967,11 @@ async fn boot_main() {
     };
     let mut ready_now = write_ready(&agents, &published, &failed_connections, &home);
     let mut bridge = spawn_bridge(card_timeout_s);
+    // On a disk, Claude Code's program comes off it as the bridge starts,
+    // for a Claude agent's first turn (`claude_warm`)
+    if fragment_bridge::disk::wanted() && agents::any_of_claude(&agents) {
+        spawn_claude_warm();
+    }
     let Some(gateway) = start_gateway(&home) else { fail("no gateway") };
     tokio::spawn(answer_holds(quiet.clone(), ids));
     ev!("boot.ready", { "ms": t0.elapsed().as_millis() as u64 });
@@ -2459,10 +2481,10 @@ mod tests {
     }
 
     /// Goal: Claude Code's program, as its link names it, is read whole once
-    /// (`claude-warm`). Valid: the version the link names, read to its end;
-    /// a file in place of the link is read too. Invalid: no install reads
-    /// nothing; a link to what is no file is refused. Bound: no more than
-    /// `max` is read.
+    /// (`claude-warm`). Valid: the version the link names, every byte once
+    /// whatever the parts; a file in place of the link is read too.
+    /// Invalid: no install reads nothing; a link to what is no file is
+    /// refused. Bound: no more than `max` is read.
     #[test]
     fn claude_warm_reads_the_version_its_link_names() {
         let root = std::env::temp_dir().join(format!("hermes-boot-claude-warm-{}", std::process::id()));
@@ -2471,28 +2493,31 @@ mod tests {
         std::fs::create_dir_all(&versions).unwrap();
         std::fs::create_dir_all(root.join(".local/bin")).unwrap();
         let link = root.join(".local/bin/claude");
-        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap().is_none(), "nothing installed, nothing read");
+        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap().is_none(), "nothing installed, nothing read");
 
-        std::fs::write(versions.join("2.1.316"), vec![7u8; 3 << 20]).unwrap();
+        std::fs::write(versions.join("2.1.316"), vec![7u8; (3 << 20) + 1]).unwrap();
         std::fs::write(versions.join("2.1.317"), vec![7u8; 5]).unwrap();
         std::os::unix::fs::symlink(versions.join("2.1.316"), &link).unwrap();
-        let w = warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap().unwrap();
-        assert_eq!((w.version.as_deref(), w.bytes), (Some("2.1.316"), 3 << 20));
-        assert_eq!(warm(&link, 1 << 20).unwrap().unwrap().bytes, 1 << 20, "at most max");
+        let w = warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap().unwrap();
+        assert_eq!((w.version.as_deref(), w.bytes), (Some("2.1.316"), (3 << 20) + 1), "every byte once, in parts");
+        for parts in [0, 1, 3, 64] {
+            assert_eq!(warm(&link, CLAUDE_WARM_BYTES_MAX, parts).unwrap().unwrap().bytes, (3 << 20) + 1, "in {parts} parts");
+        }
+        assert_eq!(warm(&link, 1 << 20, CLAUDE_WARM_PARTS).unwrap().unwrap().bytes, 1 << 20, "at most max");
 
         // updated while awake: the next start reads the version it names now
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(versions.join("2.1.317"), &link).unwrap();
-        let w = warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap().unwrap();
+        let w = warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap().unwrap();
         assert_eq!((w.version.as_deref(), w.bytes), (Some("2.1.317"), 5));
 
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&versions, &link).unwrap();
-        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap_err().ends_with("not a file"));
+        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap_err().ends_with("not a file"));
 
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, b"#!/bin/sh\n").unwrap();
-        let w = warm(&link, CLAUDE_WARM_BYTES_MAX).unwrap().unwrap();
+        let w = warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap().unwrap();
         assert_eq!((w.version, w.bytes), (None, 10));
 
         let _ = std::fs::remove_dir_all(&root);
