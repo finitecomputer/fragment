@@ -1465,6 +1465,53 @@ async fn a_claude_agents_turn_waits_for_none_of_hermes_steps() {
     assert!(!c.logs().contains("\"turn.dropped\""), "no turn dropped");
 }
 
+/// Goal: a stop while Hermes' steps still run, a Claude agent's turn begun
+/// beside them, is the ordered one at once: the bridge told, the disk's
+/// final flush, the exit. Invalid before: the boot took SIGTERM only once
+/// its steps were done, so a step still waiting (juniper's files, held)
+/// held the stop past its bound, the bridge running on.
+#[tokio::test]
+#[ignore = "needs Docker (privileged: FUSE, loop devices): cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_stop_while_hermes_steps_run_flushes_at_once() {
+    if support::platform() != "linux/amd64" {
+        eprintln!("disk: skipped on {}: the image's FPAC has no arm64 build (images/hermes/Dockerfile)", support::platform());
+        return;
+    }
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let fake = Fake::start("0.0.0.0:0", &["juniper"]).await;
+    let workshop = fake.chat("workshop", &["rowan"]);
+    fake.add_agent_with("rowan", r#"{"tier":"cheap","runtime":"claude"}"#);
+    let asked = fake.say(&workshop, &person("paul"), json!({ "text": "hello rowan" }));
+    let turn = fragment_bridge::records::turn_id("rowan--k3x9", &workshop, "chat", asked["seq"].as_u64().unwrap());
+    fake.with(|w| w.hold_files_of.insert("juniper--k3x9".into()));
+    let model = Model::start("0.0.0.0:0").await;
+    let remote = support::fpac::Remote::start(&PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fpac-remote")).await;
+    let forwarder = support::fpac::Forwarder::start(&docker(), &hermes_tag(), &remote);
+    let route = format!("fpac.fragment.internal:{}", forwarder.ip);
+    let c = Container::run_with(Runtime::Hosted, &hermes_tag(), fake.addr.port(), model.addr.port(), &[("FRAGMENT_DISK", "fpac")], &["--privileged", "--add-host", &route]);
+
+    fake.until(180_000, "rowan's Claude turn", |w| w.bodies(&workshop, "work", "turn.prompt").iter().any(|p| p["turn"] == turn && p["prompt"] == "install")).await;
+    // on a disk the Claude turn may come before the boot asks for juniper's files
+    fake.until(60_000, "Hermes' steps held at juniper's files", |w| w.files_held > 0).await;
+    let Some((took, code)) = stopped_within(&c, Duration::from_secs(60)).await else {
+        let stuck = still_running(&c);
+        let _ = Command::new(docker()).args(["kill", &c.id]).output();
+        panic!("no exit within 60 s of its signal; still running:\n{stuck}\nthe container said:\n{}", c.logs());
+    };
+    let events = events_since(&c.logs(), 0);
+    let flushed = events.iter().find(|e| e["event"] == "boot.disk_flushed").unwrap_or_else(|| panic!("no disk_flushed; the container said:\n{}", c.logs()));
+    eprintln!("disk: exited {code} {:.1} s after its signal; {flushed}", took.as_secs_f64());
+    assert_eq!(code, 0, "{}", c.logs());
+    // within its signal's bound (5 s, docs/computers.md), with a runner's
+    // slack: before, it waited for the held request to give up (15 s,
+    // `HTTP_TIMEOUT_MS`)
+    assert!(took < Duration::from_secs(10), "at once, not after Hermes' steps: {took:?}");
+    assert_eq!((&flushed["flushed"], &flushed["unmounted"], &flushed["left"]), (&json!(true), &json!(true), &json!([])), "unmounted, nothing left: {flushed}");
+    let stopped = events.iter().find(|e| e["event"] == "boot.stopped").unwrap_or_else(|| panic!("no boot.stopped; the container said:\n{}", c.logs()));
+    assert_eq!((&stopped["booting"], &stopped["bridgeLeft"]), (&json!(true), &json!(false)), "stopped during the boot, the bridge told and gone first: {stopped}");
+    assert!(!events.iter().any(|e| e["event"] == "boot.ready"), "the boot never finished");
+}
+
 /// Goal (FIN-258): an agent whose `agent.json` names another runtime
 /// (Claude) gets no Hermes profile and no desktop, and the bridge's ready
 /// file names it at once: its turns go to the runtime it names, Claude

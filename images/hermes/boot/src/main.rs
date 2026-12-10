@@ -1915,9 +1915,43 @@ async fn boot_main() {
     // gateway's start, below): the restores are rounds of it
     let quiet = std::sync::Arc::new(Quiet::default());
     let restoring = Restoring::default();
-    // Taken from here on: a stop asked for while the bridge may run (below)
-    // is the ordered one (`stop`), the disk flushed, once the boot is done.
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
+    // A stop asked for while the boot's steps still run, the bridge maybe
+    // running its agents (below), stops at once, never held by a step: the
+    // bridge told first, as `stop` tells it, then the disk's final flush,
+    // which ends whatever else runs (the steps' Hermes Python, each its own
+    // process) before its daemon's signal. Once the steps are done, the
+    // loop's (`booted`).
+    let booting = std::sync::Arc::new(std::sync::Mutex::new(Booting::default()));
+    let (booted, boot_done) = tokio::sync::oneshot::channel::<()>();
+    let stop_booting = {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
+        let booting = booting.clone();
+        tokio::spawn(async move {
+            let signalled = tokio::select! {
+                biased;
+                _ = term.recv() => true,
+                _ = boot_done => false,
+            };
+            if !signalled {
+                return term;
+            }
+            let bridge = {
+                let mut b = booting.lock().expect("the boot's state is never poisoned");
+                b.stopping = true;
+                b.bridge
+            };
+            let t = Instant::now();
+            if let Some(pid) = bridge {
+                signal(pid, libc::SIGTERM);
+            }
+            // bounded by STOP_MS_MAX
+            while bridge.is_some_and(alive) && t.elapsed() < Duration::from_millis(STOP_MS_MAX) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            ev!("boot.stopped", { "ms": t.elapsed().as_millis() as u64, "booting": true, "bridgeLeft": bridge.is_some_and(alive) });
+            flush_and_exit().await
+        })
+    };
     // The other runtimes' agents wait for none of Hermes' steps below (its
     // profiles, its databases' leases and cut turns, its stored prompts):
     // once their own files are back, the bridge starts and runs them beside
@@ -1927,15 +1961,27 @@ async fn boot_main() {
     // links are read at its start; no screen is named before its profile.
     let early_bridge = {
         let others = agents.iter().any(|a| !agents::of_hermes(a));
-        let (api, agents, home, quiet, restoring) = (api.clone(), agents.clone(), home.clone(), quiet.clone(), restoring.clone());
+        let (api, agents, home, quiet, restoring, booting) = (api.clone(), agents.clone(), home.clone(), quiet.clone(), restoring.clone(), booting.clone());
         tokio::spawn(async move {
             if !others {
                 return None;
             }
             futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
             let done = restoring.lock().expect("the restores are never poisoned").done.clone();
-            publish_ready(Path::new(RUN), &agents, &done, &BTreeSet::new());
-            let bridge = spawn_bridge(card_timeout_s);
+            // its ready file unwritten, none starts here: one would read the
+            // last life's file, or none, and drop the turns of an agent it
+            // does not name; it starts below, as at any start
+            publish_ready(Path::new(RUN), &agents, &done, &BTreeSet::new())?;
+            // none once stopping (above), which tells the one started
+            let bridge = {
+                let mut b = booting.lock().expect("the boot's state is never poisoned");
+                if b.stopping {
+                    return None;
+                }
+                let bridge = spawn_bridge(card_timeout_s);
+                b.bridge = bridge.as_ref().map(Child::id);
+                bridge
+            };
             // On a disk, Claude Code's program comes off it as the bridge
             // starts, for a Claude agent's first turn (`claude_warm`)
             if fragment_bridge::disk::wanted() && agents::any_of_claude(&agents) {
@@ -2007,6 +2053,13 @@ async fn boot_main() {
             None
         }
     };
+    // the loop's stop from here on; or, one taken already, this waits for
+    // its exit
+    let _ = booted.send(());
+    let mut term = stop_booting.await.unwrap_or_else(|e| {
+        ev!("boot.stop_lost", { "error": e.to_string() });
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler")
+    });
     // each Hermes agent's profile is written before the gateway starts,
     // which serves every profile it finds then
     let mut published = {
@@ -2203,9 +2256,21 @@ async fn boot_main() {
     }
     ev!("boot.signal");
     stop(gateway, bridge.as_mut()).await;
-    // its disk's final flush, before the exit: whatever else runs (a
-    // browser in its own session, a terminal's job) ended first, so its
-    // daemon unmounts /data (FIN-1175)
+    flush_and_exit().await
+}
+
+/// A stop's own state while the boot's steps run (`boot_main`): asked for,
+/// and the bridge started meanwhile, if one was.
+#[derive(Default)]
+struct Booting {
+    stopping: bool,
+    bridge: Option<u32>,
+}
+
+/// Its disk's final flush, then the exit: whatever else runs (a browser in
+/// its own session, a terminal's job) ended first, so its daemon unmounts
+/// /data (FIN-1175).
+async fn flush_and_exit() -> ! {
     if let Some(f) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
         ev!("boot.disk_flushed", { "flushed": f.flushed, "unmounted": f.unmounted, "ms": f.ms, "termed": f.ended.termed, "killed": f.ended.killed, "left": f.ended.left });
     }
