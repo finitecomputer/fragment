@@ -1908,6 +1908,23 @@ async fn hermes_hooks_tell_sessions_apart() {
     assert!(preload.lines().any(|l| l == "hook_gate.install()"), "the gateway's preload installs hook_gate: {preload}");
 }
 
+/// Hermes' dashboard waits for a request (FIN-1203): pinned Hermes mounts
+/// it as its gateway is READY, as a wake's first turn begins, and its
+/// import held Python's lock beside that turn; a computer serves no one
+/// its routes are for. With the image's `dashboard_lazy.py` the READY
+/// warm-up starts nothing, and the mount waits for a first request.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn hermes_dashboard_waits_for_a_request() {
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let c = Container::idle(&hermes_tag());
+    let (code, report) = c.exec_code(&["/opt/hermes/.venv/bin/python", "-c", include_str!("dashboard_lazy.py")]);
+    assert_eq!(code, 0, "{report}");
+    // and the gateway's preload installs it before Hermes runs
+    let preload = c.exec_out(&["cat", "/opt/fragment/preload.py"]);
+    assert!(preload.lines().any(|l| l == "dashboard_lazy.install()"), "the gateway's preload installs dashboard_lazy: {preload}");
+}
+
 /// Goal (Paul, 2026-10-09: a time-based fallback "only if time-based
 /// fallback is built into hermes"): a tier agent whose model stalls, its
 /// call streaming nothing, switches to the route's `fallback` by Hermes'
