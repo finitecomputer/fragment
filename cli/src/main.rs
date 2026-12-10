@@ -2895,13 +2895,20 @@ fn run(cli: Cli) -> Result<()> {
             if let (Some(report), false) = (synced, j) {
                 report.print();
             }
-            let Deployed::Live { live_tip, .. } = deployed else {
+            let Deployed::Live { live_tip, changed, .. } = deployed else {
                 let dir = dir.as_deref().unwrap_or(Path::new("."));
                 anyhow::bail!("sync refused a mass deletion — deploy aborted before moving live. If the deletions are intended, run `fragment sync {} --dir {} --apply-mass-delete` first, then deploy again.", name, dir.display());
             };
-            let st = refused_live(&c, &name, &live_tip)?;
+            let st = refused_live(&c, &name, &live_tip, changed)?;
             let live_url = &st.urls.canonical;
-            json_exit(j, &json!({ "live": live_url, "liveTip": live_tip }));
+            let mut data = json!({ "live": live_url, "liveTip": live_tip });
+            if let Some(changed) = changed {
+                data["changed"] = json!(changed);
+            }
+            json_exit(j, &data);
+            if changed == Some(false) {
+                println!("{}", nothing_changed(&live_tip));
+            }
             println!("live: {live_url}");
             if let (Visibility::Link, Some(tok)) = (st.visibility, &st.view_token) {
                 println!("share link: {}", share_link(live_url, tok));
@@ -3871,7 +3878,16 @@ fn share_link(canonical: &str, token: &str) -> String {
 enum Deployed {
     /// the folder's sync refused a mass deletion, so nothing moved
     Guarded(sync::Report),
-    Live { synced: Option<sync::Report>, live_tip: String },
+    /// `changed`: whether the platform moved live (`Some(false)`: main's
+    /// files were live already, so nothing changed); `None` from a
+    /// platform that does not say
+    Live { synced: Option<sync::Report>, live_tip: String, changed: Option<bool> },
+}
+
+/// What `fragment deploy` says when it changed nothing, so neither a
+/// person nor an agent reads it as an update.
+fn nothing_changed(live_tip: &str) -> String {
+    format!("Nothing changed: live is still {}, which already holds main's files.", &live_tip[..12.min(live_tip.len())])
 }
 
 /// `fragment deploy`: syncs `dir` first when one is given (fragment.json
@@ -3893,19 +3909,22 @@ fn deploy(c: &api::Client, name: &str, dir: Option<&Path>, note: Option<&str>) -
     };
     let v: Value = c.call_as(c.post_json(&format!("/api/f/{name}/deploy"), &json!({ "note": note }))?)?;
     let live_tip = v["live"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("the platform's deploy named no live commit: {v}"))?.to_string();
-    Ok(Deployed::Live { synced, live_tip })
+    Ok(Deployed::Live { synced, live_tip, changed: v["changed"].as_bool() })
 }
 
 /// A fragment's status after a deploy to `live_tip`, or the refusal of
 /// what it put live: the deploy installed live (or refused its code)
-/// before it answered.
-fn refused_live(c: &api::Client, name: &str, live_tip: &str) -> Result<FragmentStatus> {
+/// before it answered. `changed` is the deploy's: one that moved nothing
+/// is not said to have moved live.
+fn refused_live(c: &api::Client, name: &str, live_tip: &str, changed: Option<bool>) -> Result<FragmentStatus> {
     let st: FragmentStatus = c.call_as(c.get(&format!("/api/f/{name}/status"))?)?;
     if let Some(why) = st.code.error.as_deref().filter(|_| st.code.sha.as_deref() != Some(live_tip)) {
-        return Err(anyhow::Error::new(CodedError {
-            code: Code::InvalidRequest,
-            msg: format!("live moved to {}, but the platform refused its code, so the last good code keeps serving: {why}", &live_tip[..12.min(live_tip.len())]),
-        }));
+        let short = &live_tip[..12.min(live_tip.len())];
+        let what = match changed {
+            Some(false) => format!("nothing changed: live is still {short}, and the platform refused its code"),
+            _ => format!("live moved to {short}, but the platform refused its code"),
+        };
+        return Err(anyhow::Error::new(CodedError { code: Code::InvalidRequest, msg: format!("{what}, so the last good code keeps serving: {why}") }));
     }
     Ok(st)
 }
@@ -4192,6 +4211,40 @@ mod tests {
             mock.take_requests(""),
             count(&[("GET storage-token", 1), ("GET branch", 1), ("GET files/metadata", 1), ("POST commit-pack", 1), ("POST deploy", 1), ("POST refresh", 1)])
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Goal: a deploy of a folder whose files live holds already commits
+    /// nothing and says nothing changed, naming live as it was; a deploy
+    /// that changes something says it changed. Method: the fake host
+    /// answers `changed` as the cell does; a deploy, the same deploy
+    /// again, then one after an edit, each one's answer and the second's
+    /// requests read.
+    #[test]
+    fn a_deploy_of_what_is_live_already_says_nothing_changed() {
+        let mock = crate::mockcs::start();
+        mock.seed_repo("t--k3x9", &[]);
+        let c = api::Client::new(&mock.url, auth::fixed(7));
+        let dir = std::env::temp_dir().join(format!("fragment-deploy-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("site")).unwrap();
+        std::fs::write(dir.join("site/index.html"), "<h1>one</h1>").unwrap();
+        let Deployed::Live { live_tip: first, changed, .. } = deploy(&c, "t--k3x9", Some(&dir), None).unwrap() else { panic!("a live deploy") };
+        assert_eq!(changed, Some(true), "the first deploy makes live");
+        mock.take_requests("");
+
+        let Deployed::Live { live_tip, changed, synced } = deploy(&c, "t--k3x9", Some(&dir), None).unwrap() else { panic!("a live deploy") };
+        assert_eq!((live_tip.as_str(), changed), (first.as_str(), Some(false)), "live where it was, and the answer says so");
+        assert!(synced.is_some_and(|r| r.pushed.is_empty()), "the folder's sync sent nothing");
+        let requests = mock.take_requests("");
+        assert_eq!(requests.get("POST commit-pack"), None, "no commit: {requests:?}");
+        assert_eq!(mock.branch("t--k3x9", "live"), Some(first.clone()));
+        assert_eq!(nothing_changed(&live_tip), format!("Nothing changed: live is still {}, which already holds main's files.", &first[..12]));
+
+        std::fs::write(dir.join("site/index.html"), "<h1>two</h1>").unwrap();
+        let Deployed::Live { live_tip, changed, .. } = deploy(&c, "t--k3x9", Some(&dir), None).unwrap() else { panic!("a live deploy") };
+        assert_eq!(changed, Some(true), "a deploy that changes something says so");
+        assert_ne!(live_tip, first);
         std::fs::remove_dir_all(&dir).ok();
     }
 
