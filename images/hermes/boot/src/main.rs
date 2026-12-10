@@ -590,8 +590,9 @@ fn readahead() -> ! {
 /// miss at a time (4–8 s on preview). Read in order, in parts at once, the
 /// disk's daemon fetches it ahead on many connections into its cache, on
 /// this container's own disk, and the agent's first turn waits only for
-/// what has not come yet. Begun before the boot's own reads were done, it
-/// held them up as long as it saved. Nothing installed, nothing read; a
+/// what has not come yet. It starts with the bridge, which runs a Claude
+/// agent beside Hermes' own steps (`boot_main`), and no sooner: the reads
+/// the bridge waits on would wait on it. Nothing installed, nothing read; a
 /// version it updates to while awake was written here, so it is local too.
 fn claude_warm() -> ! {
     match warm(&claude_bin(), CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS) {
@@ -1901,6 +1902,33 @@ async fn boot_main() {
     let card_timeout_s = hermes::card_timeout_s(env("HERMES_BOOT_CARD_TIMEOUT_S").as_deref());
     // HERMES_BOOT_SCREEN_IDLE_MS: a test's shorter idle bound for desktops
     let (screen_idle_ms, screen_idle_every_ms) = desktop::idle_bounds(env("HERMES_BOOT_SCREEN_IDLE_MS").as_deref());
+    // what a hold waits for, for its whole life (answered from the
+    // gateway's start, below): the restores are rounds of it
+    let quiet = std::sync::Arc::new(Quiet::default());
+    let restoring = Restoring::default();
+    // The other runtimes' agents wait for none of Hermes' steps below (its
+    // profiles, its databases' leases and cut turns, its stored prompts):
+    // once their own files are back, the bridge starts and runs them beside
+    // those steps, and Hermes' agents join its ready file when they are done.
+    let early_bridge = {
+        let others: Vec<Agent> = agents.iter().filter(|a| !agents::of_hermes(a)).cloned().collect();
+        let (api, agents, home, quiet, restoring) = (api.clone(), agents.clone(), home.clone(), quiet.clone(), restoring.clone());
+        tokio::spawn(async move {
+            if others.is_empty() {
+                return None;
+            }
+            futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
+            let done = restoring.lock().expect("the restores are never poisoned").done.clone();
+            write_ready(&others, &done, &BTreeSet::new(), &home);
+            let bridge = spawn_bridge(card_timeout_s);
+            // On a disk, Claude Code's program comes off it as the bridge
+            // starts, for a Claude agent's first turn (`claude_warm`)
+            if fragment_bridge::disk::wanted() && agents::any_of_claude(&others) {
+                spawn_claude_warm();
+            }
+            Some(bridge)
+        })
+    };
     // each agent's route, in the gateway's config (bots.rs, `profile_routes`),
     // and every agent as its teammates' (whatever runs it), read together
     let (routed, (_, mut team)) = tokio::join!(route_chats(&api, &hermes_agents), team_of(&api, &agents, &home));
@@ -1953,10 +1981,12 @@ async fn boot_main() {
     // the other runtimes' agents' own files, as each Hermes agent's came
     // with its profile: back before the ready file names them
     let own = move |p: &Path| chown(p, ids);
-    // what a hold waits for, for its whole life (answered from the
-    // gateway's start, below): the restores are rounds of it
-    let quiet = std::sync::Arc::new(Quiet::default());
-    let restoring = Restoring::default();
+    // the bridge started above, if it was (its restores waited for), and any
+    // of them that failed tried again
+    let early_bridge = early_bridge.await.unwrap_or_else(|e| {
+        ev!("boot.bridge_failed", { "error": e.to_string() });
+        None
+    });
     futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
     // each Hermes agent's profile is written before the gateway starts,
     // which serves every profile it finds then
@@ -1966,12 +1996,7 @@ async fn boot_main() {
         r.done.clone()
     };
     let mut ready_now = write_ready(&agents, &published, &failed_connections, &home);
-    let mut bridge = spawn_bridge(card_timeout_s);
-    // On a disk, Claude Code's program comes off it as the bridge starts,
-    // for a Claude agent's first turn (`claude_warm`)
-    if fragment_bridge::disk::wanted() && agents::any_of_claude(&agents) {
-        spawn_claude_warm();
-    }
+    let mut bridge = early_bridge.unwrap_or_else(|| spawn_bridge(card_timeout_s));
     let Some(gateway) = start_gateway(&home) else { fail("no gateway") };
     tokio::spawn(answer_holds(quiet.clone(), ids));
     ev!("boot.ready", { "ms": t0.elapsed().as_millis() as u64 });

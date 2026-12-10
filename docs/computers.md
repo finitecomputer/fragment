@@ -2046,10 +2046,9 @@ gates it.
   directory.
 - **On a disk, its program comes off the disk as the bridge starts**: a
   start with a Claude agent reads the version its link names once, in
-  parts at once and as Hermes' user (`hermes-boot claude-warm`), once the
-  boot's own reads are done. The disk's daemon fetches it ahead into its
-  cache on the container's own disk, so the agent's first turn doesn't
-  read it a miss at a time.
+  parts at once and as Hermes' user (`hermes-boot claude-warm`). The
+  disk's daemon fetches it ahead into its cache on the container's own
+  disk, so the agent's first turn doesn't read it a miss at a time.
 - **Its updates are Anthropic's**: Claude Code updates itself in the
   background, keeping the two newest versions, so a save carries one or
   two (about 270 MB each).
@@ -2073,6 +2072,10 @@ gates it.
   `rescan-profiles`: a turn relayed before is refused, and lost), and the
   bridge holds the turns of an agent not ready for the runtime it names,
   never dropping them.
+- **A start runs its Claude agents once their own files are back**, beside
+  Hermes' own steps (its profiles, its databases' leases and cut turns,
+  its stored prompts), which none of them waits for: the bridge starts
+  then, and Hermes' agents join its ready file when those are done.
 
 ## Billing
 
