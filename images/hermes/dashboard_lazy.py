@@ -11,9 +11,9 @@ about 1.7 s of CPU in the turn's first 3 s, on a computer).
 
 Not warmed, the dashboard mounts on its first request, if one ever comes,
 as Hermes mounts it for a gateway it does not warm
-(`GatewayDashboardMount.ensure`). Delete when Hermes stops warming it
-(`hermes_dashboard_waits_for_a_request` in images/bridge/tests/docker.rs
-fails then).
+(`GatewayDashboardMount.ensure`). The debt ledger's "Hermes' dashboard
+waits for a request" says when this goes
+(`hermes_dashboard_waits_for_a_request` in images/bridge/tests/docker.rs).
 """
 
 import inspect
