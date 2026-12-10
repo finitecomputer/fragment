@@ -163,13 +163,13 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
     let (described, _) = called("plat-6", "fragment-describe", json!({ "fragment": brain }))?;
     s.ok(
         "it reads its owner's brain with their role, at most an editor's",
-        described == format!("scripted: the tool ran: {brain}: a brain \"Bees\", its visibility members, your role editor."),
+        described == format!("scripted: the tool ran: {brain}: a brain \"Bees\", its visibility link, your role editor."),
         json!({ "reply": described }),
     );
     let (refused, _) = called("plat-7", "fragment-describe", json!({ "fragment": their_agent }))?;
     s.ok(
         "a fragment its owner may not read is refused, and it says so",
-        refused.starts_with(&format!("scripted: the tool ran: Get /api/f/{their_agent}/status: 40")),
+        refused.starts_with(&format!("scripted: the tool ran: Get /api/f/{their_agent}/status?for=")) && refused.contains(": 403 "),
         json!({ "reply": refused }),
     );
     s.ai.transcripts(false);
