@@ -55,7 +55,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 use webauthn_rs::prelude::{
-    CreationChallengeResponse, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Uuid, Webauthn, WebauthnBuilder,
+    CreationChallengeResponse, Credential, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Uuid, Webauthn, WebauthnBuilder,
 };
 
 use crate::codes::random_code;
@@ -383,11 +383,21 @@ impl Passkeys {
 
     /// Checks an assertion of one of `account`'s passkeys, spends its flow
     /// into the account (`spend`), and keeps the passkey's counter, all in
-    /// one change of the state: the account as it is now.
+    /// one change of the state: the account as it is now. webauthn-rs
+    /// checks the counter against the flow's snapshot of the passkeys; it
+    /// is checked again here against the passkey as it is now, since two
+    /// flows begun together share a snapshot.
     fn prove(&self, flow: Spent, account: Uuid, credential: &PublicKeyCredential, auth: &PasskeyAuthentication, now_s: i64) -> Result<Account, PasskeyError> {
         let result = self.webauthn.finish_passkey_authentication(credential, auth).map_err(|_| PasskeyError::Refused("that passkey did not answer for this account"))?;
         self.store.change(|st| {
             let a = st.by_id_mut(account).ok_or(PasskeyError::Refused("that account is gone"))?;
+            let kept = a.passkeys.iter().find(|p| p.cred_id() == result.cred_id()).ok_or(PasskeyError::Refused("that passkey is no longer this account's"))?;
+            let kept = Credential::from(kept.clone()).counter;
+            // as WebAuthn says: a counter at 0 on both sides is a passkey
+            // that keeps none (a synced one); any other must go forward
+            if (result.counter() > 0 || kept > 0) && result.counter() <= kept {
+                return Err(PasskeyError::Refused("that passkey's counter went back: it may be a copy"));
+            }
             spend(a, flow, now_s)?;
             for p in a.passkeys.iter_mut() {
                 p.update_credential(&result);
@@ -679,9 +689,33 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    // Goal: a passkey that counts must count forward. Valid: an answer
+    // past the kept counter signs in. Invalid: of two sign-ins begun
+    // together, the later count answered first, the earlier is refused
+    // (both flows' snapshots saw the old counter). Replay: the same count
+    // again is refused. Restart: the counter is kept.
+    #[test]
+    fn a_counter_that_went_back_is_refused() {
+        let (p, d) = door("counter");
+        let key = Device::new();
+        enroll(&p, &key, "ivy@example.com", 1_000);
+        let (first, first_options) = p.signin_begin(begun(), "ivy@example.com", 1_001).unwrap();
+        let (second, second_options) = p.signin_begin(begun(), "ivy@example.com", 1_001).unwrap();
+        assert!(p.signin_finish(&second, &key.counted(&second_options, 12), 1_002).is_ok());
+        let stale = p.signin_finish(&first, &key.counted(&first_options, 11), 1_002);
+        assert!(matches!(stale, Err(PasskeyError::Refused(why)) if why.contains("counter")), "{stale:?}");
+        let again = restarted(&p);
+        let (flow, options) = again.signin_begin(begun(), "ivy@example.com", 1_003).unwrap();
+        assert!(matches!(again.signin_finish(&flow, &key.counted(&options, 12), 1_003), Err(PasskeyError::Refused(_))), "the same count again, after a restart");
+        let (flow, options) = again.signin_begin(begun(), "ivy@example.com", 1_004).unwrap();
+        assert!(again.signin_finish(&flow, &key.counted(&options, 13), 1_004).is_ok());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A passkey on a device the tests hold: a P-256 key (ring's) that
     /// answers as a browser's authenticator does for `home.example.com`,
-    /// user verified, its counter always 0 (as a synced passkey keeps it),
+    /// user verified, its counter 0 (as a synced passkey keeps it) unless
+    /// it is `counted`,
     /// so nothing but the door's own spent flows refuses a replay.
     struct Device {
         id: Vec<u8>,
@@ -711,13 +745,13 @@ mod tests {
         }
 
         /// Its authenticator data: the relying party's hash, its flags
-        /// (user present and verified; `made` adds the credential), and a
-        /// counter of 0.
-        fn data(&self, made: bool) -> Vec<u8> {
+        /// (user present and verified; `made` adds the credential), and
+        /// `counter`.
+        fn data(&self, made: bool, counter: u32) -> Vec<u8> {
             use ring::signature::KeyPair;
             let mut d = Sha256::digest(b"home.example.com").to_vec();
             d.push(if made { 0x45 } else { 0x05 });
-            d.extend_from_slice(&[0; 4]);
+            d.extend_from_slice(&counter.to_be_bytes());
             if made {
                 d.extend_from_slice(&[0; 16]);
                 d.extend_from_slice(&(self.id.len() as u16).to_be_bytes());
@@ -739,7 +773,7 @@ mod tests {
 
         /// A new passkey for `options`' challenge, attested "none".
         fn create(&self, options: &CreationChallengeResponse) -> RegisterPublicKeyCredential {
-            let data = self.data(true);
+            let data = self.data(true, 0);
             // {"fmt": "none", "attStmt": {}, "authData": data}, in CBOR
             let mut att = vec![0xa3, 0x63];
             att.extend_from_slice(b"fmt");
@@ -762,7 +796,13 @@ mod tests {
 
         /// Its assertion for `options`' challenge.
         fn get(&self, options: &RequestChallengeResponse) -> PublicKeyCredential {
-            let data = self.data(false);
+            self.counted(options, 0)
+        }
+
+        /// An answer whose authenticator counts `counter` (a security
+        /// key's, not a synced passkey's).
+        fn counted(&self, options: &RequestChallengeResponse, counter: u32) -> PublicKeyCredential {
+            let data = self.data(false, counter);
             let client = Device::client_data("webauthn.get", &challenge_of(options));
             let mut signed = data.clone();
             signed.extend_from_slice(&Sha256::digest(&client));

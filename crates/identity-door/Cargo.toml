@@ -38,8 +38,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # `danger-allow-state-serialisation` lets a ceremony's state ride in the
 # browser, as its docs allow when the state is sealed and each is answered
 # once: the door seals it (state.rs), and each account keeps the sign-ins
-# it answered lately (passkeys.rs `spend`).
-webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
+# it answered lately (passkeys.rs `spend`). Its
+# `danger-credential-internals` names a passkey's `Credential`, so the door
+# reads the counter it keeps (passkeys.rs `prove`); nothing writes it.
+webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation", "danger-credential-internals"] }
 # an invite asked for by the door's inviter (passkeys.rs `asked_invite`):
 # signed by NIP-98, checked by the cell's own verifier; its key named as
 # the platform names keys (an npub or 64 hex)
