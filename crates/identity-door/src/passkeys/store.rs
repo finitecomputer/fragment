@@ -77,6 +77,11 @@ pub struct Account {
     /// token could no longer open (passkeys.rs `spend`), at most
     /// `SPENT_MAX`.
     pub spent: Vec<Spent>,
+    /// Kept for the account's backup key (FIN-622's proposal), as a newer
+    /// door wrote it: so this door, rolled back to, reads that door's
+    /// accounts and writes them back whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<serde_json::Value>,
 }
 
 /// A flow answered: its id, and when it began.
@@ -280,7 +285,37 @@ mod tests {
     }
 
     fn account(email: &str) -> Account {
-        Account { id: Uuid::new_v4(), email: email.into(), created_at_s: 1, passkeys: vec![], spent: vec![Spent { id: "a".repeat(64), at_s: 1 }] }
+        Account { id: Uuid::new_v4(), email: email.into(), created_at_s: 1, passkeys: vec![], spent: vec![Spent { id: "a".repeat(64), at_s: 1 }], backup: None }
+    }
+
+    // Goal: a door reads the accounts a newer door wrote, its backup key
+    // included, and writes them back whole: rolling back loses nothing.
+    // An account with none is written as before, without the field.
+    #[test]
+    fn a_newer_doors_accounts_are_read_and_kept() {
+        let d = dir("newer");
+        let s = Store::open(&d).unwrap();
+        s.change(|st| -> Result<(), StoreError> {
+            st.accounts.push(account("ada@example.com"));
+            Ok(())
+        })
+        .unwrap();
+        let before = fs::read_to_string(d.join(FILE)).unwrap();
+        assert!(!before.contains("backup"), "{before}");
+        let backup = serde_json::json!({ "public_key": "ab".repeat(32), "made_at_s": 7 });
+        let newer = before.replacen("\"spent\"", &format!("\"backup\":{backup},\"spent\""), 1);
+        fs::write(d.join(FILE), &newer).unwrap();
+        let again = Store::open(&d).unwrap();
+        again
+            .change(|st| -> Result<(), StoreError> {
+                st.accounts.push(account("bo@example.com"));
+                Ok(())
+            })
+            .unwrap();
+        let st = again.read().unwrap();
+        assert_eq!(st.by_email("ada@example.com").unwrap().backup.as_ref(), Some(&backup), "kept through a change");
+        assert_eq!(st.by_email("bo@example.com").unwrap().backup, None);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     // Goal: a change is written whole and read back the same, by another
