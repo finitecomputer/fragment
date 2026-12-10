@@ -326,5 +326,25 @@ pub fn deploy(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let st6 = s.cli_json(api, &home, &["status", &name, "--json"])?;
     s.ok("and the last good code keeps serving", st6["code"]["sha"] == good["code"]["sha"] && st6["pins"]["live"] != good["pins"]["live"], &st6["code"]);
+    let out = s.cli(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap()]);
+    let short = st6["pins"]["live"].as_str().map(|l| l[..12.min(l.len())].to_string()).unwrap_or_default();
+    s.ok(
+        "the same refused deploy again fails as nothing changed, not as live moving",
+        !out.status.success() && text(&out).contains(&format!("nothing changed: live is still {short}, and the platform refused its code")) && !text(&out).contains("live moved"),
+        text(&out),
+    );
+
+    // a fragment on a template the release runs has no repo until its
+    // first writer: its first deploy makes the repo and live in that same
+    // call, a change, never "nothing changed"
+    let made = api.create_with(&keys, json!({ "label": s.name("deploy-brain"), "template": "brain" }))?;
+    let brain = made.body["name"].as_str().unwrap_or("").to_string();
+    let first = s.cli_json(api, &home, &["deploy", &brain, "--json"])?;
+    let st_brain = s.cli_json(api, &home, &["status", &brain, "--json"])?;
+    s.ok(
+        "a first deploy of a fragment the release ran, its repo and live made in that call, answers changed: true",
+        made.status == 200 && first["changed"] == true && st_brain["pins"]["live"].is_string() && first["liveTip"] == st_brain["pins"]["live"],
+        json!({ "made": made.status, "deploy": first, "pins": st_brain["pins"] }),
+    );
     Ok(())
 }
