@@ -621,7 +621,8 @@ mod tests {
         assert_eq!(Value::Array(sent), golden);
     }
 
-    const GOLDEN_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/toolless_requests.json");
+    /// Relative to the package's folder, where cargo runs its tests.
+    const GOLDEN_PATH: &str = "tests/golden/toolless_requests.json";
 
     /// The host's tools in a test: `search`, answering `answer`, its calls
     /// kept. With `stop`, a call stops the turn and never answers.
