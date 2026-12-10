@@ -23,6 +23,9 @@ use crate::Suite;
 
 /// The page the requester opened, which their way in comes back to.
 const ASKED: &str = "/?from=ask";
+/// A page an invited person opens, its query its app's own (`address` is
+/// no public address of the platform's there).
+const DEEP: &str = "/?from=invite&address=office";
 
 pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &str) -> Result<()> {
     let platform = api.base.clone();
@@ -130,28 +133,45 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
     );
     // ---- invited after they opened it (FIN-1092): its address, their
     // session there kept, shows the invite, not Request access; anyone
-    // else who said yes to it is refused there as before
-    let opened = |cookie: &str| api.call(Call { method: "GET", url: api.site_url(&name, ""), cookie: Some(format!("fragment_site={cookie}")), extra: navigation.clone(), ..Call::default() });
-    let r = opened(&cookie)?;
+    // else who said yes to it is refused there as before. The page they
+    // open has a query of its app's own, which names no public address.
+    let opened = |cookie: &str, at: &str| {
+        api.call(Call { method: "GET", url: api.site_url(&name, at.trim_start_matches('/')), cookie: Some(format!("fragment_site={cookie}")), extra: navigation.clone(), ..Call::default() })
+    };
+    let r = opened(&cookie, DEEP)?;
     let to_invite = r.header("location").strip_prefix(platform.as_str()).unwrap_or_default().to_string();
     s.ok(
-        "invited after they opened it, its address sends them to the invite (the fragment's sign-in, back to the page they opened), not Request access",
-        r.status == 302 && to_invite.starts_with(&format!("/auth/fragment?name={name}&return=%2F")),
+        "invited after they opened it, its address sends them to the invite (the fragment's sign-in), back to the page they opened, taking no address from its app's query",
+        r.status == 302 && to_invite == format!("/auth/fragment?name={name}&return={}", url_enc(DEEP)),
         &r,
     );
     let r = with_session(api, "GET", &to_invite, &ann_session)?;
     s.ok("where it waits for their yes: You're invited, with Accept and open", r.status == 200 && r.text.contains("You're invited") && r.text.contains("Accept and open"), &r);
+    let invite_form = form_of(&r);
     let (_, cal_session) = person(api)?;
-    let r = opened(&site_cookie(api, &cal_session, &name)?)?;
+    let r = opened(&site_cookie(api, &cal_session, &name)?, "")?;
     s.ok(
-        "someone else who said yes to it, not invited, is still refused there (403) with Request access, sent nowhere",
-        r.status == 403 && r.text.contains("You don't have access to") && r.text.contains(&format!("{platform}/auth/fragment/ask?name={name}&amp;return=")) && r.header("location").is_empty(),
+        "someone else who said yes to it, not invited, is still refused there (403) with Request access, sent nowhere; the page severs a window that opened it, as the invite page does",
+        r.status == 403
+            && r.text.contains("You don't have access to")
+            && r.text.contains(&format!("{platform}/auth/fragment/ask?name={name}&amp;return="))
+            && r.header("location").is_empty()
+            && r.header("cross-origin-opener-policy") == "same-origin",
         &r,
     );
     let r = with_session(api, "GET", &page, &ann_session)?;
     s.ok("their request page, an invite waiting, sends them to it (the fragment's sign-in)", r.status == 302 && r.header("location").starts_with(&format!("/auth/fragment?name={name}&return=")), &r);
-    let yes = api.signed(&ann, "POST", &format!("/api/invites/{name}/accept"), Some(&json!({})))?;
-    anyhow::ensure!(yes.status == 200, "{ann_email} accepts: {yes}");
+    // their yes, on that page: a member, on the page they opened
+    std::thread::sleep(Duration::from_millis(form::DELAY_MS as u64 + 100));
+    let yes = post(api, &format!("/auth/fragment/invite?name={name}&return={}", url_enc(DEEP)), &ann_session, &platform, &[("form", &invite_form), ("answer", "accept")])?;
+    let signin = api.call(Call { method: "GET", url: yes.header("location"), ..Call::default() })?;
+    let member = signin.cookies().into_iter().find_map(|c| c.strip_prefix("fragment_site=").map(str::to_string)).unwrap_or_default();
+    let r = opened(&member, DEEP)?;
+    s.ok(
+        "Accept and open makes them a member and signs them in there, on the page they opened",
+        yes.status == 303 && yes.header("location").contains("__signin?token=") && signin.status == 302 && signin.header("location").ends_with(DEEP) && r.status == 200,
+        format!("{yes} {signin} {r}"),
+    );
     let r = with_session(api, "GET", &page, &ann_session)?;
     s.ok("in it now, the page says so, with the way in", r.status == 200 && r.text.contains("You're in") && r.text.contains(&format!("/auth/fragment?name={name}&amp;return=")), &r);
     let r = with_session(api, "GET", &page, owner_session)?;

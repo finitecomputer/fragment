@@ -82,7 +82,7 @@ use std::collections::BTreeMap;
 
 use fragment_core::roundtrip::{self, Trip};
 use fragment_core::{cli_code, form, npub, site, site_signin};
-use fragment_proto::{ErrorCode, IdentityKind, Visibility};
+use fragment_proto::{ErrorCode, Visibility};
 use worker::*;
 
 use crate::ask_registry;
@@ -90,7 +90,7 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::fragment::calls::{LifeOf, VisibilityOf};
 use crate::registry::calls::{self, Consent};
-use crate::registry::invites::InvitesFor;
+use crate::registry::invites::InviteAtSite;
 use crate::routed::{Credential, Signed};
 use crate::{share, Fetched};
 use fragment_core::gather::Gathered;
@@ -646,7 +646,21 @@ fn fragment_asked(url: &Url) -> CellResult<(String, String)> {
 }
 
 fn address_query(cfg: &Config, url: &Url) -> String {
-    let label = query(url, "address").or_else(|| url.host_str().and_then(|host| cfg.address_of_host(host)));
+    address_named(cfg, query(url, "address").or_else(|| address_of_origin(cfg, url)))
+}
+
+/// `address_query` for a page on a fragment's own origin: the public
+/// address its host is, alone. Its query is its app's, and names none of
+/// the platform's.
+fn origin_address_query(cfg: &Config, url: &Url) -> String {
+    address_named(cfg, address_of_origin(cfg, url))
+}
+
+fn address_of_origin(cfg: &Config, url: &Url) -> Option<String> {
+    url.host_str().and_then(|host| cfg.address_of_host(host))
+}
+
+fn address_named(cfg: &Config, label: Option<String>) -> String {
     label.filter(|label| fragment_core::address::valid(label, cfg.host_label_suffix())).map(|label| format!("&address={label}")).unwrap_or_default()
 }
 
@@ -974,7 +988,9 @@ pub(crate) fn is_refusal(code: ErrorCode) -> bool {
 /// to sign-in's way in, which shows the invite first (`/auth/fragment`,
 /// auth/invite.rs), as for someone who never opened it, and not to
 /// Request access. Their yes there makes them a member, never this visit
-/// (decision 63). Anyone else is refused as before.
+/// (decision 63). Anyone else is refused as before; so are they when the
+/// invite cannot be looked for (the registry or the fragment failing):
+/// the fragment's refusal stands, and the failure is logged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn refused_by_fragment(req: &Request, env: &Env, cfg: &Config, url: &Url, name: &str, rest: &str, framed: bool, e: &CellError) -> CellResult<Response> {
     let token = match e.code == ErrorCode::Forbidden && !framed {
@@ -982,7 +998,10 @@ pub(crate) async fn refused_by_fragment(req: &Request, env: &Env, cfg: &Config, 
         false => None,
     };
     let invited = match token {
-        Some(token) => invite_waits(env, url, name, token).await?,
+        Some(token) => invite_waits(env, url, name, token).await.unwrap_or_else(|failed| {
+            console_error!("{}", serde_json::json!({ "event": "refusal.invite-unknown", "fragment": name, "error": failed.code }));
+            false
+        }),
         None => false,
     };
     refused(cfg, url, name, rest, framed, invited, e)
@@ -990,20 +1009,14 @@ pub(crate) async fn refused_by_fragment(req: &Request, env: &Env, cfg: &Config, 
 
 /// Whether an invite to `name` waits for the yes of the person this
 /// origin's session cookie names (`token`), whom the fragment does not
-/// know: a member with a stray invite on another of their emails, refused
-/// for something else, is sent nowhere (sign-in would only bring them
-/// back). Only the cookie's own person's invites are asked, so no one
-/// learns of an invite to anyone else.
+/// know: one registry call (`InviteAtSite`), reading only that person's
+/// invite to this fragment, so no one learns of anyone else's. A member
+/// with a stray invite on another of their emails, refused for something
+/// else, is sent nowhere (sign-in would only bring them back); the
+/// fragment is asked that only when an invite waits.
 async fn invite_waits(env: &Env, url: &Url, name: &str, token: String) -> CellResult<bool> {
-    let Some(live) = crate::routed::site_session(env, token, name, false).await? else { return Ok(false) };
-    if live.identity.kind != IdentityKind::Person {
-        return Ok(false);
-    }
-    let waiting = ask_registry(env, &InvitesFor { by: calls::By::Identity(live.identity.id.clone()), acting_for: None }).await?;
-    if !waiting["invites"].as_array().is_some_and(|l| l.iter().any(|i| i["fragment"] == name)) {
-        return Ok(false);
-    }
-    match share::ask::<Known>(env, url, name, &Signed::new(live.identity, None), Method::Get, "/signin/known", None).await {
+    let Some(who) = ask_registry(env, &InviteAtSite { token, fragment: name.to_string() }).await? else { return Ok(false) };
+    match share::ask::<Known>(env, url, name, &Signed::new(who, None), Method::Get, "/signin/known", None).await {
         Ok(_) => Ok(false),
         Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::Unauthenticated) => Ok(true),
         Err(e) => Err(e),
@@ -1035,7 +1048,7 @@ pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: b
     let link_changed = !signing_in && query(url, "view").is_some();
     let signed_out = e.code == ErrorCode::Unauthenticated;
     if (signed_out || invited) && !framed && !link_changed && !signing_in {
-        return redirect(&format!("{}/auth/fragment?name={name}&return={}{}", cfg.platform(), enc(&back), address_query(cfg, url)), &[]);
+        return redirect(&format!("{}/auth/fragment?name={name}&return={}{}", cfg.platform(), enc(&back), origin_address_query(cfg, url)), &[]);
     }
     // its owner is not named: who owns it is theirs to tell, to whom they share it with
     let (label, ask) = (crate::share::label(name), "its owner".to_string());
@@ -1054,7 +1067,7 @@ pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: b
     } else {
         let sign_out = a(&format!("{base}__signout"), &format!("Sign out of {label}"));
         // the platform's page asks its owner (auth/ask.rs), or shows an invite waiting
-        let request = a(&format!("{}/auth/fragment/ask?name={name}&return={}{}", cfg.platform(), enc(&back), address_query(cfg, url)), "Request access");
+        let request = a(&format!("{}/auth/fragment/ask?name={name}&return={}{}", cfg.platform(), enc(&back), origin_address_query(cfg, url)), "Request access");
         (format!("You don't have access to {label}"), format!("<p>Ask {ask} to share it with you: {request}.</p>{why}<p>{home} · {sign_out}</p>"))
     };
     // A page refused as signed out in a frame says so to the page around
@@ -1074,6 +1087,11 @@ pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: b
     let h = Headers::new();
     h.set("content-type", "text/html; charset=utf-8")?;
     h.set("cache-control", "no-store")?;
+    // severed from a window that opened it, as the platform's pages its
+    // redirects reach are (`unopened`): a page that opened the fragment
+    // cannot tell this refusal from the invite an invited person is sent
+    // to instead (`refused_by_fragment`) by whether its handle reads closed
+    unopened(&h)?;
     Ok(Response::ok(html(&title, &body))?.with_status(e.code.status()).with_headers(h))
 }
 

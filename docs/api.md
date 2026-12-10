@@ -806,7 +806,9 @@ first, whatever they opened before. Only their own invites are looked
 for; anyone else is refused as below. Any other platform refusal a
 browser navigates to on a fragment's origin is a small page with the
 refusal's status ("You need to sign in", "You don't have access to X"
-with Request access: Asking for access, "This link has changed"); an API
+with Request access: Asking for access, "This link has changed"),
+severing a window that opened it as the platform's pages do
+(`Cross-Origin-Opener-Policy: same-origin`); an API
 call, fetch, operation, socket, or a request not asking for HTML keeps the
 JSON error. An app's own answers pass as they are (the fragment marks its
 refusals with `x-fragment-refusal`, dropped before any answer leaves).
