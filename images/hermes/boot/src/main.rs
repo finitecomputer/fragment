@@ -1282,6 +1282,11 @@ fn ready_needs_publish(agents: &[Agent], restored: &agents::Restored, failed_con
 /// retried on the next poll even when nothing else changed.
 fn write_ready_in(run_dir: &Path, agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>, home: &Path) -> Option<String> {
     write_whole(&run_dir.join(SCREENS_FILE), &desktop::screens_file(&agents::hermes(agents), home), None);
+    publish_ready(run_dir, agents, restored, failed_connections)
+}
+
+/// The bridge's ready file alone, written whole: its text when it was.
+fn publish_ready(run_dir: &Path, agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>) -> Option<String> {
     let ready = ready_file_for(agents, restored, failed_connections);
     match write_whole_checked(&ready_path_in(run_dir), &ready, None) {
         Ok(()) => Some(ready),
@@ -1910,24 +1915,30 @@ async fn boot_main() {
     // gateway's start, below): the restores are rounds of it
     let quiet = std::sync::Arc::new(Quiet::default());
     let restoring = Restoring::default();
+    // Taken from here on: a stop asked for while the bridge may run (below)
+    // is the ordered one (`stop`), the disk flushed, once the boot is done.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
     // The other runtimes' agents wait for none of Hermes' steps below (its
     // profiles, its databases' leases and cut turns, its stored prompts):
     // once their own files are back, the bridge starts and runs them beside
-    // those steps, and Hermes' agents join its ready file when they are done.
+    // those steps. Its ready file names every agent from the first, Hermes'
+    // ready for no runtime yet, so their turns wait (the bridge's
+    // `unready`), never dropped as an agent's that left, and their SimpleX
+    // links are read at its start; no screen is named before its profile.
     let early_bridge = {
-        let others: Vec<Agent> = agents.iter().filter(|a| !agents::of_hermes(a)).cloned().collect();
+        let others = agents.iter().any(|a| !agents::of_hermes(a));
         let (api, agents, home, quiet, restoring) = (api.clone(), agents.clone(), home.clone(), quiet.clone(), restoring.clone());
         tokio::spawn(async move {
-            if others.is_empty() {
+            if !others {
                 return None;
             }
             futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
             let done = restoring.lock().expect("the restores are never poisoned").done.clone();
-            write_ready(&others, &done, &BTreeSet::new(), &home);
+            publish_ready(Path::new(RUN), &agents, &done, &BTreeSet::new());
             let bridge = spawn_bridge(card_timeout_s);
             // On a disk, Claude Code's program comes off it as the bridge
             // starts, for a Claude agent's first turn (`claude_warm`)
-            if fragment_bridge::disk::wanted() && agents::any_of_claude(&others) {
+            if fragment_bridge::disk::wanted() && agents::any_of_claude(&agents) {
                 spawn_claude_warm();
             }
             Some(bridge)
@@ -1985,13 +1996,17 @@ async fn boot_main() {
     // the other runtimes' agents' own files, as each Hermes agent's came
     // with its profile: back before the ready file names them
     let own = move |p: &Path| chown(p, ids);
-    // the bridge started above, if it was (its restores waited for), and any
-    // of them that failed tried again
-    let early_bridge = early_bridge.await.unwrap_or_else(|e| {
-        ev!("boot.bridge_failed", { "error": e.to_string() });
-        None
-    });
-    futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
+    // the bridge started above, if it was, its restores done (one that
+    // failed is tried again with the agents' next read, below); or, that
+    // task lost, the restores here, as at any start
+    let early_bridge = match early_bridge.await {
+        Ok(bridge) => bridge,
+        Err(e) => {
+            ev!("boot.bridge_failed", { "error": e.to_string() });
+            futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
+            None
+        }
+    };
     // each Hermes agent's profile is written before the gateway starts,
     // which serves every profile it finds then
     let mut published = {
@@ -2006,7 +2021,6 @@ async fn boot_main() {
     ev!("boot.ready", { "ms": t0.elapsed().as_millis() as u64 });
 
     let mut restarts = 0u32;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_sync = Instant::now();

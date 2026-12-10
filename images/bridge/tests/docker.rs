@@ -1420,9 +1420,11 @@ async fn a_claude_agent_waits_for_its_files() {
 /// Method: a Hermes agent's files are listed slowly (held), so its profile
 /// can't be written; the Claude agent's waiting message still gets its
 /// turn (Claude Code's install card, none being installed here) while the
-/// ready file doesn't name the Hermes agent yet. Let go, the Hermes agent
-/// is named ready for Hermes. Before, the turn came only once the boot's
-/// listing gave up (`HTTP_TIMEOUT_MS`), the Hermes agent named with it.
+/// Hermes agent is not ready yet. It is named from the first, ready for no
+/// runtime, and its screen not named: a message waiting for it waits, never
+/// dropped as an agent's that left (Codex on #1850). Let go, it is ready for
+/// Hermes and answers. Before, the turn came only once the boot's listing
+/// gave up (`HTTP_TIMEOUT_MS`), the Hermes agent ready with it.
 #[tokio::test]
 #[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
 async fn a_claude_agents_turn_waits_for_none_of_hermes_steps() {
@@ -1433,6 +1435,9 @@ async fn a_claude_agents_turn_waits_for_none_of_hermes_steps() {
     fake.with(|w| w.fragments.get_mut("rowan--k3x9").unwrap().files.insert("SOUL.md".into(), bytes::Bytes::from_static(b"You are Rowan.\n")));
     let asked = fake.say(&workshop, &person("paul"), json!({ "text": "hello rowan" }));
     let turn = fragment_bridge::records::turn_id("rowan--k3x9", &workshop, "chat", asked["seq"].as_u64().unwrap());
+    let talk = fake.chat("talk", &["juniper"]);
+    let asked = fake.say(&talk, &person("paul"), json!({ "text": "hello juniper" }));
+    let juniper_turn = fragment_bridge::records::turn_id("juniper--k3x9", &talk, "chat", asked["seq"].as_u64().unwrap());
     fake.with(|w| w.hold_files_of.insert("juniper--k3x9".into()));
     let model = Model::start("0.0.0.0:0").await;
     let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
@@ -1445,7 +1450,9 @@ async fn a_claude_agents_turn_waits_for_none_of_hermes_steps() {
     }
     assert!(fake.with(|w| w.files_held) > 0, "juniper's files still held");
     let named = ready(&c);
-    assert!(named.contains(r#""rowan--k3x9":"claude""#) && !named.contains("juniper--k3x9"), "rowan's turn came before juniper's profile was written: {named}");
+    assert!(named.contains(r#""rowan--k3x9":"claude""#) && !named.contains(r#""juniper--k3x9":"#), "rowan's turn came before juniper's profile was written: {named}");
+    assert!(named.contains(r#""juniper--k3x9""#), "juniper named from the first, its turns waiting: {named}");
+    assert!(!c.exec_out(&["cat", "/var/lib/fragment-run/screens.json"]).contains("juniper--k3x9"), "no screen before its profile");
 
     fake.with(|w| w.hold_files_of.remove("juniper--k3x9"));
     let t = Instant::now();
@@ -1454,6 +1461,8 @@ async fn a_claude_agents_turn_waits_for_none_of_hermes_steps() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(c.exec(&["test", "-d", "/data/hermes/profiles/juniper--k3x9"]), "juniper's profile written");
+    fake.until(180_000, "juniper's waiting turn answered", |w| w.bodies(&talk, "work", "turn.end").iter().any(|e| e["turn"] == juniper_turn)).await;
+    assert!(!c.logs().contains("\"turn.dropped\""), "no turn dropped");
 }
 
 /// Goal (FIN-258): an agent whose `agent.json` names another runtime

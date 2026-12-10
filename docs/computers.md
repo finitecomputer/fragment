@@ -2075,7 +2075,8 @@ gates it.
 - **A start runs its Claude agents once their own files are back**, beside
   Hermes' own steps (its profiles, its databases' leases and cut turns,
   its stored prompts), which none of them waits for: the bridge starts
-  then, and Hermes' agents join its ready file when those are done.
+  then, its ready file naming every agent, Hermes' ready once those are
+  done (their turns wait until then).
 
 ## Billing
 
