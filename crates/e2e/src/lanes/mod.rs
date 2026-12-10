@@ -33,6 +33,7 @@ mod deliver;
 mod doc;
 mod doc_for;
 mod door;
+mod passkeys;
 mod finite_private;
 mod search;
 mod search_across;
@@ -110,6 +111,7 @@ const LANES: &[Lane] = &[
     identities::identities,
     signin::signin,
     door::door,
+    passkeys::passkeys,
     native::native,
     connections::connections,
     vault::vault,
@@ -254,7 +256,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
-        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "trials",
+        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
