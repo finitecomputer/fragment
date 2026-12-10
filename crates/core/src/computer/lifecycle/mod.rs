@@ -6,16 +6,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::computer::limits::{ALARM_LATE_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, SAVES_KEPT, SAVE_EVERY_MS, SAVE_SETTLE_MS, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, WONT_WAKE_RETRY_MS};
 
+mod awake_hold;
 mod event;
 mod legacy;
 mod saving;
 mod starts;
 mod unsaved;
 #[cfg(test)]
+mod awake_tests;
+#[cfg(test)]
 mod simulation;
 #[cfg(test)]
 mod tests;
 
+pub use awake_hold::{awake_ask_refused, awake_reminder, AwakeHold};
 pub use event::{Action, Ended, Event, Rules, SaveNote, Socket, Step, Wake};
 pub use saving::Saving;
 pub use starts::{alive, unplanned_start, Alive};
@@ -249,6 +253,13 @@ pub struct Lifecycle {
     /// and in a lifecycle stored before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     minted_past: Option<u64>,
+    /// Its agents' awake holds (FIN-1198; `AwakeHold`): each keeps the start
+    /// that asked awake until its end, at most one an agent. None in a
+    /// lifecycle stored before they were kept, and a release before them
+    /// drops them as it writes its lifecycle (its computer then sleeps as
+    /// it always did).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    awake: Vec<AwakeHold>,
 }
 
 impl Default for Lifecycle {
@@ -338,6 +349,7 @@ impl Lifecycle {
             export_due_ms: None,
             saved_asked_ms: None,
             minted_past: None,
+            awake: vec![],
         }
     }
 
@@ -430,25 +442,29 @@ impl Lifecycle {
     }
 
     /// When it would sleep for want of anything holding it, if nothing
-    /// opens: when its holds run out, or, while a sleep's failed save
-    /// pauses before its next try, at that try.
+    /// opens: when its holds run out (an awake hold's at its end, no idle
+    /// wait after it), or, while a sleep's failed save pauses before its
+    /// next try, at that try.
     fn idle_at_ms(&self) -> Option<i64> {
         if self.always_on || self.open() {
             return None;
         }
+        let held = self.held_until_ms.max(self.awake_until_ms().unwrap_or(i64::MIN));
         match (self.unsaved_since_ms, self.save_due_ms) {
-            (Some(_), Some(due)) => Some(self.held_until_ms.max(due)),
-            _ => Some(self.held_until_ms),
+            (Some(_), Some(due)) => Some(held.max(due)),
+            _ => Some(held),
         }
     }
 
     /// When a save is due because it is in use: every `SAVE_EVERY_MS` while
-    /// a keepalive stays open, counted from the last save asked for, or
-    /// from a port tab's first use since that ask while a tab is open.
+    /// a keepalive stays open or an awake hold keeps it (its job writes as
+    /// a turn does), counted from the last save asked for, or from a port
+    /// tab's first use since that ask while a tab is open.
     fn busy_save_due_ms(&self) -> Option<i64> {
         let turn = self.busy_since_ms.filter(|_| self.keepalives > 0).map(|since| since.max(self.save_asked_ms));
         let tab = self.used_since_ms.filter(|since| self.tabs > 0 && *since >= self.save_asked_ms);
-        Some(turn.into_iter().chain(tab).min()? + SAVE_EVERY_MS)
+        let held = self.awake_since_ms().map(|since| since.max(self.save_asked_ms));
+        Some(turn.into_iter().chain(tab).chain(held).min()? + SAVE_EVERY_MS)
     }
 
     /// A person used one of its open port tabs (its page spoke): work, held
@@ -527,6 +543,11 @@ impl Lifecycle {
                     Some(idle) => meter.min(idle),
                     None => meter,
                 };
+                // an awake hold goes from its owner's notices at its end,
+                // its agent reminded before it
+                if let Some(end) = self.awake_ends_ms().into_iter().chain(self.awake_reminder_ms()).min() {
+                    at = at.min(end);
+                }
                 match self.saving {
                     Some(s) => at = at.min(s.deadline_ms()),
                     // a disk is saved awake only for its owner's export
@@ -575,7 +596,15 @@ impl Lifecycle {
                 self.metered_to_ms = now_ms;
             }
         }
+        // a job its agents keep it awake for may write at any moment: work
+        // that changes its files, heard at each of its events (its meter's
+        // alarm comes every `METER_EVERY_MS`)
+        if self.held_awake(now_ms) {
+            self.worked(now_ms);
+            self.changed(now_ms);
+        }
         match (self.phase.clone(), event) {
+            (_, event @ (Event::AwakeAsked { .. } | Event::AwakeEnded { .. })) => self.awake_event(event, now_ms, &mut step),
             (_, Event::Posted { at_ms }) => {
                 // a guest at work queues it; one whose last work began after
                 // it was posted took it up
@@ -1068,6 +1097,10 @@ impl Lifecycle {
             }
             (Phase::Failed { .. }, Event::Alarm) => {}
         }
+        // an awake hold is its start's, while awake, until its end, its
+        // agent reminded before it
+        self.awake_kept(now_ms);
+        self.awake_reminds(now_ms, &mut step);
         // an export's ask is for a computer that runs: one whose start
         // failed, or whose life ended, has none (its export asks again)
         if self.running().is_none() {

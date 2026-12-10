@@ -111,6 +111,21 @@ pub const UNSAVED_MAX_MS_DEFAULT: i64 = 30 * 60_000;
 /// (`PUT /api/computers/{id}/diagnose`): a day, Paul's (FIN-1108,
 /// 2026-12-05). It ends by itself; they may end it sooner.
 pub const DIAGNOSE_MS: i64 = 24 * 60 * 60_000;
+/// An awake hold (FIN-1198; docs/computers.md, "Awake holds") is asked for
+/// at most this long from its ask (FIN-1198's 8 h), and at least a minute:
+/// an agent asks again from a turn to keep it longer.
+pub const AWAKE_FOR_MAX_MS: i64 = 8 * 60 * 60_000;
+pub const AWAKE_FOR_MIN_MS: i64 = 60_000;
+/// An awake hold's reason, as its agent wrote it and its owner reads it:
+/// one line of at most this many characters.
+pub const AWAKE_REASON_MAX_CHARS: usize = 120;
+/// Awake holds a start keeps at most: one an agent, and a computer runs at
+/// most 16 agents (the cell's `AGENTS_MAX`).
+pub const AWAKE_HOLDS_MAX: usize = 16;
+/// An awake hold's agent is reminded this long before its end, once a hold
+/// (a turn of its own: `Action::Remind`), unless it asked, or asked again,
+/// with no more than this left: its turn then knew.
+pub const AWAKE_REMIND_MS: i64 = 30 * 60_000;
 /// Awake saves that fail in a row before its owner is told (`notices`): one
 /// that fails is tried again a minute later, and a blip need not alarm
 /// anyone. A sleep's that fails is told at once: the bound runs from it.
@@ -215,6 +230,8 @@ const _: () = assert!(SAVE_RETRY_MS < SAVE_EVERY_MS && SAVE_EVERY_MS < UNSAVED_M
 const _: () = assert!(HOLD_WAIT_MS < HOLD_DEADLINE_MS, "a hold's wait fits its deadline");
 const _: () = assert!(STOP_LOOK_MS < SLEEP_DEADLINE_MS, "a stop is looked at before its deadline");
 const _: () = assert!(SAVES_KEPT >= 2, "a save to fall back to");
+const _: () = assert!(AWAKE_FOR_MIN_MS < IDLE_MS && IDLE_MS < AWAKE_FOR_MAX_MS && AWAKE_FOR_MAX_MS < 24 * 60 * 60_000, "an awake hold outlasts an idle wait, and stays within a day");
+const _: () = assert!(AWAKE_FOR_MIN_MS < AWAKE_REMIND_MS && AWAKE_REMIND_MS < AWAKE_FOR_MAX_MS, "a long hold is reminded, a short one is not");
 const _: () = assert!(SET_ASIDE_MAX >= SAVES_KEPT, "a choice's newer saves are all set aside");
 const _: () = assert!(UNSAVED_NOTICE_FAILURES >= 1, "told after a failure, never before");
 const _: () = assert!(ALIVE_MS < START_DEADLINE_MS, "a start's wait for its guest fits its deadline");

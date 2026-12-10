@@ -164,6 +164,22 @@ pub enum Event {
     /// Its owner's export stopped waiting for that save (its wait ran out):
     /// the ask goes, so no later moment takes a save nobody waits for.
     ExportDropped,
+    /// One of its agents asks to keep it awake for a job (FIN-1198;
+    /// `AwakeHold`), `for_ms` from now, saying why (`awake_ask_refused`
+    /// checked first). Taken only awake, from its agents' work (a keepalive
+    /// open: a turn, or its runtime's own work), else `Step::refused` says
+    /// why. Asked again, its end moves later, never earlier. An always-on
+    /// computer keeps nothing: it stays awake anyway.
+    AwakeAsked { agent: String, reason: String, for_ms: i64 },
+    /// An agent's awake hold ends: its own end (`fragment awake --end`), or
+    /// its owner's Stop, naming the hold its notice told of (`since`): one
+    /// asked since goes on. One it has none of is nothing. It sleeps as it
+    /// would have with none, no idle wait after it.
+    AwakeEnded {
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +209,10 @@ pub enum Action {
     Look { generation: u64 },
     /// Meter awake time from `from_ms` to `to_ms` to the owner.
     Meter { from_ms: i64, to_ms: i64 },
+    /// Remind `agent` that its awake hold ends soon (`AWAKE_REMIND_MS`): a
+    /// routine on its own `tasks`, `text`, as its owner's ask, its record's
+    /// id `key` (posted once, whoever posts it again).
+    Remind { agent: String, key: String, text: String },
 }
 
 /// What the computer says of its saves in its view (its `why`), as one
@@ -213,7 +233,8 @@ pub enum SaveNote {
 pub struct Step {
     pub actions: Vec<Action>,
     pub alarm_ms: Option<i64>,
-    /// Why a wake started nothing (it won't wake).
+    /// Why what was asked did nothing: a wake (it won't wake), an awake
+    /// hold (not from its agents' work).
     pub refused: Option<String>,
     /// A life (a start that came up) ended with this event: the DO tells
     /// its `Saves` before it performs the actions (the next start reads it).

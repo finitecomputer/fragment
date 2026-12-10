@@ -896,6 +896,48 @@ pub enum ComputerNotice {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<i64>,
     },
+    /// One of its agents keeps it awake for a job (FIN-1198;
+    /// docs/computers.md, "Awake holds"), saying why (`reason`, its own
+    /// words), since `since` until `until` at most. Its owner may stop it
+    /// (`POST …/awake/stop {agent}`).
+    Awake { agent: String, reason: String, since: i64, until: i64 },
+}
+
+/// `POST /api/computer/awake`, its guest's, as one of its agents
+/// (`x-fragment-agent`): keep this computer awake for `forMs` from now, for
+/// the job `reason` names, which its owner reads (FIN-1198).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwakeAsk {
+    pub reason: String,
+    #[serde(rename = "forMs")]
+    pub for_ms: i64,
+}
+
+/// What an awake ask, or its end (`DELETE /api/computer/awake`), leaves:
+/// the agent's hold, its first ask and its end (none once ended), and
+/// whether its computer is always on (it stays awake anyway, keeping none).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwakeHeld {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_on: bool,
+}
+
+/// `POST /api/computers/{id}/awake/stop`: its owner stops the awake hold
+/// of its agent `agent` asked at `since` (an `awake` notice's Stop). A Stop
+/// on an older hold's notice ends none asked since; one naming no `since`
+/// ends whichever it holds (its agent's own end, `fragment awake --end`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwakeStop {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
 }
 
 /// `PUT /api/computers/{id}/diagnose`: its owner lets Finite diagnose it

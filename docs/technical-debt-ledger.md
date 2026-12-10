@@ -1717,3 +1717,24 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   the chat). `COMPUTER_WAKE_PREFIX`, `Waking::Computer`, that clause, the
   listing's check, `subscribe`'s update and delete, and the test fleet's
   `legacy-wake` lever go with it.
+
+## An agent's long job keeps its computer awake
+
+- **Shortcut:** an agent's job that outlives its turn (a crawl, a long
+  build) runs on its computer, which an awake hold keeps awake up to 8
+  hours an ask (FIN-1198; docs/computers.md, "Awake holds";
+  crates/core/src/computer/lifecycle/awake_hold.rs). The lifecycle keeps
+  it beside the bridge's 2 hours for work left running.
+- **Why:** an agent is state that runs where it is needed, and a computer
+  should be awake only while a turn needs it. Until a job can run
+  elsewhere and report back, a computer awake is the only place it can
+  run. The hold is bounded, asked from a turn alone, and told to its
+  owner with Stop throughout. The alternative, always on, is unbounded
+  and unseen.
+- **Risk:** a computer an agent keeps awake costs its owner while it
+  holds, to its end, even if the job finished early and the agent never
+  ended it. A crash or a restart loses the job, as it always did.
+- **Delete when:** an agent's long job runs off its computer (a job its
+  fragment's platform runs, that reports back), and always on is gone
+  with it. Then `fragment awake`, its route and the lifecycle's holds go
+  together.

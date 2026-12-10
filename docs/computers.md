@@ -55,11 +55,13 @@ an image may rely on this:
   indefinitely"). An always-on seat's computer never sleeps (decision 25;
   docs/billing.md). A move's import reading its stage holds it awake, as
   a port tab's use does, a minute apart at most (docs/migrations.md,
-  "Kept awake while it imports").
+  "Kept awake while it imports"). One of its agents may keep it awake to
+  a time, for a job its turn leaves running (below, "Awake holds").
 - **It is saved** when its work ends (its last keepalive or its last
   port tab closes, and 30 s pass with no keepalive opened again), every
-  15 minutes while a keepalive stays open or a port tab is in use
-  (counted from its first use since the last save), and at every sleep
+  15 minutes while a keepalive stays open, an awake hold keeps it or a
+  port tab is in use (counted from its first use since the last save),
+  as a hold ends, and at every sleep
   (below, "Saves and what a wake restores").
 - **A sleep** is, in order: the hold, the save, a container snapshot
   (only after a save that worked), SIGTERM, up to 5 s for the guest to
@@ -306,6 +308,9 @@ steps; its "no reply yet" waits until it is up):
   `unchanged`), it says where it went back to and no loss. When its
   newest save didn't fit its disk (`tooBig`), it says so, where it went
   back to, and that the newer files are kept and can still be exported.
+- `awake`: one of its agents keeps it awake (below, "Awake holds"): its
+  agent, in that agent's chat, the agent's own words, the time it can sleep
+  again, and Stop (`POST /api/computers/{id}/awake/stop {agent, since}`, that hold's).
 - `update`: it is awake, with no keepalive open, on another version than
   its next start runs, until its owner puts that version off. While its
   save may not restore beside the new image, it says to make room first,
@@ -1265,7 +1270,43 @@ its disk's read among its steps, with the alarm's other events, fits
 15 minutes (`RESTORE_MS` leaves them their 65 seconds). So an owner's
 sleep answers within 14 minutes.
 
-### The fragment API
+### Awake holds
+
+An agent's job may need longer than its turn holds the computer, or the
+bridge's 2 hours for work left running (a crawl overnight, a long build).
+From a turn, it asks (`fragment awake "<reason>" --for 6h`: `POST
+/api/computer/awake`), and the computer stays awake to then
+(FIN-1198, approved on 2026-12-09). It is the one bounded way a job
+outlives its turn on a computer, visible to its owner throughout, and
+the debt ledger's ("Awake holds") until long jobs run elsewhere.
+
+- **Asked from a turn alone.** The computer is awake with a keepalive open
+  (a turn's, its runtime's work), or the ask is refused (409): a script a
+  turn left running can't keep it awake by itself.
+- **Bounded.** A reason, one line of at most 120 characters, which its
+  owner reads; 1 minute to 8 hours from the ask. One hold an agent: asked
+  again, it moves its end later, never earlier. An always-on computer
+  keeps none (it stays awake anyway) and says so (`alwaysOn`).
+- **Kept by the Computer DO**, in its lifecycle beside its phase, for the
+  start that asked. It ends at its time, at its agent's `fragment awake
+  --end`, at its owner's Stop, when its agent leaves the computer, or
+  with its start: a sleep, a restart or a crash ends it, and nothing
+  starts the computer again for it. A container stopped unasked under
+  one is a crash, never a quiet sleep. Its end lets the computer sleep as
+  it would have with none, at once if nothing else holds it.
+- **Saved as a turn is** while it holds, every 15 minutes, and once its
+  job settles after its end.
+- **Its agent is reminded**, once, 30 minutes before its end (approved
+  on 2026-12-09): a routine on its own `tasks`, as its owner's ask, in
+  their home (docs/chat-records.md, `tasks`), saying how to ask again or
+  end. Its words are the platform's alone, never the hold's reason: that
+  is its agent's, which a turn of another's may have put there, and the
+  routine is asked as its owner. A hold asked with no more than that left
+  gets none (its turn knows), and a later end asked again gets its own.
+  One whose hold ended, or moved, before it is posted is not.
+- **Its owner is told** (`awake`, above): one notice a hold, docked in
+  its agent's chat, with Stop.
+
 
 - `http://api.fragment.internal/<path>` is the platform's API
   (docs/api.md), and `…/f/<fragment>/<path>` a fragment's own routes
@@ -1329,6 +1370,9 @@ sleep answers within 14 minutes.
     it read was short: an `agent.json` that did not read, or a view that
     says `partial` (its owner's Vault or connections did not answer the
     platform) is read again on a backoff.
+  - `POST /api/computer/awake {reason, forMs}`, as the agent its
+    `x-fragment-agent` names (`fragment awake`; below, "Awake holds"):
+    keep it awake for `forMs`. `DELETE` ends that agent's hold.
   - `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
     redeemed with its door's public key (docs/api.md, "An agent's
     doors").
