@@ -27,8 +27,11 @@ pub const PASSKEYS_MAX: usize = 16;
 pub const SPENT_MAX: usize = 32;
 /// Open invites, at most.
 pub const INVITES_MAX: usize = 100;
-/// The state file, at most.
-pub const FILE_BYTES_MAX: u64 = 8 << 20;
+/// The state file, at most: room for `ACCOUNTS_MAX` accounts each at its
+/// worst, some 34 MB (passkeys.rs `the_file_holds_every_account_at_its_worst`
+/// measures it), so no account fills it for another. A home's real file is
+/// kilobytes.
+pub const FILE_BYTES_MAX: u64 = 40 << 20;
 /// An account's email, at most.
 pub const EMAIL_BYTES_MAX: usize = 254;
 
