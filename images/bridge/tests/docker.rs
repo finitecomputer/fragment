@@ -1448,11 +1448,13 @@ async fn a_claude_agents_turn_waits_for_none_of_hermes_steps() {
         assert!(t.elapsed() < Duration::from_secs(120), "rowan's Claude turn never came: {}", ready(&c));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(fake.with(|w| w.files_held) > 0, "juniper's files still held");
     let named = ready(&c);
     assert!(named.contains(r#""rowan--k3x9":"claude""#) && !named.contains(r#""juniper--k3x9":"#), "rowan's turn came before juniper's profile was written: {named}");
     assert!(named.contains(r#""juniper--k3x9""#), "juniper named from the first, its turns waiting: {named}");
     assert!(!c.exec_out(&["cat", "/var/lib/fragment-run/screens.json"]).contains("juniper--k3x9"), "no screen before its profile");
+    // on a loaded runner the turn may come before the boot asks for
+    // juniper's files: the hold taken before it is let go
+    fake.until(60_000, "Hermes' steps held at juniper's files", |w| w.files_held > 0).await;
 
     fake.with(|w| w.hold_files_of.remove("juniper--k3x9"));
     let t = Instant::now();
