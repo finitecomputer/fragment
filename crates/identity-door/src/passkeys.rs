@@ -19,7 +19,7 @@
 //!   account gets "sign in" and nothing else (`asked_invite`). So the
 //!   inviter can start accounts here and get into none. An ask is answered
 //!   once, within `ASK_WINDOW_S` of its signing: its id is kept on the
-//!   state's disk (store.rs `ask`), so a replay is refused across restarts.
+//!   state's disk (store.rs `asked`), so a replay is refused across restarts.
 //! - *A sign-in* names the account's email, and only that account's
 //!   passkeys can answer its challenge (user verification required).
 //!
