@@ -285,8 +285,9 @@ steps; its "no reply yet" waits until it is up):
 - `disk_filling`: its room (below, "Room to restore": what a restore of
   its save would leave, never what `df` says), read in each start that
   restores a save or a snapshot, before its guest is let go (`df`, a step
-  of the start, within its deadline), and after each awake save (`df` and
-  `du` of `/data`), is at most `ROOM_TOLD_MAX` (3 GB): the room left,
+  of the start, within its deadline), after each awake save (`df` and
+  `du` of `/data`), and at a sleep whose move waits for room (below, "A
+  move onto a disk"), is at most `ROOM_TOLD_MAX` (3 GB): the room left,
   told until a read finds at least `ROOM_CLEAR_MIN` (4 GB), so a disk at
   the edge never shows and clears it in turn. At no room it says its
   computer may not start again until there is room. Each read logs a
@@ -657,7 +658,7 @@ hold never waits behind it.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.3 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.4 our
 images pin by its SHA-256), whose bytes are objects in the platform's
 bucket under `disks/<its id's hex>/`. A computer with saves moves onto
 one at a sleep (below, "A move onto a disk"). Its pin refuses an image
@@ -857,15 +858,22 @@ authority; after it, its disk is, as a computer made on one.
   switch is at once); its start follows. A wake between passes asks for
   its stop's look at once. A kill not seen to end its job leaves the stop
   no snapshot.
-- **Room.** Each step's daemon gets a cache sized to what the container's
-  disk has free once FPAC's unshipped budget (4 GiB), its headroom (2
+- **Room.** Each step's daemon is held to FPAC's least unshipped budget,
+  one cut (`--unshipped-max`, 256 MiB; its default, 4 GiB, kept a `/data`
+  over about 10 GB from ever moving, FIN-1204), and gets a cache sized to
+  what the container's disk has free once that budget, FPAC's headroom (2
   GiB) and 512 MiB more are left: at most 2 GiB, at least 256 MiB
-  (`--cache-max`, so FPAC's own floor of three budgets free, 14 GiB, is
-  not asked); the copy leaves its 512 MiB for what it writes beside its
-  disk, which its check, after it, may use. With less, either step waits
-  for a later sleep, no try spent.
-  On a container of about 17.4 GB free under Hermes' image, a `/data` up
-  to about 10 GB moves.
+  (`--cache-max`, so FPAC's own floor of three budgets free is not
+  asked); the copy leaves its 512 MiB for what it writes beside its disk,
+  which its check, after it, may use. So a copy needs 3 GiB free
+  (`moving::COPY_ROOM_BYTES`): on a container of about 17.4 GB free under
+  Hermes' image, a restored `/data` up to about 14 GB moves. With less,
+  either step waits for a later sleep, no try spent, its line saying it
+  waits for room; the cell reads its disk then (within that pass's time,
+  else at a later sleep's wait), so its owner is told it is filling (`disk_filling`, above: a copy needs less than the room
+  where that is told, which the bridge asserts at build) and the glance
+  counts it. Room its agent makes (`fragment offload`) moves it at a
+  later sleep.
 - **The copy** (`computer-move copy`, `fragment_bridge::moving`): its
   route armed for a new disk under its own prefix (that life's epoch, no
   head), a second FPAC daemon mounts it beside `/data` with its own state

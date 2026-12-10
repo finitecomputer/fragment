@@ -169,9 +169,13 @@ pub enum Said {
     /// Its last line `{"move": <done>, ...}`: it did all it says.
     Done(Value),
     /// `{"move": "waits", "why"}`: not at this sleep, for a reason that
-    /// passes (too little room, a database its hold kept live, an entry
-    /// gone as it walked); no try spent.
+    /// passes (a database its hold kept live, an entry gone as it walked);
+    /// no try spent.
     Waits(String),
+    /// `{"move": "waits", "room": {...}, "why"}`: its container's disk has
+    /// too little room for the move's (FIN-1204); no try spent, and its
+    /// disk read so its owner is told it is filling.
+    NoRoom(String),
     /// Anything else (its own failure, or a job gone with no word): why.
     Failed(String),
 }
@@ -185,6 +189,7 @@ pub fn answer(output: &str, done: &str) -> Said {
     let why = |v: &Value| v["why"].as_str().unwrap_or("it said nothing").chars().take(500).collect();
     match said {
         Some(v) if v["move"] == done => Said::Done(v),
+        Some(v) if v["move"] == "waits" && v["room"].is_object() => Said::NoRoom(why(&v)),
         Some(v) if v["move"] == "waits" => Said::Waits(why(&v)),
         Some(v) if v["move"] == "failed" => Said::Failed(why(&v)),
         _ => Said::Failed(format!("its job ended saying nothing it does: {}", line.chars().take(500).collect::<String>())),
@@ -228,8 +233,13 @@ mod tests {
         assert!(matches!(answer(&copied, "checked"), Said::Failed(_)), "another step's word");
         let failed = json!({ "move": "failed", "step": "check", "why": "work/a: found x, the copy made y" }).to_string();
         assert_eq!(answer(&failed, "checked"), Said::Failed("work/a: found x, the copy made y".into()));
-        let waits = json!({ "move": "waits", "why": "too little room" }).to_string();
-        assert_eq!(answer(&waits, "copied"), Said::Waits("too little room".into()));
+        let waits = json!({ "move": "waits", "why": "a database kept live" }).to_string();
+        assert_eq!(answer(&waits, "copied"), Said::Waits("a database kept live".into()));
+        // too little room on its container's disk, as the image says it
+        // (images/bridge/src/moving.rs): its own answer
+        let room = json!({ "move": "waits", "why": "the container's disk has 5 bytes free, and a move's disk needs 9", "room": { "free": 5, "needs": 9 } }).to_string();
+        assert_eq!(answer(&room, "copied"), Said::NoRoom("the container's disk has 5 bytes free, and a move's disk needs 9".into()));
+        assert_eq!(answer(&room, "checked"), Said::NoRoom("the container's disk has 5 bytes free, and a move's disk needs 9".into()), "its check's too");
         assert!(matches!(answer("", "copied"), Said::Failed(w) if w.contains("saying nothing")), "killed: gone with no word");
     }
 
