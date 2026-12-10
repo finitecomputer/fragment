@@ -1,5 +1,5 @@
-// The passkey door's page (passkeys.rs): sign in, or enroll from an
-// invite. Served by the door itself from its own origin; it loads nothing
+// The passkey door's page (passkeys.rs): sign in, enroll from an invite,
+// or add a passkey. Served by the door itself from its own origin; it loads nothing
 // else. The browser's WebAuthn does the ceremony; the door checks it.
 "use strict";
 
@@ -81,6 +81,17 @@ enroll?.addEventListener("submit", (ev) => {
     const made = document.getElementById("made");
     made.querySelector("a").href = done.continue;
     made.hidden = false;
+  });
+});
+
+const add = document.getElementById("add");
+add?.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  run(add, async () => {
+    const begun = await post("/passkeys/add/begin", { email: add.email.value });
+    const proved = await post("/passkeys/add/prove", { flow: begun.flow, credential: await get(begun.options) });
+    await post("/passkeys/add/finish", { flow: proved.flow, credential: await create(proved.options) });
+    say("The new passkey is added.");
   });
 });
 

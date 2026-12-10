@@ -8,11 +8,14 @@
 //! Goal: only the inviter's signed ask makes an invite, once; the invite
 //! makes the person's passkey on their device and sends them on to the
 //! platform; the person signs in to the platform with that passkey alone;
-//! a door restarted keeps its accounts.
+//! their passkey adds another on their next device; a door restarted
+//! keeps its accounts.
 //! Method: Chrome, its WebAuthn virtual authenticator as the person's
 //! device (a platform authenticator that verifies its user), driving the
 //! door's own pages at `http://localhost:<port>` (a passkey's relying
-//! party is a name, never an address); the inviter's asks over HTTP.
+//! party is a name, never an address); the inviter's asks over HTTP. One
+//! device at a time: Chrome takes one platform authenticator, and with a
+//! second one beside it answers no ceremony.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -99,6 +102,29 @@ fn sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str) -> Re
     Ok(session)
 }
 
+/// The person adds a passkey on another device at the door's passkey
+/// page: approved by their passkey on `from`, made on a new device. Chrome
+/// answers no ceremony while two virtual authenticators are attached, so
+/// the page is held between the two steps (a pause before its
+/// `navigator.credentials.create`), as a person picks up their other
+/// device: `from` goes, the new one comes. What the page said, and the
+/// new device.
+fn add(b: &mut Lease, page: &Page, door: &str, email: &str, from: &str) -> Result<(String, bool, String)> {
+    b.navigate(page, &format!("{door}/passkeys"))?;
+    anyhow::ensure!(ready(b, page), "the door's passkey page is ready");
+    b.eval(page, "(() => { const make = navigator.credentials.create.bind(navigator.credentials); navigator.credentials.create = async (o) => { window.e2eMaking = true; await new Promise((go) => { window.e2eGo = go; }); return make(o); }; })()")?;
+    let fill = format!("(() => {{ const f = document.getElementById('add'); f.email.value = {}; f.requestSubmit(); }})()", json!(email));
+    b.eval(page, &fill)?;
+    let proved = b.until(page, "window.e2eMaking === true || document.getElementById('said').textContent !== ''", WAIT) && b.eval(page, "window.e2eMaking === true")? == Value::Bool(true);
+    anyhow::ensure!(proved, "the passkey on the first device approved the add: {:?}", said(b, page));
+    b.lose_authenticator(page, from)?;
+    let to = b.authenticator(page)?;
+    b.eval(page, "window.e2eGo()")?;
+    b.until(page, "document.getElementById('said').textContent !== ''", WAIT);
+    let (text, refused) = said(b, page);
+    Ok((text, refused, to))
+}
+
 pub(super) fn passkeys(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("passkeys", &[Need::Node, Need::Chrome]) {
         return Ok(());
@@ -176,6 +202,21 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
         "the inviter's ask for an email that has an account makes no invite: it points to the sign-in",
         has.status == 200 && has.body["invite"].is_null() && has.body["signIn"].as_str().is_some_and(|u| u.starts_with(&door_url)),
         &has,
+    );
+
+    // another passkey, approved by the person's own, on their next device;
+    // it signs them in alone
+    let (added, add_refused, tablet) = add(&mut b, &page, &door_url, ada, &phone)?;
+    let on_tablet = b.passkeys_on(&page, &tablet)?;
+    let via = sign_in(&mut b, &page, api, &door_url, ada)?;
+    let me = match &via {
+        Some(s) => super::signin::who(api, s)?,
+        None => Value::Null,
+    };
+    s.ok(
+        "the person's passkey adds another on their next device, and that one signs in the same person",
+        !add_refused && added.contains("The new passkey is added") && on_tablet == 1 && me["id"] == id.as_str(),
+        json!({ "said": added, "passkeys on the new device": on_tablet, "me": me }),
     );
 
     // a door restarted keeps its accounts and their passkeys
