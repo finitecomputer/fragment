@@ -126,6 +126,12 @@ pub struct World {
     pub hold_reads_of: BTreeSet<String>,
     /// Catch-up reads waiting at `hold_reads_of` now.
     pub reads_held: u32,
+    /// Listings of each fragment's files (`GET …/files`) named here wait
+    /// until it is let go (removed): a start whose read of one agent's
+    /// files is slow.
+    pub hold_files_of: BTreeSet<String>,
+    /// Listings waiting at `hold_files_of` now.
+    pub files_held: u32,
     /// `__live` sockets asked for (a bridge before notices).
     pub live_opens: u32,
     /// Every request, as `METHOD path`.
@@ -747,6 +753,20 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         world.lock().expect("the world").reads_held -= u32::from(waits);
+    }
+    if method == Method::GET {
+        let held = |w: &World| w.hold_files_of.iter().any(|f| path == format!("/api/f/{f}/files"));
+        let waits = {
+            let mut w = world.lock().expect("the world");
+            let waits = held(&w);
+            w.files_held += u32::from(waits);
+            waits
+        };
+        // bounded by the test, which lets each held fragment go
+        while held(&world.lock().expect("the world")) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        world.lock().expect("the world").files_held -= u32::from(waits);
     }
     let parts: Vec<String> = path.trim_start_matches('/').split('/').map(str::to_string).collect();
     let p: Vec<&str> = parts.iter().map(String::as_str).collect();
