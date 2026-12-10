@@ -1,8 +1,8 @@
 //! The tools blessed skills declare (fragment_core::tools::declared): each
 //! skill's `tools.json` is a list every declaration of which may be
-//! offered, a name in one skill alone, and the release's index at the
-//! skills template's root is exactly their join (build.rs), within what
-//! the platform's agent reads of it.
+//! offered, a name in one skill alone, and the release's index of them
+//! (build.rs, `TOOLS_INDEX`) is exactly their join, within what the
+//! platform's agent reads of it.
 
 use std::fs;
 use std::path::Path;
@@ -53,8 +53,10 @@ fn the_release_indexes_each_skills_declared_tools_and_each_may_be_offered() {
     assert_eq!(index.skills.iter().map(|s| s.tools.len()).sum::<usize>(), names.len());
     let (offered, not) = declared::offered(&index);
     assert!(not.is_empty() && offered.len() == names.len(), "{not:?}");
-    // the file the cell reads (finite_agent.rs `declared_tools`)
-    let served = fragment_templates::blessed::template("skills").and_then(|t| t.file(INDEX)).expect("the skills template serves its index");
-    assert_eq!((served.sha256, served.size), (hex::encode(Sha256::digest(expected.as_bytes())).as_str(), expected.len() as u64), "the release's index is their join");
+    // the file the cell reads (finite_agent.rs `declared_tools`), the
+    // release's own, none of the skills fragment's
+    let served = &fragment_templates::TOOLS_INDEX;
+    assert_eq!((served.path, served.sha256, served.size), (INDEX, hex::encode(Sha256::digest(expected.as_bytes())).as_str(), expected.len() as u64), "the release's index is their join");
     assert!(served.size <= INDEX_MAX_BYTES as u64, "an agent reads the index whole: {} bytes", served.size);
+    assert!(fragment_templates::release_files().contains(&served) && fragment_templates::SKILLS.file(INDEX).is_none(), "in the release's files, not the skills template's");
 }

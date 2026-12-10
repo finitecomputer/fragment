@@ -166,8 +166,7 @@ async fn declared_tools(req: &Request, env: &Env) -> CellResult<Response> {
     if declared::pick(&theirs.fragments).is_none() {
         return crate::json_answer(&declared::Index::default());
     }
-    let index = fragment_templates::blessed::template("skills").and_then(|t| t.file(declared::INDEX)).ok_or_else(|| CellError::host(format!("the release's skills template has no {}", declared::INDEX)))?;
-    let bytes = crate::assets::read(env, index).await?;
+    let bytes = crate::assets::read(env, &fragment_templates::TOOLS_INDEX).await?;
     let headers = Headers::new();
     headers.set("content-type", "application/json")?;
     Ok(Response::from_bytes(bytes)?.with_headers(headers))

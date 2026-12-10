@@ -2,11 +2,11 @@
 //! calls of an outside vendor's API, each through the operator's key for
 //! its host (the cell's `vendor` route, `swap::platform_call`), which the
 //! platform's agent offers its model. Each says where what it is sent goes
-//! (`sends`), in words that name its host. The skills template's release
-//! joins every blessed skill's into one index (`INDEX`, crates/templates'
-//! build), which its host reads for an agent whose owner has a skills
-//! fragment (`pick`, as Hermes picks it). No vendor is named here or in
-//! the cell: a skill names it.
+//! (`sends`), in words that name its host. The release joins every
+//! blessed skill's into one index (`INDEX`, crates/templates'
+//! `TOOLS_INDEX`), which its host reads for an agent whose owner has a
+//! skills fragment (`pick`, as Hermes picks it). No vendor is named here
+//! or in the cell: a skill names it.
 
 use fragment_proto::{FragmentKind, ListedFragment, Role};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 /// A skill's declarations, beside its `SKILL.md`.
 pub const DECLARED: &str = "tools.json";
 
-/// Every blessed skill's declarations, at the skills template's root.
+/// Every blessed skill's declarations, one file of the release.
 pub const INDEX: &str = "tools-index.json";
 
 /// The most declared tools a turn is offered, beside the platform's own.
