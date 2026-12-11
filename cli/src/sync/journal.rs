@@ -68,6 +68,14 @@ pub fn load_state(dir: &Path, name: &str) -> Result<SyncState> {
     Ok(read_state(dir, name)?.0)
 }
 
+/// A sync can rebuild a bad journal. An offline recovery check cannot
+/// infer anything about local edits without a valid baseline.
+pub(super) fn decode(bytes: &[u8]) -> Result<SyncState> {
+    let state: SyncState = serde_json::from_slice(bytes)?;
+    anyhow::ensure!(state.schema_version == 3, "unknown sync journal version");
+    Ok(state)
+}
+
 /// The journal, and the bytes it was read from (`None` when there was
 /// none, or it was unreadable and starts fresh).
 pub(super) fn read_state(dir: &Path, name: &str) -> Result<(SyncState, Option<Vec<u8>>)> {
@@ -77,8 +85,8 @@ pub(super) fn read_state(dir: &Path, name: &str) -> Result<(SyncState, Option<Ve
         return Ok((fresh(), None));
     }
     let bytes = fs::read(&p)?;
-    match serde_json::from_slice::<SyncState>(&bytes) {
-        Ok(mut s) if s.schema_version == 3 => {
+    match decode(&bytes) {
+        Ok(mut s) => {
             // a journal a sync named by its bare label wrote (`todo`, before
             // a sync resolved it) is the same fragment's, named in full now
             let bare = fragment_proto::split_fragment_name(name).is_some_and(|(label, _)| label == s.name);
@@ -133,105 +141,11 @@ pub(super) fn save_state(dir: &Path, state: &SyncState, before: Option<&[u8]>) -
     atomic_write(&state_path(dir), &bytes)
 }
 
-const CHECKOUT_REGISTRY_VERSION: u32 = 1;
-const MAX_REGISTERED_CHECKOUTS: usize = 64;
-const MAX_REGISTRY_BYTES: u64 = 64 * 1024;
-
-#[derive(Serialize, Deserialize, Default, PartialEq, Eq)]
-struct CheckoutRegistry {
-    #[serde(rename = "schemaVersion")]
-    schema_version: u32,
-    #[serde(default)]
-    dirs: Vec<String>,
-}
-
-/// Best-effort record of a writable `fragment sync` checkout under `$HOME/.fragment/sync-checkouts.json`.
-/// `hermes-boot` reads this marker off the wake path so agents that never run `fragment sync`
-/// pay zero filesystem scans, and agents that do have only their registered checkouts checked.
-pub fn record_checkout(dir: &Path) {
-    let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(dirs::home_dir) else {
-        return;
-    };
-    let _ = record_checkout_in(&home, dir);
-}
-
-pub(crate) fn record_checkout_in(home: &Path, dir: &Path) -> Result<()> {
-    let canon = fs::canonicalize(dir)?;
-    if !state_path(&canon).is_file() {
-        return Ok(());
-    }
-    let Some(entry) = canon.to_str().map(str::to_string) else {
-        return Ok(());
-    };
-    let meta_dir = home.join(".fragment");
-    fs::create_dir_all(&meta_dir)?;
-    let lock_file = File::create(meta_dir.join("sync-checkouts.lock"))?;
-    lock_file.lock_exclusive()?;
-    let reg_path = meta_dir.join("sync-checkouts.json");
-    let before = match fs::metadata(&reg_path) {
-        Ok(m) if m.is_file() && m.len() <= MAX_REGISTRY_BYTES => fs::read(&reg_path).ok(),
-        _ => None,
-    };
-    let mut dirs: Vec<String> = before
-        .as_deref()
-        .and_then(|b| serde_json::from_slice::<CheckoutRegistry>(b).ok())
-        .filter(|r| r.schema_version == CHECKOUT_REGISTRY_VERSION)
-        .map(|r| r.dirs)
-        .unwrap_or_default();
-    dirs.retain(|p| p != &entry && state_path(Path::new(p)).is_file());
-    dirs.push(entry);
-    if dirs.len() > MAX_REGISTERED_CHECKOUTS {
-        let drop_n = dirs.len() - MAX_REGISTERED_CHECKOUTS;
-        dirs.drain(0..drop_n);
-    }
-    let next = CheckoutRegistry { schema_version: CHECKOUT_REGISTRY_VERSION, dirs };
-    let bytes = serde_json::to_vec_pretty(&next)?;
-    if before.as_deref() == Some(bytes.as_slice()) {
-        return Ok(());
-    }
-    atomic_write(&reg_path, &bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sync::scan::syncable;
     use crate::sync::tests::tmpdir;
-
-    #[test]
-    fn record_checkout_dedupes_prunes_deleted_and_bounds() {
-        let root = tmpdir("checkout-registry");
-        let home = root.join("home");
-        let a = root.join("brains/a");
-        let b = root.join("brains/b");
-        fs::create_dir_all(a.join(".fragment")).unwrap();
-        fs::create_dir_all(b.join(".fragment")).unwrap();
-        fs::write(a.join(".fragment/state.json"), b"{}").unwrap();
-        fs::write(b.join(".fragment/state.json"), b"{}").unwrap();
-
-        record_checkout_in(&home, &a).unwrap();
-        record_checkout_in(&home, &b).unwrap();
-        record_checkout_in(&home, &a).unwrap();
-
-        let reg: CheckoutRegistry = serde_json::from_slice(&fs::read(home.join(".fragment/sync-checkouts.json")).unwrap()).unwrap();
-        assert_eq!(reg.schema_version, 1);
-        assert_eq!(reg.dirs, vec![fs::canonicalize(&b).unwrap().to_str().unwrap().to_string(), fs::canonicalize(&a).unwrap().to_str().unwrap().to_string()]);
-
-        // Removing b's journal prunes it on the next sync record.
-        fs::remove_dir_all(&b).unwrap();
-        record_checkout_in(&home, &a).unwrap();
-        let reg: CheckoutRegistry = serde_json::from_slice(&fs::read(home.join(".fragment/sync-checkouts.json")).unwrap()).unwrap();
-        assert_eq!(reg.dirs, vec![fs::canonicalize(&a).unwrap().to_str().unwrap().to_string()]);
-
-        // A directory without `.fragment/state.json` is ignored.
-        let bare = root.join("bare");
-        fs::create_dir_all(&bare).unwrap();
-        record_checkout_in(&home, &bare).unwrap();
-        let reg: CheckoutRegistry = serde_json::from_slice(&fs::read(home.join(".fragment/sync-checkouts.json")).unwrap()).unwrap();
-        assert_eq!(reg.dirs.len(), 1);
-
-        fs::remove_dir_all(&root).ok();
-    }
 
     #[test]
     fn atomic_write_leaves_no_partial() {

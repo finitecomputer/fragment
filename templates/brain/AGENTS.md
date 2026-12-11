@@ -36,6 +36,7 @@ fragment write: it commits straight to main in one step and triggers
 reindexing, with no local folder to drift.
 
     fragment write <brain> <wiki>/wiki/<page>.md --from page.md
+    fragment verify <brain> --page <wiki>/wiki/<page>.md --from page.md
     fragment write <brain> --dir <folder> <path>...
 
 For bulk ingests, assets or wide multi-file work, sync a folder with the
@@ -49,6 +50,22 @@ reads its files at main. Its title is its own: fragment rename <brain>
 
     fragment sync <brain> --dir ~/brains/<brain>
     fragment sync <brain> --dir ~/brains/<brain> --watch
+
+For an older workspace, run fragment checkouts --dir ~/brains once.
+Review any changes since the last sync. Keep unrelated drafts private.
+For each wiki page you publish from a folder, check the intended bytes:
+
+    fragment verify <brain> --page <wiki>/wiki/<page>.md --dir ~/brains/<brain>
+
+Indexed means main and the search source match this file. Saved means
+main matches but search is unconfirmed. If different, review main and
+reconcile the changes. A failed check or sync conflict proves nothing.
+On older CLIs without checkouts or verify --page, compare the intended
+edit with fragment read <brain> <path> before reporting it saved.
+
+Always search for the changed fact and check the matching page before
+saying the fact is searchable. An indexed page can be truncated. Check
+index_status for pending, skipped or partial pages.
 
 Before writing, orient: this guide, the wiki's AGENTS.md, its index.md,
 the end of its log.md, and a search for what you are about to add, so you

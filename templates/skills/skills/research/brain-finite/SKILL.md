@@ -78,15 +78,28 @@ larger multi-file ingests or binary assets. **A synced folder
 editing files on disk changes nothing on `main` or in the brain's search
 index until `fragment sync` (or `fragment write`) succeeds. Never tell
 your owner a brain was updated until that write or sync command has
-landed.
+landed. For an older workspace, run `fragment checkouts --dir ~/brains`
+once to find changes since the last sync. Review them before publishing.
+Never sync a whole folder just to publish a single edit among unrelated drafts.
 
 ```sh
 fragment write <brain> garden/raw/<slug>.md --from note.md   # preferred for single/small text updates (straight to main)
+fragment verify <brain> --page garden/raw/<slug>.md --from note.md
 fragment sync <brain> --dir ~/brains/<brain>          # or pull a local folder for bulk work / assets
 # orient, edit with ordinary file tools…
 fragment sync <brain> --dir ~/brains/<brain>          # required to publish local edits (conflicts land as .conflict- copies)
+fragment verify <brain> --page garden/wiki/<slug>.md --dir ~/brains/<brain>
 fragment call <brain> search --input '{"q": "…"}'     # check that what you added is found
 ```
+
+For each edited wiki page, verify against the intended file. Report
+**saved and indexed** only for `indexed`. For `saved`, the file reached
+main but search is unconfirmed. Check `index_status` for delays or skipped
+pages. For `different`, review main and reconcile. A failed check or a
+sync conflict is never proof of success. With an older CLI that lacks
+these checks, use `fragment read <brain> <path>` to compare main with the
+intended edit. Always search for the changed fact on the right page
+before saying it is searchable. An indexed page can be truncated.
 
 1. **Orient before writing.** Read the brain's guide, the wiki's
    `AGENTS.md`, its `index.md`, the end of its `log.md`, and search for what

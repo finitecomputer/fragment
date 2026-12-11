@@ -15,8 +15,7 @@ bytes.workspace = true
 fragment-bridge = { path = "../../bridge" }
 futures-util.workspace = true
 # What a hold's answer leaves out whole, as the platform's save reads it
-# (gitignore): the walk for databases to copy never enters it (held.rs),
-# and unsynced checkout detection honors it (dirty.rs).
+# (gitignore): the walk for databases to copy never enters it (held.rs).
 # Already linked through fragment-bridge (its move reads the answer).
 ignore.workspace = true
 libc = "0.2"

@@ -217,7 +217,6 @@ pub fn run(client: &Client, name: &str, dir: &Path, opts: &SyncOptions) -> Resul
     // the first pass runs at once: nothing is known yet
     let mut due = Due { remote: true, ..Due::default() };
     let mut err_backoff = 1u64;
-    let mut registered = false;
     loop {
         // a transient sync error must not exit: under launchd KeepAlive an
         // exiting watcher respawns into a full TLS + scan cycle every few
@@ -228,10 +227,6 @@ pub fn run(client: &Client, name: &str, dir: &Path, opts: &SyncOptions) -> Resul
             Ok(served) => {
                 err_backoff = 1;
                 if let Served::Passed(report) = served {
-                    if !registered && !report.read_only && opts.mode != sync::Mode::Pull {
-                        sync::record_checkout(dir);
-                        registered = true;
-                    }
                     if !report.pulled.is_empty() || !report.pushed.is_empty() || !report.deleted_remote.is_empty() || !report.deleted_local.is_empty() || !report.conflicts.is_empty() || !report.unsent.is_empty() || !report.outside_sync.is_empty() {
                         let at = now_utc();
                         let unsent = if report.unsent.is_empty() { String::new() } else { format!(" not sent {} (you may only read it)", report.unsent.len()) };

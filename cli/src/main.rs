@@ -173,8 +173,23 @@ enum Cmd {
         #[arg(long)]
         apply_mass_delete: bool,
     },
-    /// Full-hash audit of the folder against the fragment (no shortcuts)
-    Verify { name: String, #[arg(long, default_value = ".")] dir: PathBuf },
+    /// Audit a folder against main, or confirm a Brain page on main and in search
+    Verify {
+        name: String,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Compare this Brain path with the same path under --dir (editor access)
+        #[arg(long)]
+        page: Option<String>,
+        /// Compare with this file instead, as in fragment write --from
+        #[arg(long, requires = "page", conflicts_with = "dir")]
+        from: Option<PathBuf>,
+    },
+    /// Find local changes since the last sync under a folder. Reads only, offline
+    Checkouts {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Delete a fragment you own, for everyone in it: its pages, data and
     /// files go, and its name is free. At a terminal it asks you
     /// to type its name first, unless --yes
@@ -2575,6 +2590,26 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         // read here, changing nothing: no platform, no key
+        Cmd::Checkouts { dir } => {
+            let report = sync::changed_checkouts(&dir);
+            if j {
+                emit_ok(&report);
+            } else {
+                for path in &report.changed {
+                    println!("local changes since the last sync in {path:?} — review before publishing");
+                }
+                for issue in &report.skipped {
+                    eprintln!("skipped {issue}");
+                }
+                if report.changed.is_empty() && report.skipped.is_empty() {
+                    println!("no changes since the last sync found under {}", dir.display());
+                }
+            }
+            if !report.skipped.is_empty() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Cmd::Home { sub } if !sub.calls() => {
             let done = home::run(sub, None)?;
             json_exit(j, &done);
@@ -2761,9 +2796,6 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let report = sync::sync_once(&c, &name, &dir, &opts).map_err(cs_anyhow)?;
-            if !report.read_only && opts.mode != Mode::Pull {
-                sync::record_checkout(&dir);
-            }
             // scriptable exit codes survive the envelope (3 conflicts, 4 guard)
             if j {
                 emit_ok(&report);
@@ -2801,7 +2833,18 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &done);
             println!("unarchived {}: back in your lists.", done.name);
         }
-        Cmd::Verify { name, dir } => {
+        Cmd::Verify { name, dir, page: Some(path), from } => {
+            let path = fragment_proto::RepoPath::parse(&path).map_err(|e| usage(e.to_string()))?;
+            let file = from.unwrap_or_else(|| dir.join(path.as_str()));
+            let state = sync::verify_page(&c, &name, path.as_str(), &file)?;
+            if j {
+                emit_ok(&json!({ "path": path.as_str(), "state": state }));
+            } else {
+                println!("{}: {}", path.as_str(), state.message());
+            }
+            std::process::exit(state.exit_code());
+        }
+        Cmd::Verify { name, dir, .. } => {
             let report = sync::verify(&c, &name, &dir).map_err(cs_anyhow)?;
             if j {
                 emit_ok(&report);
@@ -3868,7 +3911,7 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &json!({ "visibility": visibility }));
             println!("{name}: {}", visibility.as_str());
         }
-        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { .. } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
+        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Checkouts { .. } | Cmd::Connection { .. } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
     }
     Ok(())
 }

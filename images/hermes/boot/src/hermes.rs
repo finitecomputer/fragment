@@ -606,27 +606,9 @@ pub fn told_team(team: &[Teammate]) -> String {
 
 /// An agent's `agent.system_prompt`: its name, its role when it has one,
 /// its owner's home, and its teammates (`team`, itself not among them).
-#[cfg(test)]
 pub fn told(name: &str, role: Option<&str>, agent_fragment: &str, home: Home, team: &[Teammate]) -> String {
-    told_with_unsynced(name, role, agent_fragment, home, team, &[])
-}
-
-/// Same as `told`, plus any unsynced local `fragment sync` folders on disk
-/// (omitted when `unsynced` is empty).
-pub fn told_with_unsynced(name: &str, role: Option<&str>, agent_fragment: &str, home: Home, team: &[Teammate], unsynced: &[crate::dirty::DirtyCheckout]) -> String {
     let mates: Vec<Teammate> = team.iter().filter(|t| t.fragment != agent_fragment).cloned().collect();
-    [
-        Some(told_name(name)),
-        role.map(told_role),
-        Some(told_home(agent_fragment, home)),
-        Some(told_team(&mates)),
-        Some(crate::dirty::told_unsynced(unsynced)),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join(" ")
+    [Some(told_name(name)), role.map(told_role), Some(told_home(agent_fragment, home)), Some(told_team(&mates))].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// An agent's profile config: its name and its owner's home (`told`), its model, through
@@ -643,23 +625,15 @@ pub fn told_with_unsynced(name: &str, role: Option<&str>, agent_fragment: &str, 
 /// (`PERPLEXITY_API_KEY`, `XAI_API_KEY`, `ELEVENLABS_API_KEY`, …: its
 /// `_HERMES_PROVIDER_ENV_BLOCKLIST`), so the terminal also sources the
 /// profile's credentials file (`credentials_sh`) as its shell starts.
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn profile_config(agent: &Agent, name: &str, role: Option<&str>, home: Home, team: &[Teammate], main: &MainModel, reasoning: Reasoning, route: &Route, credential_env: &[String], credentials_file: &Path) -> String {
-    profile_config_with_unsynced(agent, name, role, home, team, &[], main, reasoning, route, credential_env, credentials_file)
-}
-
-/// Same as `profile_config`, including any unsynced local `fragment sync`
-/// checkouts detected under the agent's work directory.
-#[allow(clippy::too_many_arguments)]
-pub fn profile_config_with_unsynced(agent: &Agent, name: &str, role: Option<&str>, home: Home, team: &[Teammate], unsynced: &[crate::dirty::DirtyCheckout], main: &MainModel, reasoning: Reasoning, route: &Route, credential_env: &[String], credentials_file: &Path) -> String {
     let base = route.base.trim_end_matches('/');
     let reasoning = main.reasoning(reasoning);
     let mut y = String::new();
     y.push_str(&format!("# Written by hermes-boot for {} (model {}) at every boot, and when its model, its reasoning, its name, its role or its home changes.\n", agent.fragment, main.name()));
     // its name, its role and its home, at every turn; a route's guidance and its one retry
     // and its reasoning (below) beside it, in its one `agent` mapping
-    y.push_str(&format!("agent:\n  system_prompt: {}\n", q(&told_with_unsynced(name, role, &agent.fragment, home, team, unsynced))));
+    y.push_str(&format!("agent:\n  system_prompt: {}\n", q(&told(name, role, &agent.fragment, home, team))));
     // A route agent's prompt is the one its routes were validated on, named
     // `cheap` and `medium` (canary rounds 1 to 4): Hermes adds guidance for
     // a model's family by a substring of its name, and named by its id a
@@ -713,7 +687,7 @@ pub fn profile_config_with_unsynced(agent: &Agent, name: &str, role: Option<&str
     // Memory and skill reviews are on. The image plugin forks our external
     // skills into the active profile before writes; Hermes retains its guards.
     y.push_str(&format!(
-        "plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask]\nauxiliary:\n  background_review: {{ enabled: true }}\n  vision:\n    provider: \"custom\"\n    base_url: {}\n    model: {}\n    api_key: \"fragment-model\"\n",
+        "plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask, fragment-checkout]\nauxiliary:\n  background_review: {{ enabled: true }}\n  vision:\n    provider: \"custom\"\n    base_url: {}\n    model: {}\n    api_key: \"fragment-model\"\n",
         q(&format!("{base}/v1")),
         q(VISION_MODEL)
     ));
@@ -1915,7 +1889,7 @@ mod tests {
         for (name, config) in [("medium", &p), ("cheap", &c)] {
             assert!(config.contains(vision), "the {name} route's screenshots go to the route's vision model: {config}");
             assert!(config.contains(ears), "the {name} route's voice memos go to the route's whisper: {config}");
-            assert!(config.contains("plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask]\nauxiliary:\n  background_review: { enabled: true }\n"), "the {name} route reviews memory, forks external skills, waits for deployment preflight, holds delegated work and asks its teammates: {config}");
+            assert!(config.contains("plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask, fragment-checkout]\nauxiliary:\n  background_review: { enabled: true }\n"), "the {name} route reviews memory, forks external skills, waits for deployment preflight, holds delegated work and asks its teammates: {config}");
             assert!(!config.contains("curator:"), "the separate periodic curator keeps Hermes' defaults: {config}");
         }
         assert!(!m.contains("auxiliary:"), "each profile's own, beside the headers that name its agent: {m}");
@@ -2571,28 +2545,5 @@ mod tests {
     #[should_panic(expected = "a Relay secret of 32 characters or more")]
     fn a_short_secret_is_refused() {
         gateway_env("127.0.0.1:1", "c", "short");
-    }
-
-    #[test]
-    fn unsynced_checkouts_surface_in_system_prompt_only_when_present() {
-        let creds = Path::new("/c.sh");
-        let clean = profile_config_with_unsynced(&agent(), "Juniper", None, Home::Chat, &[], &[], &on("cheap"), DEFAULT_REASONING, &route("http://m"), &[], creds);
-        assert_eq!(clean, profile_config(&agent(), "Juniper", None, Home::Chat, &[], &on("cheap"), DEFAULT_REASONING, &route("http://m"), &[], creds));
-        assert!(!clean.contains("Unsynced local fragment folders"), "{clean}");
-
-        let dirty = vec![crate::dirty::DirtyCheckout {
-            path: PathBuf::from("/data/work/juniper/home/brains/exec-meta-brain"),
-            display_path: "~/brains/exec-meta-brain".into(),
-            fragment: "exec-meta-brain--99br".into(),
-            changed: 1,
-            sample: vec!["executive/wiki/commercial-summary.md".into()],
-        }];
-        let warned = profile_config_with_unsynced(&agent(), "Juniper", None, Home::Chat, &[], &dirty, &on("cheap"), DEFAULT_REASONING, &route("http://m"), &[], creds);
-        assert!(
-            warned.contains("Unsynced local fragment folders on disk")
-                && warned.contains("~/brains/exec-meta-brain")
-                && warned.contains("fragment sync exec-meta-brain--99br --dir /data/work/juniper/home/brains/exec-meta-brain"),
-            "{warned}"
-        );
     }
 }
