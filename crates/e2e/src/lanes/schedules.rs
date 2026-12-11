@@ -184,7 +184,7 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.until(&page, "!!document.getElementById('settings')?.offsetParent", wait);
 
     // Click custom read-only all-day bar -> Read-only popover with no Edit/Delete
-    b.click(&page, ".schedules-allday-bar")?;
+    b.eval(&page, "[...document.querySelectorAll('.schedules-allday-bar')].find((e) => e.textContent.includes('v1.4 Launch'))?.click()")?;
     let ro_pop = b.until(
         &page,
         "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'v1.4 Launch' && document.querySelector('.schedules-popover').textContent.includes('Read-only') && ![...document.querySelectorAll('.schedules-popover button')].some((x) => x.textContent === 'Edit' || x.textContent === 'Delete')",
@@ -193,7 +193,7 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("clicking a read-only calendar source event shows Read-only with no Edit or Delete", ro_pop, b.eval(&page, "document.querySelector('.schedules-popover')?.textContent")?);
 
     // Click native writable event block -> shows Edit and Delete
-    b.click(&page, ".schedules-ev-block")?;
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('Design review'))?.click()")?;
     let rw_pop = b.until(
         &page,
         "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'Design review' && [...document.querySelectorAll('.schedules-popover button')].some((x) => x.textContent === 'Edit') && [...document.querySelectorAll('.schedules-popover button')].some((x) => x.textContent === 'Delete')",
