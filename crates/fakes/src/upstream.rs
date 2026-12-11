@@ -9,11 +9,16 @@
 //! vendor's answer says what the call used where its docs say it does
 //! (`usage_of`, FIN-616), unless the request asks `?e2e_usage=none`.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
 use crate::http::{Handler, Request, Response, Server};
+
+/// Optional per-host override installed dynamically by a test lane: returning
+/// `Some(resp)` answers the request; `None` falls through to the default echo.
+pub type HostHandler = Arc<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
 
 /// What a fake Grok call costs, in xAI's ticks (10^10 a dollar).
 pub const XAI_TICKS: u64 = 1_234_500;
@@ -32,6 +37,7 @@ const AUTH_HEADERS: [&str; 5] = ["authorization", "x-api-key", "x-goog-api-key",
 pub struct Upstream {
     pub url: String,
     seen: Arc<Mutex<Vec<Value>>>,
+    overrides: Arc<Mutex<BTreeMap<String, HostHandler>>>,
     _server: Server,
 }
 
@@ -88,10 +94,20 @@ impl Upstream {
     /// With `vendors`: each a host and the fake that answers for it.
     pub fn start_with(vendors: Vec<(String, Handler)>) -> std::io::Result<Upstream> {
         let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let overrides: Arc<Mutex<BTreeMap<String, HostHandler>>> = Arc::default();
         let log = Arc::clone(&seen);
+        let dyn_hosts = Arc::clone(&overrides);
         let handler: Handler = Arc::new(move |req: &Request| {
             let v = seen_of(req);
             log.lock().expect("upstream log").push(v.clone());
+            if let Some(host) = req.header("x-fragment-upstream-host") {
+                let maybe = dyn_hosts.lock().expect("upstream overrides").get(host).cloned();
+                if let Some(h) = maybe {
+                    if let Some(resp) = h(req) {
+                        return resp;
+                    }
+                }
+            }
             if let Some((_, vendor)) = vendors.iter().find(|(host, _)| req.header("x-fragment-upstream-host") == Some(host.as_str())) {
                 return vendor(req);
             }
@@ -118,7 +134,20 @@ impl Upstream {
             }
         });
         let server = Server::start(0, handler)?;
-        Ok(Upstream { url: server.url.clone(), seen, _server: server })
+        Ok(Upstream { url: server.url.clone(), seen, overrides, _server: server })
+    }
+
+    /// Installs or clears a dynamic per-host handler for tests.
+    pub fn set_host_handler(&self, host: &str, handler: Option<HostHandler>) {
+        let mut map = self.overrides.lock().expect("upstream overrides");
+        match handler {
+            Some(h) => {
+                map.insert(host.to_string(), h);
+            }
+            None => {
+                map.remove(host);
+            }
+        }
     }
 
     /// Every request that arrived, oldest first.

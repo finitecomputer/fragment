@@ -14,10 +14,10 @@ that others use with them: a shared list, a tracker, a poll, notes, a
 webhook inbox, a small site. Your person signs in at {{platform}}, where
 their apps are, and shares them from there or through you.
 
-This page is the handoff. {{platform}}/llms-full.txt (the same text as
-`fragment guide`) is the whole manual (the folder, operations, jobs and
-their steps, deploys, sharing, who can do what where, the ledger,
-errors): read it all before you build past a template.
+This page is the handoff. {{platform}}/llms-full.txt (same as
+`fragment guide`) is the full manual (folder, operations, jobs,
+deploys, sharing, access, ledger, errors): read it before building past
+a template.
 
 ## Install
 
@@ -61,7 +61,7 @@ a guest only edits what is shared with them.
 ## Build, deploy, share
 
 ```
-fragment init my-app --template todo --title "My app"   # a folder, live, prints its links; templates: blank|board|calories|doc|inbox|notes|slides|todo
+fragment init my-app --template todo --title "My app"   # a folder, live, prints its links; templates: blank|board|calories|doc|inbox|notes|slack-chute|slides|todo
 fragment deploy my-app --dir my-app              # after an edit: sync the folder, then put it live
 fragment status my-app                           # its links, its live commit, why its code was refused, its page's errors
 fragment events my-app --tail 30                 # what happened there: believe it over your memory
@@ -69,7 +69,7 @@ fragment call my-app add --input '{"text":"hi"}' # one of its operations
 fragment visibility my-app link                  # public | link (anyone with the share link) | members
 fragment members add my-app bea@example.com --role editor   # by email; viewer | editor
 fragment list                                    # your person's fragments
-fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc
+fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc|slack-chute
 fragment write <name> site/index.html --from index.html     # one text file to main
 fragment deploy <name>                           # main goes live: the site and the app
 fragment mcp <name> [--write]                    # its described operations as an MCP server's tools
@@ -87,11 +87,10 @@ icon.
 A fragment is named `<label>--<suffix>` (`todo--k3x9`: the platform adds
 the suffix); a bare label names the one of your person's with it.
 
-Go in this order: say the app in one sentence (who it is for, the job it
-does); build the smallest version that does that job, and deploy it;
-reload it and check its state is still there, then open it twice and
-check a change in one shows in the other without a reload; hand back its
-link with one suggested next step. Add nothing they didn't ask for.
+Order: state the app in one sentence (who it's for, its job); build and
+deploy the smallest version that does it; reload to confirm state
+persists, then open twice to verify live updates; hand back the link
+with one next step. Add nothing unasked.
 
 Who can open a fragment is the person's to decide: before you make one
 public or share it with someone new, ask them in plain words, unless

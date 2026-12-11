@@ -1,0 +1,173 @@
+{
+  "name": "slack-chute",
+  "operations": {
+    "status": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Current chute configuration, workspace metadata, sync status, watched channels with cursors/errors, and the latest fetched channel directory metadata (never raw messages).",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    "configure": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Set target brain fragment name, target wiki folder, initial backfill lookback days (0-365), background cron pause state, or optional Slack API origin.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "brain": { "type": ["string", "null"], "maxLength": 64 },
+          "wiki": { "type": ["string", "null"], "maxLength": 64 },
+          "lookbackDays": { "type": "integer", "minimum": 0, "maximum": 365 },
+          "apiBase": { "type": ["string", "null"], "maxLength": 200 },
+          "paused": { "type": "boolean" }
+        }
+      }
+    },
+    "watch_channel": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Add or update a specific Slack channel ID in the curated watch list.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["channelId"],
+        "properties": {
+          "channelId": { "type": "string", "minLength": 7, "maxLength": 24 },
+          "name": { "type": "string", "maxLength": 120 },
+          "isPrivate": { "type": "boolean" }
+        }
+      }
+    },
+    "unwatch_channel": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Remove a Slack channel ID from the watch list.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["channelId"],
+        "properties": {
+          "channelId": { "type": "string", "minLength": 7, "maxLength": 24 }
+        }
+      }
+    },
+    "set_channel_enabled": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Pause or resume syncing for one watched Slack channel without losing its cursor.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["channelId", "enabled"],
+        "properties": {
+          "channelId": { "type": "string", "minLength": 7, "maxLength": 24 },
+          "enabled": { "type": "boolean" }
+        }
+      }
+    },
+    "reset_cursor": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Clear (or set) a watched channel's sync cursor and any in-progress backfill checkpoint.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["channelId"],
+        "properties": {
+          "channelId": { "type": "string", "minLength": 7, "maxLength": 24 },
+          "cursorTs": { "type": ["string", "null"], "maxLength": 32 }
+        }
+      }
+    },
+    "list_channels": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Fetch the owner's accessible Slack channels via users.conversations using the lent SLACK_USER_TOKEN connection and refresh the channel picker directory (ephemeral output).",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": { "type": "string", "maxLength": 100 },
+          "types": { "type": "string", "maxLength": 120 },
+          "includeArchived": { "type": "boolean" },
+          "attempt": { "type": "string", "maxLength": 64 }
+        }
+      }
+    },
+    "sync": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Bounded ephemeral poll of watched Slack channels and threads, delivering normalized raw/slack/ batches to the configured Brain via job.invoke under an explicit ingest grant.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "channelId": { "type": "string", "minLength": 7, "maxLength": 24 },
+          "maxPagesPerChannel": { "type": "integer", "minimum": 1, "maximum": 10 },
+          "pageLimit": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "attempt": { "type": "string", "maxLength": 64 }
+        }
+      }
+    },
+    "sync_plan": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Internal deterministic snapshot of current time, config, watched channels, and cached user display names for a sync run.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "channelId": { "type": ["string", "null"], "maxLength": 24 }
+        }
+      }
+    },
+    "save_workspace": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal helper: save workspace metadata returned by Slack auth.test."
+    },
+    "save_directory": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal helper: save channel directory metadata returned by list_channels."
+    },
+    "cache_users": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal helper: cache resolved Slack user display names."
+    },
+    "commit_page": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal helper: checkpoint a backfill page or advance a channel's durable cursor after confirmed brain ingest, fenced by config generation and channel epoch/version."
+    },
+    "record_thread_refresh": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal helper: update tracked thread metadata after checking or re-ingesting replies on a previously captured thread."
+    },
+    "record_channel_error": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal helper: record a channel sync error, rate-limit backoff, or expired-cursor recovery point without advancing cursor_ts."
+    },
+    "record_sync_result": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal helper: record top-level sync status, summary, and any global error."
+    }
+  },
+  "triggers": [
+    { "cron": "*/15 * * * *", "run": "sync" }
+  ],
+  "meta": {
+    "title": "Slack Channels Chute",
+    "description": "Private Slack channels chute: polls picked read-only Slack channels via your lent slack-user connection and delivers normalized captures into a Brain's raw/slack/."
+  }
+}
