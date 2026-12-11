@@ -85,7 +85,6 @@ pub(crate) async fn state(env: &Env, person: &str, provider: &str) -> CellResult
 
 /// `person`'s access token at `provider`, refreshed first when it is due,
 /// as Pipes' vend answers one (`{active, …}`).
-#[cfg(feature = "computer")]
 pub(crate) async fn token(env: &Env, person: &str, provider: &str, ask: &TokenAsk) -> CellResult<Value> {
     crate::routed::ask_object(env, "VAULT", person, &path("token", provider)?, ask).await
 }

@@ -51,7 +51,7 @@ pub const FENCED_ACCOUNTS: &str = "SELECT provider, identifier FROM connection_a
 /// Pipes id before anything goes (issuer, subject, provider, account,
 /// when), whatever its fence (`connection_accounts::lasting`): asked again
 /// once Pipes deleted the account, it is known for the person's own
-/// (`DISCONNECTED`), and finishes. Kept, the newest `DISCONNECTS_MAX`, so
+/// (`DISCONNECTED_AT`), and finishes. Kept, the newest `DISCONNECTS_MAX`, so
 /// it may be asked as often as wanted.
 pub const DISCONNECTING: &str = "INSERT INTO connection_disconnects (issuer, subject, provider, account, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET at = excluded.at";
 /// The most disconnects of a person's accounts at a provider kept.
@@ -59,6 +59,13 @@ pub const DISCONNECTS_MAX: u64 = 64;
 /// Keeps a person's newest `DISCONNECTS_MAX` disconnects at a provider:
 /// (issuer, subject, provider).
 pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account NOT IN (SELECT account FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY at DESC LIMIT 64)";
+/// When a person last disconnected `account` at `provider`, plus the eviction
+/// watermark (`MIN(at)` when `DISCONNECTS_MAX` rows are held) so an evicted
+/// disconnect still refuses lends granted at or before the oldest kept row:
+/// (issuer, subject, provider, account).
+pub const DISCONNECTED_AT: &str = "SELECT \
+    (SELECT MAX(at) FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account = ?4) AS account_at, \
+    (SELECT CASE WHEN COUNT(*) >= 64 THEN MIN(at) ELSE NULL END FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3) AS trimmed_before";
 /// Whether a person disconnected an account at a provider: (issuer,
 /// subject, provider, account).
 pub const DISCONNECTED: &str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
@@ -876,19 +883,28 @@ mod tests {
         assert_eq!(fenced("user-a").iter().filter(|(p, _)| p == "drive").count(), 1, "another provider's are not trimmed");
         assert!(TRIM_ACCOUNT_FENCES.ends_with(&format!("LIMIT {ACCOUNT_FENCES_MAX})")), "the trim keeps ACCOUNT_FENCES_MAX");
         // every disconnect of one of several, by its id, its fence or none:
-        // the person's own, at that provider, the newest kept
-        let disconnected = |subject: &str, provider: &str, account: &str| db.query_row(DISCONNECTED, params!["issuer", subject, provider, account], |r| r.get::<_, i64>(0)).unwrap() == 1;
+        // the person's own, at that provider, the newest kept (and watermarked once trimmed)
+        let disconnected_at = |subject: &str, provider: &str, account: &str| -> (Option<i64>, Option<i64>) {
+            db.query_row(DISCONNECTED_AT, params!["issuer", subject, provider, account], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
         db.execute(DISCONNECTING, params!["issuer", "user-a", "mail", "data_installation_1", 10]).unwrap();
         db.execute(DISCONNECTING, params!["issuer", "user-a", "mail", "data_installation_1", 20]).unwrap();
-        assert!(disconnected("user-a", "mail", "data_installation_1"), "asked twice, one record");
-        assert!(!disconnected("user-b", "mail", "data_installation_1") && !disconnected("user-a", "drive", "data_installation_1"), "never another person's, nor at another provider");
+        assert_eq!(disconnected_at("user-a", "mail", "data_installation_1"), (Some(20), None), "asked twice, one record with latest timestamp");
+        assert_eq!(disconnected_at("user-b", "mail", "data_installation_1"), (None, None), "never another person's");
+        assert_eq!(disconnected_at("user-a", "drive", "data_installation_1"), (None, None), "nor at another provider");
         for i in 0..DISCONNECTS_MAX + 2 {
             db.execute(DISCONNECTING, params!["issuer", "user-a", "mail", format!("data_installation_d{i}"), 100 + i as i64]).unwrap();
             db.execute(TRIM_DISCONNECTS, params!["issuer", "user-a", "mail"]).unwrap();
         }
         let kept: i64 = db.query_row("SELECT COUNT(*) FROM connection_disconnects WHERE provider = 'mail'", [], |r| r.get(0)).unwrap();
         assert_eq!(kept as u64, DISCONNECTS_MAX, "the newest are kept");
-        assert!(!disconnected("user-a", "mail", "data_installation_1") && disconnected("user-a", "mail", &format!("data_installation_d{}", DISCONNECTS_MAX + 1)));
+        let (evicted_at, watermark) = disconnected_at("user-a", "mail", "data_installation_1");
+        assert_eq!(evicted_at, None, "oldest row was trimmed");
+        assert_eq!(watermark, Some(102), "trimmed_before watermark bounds all evicted disconnects (Council A33/S15)");
+        assert_eq!(
+            disconnected_at("user-a", "mail", &format!("data_installation_d{}", DISCONNECTS_MAX + 1)),
+            (Some(100 + DISCONNECTS_MAX as i64 + 1), Some(102))
+        );
         assert!(TRIM_DISCONNECTS.ends_with(&format!("LIMIT {DISCONNECTS_MAX})")), "the trim keeps DISCONNECTS_MAX");
         // a pending row from before several accounts is a connect
         db.execute("INSERT INTO connection_signins (state, session, provider, issuer, subject, config, sealed, expires_at) VALUES ('s', 'session', 'mail', 'issuer', 'user-a', 'config', 'sealed', 100)", []).unwrap();

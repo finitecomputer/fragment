@@ -169,6 +169,7 @@ jobs:
               - templates/doc/**
               - templates/inbox/**
               - templates/notes/**
+              - templates/outlook-calendar/**
               - templates/slides/**
               - templates/todo/**
               - crates/devstack/Cargo.toml

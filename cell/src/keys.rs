@@ -303,7 +303,6 @@ pub async fn pipes_token(env: &Env, api: &str, provider: &str, user: &str, accou
 /// {value, metadata, …}}`, or `{active: false, error}`. A connection with an
 /// account host asks it, to learn its account's host (`metadata`). As
 /// `pipes_token`, `account` names one of several.
-#[cfg(feature = "computer")]
 pub async fn pipes_credential(env: &Env, api: &str, provider: &str, user: &str, account: Option<&str>) -> CellResult<(u16, Value)> {
     pipes_vend(env, api, provider, user, account, "credentials").await
 }

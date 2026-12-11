@@ -49,6 +49,14 @@ Otherwise the cell makes up a random one. The whole message goes to the
 Worker's logs as one line, `{"refused": "host_failed", "reference": …,
 "message": …}`, and nowhere else.
 
+A call into an object that the runtime would not run is not one of these
+failures: Cloudflare's "Durable Object is overloaded", which a self-hosted
+box also says when it has no room left for the object. Nothing ran in the
+object, so the caller gets `node_full` (503), "the server is busy right now;
+try again shortly". It is not redacted, because the message is a fixed
+sentence. The runtime's own words go to the logs as one line,
+`{"event": "object.overloaded", …}` (`cell/src/routed.rs`).
+
 The pure rule and its tests are in `crates/core/src/public_error.rs`. The
 cell applies it at every edge where a refusal leaves for someone outside
 (`cell/src/error.rs`, `public_response` and `public_answer`):

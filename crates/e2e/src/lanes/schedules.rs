@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use super::jobs::jobs_fragment;
+use super::jobs::{jobs_fragment, settle, started};
 use crate::api::Api;
 use crate::Suite;
 
@@ -107,7 +107,12 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     s.commit(&custom_made, &[("fragment.json", Some(CUSTOM_CAL_MANIFEST)), ("app.mjs", Some(CUSTOM_CAL_APP))]);
     s.deploy(&custom_made);
 
-    let session = api.sign_in(&crate::cli_email(&fragment_core::npub::encode(keys.pubkey_hex()))?)?;
+    let email = crate::cli_email(&fragment_core::npub::encode(keys.pubkey_hex()))?;
+    let session = api.sign_in(&email)?;
+
+    // FIN-1103: a live `outlook-calendar` connector fragment lent the owner's Microsoft 365 account
+    s.workos.connect(&email, crate::MICROSOFT_CONNECTION, true);
+    s.workos.grant(&email, crate::MICROSOFT_CONNECTION, &["https://graph.microsoft.com/Calendars.ReadWrite", "openid"]);
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = b.open(&format!("{}/settings", api.base))?;
     b.viewport(&page, 1280, 900, false)?;
@@ -115,23 +120,53 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let order = b.eval(&page, "[...document.querySelectorAll('#history-link, #apps-link, #schedules-link, #settings')].map((e) => e.id)")?;
     s.ok("the sidebar's Schedules is below Apps and above Settings", order == json!(["history-link", "apps-link", "schedules-link", "settings"]), &order);
     b.click(&page, "#schedules-link")?;
+    // Start with the person's existing connection. Only the Allow press
+    // creates a private fragment and grants it use of that account.
+    anyhow::ensure!(b.until(&page, "!!document.querySelector('.schedules-rail-add')", wait), "missing Add calendar");
+    b.click(&page, ".schedules-rail-add")?;
+    anyhow::ensure!(b.until(&page, "!!document.querySelector('.calendar-setup [data-provider=microsoft]')", wait), "missing Outlook setup");
+    b.click(&page, ".calendar-setup [data-provider=microsoft]")?;
+    let grants = "/api/connections/lends?provider=microsoft";
+    let before = api.signed(&keys, "GET", grants, None)?;
+    s.ok("choosing a calendar provider alone never grants access", before.body["lends"] == json!([]), &before);
+    let setup_shots = std::env::var_os("FRAGMENT_FIN1103_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(|| s.dir("calendar-setup"));
+    std::fs::create_dir_all(&setup_shots)?;
+    for (width, height, mobile) in [(390, 844, true), (1280, 900, false)] {
+        b.viewport(&page, width, height, mobile)?;
+        for scheme in ["dark", "light"] {
+            b.color_scheme(&page, scheme)?;
+            b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")?;
+            let fits = b.eval(&page, "(() => { const d = document.querySelector('.calendar-setup'); return d.open && d.scrollWidth <= d.clientWidth && !!d.querySelector('button.primary') && !d.querySelector('input'); })()")?;
+            s.ok("calendar consent fits and needs no technical key", fits == json!(true), &fits);
+            b.screenshot(&page, &setup_shots.join(format!("microsoft-{width}-{scheme}.png")))?;
+        }
+    }
+    b.click(&page, ".calendar-setup button.primary")?;
+    let approved = b.until(&page, "!document.querySelector('.calendar-setup[open]') || !!document.querySelector('.calendar-setup .form-error')?.textContent", wait);
+    let lent = api.signed(&keys, "GET", grants, None)?;
+    s.ok(
+        "Outlook setup grants the private connector the selected account",
+        approved && lent.body["lends"].as_array().is_some_and(|l| l.len() == 1) && lent.body["lends"][0]["key"] == "MICROSOFT_TOKEN",
+        b.eval(&page, "document.querySelector('.calendar-setup .form-error')?.textContent || 'closed'")?,
+    );
+    let outlook = lent.body["lends"][0]["app"].as_str().context("Outlook calendar was not connected")?.to_string();
 
-    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds Calendar Source events
+    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds native & Outlook live Calendar events
     let cal_ready = b.until(
         &page,
-        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && document.querySelectorAll('.schedules-ev-block').length >= 1 && document.querySelectorAll('.schedules-allday-bar').length >= 1",
+        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Design review')) && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Outlook Executive Review')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('v1.4 Launch')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('Outlook Summit'))",
         wait,
     );
     s.ok(
-        "Schedules opens on Calendar with Repeating Band, native calendar event block, and custom read-only all-day bar",
+        "Schedules opens on Calendar with Repeating Band, native calendar, custom read-only source, and live Outlook Calendar events",
         cal_ready,
         b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length, evs: document.querySelectorAll('.schedules-ev-block').length, allDay: document.querySelectorAll('.schedules-allday-bar').length })")?,
     );
     let rail_has_both = b.eval(
         &page,
-        "(() => { const t = document.querySelector('.schedules-rail')?.textContent || ''; return t.includes('Personal') && t.includes('Ship dates') && t.includes('Read-only'); })()",
+        "(() => { const t = document.querySelector('.schedules-rail')?.textContent || ''; return t.includes('Personal') && t.includes('Ship dates') && t.includes('Outlook Calendar') && t.includes('Company Holidays') && t.includes('Read-only'); })()",
     )?;
-    s.ok("Schedules rail shows both the native calendar and custom read-only calendar source", rail_has_both == json!(true), b.eval(&page, "document.querySelector('.schedules-rail')?.textContent")?);
+    s.ok("Schedules rail shows native, custom read-only, and live Outlook Calendar sources", rail_has_both == json!(true), b.eval(&page, "document.querySelector('.schedules-rail')?.textContent")?);
     // Daily pins are looked for in next week, all of it ahead: a week starts
     // Monday and its past shows only runs that happened, so late on a Sunday
     // this week holds none (and this lane records no runs).
@@ -151,6 +186,10 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.click(&page, "#schedules-page .schedules-today")?;
     b.until(&page, "!!document.querySelector('.schedules-day-head.today')", wait);
     // Capture real Calendar screenshots at 1280 and 390, light and dark
+    let extra_shots = std::env::var("FRAGMENT_FIN1103_SHOTS").ok().map(std::path::PathBuf::from);
+    if let Some(dir) = &extra_shots {
+        std::fs::create_dir_all(dir)?;
+    }
     for (scheme, name) in [("light", "calendar-1280-light.png"), ("dark", "calendar-1280-dark.png")] {
         b.color_scheme(&page, scheme)?;
         b.screenshot(&page, &shots.join(name))?;
@@ -199,6 +238,101 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     );
     s.ok("creating an event from Schedules saves it to the native calendar and renders it on the grid", editor_open && created_visible, b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].map((e) => e.textContent)")?);
 
+    // FIN-1103: Create, edit, and delete an Outlook Calendar event with an invited attendee right from Schedules UI
+    b.click(&page, ".schedules-new-ev-btn")?;
+    b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
+    b.eval(
+        &page,
+        &format!(
+            "(() => {{ const sel = document.querySelector('.schedules-ev-form select'); sel.value = 'cal:{outlook}:cal-primary'; sel.dispatchEvent(new Event('change', {{ bubbles: true }})); const t = document.querySelector('.schedules-ev-form input[aria-label=\"Event title\"]'); t.value = 'Outlook Customer Sync'; t.dispatchEvent(new Event('input', {{ bubbles: true }})); const a = document.querySelector('.schedules-ev-form input[aria-label=\"Attendees\"]'); a.value = 'pat@contoso.com'; a.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()"
+        ),
+    )?;
+    b.click(&page, ".schedules-ev-form button[type='submit']")?;
+    let ms_created_visible = b.until(
+        &page,
+        "document.querySelector('.schedules-popover').hidden && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Outlook Customer Sync'))",
+        wait,
+    );
+    let ms_events_now = s.microsoft_calendar.events("cal-primary");
+    let created_in_ms = ms_events_now.iter().any(|e| {
+        e["subject"] == "Outlook Customer Sync"
+            && e["attendees"].as_array().is_some_and(|a| a.iter().any(|x| x["emailAddress"]["address"] == "pat@contoso.com"))
+    });
+    s.ok(
+        "creating an Outlook Calendar event from Schedules with an attendee lands live in Microsoft Graph",
+        ms_created_visible && created_in_ms,
+        json!({ "visible": ms_created_visible, "msEvents": ms_events_now }),
+    );
+
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('Outlook Customer Sync'))?.click()")?;
+    b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'Outlook Customer Sync'", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-popover button')].find((x) => x.textContent === 'Edit')?.click()")?;
+    b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
+    b.eval(&page, "(() => { const t = document.querySelector('.schedules-ev-form input[aria-label=\"Event title\"]'); t.value = 'Outlook Customer Final'; t.dispatchEvent(new Event('input', { bubbles: true })); })()")?;
+    b.click(&page, ".schedules-ev-form button[type='submit']")?;
+    let ms_edited = b.until(&page, "document.querySelector('.schedules-popover').hidden && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Outlook Customer Final'))", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('Outlook Customer Final'))?.click()")?;
+    b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'Outlook Customer Final'", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-popover button')].find((x) => x.textContent === 'Delete')?.click()")?;
+    b.until(&page, "document.querySelector('.schedules-popover')?.textContent.includes('Delete this event?')", wait);
+    b.eval(&page, "document.querySelector('.schedules-popover button.danger')?.click()")?;
+    let ms_deleted = b.until(&page, "document.querySelector('.schedules-popover').hidden && ![...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Outlook Customer Final'))", wait);
+    let gone_in_ms = !s.microsoft_calendar.events("cal-primary").iter().any(|e| e["subject"] == "Outlook Customer Final" || e["subject"] == "Outlook Customer Sync");
+    s.ok(
+        "editing and deleting an Outlook Calendar event from Schedules updates Microsoft Graph live",
+        ms_edited && ms_deleted && gone_in_ms,
+        json!({ "edited": ms_edited, "deleted": ms_deleted, "goneInMs": gone_in_ms }),
+    );
+
+    // FIN-1103: Microsoft 365 read-only / tenant 403 refusal + immediate revocation on unlend
+    s.microsoft_calendar.set_read_only(true);
+    let ms_ro_start = api.op(
+        &keys,
+        &outlook,
+        "add",
+        "mscal-ro-check",
+        json!({ "calendar": "cal-primary", "title": "Blocked Outlook write", "start": day_ms + 13 * 3_600_000, "end": day_ms + 14 * 3_600_000 }),
+    )?;
+    let ms_ro_run = settle(api, &keys, &outlook, started(&ms_ro_start), &["succeeded", "held"], wait);
+    s.microsoft_calendar.set_read_only(false);
+    s.ok(
+        "Microsoft 365 tenant/read-only refusal (403 ErrorAccessDenied) surfaces clear guidance",
+        ms_ro_run["status"] == "held"
+            && ms_ro_run["error"].as_str().is_some_and(|e| e.contains("Read and write") && e.contains("tenant")),
+        &ms_ro_run,
+    );
+
+    // The provider still reports owner/editor rights. A read-only OAuth
+    // grant overrides that ACL, even when the same person owns the calendar.
+    s.workos.grant(&email, crate::MICROSOFT_CONNECTION, &["https://graph.microsoft.com/Calendars.Read", "openid"]);
+    let relend = api.signed(&keys, "PUT", &format!("/api/connections/{}/apps/{outlook}", crate::MICROSOFT_CONNECTION), Some(&json!({ "key": "MICROSOFT_TOKEN" })))?;
+    let listing = api.op(&keys, &outlook, "calendars", "readonly-list", json!({}))?;
+    let readonly = settle(api, &keys, &outlook, started(&listing), &["succeeded", "held"], wait);
+    let output = &readonly["output"];
+    s.ok("a read-only connection offers no editing even on the owner's calendar",
+        relend.status == 200 && readonly["status"] == "succeeded"
+            && output["calendars"].as_array().is_some_and(|cs| !cs.is_empty() && cs.iter().all(|c| c["writable"] == false))
+            && ["create", "update", "delete"].iter().all(|op| output["capabilities"][*op] == false),
+        &readonly);
+
+    let ms_unlend = api.signed(&keys, "DELETE", &format!("/api/connections/{}/apps/{outlook}/MICROSOFT_TOKEN", crate::MICROSOFT_CONNECTION), None)?;
+    let ms_calls_before = s.microsoft_calendar.calls();
+    let ms_revoked_start = api.op(
+        &keys,
+        &outlook,
+        "events",
+        "mscal-revoked-check",
+        json!({ "from": day_ms, "to": day_ms + 86_400_000 }),
+    )?;
+    let ms_revoked_run = settle(api, &keys, &outlook, started(&ms_revoked_start), &["succeeded", "held"], wait);
+    s.ok(
+        "revoking the Microsoft 365 connection lend immediately stops the Outlook connector without reaching Graph",
+        ms_unlend.status == 200
+            && ms_unlend.body["removed"] == true
+            && ms_revoked_run["status"] == "held"
+            && s.microsoft_calendar.calls() == ms_calls_before,
+        json!({ "unlend": ms_unlend.body, "run": ms_revoked_run, "callsBefore": ms_calls_before, "callsAfter": s.microsoft_calendar.calls() }),
+    );
     // Click Repeating Band bar -> popover opens with Pause control and no Delete button
     b.click(&page, ".schedules-repeat-bar")?;
     let pop_open = b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'ping'", wait);

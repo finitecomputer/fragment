@@ -274,3 +274,62 @@ pub struct AnswerAsk {
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub replace: bool,
 }
+
+/// `PUT /api/connections/{provider}/apps/{app}` (FIN-1101): lends one of
+/// the signer's connected accounts at `provider` to their own app `app`
+/// under `key`, the placeholder name the app's job code fills (`{{KEY}}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LendConnection {
+    /// Refuse if the account or its permissions changed since GET /api/connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub approval: Option<String>,
+    /// If supplied, the app must still be the one the person chose (its npub).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub life: Option<String>,
+    /// The placeholder name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`).
+    pub key: String,
+    /// The connected account id (`GET /api/connections`'s `accounts[].id`);
+    /// required when the provider supports multiple accounts, omitted for
+    /// single-account providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub account: Option<String>,
+}
+
+/// One connected-account lend to an app owned by the signer: never a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionLend {
+    pub app: String,
+    pub key: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub account_label: Option<String>,
+    pub granted_at: i64,
+}
+
+/// `GET /api/connections/lends`: every connected-account lend held by the signer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ConnectionLendList {
+    pub lends: Vec<ConnectionLend>,
+}
+
+/// `DELETE /api/connections/{provider}/apps/{app}/{key}`: whether a lend was removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ConnectionLendRemoved {
+    pub provider: String,
+    pub app: String,
+    pub key: String,
+    pub removed: bool,
+}

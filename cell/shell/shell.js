@@ -2603,6 +2603,7 @@ $("history-link").onclick = () => openHistory();
 // the person's own fragments — Calendar (Day / Week / Month) and List views,
 // past run history, Pause / Resume / Delete, and Ask about your week ----
 const schedulesPage = createSchedulesPage($("schedules-page"), {
+  connect: (...args) => connectAccount(...args),
   api,
   el,
   seg,
@@ -2772,8 +2773,9 @@ function settingsAgentsChanged() { settings.agentsChanged(); }
 function skillsFragment() { return settings.skillsFragment(); }
 $("settings").onclick = () => openSettings().catch((e) => notice("Settings did not open", e.message));
 
-const { connectionsSection } = createConnections({
+const { connectionsSection, connectAccount } = createConnections({
   api, el, section, named, seg, computer: () => state.computer, getAgents: () => state.agents,
+  allFragments: () => state.fragments,
   computerIs: (v) => {
     computerIs(v);
     state.agents = agentsNow();
