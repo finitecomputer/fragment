@@ -748,9 +748,11 @@ compresses the box's memory to survive, and everything in it slows down.
 Lower `memory_mib_max` in `/etc/sandcastle/engine.json` to match
 ([Step 4](install.md#step-4-the-sandcastle-engine)).
 
-On a Mac you added, only the computers placed there slow down. The same
-fix applies to its `computers` VM and the `engine.json` in it. Keep that
-Mac for computers alone: apps open on its desktop take memory from them.
+On a Mac you added, the computers placed there slow down. The same fix
+applies to its `computers` VM and the `engine.json` in it
+([install.md](install.md#another-mac-for-agents-computers)). Anything
+else that Mac runs, such as your own models or apps open on its
+desktop, needs its memory beside the VM and macOS's 16 GB.
 
 ### `check` says `memory_mib_max` leaves chats and pages too little
 
@@ -773,10 +775,11 @@ Or give the box more memory, as above.
 
 ### An agent's computer won't start: "There's no room on its server for another computer right now"
 
-**Cause:** the computers that are awake fill the computers' budget
-(`memory_mib_max`) on every Mac that runs them. `fragment-box check`
-shows each Mac's free room. The placer refuses another computer until
-one goes to sleep.
+**Cause:** no Mac that answers has room for another computer. The
+computers awake there fill its budget (`memory_mib_max`), or the number
+of computers its engine runs at once. The placer refuses another until
+one goes to sleep. `fragment-box check` shows the free memory of each
+Mac that answers, and warns for one that doesn't.
 
 **Fix:** wait for an agent to finish and its computer to sleep, then press
 Restart on the notice. If this happens often, add a Mac for computers

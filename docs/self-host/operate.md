@@ -416,9 +416,24 @@ again. Step 3 below shows the release and commit the backup names.
    names `page_reporting` (`sudo grep -c page_reporting
    /etc/sandcastle/engine.json` prints more than `0`), remove it. Either
    way, restart the engine after (`systemctl restart sandcastle-engine`;
-   [Step 4](install.md#step-4-the-sandcastle-engine)), and the placer if
-   the box has one (`[ ! -e /etc/sandcastle-placer/placer.json ] ||
-   systemctl restart sandcastle-placer`).
+   [Step 4](install.md#step-4-the-sandcastle-engine)).
+
+   Then the placer. If the restored `box.jsonc` sends Fragment through
+   it, restart it. A backup from before the placer sends Fragment to the
+   engine itself. In that case, if this box has a placer, stop it and
+   move its record aside. A placer left running would end each computer
+   Fragment starts, taking it for a stray. Add the placer again later, as
+   [Upgrades](#upgrades) step 4 does for a box whose `engine` names the
+   engine itself.
+
+   ```sh
+   if grep -q /run/sandcastle-placer/engine.sock /etc/fragment-box/box.jsonc; then
+     systemctl restart sandcastle-placer
+   elif [ -e /etc/systemd/system/sandcastle-placer.service ]; then
+     systemctl disable --now sandcastle-placer
+     mv /var/lib/sandcastle-placer /var/lib/sandcastle-placer.before-restore-$(date +%F-%H%M)
+   fi
+   ```
 
    If you added Macs for computers, restart each one's engine and node
    too, in its VM: `sudo systemctl restart sandcastle-engine
