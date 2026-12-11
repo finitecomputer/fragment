@@ -118,6 +118,14 @@ fn posted(w: &Watched, url: &str) -> Option<(u64, bool)> {
     Some((status, carried))
 }
 
+/// The URLs of the shell's reads of its notices (`GET /api/notices`, its
+/// query and all) the watched page made, its frames' included.
+fn notices_read(w: &Watched, base: &str) -> Vec<String> {
+    let at = format!("{base}/api/notices");
+    let sent = w.events.iter().filter(|e| e["method"] == "Network.requestWillBeSent" && e["params"]["request"]["method"] == "GET");
+    sent.filter_map(|e| e["params"]["request"]["url"].as_str()).filter(|u| u.strip_prefix(at.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('?'))).map(str::to_string).collect()
+}
+
 fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) -> Result<()> {
     let base = api.base.clone();
     let door = format!("http://localhost:{port}");
@@ -279,6 +287,17 @@ const f = document.createElement('iframe'); f.id = 'e2e-app'; f.src = `/auth/fra
         json!({ "app": opened, "sees the person": sees, "cookies": shown(&theirs) }),
     );
 
+    // a grant is never pressed in one click in the embedder's frame: the
+    // shell there reads its notices as a client that draws no field, so a
+    // Vault ask's card is Open (in the home's own tab) and Decline (the
+    // credentials section proves such cards; here, what the frame reads)
+    let framed_reads = notices_read(&b.watched(&page)?, &base);
+    s.ok(
+        "in the embedder's frame, the shell reads its notices without field=1, so a Vault ask's card there grants nothing in one press: Open, in the home's own tab, and Decline",
+        !framed_reads.is_empty() && framed_reads.iter().all(|u| *u == format!("{base}/api/notices")),
+        json!(framed_reads),
+    );
+
     // connecting an account needs the home's own tab: the frame says so,
     // and opens no window that could not finish it
     b.eval_in_frame(&page, &base, "location.assign('/settings')")?;
@@ -331,6 +350,33 @@ const said = go.closest('[data-provider]').querySelector('.provider-said'); cons
     let again = at_door && until_in_frame(&mut b, &page, &base, SIGNED_IN);
     s.ok("\"Use another account\" in the frame goes on there to the door's sign-in (not a page the browser blocks), and signs the person in again", at_door && again, json!({ "at the door": at_door, "signed in again": again }));
 
+    // the session lapses while an app shows in the shell's frame: the app's
+    // frame says signed out, and its Sign in (the shell's note over it, and
+    // the mint's own page under it) signs in again in the embedder's frame,
+    // never taking the embedder's page away
+    let lapsed = format!(
+        "(async () => {{ await fetch('/auth/logout', {{ method: 'POST' }}); const f = document.createElement('iframe'); f.dataset.fragment = {app}; \
+f.dataset.src = `/auth/frame?name=${{encodeURIComponent({app})}}&return=/`; f.src = f.dataset.src; document.body.append(f); return true; }})()",
+        app = json!(app)
+    );
+    let _ = b.eval_in_frame(&page, &base, &lapsed);
+    let noted = until_in_frame(&mut b, &page, &base, "document.querySelector('.frame-note a.allow')?.target === '_self'");
+    let mint_link = b.eval_in_frame(&page, "/auth/frame?name=", "document.querySelector('a[href=\"/auth/login\"]')?.target ?? null").unwrap_or(Value::Null);
+    if noted {
+        b.eval_in_frame(&page, &base, "document.querySelector('.frame-note a.allow').click()")?;
+    }
+    let to_door = noted && until_in_frame(&mut b, &page, &door, "document.querySelector('main')?.dataset.ready === '1'");
+    let top = b.eval(&page, "location.origin")?;
+    if to_door {
+        b.eval_in_frame(&page, &door, &fill)?;
+    }
+    let back = to_door && until_in_frame(&mut b, &page, &base, SIGNED_IN);
+    s.ok(
+        "a session that lapses while an app shows in the embedder's frame: the app's Sign in (the shell's note, and the mint's page under it) goes on in that frame to the door's sign-in, the embedder's page staying, and signs the person in again there",
+        noted && mint_link == json!("_parent") && to_door && top == json!(embedder) && back,
+        json!({ "the shell's note targets _self": noted, "the mint's link targets": mint_link, "at the door": to_door, "the top": top, "signed in again": back }),
+    );
+
     // signing out in the frame (the shell's form) ends it
     b.eval_in_frame(&page, &base, "(() => { const f = document.createElement('form'); f.method = 'post'; f.action = '/auth/logout'; document.body.append(f); f.submit(); })()")?;
     let out = until_in_frame(&mut b, &page, &base, &format!("{SIGNED_IN}.then((s) => s === 401)"));
@@ -340,10 +386,16 @@ const said = go.closest('[data-provider]').querySelector('.provider-said'); cons
     // top-level, the same platform signs in as it always did: its own cookie
     let top = sign_in(&mut b, &page, api, &door, eve)?;
     let own: Vec<Value> = b.cookies()?.into_iter().filter(session).collect();
+    let end = Instant::now() + WAIT;
+    let mut reads = notices_read(&b.watched(&page)?, &base);
+    while Instant::now() < end && !reads.iter().any(|u| u.ends_with("?field=1")) {
+        std::thread::sleep(Duration::from_millis(250));
+        reads = notices_read(&b.watched(&page)?, &base);
+    }
     s.ok(
-        "signed in top-level on the same platform, the session's cookie is the platform's own (no partition), as without an embedder",
-        top.is_some() && own.len() == 1 && own[0]["partitionKey"].is_null(),
-        json!(shown(&own)),
+        "signed in top-level on the same platform, the session's cookie is the platform's own (no partition), and the shell reads its notices with field=1 (a Vault ask's Allow here), as without an embedder",
+        top.is_some() && own.len() == 1 && own[0]["partitionKey"].is_null() && reads.iter().any(|u| *u == format!("{base}/api/notices?field=1")),
+        json!({ "cookies": shown(&own), "notices read": reads }),
     );
     Ok(())
 }

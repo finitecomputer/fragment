@@ -973,7 +973,7 @@ fn frame_note(cfg: &Config, name: &str, back: &str, why: Unsigned) -> CellResult
                 qb = esc(&enc(back)),
             ),
         ),
-        Unsigned::SignedOut => (format!("Sign in to see {label}"), format!("<p>You're signed out, so <b>{l}</b> can't show here as you.</p><p><a href=\"/auth/login\" target=\"_top\">Sign in</a></p>")),
+        Unsigned::SignedOut => (format!("Sign in to see {label}"), format!("<p>You're signed out, so <b>{l}</b> can't show here as you.</p><p><a href=\"/auth/login\" target=\"_parent\">Sign in</a></p>")),
     };
     let body = format!(
         "{body}<script>parent.postMessage({{ fragment: \"signin-blocked\", name: {name:?}, why: {w:?} }}, {platform:?})</script>",

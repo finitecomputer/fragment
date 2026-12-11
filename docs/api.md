@@ -783,7 +783,9 @@ finite.chat's. `FRAGMENT_EMBEDDED_BY` names that page's origin
   that lets the platform's pages frame an answer names the embedder too,
   since a browser checks each ancestor (`fragment_core::frames::Shown`).
   The embedder can lay those pages under a click of its own, so it is
-  trusted as the platform's own pages are.
+  trusted as the platform's own pages are, short of a grant pressed in
+  one click: there the shell reads its notices without `field=1`, so a
+  Vault ask's card is Open (its page, in the home's own tab) and Decline.
 - A frame signs in as a page does: the same `/auth/login`, provider and
   `/auth/callback`, in the frame. A sign-in begun in a frame's navigation
   (`Sec-Fetch-Dest: iframe` or `frame`) keeps its round trip's state and
