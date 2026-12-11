@@ -3332,6 +3332,12 @@ export function mount(root) {
     if (recording) return stopMemo(false);
     send(input.value);
   });
+  // Send, Steer and Stop leave the focus where it was, as Enter does. A
+  // press that took it would leave nothing focused while the message posts
+  // (the button disabled or hidden under it), so words dictated then (a
+  // tool such as Wispr Flow pastes into the focused field) or typed went
+  // nowhere (FIN-1251). Tab still reaches them.
+  for (const id of ["send", "steer", "stop"]) $(id).addEventListener("mousedown", (e) => e.preventDefault());
 
   function problem(text) {
     $("banner-text").textContent = text;

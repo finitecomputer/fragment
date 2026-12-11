@@ -854,6 +854,18 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("then its reply replaces the draft", answered && reply.starts_with("echo:"), chrome.eval(&page, "document.getElementById('messages').innerText")?);
     s.ok("the agent's reply is under its name", chrome.eval(&page, &format!("[...document.querySelectorAll('.msg.agent .who')].every((w) => w.textContent === {})", js(&capital(&label))))? == true, "");
 
+    // sent with the Send button, the composer keeps the focus as with Enter
+    // (FIN-1251): a button that took it, then disabled, left nothing focused
+    // while the message posted, and words dictated then went nowhere
+    let pressed = "sent with the button";
+    chrome.click(&page, "#text")?;
+    chrome.type_text(&page, pressed)?;
+    chrome.eval(&page, "(() => { window.__left = []; document.getElementById('text').addEventListener('blur', (e) => window.__left.push(e.relatedTarget?.id || 'nothing')); return true; })()")?;
+    chrome.click(&page, "#send")?;
+    let went = shows(&mut chrome, &page, &format!("{} && {}", mine(pressed), replied(pressed)));
+    let kept = chrome.eval(&page, "[window.__left, document.activeElement?.id]")?;
+    s.ok("sent with the Send button, the message goes and the composer never loses the focus", went && kept == json!([[], "text"]), &kept);
+
     // a tool step, as a card: what it does (its category's icon, its verb
     // the icon's name), then its arguments and what came of it; the words
     // the agent said before it are its reply, before the card and not in it
@@ -1186,7 +1198,7 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     // nothing answered twice, and the computer goes back to sleep
     let turns: Vec<String> = records(api, &owner, &chat_name, "work").iter().filter(|r| r["body"]["kind"] == "turn.start").filter_map(|r| r["body"]["turn"].as_str().map(str::to_string)).collect();
     let once: std::collections::BTreeSet<&String> = turns.iter().collect();
-    s.ok("every message the page sent was one turn (the one that answered a card, none)", turns.len() == 13 && once.len() == turns.len(), json!(turns));
+    s.ok("every message the page sent was one turn (the one that answered a card, none)", turns.len() == 14 && once.len() == turns.len(), json!(turns));
     let first_turn = turn_of(&agent_name, &chat_name, "chat", sent["seq"].as_i64().unwrap_or(0));
     s.ok("the first of them the turn of the page's first message", turns.first() == Some(&first_turn), json!({ "first": first_turn, "turns": turns }));
 
