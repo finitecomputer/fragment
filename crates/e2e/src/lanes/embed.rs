@@ -118,13 +118,10 @@ fn posted(w: &Watched, url: &str) -> Option<(u64, bool)> {
     Some((status, carried))
 }
 
-/// The URLs of the shell's reads of its notices (`GET /api/notices`, its
-/// query and all) the watched page made, its frames' included.
-fn notices_read(w: &Watched, base: &str) -> Vec<String> {
-    let at = format!("{base}/api/notices");
-    let sent = w.events.iter().filter(|e| e["method"] == "Network.requestWillBeSent" && e["params"]["request"]["method"] == "GET");
-    sent.filter_map(|e| e["params"]["request"]["url"].as_str()).filter(|u| u.strip_prefix(at.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('?'))).map(str::to_string).collect()
-}
+/// The shell's reads of its notices (`/api/notices`, its query and all)
+/// in its document as it stands, by the browser's own resource timing (in
+/// the shell's own process, a frame of another site's page included).
+const NOTICES_READ: &str = "performance.getEntriesByType('resource').map((e) => e.name).filter((u) => u === location.origin + '/api/notices' || u.startsWith(location.origin + '/api/notices?'))";
 
 fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) -> Result<()> {
     let base = api.base.clone();
@@ -291,11 +288,12 @@ const f = document.createElement('iframe'); f.id = 'e2e-app'; f.src = `/auth/fra
     // shell there reads its notices as a client that draws no field, so a
     // Vault ask's card is Open (in the home's own tab) and Decline (the
     // credentials section proves such cards; here, what the frame reads)
-    let framed_reads = notices_read(&b.watched(&page)?, &base);
+    let framed_reads = b.eval_in_frame(&page, &base, NOTICES_READ).unwrap_or(Value::Null);
+    let framed: Vec<&str> = framed_reads.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     s.ok(
         "in the embedder's frame, the shell reads its notices without field=1, so a Vault ask's card there grants nothing in one press: Open, in the home's own tab, and Decline",
-        !framed_reads.is_empty() && framed_reads.iter().all(|u| *u == format!("{base}/api/notices")),
-        json!(framed_reads),
+        !framed.is_empty() && framed.iter().all(|u| *u == format!("{base}/api/notices")),
+        &framed_reads,
     );
 
     // connecting an account needs the home's own tab: the frame says so,
@@ -386,15 +384,13 @@ f.dataset.src = `/auth/frame?name=${{encodeURIComponent({app})}}&return=/`; f.sr
     // top-level, the same platform signs in as it always did: its own cookie
     let top = sign_in(&mut b, &page, api, &door, eve)?;
     let own: Vec<Value> = b.cookies()?.into_iter().filter(session).collect();
-    let end = Instant::now() + WAIT;
-    let mut reads = notices_read(&b.watched(&page)?, &base);
-    while Instant::now() < end && !reads.iter().any(|u| u.ends_with("?field=1")) {
-        std::thread::sleep(Duration::from_millis(250));
-        reads = notices_read(&b.watched(&page)?, &base);
-    }
+    // its shell, top-level, reads them with their field, as before
+    b.navigate(&page, &format!("{base}/"))?;
+    let with_field = b.until(&page, &format!("{NOTICES_READ}.includes(location.origin + '/api/notices?field=1')"), WAIT);
+    let reads = b.eval(&page, NOTICES_READ).unwrap_or(Value::Null);
     s.ok(
         "signed in top-level on the same platform, the session's cookie is the platform's own (no partition), and the shell reads its notices with field=1 (a Vault ask's Allow here), as without an embedder",
-        top.is_some() && own.len() == 1 && own[0]["partitionKey"].is_null() && reads.iter().any(|u| *u == format!("{base}/api/notices?field=1")),
+        top.is_some() && own.len() == 1 && own[0]["partitionKey"].is_null() && with_field,
         json!({ "cookies": shown(&own), "notices read": reads }),
     );
     Ok(())
