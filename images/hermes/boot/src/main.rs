@@ -590,8 +590,9 @@ fn readahead() -> ! {
 /// miss at a time (4–8 s on preview). Read in order, in parts at once, the
 /// disk's daemon fetches it ahead on many connections into its cache, on
 /// this container's own disk, and the agent's first turn waits only for
-/// what has not come yet. Begun before the boot's own reads were done, it
-/// held them up as long as it saved. Nothing installed, nothing read; a
+/// what has not come yet. It starts with the bridge, which runs a Claude
+/// agent beside Hermes' own steps (`boot_main`), and no sooner: the reads
+/// the bridge waits on would wait on it. Nothing installed, nothing read; a
 /// version it updates to while awake was written here, so it is local too.
 fn claude_warm() -> ! {
     match warm(&claude_bin(), CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS) {
@@ -1281,6 +1282,11 @@ fn ready_needs_publish(agents: &[Agent], restored: &agents::Restored, failed_con
 /// retried on the next poll even when nothing else changed.
 fn write_ready_in(run_dir: &Path, agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>, home: &Path) -> Option<String> {
     write_whole(&run_dir.join(SCREENS_FILE), &desktop::screens_file(&agents::hermes(agents), home), None);
+    publish_ready(run_dir, agents, restored, failed_connections)
+}
+
+/// The bridge's ready file alone, written whole: its text when it was.
+fn publish_ready(run_dir: &Path, agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>) -> Option<String> {
     let ready = ready_file_for(agents, restored, failed_connections);
     match write_whole_checked(&ready_path_in(run_dir), &ready, None) {
         Ok(()) => Some(ready),
@@ -1905,6 +1911,85 @@ async fn boot_main() {
     let card_timeout_s = hermes::card_timeout_s(env("HERMES_BOOT_CARD_TIMEOUT_S").as_deref());
     // HERMES_BOOT_SCREEN_IDLE_MS: a test's shorter idle bound for desktops
     let (screen_idle_ms, screen_idle_every_ms) = desktop::idle_bounds(env("HERMES_BOOT_SCREEN_IDLE_MS").as_deref());
+    // what a hold waits for, for its whole life (answered from the
+    // gateway's start, below): the restores are rounds of it
+    let quiet = std::sync::Arc::new(Quiet::default());
+    let restoring = Restoring::default();
+    // A stop asked for while the boot's steps still run, the bridge maybe
+    // running its agents (below), stops at once, never held by a step: the
+    // bridge told first, as `stop` tells it, then the disk's final flush,
+    // which ends whatever else runs (the steps' Hermes Python, each its own
+    // process) before its daemon's signal. Once the steps are done, the
+    // loop's (`booted`).
+    let booting = std::sync::Arc::new(std::sync::Mutex::new(Booting::default()));
+    let (booted, boot_done) = tokio::sync::oneshot::channel::<()>();
+    let stop_booting = {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
+        let booting = booting.clone();
+        tokio::spawn(async move {
+            let signalled = tokio::select! {
+                biased;
+                _ = term.recv() => true,
+                _ = boot_done => false,
+            };
+            if !signalled {
+                return term;
+            }
+            let bridge = {
+                let mut b = booting.lock().expect("the boot's state is never poisoned");
+                b.stopping = true;
+                b.bridge
+            };
+            let t = Instant::now();
+            if let Some(pid) = bridge {
+                signal(pid, libc::SIGTERM);
+            }
+            // bounded by STOP_MS_MAX
+            while bridge.is_some_and(alive) && t.elapsed() < Duration::from_millis(STOP_MS_MAX) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            ev!("boot.stopped", { "ms": t.elapsed().as_millis() as u64, "booting": true, "bridgeLeft": bridge.is_some_and(alive) });
+            flush_and_exit().await
+        })
+    };
+    // The other runtimes' agents wait for none of Hermes' steps below (its
+    // profiles, its databases' leases and cut turns, its stored prompts):
+    // once their own files are back, the bridge starts and runs them beside
+    // those steps. Its ready file names every agent from the first, Hermes'
+    // ready for no runtime yet, so their turns wait (the bridge's
+    // `unready`), never dropped as an agent's that left, and their SimpleX
+    // links are read at its start; no screen is named before its profile.
+    let early_bridge = {
+        let others = agents.iter().any(|a| !agents::of_hermes(a));
+        let (api, agents, home, quiet, restoring, booting) = (api.clone(), agents.clone(), home.clone(), quiet.clone(), restoring.clone(), booting.clone());
+        tokio::spawn(async move {
+            if !others {
+                return None;
+            }
+            futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
+            let done = restoring.lock().expect("the restores are never poisoned").done.clone();
+            // its ready file unwritten, none starts here: one would read the
+            // last life's file, or none, and drop the turns of an agent it
+            // does not name; it starts below, as at any start
+            publish_ready(Path::new(RUN), &agents, &done, &BTreeSet::new())?;
+            // none once stopping (above), which tells the one started
+            let bridge = {
+                let mut b = booting.lock().expect("the boot's state is never poisoned");
+                if b.stopping {
+                    return None;
+                }
+                let bridge = spawn_bridge(card_timeout_s);
+                b.bridge = bridge.as_ref().map(Child::id);
+                bridge
+            };
+            // On a disk, Claude Code's program comes off it as the bridge
+            // starts, for a Claude agent's first turn (`claude_warm`)
+            if fragment_bridge::disk::wanted() && agents::any_of_claude(&agents) {
+                spawn_claude_warm();
+            }
+            Some(bridge)
+        })
+    };
     // each agent's route, in the gateway's config (bots.rs, `profile_routes`),
     // and every agent as its teammates' (whatever runs it), read together
     let (routed, (_, mut team)) = tokio::join!(route_chats(&api, &hermes_agents), team_of(&api, &agents, &home));
@@ -1957,11 +2042,24 @@ async fn boot_main() {
     // the other runtimes' agents' own files, as each Hermes agent's came
     // with its profile: back before the ready file names them
     let own = move |p: &Path| chown(p, ids);
-    // what a hold waits for, for its whole life (answered from the
-    // gateway's start, below): the restores are rounds of it
-    let quiet = std::sync::Arc::new(Quiet::default());
-    let restoring = Restoring::default();
-    futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
+    // the bridge started above, if it was, its restores done (one that
+    // failed is tried again with the agents' next read, below); or, that
+    // task lost, the restores here, as at any start
+    let early_bridge = match early_bridge.await {
+        Ok(bridge) => bridge,
+        Err(e) => {
+            ev!("boot.bridge_failed", { "error": e.to_string() });
+            futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
+            None
+        }
+    };
+    // the loop's stop from here on; or, one taken already, this waits for
+    // its exit
+    let _ = booted.send(());
+    let mut term = stop_booting.await.unwrap_or_else(|e| {
+        ev!("boot.stop_lost", { "error": e.to_string() });
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler")
+    });
     // each Hermes agent's profile is written before the gateway starts,
     // which serves every profile it finds then
     let mut published = {
@@ -1970,18 +2068,12 @@ async fn boot_main() {
         r.done.clone()
     };
     let mut ready_now = write_ready(&agents, &published, &failed_connections, &home);
-    let mut bridge = spawn_bridge(card_timeout_s);
-    // On a disk, Claude Code's program comes off it as the bridge starts,
-    // for a Claude agent's first turn (`claude_warm`)
-    if fragment_bridge::disk::wanted() && agents::any_of_claude(&agents) {
-        spawn_claude_warm();
-    }
+    let mut bridge = early_bridge.unwrap_or_else(|| spawn_bridge(card_timeout_s));
     let Some(gateway) = start_gateway(&home) else { fail("no gateway") };
     tokio::spawn(answer_holds(quiet.clone(), ids));
     ev!("boot.ready", { "ms": t0.elapsed().as_millis() as u64 });
 
     let mut restarts = 0u32;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_sync = Instant::now();
@@ -2164,9 +2256,21 @@ async fn boot_main() {
     }
     ev!("boot.signal");
     stop(gateway, bridge.as_mut()).await;
-    // its disk's final flush, before the exit: whatever else runs (a
-    // browser in its own session, a terminal's job) ended first, so its
-    // daemon unmounts /data (FIN-1175)
+    flush_and_exit().await
+}
+
+/// A stop's own state while the boot's steps run (`boot_main`): asked for,
+/// and the bridge started meanwhile, if one was.
+#[derive(Default)]
+struct Booting {
+    stopping: bool,
+    bridge: Option<u32>,
+}
+
+/// Its disk's final flush, then the exit: whatever else runs (a browser in
+/// its own session, a terminal's job) ended first, so its daemon unmounts
+/// /data (FIN-1175).
+async fn flush_and_exit() -> ! {
     if let Some(f) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
         ev!("boot.disk_flushed", { "flushed": f.flushed, "unmounted": f.unmounted, "ms": f.ms, "termed": f.ended.termed, "killed": f.ended.killed, "left": f.ended.left });
     }
