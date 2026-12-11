@@ -5366,43 +5366,12 @@ impl ComputerCell {
             false => None,
         };
         let user = self.workos_user(owner).await?.ok_or_else(|| CellError::new(ErrorCode::NotConnected, format!("{owner} has no WorkOS account to connect {provider} with")))?;
-        let api = &self.cfg.workos()?.api;
         // Pipes', or held in the owner's Vault (`custody`), refreshed there first when due
         let whose = crate::custody::Whose { person: owner, user: &user };
-        let (status, answer) = crate::custody::token(&self.env, self.cfg, api, provider, whose, account.as_deref(), at.is_some()).await?;
-        if status != 200 {
-            crate::error::vendor_said("WorkOS", "token", status, answer["message"].as_str().unwrap_or_default());
-            return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS refused {provider}'s token ({status})")));
-        }
-        if answer["active"] != true {
-            // the guest's next read lists the connection no more
-            let (state, why) = match answer["error"].as_str() {
-                Some("needs_reauthorization") => (ProviderState::NeedsReauthorization, format!("connect {provider} again: its account needs authorizing again")),
-                _ => (ProviderState::NotConnected, format!("connect {provider} first: no account is connected")),
-            };
-            match &account {
-                Some(id) => self.note_account(provider, id, state),
-                None => self.note_state(provider, state),
-            }
-            return Err(CellError::new(ErrorCode::NotConnected, why));
-        }
-        let token = match at {
-            None => answer["access_token"]["access_token"].as_str(),
-            Some(_) => answer["credential"]["value"].as_str(),
-        };
-        let token = token.filter(|t| !t.is_empty()).ok_or_else(|| CellError::new(ErrorCode::UpstreamFailed, "WorkOS answered no token"))?;
-        match &account {
-            Some(id) => self.note_account(provider, id, ProviderState::Connected),
-            None => self.note_state(provider, ProviderState::Connected),
-        }
-        if let Some((a, host)) = at {
-            match a.of_metadata(&answer["credential"]["metadata"]) {
-                Some(its) if its == host => {}
-                Some(its) => return Err(CellError::new(ErrorCode::Forbidden, format!("this {provider} account is at {its}, not {host}: send its calls there"))),
-                None => return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS names no host under {} for this {provider} account: connect {provider} again", a.under))),
-            }
-        }
-        Ok(token.to_string())
+        crate::custody::access_token(&self.env, self.cfg, provider, whose, account.as_deref(), at, |state| match &account {
+            Some(id) => self.note_account(provider, id, state),
+            None => self.note_state(provider, state),
+        }).await
     }
 
     /// Keeps the newest `max` rows of `table` (by expiry).

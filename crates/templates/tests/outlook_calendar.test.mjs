@@ -56,6 +56,7 @@ function makeHarness(handler) {
       return {
         status: res.status ?? 200,
         headers: res.headers ?? {},
+        connectionScopes: res.connectionScopes,
         text: () => bodyStr,
         json: () => JSON.parse(bodyStr),
       };
@@ -290,4 +291,20 @@ test("pagination (@odata.nextLink), transactionId on add, and partial end edit w
   const extended = await app.change({ id: encodeEventId("cal-1", "m2"), end: Date.UTC(2026, 11, 8, 12) }, job);
   assert.equal(extended.event.start, Date.UTC(2026, 11, 8, 10));
   assert.equal(extended.event.end, Date.UTC(2026, 11, 8, 12));
+});
+
+test("a read-only grant overrides an owner calendar and its events", async () => {
+  const { app, job } = makeHarness((url) => ({
+    connectionScopes: ["https://graph.microsoft.com/Calendars.Read"],
+    body: url.includes("/me/calendars?")
+      ? { value: [{ id: "work", name: "Work", canEdit: true }] }
+      : { value: [{ id: "e", summary: "Review", subject: "Review",
+          start: { dateTime: "2026-01-05T10:00:00Z", timeZone: "UTC" },
+          end: { dateTime: "2026-01-05T11:00:00Z", timeZone: "UTC" } }] },
+  }));
+  const result = await app.calendars({}, job);
+  assert.equal(result.calendars[0].writable, false);
+  for (const op of ["create", "update", "delete"]) assert.equal(result.capabilities[op], false);
+  const { events } = await app.events({ from: Date.parse("2026-01-05"), to: Date.parse("2026-01-06") }, job);
+  assert.equal(events[0].writable, false);
 });

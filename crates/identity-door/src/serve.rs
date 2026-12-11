@@ -27,6 +27,7 @@ use url::Url;
 
 use crate::codes::{random_code, Codes};
 use crate::config::{Client, Config, SignIn, CALLBACK_PATH};
+use crate::passkeys::backup::Offered;
 use crate::passkeys::{pages, Invited, PasskeyError, Passkeys, FLOW_BYTES_MAX, INVITES_PATH};
 use crate::oidc::{self, Authorize, OidcError, Refusal, SignInSecrets, CODE_MAX};
 use crate::person::{person_of, EMAIL_BYTES_MAX};
@@ -391,7 +392,8 @@ fn base_path(shared: &Shared) -> String {
 }
 
 /// A passkey door's pages and script: `GET /passkeys.js`, `GET
-/// /passkeys` (add one), `GET /invite/<token>`.
+/// /passkeys` (add one, or new backup words), `GET /passkeys/recover` (a
+/// lost passkey, by the backup key), `GET /invite/<token>`.
 fn passkey_route(shared: &Shared, passkeys: &Passkeys, method: &Method, path: &str, _req: &Request<Incoming>) -> Option<Response<Full<Bytes>>> {
     if method != Method::GET {
         return None;
@@ -404,6 +406,7 @@ fn passkey_route(shared: &Shared, passkeys: &Passkeys, method: &Method, path: &s
             Some(resp)
         }
         "/passkeys" => Some(html(StatusCode::OK, pages::manage(&base))),
+        "/passkeys/recover" => Some(html(StatusCode::OK, pages::recover(&base))),
         _ => {
             let invite = path.strip_prefix("/invite/")?;
             if invite.len() != INVITE_BYTES || !invite.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -431,6 +434,9 @@ struct Step {
     flow: Option<String>,
     #[serde(default)]
     credential: Option<serde_json::Value>,
+    /// The backup key's part (passkeys/backup.rs `Offered`).
+    #[serde(default)]
+    backup: Option<serde_json::Value>,
 }
 
 fn refused(e: PasskeyError) -> Response<Full<Bytes>> {
@@ -450,6 +456,11 @@ fn need<'a>(v: &'a Option<String>, what: &'static str) -> Result<&'a str, Passke
 /// (passkeys.rs `FLOW_BYTES_MAX`).
 fn flow(v: &Option<String>) -> Result<&str, PasskeyError> {
     v.as_deref().filter(|s| !s.is_empty() && s.len() <= FLOW_BYTES_MAX).ok_or(PasskeyError::Refused("no flow"))
+}
+
+fn offered(v: &Option<serde_json::Value>) -> Result<Offered, PasskeyError> {
+    let v = v.clone().ok_or(PasskeyError::Refused("no backup key: save your words first"))?;
+    serde_json::from_value(v).map_err(|_| PasskeyError::Refused("that is not a backup key's answer"))
 }
 
 fn credential<T: serde::de::DeserializeOwned>(v: &Option<serde_json::Value>) -> Result<T, PasskeyError> {
@@ -530,9 +541,28 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 json!({ "flow": flow, "options": options })
             }
             "/passkeys/enroll/finish" => {
-                passkeys.enroll_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
-                let next = shared.config.clients.first().and_then(|c| c.redirect_uris.first()).map(|u| format!("{}/", u.origin().ascii_serialization())).unwrap_or_default();
-                json!({ "continue": next })
+                passkeys.enroll_finish(flow(&step.flow)?, &credential(&step.credential)?, &offered(&step.backup)?, now)?;
+                json!({ "continue": platform(shared) })
+            }
+            "/passkeys/recover/begin" => {
+                let (flow, options) = passkeys.recover_begin(need(&step.email, "an email")?, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/recover/check" => {
+                passkeys.recover_check(flow(&step.flow)?, &offered(&step.backup)?.signature, now)?;
+                json!({ "ok": true })
+            }
+            "/passkeys/recover/finish" => {
+                passkeys.recover_finish(flow(&step.flow)?, &credential(&step.credential)?, &offered(&step.backup)?.signature, now)?;
+                json!({ "continue": platform(shared) })
+            }
+            "/passkeys/backup/begin" => {
+                let (flow, options) = passkeys.replace_begin(need(&step.email, "an email")?, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/backup/finish" => {
+                passkeys.replace_finish(flow(&step.flow)?, &credential(&step.credential)?, &offered(&step.backup)?, now)?;
+                json!({ "ok": true })
             }
             "/passkeys/add/begin" => {
                 let (flow, options) = passkeys.add_begin(need(&step.email, "an email")?, now)?;
@@ -553,6 +583,11 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
         Ok(v) => json(StatusCode::OK, v),
         Err(e) => refused(e),
     }
+}
+
+/// The platform a person goes on to: its first client's origin.
+fn platform(shared: &Shared) -> String {
+    shared.config.clients.first().and_then(|c| c.redirect_uris.first()).map(|u| format!("{}/", u.origin().ascii_serialization())).unwrap_or_default()
 }
 
 /// A redirect to `to`.

@@ -8,13 +8,14 @@
 //! sign-in, the registry's fences, settings and the swap read one shape,
 //! whichever keeps the tokens.
 
-use fragment_core::catalog::Kind;
+use fragment_core::catalog::{AccountHost, Kind};
+use fragment_proto::{computer::ProviderState, ErrorCode};
 use fragment_core::held_connections::Custody;
 use serde_json::Value;
 use worker::Env;
 
 use crate::config::Connecting;
-use crate::error::CellResult;
+use crate::error::{CellError, CellResult};
 use crate::keys::PipesAccount;
 
 /// Whose connections: the person (their Vault's), and the WorkOS user they
@@ -64,4 +65,44 @@ pub async fn token(env: &Env, cfg: &impl Connecting, api: &str, provider: &str, 
         false => crate::keys::pipes_token(env, api, provider, whose.user, account).await,
         true => crate::keys::pipes_credential(env, api, provider, whose.user, account).await,
     }
+}
+
+/// Both app fetches and computer swaps use the selected account's token.
+/// Only a computer keeps a view of its connection state.
+pub(crate) async fn access_token(
+    env: &Env,
+    cfg: &impl Connecting,
+    provider: &str,
+    whose: Whose<'_>,
+    account: Option<&str>,
+    at: Option<(&AccountHost, &str)>,
+    note: impl FnOnce(ProviderState),
+) -> CellResult<String> {
+    let (status, answer) = token(env, cfg, cfg.workos()?.api.as_str(), provider, whose, account, at.is_some()).await?;
+    if status != 200 {
+        crate::error::vendor_said("WorkOS", "token", status, answer["message"].as_str().unwrap_or_default());
+        return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS refused {provider}'s token ({status})")));
+    }
+    if answer["active"] != true {
+        let (state, why) = match answer["error"].as_str() {
+            Some("needs_reauthorization") => (ProviderState::NeedsReauthorization, format!("connect {provider} again: its account needs authorizing again")),
+            _ => (ProviderState::NotConnected, format!("connect {provider} first: no account is connected")),
+        };
+        note(state);
+        return Err(CellError::new(ErrorCode::NotConnected, why));
+    }
+    let token = match at {
+        None => answer["access_token"]["access_token"].as_str(),
+        Some(_) => answer["credential"]["value"].as_str(),
+    };
+    let token = token.filter(|t| !t.is_empty()).ok_or_else(|| CellError::new(ErrorCode::UpstreamFailed, "WorkOS answered no token"))?;
+    note(ProviderState::Connected);
+    if let Some((a, host)) = at {
+        match a.of_metadata(&answer["credential"]["metadata"]) {
+            Some(its) if its == host => {}
+            Some(its) => return Err(CellError::new(ErrorCode::Forbidden, format!("this {provider} account is at {its}, not {host}: send its calls there"))),
+            None => return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS names no host under {} for this {provider} account: connect {provider} again", a.under))),
+        }
+    }
+    Ok(token.to_string())
 }
