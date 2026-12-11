@@ -336,6 +336,9 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         mail_url: None,
         mail_from: None,
         default_plan: Some(DEFAULT_PLAN.into()),
+        // its client pays each model provider directly: a person's credit
+        // is spent at the provider's price, with no hosted fee or margin
+        prices: fragment_core::price::Prices::List,
         delivery_retry_s: None,
         workos: Some(devstack::WorkOsVars { client_id: DOOR_CLIENT.into(), api_key: client_secret, api_url: Some(config.door_url.clone()) }),
         stripe: None,
@@ -934,9 +937,10 @@ mod tests {
     /// Goal: the box's node is configured as a deployment, never as dev:
     /// no local egress (apps' jobs reach public addresses only), no fakes'
     /// URLs (Workers AI, mail, WorkOS, Stripe), no test levers, sign-in
-    /// through its own door, its release named, its secrets in its state
-    /// directory and none in its variables. The release's own files are
-    /// only read. Restart: a second plan keeps every secret it made.
+    /// through its own door, its release named, its prices at list (no
+    /// hosted fee or margin: FIN-1238), its secrets in its state directory
+    /// and none in its variables. The release's own files are only read.
+    /// Restart: a second plan keeps every secret it made.
     #[test]
     fn the_box_is_a_deployment_not_dev() {
         let root = scratch();
@@ -953,7 +957,7 @@ mod tests {
         for absent in ["FRAGMENT_EGRESS_LOCAL", "FRAGMENT_AI_URL", "FRAGMENT_MAIL_URL", "STRIPE", "FRAGMENT_TEST_SECRET", "FRAGMENT_PROVIDERS", "s3cret"] {
             assert!(!vars.contains(absent), "{absent} in {vars}");
         }
-        for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_CLI_VERSION=0.15.26", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300"] {
+        for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_CLI_VERSION=0.15.26", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300", "FRAGMENT_PRICES=list"] {
             assert!(vars.contains(present), "{present} not in {vars}");
         }
         // apps' jobs: the box's own services are refused before a fetch
