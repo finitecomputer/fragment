@@ -1401,6 +1401,12 @@ fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) 
     let mut c = as_person(cfg, &cfg.bin);
     c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
     c.args(["--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio"]);
+    // A session setting, so the person's settings on disk stay theirs.
+    // Only built-in file edits run it. The hook reads the event on stdin.
+    c.arg("--settings").arg(json!({"hooks": {"PostToolUse": [{
+        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit)$",
+        "hooks": [{"type": "command", "command": "/opt/hermes/.venv/bin/python -I -S /opt/hermes/plugins/fragment-checkout/__init__.py"}]
+    }]}}).to_string());
     let flags = flags(cfg, agent);
     if let Some(m) = &flags.model {
         c.args(["--model", m]);

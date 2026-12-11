@@ -1,0 +1,4 @@
+name: fragment-checkout
+version: 1.0.0
+description: Tell the agent when its file tool edited a local Fragment checkout.
+provides_hooks: [transform_tool_result]

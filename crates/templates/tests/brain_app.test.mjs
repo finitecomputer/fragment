@@ -215,6 +215,13 @@ it("its status line says what the index holds, busy while pages are left", async
   assert.equal((await empty.app.index_status()).line, "No pages yet");
 });
 
+it("fragment verify --page can identify the exact bytes in search", async () => {
+  const path = "sales/wiki/pricing.md";
+  const text = "# Pricing\n22% off – approved\n";
+  const { ix } = await brain({ [path]: text });
+  assert.equal(ix.sources.get(path).revision, "brain-index-2:" + createHash("sha256").update(text).digest("hex"));
+});
+
 it("the AGENTS.md every brain lists is the guide its operation answers", async () => {
   const { app } = await brain({});
   const listed = readFileSync(new URL("../../../templates/brain/AGENTS.md", import.meta.url), "utf8");

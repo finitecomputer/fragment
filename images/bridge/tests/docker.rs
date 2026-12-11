@@ -6768,6 +6768,8 @@ async fn a_step_says_how_its_call_ended() {
     // tools past many newer runs (tests/activity_turns.py)
     let (code, said) = c.exec_code(&["/command/s6-setuidgid", "hermes", "env", "HOME=/data/hermes", "HERMES_HOME=/data/hermes", "/opt/hermes/.venv/bin/python", "-c", include_str!("activity_turns.py")]);
     assert_eq!(code, 0, "a busy turn keeps its steps: {said}");
+    let (code, said) = c.exec_code(&["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", include_str!("checkout.py")]);
+    assert_eq!(code, 0, "local edits reach both agents: {said}");
     let ended = |w: &support::fake::World, t: &str| w.bodies(&chat, "work", "turn.end").iter().any(|e| e["turn"] == t);
     let steps = |t: &str| fake.with(|w| w.bodies(&chat, "work", "turn.step").into_iter().filter(|s| s["turn"] == t).collect::<Vec<_>>());
     let check = |preview: &str, got: &[serde_json::Value], status: &str, excerpt: &str| {

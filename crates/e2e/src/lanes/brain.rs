@@ -418,6 +418,9 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
     let mut page = PAGE.to_string();
     page.push_str(BATTERIES);
     write(&dir, SOLAR, page.as_bytes())?;
+    let draft = s.cli(api, &home, &["verify", &name, "--page", SOLAR, "--dir", &dir_s, "--json"]);
+    let answer = serde_json::from_slice::<Value>(&draft.stdout).unwrap_or_default();
+    s.ok("a local edit alone cannot confirm a Brain update", draft.status.code() == Some(3) && answer["data"]["state"] == "different", answer);
     std::fs::remove_file(dir.join(CAFE))?;
     let out = s.cli(api, &home, &["sync", &name, "--dir", &dir_s]);
     let followed = s.eventually(WAIT, || {
@@ -441,10 +444,16 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
         let st = index(api, &keys, &name);
         st["pending"] == 0 && st["skipped"].as_array().is_some_and(|l| l.iter().any(|x| x["path"] == "garden/wiki/wind.md" && x["why"].as_str().is_some_and(|w| w.contains("full"))))
     });
+    let check = ["verify", &name, "--page", "garden/wiki/wind.md", "--dir", &dir_s, "--json"];
+    let saved = s.cli(api, &home, &check);
+    let answer = serde_json::from_slice::<Value>(&saved.stdout).unwrap_or_default();
+    s.ok("a page left out of search is only saved", saved.status.code() == Some(6) && answer["data"]["state"] == "saved", answer);
     let roomy = lever(api, &name, "search-index", json!({ "chunks_max": 50_000 }))?;
     let r = api.op(&keys, &name, "changed", "after-room", json!({ "paths": ["garden/wiki/wind.md"] }))?;
     jobs::settle(api, &keys, &name, jobs::started(&r), &["succeeded", "held"], WAIT);
     let taken = search(api, &keys, &name, json!({ "q": "turbine ridge" }))?;
+    let receipt = s.cli_json(api, &home, &check)?;
+    s.ok("the same file verifies once search holds its revision", receipt["state"] == "indexed", &receipt);
     s.ok(
         "a page past the index's room is left out (\"the index is full\", in index_status), and taken at its next pass once there is room",
         capped.status == 200 && out.status.success() && left_out && roomy.status == 200 && found(&taken).first().is_some_and(|f| f.0 == "garden/wiki/wind.md"),

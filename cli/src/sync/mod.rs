@@ -30,7 +30,7 @@ pub use refuse::{refuse_dir, DirRefused};
 pub use report::Report;
 pub use journal::SyncLock;
 pub use scan::{read_local, syncable};
-pub use verify::verify;
+pub use verify::{changed_checkouts, verify, verify_page};
 
 use crate::api::CodedError;
 use crate::codestorage::{CsError, Wants};
