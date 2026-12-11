@@ -463,8 +463,12 @@ log names a setting it refuses. Then `sudo systemctl restart
 sandcastle-placer`, and Fragment starts within a minute.
 
 If the log names `/var/lib/sandcastle-placer/state.json`, the placer's
-record of where each computer runs can't be read. Move it aside, with
-Fragment stopped:
+record of where each computer runs can't be read. Without it, the
+placer takes in each computer it finds running. A Mac you added may
+still run an old copy of a computer that runs elsewhere now, so end
+those first: in the VM of each Mac you added, `sudo systemctl stop
+sandcastle-node sandcastle-engine`. Then, in the box, move the record
+aside with Fragment stopped:
 
 ```sh
 sudo systemctl stop fragment-box
@@ -473,8 +477,9 @@ sudo systemctl restart sandcastle-placer
 sudo systemctl start fragment-box
 ```
 
-The placer then takes in the computers each Mac runs, as it found them.
-Send the moved file to Finite.
+Then start each added Mac's engine and node again (`sudo systemctl
+start sandcastle-engine sandcastle-node`). Their computers start again
+from their last saves. Send the moved file to Finite.
 
 ### A Mac you added doesn't answer
 
@@ -507,6 +512,22 @@ each from its last save.
 
 Once it answers, the computers still running there from before are
 stopped: the ones Fragment started again elsewhere are the only copies.
+
+### Agents' computers on a Mac you added lose their latest work
+
+They start again from older saves, or their agents say a save failed.
+
+**Cause:** that Mac's computers save, and reach Fragment, through
+Studio A's port 7301, and something on the way refuses them.
+
+**Fix:** in that Mac's VM, `curl -s -o /dev/null -w '%{http_code}\n'
+http://TAILNET_IP:7301/` prints `404`: Studio A's placer answers there.
+If it times out, check on Studio A that `box.yaml` forwards port 7301
+and pf sends it on (`sudo pfctl -a com.apple/fragment-box -s nat` shows
+its `rdr` line;
+[install.md Step 8](install.md#step-8-the-front-door)), and that your
+tailnet policy lets that Mac reach Studio A on port 7301
+([prepare.md](prepare.md#tailscale)).
 
 ### Agents on a Mac you added can't open the platform or its apps
 

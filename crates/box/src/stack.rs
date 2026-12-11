@@ -692,17 +692,16 @@ pub fn machines(health: &serde_json::Value) -> Vec<String> {
 }
 
 /// What `check` says of the engine's health: each machine the placer
-/// runs computers on; a warning when the engine has no placer in front of
-/// it (a box installed before every box ran one adds it at its next
-/// upgrade), or doesn't answer.
-fn engine_lines(config: &Config, health: Result<Option<serde_json::Value>>) -> Vec<String> {
+/// runs computers on, or a warning when the engine has no placer in front
+/// of it (a box installed before every box ran one adds it at its next
+/// upgrade).
+fn engine_lines(config: &Config, health: Option<serde_json::Value>) -> Vec<String> {
     match health {
-        Ok(Some(health)) if health.get("placer").is_none() => vec![format!(
+        Some(health) if health.get("placer").is_none() => vec![format!(
             "warning: the engine at {} is this Mac's alone, with no placer in front of it, so no Mac you add can run computers: add the placer (install.md Step 4, The placer; operate.md, Upgrades)",
             config.engine.display()
         )],
-        Ok(health) => health.as_ref().map(machines).unwrap_or_default(),
-        Err(e) => vec![format!("warning: {e:#}: no computer starts until it answers")],
+        health => health.as_ref().map(machines).unwrap_or_default(),
     }
 }
 
@@ -914,7 +913,9 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
     if let Some(list) = list {
         said.extend(trust_warnings(release, &list).into_iter().map(|w| format!("warning: {w}")));
     }
-    said.extend(engine_lines(config, devstack::celld::Engine::Krun(config.engine.clone()).health()));
+    // an engine that stops answering after `celld_tools` asked it fails the
+    // check, as it would there: a `check && start` never starts on it
+    said.extend(engine_lines(config, devstack::celld::Engine::Krun(config.engine.clone()).health()?));
     said.push(check_line(config));
     if !state.root.exists() {
         said.push(format!("{} does not exist yet: the first start makes it", state.root.display()));
@@ -1157,7 +1158,7 @@ mod tests {
     /// what is placed there; invalid, one that doesn't answer, or never
     /// has (a wrong secret), or is gone, as a warning with the placer's
     /// reason; an engine of one machine, or a health missing its numbers,
-    /// says what it knows and no more.
+    /// says what it knows and no more; one with no placer, a warning.
     #[test]
     fn check_says_each_machine() {
         let health = serde_json::json!({ "placer": { "gone_after_s": 600, "engines": [
@@ -1181,16 +1182,14 @@ mod tests {
         assert_eq!(lines.len(), 6);
         assert!(machines(&serde_json::json!({ "vms": 0, "memory_mib_max": 6144 })).is_empty(), "one machine's engine: nothing more");
         // what check says of each answer: the machines; a warning for an
-        // engine with no placer, naming the step that adds it; and for one
-        // that doesn't answer
+        // engine with no placer, naming the step that adds it (one that
+        // doesn't answer fails the check: `check`'s `?`)
         let root = scratch();
         let config = config(&root);
-        assert_eq!(engine_lines(&config, Ok(Some(health))).len(), 6);
-        let w = engine_lines(&config, Ok(Some(serde_json::json!({ "vms": 0 }))));
+        assert_eq!(engine_lines(&config, Some(health)).len(), 6);
+        let w = engine_lines(&config, Some(serde_json::json!({ "vms": 0 })));
         assert!(w.len() == 1 && w[0].starts_with("warning: the engine at ") && w[0].contains("no placer") && w[0].contains("install.md Step 4"), "{w:?}");
-        assert!(engine_lines(&config, Ok(None)).is_empty());
-        let w = engine_lines(&config, Err(anyhow::anyhow!("the krun engine at /run/x/engine.sock: refused")));
-        assert!(w.len() == 1 && w[0].starts_with("warning: the krun engine at /run/x/engine.sock") && w[0].ends_with("no computer starts until it answers"), "{w:?}");
+        assert!(engine_lines(&config, None).is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 

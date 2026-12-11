@@ -333,8 +333,10 @@ same box, start at **Then restore**.
 [install.md](install.md):
 
 - Steps 0 to 5, as written, with the engine at the commit the backup
-  names. If that commit builds no `sandcastle-placer`, skip Step 4's
-  placer: a box backed up before it had one names the engine itself;
+  names, built and installed as that commit's own `docs/mac.md` says
+  (in `~/src/sandcastle`, once it is checked out). If that commit has no
+  `sandcastle-placer`, skip Step 4's placer: a box backed up before it
+  had one names the engine itself;
 - Step 6's release install, of the release the backup names (its file
   and checksum), and its two folders;
 - Step 6's macrofiche: its clone at the commit the backup names, its
@@ -410,13 +412,30 @@ again. Step 3 below shows the release and commit the backup names.
    `/etc/sandcastle/engine.json` again. If the restored `engine.json`
    names `page_reporting` (`sudo grep -c page_reporting
    /etc/sandcastle/engine.json` prints more than `0`), remove it. Either
-   way, restart the engine after
-   ([Step 4](install.md#step-4-the-sandcastle-engine)).
+   way, restart the engine and the placer after (`systemctl restart
+   sandcastle-engine sandcastle-placer`;
+   [Step 4](install.md#step-4-the-sandcastle-engine)).
+
+   If you added Macs for computers, restart each one's engine and node
+   too, in its VM: `sudo systemctl restart sandcastle-engine
+   sandcastle-node`. That ends the computers running there, whose work
+   may be newer than the backup, so the restored Fragment takes none of
+   them back. Each starts again from the backup's save.
 6. **On a new Mac,** put back the Mac's own files from your copy. If the
    Mac's tailnet address differs from the backup's, put the new one in
    the pf rules. Load the pf LaunchDaemon and the VM's
    LaunchDaemon as [Steps 8](install.md#step-8-the-front-door) and
-   [11](install.md#step-11-the-stack-as-a-service) do.
+   [11](install.md#step-11-the-stack-as-a-service) do. Point each Mac you
+   added at the new address too: in its VM, `platform` in
+   `/etc/sandcastle-node/node.json` and the `443` address of
+   `front_door` in `/etc/sandcastle/engine.json`, then restart its engine
+   and node.
+
+   A new restore target's placer runs computers on its own Mac alone:
+   its settings aren't in the backup. Once Fragment runs, add back each
+   Mac you added
+   ([install.md](install.md#on-studio-a-add-studio-b-to-the-placer)).
+   Its secret came back with the backup, in `~/fragment-box/secrets/`.
 7. **Start it all again,** in the box:
 
    ```sh
@@ -579,10 +598,16 @@ write the release's agents' system image to
 
    `check` warns that `/etc/sandcastle/release-images.json` does not
    name this release's image. That is expected before `activate`, which
-   writes it. It also warns, once, if your box has no placer yet: step 4
-   adds it. Fix any other warning first. `activate` says whether you
+   writes it. It also warns if your box has no placer yet: step 4 adds
+   it. Fix any other warning first. `activate` says whether you
    can roll back to the release before. When the new release changes how
    data is stored, you can't: the backup is the way back.
+
+   If you added Macs for computers, copy the list `activate` just wrote
+   to each of them now, before anything starts the new release
+   ([install.md](install.md#the-agents-system-image-list)). A Mac without
+   it prepares the new image in a virtual machine of its own, which takes
+   about half an hour.
 3. If macrofiche changed, stop the backup timer, Fragment and macrofiche
    first (`sudo systemctl stop fragment-box-backup.timer fragment-box
    macrofiche`): building it replaces the git it runs, and a backup would
@@ -613,22 +638,34 @@ write the release's agents' system image to
    The journal shows `serving on`, then `front door:` with your names.
    If it shows nothing yet, run that line again a few seconds later.
 
-   **If your box has no placer yet** (`/etc/sandcastle-placer/` doesn't
-   exist), add it now, once: write its settings and its service, and
-   start it ([install.md Step 4](install.md#step-4-the-sandcastle-engine),
-   The placer). In `/etc/fragment-box/box.jsonc`, set `"engine":
-   "/run/sandcastle-placer/engine.sock"`. In
-   `/etc/systemd/system/fragment-box.service`, add
-   `sandcastle-placer.service` to the `After=` and `Wants=` lines, as
-   [install.md Step 11](install.md#step-11-the-stack-as-a-service) has
-   them, then `sudo systemctl daemon-reload`. Port 7301 waits for your
-   next planned VM restart: add its forward to `~/fragment-box/box.yaml`
-   (`limactl edit box`, with the VM stopped) and its lines to pf
+   **If step 2's `check` warned that the engine has no placer in front
+   of it,** add the placer now. Each part can be done again, so if you
+   stop part way, start again here:
+
+   - Write its settings and its service, start it, and run its Check
+     ([install.md Step 4](install.md#step-4-the-sandcastle-engine), The
+     placer). Don't go on until the placer answers: Fragment still names
+     the engine itself.
+   - In `/etc/fragment-box/box.jsonc`, set `"engine":
+     "/run/sandcastle-placer/engine.sock"`. In
+     `/etc/systemd/system/fragment-box.service`, add
+     `sandcastle-placer.service` to the `After=` and `Wants=` lines, as
+     [install.md Step 11](install.md#step-11-the-stack-as-a-service) has
+     them, then `sudo systemctl daemon-reload`.
+
+   Port 7301 waits for your next planned VM restart: add its forward to
+   `~/fragment-box/box.yaml` (`limactl edit box`, with the VM stopped)
+   and its lines to pf
    ([install.md Step 8](install.md#step-8-the-front-door)) then. You need
-   them only to add a Mac.
+   them before you add a Mac.
 
    Otherwise, restart the placer on its new program:
    `sudo systemctl restart sandcastle-placer`.
+
+   On each Mac you added, replace the engine's programs the same way, in
+   its VM, and restart its engine and node: `sudo systemctl restart
+   sandcastle-engine sandcastle-node`. That ends the computers running
+   there, each back from its last save.
 
    Then check, and start Fragment only if the check passes:
 
@@ -637,25 +674,14 @@ write the release's agents' system image to
      && sudo systemctl start fragment-box
    ```
 
-   `check` ends with `ok` and no warning, and prints `machine studio-a
-   (this Mac): up`. It stops with an error if `engine.json` lost its
+   `check` ends with `ok` and no warning, and prints a `machine … up`
+   line for each Mac. It stops with an error if `engine.json` lost its
    `front_door` or `trusted_images`: put them back as Step 4 says,
    restart the engine, and run it again. Fragment now runs the new
    release: skip step 5, so it starts once, not twice.
 
-   On each Mac you added, replace the engine's programs the same way, in
-   its VM, and restart its engine and node: `sudo systemctl restart
-   sandcastle-engine sandcastle-node`. That ends the computers running
-   there, each back from its last save.
-
 5. If the engine didn't change, restart Fragment on the new release:
    `sudo systemctl restart fragment-box`.
-6. If you added Macs for computers, copy the release's agents' system
-   image list to each
-   ([install.md](install.md#the-agents-system-image-list)). Until you
-   do, that Mac prepares the new image in a virtual machine of its own,
-   which takes about half an hour, and computers start on Studio A
-   meanwhile.
 
 Either way, watch the log, sign in once, and check that the SELF-FENCE
 count stays at 0. When the release names a new agents' system image

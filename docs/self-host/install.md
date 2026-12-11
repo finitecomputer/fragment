@@ -235,7 +235,8 @@ sandcastle's `docs/mac.md` (github.com/finitecomputer/sandcastle, branch
 - install them owned by root under `/opt/sandcastle`;
 - run the engine as the `sandcastle-engine` systemd service.
 
-Skip its step 7. Fragment talks to the engine's socket directly.
+Skip its step 7: Fragment reaches this engine through the placer
+(below), and computers on other Macs come to it through their nodes.
 
 Set these in `/etc/sandcastle/engine.json`. Keep the file owned by root
 and readable by everyone (`0644`, as `docs/mac.md` writes it): it holds
@@ -1625,6 +1626,13 @@ its own name in place of `studio-b`, and its own tailnet address in
 place of `STUDIO_B_IP`. Add its rules to your tailnet policy first
 ([prepare.md](prepare.md#tailscale)).
 
+Studio A's box must take port 7301 from the tailnet: Studio B's
+computers save their work, and reach Fragment, through it. A box
+installed before it had a placer adds port 7301 at a planned VM restart
+([operate.md](operate.md#upgrades)). On Studio A, check that `sudo pfctl
+-a com.apple/fragment-box -s nat` shows an `rdr` line for port 7301, and
+that `lsof -nP -iTCP:7301 -sTCP:LISTEN` shows `127.0.0.1:7301`.
+
 ### On Studio B: macOS, Tailscale and a VM
 
 Steps 0 and 1, as for Studio A. Then Step 2, with these changes:
@@ -1730,7 +1738,10 @@ sudo systemctl daemon-reload && sudo systemctl enable --now sandcastle-node
   /var/lib/sandcastle/engine.sock`, then `front door:` with your names
   and `443 to TAILNET_IP:443`;
 - `journalctl -u sandcastle-node -n 5` says `serving on 127.0.0.1:7300`
-  and `to http://TAILNET_IP:7301`.
+  and `to http://TAILNET_IP:7301`;
+- `curl -s -o /dev/null -w '%{http_code}\n' http://TAILNET_IP:7301/`
+  prints `404`: Studio A's placer answers, where this VM's computers'
+  saves go.
 
 ### On Studio B: pf, and the VM at boot
 
@@ -1801,10 +1812,12 @@ list into Studio B's VM, with your Macs' MagicDNS names:
 
 ```sh
 ssh fragment@<Studio A> '. ~/.zprofile; limactl shell box -- cat /etc/sandcastle/release-images.json' \
-  | ssh fragment@<Studio B> '. ~/.zprofile; limactl shell computers -- sudo tee /etc/sandcastle/release-images.json' >/dev/null
+  | ssh fragment@<Studio B> '. ~/.zprofile; limactl shell computers -- sh -c "sudo tee /etc/sandcastle/release-images.json.new >/dev/null && sudo jq -e .images /etc/sandcastle/release-images.json.new >/dev/null && sudo mv /etc/sandcastle/release-images.json.new /etc/sandcastle/release-images.json && echo copied"'
 ```
 
-Do this again after each upgrade ([operate.md](operate.md#upgrades)).
+It prints `copied`. If it doesn't, Studio B keeps the list it had: run
+it again. Do this again at each upgrade, after `activate` and before
+Fragment starts on the new release ([operate.md](operate.md#upgrades)).
 
 **Check:** in Studio B's VM, `sudo cat /etc/sandcastle/release-images.json`
 matches Studio A's.
