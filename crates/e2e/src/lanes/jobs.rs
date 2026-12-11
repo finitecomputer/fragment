@@ -552,8 +552,65 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
     launched_across_lives(s, api, &owner)?;
     queued_before_a_card(s, api, &owner)?;
     channel_run_inputs(s, api, &owner)?;
+    ephemeral_job_outputs(s, api, &owner)?;
     reads_as_owner(s, api)?;
     invokes_with_grants(s, api)
+}
+
+/// Ephemeral job outputs (`ephemeral: true` on `kind: "job"`):
+/// - Initiator reads `output` while inside the 60s delivery window.
+/// - Another viewer member sees `output: null` even inside the window.
+/// - Redeploying the manifest to remove `ephemeral: true` does NOT widen access
+///   to previously recorded ephemeral runs (`output_expires_at` is persisted per run).
+fn ephemeral_job_outputs(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
+    let long = Duration::from_secs(40);
+    let (viewer, viewer_id) = api.own_agent(owner)?;
+    let (name, created) = jobs_fragment(s, api, owner, "jobephem", |m| {
+        m["operations"]["nap"]["ephemeral"] = json!(true);
+    })?;
+    let r = api.signed(owner, "PUT", &format!("/api/f/{name}/members/{viewer_id}"), Some(&json!({ "role": "viewer" })))?;
+    s.ok("(viewer added to ephemeral-job fragment)", r.status == 200, &r);
+
+    let r = api.op(owner, &name, "nap", "ephem1", json!({ "ms": 50 }))?;
+    let id = started(&r);
+    let done = settle(api, owner, &name, id, &["succeeded", "held"], long);
+    s.ok("an ephemeral job's initiator reads its output within the delivery window", done["status"] == "succeeded" && done["output"]["slept"] == 50, &done);
+
+    let as_viewer = run(api, &viewer, &name, id)?;
+    s.ok(
+        "another viewer does not see an ephemeral job's output",
+        as_viewer.status == 200 && as_viewer.body["status"] == "succeeded" && as_viewer.body["output"].is_null(),
+        &as_viewer,
+    );
+
+    // Redeploy removing `ephemeral: true` from `nap`: the persisted per-run expiry
+    // still hides the old run's output from non-initiators.
+    let mut plain: Value = serde_json::from_slice(JOBS_JSON)?;
+    plain["operations"]["nap"]["ephemeral"] = json!(false);
+    ship(s, &created, JOBS_APP, plain.to_string().as_bytes());
+    let as_viewer_after = run(api, &viewer, &name, id)?;
+    s.ok(
+        "removing ephemeral from the manifest does not expose an earlier ephemeral run's output to viewers",
+        as_viewer_after.status == 200 && as_viewer_after.body["output"].is_null(),
+        &as_viewer_after,
+    );
+
+    // Opposite direction (Council A26): an ordinary run created while `ephemeral: false`
+    // stays readable even after the op is redeployed with `ephemeral: true`.
+    let r = api.op(owner, &name, "nap", "ord1", json!({ "ms": 50 }))?;
+    let ord_id = started(&r);
+    let ord_done = settle(api, owner, &name, ord_id, &["succeeded", "held"], long);
+    s.ok("ordinary job completes with readable output", ord_done["status"] == "succeeded" && ord_done["output"]["slept"] == 50, &ord_done);
+    let mut ephem_again: Value = serde_json::from_slice(JOBS_JSON)?;
+    ephem_again["operations"]["nap"]["ephemeral"] = json!(true);
+    ship(s, &created, JOBS_APP, ephem_again.to_string().as_bytes());
+    let ord_as_viewer = run(api, &viewer, &name, ord_id)?;
+    s.ok(
+        "marking an op ephemeral later does not hide or erase an earlier ordinary run's output",
+        ord_as_viewer.status == 200 && ord_as_viewer.body["output"]["slept"] == 50,
+        &ord_as_viewer,
+    );
+    Ok(())
 }
 
 /// Goal (FIN-615, PR 16b): an app reads another fragment's query as its

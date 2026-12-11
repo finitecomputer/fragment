@@ -765,6 +765,8 @@ pub(crate) struct Disconnected {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WasDisconnected {
     pub disconnected: bool,
+    #[serde(default)]
+    pub disconnected_at: Option<i64>,
 }
 
 impl Call for Disconnected {

@@ -1572,6 +1572,33 @@ enum ConnectionCmd {
         #[arg(long)]
         timeout: Option<u64>,
     },
+    /// List connected accounts you have lent to your own apps (FIN-1101)
+    Lends {
+        /// Filter to one app fragment name
+        #[arg(long)]
+        app: Option<String>,
+        /// Filter to one connection provider
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Lend a connected account to an owned private app under placeholder KEY
+    Lend {
+        /// Connection provider (for example `google`)
+        provider: String,
+        /// Owned private app fragment name (label--suffix)
+        app: String,
+        /// Placeholder name the app's job code fills (^[A-Z][A-Z0-9_]*$)
+        key: String,
+        /// Connected account id (required when the provider supports multiple accounts)
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Revoke a connected-account lend from an app
+    Unlend {
+        provider: String,
+        app: String,
+        key: String,
+    },
 }
 
 /// A Vault secret's name, of its form (`fragment_core::vault::name_form`)
@@ -3862,7 +3889,39 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &json!({ "visibility": visibility }));
             println!("{name}: {}", visibility.as_str());
         }
-        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { .. } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
+        Cmd::Connection { sub: ConnectionCmd::Lends { app, provider } } => {
+            let mut query = vec![];
+            if let Some(a) = &app {
+                query.push(format!("app={a}"));
+            }
+            if let Some(p) = &provider {
+                query.push(format!("provider={p}"));
+            }
+            let path = if query.is_empty() { "/api/connections/lends".to_string() } else { format!("/api/connections/lends?{}", query.join("&")) };
+            let list: fragment_proto::vault::ConnectionLendList = c.call_as(c.get(&path)?)?;
+            json_exit(j, &list);
+            if list.lends.is_empty() {
+                println!("no connected-account lends");
+            } else {
+                for l in list.lends {
+                    let acc = l.account_label.as_deref().or(l.account.as_deref()).unwrap_or("default");
+                    println!("{}  {}  <-  {} ({})", l.app, l.key, l.provider, acc);
+                }
+            }
+        }
+        Cmd::Connection { sub: ConnectionCmd::Lend { provider, app, key, account } } => {
+            let req = fragment_proto::vault::LendConnection { key, account };
+            let lend: fragment_proto::vault::ConnectionLend = c.call_as(c.put_json(&format!("/api/connections/{provider}/apps/{app}"), &req)?)?;
+            json_exit(j, &lend);
+            let acc = lend.account_label.as_deref().or(lend.account.as_deref()).unwrap_or("default");
+            println!("lent {} ({acc}) to {} as {}", lend.provider, lend.app, lend.key);
+        }
+        Cmd::Connection { sub: ConnectionCmd::Unlend { provider, app, key } } => {
+            let rm: fragment_proto::vault::ConnectionLendRemoved = c.call_as(c.delete(&format!("/api/connections/{provider}/apps/{app}/{key}"))?)?;
+            json_exit(j, &rm);
+            println!("{}: {}", rm.app, if rm.removed { format!("revoked {} ({})", rm.key, rm.provider) } else { "no such lend".into() });
+        }
+        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { sub: ConnectionCmd::Accounts { .. } | ConnectionCmd::Call { .. } } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
     }
     Ok(())
 }

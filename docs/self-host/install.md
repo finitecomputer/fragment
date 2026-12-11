@@ -235,7 +235,10 @@ no secrets, and `fragment-box check` reads it as `fragment`.
 - `client_uid` and `client_gid`: the `fragment` user's ids in the box
   (`id -u`, `id -g`; Lima gives it the Mac user's, such as 501).
 - `memory_mib_max`: the computers' budget, the box's memory less 8 GB, in
-  MiB ([prepare.md](prepare.md#hardware)).
+  MiB ([prepare.md](prepare.md#hardware)). The rest is for chats, pages
+  and apps, and 2 GiB of it for the system. `fragment-box check` shows
+  this split, and refuses a budget that leaves chats and pages less than
+  2 GiB.
 - `front_door`: sends the box's own names on port 443 to nginx in the
   box, on a port nginx keeps for agents' computers (8443, Step 8), so
   agents can open your platform and apps:

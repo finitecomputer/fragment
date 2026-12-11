@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::live::{LiveIn, LiveOut};
 use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageCopied, StageDone, StageOpened, StagePart, StageParts};
 use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
-use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
+use crate::vault::{AnswerAsk, AskSecret, ConnectionLend, ConnectionLendList, ConnectionLendRemoved, LendConnection, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
     AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
     Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
@@ -165,7 +165,7 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 9] = [
+pub const TAGS: [(&str, &str); 10] = [
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
@@ -175,6 +175,7 @@ pub const TAGS: [(&str, &str); 9] = [
     ("live", "A fragment's live socket: records as they are appended, presence, drafts and queries."),
     ("migrations", "The move of finite.computer's agents (docs/migrations.md): the mover's roster, mailbox and reports, a person's answers to the offer to bring an old agent over, and a new agent's stage. Removable, with the move."),
     ("vault", "A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered."),
+    ("connections", "A person's connected external accounts and lends to their owned private apps."),
 ];
 
 // Each route's credentials are what its dispatch takes (cell/src/lib.rs):
@@ -198,6 +199,8 @@ const SECRET: Param = Param { name: "secret", at: ParamAt::Path, required: true,
 const ASK: Param = Param { name: "ask", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The ask's id: 32 lower-case hex." };
 const CHANNEL: Param = Param { name: "channel", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The channel's name." };
 const APP: Param = Param { name: "app", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The app's fragment name, in full." };
+const PROVIDER: Param = Param { name: "provider", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The connection provider's catalog name (for example `google`)." };
+const KEY: Param = Param { name: "key", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The placeholder name in the app's job code (`^[A-Z][A-Z0-9_]{0,63}$`)." };
 
 pub const ROUTES: &[Route] = &[
     Route {
@@ -761,6 +764,42 @@ pub const ROUTES: &[Route] = &[
         request: Some(Body::Json(ty::<LendSecret>())),
         answer: Answer::Json(ty::<Secret>()),
         errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict],
+    },
+    Route {
+        operation: "connections.lends",
+        method: Method::Get,
+        path: "/api/connections/lends",
+        summary: "Lists every connected-account lend granted by the signer to their own apps: never a token.",
+        auth: SIGNED,
+        params: &[
+            Param { name: "app", at: ParamAt::Query, required: false, schema: shape::<String>, doc: "Optional app fragment name filter." },
+            Param { name: "provider", at: ParamAt::Query, required: false, schema: shape::<String>, doc: "Optional connection provider filter." },
+        ],
+        request: None,
+        answer: Answer::Json(ty::<ConnectionLendList>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest],
+    },
+    Route {
+        operation: "connections.lend",
+        method: Method::Put,
+        path: "/api/connections/{provider}/apps/{app}",
+        summary: "Lends one of the signer's connected accounts at `provider` to their own private app `app` under `key` (scoped to the exact account and app life).",
+        auth: SIGNED,
+        params: &[PROVIDER, APP],
+        request: Some(Body::Json(ty::<LendConnection>())),
+        answer: Answer::Json(ty::<ConnectionLend>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict],
+    },
+    Route {
+        operation: "connections.unlend",
+        method: Method::Delete,
+        path: "/api/connections/{provider}/apps/{app}/{key}",
+        summary: "Revokes a connected-account lend for `app` under `key`; new job fetches through that grant are refused at once.",
+        auth: SIGNED,
+        params: &[PROVIDER, APP, KEY],
+        request: None,
+        answer: Answer::Json(ty::<ConnectionLendRemoved>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest],
     },
     Route {
         operation: "vault.remove",

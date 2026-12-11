@@ -316,11 +316,25 @@ impl RegistryCell {
         Ok(answer)
     }
 
-    /// Whether a person disconnected that account of theirs (`calls::Disconnected`).
+    /// Whether a person disconnected that account of theirs (`calls::Disconnected`),
+    /// plus `disconnected_at` (the account's latest disconnect timestamp, or the
+    /// oldest kept disconnect timestamp when `DISCONNECTS_MAX` rows are held so
+    /// an evicted disconnect still invalidates earlier lends; Council A33/S15).
     pub(super) fn disconnected(&self, b: Disconnected) -> CellResult<WasDisconnected> {
-        let Some(subject) = self.subject_of(SubjectOf { identity: b.identity, issuer: b.issuer.clone() })?.subject else { return Ok(WasDisconnected { disconnected: false }) };
-        let n = self.count(connection_signin::DISCONNECTED, vec![b.issuer.into(), subject.into(), b.provider.into(), b.account.into()])?;
-        Ok(WasDisconnected { disconnected: n > 0 })
+        let Some(subject) = self.subject_of(SubjectOf { identity: b.identity, issuer: b.issuer.clone() })?.subject else {
+            return Ok(WasDisconnected { disconnected: false, disconnected_at: None });
+        };
+        #[derive(Deserialize)]
+        struct Row {
+            account_at: Option<i64>,
+            trimmed_before: Option<i64>,
+        }
+        let row = self
+            .rows::<Row>(connection_signin::DISCONNECTED_AT, vec![b.issuer.into(), subject.into(), b.provider.into(), b.account.into()])?
+            .into_iter()
+            .next();
+        let (account_at, trimmed_before) = row.map_or((None, None), |r| (r.account_at, r.trimmed_before));
+        Ok(WasDisconnected { disconnected: account_at.is_some(), disconnected_at: account_at.or(trimmed_before) })
     }
 
     /// Sets or clears an owner's nickname and/or default account preference.

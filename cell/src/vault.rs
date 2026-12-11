@@ -54,10 +54,11 @@ use std::collections::BTreeMap;
 pub(crate) mod held;
 
 use fragment_core::catalog::Kind;
+use fragment_core::connection_lends::{self as conn_lends, StoredLend};
 use fragment_core::own_signin;
 use fragment_core::vault::{self as rules, LifeUse, Placing};
 use fragment_proto::computer::ProviderState;
-use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, AskState, LendSecret, Lives, Place, PutSecret, Secret, SecretAsk, SecretRemoved};
+use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, AskState, ConnectionLend, ConnectionLendList, ConnectionLendRemoved, LendSecret, Lives, Place, PutSecret, Secret, SecretAsk, SecretRemoved};
 use fragment_proto::{ErrorCode, IdentityKind};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -161,6 +162,18 @@ struct LendAsk(String, String, String, String);
 /// (its key). A tuple on the wire.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Ended(pub String, pub String);
+
+/// Connected-account lends stored in Vault KV under `conn-lend:<app>` (FIN-1101).
+const CONN_LEND_KEY: &str = "conn-lend:";
+
+#[derive(Serialize, Deserialize)]
+struct ConnLendDelete(String, String, String);
+
+#[derive(Serialize, Deserialize)]
+struct ConnLendRevoke(String, Option<String>);
+
+#[derive(Serialize, Deserialize)]
+struct ConnLendUse(String, String, String);
 
 /// `vault/lent`'s answer: the value, and the hosts its person set it
 /// toward (the app checks its fetch against them as against its own
@@ -308,6 +321,31 @@ pub(crate) async fn signed_in(env: &Env, signed: &SignedIn) -> CellResult<String
 /// `not_connected`).
 pub(crate) async fn lent(env: &Env, person: &str, app: &str, life: &str, key: &str, host: &str) -> CellResult<Lent> {
     crate::routed::ask_object(env, "VAULT", person, "vault/lent", &LendAsk(app.to_string(), life.to_string(), key.to_string(), host.to_string())).await
+}
+
+/// Lists every connected-account lend held by `person` (FIN-1101).
+pub(crate) async fn conn_lends_list(env: &Env, person: &str) -> CellResult<ConnectionLendList> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/conn-lends/list", &()).await
+}
+
+/// Records or updates a connected-account lend in `person`'s Vault (FIN-1101).
+pub(crate) async fn conn_lend_put(env: &Env, person: &str, lend: &StoredLend) -> CellResult<ConnectionLend> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/conn-lends/put", lend).await
+}
+
+/// Revokes a connected-account lend for `(provider, app, key)` (FIN-1101).
+pub(crate) async fn conn_lend_delete(env: &Env, person: &str, provider: &str, app: &str, key: &str) -> CellResult<ConnectionLendRemoved> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/conn-lends/delete", &ConnLendDelete(provider.to_string(), app.to_string(), key.to_string())).await
+}
+
+/// Revokes every connected-account lend matching `(provider, account)` on account disconnect (FIN-1101).
+pub(crate) async fn conn_lend_revoke(env: &Env, person: &str, provider: &str, account: Option<&str>) -> CellResult<u64> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/conn-lends/revoke", &ConnLendRevoke(provider.to_string(), account.map(str::to_string))).await
+}
+
+/// Looks up an active connected-account lend for `(app, life, key)` (FIN-1101).
+pub(crate) async fn conn_lend_use(env: &Env, person: &str, app: &str, life: &str, key: &str) -> CellResult<Option<StoredLend>> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/conn-lends/use", &ConnLendUse(app.to_string(), life.to_string(), key.to_string())).await
 }
 
 /// A life of `person`'s fragment `name` ended (`life`, its key): their
@@ -607,6 +645,7 @@ impl VaultCell {
         if self.wiped.get() {
             self.forget_asks()?;
             self.forget_held()?;
+            self.forget_conn_lends()?;
         }
         // a wipe ends a vault that refuses its schema too
         if let Some(route) = path.strip_prefix("/wipe/") {
@@ -645,6 +684,11 @@ impl VaultCell {
             ["vault", "fill"] => self.fill(&crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "lent"] => self.lent(crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "lend", name, app] => self.lend(name, app, crate::json_body(&req.bytes().await?)?).await?,
+            ["vault", "conn-lends", "list"] => self.conn_lends_list()?,
+            ["vault", "conn-lends", "put"] => self.conn_lend_put(crate::json_body(&req.bytes().await?)?)?,
+            ["vault", "conn-lends", "delete"] => self.conn_lend_delete(crate::json_body(&req.bytes().await?)?)?,
+            ["vault", "conn-lends", "revoke"] => self.conn_lend_revoke(crate::json_body(&req.bytes().await?)?)?,
+            ["vault", "conn-lends", "use"] => self.conn_lend_use(crate::json_body(&req.bytes().await?)?)?,
             ["vault", "ended"] => self.ended(crate::json_body(&req.bytes().await?)?)?,
             ["vault", "bind"] => self.bind_all().await?,
             ["vault", "own", provider] => self.own_put(provider, crate::json_body(&req.bytes().await?)?).await?,
@@ -857,10 +901,20 @@ impl VaultCell {
         }
         let rows = self.rows("SELECT name, secret FROM secrets", vec![])?;
         let held = rows.iter().map(|r| Ok((r["name"].as_str().unwrap_or_default(), stored::<Bound>(r)?.apps))).collect::<CellResult<Vec<_>>>()?;
-        match rules::binds_already(name, apps, held.iter().map(|(n, a)| (*n, a.as_slice()))) {
-            Some((other, a)) => Err(CellError::new(ErrorCode::Conflict, format!("{} fills {} with your secret {other} already: remove it there first", a.app, a.key))),
-            None => Ok(()),
+        if let Some((other, a)) = rules::binds_already(name, apps, held.iter().map(|(n, a)| (*n, a.as_slice()))) {
+            return Err(CellError::new(ErrorCode::Conflict, format!("{} fills {} with your secret {other} already: remove it there first", a.app, a.key)));
         }
+        // Also ensure no connected-account lend already binds (app, key) (FIN-1101).
+        for a in apps {
+            let existing = self.conn_lends_for(&a.app)?;
+            if let Some(cl) = existing.iter().find(|l| l.key == a.key) {
+                return Err(CellError::new(
+                    ErrorCode::Conflict,
+                    format!("{} already fills {} with your {} connection: revoke that lend first", a.app, a.key, cl.provider),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Every secret held, by name, as `SecretList`'s JSON: what each says
@@ -1219,7 +1273,117 @@ impl VaultCell {
                 marked += 1;
             }
         }
+        // Prune connected-account lends bound to the ended life (FIN-1101).
+        let mut lends = self.conn_lends_for(&name)?;
+        let pruned = conn_lends::prune_ended_life(&mut lends, &life);
+        if pruned > 0 {
+            self.save_conn_lends_for(&name, &lends)?;
+            marked += pruned as u64;
+        }
         Ok(marked.to_string())
+    }
+
+    // ---- Connected-account lends to owned apps (FIN-1101) ----
+
+    fn conn_lends_for(&self, app: &str) -> CellResult<Vec<StoredLend>> {
+        match js::kv_get(&self.raw, &format!("{CONN_LEND_KEY}{app}"))? {
+            Some(text) => crate::json_text(&text).map_err(|e| CellError::host(format!("stored connection lends for {app}: {e}"))),
+            None => Ok(vec![]),
+        }
+    }
+
+    fn save_conn_lends_for(&self, app: &str, lends: &[StoredLend]) -> CellResult<()> {
+        let key = format!("{CONN_LEND_KEY}{app}");
+        if lends.is_empty() {
+            js::kv_delete(&self.raw, &key)
+        } else {
+            let text = serde_json::to_string(lends).map_err(|e| CellError::host(format!("connection lends JSON: {e}")))?;
+            js::kv_put(&self.raw, &key, &text)
+        }
+    }
+
+    fn all_conn_lends(&self) -> CellResult<Vec<(String, Vec<StoredLend>)>> {
+        js::kv_list(&self.raw, CONN_LEND_KEY)?
+            .into_iter()
+            .map(|(k, text)| {
+                let app = k.strip_prefix(CONN_LEND_KEY).unwrap_or(&k).to_string();
+                let lends: Vec<StoredLend> = crate::json_text(&text).map_err(|e| CellError::host(format!("stored connection lends for {app}: {e}")))?;
+                Ok((app, lends))
+            })
+            .collect()
+    }
+
+    fn forget_conn_lends(&self) -> CellResult<()> {
+        for (key, _) in js::kv_list(&self.raw, CONN_LEND_KEY)? {
+            js::kv_delete(&self.raw, &key)?;
+        }
+        Ok(())
+    }
+
+    fn conn_lends_list(&self) -> CellResult<String> {
+        let mut lends = vec![];
+        for (_, items) in self.all_conn_lends()? {
+            for item in items {
+                lends.push(item.to_wire());
+            }
+        }
+        lends.sort_by(|a, b| a.app.cmp(&b.app).then_with(|| a.key.cmp(&b.key)));
+        serde_json::to_string(&ConnectionLendList { lends }).map_err(|e| CellError::host(e.to_string()))
+    }
+
+    fn conn_lend_put(&self, next: StoredLend) -> CellResult<String> {
+        if self.wiped.get() {
+            return Err(CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing"));
+        }
+        // Refuse if a Vault secret already binds (app, key).
+        let want = AppUse { app: next.app.clone(), key: next.key.clone() };
+        for row in self.rows("SELECT name, secret FROM secrets", vec![])? {
+            let s: Bound = stored(&row)?;
+            if s.apps.contains(&want) {
+                let name = row["name"].as_str().unwrap_or_default();
+                return Err(CellError::new(
+                    ErrorCode::Conflict,
+                    format!("{} already fills {} with your vault secret {name}: remove it there first", want.app, want.key),
+                ));
+            }
+        }
+        let all = self.all_conn_lends()?;
+        let other_total: usize = all.iter().filter(|(a, _)| a != &next.app).map(|(_, l)| l.len()).sum();
+        let mut existing = self.conn_lends_for(&next.app)?;
+        let wire = next.to_wire();
+        conn_lends::upsert_lend(&mut existing, other_total, next).map_err(CellError::invalid)?;
+        self.save_conn_lends_for(&wire.app, &existing)?;
+        serde_json::to_string(&wire).map_err(|e| CellError::host(e.to_string()))
+    }
+
+    fn conn_lend_delete(&self, ConnLendDelete(provider, app, key): ConnLendDelete) -> CellResult<String> {
+        let mut existing = self.conn_lends_for(&app)?;
+        let removed = conn_lends::remove_lend(&mut existing, &provider, &key);
+        if removed {
+            self.save_conn_lends_for(&app, &existing)?;
+        }
+        serde_json::to_string(&ConnectionLendRemoved { provider, app, key, removed }).map_err(|e| CellError::host(e.to_string()))
+    }
+
+    fn conn_lend_revoke(&self, ConnLendRevoke(provider, account): ConnLendRevoke) -> CellResult<String> {
+        let mut total = 0u64;
+        for (app, mut items) in self.all_conn_lends()? {
+            let n = conn_lends::revoke_account(&mut items, &provider, account.as_deref());
+            if n > 0 {
+                self.save_conn_lends_for(&app, &items)?;
+                total += n as u64;
+            }
+        }
+        Ok(total.to_string())
+    }
+
+    fn conn_lend_use(&self, ConnLendUse(app, life, key): ConnLendUse) -> CellResult<String> {
+        if self.wiped.get() {
+            return Ok("null".into());
+        }
+        let existing = self.conn_lends_for(&app)?;
+        let found = conn_lends::find_for_life(&existing, &life, &key).cloned();
+        serde_json::to_string(&found).map_err(|e| CellError::host(e.to_string()))
     }
 
     /// Every grant from before lives were kept (`rules::unbound`) bound once
@@ -1527,7 +1691,7 @@ impl VaultCell {
         // table (Codex, #1345)
         let held = || -> CellResult<bool> {
             let own = self.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
-            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty() || self.holds_held()?)
+            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty() || !js::kv_list(&self.raw, CONN_LEND_KEY)?.is_empty() || self.holds_held()?)
         };
         match route {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),
@@ -1542,6 +1706,7 @@ impl VaultCell {
                 self.set_aside()?;
                 self.wipe_tables()?;
                 self.forget_asks()?;
+                self.forget_conn_lends()?;
                 assert!(!held()?, "a wiped vault holds nothing");
                 Ok(format!("{{\"wiped\":true,\"held\":{had}}}"))
             }

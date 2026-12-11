@@ -496,6 +496,37 @@ A person's secrets, which their agents use without holding: set and listed by th
 - Answer: [`SecretRemoved`](#secretremoved)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
 
+### connections
+
+A person's connected external accounts and lends to their owned private apps.
+
+#### `connections.lend`
+
+`PUT /api/connections/{provider}/apps/{app}`: Lends one of the signer's connected accounts at `provider` to their own private app `app` under `key` (scoped to the exact account and app life).
+
+- Credentials: NIP-98, the shell's session
+- Body: [`LendConnection`](#lendconnection)
+- Answer: [`ConnectionLend`](#connectionlend)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
+
+#### `connections.lends`
+
+`GET /api/connections/lends`: Lists every connected-account lend granted by the signer to their own apps: never a token.
+
+- Credentials: NIP-98, the shell's session
+- Query `app` (`string`, optional): Optional app fragment name filter.
+- Query `provider` (`string`, optional): Optional connection provider filter.
+- Answer: [`ConnectionLendList`](#connectionlendlist)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
+#### `connections.unlend`
+
+`DELETE /api/connections/{provider}/apps/{app}/{key}`: Revokes a connected-account lend for `app` under `key`; new job fetches through that grant are refused at once.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`ConnectionLendRemoved`](#connectionlendremoved)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
 ## Shapes
 
 Each says who writes it: the cell (out: a client reads it), a client
@@ -664,6 +695,38 @@ out, open. What a command asks. Open (`x-fragment-open`, docs/wire): the mover l
 
 Values: `stop_and_stage`, `retire`, `restart`.
 
+### `ConnectionLend`
+
+out. One connected-account lend to an app owned by the signer: never a token.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `account` | `string` or `null` | optional |  |
+| `accountLabel` | `string` or `null` | optional |  |
+| `app` | `string` | required |  |
+| `grantedAt` | `integer` | required |  |
+| `key` | `string` | required |  |
+| `provider` | `string` | required |  |
+
+### `ConnectionLendList`
+
+out. `GET /api/connections/lends`: every connected-account lend held by the signer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `lends` | `array` of [`ConnectionLend`](#connectionlend) | required |  |
+
+### `ConnectionLendRemoved`
+
+out. `DELETE /api/connections/{provider}/apps/{app}/{key}`: whether a lend was removed.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `app` | `string` | required |  |
+| `key` | `string` | required |  |
+| `provider` | `string` | required |  |
+| `removed` | `boolean` | required |  |
+
 ### `Counts`
 
 out. 
@@ -825,6 +888,15 @@ both, closed. What an agent's owner lends it for someone else's ask in one place
 | --- | --- | --- | --- |
 | `accounts` | `boolean` | required | The owner's accounts and keys: their connections, their own keys, their Vault's secrets. |
 | `spend` | `boolean` | required | The owner's credit, for paid tools (an operator's keys). |
+
+### `LendConnection`
+
+in, closed. `PUT /api/connections/{provider}/apps/{app}` (FIN-1101): lends one of the signer's connected accounts at `provider` to their own app `app` under `key`, the placeholder name the app's job code fills (`{{KEY}}`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `account` | `string` or `null` | optional | The connected account id (`GET /api/connections`'s `accounts[].id`); required when the provider supports multiple accounts, omitted for single-account providers. |
+| `key` | `string` | required | The placeholder name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`). |
 
 ### `LendSecret`
 
@@ -1225,7 +1297,7 @@ out. An operation as `fragment.json` declares it.
 | field | type | | |
 | --- | --- | --- | --- |
 | `description` | `string` or `null` | optional | What it does, in plain text, for a person or an agent choosing it (1 to `limits::OP_DESCRIPTION_MAX_CHARS` characters). None when the manifest gives none, and then absent from the wire. |
-| `ephemeral` | `boolean` | optional | A mutation whose calls leave no ledger row (`"ephemeral": true`): no replay (the same id runs again) and no effects (docs/api.md, Apps). |
+| `ephemeral` | `boolean` | optional | Ephemeral operation (`"ephemeral": true`, docs/api.md, Apps): on a mutation, leaves no ledger row (no replay, no effects); on a job, restricts `runs.output` to the initiating caller for a short delivery window (60s) and scrubs `output` to NULL at rest on expiry. |
 | `input` | `any` | optional | Its input's JSON Schema (the supported subset); also its tool schema. |
 | `kind` | [`OpKind`](#opkind) | required |  |
 | `role` | [`Role`](#role) | required | The weakest role that may call it. |
