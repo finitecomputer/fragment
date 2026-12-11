@@ -246,7 +246,7 @@ function nextLinkToUrl(nextLink) {
   }
 }
 
-async function graphRequest(job, pathOrUrl, { method = "GET", body = null, isWrite = false } = {}) {
+async function graphRequest(job, pathOrUrl, { method = "GET", body = null, isWrite = false, onScopes } = {}) {
   const url = pathOrUrl.startsWith("https://") ? pathOrUrl : `${GRAPH_API}${pathOrUrl}`;
   const headers = {
     authorization: AUTH_HEADER,
@@ -259,6 +259,7 @@ async function graphRequest(job, pathOrUrl, { method = "GET", body = null, isWri
   }
   const resp = await job.fetch(url, init);
   if (resp.status >= 200 && resp.status < 300) {
+    onScopes?.(resp.connectionScopes);
     if (resp.status === 204) return null;
     const text = resp.text();
     return text ? JSON.parse(text) : null;
@@ -277,17 +278,24 @@ function eventPath(calendarId, eventId = null) {
 
 async function listAllCalendars(job) {
   const items = [];
+  // Calendar ownership alone cannot grant the connection write access.
+  let canWrite = true;
+  const onScopes = (scopes) => {
+    if (scopes && !scopes.includes("https://graph.microsoft.com/Calendars.ReadWrite")) canWrite = false;
+  };
   let url = "/me/calendars?$top=250&$select=id,name,hexColor,color,canEdit,isDefaultCalendar";
   let truncated = false;
   for (let page = 0; page < PAGES_MAX && url; page++) {
-    const data = await graphRequest(job, url);
+    const data = await graphRequest(job, url, { onScopes });
     if (Array.isArray(data?.value)) items.push(...data.value);
     const next = nextLinkToUrl(data?.["@odata.nextLink"]);
     if (!next) break;
     url = next;
     if (page === PAGES_MAX - 1) truncated = true;
   }
-  return { calendars: items.map(graphCalendarToSource).filter(Boolean), truncated };
+  const calendars = items.map(graphCalendarToSource).filter(Boolean);
+  if (!canWrite) for (const cal of calendars) cal.writable = false;
+  return { calendars, truncated };
 }
 
 export class App extends DurableObject {

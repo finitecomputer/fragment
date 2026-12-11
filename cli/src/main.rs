@@ -3910,7 +3910,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Connection { sub: ConnectionCmd::Lend { provider, app, key, account } } => {
-            let req = fragment_proto::vault::LendConnection { key, account };
+            let req = fragment_proto::vault::LendConnection { key, account, life: None, approval: None };
             let lend: fragment_proto::vault::ConnectionLend = c.call_as(c.put_json(&format!("/api/connections/{provider}/apps/{app}"), &req)?)?;
             json_exit(j, &lend);
             let acc = lend.account_label.as_deref().or(lend.account.as_deref()).unwrap_or("default");

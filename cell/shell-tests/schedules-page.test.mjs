@@ -818,7 +818,7 @@ test("an older read of the shown week answering after a deletion's read leaves t
   t.p.close();
 });
 
-test("+ Personal calendar waits until discovery has looked for calendars", async () => {
+test("+ Add calendar waits until discovery has looked for calendars", async () => {
   const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
   const t = richPage([{ name: "notes", kind: "app", role: "owner" }], fixedNow);
   t.p.open();
@@ -829,7 +829,7 @@ test("+ Personal calendar waits until discovery has looked for calendars", async
   assert.equal(add(), undefined, "not offered while calendars are still being looked for");
   t.settlePending((c) => c.path === "/api/f/notes/manifest", { operations: { list: { kind: "query" } } });
   await settle();
-  assert.equal(add()?.textContent, "+ Personal calendar", "offered once none is found");
+  assert.equal(add()?.textContent, "+ Add calendar", "offered once none is found");
   t.p.close();
 });
 

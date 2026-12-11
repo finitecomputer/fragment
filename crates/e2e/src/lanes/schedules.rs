@@ -113,14 +113,6 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // FIN-1103: a live `outlook-calendar` connector fragment lent the owner's Microsoft 365 account
     s.workos.connect(&email, crate::MICROSOFT_CONNECTION, true);
     s.workos.grant(&email, crate::MICROSOFT_CONNECTION, &["https://graph.microsoft.com/Calendars.ReadWrite", "openid"]);
-    let outlook = s.named(api, &keys, "outlookcal")?;
-    let outlook_res = api.create_with(&keys, json!({ "name": outlook, "template": "outlook-calendar", "visibility": "members", "title": "Outlook Calendar" }))?;
-    let outlook_lend = api.signed(&keys, "PUT", &format!("/api/connections/{}/apps/{outlook}", crate::MICROSOFT_CONNECTION), Some(&json!({ "key": "MICROSOFT_TOKEN" })))?;
-    s.ok(
-        "outlook-calendar connector creates private and accepts a lent Microsoft 365 connection",
-        outlook_res.status == 200 && outlook_lend.status == 200 && outlook_lend.body["key"] == "MICROSOFT_TOKEN",
-        format!("{outlook_res}; {outlook_lend}"),
-    );
     // FIN-1104: a live `caldav-calendar` connector fragment backed by a local fake CalDAV server and Vault-lent CALDAV_BASIC
     let caldav_srv = fragment_fakes::caldav::CalDav::start()?;
     let caldav = s.named(api, &keys, "caldavcal")?;
@@ -157,6 +149,36 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let order = b.eval(&page, "[...document.querySelectorAll('#history-link, #apps-link, #schedules-link, #settings')].map((e) => e.id)")?;
     s.ok("the sidebar's Schedules is below Apps and above Settings", order == json!(["history-link", "apps-link", "schedules-link", "settings"]), &order);
     b.click(&page, "#schedules-link")?;
+    // Start with the person's existing connection. Only the Allow press
+    // creates a private fragment and grants it use of that account.
+    anyhow::ensure!(b.until(&page, "!!document.querySelector('.schedules-rail-add')", wait), "missing Add calendar");
+    b.click(&page, ".schedules-rail-add")?;
+    anyhow::ensure!(b.until(&page, "!!document.querySelector('.calendar-setup [data-provider=microsoft]')", wait), "missing Outlook setup");
+    b.click(&page, ".calendar-setup [data-provider=microsoft]")?;
+    let grants = "/api/connections/lends?provider=microsoft";
+    let before = api.signed(&keys, "GET", grants, None)?;
+    s.ok("choosing a calendar provider alone never grants access", before.body["lends"] == json!([]), &before);
+    let setup_shots = std::env::var_os("FRAGMENT_FIN1103_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(|| s.dir("calendar-setup"));
+    std::fs::create_dir_all(&setup_shots)?;
+    for (width, height, mobile) in [(390, 844, true), (1280, 900, false)] {
+        b.viewport(&page, width, height, mobile)?;
+        for scheme in ["dark", "light"] {
+            b.color_scheme(&page, scheme)?;
+            b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")?;
+            let fits = b.eval(&page, "(() => { const d = document.querySelector('.calendar-setup'); return d.open && d.scrollWidth <= d.clientWidth && !!d.querySelector('button.primary') && !d.querySelector('input'); })()")?;
+            s.ok("calendar consent fits and needs no technical key", fits == json!(true), &fits);
+            b.screenshot(&page, &setup_shots.join(format!("microsoft-{width}-{scheme}.png")))?;
+        }
+    }
+    b.click(&page, ".calendar-setup button.primary")?;
+    let approved = b.until(&page, "!document.querySelector('.calendar-setup[open]') || !!document.querySelector('.calendar-setup .form-error')?.textContent", wait);
+    let lent = api.signed(&keys, "GET", grants, None)?;
+    s.ok(
+        "Outlook setup grants the private connector the selected account",
+        approved && lent.body["lends"].as_array().is_some_and(|l| l.len() == 1) && lent.body["lends"][0]["key"] == "MICROSOFT_TOKEN",
+        b.eval(&page, "document.querySelector('.calendar-setup .form-error')?.textContent || 'closed'")?,
+    );
+    let outlook = lent.body["lends"][0]["app"].as_str().context("Outlook calendar was not connected")?.to_string();
 
     // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds native, Outlook, & CalDAV live Calendar events
     let cal_ready = b.until(
@@ -389,6 +411,19 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && ms_ro_run["error"].as_str().is_some_and(|e| e.contains("Read and write") && e.contains("tenant")),
         &ms_ro_run,
     );
+
+    // The provider still reports owner/editor rights. A read-only OAuth
+    // grant overrides that ACL, even when the same person owns the calendar.
+    s.workos.grant(&email, crate::MICROSOFT_CONNECTION, &["https://graph.microsoft.com/Calendars.Read", "openid"]);
+    let relend = api.signed(&keys, "PUT", &format!("/api/connections/{}/apps/{outlook}", crate::MICROSOFT_CONNECTION), Some(&json!({ "key": "MICROSOFT_TOKEN" })))?;
+    let listing = api.op(&keys, &outlook, "calendars", "readonly-list", json!({}))?;
+    let readonly = settle(api, &keys, &outlook, started(&listing), &["succeeded", "held"], wait);
+    let output = &readonly["output"];
+    s.ok("a read-only connection offers no editing even on the owner's calendar",
+        relend.status == 200 && readonly["status"] == "succeeded"
+            && output["calendars"].as_array().is_some_and(|cs| !cs.is_empty() && cs.iter().all(|c| c["writable"] == false))
+            && ["create", "update", "delete"].iter().all(|op| output["capabilities"][*op] == false),
+        &readonly);
 
     let ms_unlend = api.signed(&keys, "DELETE", &format!("/api/connections/{}/apps/{outlook}/MICROSOFT_TOKEN", crate::MICROSOFT_CONNECTION), None)?;
     let ms_calls_before = s.microsoft_calendar.calls();
