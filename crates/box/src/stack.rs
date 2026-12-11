@@ -375,6 +375,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         // Slack only with the public inbox, its events' one way in
         connectors: Some(devstack::celld::connectors(config.public_inbox.is_some())),
         inbox_url: config.public_inbox.as_ref().map(|p| p.url.clone()),
+        embedded_by: None,
         // set once OpenBao runs (`run`)
         secrets: devstack::Secrets::Vars,
     };

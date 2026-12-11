@@ -605,6 +605,10 @@ pub struct Suite {
     /// The identity door a node shaped `Shape::Door` signs people in
     /// through (`start_through_door`).
     door_url: Option<String>,
+    /// The one other site's page that may frame the next node's platform
+    /// (`FRAGMENT_EMBEDDED_BY`: `start_embedded`), as a private home's is
+    /// framed by finite.chat.
+    embedder: Option<String>,
     /// The next node's shape (`start_as_browsers_see_it`).
     shape: Shape,
     /// Where the node's secrets are (`FRAGMENT_E2E_SECRETS`, `secrets_of`):
@@ -1020,6 +1024,16 @@ impl Suite {
         self.node.as_ref().map(|n| std::fs::read_to_string(&n.log).unwrap_or_default())
     }
 
+    /// Starts the node as `start_through_door` does, its platform's pages
+    /// framed by `embedder`'s page (`FRAGMENT_EMBEDDED_BY`), as a private
+    /// home's are by finite.chat's.
+    pub fn start_embedded(&mut self, door_url: &str, embedder: &str) -> Result<Api> {
+        self.embedder = Some(embedder.to_string());
+        let started = self.start_through_door(door_url);
+        self.embedder = None;
+        started
+    }
+
     /// Starts the node signing people in through the identity door at
     /// `door_url` (`Shape::Door`).
     pub fn start_through_door(&mut self, door_url: &str) -> Result<Api> {
@@ -1163,6 +1177,7 @@ impl Suite {
                 Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => format!("http://127.0.0.1:{}", self.port),
             },
             inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
+            embedded_by: self.embedder.clone(),
             // the cell's `dev`: the levers' stand-in releases are ordered
             // against it (fragment_core::release)
             deploy_id: None,
@@ -2066,6 +2081,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         ram,
         shape: Shape::Plain,
         door_url: None,
+        embedder: None,
         secrets,
         containers_removed: false,
         node_computers,

@@ -330,6 +330,9 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
           external = false;
         }
       }
+      // in another site's page, a Vault ask's own page opens in this home's
+      // own tab, where its grant is pressed (shell.js `NOTICES`)
+      if (n.kind === "vault_ask" && window.top !== window) external = true;
       if (external) {
         link.target = "_blank";
         link.rel = "noopener";

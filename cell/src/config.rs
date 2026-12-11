@@ -156,6 +156,13 @@ pub struct Config {
     /// it opens to the internet (crates/devstack/src/public_inbox.rs).
     /// Absent, senders use the platform's.
     pub inbox_url: Option<String>,
+    /// `FRAGMENT_EMBEDDED_BY` (optional): the one other site's origin whose
+    /// page may frame this platform's own (a private home's, framed by
+    /// finite.chat: docs/api.md, "Embedded"): the shell's page names it in
+    /// `frame-ancestors`, as do the frames inside it (`shown`), and a
+    /// sign-in in its frame keeps its cookies in its partition
+    /// (`auth::Jar`). Absent, no other site's page frames the platform's.
+    pub embedded_by: Option<String>,
     /// `FRAGMENT_DEFAULT_PLAN`: a new person's plan (docs/ledger.md):
     /// `guest`, the default and production's, or `seat` or
     /// `seat_always_on` (dev and the e2e: `seat`).
@@ -519,6 +526,17 @@ fn inbox_url(env: &Env) -> Option<String> {
     Some(url)
 }
 
+/// `FRAGMENT_EMBEDDED_BY`: an origin, as the platform's is, over https and
+/// another site than `platform`'s (`frames::embedder_refused`), or none.
+fn embedded_by(env: &Env, platform: &str) -> Option<String> {
+    let url = var(env, "FRAGMENT_EMBEDDED_BY")?.trim_end_matches('/').to_string();
+    assert!(fragment_core::frames::is_origin(&url), "FRAGMENT_EMBEDDED_BY is an origin (scheme://host[:port], lower case, no path)");
+    if let Some(why) = fragment_core::frames::embedder_refused(&url, platform) {
+        panic!("FRAGMENT_EMBEDDED_BY: {why}");
+    }
+    Some(url)
+}
+
 /// `FRAGMENT_CONNECTORS`: the connectors an owner may link; absent, the default.
 fn connectors(env: &Env) -> fragment_core::connectors::Policy {
     var(env, "FRAGMENT_CONNECTORS").map_or_else(fragment_core::connectors::Policy::default, |v| fragment_core::connectors::Policy::parse(&v).unwrap_or_else(|e| panic!("FRAGMENT_CONNECTORS: {e}")))
@@ -672,6 +690,7 @@ impl Config {
         let models = models(env, egress_local);
         let levers_fleet = levers_fleet(egress_local, host_label_suffix.is_some());
         let test_secret = test_secret(env, levers_fleet);
+        let embedded_by = embedded_by(env, &platform_url);
         Config {
             connectors: connectors(env),
             codestorage: codestorage(env),
@@ -714,6 +733,7 @@ impl Config {
             platform_url,
             changelog_fragment: changelog_fragment(env),
             inbox_url: inbox_url(env),
+            embedded_by,
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
                 assert!(id != "default", "AI_GATEWAY_ID names the deployment's own gateway: `default` makes one that logs (spike S4)");
@@ -787,6 +807,12 @@ impl Config {
     /// The platform's origin (`FRAGMENT_PLATFORM_URL`).
     pub fn platform(&self) -> String {
         self.platform_url.clone()
+    }
+
+    /// Where the platform's own pages show: its origin and its embedder's
+    /// page (`embedded_by`), the pages every framing policy names.
+    pub fn shown(&self) -> fragment_core::frames::Shown {
+        fragment_core::frames::Shown::new(&self.platform_url, self.embedded_by.as_deref())
     }
 
     /// Where outside senders reach apps' inboxes, when not the platform's

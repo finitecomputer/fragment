@@ -223,4 +223,14 @@ add?.addEventListener("submit", (ev) => {
 });
 
 // the page answers now (a test waits for this before it presses a button)
+// in an embedder's frame (PasskeysConfig::embedded_by) only the sign-in
+// shows: the door's other pages refuse every frame, so its links open them
+// in a tab of their own
+if (window.top !== window) {
+  for (const a of main.querySelectorAll("a[href]")) {
+    a.target = "_blank";
+    a.rel = "noopener";
+  }
+}
+
 main.dataset.ready = "1";

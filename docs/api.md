@@ -737,8 +737,9 @@ Every navigation's answer carries `Vary: Sec-Fetch-Dest`. A frame's
 navigation is answered `Cache-Control: private, no-cache` and
 `frame-ancestors`: signed in by a frame session, `'self' <platform>`;
 from the fragment's own page, `'self'`; any other frame (a stranger's
-answer), `'self' <platform>`. A signed request carries no cookies and is
-unchanged.
+answer), `'self' <platform>`. On an embedded platform (Embedded, below)
+`<platform>` is followed by its embedder's origin. A signed request
+carries no cookies and is unchanged.
 
 ### Frame sessions
 
@@ -774,6 +775,36 @@ partitioned cookie (`fragment_core::frames`):
   page; without it, a page that posts `{fragment: "signin-blocked", name,
   why: "cookies"}` to its parent. Nothing in a request's URL changes which.
 - `fragment_frame` counts only in frames and on the fragment's own page.
+
+### Embedded
+
+A platform may be shown in one other site's page: a private home's, in
+finite.chat's. `FRAGMENT_EMBEDDED_BY` names that page's origin
+(`cell/src/config.rs`); without it, nothing below changes.
+
+- The shell's page may be framed by the embedder alone
+  (`frame-ancestors <embedder>`, no `X-Frame-Options`), and every policy
+  that lets the platform's pages frame an answer names the embedder too,
+  since a browser checks each ancestor (`fragment_core::frames::Shown`).
+  The embedder can lay those pages under a click of its own, so it is
+  trusted as the platform's own pages are, short of a grant pressed in
+  one click: there the shell reads its notices without `field=1`, so a
+  Vault ask's card is Open (its page, in the home's own tab) and Decline.
+- A frame signs in as a page does: the same `/auth/login`, provider and
+  `/auth/callback`, in the frame. A sign-in begun in a frame's navigation
+  (`Sec-Fetch-Dest: iframe` or `frame`) keeps its round trip's state and
+  then its session in cookies partitioned under the embedder
+  (`SameSite=None; Partitioned`, `auth::Jar`); `/auth/logout` and
+  `/auth/switch` in a frame clear them there. The platform's own pages,
+  top-level, keep theirs apart.
+- Such a cookie rides on every request to the platform made under the
+  embedder's page, its own included, so no write counts it by SameSite:
+  the shell's API counts the session only with the shell's header,
+  `Sec-Fetch-Site: same-origin`, and a write's exact `Origin`, and every
+  sign-in form needs that `Origin`.
+- A passkey door (`crates/identity-door`, `passkeys.embedded_by`) shows
+  its sign-in in that page too, and its other pages in none. The
+  embedder's frame lets passkeys in (`allow="publickey-credentials-get"`).
 
 ### Asking first
 
