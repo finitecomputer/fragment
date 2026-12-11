@@ -584,6 +584,9 @@ pub struct Suite {
     /// OpenRouter: an own key's sign-in (the browser's and the cell's
     /// own calls), and its models (a guest's, through `upstream`).
     pub openrouter: Fake<fragment_fakes::openrouter::OpenRouter>,
+    /// Fake Google Calendar API v3 (`/calendar/v3/*` on `www.googleapis.com`,
+    /// through `upstream`) for the FIN-1102 Google Calendar connector lane.
+    pub google_calendar: Fake<fragment_fakes::google_calendar::GoogleCalendar>,
     /// The fleet's operator (`FRAGMENT_OPERATORS`): a key a person approves
     /// when a lane needs it.
     pub operator: Keys,
@@ -2011,6 +2014,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     let node_computers = computers || celld.is_some();
     let hidden = rehearse.is_some();
     let openrouter = fragment_fakes::openrouter::OpenRouter::start()?;
+    let google_calendar = fragment_fakes::google_calendar::GoogleCalendar::new();
     let listener = devstack::hold_port(0)?;
     let mut s = Suite {
         only,
@@ -2055,8 +2059,16 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         host_secret: devstack::random_hex(32),
         test_secret,
         workos: Fake::of(hidden, "WorkOS", fragment_fakes::workos::WorkOs::start(WORKOS_CLIENT, WORKOS_KEY)?),
-        upstream: Fake::of(hidden, "upstream", fragment_fakes::upstream::Upstream::start_with(vec![(SWAP_ROUTER_HOST.into(), openrouter.handler())])?),
+        upstream: Fake::of(
+            hidden,
+            "upstream",
+            fragment_fakes::upstream::Upstream::start_with_routes(vec![
+                (SWAP_ROUTER_HOST.into(), String::new(), openrouter.handler()),
+                (SWAP_CONNECTION_HOST.into(), "/calendar/v3/".into(), google_calendar.handler()),
+            ])?,
+        ),
         openrouter: Fake::of(hidden, "OpenRouter", openrouter),
+        google_calendar: Fake::of(hidden, "Google Calendar", google_calendar),
         operator: Keys::generate(),
         mover: Keys::generate(),
         wiper: Some(Keys::generate()),

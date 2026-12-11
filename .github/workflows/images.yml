@@ -167,6 +167,7 @@ jobs:
               - templates/calendar/**
               - templates/calories/**
               - templates/doc/**
+              - templates/google-calendar/**
               - templates/inbox/**
               - templates/notes/**
               - templates/slides/**
