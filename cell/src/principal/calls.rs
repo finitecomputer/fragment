@@ -8,7 +8,9 @@
 //! `principal::watch`.
 
 use fragment_proto::export::{ExportStatus, ExportView};
-use fragment_proto::{FragmentKind, FragmentList, ListedRecord, Role, SearchAnswer, Seen, Sharing};
+use fragment_proto::{
+    ConfirmedSessionPlacement, FragmentKind, FragmentList, ListedRecord, Role, SearchAnswer, Seen, SessionCreatePlacement, SessionExistingPlacement, SessionPlacementState, Sharing,
+};
 use serde::{Deserialize, Serialize};
 
 /// A call to a list (`routed::Call`): `PATH` names its route, the
@@ -175,6 +177,125 @@ pub(crate) struct Changed {}
 
 impl Call for Changed {
     const PATH: &'static str = "/changed";
+    type Answer = ();
+}
+
+/// Reads the owner's owned `kind = "sessions"` shards (with each shard's
+/// `active = !archived` eligibility), monotonic placement version, and any
+/// pending `(session_key -> shard)` roll-up placements. Never inspects or
+/// returns any other fragment kind.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct GetSessionPlacement {}
+
+impl Call for GetSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/get";
+    type Answer = SessionPlacementState;
+}
+
+/// Atomically validates `if_version`, shard ownership/active eligibility, and
+/// per-key placement consistency on the owner's `Principal` DO. When
+/// `create_items` is empty and no item has `replace_from`, commits `existing`
+/// and bumps the placement version immediately; otherwise atomically revokes
+/// the old lease on any `replace_from` keys in SQLite and holds a short-lived
+/// exclusive gate until `CommitSessionPlacement` or `AbortSessionPlacement`
+/// (giving the router a safe window to fence old shards in `CodeStorage` and
+/// create any new shards).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ClaimSessionPlacement {
+    pub if_version: i64,
+    pub existing: Vec<SessionExistingPlacement>,
+    pub create_items: Vec<SessionCreatePlacement>,
+    pub token: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum ClaimSessionPlacementAnswer {
+    Committed { version: i64, lease: String },
+    Reserved,
+}
+
+impl Call for ClaimSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/claim";
+    type Answer = ClaimSessionPlacementAnswer;
+}
+
+/// Finishes a `Reserved` placement claim after the router fences any
+/// `replace_from` source shards in `CodeStorage` and creates any new `sessions`
+/// shard(s), recording all existing and newly created `(key -> shard)`
+/// placements atomically and bumping the placement version.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CommitSessionPlacement {
+    pub token: String,
+    pub existing: Vec<SessionExistingPlacement>,
+    pub created: Vec<(String, Vec<SessionCreatePlacement>)>,
+}
+
+impl Call for CommitSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/commit";
+    type Answer = i64;
+}
+
+/// Releases a `Reserved` placement gate after a fence refusal or shard
+/// creation error, recording any partially created shards so retries discover
+/// them and clearing any `(key, shard)` pairs discovered already materialized
+/// on their source shard in `CodeStorage`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AbortSessionPlacement {
+    pub token: String,
+    pub created: Vec<String>,
+    #[serde(default)]
+    pub materialized: Vec<(String, String)>,
+}
+
+impl Call for AbortSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/abort";
+    type Answer = ();
+}
+
+/// Clears pending placement rows after their conversations have been durably
+/// committed to their destination shards' `CodeStorage`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ConfirmSessionPlacement {
+    pub confirmed: Vec<ConfirmedSessionPlacement>,
+}
+
+impl Call for ConfirmSessionPlacement {
+    const PATH: &'static str = "/sessions/placement/confirm";
+    type Answer = u64;
+}
+
+/// Validates and locks the caller's fenced placement `lease` for `keys` on
+/// `shard` before a `Fragment` DO commits those conversations to `CodeStorage`.
+/// Rejects stale/moved leases and overlapping in-flight commits with `409 Conflict`
+/// (`Reason::PlacementStale`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct BeginSessionCommit {
+    pub shard: String,
+    pub lease: String,
+    pub keys: Vec<String>,
+    pub commit_id: String,
+}
+
+impl Call for BeginSessionCommit {
+    const PATH: &'static str = "/sessions/placement/begin-commit";
+    type Answer = ();
+}
+
+/// Releases an in-flight conversation commit lock after `CodeStorage` returns.
+/// When `committed` is true, atomically removes the matching `(key, shard, lease)`
+/// pending rows and bumps the placement version so a concurrent `replaceFrom`
+/// can never move a conversation that already materialized.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct EndSessionCommit {
+    pub shard: String,
+    pub lease: String,
+    pub keys: Vec<String>,
+    pub commit_id: String,
+    pub committed: bool,
+}
+
+impl Call for EndSessionCommit {
+    const PATH: &'static str = "/sessions/placement/end-commit";
     type Answer = ();
 }
 

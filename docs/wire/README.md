@@ -106,6 +106,49 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - A WebSocket; receives: [`ListWatchFrame`](#listwatchframe)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
 
+### sessions
+
+Personal Session Archive roll-up placement: owned shard eligibility, atomic destination agreement, and write confirmation.
+
+#### `sessions.commit`
+
+`POST /api/f/{name}/sessions/commit`: Atomically commit private Session Archive files while enforcing only-you privacy and the caller's fenced placement lease.
+
+- Credentials: NIP-98, the shell's session
+- Query `for` (`string`, optional): An agent's: its own owner's identity. Agents must act for their owner at editor role or above.
+- Body: [`SessionCommitRequest`](#sessioncommitrequest)
+- Answer: [`SessionCommitAnswer`](#sessioncommitanswer)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 413 `too_large`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`
+
+#### `sessions.confirm`
+
+`POST /api/sessions/placement/confirm`: Confirm conversations durably written to their placed Session Archive shards.
+
+- Credentials: NIP-98, the shell's session
+- Query `for` (`string`, optional): An agent's: its own owner's identity. Agents must act for their owner at editor role or above.
+- Body: [`SessionPlacementConfirm`](#sessionplacementconfirm)
+- Answer: [`SessionPlacementConfirmed`](#sessionplacementconfirmed)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `sessions.place`
+
+`POST /api/sessions/placement`: Atomically agree on Session Archive destination shards and create any needed new shards.
+
+- Credentials: NIP-98, the shell's session
+- Query `for` (`string`, optional): An agent's: its own owner's identity. Agents must act for their owner at editor role or above.
+- Body: [`SessionPlacementRequest`](#sessionplacementrequest)
+- Answer: [`SessionPlacementApplied`](#sessionplacementapplied)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `sessions.placement`
+
+`GET /api/sessions/placement`: Owned Session Archive shard eligibility and pending roll-up placements.
+
+- Credentials: NIP-98, the shell's session
+- Query `for` (`string`, optional): An agent's: its own owner's identity. Agents must act for their owner; never exposes archived state for any other fragment kind.
+- Answer: [`SessionPlacementState`](#sessionplacementstate)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
 ### notices
 
 What the platform tells a person, each in its own words, with what they may do about it.
@@ -663,6 +706,16 @@ out, open. What a command asks. Open (`x-fragment-open`, docs/wire): the mover l
 
 Values: `stop_and_stage`, `retire`, `restart`.
 
+### `ConfirmedSessionPlacement`
+
+in, closed. One `(key, shard)` pair confirmed committed to `shard`'s `CodeStorage`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `key` | `string` | required |  |
+| `lease` | `string` or `null` | optional | Optional placement lease token; when present, only clears the pending row if its stored lease still matches so a stale writer cannot clear a newer reservation. |
+| `shard` | `string` | required |  |
+
 ### `Counts`
 
 out. 
@@ -672,6 +725,15 @@ out.
 | `events` | `integer` | required | Records of its `events` channel. |
 | `files` | `integer` | required | Files at main. |
 | `members` | `integer` | required | Its members. |
+
+### `CreatedSessionShard`
+
+out. One Session Archive shard created by `POST /api/sessions/placement`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `label` | `string` | required |  |
+| `name` | `string` | required |  |
 
 ### `DismissNotice`
 
@@ -1262,6 +1324,17 @@ out. The errors a page reported as the platform loaded it for its preview card, 
 | `errors` | `array` of [`PageError`](#pageerror) | required | The first it reported, in order (at most `fragment_core::card::ERRORS_MAX`). |
 | `live` | `string` | required | The live commit the shot loaded. |
 
+### `PendingSessionPlacement`
+
+out. One pending session archive placement reserved in the owner's `Principal` DO. Tracks both the agreed destination shard and the reserved capacity budget (`bytes`, `chunks`, `files`) so overlapping roll-up runs account for unmaterialized writes against `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`, `CHUNKS_SPLIT`, `CHUNKS_MAX`, and `FILES_MAX`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `bytes` | `integer` | required |  |
+| `chunks` | `integer` | required |  |
+| `files` | `integer` | required |  |
+| `shard` | `string` | required |  |
+
 ### `Phase`
 
 both. Which phase a stage is of: one the person asked for (`p1`), or one we made at the cutoff for someone who never answered (`p2`).
@@ -1378,7 +1451,7 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 
 out, open. A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.
 
-Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`.
+Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`, `not_private`, `placement_stale`, `head_moved`.
 
 ### `Report`
 
@@ -1611,6 +1684,127 @@ out. `PUT /api/fragments/{name}/seen`'s answer: the signer has seen the fragment
 | --- | --- | --- | --- |
 | `name` | `string` | required |  |
 | `unread` | `integer` | required | Always 0: none of its messages is unread now. |
+
+### `SessionArchiveShard`
+
+out. One owned Session Archive (`kind = "sessions"`) shard, whether the owner considers it active (`!archived`) for receiving brand-new rolled-up chats, and whether it is currently strictly private (`Sharing::only_you()`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `active` | `boolean` | required |  |
+| `name` | `string` | required |  |
+| `private` | `boolean` | required | Whether this shard is strictly private (`Sharing::only_you()`: `members` visibility, no non-owner members, and no unexpired pending invites), verified live on the shard's `Fragment` DO without exposing invite or member details. |
+
+### `SessionCommitAnswer`
+
+out. Answer to `POST /api/f/{name}/sessions/commit`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `commit` | `string` | required | New `main` commit SHA (or existing `main` head when `unchanged` is true). |
+| `unchanged` | `boolean` | required | True when `CodeStorage` reported 412 (all file bytes were already at `main`). |
+
+### `SessionCommitFile`
+
+in, closed. One file upserted in `POST /api/f/{name}/sessions/commit`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `base64` | `string` | required | Base64-encoded file bytes (standard alphabet). |
+| `path` | `string` | required |  |
+
+### `SessionCommitRequest`
+
+in, closed. `POST /api/f/{name}/sessions/commit`: atomically commits a batch of private Session Archive files (`sessions/<key>.json`, `files/...`, and/or `index/<kind>.json`) to `main` while enforcing strict `only_you` privacy on the `Fragment` DO and verifying the caller's fenced placement `lease` on the owner's `Principal` DO across the `CodeStorage` commit.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `expectedHead` | `string` or `null` | optional | Expected `main` commit SHA for compare-and-swap (`None` only before `main` exists). |
+| `files` | `array` of [`SessionCommitFile`](#sessioncommitfile) | required | Upserted archive files in this batch. |
+| `lease` | `string` or `null` | optional | Fenced placement lease returned by `POST /api/sessions/placement`. Required whenever `files` contains any `sessions/<key>.json` file. |
+| `message` | `string` | required | Commit message recorded on `main`. |
+
+### `SessionCreatePlacement`
+
+in, closed. One conversation routed to a newly created Session Archive shard.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `bytes` | `integer` | optional | Reserved serialized + media byte budget for this conversation. |
+| `chunks` | `integer` | optional | Reserved estimated search chunk count for this conversation. |
+| `files` | `integer` | optional | Reserved total file count for this conversation (1 session file + media files). |
+| `key` | `string` | required |  |
+| `replaceFrom` | `string` or `null` | optional | When safely moving an unmaterialized pending reservation whose previous shard can no longer accept it, names the expected currently-placed shard. |
+
+### `SessionCreateShard`
+
+in, closed. One new owned Session Archive shard to create atomically with its placed conversations.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `keys` | `array` of [`SessionCreatePlacement`](#sessioncreateplacement) | required |  |
+| `label` | `string` | required |  |
+| `title` | `string` | required |  |
+
+### `SessionExistingPlacement`
+
+in, closed. One conversation routed to an existing owned Session Archive shard.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `bytes` | `integer` | optional | Reserved serialized + media byte budget for this conversation. |
+| `chunks` | `integer` | optional | Reserved estimated search chunk count for this conversation. |
+| `files` | `integer` | optional | Reserved total file count for this conversation (1 session file + media files). |
+| `isNew` | `boolean` | required | `true` when placing a new conversation not already stored on `shard` (requires `shard` to be active / unarchived); `false` for in-place updates or already-placed conversations. |
+| `key` | `string` | required |  |
+| `replaceFrom` | `string` or `null` | optional | When safely moving an unmaterialized pending reservation whose previous shard can no longer accept it (capacity exceeded or shard shared), names the expected currently-placed shard so the move is compare-and-swapped. |
+| `shard` | `string` | required |  |
+
+### `SessionPlacementApplied`
+
+out. Answer to `POST /api/sessions/placement`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `created` | `array` of [`CreatedSessionShard`](#createdsessionshard) | required |  |
+| `lease` | `string` | required | Fenced placement lease token authorizing commits for this wave's keys. Moving any key with `replaceFrom` or placing a newer wave immediately supersedes earlier leases for that key at commit time. |
+| `version` | `integer` | required |  |
+
+### `SessionPlacementConfirm`
+
+in, closed. `POST /api/sessions/placement/confirm`: clears pending placement rows whose conversations have been durably committed to their destination shard.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `confirmed` | `array` of [`ConfirmedSessionPlacement`](#confirmedsessionplacement) | required |  |
+
+### `SessionPlacementConfirmed`
+
+out. Answer to `POST /api/sessions/placement/confirm`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `cleared` | `integer` | required |  |
+
+### `SessionPlacementRequest`
+
+in, closed. `POST /api/sessions/placement`: atomically validates `ifVersion`, creates any requested new `sessions` shards, and records agreed `(key -> shard)` destinations through the owner's `Principal` Durable Object.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `create` | `array` of [`SessionCreateShard`](#sessioncreateshard) | required |  |
+| `existing` | `array` of [`SessionExistingPlacement`](#sessionexistingplacement) | required |  |
+| `ifVersion` | `integer` | required |  |
+
+### `SessionPlacementState`
+
+out. `GET /api/sessions/placement`: authoritative placement state for the owner's personal Session Archive (`kind = "sessions"`) shards alone. Never includes or exposes archived state for any chat, brain, app, or non-owned fragment.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `placements` | `map` of [`PendingSessionPlacement`](#pendingsessionplacement) | required | Agreed pending `(session_key -> pending reservation)` destinations for in-flight roll-ups. |
+| `shards` | `array` of [`SessionArchiveShard`](#sessionarchiveshard) | required | Owned `kind = "sessions"` shards with their active (`!archived`) and live `private` (`Sharing::only_you()`) eligibility flags. |
+| `version` | `integer` | required | Monotonic placement version for optimistic concurrency on `POST /api/sessions/placement`. |
 
 ### `SetArchived`
 

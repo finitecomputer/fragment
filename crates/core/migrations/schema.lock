@@ -54,6 +54,7 @@ step Principal 3 memberships_dock 607987fd7686be8b
 step Principal 4 memberships_pinned e55965f09c24b2e1
 step Principal 5 microphone ba1fffd2665f9d35
 step Principal 6 notice_acks caa27a17b029ca39
+step Principal 7 session_placements bf3ec010669eef1e
 step Ledger 1 baseline 6d5c6ebad64a53b2
 step Ledger 2 uses b9ed112a7c91d546
 step Ledger 3 spend_slots 50a6b5e96c1ded82
@@ -264,6 +265,8 @@ Principal trigger search_entries_added: CREATE TRIGGER search_entries_added AFTE
 Principal trigger search_entries_dropped: CREATE TRIGGER search_entries_dropped AFTER DELETE ON search_entries BEGIN INSERT INTO search_text (search_text, rowid, text) VALUES ('delete', old.id, old.text); END
 Principal table search_text: CREATE VIRTUAL TABLE search_text USING fts5( text, content = 'search_entries', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2')
 Principal table seen: CREATE TABLE seen (fragment TEXT PRIMARY KEY, n INTEGER NOT NULL)
+Principal table session_placements: CREATE TABLE session_placements ( key TEXT PRIMARY KEY, shard TEXT NOT NULL, lease TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0, chunks INTEGER NOT NULL DEFAULT 0, files INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL )
+Principal index session_placements_shard: CREATE INDEX session_placements_shard ON session_placements (shard)
 Principal table wiped: CREATE TABLE wiped (at INTEGER NOT NULL)
 
 Ledger table batches: CREATE TABLE batches (id TEXT PRIMARY KEY, digest TEXT NOT NULL, answer TEXT NOT NULL, at_ms INTEGER NOT NULL)

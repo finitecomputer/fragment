@@ -104,6 +104,11 @@ pub struct FragmentCell {
     /// Serializes an agent's renames: each reads its job, commits it and
     /// sets its face (members.rs `face_put`).
     pub(crate) renaming: futures_util::lock::Mutex<()>,
+    /// Serializes sharing changes (members, invites, visibility) against
+    /// private Session Archive writes (`files.rs::session_commit`,
+    /// `blobs.rs::store_blob`, `searchable.rs::search_write`) so a shard
+    /// cannot become shared mid-commit. Lock order: `sharing` -> `plane`.
+    pub(crate) sharing: futures_util::lock::Mutex<()>,
     pub(crate) rate: RefCell<fragment_core::ratelimit::Rate>,
     /// Whether this activation has swept its pending mutations.
     pub(crate) swept: Cell<bool>,
@@ -152,6 +157,14 @@ pub struct FragmentCell {
     /// waits where it chooses its card's shot (`on_alarm`), and whether one
     /// is waiting now. In memory, as `test_hold_install`.
     pub(crate) test_hold_card: Cell<(bool, bool)>,
+    /// A test fleet's `hold-session-commit` lever (ops.rs): whether
+    /// `files.rs::session_commit` pauses AFTER `BeginSessionCommit` and
+    /// BEFORE `CodeStorage::commit`, and whether one is waiting now.
+    pub(crate) test_hold_session_commit: Cell<(bool, bool)>,
+    /// A test fleet's `drop-session-end` lever (ops.rs): when true, the next
+    /// `files.rs::session_commit` skips `EndSessionCommit` after `CodeStorage`
+    /// succeeds, simulating a crash or lost response.
+    pub(crate) test_drop_session_end: Cell<bool>,
     /// A launch is under way (`launch_queued`): one at a time, without an
     /// await before its `createBatch`; another finding one leaves its runs
     /// queued for the alarm's next pass.
@@ -180,6 +193,7 @@ impl DurableObject for FragmentCell {
             plane: futures_util::lock::Mutex::new(()),
             seeding: futures_util::lock::Mutex::new(()),
             renaming: futures_util::lock::Mutex::new(()),
+            sharing: futures_util::lock::Mutex::new(()),
             rate: RefCell::new(rate),
             swept: Cell::new(false),
             woke: Cell::new(false),
@@ -196,6 +210,8 @@ impl DurableObject for FragmentCell {
             test_hold_install: Cell::new((false, false)),
             test_hold_launch: Cell::new((false, false)),
             test_hold_card: Cell::new((false, false)),
+            test_hold_session_commit: Cell::new((false, false)),
+            test_drop_session_end: Cell::new(false),
             launching: Cell::new(false),
             dw_noted: RefCell::new(None),
             schema,
@@ -741,6 +757,12 @@ pub(crate) fn as_themselves(standing: Standing) -> bool {
     standing.member.is_some() || standing.owns_member_agent
 }
 
+/// Whether a request explicitly asks the fragment to enforce strict `only_you`
+/// privacy (`?onlyYou=1` or `?onlyYou=true`).
+pub(crate) fn only_you_requested(url: &Url) -> bool {
+    url.query_pairs().any(|(k, v)| k == "onlyYou" && (v == "1" || v.eq_ignore_ascii_case("true")))
+}
+
 /// The caller's role for `action`, or the refusal and why
 /// (`permit::decide`), over the visibility and standing a request read once.
 pub(crate) fn decide(visibility: Visibility, standing: Standing, action: Action) -> CellResult<Role> {
@@ -896,6 +918,20 @@ impl FragmentCell {
     pub(crate) fn visibility(&self) -> CellResult<Visibility> {
         let v = self.must(MetaKey::Visibility)?;
         Visibility::parse(&v).ok_or_else(|| CellError::host(format!("stored visibility {v:?}")))
+    }
+
+    /// Fails with `403 Forbidden` (`Reason::NotPrivate`) unless this fragment
+    /// is strictly private (`Sharing::only_you()`: `members` visibility, no
+    /// non-owner members, and no unexpired pending invites).
+    pub(crate) fn require_only_you(&self) -> CellResult<()> {
+        if !self.sharing_counts()?.only_you() {
+            return Err(CellError::new(
+                ErrorCode::Forbidden,
+                "session archive shard is no longer private (only you); refusing private archive write",
+            )
+            .because(fragment_proto::Reason::NotPrivate));
+        }
+        Ok(())
     }
 
     pub(crate) fn member_role(&self, principal: &str) -> CellResult<Option<Role>> {
@@ -1198,6 +1234,8 @@ impl FragmentCell {
             search::Upsert::PATH => self.app_upsert(decode(body)?).await,
             search::Delete::PATH => self.search_remove(decode(body)?).await,
             search::Query::PATH => self.app_query(decode(body)?).await,
+            calls::SessionArchivePrivacy::PATH => reply::<calls::SessionArchivePrivacy>(self.session_archive_privacy(decode(body)?)),
+            calls::FenceSessionMove::PATH => reply::<calls::FenceSessionMove>(self.fence_session_move(decode(body)?).await),
             SearchStatus::PATH => self.search_state().await,
             _ => Err(CellError::new(ErrorCode::NotFound, format!("no call {path}"))),
         }
@@ -1358,6 +1396,10 @@ impl FragmentCell {
             (Method::Post, ["api", "files"]) => {
                 let body = body_json(&mut req).await?;
                 self.write_files_api(&caller, body).await
+            }
+            (Method::Post, ["api", "sessions", "commit"]) => {
+                let body = body_json(&mut req).await?;
+                self.session_commit(&caller, body).await
             }
             (Method::Post, ["api", "deploy"]) => {
                 let bytes = req.bytes().await?;

@@ -213,7 +213,16 @@ struct Pass<'a> {
 /// `todo` written over what search was read holding (`held`), by
 /// `WRITERS` at once, each read at `head` (`write_one`).
 #[allow(clippy::too_many_arguments)]
-fn write_pass<'a>(c: &Client, name: &str, spool: &Spool, storage: &CodeStorage, head: &str, held: &BTreeMap<String, String>, todo: &[(&'a String, &'a Entry)]) -> Pass<'a> {
+fn write_pass<'a>(
+    c: &Client,
+    name: &str,
+    spool: &Spool,
+    storage: &CodeStorage,
+    head: &str,
+    held: &BTreeMap<String, String>,
+    todo: &[(&'a String, &'a Entry)],
+    only_you: bool,
+) -> Pass<'a> {
     // a refusal that would be every one's (not allowed, no route): stop
     let stop = AtomicBool::new(false);
     // search full (507): each write not yet sent would be refused too
@@ -231,7 +240,7 @@ fn write_pass<'a>(c: &Client, name: &str, spool: &Spool, storage: &CodeStorage, 
                 if stop.load(Ordering::Relaxed) || full.load(Ordering::Relaxed) {
                     break 'each;
                 }
-                match write_one(c, name, spool, storage, &blobs, head, key, e, replaces) {
+                match write_one_with(c, name, spool, storage, &blobs, head, key, e, replaces, only_you) {
                     Err(Refusal { wait_ms: Some(ms), .. }) if waits < RATE_WAITS_MAX => {
                         waits += 1;
                         hold.until(ms);
@@ -272,11 +281,22 @@ fn write_pass<'a>(c: &Client, name: &str, spool: &Spool, storage: &CodeStorage, 
 /// one read search) are reconciled again by the next pass, read anew, at
 /// most `PASSES_MAX` passes, after which they are counted `unresolved`.
 pub fn sync(c: &Client, name: &str, spool: &Spool) -> Searched {
+    sync_with(c, name, spool, false)
+}
+
+/// Like [`sync`], but asks the server to enforce strict `only_you` privacy
+/// (`?onlyYou=1`) on every search upsert and connects read-only to storage.
+pub fn sync_private(c: &Client, name: &str, spool: &Spool) -> Searched {
+    sync_with(c, name, spool, true)
+}
+
+fn sync_with(c: &Client, name: &str, spool: &Spool, only_you: bool) -> Searched {
     let mut held = match listed(c, name) {
         Ok(held) => held,
         Err(why) => return Searched::Skipped { why },
     };
-    let storage = match CodeStorage::connect(c, name, Wants::Write) {
+    let wants = if only_you { Wants::Read } else { Wants::Write };
+    let storage = match CodeStorage::connect(c, name, wants) {
         Ok(s) => s,
         Err(e) => return Searched::Skipped { why: format!("{e:#}") },
     };
@@ -307,7 +327,7 @@ pub fn sync(c: &Client, name: &str, spool: &Spool) -> Searched {
         let todo: Vec<(&String, &Entry)> =
             entries.iter().filter(|(k, _)| pass == 0 || unresolved.contains(*k)).filter(|(k, e)| held.get(&session::session_path(k)) != Some(&e.sha256)).collect();
         unchanged += asked - todo.len();
-        let done = write_pass(c, name, spool, &storage, &head, &held, &todo);
+        let done = write_pass(c, name, spool, &storage, &head, &held, &todo, only_you);
         unresolved.clear();
         // those not sent once search was full
         if done.full {
@@ -346,8 +366,25 @@ pub fn sync(c: &Client, name: &str, spool: &Spool) -> Searched {
 /// own sha256, written only over `replaces` (the revision search was read
 /// holding, `""` for none). A refusal says its status (when search
 /// answered), why, and how long search asked to be left.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_one(c: &Client, name: &str, spool: &Spool, storage: &CodeStorage, blobs: &Blobs, head: &str, key: &str, e: &Entry, replaces: &str) -> std::result::Result<Wrote, Refusal> {
+    write_one_with(c, name, spool, storage, blobs, head, key, e, replaces, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_one_with(
+    c: &Client,
+    name: &str,
+    spool: &Spool,
+    storage: &CodeStorage,
+    blobs: &Blobs,
+    head: &str,
+    key: &str,
+    e: &Entry,
+    replaces: &str,
+    only_you: bool,
+) -> std::result::Result<Wrote, Refusal> {
     let path = session::session_path(key);
     let bytes = if spool.entries.get(key).is_some_and(|s| s.sha256 == e.sha256) {
         std::fs::read(spool.path(key)).map_err(|err| Refusal::unsent(format!("reading it back: {err}")))?
@@ -359,7 +396,12 @@ pub(super) fn write_one(c: &Client, name: &str, spool: &Spool, storage: &CodeSto
     indexed.upsert.replaces = Some(replaces.to_string());
     // what the platform would refuse is refused here, unsent
     searchable::check(&indexed.upsert).map_err(Refusal::unsent)?;
-    match c.post_json_by_id(&format!("/api/f/{name}/search/upsert"), &indexed.upsert) {
+    let url = if only_you {
+        format!("/api/f/{name}/search/upsert?onlyYou=1")
+    } else {
+        format!("/api/f/{name}/search/upsert")
+    };
+    match c.post_json_by_id(&url, &indexed.upsert) {
         Ok(r) if r.ok() => Ok(Wrote::Written(indexed.left)),
         // another import's write since this one read search: theirs stands
         Ok(r) if r.status == 409 => Ok(Wrote::Overtaken),

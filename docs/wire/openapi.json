@@ -517,6 +517,32 @@
         "x-fragment-direction": "out",
         "x-fragment-open": true
       },
+      "ConfirmedSessionPlacement": {
+        "additionalProperties": false,
+        "description": "One `(key, shard)` pair confirmed committed to `shard`'s `CodeStorage`.",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "lease": {
+            "default": null,
+            "description": "Optional placement lease token; when present, only clears the pending\nrow if its stored lease still matches so a stale writer cannot clear\na newer reservation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shard": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "shard"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "Counts": {
         "properties": {
           "events": {
@@ -542,6 +568,23 @@
           "files",
           "events",
           "members"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "CreatedSessionShard": {
+        "description": "One Session Archive shard created by `POST /api/sessions/placement`.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "name"
         ],
         "type": "object",
         "x-fragment-direction": "out"
@@ -2813,6 +2856,40 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "PendingSessionPlacement": {
+        "description": "One pending session archive placement reserved in the owner's `Principal` DO.\nTracks both the agreed destination shard and the reserved capacity budget\n(`bytes`, `chunks`, `files`) so overlapping roll-up runs account for\nunmaterialized writes against `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`,\n`CHUNKS_SPLIT`, `CHUNKS_MAX`, and `FILES_MAX`.",
+        "properties": {
+          "bytes": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "chunks": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shard": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "shard",
+          "bytes",
+          "chunks",
+          "files"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "Phase": {
         "description": "Which phase a stage is of: one the person asked for (`p1`), or one we\nmade at the cutoff for someone who never answered (`p2`).",
         "enum": [
@@ -3130,7 +3207,10 @@
           "private_while_reaching",
           "unshare_first",
           "trial_seat_of_one",
-          "prepaid_seats_taken"
+          "prepaid_seats_taken",
+          "not_private",
+          "placement_stale",
+          "head_moved"
         ],
         "type": "string",
         "x-fragment-direction": "out",
@@ -3818,6 +3898,345 @@
         "required": [
           "name",
           "unread"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SessionArchiveShard": {
+        "description": "One owned Session Archive (`kind = \"sessions\"`) shard, whether the owner\nconsiders it active (`!archived`) for receiving brand-new rolled-up chats,\nand whether it is currently strictly private (`Sharing::only_you()`).",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "private": {
+            "default": false,
+            "description": "Whether this shard is strictly private (`Sharing::only_you()`: `members`\nvisibility, no non-owner members, and no unexpired pending invites),\nverified live on the shard's `Fragment` DO without exposing invite or\nmember details.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "active",
+          "private"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SessionCommitAnswer": {
+        "description": "Answer to `POST /api/f/{name}/sessions/commit`.",
+        "properties": {
+          "commit": {
+            "description": "New `main` commit SHA (or existing `main` head when `unchanged` is true).",
+            "type": "string"
+          },
+          "unchanged": {
+            "default": false,
+            "description": "True when `CodeStorage` reported 412 (all file bytes were already at `main`).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "commit",
+          "unchanged"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SessionCommitFile": {
+        "additionalProperties": false,
+        "description": "One file upserted in `POST /api/f/{name}/sessions/commit`.",
+        "properties": {
+          "base64": {
+            "description": "Base64-encoded file bytes (standard alphabet).",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "base64"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SessionCommitRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/f/{name}/sessions/commit`: atomically commits a batch of\nprivate Session Archive files (`sessions/<key>.json`, `files/...`, and/or\n`index/<kind>.json`) to `main` while enforcing strict `only_you` privacy\non the `Fragment` DO and verifying the caller's fenced placement `lease`\non the owner's `Principal` DO across the `CodeStorage` commit.",
+        "properties": {
+          "expectedHead": {
+            "default": null,
+            "description": "Expected `main` commit SHA for compare-and-swap (`None` only before `main` exists).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "description": "Upserted archive files in this batch.",
+            "items": {
+              "$ref": "#/components/schemas/SessionCommitFile"
+            },
+            "type": "array"
+          },
+          "lease": {
+            "default": null,
+            "description": "Fenced placement lease returned by `POST /api/sessions/placement`.\nRequired whenever `files` contains any `sessions/<key>.json` file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "Commit message recorded on `main`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "files"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SessionCreatePlacement": {
+        "additionalProperties": false,
+        "description": "One conversation routed to a newly created Session Archive shard.",
+        "properties": {
+          "bytes": {
+            "default": 0,
+            "description": "Reserved serialized + media byte budget for this conversation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "chunks": {
+            "default": 0,
+            "description": "Reserved estimated search chunk count for this conversation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "default": 0,
+            "description": "Reserved total file count for this conversation (1 session file + media files).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "replaceFrom": {
+            "default": null,
+            "description": "When safely moving an unmaterialized pending reservation whose previous\nshard can no longer accept it, names the expected currently-placed shard.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SessionCreateShard": {
+        "additionalProperties": false,
+        "description": "One new owned Session Archive shard to create atomically with its placed conversations.",
+        "properties": {
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/SessionCreatePlacement"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "title",
+          "keys"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SessionExistingPlacement": {
+        "additionalProperties": false,
+        "description": "One conversation routed to an existing owned Session Archive shard.",
+        "properties": {
+          "bytes": {
+            "default": 0,
+            "description": "Reserved serialized + media byte budget for this conversation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "chunks": {
+            "default": 0,
+            "description": "Reserved estimated search chunk count for this conversation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files": {
+            "default": 0,
+            "description": "Reserved total file count for this conversation (1 session file + media files).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "isNew": {
+            "description": "`true` when placing a new conversation not already stored on `shard`\n(requires `shard` to be active / unarchived); `false` for in-place\nupdates or already-placed conversations.",
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "replaceFrom": {
+            "default": null,
+            "description": "When safely moving an unmaterialized pending reservation whose previous\nshard can no longer accept it (capacity exceeded or shard shared), names\nthe expected currently-placed shard so the move is compare-and-swapped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shard": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "shard",
+          "isNew"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SessionPlacementApplied": {
+        "description": "Answer to `POST /api/sessions/placement`.",
+        "properties": {
+          "created": {
+            "items": {
+              "$ref": "#/components/schemas/CreatedSessionShard"
+            },
+            "type": "array"
+          },
+          "lease": {
+            "description": "Fenced placement lease token authorizing commits for this wave's keys.\nMoving any key with `replaceFrom` or placing a newer wave immediately\nsupersedes earlier leases for that key at commit time.",
+            "type": "string"
+          },
+          "version": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "lease",
+          "created"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SessionPlacementConfirm": {
+        "additionalProperties": false,
+        "description": "`POST /api/sessions/placement/confirm`: clears pending placement rows whose\nconversations have been durably committed to their destination shard.",
+        "properties": {
+          "confirmed": {
+            "items": {
+              "$ref": "#/components/schemas/ConfirmedSessionPlacement"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "confirmed"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SessionPlacementConfirmed": {
+        "description": "Answer to `POST /api/sessions/placement/confirm`.",
+        "properties": {
+          "cleared": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cleared"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SessionPlacementRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/sessions/placement`: atomically validates `ifVersion`, creates\nany requested new `sessions` shards, and records agreed `(key -> shard)`\ndestinations through the owner's `Principal` Durable Object.",
+        "properties": {
+          "create": {
+            "items": {
+              "$ref": "#/components/schemas/SessionCreateShard"
+            },
+            "type": "array"
+          },
+          "existing": {
+            "items": {
+              "$ref": "#/components/schemas/SessionExistingPlacement"
+            },
+            "type": "array"
+          },
+          "ifVersion": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ifVersion",
+          "existing",
+          "create"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SessionPlacementState": {
+        "description": "`GET /api/sessions/placement`: authoritative placement state for the owner's\npersonal Session Archive (`kind = \"sessions\"`) shards alone. Never includes\nor exposes archived state for any chat, brain, app, or non-owned fragment.",
+        "properties": {
+          "placements": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PendingSessionPlacement"
+            },
+            "description": "Agreed pending `(session_key -> pending reservation)` destinations for in-flight roll-ups.",
+            "type": "object"
+          },
+          "shards": {
+            "description": "Owned `kind = \"sessions\"` shards with their active (`!archived`) and\nlive `private` (`Sharing::only_you()`) eligibility flags.",
+            "items": {
+              "$ref": "#/components/schemas/SessionArchiveShard"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "Monotonic placement version for optimistic concurrency on `POST /api/sessions/placement`.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "shards",
+          "placements"
         ],
         "type": "object",
         "x-fragment-direction": "out"
@@ -6161,6 +6580,195 @@
         "summary": "Trigger a scheduled record immediately, evaluating any `when` guard (or bypassing its field check when `force` is true while still enforcing target access).",
         "tags": [
           "schedules"
+        ]
+      }
+    },
+    "/api/f/{name}/sessions/commit": {
+      "post": {
+        "operationId": "sessions.commit",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+            "in": "query",
+            "name": "for",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionCommitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionCommitAnswer"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Atomically commit private Session Archive files while enforcing only-you privacy and the caller's fenced placement lease.",
+        "tags": [
+          "sessions"
         ]
       }
     },
@@ -9555,6 +10163,355 @@
         ]
       }
     },
+    "/api/sessions/placement": {
+      "get": {
+        "operationId": "sessions.placement",
+        "parameters": [
+          {
+            "description": "An agent's: its own owner's identity. Agents must act for their owner; never exposes archived state for any other fragment kind.",
+            "in": "query",
+            "name": "for",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPlacementState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Owned Session Archive shard eligibility and pending roll-up placements.",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "post": {
+        "operationId": "sessions.place",
+        "parameters": [
+          {
+            "description": "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+            "in": "query",
+            "name": "for",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionPlacementRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPlacementApplied"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Atomically agree on Session Archive destination shards and create any needed new shards.",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/sessions/placement/confirm": {
+      "post": {
+        "operationId": "sessions.confirm",
+        "parameters": [
+          {
+            "description": "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+            "in": "query",
+            "name": "for",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionPlacementConfirm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPlacementConfirmed"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Confirm conversations durably written to their placed Session Archive shards.",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/api/vault": {
       "get": {
         "operationId": "vault.list",
@@ -10623,6 +11580,10 @@
     {
       "description": "A signer's list of the fragments they hold a role on, and their own view of each.",
       "name": "fragments"
+    },
+    {
+      "description": "Personal Session Archive roll-up placement: owned shard eligibility, atomic destination agreement, and write confirmation.",
+      "name": "sessions"
     },
     {
       "description": "What the platform tells a person, each in its own words, with what they may do about it.",

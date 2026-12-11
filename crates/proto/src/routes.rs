@@ -21,10 +21,11 @@ use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
     AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
-    Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
-    SetDock, SetMicrophone, SetPinned,
+    Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SessionCommitAnswer,
+    SessionCommitRequest, SessionPlacementApplied, SessionPlacementConfirm, SessionPlacementConfirmed, SessionPlacementRequest, SessionPlacementState, SetArchived, SetDock, SetMicrophone,
+    SetPinned,
 };
-use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
+use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated, UpstreamFailed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -165,8 +166,9 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 9] = [
+pub const TAGS: [(&str, &str); 10] = [
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
+    ("sessions", "Personal Session Archive roll-up placement: owned shard eligibility, atomic destination agreement, and write confirmation."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
     ("members", "Who is in a fragment."),
@@ -216,6 +218,57 @@ pub const ROUTES: &[Route] = &[
         request: None,
         answer: Answer::Json(ty::<FragmentList>()),
         errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
+    },
+    Route {
+        operation: "sessions.placement",
+        method: Method::Get,
+        path: "/api/sessions/placement",
+        summary: "Owned Session Archive shard eligibility and pending roll-up placements.",
+        auth: SIGNED,
+        params: &[Param {
+            name: "for",
+            at: ParamAt::Query,
+            required: false,
+            schema: shape::<String>,
+            doc: "An agent's: its own owner's identity. Agents must act for their owner; never exposes archived state for any other fragment kind.",
+        }],
+        request: None,
+        answer: Answer::Json(ty::<SessionPlacementState>()),
+        errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
+    },
+    Route {
+        operation: "sessions.place",
+        method: Method::Post,
+        path: "/api/sessions/placement",
+        summary: "Atomically agree on Session Archive destination shards and create any needed new shards.",
+        auth: SIGNED,
+        params: &[Param {
+            name: "for",
+            at: ParamAt::Query,
+            required: false,
+            schema: shape::<String>,
+            doc: "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+        }],
+        request: Some(Body::Json(ty::<SessionPlacementRequest>())),
+        answer: Answer::Json(ty::<SessionPlacementApplied>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, Conflict, RateLimited, RegistryUnavailable],
+    },
+    Route {
+        operation: "sessions.confirm",
+        method: Method::Post,
+        path: "/api/sessions/placement/confirm",
+        summary: "Confirm conversations durably written to their placed Session Archive shards.",
+        auth: SIGNED,
+        params: &[Param {
+            name: "for",
+            at: ParamAt::Query,
+            required: false,
+            schema: shape::<String>,
+            doc: "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+        }],
+        request: Some(Body::Json(ty::<SessionPlacementConfirm>())),
+        answer: Answer::Json(ty::<SessionPlacementConfirmed>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, RegistryUnavailable],
     },
     Route {
         operation: "fragments.watch",
@@ -460,6 +513,26 @@ pub const ROUTES: &[Route] = &[
         request: Some(Body::Json(ty::<Lend>())),
         answer: Answer::Json(ty::<Lend>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "sessions.commit",
+        method: Method::Post,
+        path: "/api/f/{name}/sessions/commit",
+        summary: "Atomically commit private Session Archive files while enforcing only-you privacy and the caller's fenced placement lease.",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param {
+                name: "for",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "An agent's: its own owner's identity. Agents must act for their owner at editor role or above.",
+            },
+        ],
+        request: Some(Body::Json(ty::<SessionCommitRequest>())),
+        answer: Answer::Json(ty::<SessionCommitAnswer>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, Conflict, TooLarge, BudgetUsedUp, UpstreamFailed],
     },
     Route {
         operation: "channels.read",

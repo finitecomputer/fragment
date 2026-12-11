@@ -1359,6 +1359,7 @@ fragment ledger [grant <who> <usd> --why W [--id ID]]
 fragment quote [<name> <amount>…]        # what a job would cost, and what is left
 fragment export [--out FILE]             fragment channel <name> [<channel>] [--after N] [--follow]
 fragment session import <path> [--kind K] [--layout L]   # an agent's past conversations, into your Session Archive
+fragment session rollup [--idle-days N] [--chat NAME]... [--split-at N] [--dry-run]   # roll quiet chats into sharded Session Archive boxes
 fragment home survey <source> [--layout L]   # what an import of an agent's home would bring
 fragment home extract <source> <path>... --to <dir> [--layout L]
 fragment home files <source> --into <name> [--plan] [--layout L] [--store <name> --notes <dir>]   # its files, into a fragment of files (and the rest, in storage)

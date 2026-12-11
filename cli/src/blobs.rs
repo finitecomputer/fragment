@@ -8,13 +8,27 @@ use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Result};
 use fragment_core::blob::{self, sha256_hex};
-use fragment_proto::FragmentStatus;
+use fragment_proto::{ErrorBody, FragmentStatus, Reason};
 
 use crate::api::Client;
+
+/// Returned by [`Blobs::store`] when a private (`only_you`) blob upload is
+/// refused because the destination shard is no longer strictly private.
+#[derive(Debug)]
+pub struct BlobNotPrivate(pub String);
+
+impl std::fmt::Display for BlobNotPrivate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlobNotPrivate {}
 
 pub struct Blobs<'a> {
     client: &'a Client,
     name: &'a str,
+    only_you: bool,
     /// the host's threshold once asked: a pass's transfers at once
     /// (`sync::BLOB_TRANSFERS_AT_ONCE`) share it, and ask it once
     min: Mutex<Option<Option<u64>>>,
@@ -22,7 +36,13 @@ pub struct Blobs<'a> {
 
 impl<'a> Blobs<'a> {
     pub fn new(client: &'a Client, name: &'a str) -> Blobs<'a> {
-        Blobs { client, name, min: Mutex::new(None) }
+        Blobs { client, name, only_you: false, min: Mutex::new(None) }
+    }
+
+    /// Like [`Blobs::new`], but asks the server to enforce strict `only_you`
+    /// privacy (`?onlyYou=1`) on every blob upload.
+    pub fn new_private(client: &'a Client, name: &'a str) -> Blobs<'a> {
+        Blobs { client, name, only_you: true, min: Mutex::new(None) }
     }
 
     /// The host's blob threshold, asked once per pass (`None`: it keeps
@@ -59,9 +79,18 @@ impl<'a> Blobs<'a> {
         }
         let sha = sha256_hex(&bytes);
         let size = bytes.len() as u64;
+        let put_path = if self.only_you { format!("{}?onlyYou=1", self.path(&sha)) } else { self.path(&sha) };
         let head = self.client.head(&self.path(&sha))?;
-        if head.status == 404 {
-            self.client.call(self.client.put_blob(&self.path(&sha), bytes, None)?)?;
+        if head.status == 404 || self.only_you {
+            let resp = self.client.put_blob(&put_path, bytes, None)?;
+            if resp.status == 403 {
+                if let Ok(err) = serde_json::from_slice::<ErrorBody>(&resp.body) {
+                    if err.reason == Some(Reason::NotPrivate) {
+                        return Err(anyhow::Error::new(BlobNotPrivate(err.message)));
+                    }
+                }
+            }
+            self.client.call(resp)?;
         } else if !head.ok() {
             bail!("checking blob {sha}: http {}", head.status);
         }

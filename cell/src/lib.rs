@@ -761,6 +761,252 @@ fn proven_key(proof: &str, req: &Request, url: &Url, signer_key: &str) -> CellRe
 
 pub(crate) use json_response::{json_answer, json_passed};
 
+/// Resolves the owner whose Session Archive placement is addressed by
+/// `/api/sessions/placement*`. Only the owner themselves or their own agent
+/// acting explicitly `for=<owner>` (and at editor role or above for mutations)
+/// may access it.
+fn session_placement_owner(principal: &Signed, mutating: bool) -> CellResult<String> {
+    if principal.other_asker().is_some() {
+        return Err(CellError::new(
+            ErrorCode::Forbidden,
+            "an agent manages session archive placement only for its owner, never for someone else who asked it",
+        ));
+    }
+    match principal.kind {
+        IdentityKind::Person => Ok(principal.id.clone()),
+        IdentityKind::Agent => {
+            let owner = principal.owner.clone().ok_or_else(|| CellError::host(format!("agent {} has no owner", principal.id)))?;
+            if principal.acting_for.as_deref() != Some(owner.as_str()) {
+                return Err(CellError::new(
+                    ErrorCode::Forbidden,
+                    "an agent must act for its owner (?for=<owner>) to manage session archive placement",
+                ));
+            }
+            if mutating && principal.held.is_some_and(|r| r < Role::Editor) {
+                return Err(CellError::new(
+                    ErrorCode::Forbidden,
+                    "an agent held below editor cannot change session archive placement",
+                ));
+            }
+            Ok(owner)
+        }
+    }
+}
+
+async fn sessions_placement_get(env: &Env, owner: &str) -> CellResult<fragment_proto::SessionPlacementState> {
+    let mut state = principal::ask(env, owner, &principal::calls::GetSessionPlacement {}).await?;
+    let checks = futures_util::future::join_all(state.shards.iter().map(|sh| {
+        let req = fragment::calls::SessionArchivePrivacy { owner: owner.to_string() };
+        async move { fragment::call(env, &sh.name, &req).await }
+    }))
+    .await;
+    for (sh, result) in state.shards.iter_mut().zip(checks) {
+        match result {
+            Ok(is_private) => sh.private = is_private,
+            Err(e) if e.code == ErrorCode::NotFound => sh.private = false,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(state)
+}
+
+async fn sessions_placement_commit(
+    env: &Env,
+    cfg: &Config,
+    url: &Url,
+    principal: Signed,
+    ask: fragment_proto::SessionPlacementRequest,
+) -> CellResult<Response> {
+    let owner = session_placement_owner(&principal, true)?;
+    if ask.existing.is_empty() && ask.create.is_empty() {
+        return Err(CellError::invalid("placement request must include at least one existing or created shard placement"));
+    }
+    if ask.create.len() > limits::SESSION_PLACEMENT_CREATE_MAX {
+        return Err(CellError::invalid(format!("placement request may create at most {} archive shards at once", limits::SESSION_PLACEMENT_CREATE_MAX)));
+    }
+    let total_keys = ask.existing.len() + ask.create.iter().map(|c| c.keys.len()).sum::<usize>();
+    if total_keys == 0 || total_keys > limits::SESSION_PLACEMENT_BATCH_MAX {
+        return Err(CellError::invalid(format!("placement request must name between 1 and {} conversation keys", limits::SESSION_PLACEMENT_BATCH_MAX)));
+    }
+    let mut seen_keys = std::collections::HashSet::with_capacity(total_keys);
+    for e in &ask.existing {
+        if !fragment_core::session::valid_key(&e.key) {
+            return Err(CellError::invalid(format!("{:?} is not a valid session archive key", e.key)));
+        }
+        if !valid_fragment_name(&e.shard) {
+            return Err(CellError::invalid(format!("{:?} is not a fragment's name (<label>--<suffix>)", e.shard)));
+        }
+        if let Some(from) = &e.replace_from {
+            if !valid_fragment_name(from) {
+                return Err(CellError::invalid(format!("{from:?} is not a fragment's name (<label>--<suffix>)")));
+            }
+        }
+        if i64::try_from(e.bytes).is_err() || i64::try_from(e.chunks).is_err() || i64::try_from(e.files).is_err() {
+            return Err(CellError::invalid(format!("placement budget for {:?} exceeds supported integer range", e.key)));
+        }
+        if !seen_keys.insert(e.key.as_str()) {
+            return Err(CellError::invalid(format!("duplicate session key {:?} in placement request", e.key)));
+        }
+    }
+    let mut create_items = Vec::new();
+    for c in &ask.create {
+        if c.keys.is_empty() {
+            return Err(CellError::invalid("each new archive shard in a placement request must name at least one conversation key"));
+        }
+        if !fragment_proto::valid_label(&c.label) {
+            let room = fragment_proto::label_room(cfg.host_label_suffix());
+            return Err(CellError::invalid(format!("a label is lowercase letters, digits, and single dashes, not starting or ending with one, at most {room} bytes here (docs/api.md, Names)")));
+        }
+        let probe = fragment_proto::fragment_name(&c.label, [0u8; 3]);
+        fragment_core::names::host_fits(&probe, cfg.host_label_suffix()).map_err(CellError::invalid)?;
+        if c.title.trim().is_empty() || c.title.chars().count() > limits::TITLE_MAX_CHARS {
+            return Err(CellError::invalid(format!("a title is 1 to {} characters", limits::TITLE_MAX_CHARS)));
+        }
+        for item in &c.keys {
+            if !fragment_core::session::valid_key(&item.key) {
+                return Err(CellError::invalid(format!("{:?} is not a valid session archive key", item.key)));
+            }
+            if let Some(from) = &item.replace_from {
+                if !valid_fragment_name(from) {
+                    return Err(CellError::invalid(format!("{from:?} is not a fragment's name (<label>--<suffix>)")));
+                }
+            }
+            if i64::try_from(item.bytes).is_err() || i64::try_from(item.chunks).is_err() || i64::try_from(item.files).is_err() {
+                return Err(CellError::invalid(format!("placement budget for {:?} exceeds supported integer range", item.key)));
+            }
+            if !seen_keys.insert(item.key.as_str()) {
+                return Err(CellError::invalid(format!("duplicate session key {:?} in placement request", item.key)));
+            }
+            create_items.push(item.clone());
+        }
+    }
+    if !ask.create.is_empty() {
+        may_create(env, &owner).await?;
+    }
+    let token = js::random_hex::<16>();
+    match principal::ask(
+        env,
+        &owner,
+        &principal::calls::ClaimSessionPlacement {
+            if_version: ask.if_version,
+            existing: ask.existing.clone(),
+            create_items,
+            token: token.clone(),
+        },
+    )
+    .await?
+    {
+        principal::calls::ClaimSessionPlacementAnswer::Committed { version, lease } => {
+            json_answer(&fragment_proto::SessionPlacementApplied { version, lease, created: vec![] })
+        }
+        principal::calls::ClaimSessionPlacementAnswer::Reserved => {
+            // Phase 2a (BEFORE creating any new shards or issuing the new lease):
+            // fence every `replace_from` source shard directly in `CodeStorage`
+            // so any already-admitted writer paused past expiry or across a
+            // `Principal` DO restart is atomically rejected by Git-ref CAS, and
+            // any conversation that ALREADY landed on the source shard (e.g.
+            // lost `EndSessionCommit` response) refuses the move instead of
+            // duplicating onto a second shard.
+            let mut moves_by_shard: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+            for e in &ask.existing {
+                if let Some(from) = &e.replace_from {
+                    moves_by_shard.entry(from.clone()).or_default().push(e.key.clone());
+                }
+            }
+            for c in &ask.create {
+                for item in &c.keys {
+                    if let Some(from) = &item.replace_from {
+                        moves_by_shard.entry(from.clone()).or_default().push(item.key.clone());
+                    }
+                }
+            }
+            for (from_shard, keys) in moves_by_shard {
+                let fenced = fragment::call(
+                    env,
+                    &from_shard,
+                    &fragment::calls::FenceSessionMove { owner: owner.clone(), keys },
+                )
+                .await;
+                match fenced {
+                    Ok(fragment::calls::FenceSessionMoveAnswer::Fenced) => {}
+                    Ok(fragment::calls::FenceSessionMoveAnswer::AlreadyPresent { keys: present }) => {
+                        let materialized = present.into_iter().map(|k| (k, from_shard.clone())).collect();
+                        let _ = principal::ask(
+                            env,
+                            &owner,
+                            &principal::calls::AbortSessionPlacement { token, created: vec![], materialized },
+                        )
+                        .await;
+                        return Err(CellError::new(
+                            ErrorCode::Conflict,
+                            "conversation already committed on source archive shard; reload and retry",
+                        )
+                        .because(fragment_proto::Reason::PlacementStale));
+                    }
+                    Err(err) => {
+                        let _ = principal::ask(
+                            env,
+                            &owner,
+                            &principal::calls::AbortSessionPlacement { token, created: vec![], materialized: vec![] },
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                }
+            }
+
+            // Phase 2b: create any requested new shards.
+            let mut created_pairs: Vec<(String, Vec<fragment_proto::SessionCreatePlacement>)> = Vec::with_capacity(ask.create.len());
+            let mut created_summary: Vec<fragment_proto::CreatedSessionShard> = Vec::with_capacity(ask.create.len());
+            let made: CellResult<()> = async {
+                for spec in ask.create {
+                    let cf = CreateFragment {
+                        name: String::new(),
+                        label: Some(spec.label.clone()),
+                        visibility: Some(fragment_proto::Visibility::Members),
+                        template: Some("sessions".to_string()),
+                        title: Some(spec.title),
+                        agent: None,
+                    };
+                    let mut resp = create_fragment(env, cfg, url, cf, principal.clone()).await?;
+                    let status = resp.status_code();
+                    let bytes = resp.bytes().await?;
+                    if status != 200 {
+                        return Err(crate::routed::refusal(&bytes, || format!("creating session archive shard answered {status}")));
+                    }
+                    let done: fragment_proto::Created = serde_json::from_slice(&bytes)
+                        .map_err(|e| CellError::host(format!("session shard create answer: {e}")))?;
+                    created_summary.push(fragment_proto::CreatedSessionShard { label: spec.label, name: done.name.clone() });
+                    created_pairs.push((done.name, spec.keys));
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(err) = made {
+                let created_names: Vec<String> = created_pairs.into_iter().map(|(n, _)| n).collect();
+                let _ = principal::ask(
+                    env,
+                    &owner,
+                    &principal::calls::AbortSessionPlacement { token, created: created_names, materialized: vec![] },
+                )
+                .await;
+                return Err(err);
+            }
+            let version = principal::ask(
+                env,
+                &owner,
+                &principal::calls::CommitSessionPlacement {
+                    token: token.clone(),
+                    existing: ask.existing,
+                    created: created_pairs,
+                },
+            )
+            .await?;
+            json_answer(&fragment_proto::SessionPlacementApplied { version, lease: token, created: created_summary })
+        }
+    }
+}
+
 /// `GET /api/fragments?for=<asker>`, signed by an agent: the fragments it
 /// reaches for whom it names (docs/cloudflare-v1.md, R17; today only its
 /// owner, see `acting_for`): the asker's, where the
@@ -771,13 +1017,14 @@ async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<Fragmen
     let list = principal::calls::List::default();
     let lists = futures_util::future::join3(principal::ask(env, asker, &list), principal::ask(env, &agent.id, &list), principal::ask(env, owner, &list));
     let (askers, own, owners) = lists.await;
-    let roles = |l: FragmentList| -> HashMap<String, Role> { l.fragments.into_iter().map(|f| (f.name, f.role)).collect() };
-    let (own, owners) = (roles(own?), roles(owners?));
-    let fragments = askers?
+    let (askers, own_list, owners_list) = (askers?, own?, owners?);
+    let own: HashMap<&str, Role> = own_list.fragments.iter().map(|f| (f.name.as_str(), f.role)).collect();
+    let owners: HashMap<&str, Role> = owners_list.fragments.iter().map(|f| (f.name.as_str(), f.role)).collect();
+    let fragments = askers
         .fragments
         .into_iter()
         .filter_map(|f| {
-            let cap = permit::Cap { agent: own.get(&f.name).copied(), owner: owners.get(&f.name).copied() };
+            let cap = permit::Cap { agent: own.get(f.name.as_str()).copied(), owner: owners.get(f.name.as_str()).copied() };
             // the asker's own view (their search's preview and unread, their
             // archiving and their dock) stays theirs, as do the listed
             // records their role reads: the agent's capped role may read less
@@ -1572,6 +1819,36 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             let list = crate::principal::calls::List { agent: principal.identity.kind == IdentityKind::Agent };
             crate::principal::pass(env, &principal.id, &list).await
         }
+        (Method::Get, ["api", "sessions", "placement"]) => {
+            let principal = signer_for(env, &req, &url, &[]).await?;
+            let owner = session_placement_owner(&principal, false)?;
+            json_answer(&sessions_placement_get(env, &owner).await?)
+        }
+        (Method::Post, ["api", "sessions", "placement"]) => {
+            let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
+            let ask: fragment_proto::SessionPlacementRequest = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            let principal = signer_for(env, &req, &url, &body).await?;
+            sessions_placement_commit(env, cfg, &url, principal, ask).await
+        }
+        (Method::Post, ["api", "sessions", "placement", "confirm"]) => {
+            let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
+            let ask: fragment_proto::SessionPlacementConfirm = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            let principal = signer_for(env, &req, &url, &body).await?;
+            let owner = session_placement_owner(&principal, true)?;
+            if ask.confirmed.len() > limits::SESSION_PLACEMENT_BATCH_MAX {
+                return Err(CellError::invalid(format!("confirmation request may name at most {} conversations", limits::SESSION_PLACEMENT_BATCH_MAX)));
+            }
+            for item in &ask.confirmed {
+                if !fragment_core::session::valid_key(&item.key) {
+                    return Err(CellError::invalid(format!("{:?} is not a valid session archive key", item.key)));
+                }
+                if !valid_fragment_name(&item.shard) {
+                    return Err(CellError::invalid(format!("{:?} is not a fragment's name (<label>--<suffix>)", item.shard)));
+                }
+            }
+            let cleared = principal::ask(env, &owner, &principal::calls::ConfirmSessionPlacement { confirmed: ask.confirmed }).await?;
+            json_answer(&fragment_proto::SessionPlacementConfirmed { cleared })
+        }
         // the signer's own view of a fragment of theirs (principal.rs): it
         // changes nothing of the fragment's, nor anyone else's list
         (Method::Put, ["api", "fragments", name, "archived"]) => {
@@ -1729,8 +2006,14 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
                 (_, [] | [""]) => return Err(CellError::new(ErrorCode::NotFound, format!("no route {path}"))),
                 _ => format!("/api/{}", rest.join("/")),
             };
-            // a search source is written whole, so its upsert's body is larger
-            let max = if rest == ["search", "upsert"] { fragment_proto::search::UPSERT_MAX_BYTES } else { limits::BODY_MAX_BYTES };
+            // a search source or private session archive batch carries larger payloads
+            let max = if rest == ["search", "upsert"] {
+                fragment_proto::search::UPSERT_MAX_BYTES
+            } else if rest == ["sessions", "commit"] {
+                limits::SESSION_COMMIT_MAX_BYTES
+            } else {
+                limits::BODY_MAX_BYTES
+            };
             let body = read_body(&mut req, max).await?;
             // the inbox takes its token instead of a signature
             let mut extra = vec![];

@@ -98,7 +98,12 @@ export function historyRows({ chats, entries, filter = "all", q = "", found = ne
     }
   }
   if (filter !== "archived") {
+    // Deduplicate rolled-up Fragment snapshots (`fragment-<chat>`) ONLY against
+    // live chat rows that are actually visible in `rows`, so archive-only search
+    // hits (e.g. history pruned from live channel) and the Imported filter stay visible.
+    const shownLiveKeys = new Set(rows.map((r) => `fragment-${r.name}`));
     for (const e of entries) {
+      if (shownLiveKeys.has(e.key)) continue;
       const snippet = foundImported.get(e.key);
       if (words.length && !holds(`${e.title ?? ""}\n${e.preview ?? ""}`, words) && snippet === undefined) continue;
       rows.push({ kind: "imported", key: `imported:${e.key}`, at: importedAt(e), entry: e, title: e.title || "Untitled", snippet });
@@ -117,14 +122,23 @@ export function answersOf(chats, imported) {
   const found = new Map();
   if (chats.status === "fulfilled") for (const m of chats.value?.messages ?? []) if (!found.has(m.fragment)) found.set(m.fragment, m.snippet);
   const foundImported = new Map();
-  if (imported.status === "fulfilled") for (const m of imported.value ?? []) if (!foundImported.has(m.key)) foundImported.set(m.key, m.snippet);
+  const importedHits = imported.status === "fulfilled"
+    ? (Array.isArray(imported.value) ? imported.value : imported.value?.hits ?? [])
+    : [];
+  for (const m of importedHits) if (!foundImported.has(m.key)) foundImported.set(m.key, m.snippet);
   const why = (r) => r.reason?.message ?? String(r.reason);
-  const [lost, failure] =
-    chats.status === "rejected" && imported.status === "rejected" ? ["Messages and imported chats", chats]
-    : chats.status === "rejected" ? ["Messages", chats]
-    : imported.status === "rejected" ? ["Imported chats", imported]
-    : [null, null];
-  return { found, foundImported, failed: lost ? `${lost} were not searched: ${why(failure)}` : "" };
+  const importedPartial = imported.status === "fulfilled" && !Array.isArray(imported.value) && Array.isArray(imported.value?.failed) && imported.value.failed.length
+    ? imported.value.failed.join(", ")
+    : "";
+  const failures = [];
+  if (chats.status === "rejected" && imported.status === "rejected") {
+    failures.push(`Messages and imported chats were not searched: ${why(chats)}`);
+  } else {
+    if (chats.status === "rejected") failures.push(`Messages were not searched: ${why(chats)}`);
+    if (imported.status === "rejected") failures.push(`Imported chats were not searched: ${why(imported)}`);
+    else if (importedPartial) failures.push(`Some imported chats were not searched: ${importedPartial}`);
+  }
+  return { found, foundImported, failed: failures.join(" · ") };
 }
 
 export function createHistoryPage(page, h) {
@@ -305,11 +319,17 @@ export function createHistoryPage(page, h) {
   // one's, made once and kept
   function controlOf(r) {
     // an import names its agent as its index does (null: unknown, so its
-    // file is not read for it: continue.js `defaultAgent`)
-    const source = r.kind === "imported" ? { archive: h.archive.name(), key: r.entry.key, agent: r.entry.agent ?? null } : r.archived ? { chat: r.name } : null;
+    // file is not read for it: continue.js `defaultAgent`), and its owning shard
+    // (`_archive`) so conversations in shard 2+ read from the right archive.
+    const source = r.kind === "imported" ? { archive: r.entry._archive ?? h.archive.name(), key: r.entry.key, agent: r.entry.agent ?? null } : r.archived ? { chat: r.name } : null;
     if (!source || !h.continueControl) return null;
-    if (!controls.has(r.key)) controls.set(r.key, h.continueControl(source));
-    return controls.get(r.key);
+    const archive = source.archive ?? null;
+    const existing = controls.get(r.key);
+    if (existing && existing.archive === archive) return existing.el;
+    if (existing?.el?.remove) existing.el.remove();
+    const el = h.continueControl(source);
+    controls.set(r.key, { archive, el });
+    return el;
   }
   // The rows put in place by key, as the sidebar's are (shell.js `patch`):
   // a row that shows the same keeps its element (its focus, the scroll

@@ -414,6 +414,18 @@ pub mod limits {
     pub const SEARCH_MESSAGES_MAX: usize = 50;
     /// A hit's snippet of its message.
     pub const SEARCH_SNIPPET_MAX_BYTES: usize = 300;
+    /// Maximum conversation placements or confirmations accepted in a single
+    /// `/api/sessions/placement*` call.
+    pub const SESSION_PLACEMENT_BATCH_MAX: usize = 1024;
+    /// Maximum new `sessions` archive shards created in a single
+    /// `POST /api/sessions/placement` call.
+    pub const SESSION_PLACEMENT_CREATE_MAX: usize = 16;
+    /// Maximum HTTP body accepted by `POST /api/f/{name}/sessions/commit`.
+    pub const SESSION_COMMIT_MAX_BYTES: usize = 4 * 1024 * 1024;
+    /// Maximum files in one `POST /api/f/{name}/sessions/commit` batch.
+    pub const SESSION_COMMIT_FILES_MAX: usize = 100;
+    /// Maximum decoded file bytes in one `POST /api/f/{name}/sessions/commit` batch.
+    pub const SESSION_COMMIT_RAW_MAX_BYTES: usize = 2 * 1024 * 1024;
 }
 
 // A person's list keeps every entry one fragment sends it, and room for
@@ -867,10 +879,19 @@ pub enum Reason {
     /// The org pays by invoice, and its prepaid seats are all held or
     /// offered: an operator raises them.
     PrepaidSeatsTaken,
+    /// A private Session Archive write, blob upload, or search upsert
+    /// targeted a shard that is no longer strictly private (`only_you`).
+    NotPrivate,
+    /// A Session Archive commit's placement lease is stale, moved to another
+    /// shard, or conflicts with an in-flight commit for one of its keys.
+    PlacementStale,
+    /// A Session Archive commit's `expectedHead` no longer matches `main`
+    /// while the placement lease is still valid; rebase onto `main` and retry.
+    HeadMoved,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 29] = [
+    pub const ALL: [Reason; 32] = [
         Reason::TrialUnknown,
         Reason::TrialEnded,
         Reason::TrialUsed,
@@ -900,6 +921,9 @@ impl Reason {
         Reason::UnshareFirst,
         Reason::TrialSeatOfOne,
         Reason::PrepaidSeatsTaken,
+        Reason::NotPrivate,
+        Reason::PlacementStale,
+        Reason::HeadMoved,
     ];
 
     /// Its name on the wire.
@@ -934,6 +958,9 @@ impl Reason {
             Reason::UnshareFirst => "unshare_first",
             Reason::TrialSeatOfOne => "trial_seat_of_one",
             Reason::PrepaidSeatsTaken => "prepaid_seats_taken",
+            Reason::NotPrivate => "not_private",
+            Reason::PlacementStale => "placement_stale",
+            Reason::HeadMoved => "head_moved",
         }
     }
 
@@ -2999,6 +3026,229 @@ fn write_canonical(v: &Value, out: &mut String) {
     }
 }
 
+/// One owned Session Archive (`kind = "sessions"`) shard, whether the owner
+/// considers it active (`!archived`) for receiving brand-new rolled-up chats,
+/// and whether it is currently strictly private (`Sharing::only_you()`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveShard {
+    pub name: String,
+    pub active: bool,
+    /// Whether this shard is strictly private (`Sharing::only_you()`: `members`
+    /// visibility, no non-owner members, and no unexpired pending invites),
+    /// verified live on the shard's `Fragment` DO without exposing invite or
+    /// member details.
+    #[serde(default)]
+    pub private: bool,
+}
+
+/// One pending session archive placement reserved in the owner's `Principal` DO.
+/// Tracks both the agreed destination shard and the reserved capacity budget
+/// (`bytes`, `chunks`, `files`) so overlapping roll-up runs account for
+/// unmaterialized writes against `SESSIONS_MAX`, `ARCHIVE_MAX_BYTES`,
+/// `CHUNKS_SPLIT`, `CHUNKS_MAX`, and `FILES_MAX`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSessionPlacement {
+    pub shard: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub chunks: u64,
+    #[serde(default)]
+    pub files: u64,
+}
+
+/// `GET /api/sessions/placement`: authoritative placement state for the owner's
+/// personal Session Archive (`kind = "sessions"`) shards alone. Never includes
+/// or exposes archived state for any chat, brain, app, or non-owned fragment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPlacementState {
+    /// Monotonic placement version for optimistic concurrency on `POST /api/sessions/placement`.
+    pub version: i64,
+    /// Owned `kind = "sessions"` shards with their active (`!archived`) and
+    /// live `private` (`Sharing::only_you()`) eligibility flags.
+    pub shards: Vec<SessionArchiveShard>,
+    /// Agreed pending `(session_key -> pending reservation)` destinations for in-flight roll-ups.
+    pub placements: std::collections::BTreeMap<String, PendingSessionPlacement>,
+}
+
+/// One conversation routed to an existing owned Session Archive shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionExistingPlacement {
+    pub key: String,
+    pub shard: String,
+    /// `true` when placing a new conversation not already stored on `shard`
+    /// (requires `shard` to be active / unarchived); `false` for in-place
+    /// updates or already-placed conversations.
+    pub is_new: bool,
+    /// Reserved serialized + media byte budget for this conversation.
+    #[serde(default)]
+    pub bytes: u64,
+    /// Reserved estimated search chunk count for this conversation.
+    #[serde(default)]
+    pub chunks: u64,
+    /// Reserved total file count for this conversation (1 session file + media files).
+    #[serde(default)]
+    pub files: u64,
+    /// When safely moving an unmaterialized pending reservation whose previous
+    /// shard can no longer accept it (capacity exceeded or shard shared), names
+    /// the expected currently-placed shard so the move is compare-and-swapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub replace_from: Option<String>,
+}
+
+/// One conversation routed to a newly created Session Archive shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCreatePlacement {
+    pub key: String,
+    /// Reserved serialized + media byte budget for this conversation.
+    #[serde(default)]
+    pub bytes: u64,
+    /// Reserved estimated search chunk count for this conversation.
+    #[serde(default)]
+    pub chunks: u64,
+    /// Reserved total file count for this conversation (1 session file + media files).
+    #[serde(default)]
+    pub files: u64,
+    /// When safely moving an unmaterialized pending reservation whose previous
+    /// shard can no longer accept it, names the expected currently-placed shard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub replace_from: Option<String>,
+}
+
+/// One new owned Session Archive shard to create atomically with its placed conversations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCreateShard {
+    pub label: String,
+    pub title: String,
+    pub keys: Vec<SessionCreatePlacement>,
+}
+
+/// `POST /api/sessions/placement`: atomically validates `ifVersion`, creates
+/// any requested new `sessions` shards, and records agreed `(key -> shard)`
+/// destinations through the owner's `Principal` Durable Object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionPlacementRequest {
+    pub if_version: i64,
+    pub existing: Vec<SessionExistingPlacement>,
+    pub create: Vec<SessionCreateShard>,
+}
+
+/// One Session Archive shard created by `POST /api/sessions/placement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedSessionShard {
+    pub label: String,
+    pub name: String,
+}
+
+/// Answer to `POST /api/sessions/placement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPlacementApplied {
+    pub version: i64,
+    /// Fenced placement lease token authorizing commits for this wave's keys.
+    /// Moving any key with `replaceFrom` or placing a newer wave immediately
+    /// supersedes earlier leases for that key at commit time.
+    pub lease: String,
+    pub created: Vec<CreatedSessionShard>,
+}
+
+/// One `(key, shard)` pair confirmed committed to `shard`'s `CodeStorage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfirmedSessionPlacement {
+    pub key: String,
+    pub shard: String,
+    /// Optional placement lease token; when present, only clears the pending
+    /// row if its stored lease still matches so a stale writer cannot clear
+    /// a newer reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub lease: Option<String>,
+}
+
+/// `POST /api/sessions/placement/confirm`: clears pending placement rows whose
+/// conversations have been durably committed to their destination shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionPlacementConfirm {
+    pub confirmed: Vec<ConfirmedSessionPlacement>,
+}
+
+/// Answer to `POST /api/sessions/placement/confirm`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPlacementConfirmed {
+    pub cleared: u64,
+}
+
+/// One file upserted in `POST /api/f/{name}/sessions/commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCommitFile {
+    pub path: String,
+    /// Base64-encoded file bytes (standard alphabet).
+    pub base64: String,
+}
+
+/// `POST /api/f/{name}/sessions/commit`: atomically commits a batch of
+/// private Session Archive files (`sessions/<key>.json`, `files/...`, and/or
+/// `index/<kind>.json`) to `main` while enforcing strict `only_you` privacy
+/// on the `Fragment` DO and verifying the caller's fenced placement `lease`
+/// on the owner's `Principal` DO across the `CodeStorage` commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCommitRequest {
+    /// Expected `main` commit SHA for compare-and-swap (`None` only before `main` exists).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub expected_head: Option<String>,
+    /// Fenced placement lease returned by `POST /api/sessions/placement`.
+    /// Required whenever `files` contains any `sessions/<key>.json` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub lease: Option<String>,
+    /// Commit message recorded on `main`.
+    pub message: String,
+    /// Upserted archive files in this batch.
+    pub files: Vec<SessionCommitFile>,
+}
+
+/// Answer to `POST /api/f/{name}/sessions/commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCommitAnswer {
+    /// New `main` commit SHA (or existing `main` head when `unchanged` is true).
+    pub commit: String,
+    /// True when `CodeStorage` reported 412 (all file bytes were already at `main`).
+    #[serde(default)]
+    pub unchanged: bool,
+}
+
 pub mod computer;
 pub mod export;
 pub mod ledger;
@@ -3575,6 +3825,9 @@ mod tests {
             (UnshareFirst, "unshare_first"),
             (TrialSeatOfOne, "trial_seat_of_one"),
             (PrepaidSeatsTaken, "prepaid_seats_taken"),
+            (NotPrivate, "not_private"),
+            (PlacementStale, "placement_stale"),
+            (HeadMoved, "head_moved"),
         ];
         assert_eq!(all.len(), Reason::ALL.len(), "every reason is named here");
         for (reason, wire) in all {

@@ -108,6 +108,14 @@ impl FragmentCell {
         self.writable().await?;
 
         check_sha(sha)?;
+        let only_you = crate::fragment::only_you_requested(&caller.url);
+        let _sharing = if only_you {
+            let guard = self.sharing.lock().await;
+            self.require_only_you()?;
+            Some(guard)
+        } else {
+            None
+        };
         let mime = req.headers().get("content-type")?.as_deref().and_then(blob::served_type);
         let key = self.blob_key(sha)?;
         let (size, stored) = match js::blob_head(&self.env, &key).await? {
@@ -126,6 +134,7 @@ impl FragmentCell {
             }
         };
         self.record_blob(sha, size, mime)?;
+        drop(_sharing);
         json_response(&json!({ "ok": true, "sha": sha, "size": size, "stored": stored }))
     }
 

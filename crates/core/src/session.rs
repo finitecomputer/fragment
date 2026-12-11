@@ -251,6 +251,10 @@ pub struct Message {
     /// place of the path its origin wrote.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files_left: Vec<FileLeft>,
+    /// Monotonic source sequence number when the origin provides one (e.g. a
+    /// Fragment chat channel's `seq`), used for exact retention-prefix merges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
 }
 
 impl Message {
@@ -370,6 +374,17 @@ pub fn key(origin: &str, id: &str) -> Result<String, Refused> {
     })
 }
 
+/// Whether `key` is a well-formed session archive conversation key as produced
+/// by [`key`] (`<origin>-<id>` or `<origin>--<32 hex>`).
+pub fn valid_key(key: &str) -> bool {
+    let max_len = ORIGIN_MAX_BYTES + 2 + 100;
+    (3..=max_len).contains(&key.len())
+        && key.as_bytes()[0].is_ascii_lowercase()
+        && key.contains('-')
+        && !key.contains("..")
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 /// Where a conversation's file is.
 pub fn session_path(key: &str) -> String {
     format!("sessions/{key}.json")
@@ -456,6 +471,7 @@ impl Session {
             sha256: hex::encode(Sha256::digest(&bytes)),
             bytes: bytes.len() as u64,
             media: self.messages.iter().flat_map(|m| &m.attachments).map(|a| a.size).sum(),
+            last_seq: self.messages.iter().filter_map(|m| m.seq).max(),
             commit: None,
         };
         Ok((entry, bytes))
@@ -499,6 +515,11 @@ pub struct Entry {
     /// toward the archive's bytes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub media: u64,
+    /// Highest monotonic source sequence number among the conversation's
+    /// messages (e.g. a Fragment chat channel's `seq`), used to break exact
+    /// same-millisecond timestamp ties on roll-up replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<i64>,
     /// The commit its file was last changed in, as this entry describes it:
     /// an import trusts the entry only while that is still the file's last
     /// commit, and reads the file otherwise. None: an import before it, or
@@ -530,7 +551,18 @@ impl Entry {
     /// missing before, found since). An older copy (an earlier export of
     /// it) never replaces a newer one, nor an equal one as late.
     pub fn newer(&self, held: &Entry) -> bool {
-        (self.when(), self.reader, self.media) > (held.when(), held.reader, held.media)
+        let base = (self.when(), self.reader, self.media);
+        let held_base = (held.when(), held.reader, held.media);
+        if base != held_base {
+            return base > held_base;
+        }
+        // Only break exact timestamp ties by `last_seq` when both copies carry
+        // monotonic sequence numbers (never letting a sequenced copy override an
+        // unsequenced legacy copy without a strictly later timestamp).
+        match (self.last_seq, held.last_seq) {
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        }
     }
 
     /// Whether this copy was last said later than `held` was: said in since.

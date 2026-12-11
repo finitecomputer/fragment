@@ -27,6 +27,7 @@ bound Command.attempt range u32
 bound Command.phase default null
 bound Command.secrets default []
 bound Command.stage default null
+bound ConfirmedSessionPlacement.lease default null
 bound Counts.events range u64
 bound Counts.files range u64
 bound Counts.members range u64
@@ -130,6 +131,12 @@ bound OpDecl.input default null
 bound PageError.source default null
 bound PageReport.at range i64
 bound PageReport.dropped range u32
+bound PendingSessionPlacement.bytes default 0
+bound PendingSessionPlacement.bytes range u64
+bound PendingSessionPlacement.chunks default 0
+bound PendingSessionPlacement.chunks range u64
+bound PendingSessionPlacement.files default 0
+bound PendingSessionPlacement.files range u64
 bound Place.basic default null
 bound Place.format default null
 bound Place.header default null
@@ -179,6 +186,28 @@ bound Secret.revision default null
 bound Secret.setAt range i64
 bound SecretAsk.expiresAt range i64
 bound Seen.unread range u32
+bound SessionArchiveShard.private default false
+bound SessionCommitAnswer.unchanged default false
+bound SessionCommitRequest.expectedHead default null
+bound SessionCommitRequest.lease default null
+bound SessionCreatePlacement.bytes default 0
+bound SessionCreatePlacement.bytes range u64
+bound SessionCreatePlacement.chunks default 0
+bound SessionCreatePlacement.chunks range u64
+bound SessionCreatePlacement.files default 0
+bound SessionCreatePlacement.files range u64
+bound SessionCreatePlacement.replaceFrom default null
+bound SessionExistingPlacement.bytes default 0
+bound SessionExistingPlacement.bytes range u64
+bound SessionExistingPlacement.chunks default 0
+bound SessionExistingPlacement.chunks range u64
+bound SessionExistingPlacement.files default 0
+bound SessionExistingPlacement.files range u64
+bound SessionExistingPlacement.replaceFrom default null
+bound SessionPlacementApplied.version range i64
+bound SessionPlacementConfirmed.cleared range u64
+bound SessionPlacementRequest.ifVersion range i64
+bound SessionPlacementState.version range i64
 bound Sharing.guests range u64
 bound Sharing.invites default null
 bound Sharing.invites range u64
@@ -268,9 +297,14 @@ field Command.old required string
 field Command.phase optional Phase|null
 field Command.secrets optional array<SecretKind>
 field Command.stage optional string|null
+field ConfirmedSessionPlacement.key required string
+field ConfirmedSessionPlacement.lease optional string|null
+field ConfirmedSessionPlacement.shard required string
 field Counts.events required integer
 field Counts.files required integer
 field Counts.members required integer
+field CreatedSessionShard.label required string
+field CreatedSessionShard.name required string
 field DismissNotice.id required string
 field Docked.dock required boolean
 field Docked.name required string
@@ -512,6 +546,10 @@ field PageReport.at required integer
 field PageReport.dropped required integer
 field PageReport.errors required array<PageError>
 field PageReport.live required string
+field PendingSessionPlacement.bytes required integer
+field PendingSessionPlacement.chunks required integer
+field PendingSessionPlacement.files required integer
+field PendingSessionPlacement.shard required string
 field Pinned.name required string
 field Pinned.pinned required boolean
 field Pins.live required string|null
@@ -621,6 +659,43 @@ field SecretRemoved.name required string
 field SecretRemoved.removed required boolean
 field Seen.name required string
 field Seen.unread required integer
+field SessionArchiveShard.active required boolean
+field SessionArchiveShard.name required string
+field SessionArchiveShard.private required boolean
+field SessionCommitAnswer.commit required string
+field SessionCommitAnswer.unchanged required boolean
+field SessionCommitFile.base64 required string
+field SessionCommitFile.path required string
+field SessionCommitRequest.expectedHead optional string|null
+field SessionCommitRequest.files required array<SessionCommitFile>
+field SessionCommitRequest.lease optional string|null
+field SessionCommitRequest.message required string
+field SessionCreatePlacement.bytes optional integer
+field SessionCreatePlacement.chunks optional integer
+field SessionCreatePlacement.files optional integer
+field SessionCreatePlacement.key required string
+field SessionCreatePlacement.replaceFrom optional string|null
+field SessionCreateShard.keys required array<SessionCreatePlacement>
+field SessionCreateShard.label required string
+field SessionCreateShard.title required string
+field SessionExistingPlacement.bytes optional integer
+field SessionExistingPlacement.chunks optional integer
+field SessionExistingPlacement.files optional integer
+field SessionExistingPlacement.isNew required boolean
+field SessionExistingPlacement.key required string
+field SessionExistingPlacement.replaceFrom optional string|null
+field SessionExistingPlacement.shard required string
+field SessionPlacementApplied.created required array<CreatedSessionShard>
+field SessionPlacementApplied.lease required string
+field SessionPlacementApplied.version required integer
+field SessionPlacementConfirm.confirmed required array<ConfirmedSessionPlacement>
+field SessionPlacementConfirmed.cleared required integer
+field SessionPlacementRequest.create required array<SessionCreateShard>
+field SessionPlacementRequest.existing required array<SessionExistingPlacement>
+field SessionPlacementRequest.ifVersion required integer
+field SessionPlacementState.placements required map<PendingSessionPlacement>
+field SessionPlacementState.shards required array<SessionArchiveShard>
+field SessionPlacementState.version required integer
 field SetArchived.archived required boolean
 field SetDock.dock required boolean
 field SetMicrophone.microphone required boolean
@@ -714,6 +789,11 @@ field schedules.list.path.name required string
 field schedules.remove.path.id required integer
 field schedules.remove.path.name required string
 field search.find.query.q required string
+field sessions.commit.path.name required string
+field sessions.commit.query.for optional string
+field sessions.confirm.query.for optional string
+field sessions.place.query.for optional string
+field sessions.placement.query.for optional string
 field vault.answer.path.ask required string
 field vault.asked.path.ask required string
 field vault.decline.path.ask required string
@@ -1001,6 +1081,33 @@ route search.find accepts session
 route search.find path search.find.path
 route search.find query search.find.query
 route search.find response SearchAnswer
+route sessions.commit POST /api/f/{name}/sessions/commit
+route sessions.commit accepts nip98
+route sessions.commit accepts session
+route sessions.commit path sessions.commit.path
+route sessions.commit query sessions.commit.query
+route sessions.commit request SessionCommitRequest
+route sessions.commit response SessionCommitAnswer
+route sessions.confirm POST /api/sessions/placement/confirm
+route sessions.confirm accepts nip98
+route sessions.confirm accepts session
+route sessions.confirm path sessions.confirm.path
+route sessions.confirm query sessions.confirm.query
+route sessions.confirm request SessionPlacementConfirm
+route sessions.confirm response SessionPlacementConfirmed
+route sessions.place POST /api/sessions/placement
+route sessions.place accepts nip98
+route sessions.place accepts session
+route sessions.place path sessions.place.path
+route sessions.place query sessions.place.query
+route sessions.place request SessionPlacementRequest
+route sessions.place response SessionPlacementApplied
+route sessions.placement GET /api/sessions/placement
+route sessions.placement accepts nip98
+route sessions.placement accepts session
+route sessions.placement path sessions.placement.path
+route sessions.placement query sessions.placement.query
+route sessions.placement response SessionPlacementState
 route vault.answer POST /api/vault/asks/{ask}
 route vault.answer accepts nip98
 route vault.answer accepts session
@@ -1069,7 +1176,9 @@ type ChannelRecord out object
 type CodeStatus out object
 type Command out object
 type CommandKind out enum open
+type ConfirmedSessionPlacement in object closed
 type Counts out object
+type CreatedSessionShard out object
 type DismissNotice in object closed
 type Docked out object
 type Done out object
@@ -1166,6 +1275,7 @@ type OpKind out enum
 type PageError out object
 type PageErrorKind out enum
 type PageReport out object
+type PendingSessionPlacement out object
 type Phase both enum
 type Pinned out object
 type Pins out object
@@ -1201,6 +1311,18 @@ type SecretKind both enum
 type SecretList out object
 type SecretRemoved out object
 type Seen out object
+type SessionArchiveShard out object
+type SessionCommitAnswer out object
+type SessionCommitFile in object closed
+type SessionCommitRequest in object closed
+type SessionCreatePlacement in object closed
+type SessionCreateShard in object closed
+type SessionExistingPlacement in object closed
+type SessionPlacementApplied out object
+type SessionPlacementConfirm in object closed
+type SessionPlacementConfirmed out object
+type SessionPlacementRequest in object closed
+type SessionPlacementState out object
 type SetArchived in object
 type SetDock in object
 type SetMicrophone in object
@@ -1306,6 +1428,14 @@ type schedules.remove.path in object
 type schedules.remove.query in object
 type search.find.path in object
 type search.find.query in object
+type sessions.commit.path in object
+type sessions.commit.query in object
+type sessions.confirm.path in object
+type sessions.confirm.query in object
+type sessions.place.path in object
+type sessions.place.query in object
+type sessions.placement.path in object
+type sessions.placement.query in object
 type vault.answer.path in object
 type vault.answer.query in object
 type vault.ask.path in object
@@ -1454,6 +1584,7 @@ value Phase p2
 value Reason admins_full
 value Reason already_offered
 value Reason gone
+value Reason head_moved
 value Reason holds_seat
 value Reason last_admin
 value Reason last_paid_seat
@@ -1461,6 +1592,7 @@ value Reason no_seat
 value Reason not_admin
 value Reason not_an_email
 value Reason not_payer
+value Reason not_private
 value Reason not_sold
 value Reason offers_per_day
 value Reason org_full
@@ -1468,6 +1600,7 @@ value Reason org_not_paying
 value Reason org_pays
 value Reason payer_only
 value Reason pays
+value Reason placement_stale
 value Reason prepaid_seats_taken
 value Reason private_while_reaching
 value Reason step_down_first
