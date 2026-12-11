@@ -299,6 +299,11 @@ fragment rollback my-thing [--to <sha>]   # live back to an earlier deploy
 A deploy whose `fragment.json` does not check keeps the last good code:
 `fragment status` says why under `code.error`.
 
+A deploy that finds main's files live already changes nothing, and says
+so: `Nothing changed: live is still <sha>` (`--json`: `"changed": false`).
+No commit is made and the app is as it was. A change you expected is not
+on main: look in the folder you deployed (`--dir`).
+
 Then check the page. Shortly after each deploy (not in its answer), the
 platform loads the page once in a browser for its preview card, as a
 visitor without an account sees it, and `fragment status` shows what
