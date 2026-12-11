@@ -1070,7 +1070,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `GET /api/f/{name}/events?since=` or `?tail=` | viewer | → `{events: [{id, at, kind, summary, data}]}`, oldest first: after `since`, or the newest `tail` (1 to `EVENTS_PAGE`; else, or with `since`, 400). `AUDIT_KEPT` kept |
 | `POST /api/f/{name}/ops/{op}` | the operation's role | `{id, input}` → `{result, replayed}`; a job's `result` is `{run, status}`. An `input` with an object whose first key, keys sorted, is `$serde_json::private::RawValue` is 400: serde_json keeps that key for itself, and will not keep such JSON as raw JSON (`fragment_proto::kept_raw`); so are a record's body (a post, an app's or a job's publish) and a scheduled record |
 | `GET /api/f/{name}/runs?status=&op=&limit=` | viewer | → `{runs: [{id, op, via, trigger, principal, status, attempt, depth, createdAt, finishedAt, error}], counts, paused}`, newest first (30, at most 200); `counts`: how many runs of each status, of every row, `op`'s alone when it names one |
-| `GET /api/f/{name}/runs/{id}` | viewer | → one run with `input` and `output`. A channel's run whose channel the asker may not read (or no longer declared) withholds `input` and `error` (`withheld: true`). `output` is the app's own answer, shown to viewers whatever it copied — except on an `ephemeral: true` job, whose `output` is shown only to its initiating caller for 60 seconds and scrubbed to `NULL` on expiry |
+| `GET /api/f/{name}/runs/{id}` | viewer | → one run with `input` and `output`. A channel's run whose channel the asker may not read (or no longer declared) withholds `input` and `error` (`withheld: true`). `output` is the app's own answer, shown to viewers whatever it copied — except on an `ephemeral: true` job. Its input and error are private to the initiator. Success discards the input and makes the output available to the initiator for 60 seconds |
 | `POST /api/f/{name}/replay` | editor | `{run}` → `{ok, run, attempt}`: a `held` or `blocked` run again |
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
@@ -1430,9 +1430,13 @@ does not ship is never answered from its repo (Serving).
   on a mutation, its calls leave no ledger row, pending row or `ops`
   record, so an id runs again with any input, and it may not publish, push
   or write files (422) — for a latest-value write sent often. On a job,
-  its `runs.output` is readable only by its initiating caller for 60
-  seconds after completion and is scrubbed to `NULL` at rest on expiry
-  (persisted per run so later manifest changes cannot widen access).
+  success discards the input, retaining the call ID and hash for retries.
+  Only the initiating caller (including a direct asker) can read the output
+  during the 60 seconds after success. The alarm clears it on expiry.
+  Failed runs retain input for replay under normal retention. Input and
+  error details stay private to the initiator, as does retrying the run
+  (the owner can retry the app’s own triggers). Changing the manifest
+  cannot make an earlier private run public.
 - `channels` declares the app's channels and their `read` role (default
   `viewer`); `events`, `ops` and `inbox` are built in (viewers read them).
   At most `CHANNELS_MAX`. A channel may also say:
@@ -2150,7 +2154,9 @@ steps:
   principal, its id `job:<run>:<step>`. Calling a job starts it (`{run,
   status}`), one hop deeper.
 - `job.fetch(url, {method, headers, body, blob?, keep?})` → `{status, ok, headers,
-  text(), json(), blob}`, the app's one way out. `{{NAME}}` in a header value,
+  text(), json(), blob, connectionScopes?}`, the app's one way out. A fetch
+  using a lent connection also reports its granted scopes (empty when
+  unknown), so apps can account for read-only access. `{{NAME}}` in a header value,
   or in the URL's path or query, is the secret `NAME`, filled at the
   egress toward its hosts only (Control API); a fetch elsewhere fails the
   step, naming both. A URL's is percent-encoded as it goes in, a value
@@ -2582,7 +2588,7 @@ authorization is browser-bound (docs/pipes-browser-binding.md).
 | `GET /api/connections/{provider}/callback?code=&state=` | the browser that began it, on the platform host, with its state cookie and the **same live session** | → HTML with no credentials: the code exchanged once and the grant imported into the person's Pipes account with exactly the scopes it holds (an own key's sealed in their Vault); of several accounts, a grant of one already connected (its ID token's `sub`) reauthorizes it. A failure is 303 to `?refused=<word>`: `elsewhere`, `signed-out`, `declined`, `not-under-way`, `code-refused`, `no-scopes`, `one-account`, `account-limit`, `finishing`, `no-key`. Another host 404 |
 | `DELETE /api/connections/{provider}[?account=<id>]` | a person | → `{provider, account?, state, revoked}`: a connection disconnected (of several, the one named; none named with several 400; `account` on a row of one 400; an id not theirs 404). The account is fenced first, so no connect begun before lands after (while one is importing: 429, asked again); its grant revoked at the row's `revoke` endpoint (RFC 7009) when it names one, then deleted at Pipes; any app lends targeting that account revoked in the person's Vault; the computer told. `revoked`: the provider answered 200. Another kind 400 |
 | `GET /api/connections/lends[?app=<name>&provider=<p>]` | a person | → `ConnectionLendList {lends: [{app, key, provider, account?, accountLabel?, grantedAt}]}` (FIN-1101): every connected-account lend granted to their own apps (never a token) |
-| `PUT /api/connections/{provider}/apps/{app}` | a person | `LendConnection {key, account?}` → `ConnectionLend`: lends one of the person's connected accounts at `provider` (`account` required when the provider supports several accounts) to their own private (`only_you`, no `OthersWrote`, no `Unmade`) app `app`, bound to its current life (`npub`), under placeholder `{{KEY}}`. Refuses conflict with an existing Vault secret lend (409), non-owned or shared apps (403), or disconnected/fenced accounts (404/409) |
+| `PUT /api/connections/{provider}/apps/{app}` | a person | `LendConnection {key, account?, life?, approval?}` → `ConnectionLend`: lends one of the person's connected accounts at `provider` (`account` required when the provider supports several accounts) to their own private (`only_you`, no `OthersWrote`, no `Unmade`) app `app`, bound to its current life (`npub`, 409 if a supplied `life` does not match), under placeholder `{{KEY}}`. Pass the selected account’s `approval` from `GET /api/connections` to refuse a changed account or permissions (409). A changed grant or replacing a single account requires a fresh lend. Refuses conflict with an existing Vault secret lend (409), non-owned or shared apps (403), or disconnected/fenced accounts (404/409) |
 | `DELETE /api/connections/{provider}/apps/{app}/{key}` | a person | → `ConnectionLendRemoved {provider, app, key, removed}`: revokes the lend immediately so new job fetches through it fail |
 | `PUT /api/connections/{provider}/key` | a person | `{key}` (1 to 4096 printable characters, no space) → `{provider, state: "set"}`: an own key, sealed in their Vault; another kind 400 |
 | `DELETE /api/connections/{provider}/key` | a person | → `{provider, state: "not_set"}` |

@@ -8,6 +8,14 @@ import { closeOnOutsidePress } from "./dialog.js";
 // rolled back): the wire adds fields, so a reader takes each as optional.
 export const providerLabel = (p) => p.name || p.provider;
 
+// Both Settings and guided setup require a specific connected account.
+export const availableAccounts = (p) => (p.accounts ?? [p]).filter((a) => !a.disconnecting && a.state === "connected");
+
+export function lendConnection(api, provider, app, key, selected, life) {
+  if (!life || !selected?.approval) throw new Error("Refresh and choose the app and connection again.");
+  return api("PUT", `/api/connections/${encodeURIComponent(provider)}/apps/${encodeURIComponent(app)}`, { key, account: selected.id, approval: selected.approval, life });
+}
+
 // Provider/account UI keeps failed removals for the current settings visit.
 export function createConnections({ api, el, section, named, seg, computer, getAgents, allFragments = () => [], computerIs, asks, isOpen, reopenSettings }) {
   // ---- connections (decisions 22, 37 and 44): every provider the platform
@@ -842,8 +850,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     }
     // Apps lent this connected account (FIN-1101): explicit per-app, per-account grants
     if (p.kind === "connection") {
-      const connectedAccounts = several ? (p.accounts ?? []).filter((a) => !a.disconnecting && a.state === "connected") : [];
-      const canLendNow = several ? connectedAccounts.length > 0 : p.state === "connected";
+      const connectedAccounts = availableAccounts(p);
+      const canLendNow = connectedAccounts.length > 0;
       if (appLends.length || canLendNow) {
         const appsBlock = el("div", "provider-block provider-app-lends");
         appsBlock.append(el("h4", null, "Apps"));
@@ -905,6 +913,11 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             if (several) {
               accPick = el("select", "provider-lend-pick");
               accPick.setAttribute("aria-label", "Connected account");
+              const prompt = el("option", null, "Choose an account…");
+              prompt.value = "";
+              prompt.disabled = true;
+              prompt.selected = true;
+              accPick.append(prompt);
               for (const a of connectedAccounts) {
                 const opt = el("option", null, a.account || a.id);
                 opt.value = a.id;
@@ -922,8 +935,14 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             grantBtn.disabled = true;
             // one lend at a time: editing the form while one is in flight does not open another
             let lending = false;
-            const ready = () => { grantBtn.disabled = lending || !appPick.value || !keyIn.value.trim(); };
-            appPick.onchange = ready;
+            const ready = () => { grantBtn.disabled = lending || !appPick.value || (accPick && !accPick.value) || !keyIn.value.trim(); };
+            let selection;
+            appPick.onchange = () => {
+              // The list names an app, while its status identifies this life.
+              selection = appPick.value && api("GET", `/api/f/${seg(appPick.value)}/status`).catch(() => null);
+              ready();
+            };
+            if (accPick) accPick.onchange = ready;
             keyIn.oninput = ready;
             const errLine = el("p", "form-error");
             errLine.hidden = true;
@@ -934,13 +953,15 @@ export function createConnections({ api, el, section, named, seg, computer, getA
               const app = appPick.value;
               const key = keyIn.value.trim();
               const account = accPick ? accPick.value : undefined;
-              if (lending || !app || !key) return;
+              if (lending || !app || !key || (accPick && !account)) return;
               lending = true;
               errLine.hidden = true;
               grantBtn.disabled = true;
               openSheet = { provider: p.provider, visit };
               try {
-                await api("PUT", `/api/connections/${encodeURIComponent(p.provider)}/apps/${seg(app)}`, account ? { key, account } : { key });
+                const selected = connectedAccounts.find((a) => a.id === account);
+                const status = await selection;
+                await lendConnection(api, p.provider, app, key, selected, status?.name === app && status.npub);
                 await reopenSettings();
               } catch (e) {
                 errLine.textContent = e.message;

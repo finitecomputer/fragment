@@ -43,6 +43,9 @@ pub struct StoredLend {
     /// leaking into the public wire view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_identifier: Option<String>,
+    /// Fingerprint of the granted account and scopes. A changed connection needs consent again.
+    #[serde(default)]
+    pub approval: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
     pub granted_at: i64,
@@ -91,16 +94,15 @@ pub fn check_app_target(kind: FragmentKind, only_you: bool, others_wrote: bool, 
     if !matches!(kind, FragmentKind::App | FragmentKind::Brain) {
         return Err(AppTargetError::NotApp);
     }
-    if unmade {
-        return Err(AppTargetError::Unmade);
-    }
-    if others_wrote {
-        return Err(AppTargetError::OthersWrote);
-    }
-    if !only_you {
-        return Err(AppTargetError::Shared);
-    }
-    Ok(())
+    // Ownership was checked by the caller. The private-app policy is
+    // shared with grants to invoke another fragment.
+    use crate::call_grants::{check_source, SourcePolicyError};
+    check_source(true, only_you, others_wrote, unmade).map_err(|why| match why {
+        SourcePolicyError::Shared => AppTargetError::Shared,
+        SourcePolicyError::OthersWrote => AppTargetError::OthersWrote,
+        SourcePolicyError::Unmade => AppTargetError::Unmade,
+        SourcePolicyError::NoOwner => AppTargetError::NotApp,
+    })
 }
 
 /// Validates grant parameters before touching storage.
@@ -319,6 +321,7 @@ mod tests {
             key: key.into(),
             provider: provider.into(),
             account: account.map(str::to_string),
+            approval: "approved".into(),
             account_identifier: account.map(|a| format!("sub-{a}")),
             account_label: Some("alex@example.com".into()),
             granted_at: 1_700_000_000_000,
