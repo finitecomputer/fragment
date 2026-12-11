@@ -2755,20 +2755,29 @@ export function mount(root) {
   // replaces what is typed and any quote (a request of its own), and
   // selects its first `…`, the part to make theirs. Taken only from the
   // frame's parent at the platform's own origin, as the hello names it.
-  function compose(event, text) {
+  function compose(event, text, preserve = false) {
     fragment.me().then((hello) => {
       if (event.origin !== hello.platform || !canPost() || input.disabled) return;
       if (!text.trim() || new TextEncoder().encode(text).length > TEXT_MAX_BYTES) return;
-      state.replyTo = null;
-      renderQuoting();
-      input.value = text;
+      const kept = preserve && input.value.trim() ? input.value.trimEnd() : "";
+      if (kept) {
+        const joined = `${kept}\n\n${text}`;
+        if (new TextEncoder().encode(joined).length <= TEXT_MAX_BYTES) {
+          input.value = joined;
+        }
+      } else {
+        state.replyTo = null;
+        renderQuoting();
+        input.value = text;
+      }
       closeMentions();
       closeCommands();
       grow();
       input.focus();
-      const slot = text.indexOf("…");
+      const val = input.value;
+      const slot = val.indexOf("…");
       if (slot >= 0) input.setSelectionRange(slot, slot + 1);
-      else input.setSelectionRange(text.length, text.length);
+      else input.setSelectionRange(val.length, val.length);
     });
   }
   $("steer").onclick = () => {
@@ -3645,7 +3654,7 @@ export function mount(root) {
       document.documentElement.dataset.theme = d.mode;
       if (typeof d.mobile === "boolean") document.documentElement.dataset.mobile = String(d.mobile);
     }
-    else if (d && d.fragment === KIND.compose && typeof d.text === "string") compose(event, d.text);
+    else if (d && d.fragment === KIND.compose && typeof d.text === "string") compose(event, d.text, !!d.preserve);
     else if (d && d.fragment === KIND.forgetDraft) forgetDraft(event);
     else fromShell(event);
   });

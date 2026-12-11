@@ -174,3 +174,332 @@ test("no fragment to ask: one line, at once", () => {
   assert.equal(t.calls.length, 0);
   assert.equal(t.empty(), "No schedules");
 });
+
+function richPage(fragments, fixedNow, extra = {}) {
+  const calls = [];
+  const asked = [];
+  const chats = [];
+  let billingOpened = 0;
+  const h = {
+    api: (method, path, body) => new Promise((ok, fail) => calls.push({ method, path, body, ok, fail })),
+    el: (tag, cls, text) => new Node(tag, cls, text),
+    seg: (s) => s,
+    art: () => new Node("span", "app-icon"),
+    named: (node, name, make = (t) => t) => ((node.textContent = make(`Title of ${name}`)), node),
+    titleOf: (name) => `Title of ${name}`,
+    fragments: () => fragments,
+    openApp() {},
+    openChat: (c) => chats.push(c),
+    askAgent: (text) => asked.push(text),
+    openBilling: () => { billingOpened++; },
+    now: () => fixedNow,
+    leaveSidebar() {},
+    ...extra,
+  };
+  const root = new Node("section");
+  const p = createSchedulesPage(root, h);
+  const settlePending = (match, value) => {
+    for (const c of calls.filter((c) => !c.done && match(c))) {
+      c.done = true;
+      c.ok(value);
+    }
+  };
+  const failPending = (match, err) => {
+    for (const c of calls.filter((c) => !c.done && match(c))) {
+      c.done = true;
+      c.fail(err);
+    }
+  };
+  return { p, root, calls, asked, chats, billingOpened: () => billingOpened, settlePending, failPending };
+}
+
+test("a week's heading names its days in one range: one month, two months, two years", async () => {
+  const heading = async (y, m, d) => {
+    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], new Date(y, m, d, 11, 15).getTime());
+    t.p.open();
+    t.settlePending((c) => c.path === "/api/f/ada/schedules", { schedules: [] });
+    t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+    await settle();
+    return walk(t.root).find((n) => n.className === "schedules-range").textContent.replace(/\s+/g, " ");
+  };
+  assert.equal(await heading(2026, 11, 9), "Dec 7 – 13, 2026");
+  assert.equal(await heading(2026, 11, 2), "Nov 30 – Dec 6, 2026");
+  assert.equal(await heading(2026, 11, 30), "Dec 28, 2026 – Jan 3, 2027");
+});
+
+test("List keeps Calendar's frame: its header, Sources and composer stay; each row in the calendar's words, time and colour; Sources' choices hold", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const store = new Map([["finite.schedules.tab.v1", "list"]]);
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) } });
+  try {
+    const colours = { ada: "#111111", feeds: "#222222" };
+    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }, { name: "feeds", kind: "app", role: "owner" }], fixedNow, { colorOf: (n) => colours[n] });
+    t.p.open();
+    t.settlePending((c) => c.path === "/api/f/ada/schedules", {
+      schedules: [routine(1, "Morning brief", fixedNow + 3600_000, { cron: "30 14 * * *", said: "every day at 14:30 UTC" }), routine(2, "Archive", undefined, { paused: true })],
+    });
+    t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+    t.settlePending((c) => c.path === "/api/f/feeds/schedules", { schedules: [] });
+    t.settlePending((c) => c.path === "/api/f/feeds/triggers", { triggers: [{ cron: "*/5 * * * *", run: "ping", said: "every 5 minutes", paused: false, nextAt: fixedNow + 300_000 }] });
+    await settle();
+    const all = () => walk(t.root);
+    const find = (cls) => all().find((n) => n.className === cls);
+    const layout = find("schedules-layout is-list");
+    assert.ok(layout, "List is drawn in the page's one frame, marked as List");
+    // the same header, Sources and composer as the calendar; only its own controls set aside
+    const pane = find("schedules-cal-pane");
+    assert.ok(walk(pane).includes(find("schedules-list-pane")), "List sits where the calendar does");
+    assert.equal(find("schedules-rail").hidden, false, "Sources stays open beside List");
+    assert.ok(find("schedules-ask-input"), "the composer stays");
+    assert.equal(find("schedules-cal-main").hidden, true);
+    assert.equal(find("schedules-list-sum").textContent, "3 schedules · 1 paused");
+    // soonest first, the paused last under its own heading
+    const rows = () => all().filter((n) => n.className === "schedules-row").map((r) => walk(r).find((n) => n.className === "label").textContent);
+    assert.deepEqual(rows(), ["ping", "Morning brief", "Archive"]);
+    const list = find("schedules-list");
+    assert.deepEqual(list.children.map((n) => n.className === "schedules-list-divider" ? "— Paused —" : walk(n).find((m) => m.className === "label").textContent), ["ping", "Morning brief", "— Paused —", "Archive"]);
+    // the calendar's words in the person's own time, not the server's UTC, and its colour
+    const brief = list.children.find((n) => walk(n).some((m) => m.textContent === "Morning brief"));
+    const local = new Date(Date.UTC(2026, 11, 9, 14, 30)).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+    assert.equal(walk(brief).find((n) => n.className === "schedules-said").textContent, `Every day at ${local}`);
+    assert.equal(brief.style["--c"], "#111111");
+    // Sources' choices hold in List: a fragment unticked, then paused ones hidden
+    const tick = (name, on) => {
+      const lbl = all().find((n) => n.className === "schedules-rail-check" && walk(n).some((m) => m.textContent === name));
+      const cb = lbl.children.find((n) => n.tag === "input");
+      cb.checked = on;
+      cb.onchange();
+    };
+    tick("Title of ada", false);
+    assert.deepEqual(rows(), ["ping"]);
+    tick("Title of ada", true);
+    tick("Show paused", false);
+    assert.deepEqual(rows(), ["ping", "Morning brief"]);
+    assert.ok(!find("schedules-list-divider"));
+    // a day pressed in Sources' month opens that day on the calendar
+    all().find((n) => n.className.startsWith("schedules-mini-day") && walk(n).some((m) => m.textContent === "17")).onclick();
+    assert.equal(store.get("finite.schedules.tab.v1"), "calendar");
+    assert.ok(find("schedules-layout"), "the frame stays, now as the calendar");
+    assert.equal(find("schedules-list-pane").hidden, true);
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
+    else delete globalThis.localStorage;
+  }
+});
+
+test("calendar separates Repeating Band (>4/day) from timed pins, never projects before now, and marks recorded failures", async () => {
+  // Wed Dec 9 2026 11:15 local
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const t = richPage([{ name: "ada", kind: "agent", role: "owner" }, { name: "feeds", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/ada/schedules", {
+    schedules: [routine(1, "Morning brief", fixedNow + 3600_000, { cron: "0 15 * * *" })],
+  });
+  t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+  t.settlePending((c) => c.path === "/api/f/feeds/schedules", { schedules: [] });
+  t.settlePending((c) => c.path === "/api/f/feeds/triggers", {
+    triggers: [
+      { cron: "*/5 * * * *", run: "sync_feeds", said: "every 5 minutes", paused: false, nextAt: fixedNow + 300_000 },
+      { channel: "inbox", run: "sync_feeds", paused: false },
+    ],
+  });
+  await settle();
+  // Settle background history reads: one failed app run on Tue + one blocked run (must not count as failure)
+  const tueFail = new Date(2026, 11, 8, 13, 25).getTime();
+  t.settlePending((c) => c.path.includes("/runs?op=sync_feeds&limit="), {
+    runs: [
+      { id: "r1", via: "cron", trigger: "*/5 * * * *", status: "held", createdAt: tueFail, finishedAt: tueFail + 500, error: "503 upstream" },
+      { id: "r2", via: "cron", trigger: "*/5 * * * *", status: "blocked", createdAt: tueFail + 300_000, finishedAt: tueFail + 300_000 },
+    ],
+  });
+  t.settlePending((c) => c.path.includes("/runs?op=sync_feeds&status=held"), { runs: [] });
+  t.settlePending((c) => c.path.includes("/channels/tasks"), {
+    records: [{ seq: 1, at: tueFail, dueAt: tueFail, schedule: 1, author: "platform", kind: "message", body: { kind: "routine", text: "Morning brief", chat: "c" } }],
+  });
+  await settle();
+
+  const repeatBars = walk(t.root).filter((n) => n.className.includes("schedules-repeat-bar"));
+  assert.equal(repeatBars.length, 1, "5-min app cron lands in Repeating Band");
+  assert.equal(repeatBars[0].dataset.key, "cron:feeds:sync_feeds:*/5 * * * *");
+  const failPill = walk(repeatBars[0]).find((n) => n.className === "schedules-fail-pill");
+  assert.equal(failPill?.textContent, "! 1 failed", "only held run counts as failure, not blocked");
+
+  // Click the app cron Repeating Band bar: popover warns about channel trigger & has NO Delete button
+  repeatBars[0].onclick();
+  const pop = walk(t.root).find((n) => n.className === "schedules-popover");
+  assert.equal(pop.hidden, false);
+  const popTexts = walk(pop).map((n) => n.textContent);
+  assert.ok(popTexts.some((s) => s.includes("channel trigger on inbox")), "warns pausing op affects other triggers");
+  assert.ok(!popTexts.includes("Delete"), "code-declared app cron has no Delete button");
+
+  // S1: First click on Pause asks for confirmation (does NOT write yet); second click sends POST /pause
+  walk(pop).find((n) => n.textContent === "Pause sync_feeds").onclick();
+  assert.equal(t.calls.filter((c) => c.method === "POST" && c.path === "/api/f/feeds/pause").length, 0, "first click confirms before pausing multi-trigger op");
+  walk(pop).find((n) => n.textContent === "Confirm pause").onclick();
+  const pauseCall = t.calls.find((c) => c.method === "POST" && c.path === "/api/f/feeds/pause");
+  assert.deepEqual(pauseCall?.body, { op: "sync_feeds", paused: true });
+
+  // S3: tasks channel read uses backwards `?before=` cursor
+  assert.ok(t.calls.some((c) => c.path.includes("/channels/tasks?before=")), "channel history reads newest page backwards");
+  t.p.close();
+});
+
+test("routine popover supports pause, 402 billing error, inline delete confirmation, and bottom ask composer", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/ada/schedules", {
+    schedules: [routine(42, "Check inbox", undefined, { cron: "0 16 * * *", paused: true })],
+  });
+  t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+  await settle();
+  t.settlePending((c) => c.path.includes("/channels/tasks"), { records: [] });
+  await settle();
+
+  // Paused ghost pin appears on future slots while Show paused is ON
+  const ghostPins = walk(t.root).filter((n) => n.className.includes("schedules-pin") && n.className.includes("is-paused"));
+  assert.ok(ghostPins.length > 0, "paused schedule renders as dashed ghost on future slots");
+
+  // Open popover and attempt Resume -> 402 spending limit shows Open billing link
+  ghostPins[0].onclick();
+  const pop = walk(t.root).find((n) => n.className === "schedules-popover");
+  const resumeBtn = walk(pop).find((n) => n.textContent === "Resume routine");
+  resumeBtn.onclick();
+  const putCall = t.calls.find((c) => c.method === "PUT" && c.path === "/api/f/ada/schedules/42");
+  assert.deepEqual(putCall?.body, { paused: false });
+  t.failPending((c) => c === putCall, Object.assign(new Error("Spending limit reached"), { status: 402 }));
+  await settle();
+  const billingBtn = walk(pop).find((n) => n.textContent === "Open billing");
+  assert.ok(billingBtn, "402 shows billing link");
+  billingBtn.onclick();
+  assert.equal(t.billingOpened(), 1);
+
+  // Inline delete confirmation -> DELETE /api/f/ada/schedules/42
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  assert.ok(walk(pop).some((n) => n.textContent === "Delete this series?"));
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  const delCall = t.calls.find((c) => c.method === "DELETE" && c.path === "/api/f/ada/schedules/42");
+  assert.ok(delCall, "confirmed delete calls DELETE /schedules/42");
+
+  // S8: Bottom Ask composer calls askAgent and preserves input if handoff fails
+  const askForm = walk(t.root).find((n) => n.className === "schedules-ask");
+  const askInput = walk(askForm).find((n) => n.className === "schedules-ask-input");
+  askInput.value = "Move Check inbox to 9am";
+  await askForm.onsubmit({ preventDefault() {} });
+  assert.equal(t.asked.length, 1);
+  assert.match(t.asked[0], /^About my schedules \(/);
+  assert.doesNotMatch(t.asked[0], /\*\*/, "chat displays plain text with no raw Markdown asterisks");
+  const expectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (expectedTz) {
+    assert.ok(t.asked[0].includes(expectedTz), `Ask message includes local IANA timezone ${expectedTz}, got: ${t.asked[0]}`);
+  }
+  assert.match(t.asked[0], /Move Check inbox to 9am/);
+  assert.equal(askInput.value, "", "clears only after handoff succeeds");
+  t.p.close();
+});
+
+test("Show paused off hides paused Repeating Band rows with no past runs, and List confirms multi-trigger pause (S1 & S12)", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const t = richPage([{ name: "feeds", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/feeds/schedules", { schedules: [] });
+  t.settlePending((c) => c.path === "/api/f/feeds/triggers", {
+    triggers: [
+      { cron: "*/5 * * * *", run: "sync_feeds", said: "every 5 minutes", paused: true },
+      { cron: "0 15 * * *", run: "digest", said: "every day at 15:00 UTC", paused: false, nextAt: fixedNow + 3600_000 },
+      { channel: "inbox", run: "digest", paused: false },
+    ],
+  });
+  await settle();
+  t.settlePending((c) => c.path.includes("/runs"), { runs: [] });
+  await settle();
+
+  // Paused repeating bar is visible initially
+  assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-repeat-bar")).length, 1);
+  // Turn Show paused OFF -> paused repeating bar with no past runs disappears (S12)
+  const showPausedCb = walk(t.root).find((n) => n.tag === "input" && n.parentNode?.children?.some((c) => c.textContent === "Show paused"));
+  showPausedCb.checked = false;
+  showPausedCb.onchange();
+  assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-repeat-bar")).length, 0, "paused repeating bar hidden when Show paused is off");
+
+  // S1: In List, clicking Pause on multi-trigger `digest` asks confirmation before POST /pause
+  const digestRowWrap = walk(t.root).find((n) => n.className === "schedules-row-wrap" && walk(n).some((c) => c.textContent === "digest"));
+  walk(digestRowWrap).find((n) => n.textContent === "Pause").onclick();
+  assert.equal(t.calls.filter((c) => c.method === "POST" && c.path === "/api/f/feeds/pause").length, 0);
+  const updatedWrap = walk(t.root).find((n) => n.className === "schedules-row-wrap" && walk(n).some((c) => c.textContent === "digest"));
+  assert.ok(walk(updatedWrap).some((n) => n.textContent.includes("channel trigger on inbox")));
+  walk(updatedWrap).find((n) => n.textContent === "Pause all (2)").onclick();
+  assert.equal(t.calls.filter((c) => c.method === "POST" && c.path === "/api/f/feeds/pause").length, 1);
+  t.p.close();
+});
+
+test("a phone's Sources drawer: one tap opens it, its button says so, and its ×, a press outside or Escape closes it", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const keys = [];
+  const prevAdd = globalThis.addEventListener;
+  const prevRemove = globalThis.removeEventListener;
+  globalThis.addEventListener = (type, fn) => { if (type === "keydown") keys.push(fn); };
+  globalThis.removeEventListener = () => {};
+  // the rail left open on a wide window earlier: a phone still starts closed
+  const store = new Map([["finite.schedules.rail.v1", "1"]]);
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) } });
+  try {
+    let narrow = true;
+    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], fixedNow, { isNarrow: () => narrow });
+    t.p.open();
+    t.settlePending((c) => c.path === "/api/f/ada/schedules", { schedules: [routine(1, "Morning brief", fixedNow + 3600_000, { cron: "0 15 * * *" })] });
+    t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+    await settle();
+    const find = (cls) => walk(t.root).find((n) => n.className === cls);
+    const railBtn = find("schedules-rail-btn");
+    assert.equal(find("schedules-rail").hidden, true, "a phone's drawer starts closed");
+    assert.equal(railBtn["aria-pressed"], "false", "and its button says so");
+    railBtn.onclick();
+    assert.equal(find("schedules-rail").hidden, false, "one tap opens it");
+    assert.equal(railBtn["aria-pressed"], "true");
+    assert.equal(find("schedules-rail-backdrop").hidden, false, "the grid beside it is dimmed");
+    walk(t.root).find((n) => n.className.includes("schedules-rail-close")).onclick();
+    assert.equal(find("schedules-rail").hidden, true, "its × closes it");
+    railBtn.onclick();
+    find("schedules-rail-backdrop").onclick();
+    assert.equal(find("schedules-rail").hidden, true, "a press outside closes it");
+    assert.equal(find("schedules-rail-backdrop").hidden, true);
+    railBtn.onclick();
+    for (const fn of keys) fn({ key: "Escape" });
+    assert.equal(find("schedules-rail").hidden, true, "Escape closes it");
+    assert.equal(find("schedules-ask-input").placeholder, "Ask about your week…", "a phone's Ask field is not cut mid-word");
+    assert.equal(store.get("finite.schedules.rail.v1"), "1", "a phone's taps leave the wide window's choice alone");
+    // back to a wide window: its rail is open as it was left
+    narrow = false;
+    walk(t.root).find((n) => n.className === "schedules-today").onclick();
+    assert.equal(find("schedules-rail").hidden, false, "the wide window's rail is as it was left, not as the drawer was");
+    assert.equal(railBtn["aria-pressed"], "true");
+    t.p.close();
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
+    else delete globalThis.localStorage;
+    globalThis.addEventListener = prevAdd;
+    globalThis.removeEventListener = prevRemove;
+  }
+});
+
+test("Month: a week's hidden repeating bars are one press away, in that week", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const t = richPage([{ name: "feeds", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/feeds/schedules", { schedules: [] });
+  t.settlePending((c) => c.path === "/api/f/feeds/triggers", {
+    triggers: ["a", "b", "c", "d"].map((run) => ({ cron: "*/5 * * * *", run, said: "every 5 minutes", paused: false, nextAt: fixedNow + 300_000 })),
+  });
+  await settle();
+  walk(t.root).find((n) => n.className === "schedules-view-btn" && n.dataset.view === "month").onclick();
+  const more = walk(t.root).filter((n) => n.className === "schedules-month-more-bars");
+  assert.ok(more.length > 0, "a week with four repeating jobs shows three and says how many more");
+  assert.equal(more[0].tag, "button", "and that line is a button");
+  more[0].onclick();
+  assert.equal(walk(t.root).find((n) => n.className === "schedules-view-btn" && n.dataset.view === "week")["aria-pressed"], "true", "it opens that week");
+  assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-repeat-bar")).length, 4, "where every repeating job has its bar");
+  t.p.close();
+});

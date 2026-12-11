@@ -2436,6 +2436,11 @@ pub struct ChannelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub mandate: Option<String>,
+    /// The scheduled minute (Unix ms, UTC) this firing was due for (FIN-1099).
+    /// Absent on any other record.
+    #[serde(default, rename = "dueAt", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub due_at: Option<i64>,
 }
 
 /// `POST /api/f/<name>/channels/<channel>` (the channel's `post` role): a
@@ -3226,9 +3231,15 @@ mod tests {
             asker: None,
             schedule: None,
             mandate: None,
+            due_at: None,
         };
         let text = serde_json::to_string(&record).unwrap();
         assert_eq!(text, format!(r#"{{"channel":"room","seq":7,"at":1,"principal":"platform","kind":"said","body":{stored}}}"#));
+        let fired = ChannelRecord { schedule: Some(42), due_at: Some(1_790_000_000_000), ..record };
+        let fired_json = serde_json::to_string(&fired).unwrap();
+        assert!(fired_json.contains(r#""schedule":42"#) && fired_json.contains(r#""dueAt":1790000000000"#), "{fired_json}");
+        let round: ChannelRecord = serde_json::from_str(&fired_json).unwrap();
+        assert_eq!((round.schedule, round.due_at), (Some(42), Some(1_790_000_000_000)));
     }
 
     /// Goal: who wrote a record says itself on the wire, and an older or a

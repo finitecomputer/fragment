@@ -573,9 +573,9 @@ addEventListener("message", async (event) => {
     rosterTo.set(event.source, origin);
     event.source.postMessage(rosterFor(name), origin);
     // a prompt pressed before its chat's page was there (`composeApp`)
-    const text = composing.get(name);
+    const pending = composing.get(name);
     composing.delete(name);
-    if (text !== undefined) event.source.postMessage({ fragment: KIND.compose, text }, origin);
+    if (pending !== undefined) event.source.postMessage({ fragment: KIND.compose, text: pending.text, ...(pending.preserve ? { preserve: true } : {}) }, origin);
     return;
   }
   const asker = event.source;
@@ -2323,28 +2323,33 @@ const composing = new Map();
 // nothing: `{fragment: KIND.compose, text}` to its frame, at its fragment's
 // origin (docs/api.md, The shell). On a phone the desktop's sheet goes, so
 // the composer is what shows.
-async function composeApp(text) {
+async function composeApp(text, opts = {}) {
   let name;
   try {
     name = await promptChat();
   } catch (e) {
-    return said("The chat was not made", e.message);
+    said("The chat was not made", e.message);
+    return false;
   }
-  if (!name) return notice("No agent yet", "Ask for an app once your agent is in your chat.");
+  if (!name) {
+    notice("No agent yet", "Ask for an app once your agent is in your chat.");
+    return false;
+  }
   viewer.close("prompts");
   if (layout.narrow) {
     layout.hide("right");
     layout.hide("left");
   }
-  composeIn(name, text);
+  composeIn(name, text, !!opts.preserve);
+  return true;
 }
-function composeIn(name, text) {
+function composeIn(name, text, preserve = false) {
   if (state.page || state.current !== name) openChat(name);
   const frame = state.frames.get(name);
   frame?.focus();
   const origin = frame && rosterTo.get(frame.contentWindow);
-  if (origin) frame.contentWindow.postMessage({ fragment: KIND.compose, text }, origin);
-  else composing.set(name, text);
+  if (origin) frame.contentWindow.postMessage({ fragment: KIND.compose, text, ...(preserve ? { preserve: true } : {}) }, origin);
+  else composing.set(name, { text, preserve });
 }
 
 // The same display-name editor for chats, agents and Apps.
@@ -2595,9 +2600,23 @@ function leaveHistory() {
 $("history-link").onclick = () => openHistory();
 
 // ---- the Schedules page (schedules-page.js): every scheduled job across
-// the person's own fragments, read-only, in the work area as History is ----
+// the person's own fragments — Calendar (Day / Week / Month) and List views,
+// past run history, Pause / Resume / Delete, and Ask about your week ----
 const schedulesPage = createSchedulesPage($("schedules-page"), {
-  api, el, seg, art: (name) => iconOf(name), named, fragments: () => state.fragments, openApp, leaveSidebar,
+  api,
+  el,
+  seg,
+  art: (name) => iconOf(name),
+  named,
+  titleOf,
+  colorOf: (name) => colorOf(agentOf(name) ?? name),
+  fragments: () => state.fragments,
+  openApp,
+  openChat,
+  askAgent: (text, opts) => composeApp(text, opts),
+  openBilling: () => openSettings(),
+  isNarrow: () => layout.narrow,
+  leaveSidebar,
 });
 function openSchedules(push = true) {
   if (push) at(SCHEDULES);
