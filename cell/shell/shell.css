@@ -988,14 +988,14 @@ label.settings-line { cursor: pointer; }
 .provider-state-name { white-space: nowrap; }
 .provider-account { font: var(--type-body-sm); color: var(--text-secondary); overflow-wrap: anywhere; }
 .provider-access { font: var(--type-body-sm); color: var(--text-secondary); }
-.provider-status .settings-actions { flex: none; margin: 0 0 0 auto; }
+.provider-status .settings-actions { flex: 0 1 auto; max-width: 100%; justify-content: flex-start; margin: 0 0 0 auto; }
 /* on a phone, its buttons go under what it says, side by side and the row's
    width, never past the sheet's edge */
 @media (max-width: 520px) {
   .provider-status .settings-actions { flex: 1 0 100%; margin: 2px 0 0; }
   .provider-status .settings-actions > button { flex: 1 1 auto; justify-content: center; }
 }
-.provider-status .quiet { font: var(--type-control); min-height: 32px; height: auto; padding: 5px 14px; border-radius: 999px; background: var(--bg-active); color: var(--text-primary); }
+.provider-status .quiet { font: var(--type-control); max-width: 100%; min-height: 32px; height: auto; padding: 5px 14px; border-radius: 999px; background: var(--bg-active); color: var(--text-primary); }
 .provider-status [data-action=disconnect], .provider-status [data-action=remove-key], .provider-status [data-action=remove-secret], .provider-status [data-action=confirm-remove-secret] { color: var(--danger-text); }
 .provider-details { display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px; padding: 0 2px; }
 .provider-detail { font: var(--type-body-sm); }
