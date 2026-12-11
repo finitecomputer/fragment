@@ -233,6 +233,10 @@ lists their templates:
 - `calories`: a food log you tell what you ate; a text step logs it.
 - `doc`: a page of writing its readers leave notes on, paragraph by
   paragraph, in the margin (Notes on a page, below).
+- `linear-chute`: a private (`only_you`) read-only Linear team or project
+  chute that captures issues, comments, and documents into a Brain's
+  `<wiki>/raw/linear/` archive using a lent `linear` connection (`LINEAR_TOKEN`)
+  and a Brain `ingest` grant (`docs/brain-ingest.md`).
 - `board`: an agent's designs side by side on one live canvas: pages at
   desktop, tablet and phone widths, and screenshots; a frame you change
   redraws on every open board. Its README.md, "Making frames (for
@@ -244,7 +248,7 @@ lists their templates:
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
-`inbox`, `calories`, `doc` is copied in as its first commit (`board`,
+`inbox`, `calories`, `doc`, `linear-chute` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
@@ -1395,6 +1399,11 @@ fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
 fragment grant add <name> <target> <op>  # grant an owned private app `job.invoke` access to `<target>/<op>` (owner in person); auto-enables default daily Gardener on first brain ingest chute
 fragment grant list <name>               fragment grant rm <name> <target> <op>
+fragment email status <brain>            # brain inbound email address, wiki, forwarding & stats
+fragment email enable|disable <brain> [--wiki W]   # turn inbound email capture on/off (owner in person)
+fragment email set <brain> [--wiki W | --default-wiki] [--allow EMAIL|@DOMAIN]... [--clear-allowed] [--alias ADDR | --clear-alias]
+fragment email forwarding enable|rotate|disable <brain> [--alias ADDR]   # rotatable `<brain>+<token>@<domain>` forwarding address
+fragment email confirmation <brain> [--clear]      # inspect or dismiss private pending Gmail forwarding confirmation
 fragment gardener status <brain>         # show brain Gardener cadence, agent, digest chat, FIN-720 health, last gardened, pending count
 fragment gardener set <brain> [--cadence off|hourly|daily|weekly] [--agent A] [--digest-chat C | --quiet]
 fragment gardener run <brain> [--force]  # trigger the brain's Gardener immediately ("Garden now")

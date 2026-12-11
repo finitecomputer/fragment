@@ -335,6 +335,8 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         // the Email binding: celld has no mailer, so a send fails
         mail_url: None,
         mail_from: None,
+        inbound_email_domain: None,
+        inbound_email_prefix: None,
         default_plan: Some(DEFAULT_PLAN.into()),
         // its client pays each model provider directly: a person's credit
         // is spent at the provider's price, with no hosted fee or margin

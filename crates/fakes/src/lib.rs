@@ -13,6 +13,7 @@
 
 pub mod codestorage;
 pub mod http;
+pub mod linear;
 pub mod mail;
 pub mod mover;
 pub mod observability;

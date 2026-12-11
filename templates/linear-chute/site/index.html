@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Linear Chute</title>
+  <link rel="stylesheet" href="./__fragment.css">
+  <style>
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: 1rem; }
+    .title-row { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
+    .badge { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .55rem; border-radius: 999px; font-size: var(--text-sm); font-weight: 600; background: color-mix(in srgb, var(--success) 15%, transparent); color: var(--success); border: 1px solid color-mix(in srgb, var(--success) 32%, transparent); }
+    .badge.warn { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+    .badge.err { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, transparent); }
+    .subtitle { margin: 0 0 1rem; color: var(--muted); font-size: var(--text-sm); }
+    .card { padding: 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); margin-bottom: 1rem; }
+    .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .75rem; }
+    .card-head h2 { margin: 0; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+    .field { display: flex; flex-direction: column; gap: .3rem; min-width: 0; }
+    .field.full { grid-column: 1 / -1; }
+    .field label { font-size: var(--text-sm); font-weight: 600; color: var(--fg); }
+    .field .help { font-size: var(--text-sm); color: var(--muted); margin: 0; }
+    .checks { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; padding-top: .25rem; }
+    .check { display: inline-flex; align-items: center; gap: .45rem; font-size: .9375rem; cursor: pointer; }
+    .actions { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; margin-top: 1rem; }
+    button.secondary { background: var(--soft); color: var(--fg); border: 1px solid var(--line-strong); }
+    button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: .6rem; margin-bottom: .75rem; }
+    .stat { padding: .6rem .75rem; border-radius: calc(var(--radius) - 2px); background: var(--soft); min-width: 0; }
+    .stat-label { font-size: var(--text-sm); color: var(--muted); }
+    .stat-value { font-weight: 600; font-family: var(--font-mono); font-size: .875rem; overflow-wrap: anywhere; margin-top: .15rem; }
+    .banner { padding: .7rem .85rem; border-radius: calc(var(--radius) - 2px); font-size: var(--text-sm); margin-bottom: .75rem; overflow-wrap: anywhere; }
+    .banner.error { background: color-mix(in srgb, var(--danger) 12%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); color: var(--danger); }
+    .banner.info { background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent); color: var(--fg); }
+    .steps { margin: .4rem 0 0; padding-left: 1.25rem; color: var(--muted); font-size: var(--text-sm); line-height: 1.55; }
+    .steps li + li { margin-top: .35rem; }
+    .mono { font-family: var(--font-mono); font-size: .85em; overflow-wrap: anywhere; }
+    .note { margin: .5rem 0 0; color: var(--muted); font-size: var(--text-sm); }
+    @media (max-width: 540px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="title-row">
+        <h1>Linear Chute</h1>
+        <span class="badge" id="posture-badge">Read-only queries</span>
+        <span class="badge warn" id="state-badge" hidden>Not configured</span>
+      </div>
+      <button id="sync-btn" type="button" disabled>Sync now</button>
+    </header>
+    <p class="subtitle">Captures one Linear team or project into a Brain's <code>raw/linear/</code> archive. Private (<strong>Only you</strong>), ephemeral job runs, read-only GraphQL queries only.</p>
+
+    <section class="card" id="status-card">
+      <div class="card-head">
+        <h2>Sync status</h2>
+        <span class="mono" id="workspace-label"></span>
+      </div>
+      <div class="banner error" id="error-banner" hidden></div>
+      <div class="banner info" id="notice-banner" hidden></div>
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-label">Last sync</div>
+          <div class="stat-value" id="stat-last-sync">Never</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Captured / Deduped</div>
+          <div class="stat-value" id="stat-counts">0 / 0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Issues cursor</div>
+          <div class="stat-value" id="stat-issues-cursor">—</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Docs cursor</div>
+          <div class="stat-value" id="stat-docs-cursor">—</div>
+        </div>
+      </div>
+      <p class="note" id="commit-note"></p>
+      <div class="actions">
+        <button id="discover-btn" class="secondary" type="button">Load teams &amp; projects</button>
+        <button id="reset-btn" class="ghost" type="button" disabled>Reset cursors</button>
+        <button id="clear-btn" class="ghost" type="button" disabled>Clear config</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Funnel configuration</h2>
+      </div>
+      <form id="config-form">
+        <div class="grid">
+          <div class="field">
+            <label for="scope-type">Linear scope</label>
+            <select id="scope-type" name="scopeType">
+              <option value="team">Team board</option>
+              <option value="project">Project</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="scope-pick" id="scope-pick-label">Team</label>
+            <select id="scope-pick" name="scopePick">
+              <option value="">Load teams &amp; projects first…</option>
+            </select>
+          </div>
+
+          <div class="field full">
+            <label for="scope-id">Selected Linear ID</label>
+            <input id="scope-id" name="scopeId" type="text" placeholder="UUID of Linear team or project" required autocomplete="off">
+            <p class="help">Filled automatically when you pick above, or paste a Linear team/project UUID directly.</p>
+          </div>
+
+          <div class="field">
+            <label for="brain">Target Brain fragment</label>
+            <input id="brain" name="brain" type="text" placeholder="support-brain--a1b2" required autocomplete="off">
+            <p class="help">Full fragment name (<code>label--suffix</code>) granted <code>ingest</code>.</p>
+          </div>
+
+          <div class="field">
+            <label for="wiki">Target wiki folder</label>
+            <input id="wiki" name="wiki" type="text" placeholder="support" required autocomplete="off">
+            <p class="help">Existing top-level folder in the Brain (writes <code>&lt;wiki&gt;/raw/linear/</code>).</p>
+          </div>
+
+          <div class="field full">
+            <label>Capture content</label>
+            <div class="checks">
+              <label class="check"><input id="include-issues" type="checkbox" checked> Issues &amp; comments</label>
+              <label class="check"><input id="include-docs" type="checkbox" checked> Project documents</label>
+              <label class="check"><input id="enabled" type="checkbox" checked> Auto-sync every 15 min</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="save-btn" type="submit">Save configuration</button>
+          <span class="note" id="save-feedback"></span>
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>One-time setup</h2>
+      <p class="note">Keep this chute private (<strong>Only you</strong>). Linear's <strong>Read only</strong> connection scope is all it needs.</p>
+      <ol class="steps">
+        <li>Connect Linear in <strong>Settings → Connections → Linear</strong> (Read only is sufficient) and lend it to this chute as <code>LINEAR_TOKEN</code>, or run <code class="mono" id="cmd-lend">fragment connection lend linear &lt;this-chute&gt; LINEAR_TOKEN</code>.</li>
+        <li>Grant this chute permission to call <code>ingest</code> on your Brain: <code class="mono" id="cmd-grant">fragment grant add &lt;this-chute&gt; &lt;brain--suffix&gt; ingest</code>.</li>
+        <li>Click <strong>Load teams &amp; projects</strong> above, choose one team or project, and save.</li>
+      </ol>
+    </section>
+  </main>
+
+  <script type="module">
+    import * as fragment from "./__fragment.js";
+
+    const $ = (id) => document.getElementById(id);
+    const scopeTypeEl = $("scope-type");
+    const scopePickEl = $("scope-pick");
+    const scopePickLabelEl = $("scope-pick-label");
+    const scopeIdEl = $("scope-id");
+    const brainEl = $("brain");
+    const wikiEl = $("wiki");
+    const includeIssuesEl = $("include-issues");
+    const includeDocsEl = $("include-docs");
+    const enabledEl = $("enabled");
+    const syncBtn = $("sync-btn");
+    const discoverBtn = $("discover-btn");
+    const resetBtn = $("reset-btn");
+    const clearBtn = $("clear-btn");
+    const saveBtn = $("save-btn");
+    const saveFeedback = $("save-feedback");
+    const errorBanner = $("error-banner");
+    const noticeBanner = $("notice-banner");
+    const stateBadge = $("state-badge");
+
+    let latestStatus = null;
+    let formDirty = false;
+    let discoverPending = false;
+    let syncPending = false;
+
+    const hostLabel = location.hostname.split(".")[0];
+    if (hostLabel && hostLabel.includes("--")) {
+      $("cmd-lend").textContent = `fragment connection lend linear ${hostLabel} LINEAR_TOKEN`;
+      $("cmd-grant").textContent = `fragment grant add ${hostLabel} <brain--suffix> ingest`;
+    }
+
+    function fmtTime(ms) {
+      if (!ms) return "Never";
+      try {
+        return new Date(ms).toLocaleString();
+      } catch {
+        return String(ms);
+      }
+    }
+
+    function fmtCursor(stream) {
+      if (!stream) return "—";
+      if (stream.cursor) {
+        return stream.since ? `${stream.since.slice(0, 10)} (paging…)` : "Backfilling…";
+      }
+      if (stream.since) return stream.since.replace("T", " ").replace(/\.\d+Z$/, "Z");
+      return "Not synced";
+    }
+
+    function currentScopeLabel() {
+      const opt = scopePickEl.selectedOptions[0];
+      if (opt && opt.value === scopeIdEl.value.trim() && opt.textContent) {
+        return opt.textContent;
+      }
+      return scopeIdEl.value.trim();
+    }
+
+    function populatePicker(targets, scopeType, selectedId) {
+      scopePickLabelEl.textContent = scopeType === "project" ? "Project" : "Team";
+      const list = scopeType === "project" ? (targets?.projects || []) : (targets?.teams || []);
+      const options = [];
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = list.length > 0
+        ? (scopeType === "project" ? "Choose a Linear project…" : "Choose a Linear team…")
+        : "Load teams & projects first…";
+      options.push(placeholder);
+
+      for (const item of list) {
+        const opt = document.createElement("option");
+        opt.value = item.id;
+        opt.textContent = scopeType === "project"
+          ? `${item.name}${item.state ? ` (${item.state})` : ""}`
+          : `${item.key} · ${item.name}`;
+        options.push(opt);
+      }
+      scopePickEl.replaceChildren(...options);
+      if (selectedId && list.some((i) => i.id === selectedId)) {
+        scopePickEl.value = selectedId;
+      } else {
+        scopePickEl.value = "";
+      }
+    }
+
+    function render(status) {
+      latestStatus = status;
+      const { config, streams, targets, telemetry } = status;
+
+      if (targets?.organization?.name || targets?.viewer?.name) {
+        const parts = [];
+        if (targets.organization?.name) parts.push(targets.organization.name);
+        if (targets.viewer?.name) parts.push(targets.viewer.name);
+        $("workspace-label").textContent = parts.join(" · ");
+      } else {
+        $("workspace-label").textContent = "";
+      }
+
+      if (telemetry.syncing || syncPending) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge warn";
+        stateBadge.textContent = "Syncing…";
+      } else if (telemetry.lastError) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge err";
+        stateBadge.textContent = "Sync error";
+      } else if (!config) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge warn";
+        stateBadge.textContent = "Not configured";
+      } else if (!config.enabled) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge warn";
+        stateBadge.textContent = "Paused";
+      } else if (telemetry.hasMore) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge warn";
+        stateBadge.textContent = "Backfilling";
+      } else {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge";
+        stateBadge.textContent = "Active";
+      }
+
+      const activeErr = telemetry.lastError || telemetry.discoverError;
+      if (activeErr) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = activeErr;
+      } else {
+        errorBanner.hidden = true;
+        errorBanner.textContent = "";
+      }
+
+      if (telemetry.hasMore && !activeErr) {
+        noticeBanner.hidden = false;
+        noticeBanner.textContent = "More Linear pages remain in the current backfill. Click Sync now or wait for the next 15-minute tick.";
+      } else if (config && !telemetry.lastSyncAt && !activeErr) {
+        noticeBanner.hidden = false;
+        noticeBanner.textContent = `Configured for ${config.scopeLabel} → ${config.brain}/${config.wiki}/raw/linear/. Click Sync now to run the first capture.`;
+      } else {
+        noticeBanner.hidden = true;
+        noticeBanner.textContent = "";
+      }
+
+      $("stat-last-sync").textContent = fmtTime(telemetry.lastSuccessAt || telemetry.lastSyncAt);
+      $("stat-counts").textContent = `${telemetry.totalCreated} / ${telemetry.totalDuplicates}`;
+      $("stat-issues-cursor").textContent = config?.includeIssues === false ? "Off" : fmtCursor(streams?.issues);
+      $("stat-docs-cursor").textContent = config?.includeDocs === false ? "Off" : fmtCursor(streams?.docs);
+      $("commit-note").textContent = telemetry.lastCommit
+        ? `Last confirmed Brain commit: ${telemetry.lastCommit.slice(0, 12)} (${telemetry.syncCount} completed syncs)`
+        : "No Brain commits recorded yet.";
+
+      syncBtn.disabled = !config || telemetry.syncing || syncPending;
+      resetBtn.disabled = !config || telemetry.syncing;
+      clearBtn.disabled = !config || telemetry.syncing;
+      discoverBtn.disabled = discoverPending;
+
+      if (!formDirty) {
+        const st = config?.scopeType || scopeTypeEl.value || "team";
+        scopeTypeEl.value = st;
+        populatePicker(targets, st, config?.scopeId || "");
+        scopeIdEl.value = config?.scopeId || "";
+        brainEl.value = config?.brain || "";
+        wikiEl.value = config?.wiki || "";
+        includeIssuesEl.checked = config ? Boolean(config.includeIssues) : true;
+        includeDocsEl.checked = config ? Boolean(config.includeDocs) : true;
+        enabledEl.checked = config ? Boolean(config.enabled) : true;
+      } else {
+        populatePicker(targets, scopeTypeEl.value, scopeIdEl.value.trim());
+      }
+
+      if (config?.brain && hostLabel && hostLabel.includes("--")) {
+        $("cmd-grant").textContent = `fragment grant add ${hostLabel} ${config.brain} ingest`;
+      }
+    }
+
+    scopeTypeEl.addEventListener("change", () => {
+      formDirty = true;
+      scopeIdEl.value = "";
+      populatePicker(latestStatus?.targets, scopeTypeEl.value, "");
+    });
+
+    scopePickEl.addEventListener("change", () => {
+      formDirty = true;
+      if (scopePickEl.value) {
+        scopeIdEl.value = scopePickEl.value;
+      }
+    });
+
+    for (const el of [scopeIdEl, brainEl, wikiEl, includeIssuesEl, includeDocsEl, enabledEl]) {
+      el.addEventListener("input", () => { formDirty = true; });
+      el.addEventListener("change", () => { formDirty = true; });
+    }
+
+    $("config-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      saveBtn.disabled = true;
+      saveFeedback.textContent = "Saving…";
+      try {
+        await fragment.call("configure", {
+          scopeType: scopeTypeEl.value,
+          scopeId: scopeIdEl.value.trim(),
+          scopeLabel: currentScopeLabel(),
+          includeIssues: includeIssuesEl.checked,
+          includeDocs: includeDocsEl.checked,
+          brain: brainEl.value.trim(),
+          wiki: wikiEl.value.trim(),
+          enabled: enabledEl.checked,
+        });
+        formDirty = false;
+        saveFeedback.textContent = "Saved.";
+      } catch (err) {
+        saveFeedback.textContent = err.message || "Could not save configuration.";
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    discoverBtn.addEventListener("click", async () => {
+      discoverPending = true;
+      discoverBtn.disabled = true;
+      discoverBtn.textContent = "Loading…";
+      try {
+        await fragment.call("discover", {});
+      } catch (err) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = err.message || "Failed to start discovery.";
+      } finally {
+        discoverPending = false;
+        discoverBtn.disabled = false;
+        discoverBtn.textContent = "Load teams & projects";
+      }
+    });
+
+    syncBtn.addEventListener("click", async () => {
+      syncPending = true;
+      syncBtn.disabled = true;
+      syncBtn.textContent = "Syncing…";
+      try {
+        await fragment.call("sync", { force: true });
+      } catch (err) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = err.message || "Failed to start sync.";
+      } finally {
+        syncPending = false;
+        syncBtn.textContent = "Sync now";
+        if (latestStatus) render(latestStatus);
+      }
+    });
+
+    resetBtn.addEventListener("click", async () => {
+      resetBtn.disabled = true;
+      try {
+        await fragment.call("reset_cursors", {});
+      } catch (err) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = err.message || "Could not reset cursors.";
+      } finally {
+        if (latestStatus) render(latestStatus);
+      }
+    });
+
+    clearBtn.addEventListener("click", async () => {
+      clearBtn.disabled = true;
+      try {
+        await fragment.call("clear_config", {});
+        formDirty = false;
+      } catch (err) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = err.message || "Could not clear config.";
+      } finally {
+        if (latestStatus) render(latestStatus);
+      }
+    });
+
+    fragment.live("status", {}, render, (err) => {
+      errorBanner.hidden = false;
+      errorBanner.textContent = err.message || "Could not load status.";
+    });
+  </script>
+</body>
+</html>

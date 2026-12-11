@@ -51,17 +51,16 @@ fragment login --host {{platform}}
 ```
 
 Once per machine. It prints a code and opens {{platform}}/cli, where
-your person signs in and types it (both show the key's ending); it says
-whose account it acts as, and keeps the host. With no browser,
-`--no-wait` prints the code and the page: give both to your person (ten
-minutes, once), then run `fragment login` again; paired, it says whose
-it is. From then on the CLI acts as them. Their account must make apps:
-a guest only edits what is shared with them.
+your person signs in and enters it (both show the key's ending), then
+saves the host. With no browser, `--no-wait` prints the code and URL
+(valid ten minutes, once); give both to your person, then run `fragment
+login` again. Their account must allow creating apps; guests only edit
+shared ones.
 
 ## Build, deploy, share
 
 ```
-fragment init my-app --template todo --title "My app"   # a folder, live, prints its links; templates: blank|board|calories|doc|inbox|notes|slides|todo
+fragment init my-app --template todo --title "My app"   # a folder, live, prints its links; templates: blank|board|calories|doc|inbox|linear-chute|notes|slides|todo
 fragment deploy my-app --dir my-app              # after an edit: sync the folder, then put it live
 fragment status my-app                           # its links, its live commit, why its code was refused, its page's errors
 fragment events my-app --tail 30                 # what happened there: believe it over your memory
@@ -69,7 +68,7 @@ fragment call my-app add --input '{"text":"hi"}' # one of its operations
 fragment visibility my-app link                  # public | link (anyone with the share link) | members
 fragment members add my-app bea@example.com --role editor   # by email; viewer | editor
 fragment list                                    # your person's fragments
-fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc
+fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc|linear-chute
 fragment write <name> site/index.html --from index.html     # one text file to main
 fragment deploy <name>                           # main goes live: the site and the app
 fragment mcp <name> [--write]                    # its described operations as an MCP server's tools

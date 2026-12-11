@@ -55,6 +55,7 @@ mod computer;
 mod deliveries;
 mod diagnose;
 mod doors;
+mod email_chute;
 mod reach;
 mod ended;
 mod cs;
@@ -125,6 +126,8 @@ use routed::{Credential, Routed, Signed};
 #[cfg(feature = "computer")]
 pub use computer::ComputerCell;
 pub use computer::ComputerEgress;
+#[cfg(feature = "cell")]
+pub use email_chute::InboundEmail;
 #[cfg(feature = "finite_agent")]
 pub use finite_agent::FiniteAgentCell;
 pub use finite_agent::PlatformEgress;

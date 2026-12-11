@@ -150,6 +150,13 @@ struct Deployment {
     /// Sending (`wrangler email sending enable <domain>`). Without it, the
     /// deployment sends no mail.
     mail_from: Option<String>,
+    /// Apex domain routed via Cloudflare Email Routing catch-all to this
+    /// Worker's `email()` handler (`FRAGMENT_INBOUND_EMAIL_DOMAIN`; FIN-1123).
+    /// Production: `finite.place`; preview: `finite.build`.
+    inbound_email_domain: Option<String>,
+    /// Optional local-part prefix for preview branch routing on a shared
+    /// inbound email domain (`FRAGMENT_INBOUND_EMAIL_PREFIX`, e.g. `p5.`).
+    inbound_email_prefix: Option<String>,
     /// Computers (docs/computers.md): the images they run, and the one a
     /// new computer is pinned to. Without it, the deployment makes none.
     computers: Option<Computers>,
@@ -821,6 +828,18 @@ fn checked(d: Deployment) -> Result<Deployment> {
     }
     if let Some(f) = &d.mail_from {
         fragment_core::mail::Sender::parse(f).map_err(|e| anyhow::anyhow!("mail_from: {e}"))?;
+    }
+    if let Some(dom) = &d.inbound_email_domain {
+        let dom = dom.trim().trim_start_matches('.').to_ascii_lowercase();
+        anyhow::ensure!(fragment_core::email_chute::valid_domain(&dom), "inbound_email_domain: {dom:?} is not a valid DNS domain");
+    }
+    if let Some(prefix) = &d.inbound_email_prefix {
+        let prefix = prefix.trim().to_ascii_lowercase();
+        anyhow::ensure!(
+            d.inbound_email_domain.is_some(),
+            "inbound_email_prefix requires inbound_email_domain to be set"
+        );
+        anyhow::ensure!(fragment_core::email_chute::valid_prefix(&prefix), "inbound_email_prefix: {prefix:?} must be 1 to 32 of a-z, 0-9, -, . and _");
     }
     if let Some(c) = &d.connectors {
         fragment_core::connectors::Policy::new(c.clone()).map_err(|e| anyhow::anyhow!("connectors: {e}"))?;
@@ -1823,6 +1842,12 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     if let Some(f) = &d.mail_from {
         v.insert("FRAGMENT_MAIL_FROM".into(), json!(f.trim()));
     }
+    if let Some(dom) = &d.inbound_email_domain {
+        v.insert("FRAGMENT_INBOUND_EMAIL_DOMAIN".into(), json!(dom.trim().trim_start_matches('.').to_ascii_lowercase()));
+    }
+    if let Some(prefix) = &d.inbound_email_prefix {
+        v.insert("FRAGMENT_INBOUND_EMAIL_PREFIX".into(), json!(prefix.trim().to_ascii_lowercase()));
+    }
     if let Some(s) = &d.stripe {
         if let Some(p) = &s.portal {
             v.insert("FRAGMENT_STRIPE_PORTAL".into(), json!(p));
@@ -2274,6 +2299,8 @@ mod tests {
             upload_max_bytes: None,
             egress_allow: vec![],
             mail_from: None,
+            inbound_email_domain: None,
+            inbound_email_prefix: None,
             computers: None,
             doors: None,
             connectors: None,
@@ -3512,6 +3539,29 @@ mod tests {
             let why = format!("{:#}", load(&config_file("mail-invalid", &v)).err().unwrap());
             assert!(why.contains("mail_from:"), "{why}");
         }
+    }
+
+    #[test]
+    fn inbound_email_domain_and_prefix_render_and_validate() {
+        let text = fs::read_to_string(devstack::repo_root().join("deploy/e2e.jsonc")).unwrap();
+        let mut v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
+        let rendered = |v: &Value, test: &str| {
+            let d = load(&config_file(test, v)).unwrap();
+            worker_config(&d, &names(&d, Some("p5")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap()
+        };
+        let none = rendered(&v, "inbound-email-none");
+        assert!(none["vars"].get("FRAGMENT_INBOUND_EMAIL_DOMAIN").is_none());
+        v["inbound_email_domain"] = json!(" Finite.Build ");
+        v["inbound_email_prefix"] = json!("p5.");
+        let cell = rendered(&v, "inbound-email-set");
+        assert_eq!(cell["vars"]["FRAGMENT_INBOUND_EMAIL_DOMAIN"], "finite.build");
+        assert_eq!(cell["vars"]["FRAGMENT_INBOUND_EMAIL_PREFIX"], "p5.");
+        v.as_object_mut().unwrap().remove("inbound_email_domain");
+        let why = format!("{:#}", load(&config_file("inbound-email-prefix-only", &v)).err().unwrap());
+        assert!(why.contains("inbound_email_prefix requires inbound_email_domain"), "{why}");
+        v["inbound_email_domain"] = json!("not a domain");
+        let why = format!("{:#}", load(&config_file("inbound-email-bad-domain", &v)).err().unwrap());
+        assert!(why.contains("inbound_email_domain:"), "{why}");
     }
 
     /// Finite's own deployment's `models` (deploy/example.jsonc; decision

@@ -1234,7 +1234,7 @@ label.settings-line { cursor: pointer; }
 .app-delete-actions .danger { border-color: transparent; background: var(--danger-text); color: var(--bg-window); }
 .app-delete-actions button:disabled { opacity: .45; cursor: default; }
 .app-row-panel { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin: 2px 0 0 54px; padding: 20px; background: var(--bg-window); border: 1px solid var(--border); border-radius: 10px; }
-.app-row-panel[data-share-editor], .app-row-panel[data-address-editor], .app-row-panel[data-gardener-editor] { display: block; }
+.app-row-panel[data-share-editor], .app-row-panel[data-address-editor], .app-row-panel[data-email-editor], .app-row-panel[data-gardener-editor] { display: block; }
 .app-row-panel h2 { margin: 0 0 12px; font-size: 13px; font-weight: 600; }
 .icon-editor { min-width: 0; }
 .icon-editor .icon-current { height: 64px; width: 64px; margin-bottom: 12px; background: none; }
@@ -1287,6 +1287,28 @@ label.settings-line { cursor: pointer; }
 .app-reach-note { margin: 6px 0 0; font-size: 12.5px; }
 .app-reach-line { color: var(--text-secondary); }
 .app-reach-agents { margin: 4px 0 0; font-size: 13.5px; }
+/* a brain's email chute panel (apps-page.js, FIN-1123) */
+.app-email { display: flex; flex-direction: column; gap: 12px; }
+.app-email h2 { margin: 2px 0 0; font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+.app-email-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card); }
+.app-email-toggle-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 13px; }
+.app-email-toggle-copy strong { font-weight: 600; color: var(--text-primary); }
+.app-email-block { display: flex; flex-direction: column; gap: 6px; }
+.app-email-fwd { padding-top: 10px; border-top: 1px solid var(--border); }
+.app-email-label { font-size: 12.5px; font-weight: 500; color: var(--text-secondary); }
+.app-email-addr { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-card); }
+.app-email-addr code { flex: 1; min-width: 0; font: 500 12.5px/1.4 "JetBrains Mono", monospace; overflow-wrap: anywhere; color: var(--text-primary); }
+.app-email-note, .app-email-said, .app-email-stats { margin: 0; font-size: 12.5px; }
+.app-email-form { display: flex; flex-direction: column; gap: 10px; }
+.app-email-field { display: flex; flex-direction: column; gap: 5px; }
+.app-email-field input, .app-email-field textarea { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg-card); color: var(--text-primary); font: inherit; font-size: 13px; }
+.app-email-field textarea { font-family: "JetBrains Mono", monospace; font-size: 12.5px; resize: vertical; }
+.app-email-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.app-email .quiet { padding: 6px 12px; border-radius: 999px; font-size: 12px; background: var(--bg-active); }
+.app-email-confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--accent-blue); border-radius: 10px; background: var(--bg-card); font-size: 13px; }
+.app-email-confirm p { margin: 0; font-size: 12.5px; }
+.app-email-code code { font: 600 13px/1.4 "JetBrains Mono", monospace; }
+.app-email-link { text-decoration: none; color: var(--text-primary); display: inline-flex; align-items: center; }
 .app-gardener-line { color: var(--text-secondary); }
 .app-gardener-line.warn { color: var(--danger, #b42318); font-weight: 500; }
 .app-gardener { display: flex; flex-direction: column; gap: 12px; }
