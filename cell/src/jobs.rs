@@ -122,6 +122,9 @@ const FETCH_HEADERS_MAX: usize = 64;
 /// Paths a file trigger passes its run (the rest are counted).
 const FILES_INPUT_MAX: usize = 200;
 const ERROR_MAX_CHARS: usize = 2000;
+/// Delivery window for an `ephemeral: true` job's output before `runs.output`
+/// is scrubbed to NULL (FIN-1102/1103/1104 live connectors).
+const EPHEMERAL_JOB_OUTPUT_TTL_MS: i64 = 60_000;
 
 pub(crate) struct NewRun<'a> {
     pub op: &'a str,
@@ -216,9 +219,31 @@ pub(crate) struct RunRow {
     pub error: Option<String>,
     /// The app's code (its loader id) this attempt took its first step on.
     pub code: Option<String>,
+    /// When an ephemeral job's temporary `output` expires (`0` while in-flight,
+    /// `finished_at + EPHEMERAL_JOB_OUTPUT_TTL_MS` once succeeded, `None` for normal runs).
+    pub output_expires_at: Option<i64>,
 }
 
 impl RunRow {
+    /// A delegated run belongs to that exact invocation and its direct asker.
+    fn initiated_by(&self, caller: &Caller) -> bool {
+        caller.signed.as_ref().is_some_and(|s| {
+            let same = |a: &str, b: &str| npub::display(a) == npub::display(b);
+            let acting = s.acting_for.as_deref();
+            let asked = self.acting_for();
+            let exact = same(&s.id, &self.principal) && match (acting, asked) {
+                (None, None) => true,
+                (Some(a), Some(b)) => same(a, b),
+                _ => false,
+            };
+            exact || (acting.is_none() && asked.is_some_and(|a| same(&s.id, a)))
+        })
+    }
+
+    fn private_to_other(&self, caller: &Caller) -> bool {
+        self.output_expires_at.is_some() && !self.initiated_by(caller)
+    }
+
     /// Whom it acts for, as its app is told (`ops::told`) and its calls
     /// ask: whom its agent acted for, its owner too; one from before the
     /// column has its other asker alone, if any (no evidence of more).
@@ -227,7 +252,7 @@ impl RunRow {
     }
 }
 
-const RUN_COLUMNS: &str = "id, op, via, trigger, principal, asker, acting_for, role, depth, status, attempt, created_at, finished_at, error, code";
+const RUN_COLUMNS: &str = "id, op, via, trigger, principal, asker, acting_for, role, depth, status, attempt, created_at, finished_at, error, code, output_expires_at";
 /// What a run's paid steps were charged (`charges`, ai.rs).
 const RUN_COST: &str = "(SELECT SUM(micros) FROM charges WHERE charges.run = runs.id) AS cost_micros";
 
@@ -254,6 +279,7 @@ fn run_row(r: &Value) -> RunRow {
         finished_at: r["finished_at"].as_i64(),
         error: r["error"].as_str().map(str::to_string),
         code: r["code"].as_str().map(str::to_string),
+        output_expires_at: r["output_expires_at"].as_i64(),
     };
     assert!(row.attempt >= 1, "a run's attempts count from 1: {r}");
     row
@@ -330,6 +356,15 @@ impl StepRow {
 pub(crate) enum Admits {
     Token(String),
     Code { inbox: InboxDecl, headers: Headers },
+}
+
+// The strictest credential in a request determines the final sharing
+// check. Only-you connections also satisfy a Vault secret's link rule.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum FillKind {
+    Own,
+    VaultSecret,
+    Connection(Option<Vec<String>>),
 }
 
 /// What app code is handed of a record (a trigger's run, an inbox's
@@ -444,9 +479,12 @@ impl FragmentCell {
         };
         let opt = |s: Option<&str>| s.map_or(SqlStorageValue::Null, SqlStorageValue::from);
         let finished = if blocked.is_some() { SqlStorageValue::Integer(now) } else { SqlStorageValue::Null };
+        // Persist ephemeral policy on the run at creation so later manifest edits
+        // cannot widen read access or bypass expiry scrubbing.
+        let output_expires_at = if self.op_ephemeral(r.op) { SqlStorageValue::Integer(0) } else { SqlStorageValue::Null };
         let rows = self.rows(
-            "INSERT INTO runs (op, via, trigger, principal, asker, acting_for, role, depth, call_id, input_sha, input, status, attempt, error, created_at, finished_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) RETURNING id",
+            "INSERT INTO runs (op, via, trigger, principal, asker, acting_for, role, depth, call_id, input_sha, input, status, attempt, error, created_at, finished_at, output_expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) RETURNING id",
             vec![
                 r.op.into(),
                 r.via.as_str().into(),
@@ -463,6 +501,7 @@ impl FragmentCell {
                 opt(blocked.as_deref()),
                 SqlStorageValue::Integer(now),
                 finished,
+                output_expires_at,
             ],
         )?;
         // A blocked run is its own record (no event each: a paused inbox would flood the log).
@@ -595,19 +634,39 @@ impl FragmentCell {
     }
 
     /// Records a run's outcome (once: a second report is ignored).
-    fn finish_run(&self, run: &RunRow, outcome: Result<Value, String>) -> CellResult<()> {
+    /// Returns the ephemeral output expiry timestamp when an ephemeral output
+    /// was persisted so the caller can arm the alarm for its cleanup.
+    fn finish_run(&self, run: &RunRow, outcome: Result<Value, String>) -> CellResult<Option<i64>> {
         let (id, attempt, op) = (run.id, run.attempt, run.op.as_str());
         let (status, output, error) = match &outcome {
             Ok(v) => (RunStatus::Succeeded, SqlStorageValue::from(v.to_string()), SqlStorageValue::Null),
             Err(e) => (RunStatus::Held, SqlStorageValue::Null, SqlStorageValue::from(clip(e))),
         };
         let now = js::now_ms();
+        // Monotonic for unfinished/replayed runs: a run started as ephemeral stays
+        // ephemeral even if the manifest drops `ephemeral`, and an unfinished/replayed
+        // run completing under a newly ephemeral op is marked ephemeral (Council S13/A30).
+        // Already-completed ordinary runs never re-enter `finish_run` and `run_api`
+        // honors ONLY `run.output_expires_at` (Council A26).
+        let ephemeral = run.output_expires_at.is_some() || self.op_ephemeral(op);
+        let expires_at = match (&outcome, ephemeral) {
+            (Ok(_), true) => Some(now + EPHEMERAL_JOB_OUTPUT_TTL_MS),
+            _ => None,
+        };
+        let expires_bind = match (expires_at, ephemeral) {
+            (Some(t), _) => SqlStorageValue::Integer(t),
+            (None, true) => SqlStorageValue::Integer(0),
+            (None, false) => SqlStorageValue::Null,
+        };
+        // Only success has a positive deadline. Shed its input atomically,
+        // keeping the call ID and hash for retries (run_retention::RUNS_SHED_SQL).
         let changed = self.rows(
-            "UPDATE runs SET status = ?, output = ?, error = ?, finished_at = ? WHERE id = ? AND attempt = ? AND status IN ('queued', 'running') RETURNING id",
-            vec![status.as_str().into(), output, error, SqlStorageValue::Integer(now), SqlStorageValue::Integer(id), SqlStorageValue::Integer(attempt.into())],
+            "UPDATE runs SET status = ?, output = ?, error = ?, finished_at = ?, output_expires_at = ?,
+             input = CASE WHEN ?5 > 0 THEN 'null' ELSE input END WHERE id = ? AND attempt = ? AND status IN ('queued', 'running') RETURNING id",
+            vec![status.as_str().into(), output, error, SqlStorageValue::Integer(now), expires_bind, SqlStorageValue::Integer(id), SqlStorageValue::Integer(attempt.into())],
         )?;
         if changed.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // No callback of this attempt is answered from here on, and a
         // replay takes its steps afresh: the kept answers go.
@@ -621,9 +680,10 @@ impl FragmentCell {
             Err(e) => {
                 // the event log and a pause's reason are every viewer's: a
                 // run's error goes there only when a viewer may see it
-                let said = match self.input_shown(Role::Viewer, run)? {
-                    true => clip(&e),
-                    false => "its error is withheld (it may hold a record of a channel viewers do not read)".to_string(),
+                let said = match (ephemeral, self.input_shown(Role::Viewer, run)?) {
+                    (true, _) => "private job failed".to_string(),
+                    (false, true) => clip(&e),
+                    (false, false) => "its error is withheld (it may hold a record of a channel viewers do not read)".to_string(),
                 };
                 self.event("run.held", &format!("{op} run #{id}: {said}"), json!({ "op": op, "run": id, "attempt": attempt }));
                 let since = self.breaker_reset_at(op)?;
@@ -641,7 +701,7 @@ impl FragmentCell {
                 }
             }
         }
-        Ok(())
+        Ok(expires_at)
     }
 
     /// The Workflow gave up (`JobFinish`): the run is held with its error.
@@ -706,7 +766,9 @@ impl FragmentCell {
                     match result.outcome {
                         StepOutcome::Error(e) => fail(e),
                         StepOutcome::Value(v) => {
-                            self.finish_run(&run, Ok(v))?;
+                            if let Some(expires_at) = self.finish_run(&run, Ok(v))? {
+                                self.schedule_by(expires_at).await?;
+                            }
                             Ok(json!({ "done": true }))
                         }
                     }
@@ -723,6 +785,7 @@ impl FragmentCell {
                     "agent": agent,
                     "role": run.role,
                     "run": run_id,
+                    "runKey": self.run_key(run_id)?,
                     "attempt": attempt,
                     "via": run.via.as_str(),
                     "fragment": self.name()?,
@@ -752,7 +815,9 @@ impl FragmentCell {
                     return Ok(json!({ "step": next }));
                 }
                 if answer["done"] == true {
-                    self.finish_run(&run, Ok(answer["output"].clone()))?;
+                    if let Some(expires_at) = self.finish_run(&run, Ok(answer["output"].clone()))? {
+                        self.schedule_by(expires_at).await?;
+                    }
                     return Ok(json!({ "done": true }));
                 }
                 if let Some(why) = answer["failed"].as_str() {
@@ -1038,33 +1103,19 @@ impl FragmentCell {
     /// `Idempotency-Key`, the same on every try and replay, unless the job
     /// named its own: a vendor that honours the header acts on it once.
     /// Secret `name`'s value, for a fetch to `url`: a secret's name, set,
-    /// for that host; its own first, else one its owner lends it (`lent`),
-    /// and whether it was lent.
-    async fn fill(&self, name: &str, url: &url::Url) -> Result<(String, bool), StepFail> {
+    /// for that host; its own first, else one its owner lends it.
+    async fn fill(&self, name: &str, run: &RunRow, method: &str, url: &url::Url, headers: &BTreeMap<String, String>) -> Result<(String, FillKind), StepFail> {
         if !valid_secret_name(name) {
             return Err(permanent(format!("{{{{{name}}}}} is not a secret name (^[A-Z][A-Z0-9_]*$)")));
         }
         // its hosts and its sealed value read in one statement, so the value
         // opened is the one those hosts were set with
-        let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.public_message()))? else {
-            return Ok((self.lent(name, url).await?, true));
-        };
-        fragment_core::secrets::may_fill(&stored.hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
-        let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.public_message()))?;
-        Ok((String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))?, false))
-    }
+        if let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.public_message()))? {
+            fragment_core::secrets::may_fill(&stored.hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
+            let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.public_message()))?;
+            return Ok((String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))?, FillKind::Own));
+        }
 
-    /// Secret `name` lent by its owner's Vault (FIN-615, PR 12; docs/
-    /// secrets.md, "A person's Vault"), for a fetch to `url`, where it holds
-    /// none of its own by that name: the one its owner bound to this app as
-    /// `name`, toward one of its hosts, and checked against them as its own
-    /// is. Asked only then, so an app that holds its keys waits on no hop.
-    /// An owner who is no person (an org's app) has no Vault, and while its
-    /// link opens it, it is lent nothing (a key is reach: reach.rs); nor
-    /// ever once it was a connector that ran other code (`Unmade`: what was
-    /// lent it while it was its owner's alone to edit is not the new
-    /// code's to send): `lends_not`.
-    async fn lent(&self, name: &str, url: &url::Url) -> Result<String, StepFail> {
         let retry = |e: CellError| StepFail::Retry(e.public_message());
         let needs = || permanent(format!("This app needs {name}. Its owner can lend it from their Vault, or an editor can set the app's own."));
         let Some(owner) = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o)) else {
@@ -1074,16 +1125,62 @@ impl FragmentCell {
             return Err(permanent(format!("{name}: {why}")));
         }
         let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-        // its life's alone: the life its owner lent it to (FIN-678)
-        match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, &self.life_key().map_err(retry)?, name, host).await {
-            Ok(crate::vault::Lent(value, hosts)) => {
+        let app = self.name().map_err(retry)?;
+        let life = self.life_key().map_err(retry)?;
+        let lend = match crate::vault::lent(&self.env, &owner, &app, &life, name, host).await {
+            Ok(crate::vault::Lent::Secret(value, hosts)) => {
                 fragment_core::secrets::may_fill(&hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
-                Ok(value)
+                return Ok((value, FillKind::VaultSecret));
             }
-            Err(e) if e.code == ErrorCode::NotConnected => Err(needs()),
-            Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
+            Ok(crate::vault::Lent::Connection(grant)) => grant,
+            Err(e) if e.code == ErrorCode::NotConnected => return Err(needs()),
+            Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::InvalidRequest) => return Err(permanent(e.message)),
+            Err(e) => return Err(retry(e)),
+        };
+        let owner_disp = npub::display(&owner);
+        let run_disp = npub::display(&run.principal);
+        let own_key = self.own_key().map_err(retry)?;
+        let allowed_caller = run.asker.is_none()
+            && (run_disp == owner_disp
+                || run_disp == npub::display(&own_key)
+                || run.acting_for().is_some_and(|a| npub::display(a) == owner_disp)
+                || !self
+                    .rows("SELECT 1 FROM members WHERE principal = ? AND owner = ?", vec![run.principal.as_str().into(), owner.as_str().into()])
+                    .map_err(retry)?
+                    .is_empty());
+        if !allowed_caller {
+            return Err(permanent(format!("{name}: a lent connected account can be used only by its owner or their own agent")));
+        }
+        if let Some(why) = self.connection_lends_not().map_err(retry)? {
+            return Err(permanent(format!("{name}: {why}")));
+        }
+        let provider = self
+            .cfg
+            .providers
+            .get(&lend.provider)
+            .filter(|p| p.kind == fragment_core::catalog::Kind::Connection)
+            .ok_or_else(|| permanent(format!("{name}: {} is no longer offered as a connected account", lend.provider)))?;
+        let account_host = fragment_core::connection_lends::check_egress(provider, method, url, headers, name, self.cfg.egress_local)
+            .map_err(|why| permanent(why.message(name, &lend.provider)))?;
+        let at = account_host.map(|a| (a, host));
+        match crate::connections::vend_for_app(&self.env, self.cfg, &owner, &lend, at).await {
+            Ok((token, scopes)) => Ok((token, FillKind::Connection(scopes))),
+            Err(e) if matches!(e.code, ErrorCode::NotConnected | ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
             Err(e) => Err(retry(e)),
         }
+    }
+
+    /// Why a lent connected account may not be used now, if it may not (FIN-1101):
+    /// enforces `only_you`, `!OthersWrote`, `!Unmade`, and app/brain kind both
+    /// before vending and again right before sending the request.
+    fn connection_lends_not(&self) -> CellResult<Option<&'static str>> {
+        let res = fragment_core::connection_lends::check_app_target(
+            self.kind()?,
+            self.sharing_counts()?.only_you(),
+            self.meta(MetaKey::OthersWrote)?.is_some(),
+            self.meta(MetaKey::Unmade)?.is_some(),
+        );
+        Ok(res.err().map(|e| e.message()))
     }
 
     /// Why a key its owner's Vault lends may not go now, if it may not:
@@ -1330,7 +1427,8 @@ impl FragmentCell {
         // one named back as its placeholder in what goes back to the job
         // (`redact`, below), whatever is set meanwhile
         let mut filled: BTreeMap<String, String> = BTreeMap::new();
-        let mut lent = false;
+        let mut strictest = FillKind::Own;
+        let method_upper = f.method.to_ascii_uppercase();
         let names: Vec<String> = f.headers.values().flat_map(|v| placeholders(v)).map(str::to_string).chain(in_url.iter().cloned()).collect();
         // the life its run was let in as (`current_run`): each fill asks as
         // it, and a name deleted and made again meanwhile is asked nothing
@@ -1341,8 +1439,8 @@ impl FragmentCell {
         for name in names {
             if let std::collections::btree_map::Entry::Vacant(slot) = filled.entry(name) {
                 same_life("while its secrets were filled")?;
-                let (secret, was_lent) = self.fill(slot.key(), &url).await?;
-                lent |= was_lent;
+                let (secret, kind) = self.fill(slot.key(), run, &method_upper, &url, &f.headers).await?;
+                strictest = strictest.max(kind);
                 slot.insert(secret);
             }
         }
@@ -1400,6 +1498,20 @@ impl FragmentCell {
             }
             None => None,
         };
+        let to = if door.is_some() {
+            format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path())
+        } else if matches!(strictest, FillKind::Connection(_)) {
+            match &self.cfg.swap_upstream {
+                Some(upstream) => {
+                    headers.set("x-fragment-upstream-host", url.host_str().unwrap_or_default()).map_err(|e| permanent(e.to_string()))?;
+                    let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                    format!("{upstream}{}{query}", url.path())
+                }
+                None => url.as_str().to_string(),
+            }
+        } else {
+            url.as_str().to_string()
+        };
         let mut init = RequestInit::new();
         // A redirect comes back to the job as its 3xx: following it here
         // would skip the egress check for where it points.
@@ -1419,14 +1531,17 @@ impl FragmentCell {
             };
             init.with_body(Some(body));
         }
-        let to = if door.is_some() { format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path()) } else { url.as_str().to_string() };
         same_life("before its fetch was sent")?;
-        // a lent key goes only while its link does not open it, decided in
-        // the turn it is sent: its owner's Vault was asked meanwhile
-        if lent {
-            if let Some(why) = self.lends_not().map_err(|e| StepFail::Retry(e.public_message()))? {
-                return Err(permanent(why));
-            }
+        // a lent key or connected account goes only while the app's boundary
+        // still holds, decided again in the turn it is sent (its owner's Vault
+        // / token provider was asked meanwhile)
+        let refused = match strictest {
+            FillKind::Own => Ok(None),
+            FillKind::VaultSecret => self.lends_not(),
+            FillKind::Connection(_) => self.connection_lends_not(),
+        };
+        if let Some(why) = refused.map_err(|e| StepFail::Retry(e.public_message()))? {
+            return Err(permanent(why));
         }
         let req = Request::new_with_init(&to, &init).map_err(|e| permanent(redact(e.to_string())))?;
         let host = url.host_str().unwrap_or("").to_string();
@@ -1439,14 +1554,21 @@ impl FragmentCell {
         };
         let answer = answer.map_err(|e| StepFail::Retry(redact(format!("{host}: {}", e.message))))?;
         let status = answer.status;
-        if status == 429 || status >= 500 {
+        // 501 Not Implemented is a permanent capability refusal (e.g. a CalDAV
+        // server refusing <c:expand>), not a transient outage to retry for 150s (Council A28).
+        if status == 429 || (status >= 500 && status != 501) {
             return Err(StepFail::Retry(format!("{host} answered {status}")));
         }
         if answer.cut {
             return Err(permanent(format!("{host} answered more than {max} bytes; a fetch reads at most that")));
         }
         let out_headers: Map<String, Value> = answer.headers.entries().map(|(k, v)| (k.to_ascii_lowercase(), Value::String(redact(v)))).gathered();
-        Ok(json!({ "status": status, "headers": out_headers, "body": redact(String::from_utf8_lossy(&answer.body).into_owned()) }))
+        let mut result = json!({ "status": status, "headers": out_headers, "body": redact(String::from_utf8_lossy(&answer.body).into_owned()) });
+        // A provider's object ACL can be broader than this token's grant.
+        if let FillKind::Connection(scopes) = strictest {
+            result["connectionScopes"] = json!(scopes.unwrap_or_default());
+        }
+        Ok(result)
     }
 
     /// A door's answer to a fetch that keeps it (`keep`): a 2xx's body, the
@@ -2080,7 +2202,34 @@ impl FragmentCell {
             .rows("SELECT MIN(at) AS at FROM (SELECT MIN(next_at) AS at FROM schedules UNION ALL SELECT MIN(next_at) AS at FROM record_schedules)", vec![])?
             .first()
             .and_then(|r| r["at"].as_i64());
-        Ok([cron, self.launch_due_at()?].into_iter().flatten().min())
+        Ok([cron, self.launch_due_at()?, self.ephemeral_output_due_at()?].into_iter().flatten().min())
+    }
+
+    fn op_ephemeral(&self, op: &str) -> bool {
+        self.declared(op).is_ok_and(|d| d.kind == OpKind::Job && d.ephemeral)
+    }
+
+    /// Earliest time an ephemeral job's temporary output is due to be scrubbed
+    /// (persisted per run so later manifest edits cannot bypass cleanup;
+    /// backed by partial index `runs_output_due`).
+    fn ephemeral_output_due_at(&self) -> CellResult<Option<i64>> {
+        Ok(self
+            .rows(
+                "SELECT MIN(output_expires_at) AS at FROM runs WHERE output IS NOT NULL AND output_expires_at > 0",
+                vec![],
+            )?
+            .first()
+            .and_then(|r| r["at"].as_i64()))
+    }
+
+    /// Scrubs `runs.output` on ephemeral jobs past their short delivery window.
+    /// Runs on every alarm pass (outside `PollAt`) so expired outputs never spin
+    /// the alarm or linger on quiet fragments; backed by `runs_output_due`.
+    pub(crate) fn scrub_ephemeral_outputs(&self, now: i64) -> CellResult<()> {
+        self.exec(
+            "UPDATE runs SET output = NULL WHERE output IS NOT NULL AND output_expires_at > 0 AND output_expires_at <= ?",
+            vec![SqlStorageValue::Integer(now)],
+        )
     }
 
     /// When queued runs' Workflows are due to start: now (the alarm starts
@@ -2182,7 +2331,7 @@ impl FragmentCell {
         // at most the page's 200
         for r in self.rows(&q, binds)? {
             let run = run_row(&r);
-            let shown = self.input_shown(role, &run)?;
+            let shown = !run.private_to_other(caller) && self.input_shown(role, &run)?;
             runs.push(run_view(run, r["cost_micros"].as_i64(), None, shown));
         }
         // every row's, not the page's: of `op`'s runs alone when it names
@@ -2208,9 +2357,11 @@ impl FragmentCell {
         let rows = self.rows(&format!("SELECT {RUN_COLUMNS}, {RUN_COST}, input, output FROM runs WHERE id = ?"), vec![SqlStorageValue::Integer(id)])?;
         let r = rows.first().ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no run #{id}")))?;
         let run = run_row(r);
-        let shown = self.input_shown(role, &run)?;
-        // a run has its output once it succeeded
-        let output = r["output"].is_string().then(|| stored_json(r, "output"));
+        let shown = !run.private_to_other(caller) && self.input_shown(role, &run)?;
+        // Enforce the deadline on read even if the cleanup alarm is delayed.
+        // The run's persisted policy survives removal or redeployment of the op.
+        let readable = run.output_expires_at.is_none_or(|until| shown && js::now_ms() < until);
+        let output = (readable && r["output"].is_string()).then(|| stored_json(r, "output"));
         json_response(&run_view(run, r["cost_micros"].as_i64(), Some((stored_json(r, "input"), output)), shown))
     }
 
@@ -2240,8 +2391,16 @@ impl FragmentCell {
     /// mutation replay it rather than apply it twice. A replay writes as
     /// the call it repeats does: past the owner's overdraft it is refused.
     pub(crate) async fn replay(&self, caller: &Caller, body: Replay) -> CellResult<Response> {
-        self.require(caller, false, Role::Editor)?;
+        let role = self.require(caller, false, Role::Editor)?;
         self.writable().await?;
+        // A new editor must not be able to retry someone else's private write.
+        let private = format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ? AND output_expires_at IS NOT NULL AND status IN ('held', 'blocked')");
+        if let Some(row) = self.rows(&private, vec![SqlStorageValue::Integer(body.run)])?.first() {
+            let run = run_row(row);
+            if run.private_to_other(caller) && !(role == Role::Owner && run.principal == self.own_key()?) {
+                return Err(CellError::new(ErrorCode::Forbidden, "only the initiating caller can retry this private job"));
+            }
+        }
         let rows = self.rows(run_retention::RUN_REPLAY_SQL, vec![SqlStorageValue::Integer(body.run)])?;
         let Some(row) = rows.first() else {
             let exists = !self.rows("SELECT id FROM runs WHERE id = ?", vec![SqlStorageValue::Integer(body.run)])?.is_empty();

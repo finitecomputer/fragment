@@ -97,6 +97,28 @@ impl Call for LifeOf {
     type Answer = Option<String>;
 }
 
+/// Checks whether a fragment may be lent one of `owner`'s connected accounts
+/// (FIN-1101): verifies ownership, kind, current life (`npub`), `only_you`,
+/// `OthersWrote`, and `Unmade`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AppLendCheck {
+    pub owner: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AppLendInfo {
+    pub life: String,
+    pub kind: FragmentKind,
+    pub only_you: bool,
+    pub others_wrote: bool,
+    pub unmade: bool,
+}
+
+impl Call for AppLendCheck {
+    const PATH: &'static str = "/call/app-lend-check";
+    type Answer = AppLendInfo;
+}
+
 /// Checks whether `principal` (or `identity`, when provided) can currently
 /// invoke `op` on this fragment (strictly a `query` when `query_only` is true),
 /// and if so returns this fragment's current life (`npub`). Answers `None` if

@@ -8,8 +8,16 @@ import { closeOnOutsidePress } from "./dialog.js";
 // rolled back): the wire adds fields, so a reader takes each as optional.
 export const providerLabel = (p) => p.name || p.provider;
 
+// Both Settings and guided setup require a specific connected account.
+export const availableAccounts = (p) => (p.accounts ?? [p]).filter((a) => !a.disconnecting && a.state === "connected");
+
+export function lendConnection(api, provider, app, key, selected, life) {
+  if (!life || !selected?.approval) throw new Error("Refresh and choose the app and connection again.");
+  return api("PUT", `/api/connections/${encodeURIComponent(provider)}/apps/${encodeURIComponent(app)}`, { key, account: selected.id, approval: selected.approval, life });
+}
+
 // Provider/account UI keeps failed removals for the current settings visit.
-export function createConnections({ api, el, section, named, seg, computer, getAgents, computerIs, asks, isOpen, reopenSettings }) {
+export function createConnections({ api, el, section, named, seg, computer, getAgents, allFragments = () => [], computerIs, asks, isOpen, reopenSettings }) {
   // ---- connections (decisions 22, 37 and 44): every provider the platform
   // offers, one row each: what it is, its state, which of the person's agents
   // may use it (all by default; a list narrows one agent), and this month's
@@ -519,7 +527,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     if (p.state === "needs_reauthorization" || (p.state === "connected" && p.missing?.length)) return "warn";
     return ["connected", "set", "offered"].includes(p.state) ? "on" : "";
   };
-  function connectionsSection(linked, uses) {
+  function connectionsSection(linked, uses, connLends = null) {
     agentLocks = new WeakMap();
     const s = section("Connections");
     s.id = "settings-connections";
@@ -528,8 +536,9 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       s.append(el("p", "muted", linked ? "This platform offers none yet." : "Your connections could not be read."));
       return s;
     }
-    s.append(el("p", "muted", "Your agents use these to act, but can't see the credentials."));
+    s.append(el("p", "muted", "Your agents and private apps use these to act, but can't see the credentials."));
     const agents = computer()?.agents ?? [];
+    const lendsList = connLends?.lends ?? [];
     const month = monthName(uses?.month);
     const groups = [
       ["Your accounts", null, offered.filter((p) => p.kind !== "operator")],
@@ -540,14 +549,14 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       const head = el("header", "provider-group-head");
       head.append(el("h3", null, title), ...(sub ? [el("p", null, sub)] : []));
       const grid = el("div", "provider-grid");
-      grid.append(...list.map((p) => providerCard(p, offered, agents, uses, month)));
+      grid.append(...list.map((p) => providerCard(p, offered, agents, uses, month, lendsList.filter((l) => l.provider === p.provider))));
       s.append(head, grid);
     }
     return s;
   }
   // `providers`, every provider listed; named so as not to hide `offered(p)`,
   // one provider's accesses
-  function providerCard(p, providers, agents, uses, month) {
+  function providerCard(p, providers, agents, uses, month, appLends = []) {
     const name = providerLabel(p);
     const card = el("article", "provider");
     card.dataset.provider = p.provider;
@@ -838,6 +847,141 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         }
       }
       inner.append(who);
+    }
+    // Apps lent this connected account (FIN-1101): explicit per-app, per-account grants
+    if (p.kind === "connection") {
+      const connectedAccounts = availableAccounts(p);
+      const canLendNow = connectedAccounts.length > 0;
+      if (appLends.length || canLendNow) {
+        const appsBlock = el("div", "provider-block provider-app-lends");
+        appsBlock.append(el("h4", null, "Apps"));
+        if (appLends.length) {
+          for (const lend of appLends) {
+            const row = el("div", "provider-app-lend");
+            const meta = el("div", "provider-app-lend-meta");
+            meta.append(named(el("span", "provider-app-lend-name"), lend.app));
+            const sub = el("span", "provider-app-lend-sub");
+            sub.append(el("code", null, `{{${lend.key}}}`));
+            if (lend.accountLabel || lend.account) {
+              sub.append(document.createTextNode(` · ${lend.accountLabel || lend.account}`));
+            }
+            meta.append(sub);
+            const revoke = el("button", "quiet", "Revoke");
+            revoke.type = "button";
+            revoke.dataset.action = "unlend";
+            revoke.dataset.app = lend.app;
+            revoke.dataset.key = lend.key;
+            revoke.onclick = async () => {
+              const visit = asks.now("settings");
+              revoke.disabled = true;
+              openSheet = { provider: p.provider, visit };
+              let refused = null;
+              try {
+                await api("DELETE", `/api/connections/${encodeURIComponent(p.provider)}/apps/${seg(lend.app)}/${encodeURIComponent(lend.key)}`);
+              } catch (e) {
+                refused = e;
+              }
+              if (refused && asks.current(visit)) openSheet = null;
+              await reopenSettings(refused && asks.current(visit) ? ["That lend was not revoked", refused.message] : null);
+            };
+            row.append(meta, revoke);
+            appsBlock.append(row);
+          }
+        } else {
+          appsBlock.append(el("p", "muted", "No private apps are lent this connection yet."));
+        }
+        if (canLendNow) {
+          const ownPrivateApps = (allFragments() ?? []).filter(
+            (f) => f.role === "owner" && (f.kind === "app" || f.kind === "brain") && f.onlyYou === true,
+          );
+          if (ownPrivateApps.length) {
+            const form = el("form", "provider-lend-form");
+            const appPick = el("select", "provider-lend-pick");
+            appPick.setAttribute("aria-label", "Private app");
+            // no app is chosen for the person: Lend waits until one is
+            const choose = el("option", null, "Choose an app…");
+            choose.value = "";
+            choose.disabled = true;
+            choose.selected = true;
+            appPick.append(choose);
+            for (const f of ownPrivateApps) {
+              const opt = el("option", null, f.title || f.name);
+              opt.value = f.name;
+              appPick.append(opt);
+            }
+            let accPick = null;
+            if (several) {
+              accPick = el("select", "provider-lend-pick");
+              accPick.setAttribute("aria-label", "Connected account");
+              const prompt = el("option", null, "Choose an account…");
+              prompt.value = "";
+              prompt.disabled = true;
+              prompt.selected = true;
+              accPick.append(prompt);
+              for (const a of connectedAccounts) {
+                const opt = el("option", null, a.account || a.id);
+                opt.value = a.id;
+                accPick.append(opt);
+              }
+            }
+            const keyIn = el("input", "provider-lend-key");
+            keyIn.type = "text";
+            keyIn.placeholder = `${p.provider.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_TOKEN`;
+            keyIn.value = keyIn.placeholder;
+            keyIn.setAttribute("aria-label", "Placeholder key");
+            const grantBtn = el("button", "quiet", "Lend");
+            grantBtn.type = "submit";
+            grantBtn.dataset.action = "lend";
+            grantBtn.disabled = true;
+            // one lend at a time: editing the form while one is in flight does not open another
+            let lending = false;
+            const ready = () => { grantBtn.disabled = lending || !appPick.value || (accPick && !accPick.value) || !keyIn.value.trim(); };
+            let selection;
+            appPick.onchange = () => {
+              // The list names an app, while its status identifies this life.
+              selection = appPick.value && api("GET", `/api/f/${seg(appPick.value)}/status`).catch(() => null);
+              ready();
+            };
+            if (accPick) accPick.onchange = ready;
+            keyIn.oninput = ready;
+            const errLine = el("p", "form-error");
+            errLine.hidden = true;
+            form.append(appPick, ...(accPick ? [accPick] : []), keyIn, grantBtn, errLine);
+            form.onsubmit = async (ev) => {
+              ev.preventDefault();
+              const visit = asks.now("settings");
+              const app = appPick.value;
+              const key = keyIn.value.trim();
+              const account = accPick ? accPick.value : undefined;
+              if (lending || !app || !key || (accPick && !account)) return;
+              lending = true;
+              errLine.hidden = true;
+              grantBtn.disabled = true;
+              openSheet = { provider: p.provider, visit };
+              try {
+                const selected = connectedAccounts.find((a) => a.id === account);
+                const status = await selection;
+                await lendConnection(api, p.provider, app, key, selected, status?.name === app && status.npub);
+                await reopenSettings();
+              } catch (e) {
+                errLine.textContent = e.message;
+                errLine.hidden = false;
+                lending = false;
+                ready();
+              }
+            };
+            const scopeNote = el(
+              "p",
+              "muted",
+              `Lending gives this private app (Only you) access to your connected ${name} account across ${name}'s APIs. Shared or link-visible apps are hidden until set to Only you.`,
+            );
+            appsBlock.append(form, scopeNote);
+          } else {
+            appsBlock.append(el("p", "muted", "Only your private (Only you) apps can be lent a connected account."));
+          }
+        }
+        inner.append(appsBlock);
+      }
     }
     // its details: this month's use, what a call is charged, where it
     // reaches, the variable an agent names it by, and an own key's models

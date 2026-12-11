@@ -27,6 +27,9 @@ bound Command.attempt range u32
 bound Command.phase default null
 bound Command.secrets default []
 bound Command.stage default null
+bound ConnectionLend.account default null
+bound ConnectionLend.accountLabel default null
+bound ConnectionLend.grantedAt range i64
 bound Counts.events range u64
 bound Counts.files range u64
 bound Counts.members range u64
@@ -44,6 +47,9 @@ bound FragmentStatus.page default null
 bound FragmentStatus.reach default false
 bound FragmentStatus.title default null
 bound LeftBehind.bytes range u64
+bound LendConnection.account default null
+bound LendConnection.approval default null
+bound LendConnection.life default null
 bound ListedFragment.agentRole default null
 bound ListedFragment.agents default []
 bound ListedFragment.archived default false
@@ -268,6 +274,17 @@ field Command.old required string
 field Command.phase optional Phase|null
 field Command.secrets optional array<SecretKind>
 field Command.stage optional string|null
+field ConnectionLend.account optional string|null
+field ConnectionLend.accountLabel optional string|null
+field ConnectionLend.app required string
+field ConnectionLend.grantedAt required integer
+field ConnectionLend.key required string
+field ConnectionLend.provider required string
+field ConnectionLendList.lends required array<ConnectionLend>
+field ConnectionLendRemoved.app required string
+field ConnectionLendRemoved.key required string
+field ConnectionLendRemoved.provider required string
+field ConnectionLendRemoved.removed required boolean
 field Counts.events required integer
 field Counts.files required integer
 field Counts.members required integer
@@ -314,6 +331,10 @@ field LeftBehind.path required string
 field LeftBehind.why required string
 field Lend.accounts required boolean
 field Lend.spend required boolean
+field LendConnection.account optional string|null
+field LendConnection.approval optional string|null
+field LendConnection.key required string
+field LendConnection.life optional string|null
 field LendSecret.key required string
 field ListWatchFrame.changed.type required "changed"
 field ListWatchFrame.hello.type required "hello"
@@ -672,6 +693,13 @@ field channels.read.path.name required string
 field channels.read.query.after optional integer
 field channels.read.query.before optional integer
 field channels.read.query.limit optional integer
+field connections.lend.path.app required string
+field connections.lend.path.provider required string
+field connections.lends.query.app optional string
+field connections.lends.query.provider optional string
+field connections.unlend.path.app required string
+field connections.unlend.path.key required string
+field connections.unlend.path.provider required string
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
 field fragments.grant.path.name required string
@@ -757,6 +785,25 @@ route channels.read accepts session
 route channels.read path channels.read.path
 route channels.read query channels.read.query
 route channels.read response ChannelPage
+route connections.lend PUT /api/connections/{provider}/apps/{app}
+route connections.lend accepts nip98
+route connections.lend accepts session
+route connections.lend path connections.lend.path
+route connections.lend query connections.lend.query
+route connections.lend request LendConnection
+route connections.lend response ConnectionLend
+route connections.lends GET /api/connections/lends
+route connections.lends accepts nip98
+route connections.lends accepts session
+route connections.lends path connections.lends.path
+route connections.lends query connections.lends.query
+route connections.lends response ConnectionLendList
+route connections.unlend DELETE /api/connections/{provider}/apps/{app}/{key}
+route connections.unlend accepts nip98
+route connections.unlend accepts session
+route connections.unlend path connections.unlend.path
+route connections.unlend query connections.unlend.query
+route connections.unlend response ConnectionLendRemoved
 route fragments.archive PUT /api/fragments/{name}/archived
 route fragments.archive accepts nip98
 route fragments.archive accepts session
@@ -1069,6 +1116,9 @@ type ChannelRecord out object
 type CodeStatus out object
 type Command out object
 type CommandKind out enum open
+type ConnectionLend out object
+type ConnectionLendList out object
+type ConnectionLendRemoved out object
 type Counts out object
 type DismissNotice in object closed
 type Docked out object
@@ -1086,6 +1136,7 @@ type Has in object
 type IdentityKind out enum
 type LeftBehind both object
 type Lend both object closed
+type LendConnection in object closed
 type LendSecret in object closed
 type LinkShut out enum
 type ListWatchFrame out union(type) open
@@ -1228,6 +1279,12 @@ type channels.post.path in object
 type channels.post.query in object
 type channels.read.path in object
 type channels.read.query in object
+type connections.lend.path in object
+type connections.lend.query in object
+type connections.lends.path in object
+type connections.lends.query in object
+type connections.unlend.path in object
+type connections.unlend.query in object
 type fragments.archive.path in object
 type fragments.archive.query in object
 type fragments.dock.path in object
