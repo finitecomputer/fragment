@@ -244,7 +244,7 @@ export function googleErrorMessage(status, text, isWrite = false) {
   return `Google Calendar answered HTTP ${status}.`;
 }
 
-async function googleRequest(job, path, { method = "GET", body = null, isWrite = false } = {}) {
+async function googleRequest(job, path, { method = "GET", body = null, isWrite = false, onScopes } = {}) {
   const headers = { authorization: AUTH_HEADER };
   const init = { method, headers };
   if (body !== null) {
@@ -253,6 +253,7 @@ async function googleRequest(job, path, { method = "GET", body = null, isWrite =
   }
   const resp = await job.fetch(`${GOOGLE_API}${path}`, init);
   if (resp.status >= 200 && resp.status < 300) {
+    onScopes?.(resp.connectionScopes);
     if (resp.status === 204) return null;
     const text = resp.text();
     return text ? JSON.parse(text) : null;
@@ -277,17 +278,24 @@ export function sendUpdatesParam(input, mode = "change") {
 
 async function listAllCalendars(job) {
   const items = [];
+  // Calendar ownership alone cannot grant the connection write access.
+  let canWrite = true;
+  const onScopes = (scopes) => {
+    if (scopes && !scopes.includes("https://www.googleapis.com/auth/calendar")) canWrite = false;
+  };
   let pageToken = "";
   let truncated = false;
   for (let page = 0; page < PAGES_MAX; page++) {
     const suffix = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
-    const data = await googleRequest(job, `/users/me/calendarList?minAccessRole=reader&maxResults=250${suffix}`);
+    const data = await googleRequest(job, `/users/me/calendarList?minAccessRole=reader&maxResults=250${suffix}`, { onScopes });
     if (Array.isArray(data?.items)) items.push(...data.items);
     if (!data?.nextPageToken) break;
     pageToken = data.nextPageToken;
     if (page === PAGES_MAX - 1) truncated = true;
   }
-  return { calendars: items.map(googleCalendarToSource).filter(Boolean), truncated };
+  const calendars = items.map(googleCalendarToSource).filter(Boolean);
+  if (!canWrite) for (const cal of calendars) cal.writable = false;
+  return { calendars, truncated };
 }
 
 export class App extends DurableObject {

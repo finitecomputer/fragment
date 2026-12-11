@@ -53,6 +53,7 @@ function makeHarness(handler) {
       return {
         status: res.status ?? 200,
         headers: res.headers ?? {},
+        connectionScopes: res.connectionScopes,
         text: () => bodyStr,
         json: () => JSON.parse(bodyStr),
       };
@@ -356,4 +357,20 @@ test("Google 409 replay recovers same-day all-day events and rejects mismatched 
   const tRawId = t1.id.split("::")[1];
   stored.set(tRawId, { ...stored.get(tRawId), start: { dateTime: new Date(baseSec + 987).toISOString() } });
   await assert.rejects(() => app.add(timedInput, timedJob), /409/);
+});
+
+test("a read-only grant overrides an owner calendar and its events", async () => {
+  const { app, job } = makeHarness((url) => ({
+    connectionScopes: ["https://www.googleapis.com/auth/calendar.readonly"],
+    body: url.includes("/users/me/calendarList")
+      ? { items: [{ id: "work", summary: "Work", accessRole: "owner" }] }
+      : { items: [{ id: "e", summary: "Review", subject: "Review",
+          start: { dateTime: "2026-01-05T10:00:00Z", timeZone: "UTC" },
+          end: { dateTime: "2026-01-05T11:00:00Z", timeZone: "UTC" } }] },
+  }));
+  const result = await app.calendars({}, job);
+  assert.equal(result.calendars[0].writable, false);
+  for (const op of ["create", "update", "delete"]) assert.equal(result.capabilities[op], false);
+  const { events } = await app.events({ from: Date.parse("2026-01-05"), to: Date.parse("2026-01-06") }, job);
+  assert.equal(events[0].writable, false);
 });

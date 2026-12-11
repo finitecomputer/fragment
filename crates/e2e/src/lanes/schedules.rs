@@ -128,7 +128,8 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let grants = "/api/connections/lends?provider=google";
     let before = api.signed(&keys, "GET", grants, None)?;
     s.ok("choosing a calendar provider alone never grants access", before.body["lends"] == json!([]), &before);
-    let setup_shots = s.dir("calendar-setup");
+    let setup_shots = std::env::var_os("FRAGMENT_FIN1102_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(|| s.dir("calendar-setup"));
+    std::fs::create_dir_all(&setup_shots)?;
     for (width, height, mobile) in [(390, 844, true), (1280, 900, false)] {
         b.viewport(&page, width, height, mobile)?;
         for scheme in ["dark", "light"] {
@@ -312,6 +313,19 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && ro_run["error"].as_str().is_some_and(|e| e.contains("read-only") && e.contains("Read and write")),
         &ro_run,
     );
+
+    // The provider still reports owner/editor rights. A read-only OAuth
+    // grant overrides that ACL, even when the same person owns the calendar.
+    s.workos.grant(&email, crate::SWAP_CONNECTION, &["https://www.googleapis.com/auth/calendar.readonly", "openid"]);
+    let relend = api.signed(&keys, "PUT", &format!("/api/connections/{}/apps/{gcal}", crate::SWAP_CONNECTION), Some(&json!({ "key": "GOOGLE_TOKEN" })))?;
+    let listing = api.op(&keys, &gcal, "calendars", "readonly-list", json!({}))?;
+    let readonly = settle(api, &keys, &gcal, started(&listing), &["succeeded", "held"], wait);
+    let output = &readonly["output"];
+    s.ok("a read-only connection offers no editing even on the owner's calendar",
+        relend.status == 200 && readonly["status"] == "succeeded"
+            && output["calendars"].as_array().is_some_and(|cs| !cs.is_empty() && cs.iter().all(|c| c["writable"] == false))
+            && ["create", "update", "delete"].iter().all(|op| output["capabilities"][*op] == false),
+        &readonly);
 
     let unlend = api.signed(&keys, "DELETE", &format!("/api/connections/{}/apps/{gcal}/GOOGLE_TOKEN", crate::SWAP_CONNECTION), None)?;
     let calls_before_revoked = s.google_calendar.calls();

@@ -32,6 +32,8 @@ export function calendarSetup({ api, el, connect, onAdded }) {
     return b;
   }
 
+  const created = new Map();
+
   async function choices(afterConnect) {
     if (!sheet.open) return;
     title.textContent = "Add calendar";
@@ -70,7 +72,7 @@ export function calendarSetup({ api, el, connect, onAdded }) {
         const scopes = [...new Set((a.granted ?? []).map((s) => p.scopeNames?.[s]).filter(Boolean))];
         const access = { read: "Read only", write: "Read and write" }[a.access];
         words.append(el("span", "provider-access", [access, ...scopes].filter(Boolean).join(" · ") || "Current account permissions"));
-        const allow = button("Allow", () => create(allow, recipe, a.id), "primary");
+        const allow = button("Allow", () => create(allow, recipe, a), "primary");
         allow.setAttribute("aria-label", "Allow " + (a.account || a.id || recipe.label));
         row.append(words, allow);
         body.append(row);
@@ -92,16 +94,18 @@ export function calendarSetup({ api, el, connect, onAdded }) {
     pressed.textContent = "Adding…";
     try {
       // Retrying a refused grant in this sheet reuses the private app.
-      const made = pressed.created ??= await api("POST", "/api/fragments", {
+      const made = created.get(recipe) ?? await api("POST", "/api/fragments", {
         label: recipe.template, template: recipe.template, title: recipe.title, visibility: "members",
       });
+      created.set(recipe, made);
       if (recipe.provider) {
         await lendConnection(api, recipe.provider, made.name, recipe.key, account, made.npub);
       }
       sheet.close();
       onAdded(made.name);
     } catch (e) {
-      error.textContent = (pressed.created ? "Private app created. Try allowing access again. " : "") + e.message;
+      if (e.status === 409 && created.has(recipe)) await choices(recipe);
+      error.textContent = (created.has(recipe) ? "Private app created. " : "") + e.message;
       pressed.textContent = label;
       for (const b of buttons) b.disabled = false;
     }

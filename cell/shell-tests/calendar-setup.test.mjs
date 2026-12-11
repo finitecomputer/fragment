@@ -31,7 +31,7 @@ for (const recipe of calendarConnections) {
       if (method === "GET") return { providers: [{ provider: recipe.provider, kind: "connection", accounts: [
         { id: "old", state: "connected", disconnecting: true },
         { id: "personal", state: "connected" },
-        { id: "work", state: "connected" },
+        { id: "work", state: "connected", approval: "shown" },
       ] }] };
       writes.push({ method, url, body });
       if (method === "POST") return { name: "cal--abc", npub: "selected-life" };
@@ -54,7 +54,36 @@ for (const recipe of calendarConnections) {
     assert.equal(writes[0].body.visibility, "members");
     assert.equal(writes[0].body.template, recipe.template);
     assert.equal(writes[1].url, "/api/connections/" + recipe.provider + "/apps/cal--abc");
-    assert.deepEqual(writes[1].body, { key: recipe.key, account: "work", life: "selected-life" });
+    assert.deepEqual(writes[1].body, { key: recipe.key, account: "work", approval: "shown", life: "selected-life" });
     assert.deepEqual(writes[1], writes[2]);
   });
 }
+
+test("switching a single account requires a fresh Allow and reuses the private app", async (t) => {
+  const doc = globalThis.document;
+  globalThis.document = { body: draw("body"), createElementNS: (_, tag) => draw(tag) };
+  t.after(() => { globalThis.document = doc; });
+  const recipe = calendarConnections[0];
+  const approvals = [];
+  let made = 0;
+  const api = async (method, url, body) => {
+    if (method === "GET") {
+      const account = approvals.length ? "work" : "personal";
+      return { providers: [{ provider: recipe.provider, kind: "connection", account, approval: account, state: "connected" }] };
+    }
+    if (method === "POST") { made++; return { name: "cal--abc", npub: "life" }; }
+    approvals.push(body.approval);
+    if (approvals.length === 1) throw Object.assign(new Error("Connection changed"), { status: 409 });
+  };
+  const sheet = calendarSetup({ el: draw, api, onAdded() {} });
+  await settle();
+  const press = (label) => sheet.querySelectorAll("button").find((b) => b["aria-label"] === label).onclick();
+  sheet.querySelectorAll("button").find((b) => b.dataset.provider === recipe.provider).onclick();
+  await press("Allow personal");
+  assert.equal(sheet.open, true);
+  assert.deepEqual(approvals, ["personal"]);
+  await press("Allow work");
+  assert.deepEqual(approvals, ["personal", "work"]);
+  assert.equal(made, 1);
+  assert.equal(sheet.open, false);
+});
