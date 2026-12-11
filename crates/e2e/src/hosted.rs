@@ -374,6 +374,7 @@ fn nodeless(only: Option<Vec<String>>, except: Vec<String>, rung: Rung, shared: 
         ram: None,
         shape: Shape::Plain,
         door_url: None,
+        embedder: None,
         secrets: devstack::Secrets::Store,
         containers_removed: false,
         node_computers: false,

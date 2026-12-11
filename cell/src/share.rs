@@ -257,14 +257,18 @@ pub(crate) fn platform_html(title: &str, body: &str) -> String {
 
 /// The share sheet itself: a sharing page only the platform's own pages
 /// may frame (the shell shows it in a dialog: cell/shell/shell.js
-/// `share`). `'self'` is the platform's origin alone; every fragment is on
-/// another (docs/api.md, Sign-in).
-fn sheet_framable(status: u16, title: &str, body: &str) -> CellResult<Response> {
+/// `share`), with the page embedding the shell above them, if any
+/// (`Shown::at_home`). `'self'` is the platform's origin alone; every
+/// fragment is on another (docs/api.md, Sign-in).
+fn sheet_framable(cfg: &Config, status: u16, title: &str, body: &str) -> CellResult<Response> {
     // `share`: the sheet's own compact look (platform-pages.css `main.share`)
     let mut resp = page(status, platform_html(title, body).replacen("<main>", "<main class=\"share\">", 1), true)?;
+    let shown = cfg.shown();
     let h = resp.headers_mut();
-    h.set("content-security-policy", &policy(true, "'self'"))?;
-    h.set("x-frame-options", "SAMEORIGIN")?;
+    h.set("content-security-policy", &policy(true, &shown.at_home()))?;
+    if !shown.embedded() {
+        h.set("x-frame-options", "SAMEORIGIN")?;
+    }
     Ok(resp)
 }
 
@@ -861,18 +865,18 @@ async fn sheet(req: &Request, env: &Env, cfg: &Config, url: &Url, name: &str) ->
 #[allow(clippy::too_many_arguments)]
 async fn shown(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, session: &str, flash: Option<Flash>, status: u16) -> CellResult<Response> {
     match load(env, cfg, url, name, who, session).await {
-        Ok(sheet) => drawn(&sheet, flash, status),
+        Ok(sheet) => drawn(cfg, &sheet, flash, status),
         Err(e) => refused(e, name),
     }
 }
 
 /// The sheet `sheet` holds, titled for what its reader may do there.
-fn drawn(sheet: &Sheet, flash: Option<Flash>, status: u16) -> CellResult<Response> {
+fn drawn(cfg: &Config, sheet: &Sheet, flash: Option<Flash>, status: u16) -> CellResult<Response> {
     let title = match sheet.owner() {
         true => format!("Share “{}”", sheet.title),
         false => format!("Who has access to “{}”", sheet.title),
     };
-    sheet_framable(status, &title, &render(sheet, flash))
+    sheet_framable(cfg, status, &title, &render(sheet, flash))
 }
 
 /// A sheet that did not load: a refusal page for someone it is not shown
@@ -968,7 +972,7 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
             }
             let title = ask::<Titled>(env, url, name, &who, Method::Get, "/api/status", None).await.ok().and_then(|s| s.title);
             match ask::<IgnoredAny>(env, url, name, &who, Method::Delete, "/api/members/me", None).await {
-                Ok(_) => return left(title.as_deref().unwrap_or(label(name))),
+                Ok(_) => return left(cfg, title.as_deref().unwrap_or(label(name))),
                 Err(e) => Err(e),
             }
         }
@@ -990,8 +994,9 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
 }
 
 /// What a member who left sees: it is not theirs to see any more.
-fn left(title: &str) -> CellResult<Response> {
+fn left(cfg: &Config, title: &str) -> CellResult<Response> {
     sheet_framable(
+        cfg,
         200,
         &format!("You left “{title}”"),
         "<p>It is no longer shared with you. Its owner can share it with you again.</p><footer><button type=\"button\" data-done>Done</button></footer>",
@@ -1015,7 +1020,7 @@ async fn invite(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, se
     };
     // (anyone but its owner is refused by the fragment, below)
     if let Some(m) = before.member_by_email(&email).filter(|_| before.owner()) {
-        return drawn(&before, Some(Flash::Already { who: email, role: m.role }), 200);
+        return drawn(cfg, &before, Some(Flash::Already { who: email, role: m.role }), 200);
     }
     let again = before.invites.iter().any(|i| i.email == email);
     let flash = match ask::<Shared>(env, url, name, who, Method::Post, "/api/invites", body(&CreateInvite { email: email.to_string(), role })).await? {

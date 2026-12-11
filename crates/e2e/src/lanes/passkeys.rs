@@ -35,13 +35,16 @@ use crate::{Need, Suite, DOOR_CLIENT, DOOR_KEY};
 
 /// The door's own secret (its state's seal, its verifiers and nonces).
 const DOOR_SECRET: &[u8] = b"the e2e passkey door's own secret, thirty-two bytes or more";
-const WAIT: Duration = Duration::from_secs(20);
+pub(super) const WAIT: Duration = Duration::from_secs(20);
 
 fn now_s() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-fn door_on(port: u16, state: &Path, inviter: &Keys, callback: &str) -> Result<Door> {
+/// A passkey door on `port` at `http://localhost:<port>`, its state in
+/// `state`, `inviter`'s asks making its invites, its sign-in framed by
+/// `embedded_by`'s page alone, if any.
+pub(super) fn door_on(port: u16, state: &Path, inviter: &Keys, callback: &str, embedded_by: Option<&str>) -> Result<Door> {
     let url = format!("http://localhost:{port}");
     let passkeys = PasskeysConfig {
         rp_id: "localhost".into(),
@@ -49,6 +52,7 @@ fn door_on(port: u16, state: &Path, inviter: &Keys, callback: &str) -> Result<Do
         rp_name: "Fragment".into(),
         state_dir: state.to_path_buf(),
         inviter: Some(inviter.pubkey_hex().to_string()),
+        embedded_by: embedded_by.map(str::to_string),
     };
     let client = Client::with_secret(DOOR_CLIENT, DOOR_KEY, &[callback])?;
     Ok(Door::start(Config::with_passkeys(([127, 0, 0, 1], port).into(), &url, DOOR_SECRET.to_vec(), passkeys, vec![client])?)?)
@@ -56,7 +60,7 @@ fn door_on(port: u16, state: &Path, inviter: &Keys, callback: &str) -> Result<Do
 
 /// The inviter's ask (or another's) for `email`'s invite: its answer, and
 /// the request's header and body, to send again.
-fn ask(port: u16, by: &Keys, email: &str, nonce: &str) -> Result<(Reply, String, Vec<u8>)> {
+pub(super) fn ask(port: u16, by: &Keys, email: &str, nonce: &str) -> Result<(Reply, String, Vec<u8>)> {
     // signed for the door's public URL; sent to its address
     let signed_for = format!("http://localhost:{port}/passkeys/invites");
     let body = serde_json::to_vec(&json!({ "email": email, "nonce": nonce }))?;
@@ -80,25 +84,25 @@ fn send_ask(port: u16, header: Option<&str>, body: &[u8]) -> Result<Reply> {
 }
 
 /// Waits for the door's page to answer (its script marks it ready).
-fn ready(b: &mut Lease, page: &Page) -> bool {
+pub(super) fn ready(b: &mut Lease, page: &Page) -> bool {
     b.until(page, "document.querySelector('main')?.dataset.ready === '1'", WAIT)
 }
 
 /// What the door's page said last, and whether it said it as a refusal.
-fn said(b: &mut Lease, page: &Page) -> (String, bool) {
+pub(super) fn said(b: &mut Lease, page: &Page) -> (String, bool) {
     let v = b.eval(page, "(() => { const p = document.getElementById('said'); return [p?.textContent || '', p?.className === 'bad']; })()").unwrap_or(Value::Null);
     (v[0].as_str().unwrap_or("").to_string(), v[1].as_bool().unwrap_or(false))
 }
 
 /// The words the door's page shows, once it shows them (its `#shown`).
-fn shown_words(b: &mut Lease, page: &Page) -> String {
+pub(super) fn shown_words(b: &mut Lease, page: &Page) -> String {
     b.until(page, "document.querySelectorAll('#shown li').length === 12 && !document.getElementById('words').hidden", WAIT);
     b.eval(page, "Array.from(document.querySelectorAll('#shown li'), (li) => li.textContent).join(' ')").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 /// The person types `words` back into the page's words form, as one who
 /// wrote them down does.
-fn type_back(b: &mut Lease, page: &Page, words: &str) -> Result<()> {
+pub(super) fn type_back(b: &mut Lease, page: &Page, words: &str) -> Result<()> {
     b.eval(page, &format!("(() => {{ const f = document.getElementById('keep'); f.words.value = {}; f.requestSubmit(); }})()", json!(words)))?;
     Ok(())
 }
@@ -122,7 +126,7 @@ fn recover(b: &mut Lease, page: &Page, email: &str, words: &str) -> Result<(Stri
 /// The person signs in to the platform in the browser, through the door,
 /// with the passkey on whichever device the browser has: the session the
 /// platform then set, if any.
-fn sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str) -> Result<Option<String>> {
+pub(super) fn sign_in(b: &mut Lease, page: &Page, api: &Api, door: &str, email: &str) -> Result<Option<String>> {
     // signed out of the platform first, so this session is this sign-in's
     b.clear_cookies()?;
     b.navigate(page,&format!("{}/auth/login?return=/x&login_hint={}", api.base, url_enc(email)))?;
@@ -167,7 +171,7 @@ pub(super) fn passkeys(s: &mut Suite, api: &Api) -> Result<()> {
     std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let port = crate::devstack::free_port()?;
     let callback = format!("{}/auth/callback", api.base);
-    let door = door_on(port, &state, &inviter, &callback)?;
+    let door = door_on(port, &state, &inviter, &callback, None)?;
     s.stop()?;
     let node = s.start_through_door(&format!("http://localhost:{port}"))?;
     let checked = cases(s, &node, port, &state, &inviter, door);
@@ -316,7 +320,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
 
     // a door restarted keeps its accounts and their passkeys
     drop(door);
-    let door = door_on(port, state, inviter, &callback)?;
+    let door = door_on(port, state, inviter, &callback, None)?;
     let after = sign_in(&mut b, &page, api, &door_url, ada)?;
     let me = match &after {
         Some(s) => super::signin::who(api, s)?,

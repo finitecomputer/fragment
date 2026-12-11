@@ -357,7 +357,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             if !roundtrip::valid_state(&begun.state) || !own_signin::valid_token(&begun.challenge) { return Err(CellError::host("invalid connection challenge")); }
             let to = fragment_core::connection_signin::authorize_url(o, grant, &callback_url(cfg, provider), &begun.challenge, &begun.state);
             let mut resp = json_response(&json!({ "provider": provider, "url": to }))?;
-            resp.headers_mut().append("set-cookie", &crate::auth::trip_begun(Trip::Connection, &begun.state, url))?;
+            resp.headers_mut().append("set-cookie", &crate::auth::Jar::Own.begun(Trip::Connection, &begun.state, url))?;
             Ok(resp)
         }
         (Method::Delete, [provider]) => {
@@ -707,7 +707,7 @@ async fn own_changed(env: &Env, person: &str) {
 
 /// A sign-in to `provider`'s own key, begun: the person's Vault keeps
 /// its nonce and verifier, and the nonce, the round trip's state, is bound
-/// to their browser (`auth::trip_begun`); answers the provider's page.
+/// to their browser (`auth::Jar::begun`); answers the provider's page.
 async fn sign_in(env: &Env, cfg: &Config, url: &Url, person: &str, provider: &str, o: &KeyOAuth) -> CellResult<Response> {
     reachable(cfg, &o.authorize)?;
     let crate::vault::Begun(nonce, challenge) = crate::vault::sign_in(env, person, provider).await?;
@@ -716,7 +716,7 @@ async fn sign_in(env: &Env, cfg: &Config, url: &Url, person: &str, provider: &st
     }
     let to = own_signin::authorize_url(o, &callback_url(cfg, provider), &challenge, &nonce);
     let mut resp = json_response(&json!({ "provider": provider, "url": to }))?;
-    resp.headers_mut().append("set-cookie", &crate::auth::trip_begun(Trip::OwnKey, &nonce, url))?;
+    resp.headers_mut().append("set-cookie", &crate::auth::Jar::Own.begun(Trip::OwnKey, &nonce, url))?;
     Ok(resp)
 }
 
@@ -844,7 +844,7 @@ pub(crate) async fn callback(req: &Request, env: &Env, url: &Url, provider: &str
         return page(400, "Not connected", &why);
     }
     let finished = if trip == Trip::Connection { finish_connection(req, env, url, provider).await? } else { finish(req, env, cfg, url, provider, p.oauth.as_ref().expect("checked above")).await? };
-    let spent = (finished != Err(Unfinished::NotBegunHere)).then(|| crate::auth::trip_spent(trip, url));
+    let spent = (finished != Err(Unfinished::NotBegunHere)).then(|| crate::auth::Jar::Own.spent(trip, url));
     let mut resp = match finished {
         Ok(()) => page(200, "Connected", &format!("{provider} is connected: your agents can use it now. You can close this window."))?,
         Err(why) => {

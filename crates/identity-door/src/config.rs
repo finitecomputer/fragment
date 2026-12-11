@@ -32,7 +32,10 @@
 //! its `public_url` under that origin (the platform's), `rp_name`
 //! optional (default `Fragment`), no `vouched_domains`. `inviter`
 //! (optional: an npub or 64 hex) is the one key whose signed asks make
-//! invites for new accounts (`passkeys::INVITES_PATH`).
+//! invites for new accounts (`passkeys::INVITES_PATH`). `embedded_by`
+//! (optional: an origin) is the one other site's page that may show the
+//! sign-in page in a frame (a private home's door, which finite.chat
+//! frames).
 //!
 //! `provider` also takes `scopes` (default `openid email profile`),
 //! `email_claim` (default `email`), `auth` (`client_secret_basic` or
@@ -119,6 +122,7 @@ struct RawPasskeys {
     state_dir: PathBuf,
     rp_name: Option<String>,
     inviter: Option<String>,
+    embedded_by: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -293,7 +297,13 @@ impl Config {
                 let clients = raw.clients.into_iter().map(Client::of).collect::<Result<Vec<_>, _>>()?;
                 let origin = web_url(&k.origin).map_err(|why| invalid("passkeys.origin", why))?;
                 let inviter = k.inviter.map(|i| fragment_core::npub::parse(&i).ok_or_else(|| invalid("passkeys.inviter", "an npub or 64 hex: the one key whose signed asks make invites"))).transpose()?;
-                let passkeys = crate::passkeys::PasskeysConfig { rp_id: k.rp_id, origin, rp_name: k.rp_name.unwrap_or_else(|| "Fragment".into()), state_dir: k.state_dir, inviter };
+                if !k.embedded_by.as_deref().is_none_or(fragment_core::frames::is_origin) {
+                    return Err(invalid("passkeys.embedded_by", "an origin (scheme://host[:port], lower case, no path): the one page that may frame the sign-in"));
+                }
+                if let Some(why) = k.embedded_by.as_deref().and_then(|e| fragment_core::frames::embedder_refused(e, origin.origin().ascii_serialization().as_str())) {
+                    return Err(invalid("passkeys.embedded_by", why));
+                }
+                let passkeys = crate::passkeys::PasskeysConfig { rp_id: k.rp_id, origin, rp_name: k.rp_name.unwrap_or_else(|| "Fragment".into()), state_dir: k.state_dir, inviter, embedded_by: k.embedded_by };
                 return Config::with_passkeys(raw.listen, &raw.public_url, secret, passkeys, clients);
             }
             _ => return Err(invalid("provider", "exactly one of provider and passkeys")),
@@ -504,6 +514,27 @@ mod tests {
         assert_eq!(inviter(&format!(r#","inviter":"{}""#, hex.to_uppercase())).unwrap().as_deref(), Some(hex));
         for bad in [r#","inviter":"npub1nope""#, r#","inviter":"""#, r#","inviter":["a","b"]"#] {
             assert!(inviter(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Goal: the page that may frame the sign-in is one origin, as a
+    /// browser names it, or none; anything that could widen
+    /// `frame-ancestors` (a path, a wildcard, a second source) is refused
+    /// at start. Method: none, an origin, and each near miss.
+    #[test]
+    fn an_embedder_is_one_origin() {
+        let d = dir("embedder");
+        let embedder = |extra: &str| match Config::read(&passkeys_config(&d.0, extra)).map(|c| c.signin) {
+            Ok(SignIn::Passkeys(k)) => Ok(k.embedded_by),
+            Ok(SignIn::Provider(_)) => panic!("a passkey door"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(embedder("").unwrap(), None);
+        assert_eq!(embedder(r#","embedded_by":"https://finite.chat""#).unwrap().as_deref(), Some("https://finite.chat"));
+        // and over https, another site than the platform's (frames.rs `embedder_refused`)
+        for bad in ["https://finite.chat/", "https://*.finite.chat", "https://finite.chat https://evil.example", "https://Finite.chat", "'self'", "", "http://finite.chat", "https://portal.example.com"] {
+            let refused = embedder(&format!(r#","embedded_by":{bad:?}"#));
+            assert!(matches!(refused, Err(ConfigError::Invalid { field: "passkeys.embedded_by", .. })), "{bad}");
         }
     }
 }

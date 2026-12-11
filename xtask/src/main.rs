@@ -455,6 +455,7 @@ fn dev(args: &[String]) -> Result<()> {
         // the CLI's host: sign-in and approvals happen where it points
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
         inbox_url: None,
+        embedded_by: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
         // the CLI release finite.chat names, for its `/cli/` install; none
