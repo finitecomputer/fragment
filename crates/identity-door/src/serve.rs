@@ -548,6 +548,10 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 let (flow, options) = passkeys.recover_begin(need(&step.email, "an email")?, now)?;
                 json!({ "flow": flow, "options": options })
             }
+            "/passkeys/recover/check" => {
+                passkeys.recover_check(flow(&step.flow)?, &offered(&step.backup)?.signature, now)?;
+                json!({ "ok": true })
+            }
             "/passkeys/recover/finish" => {
                 passkeys.recover_finish(flow(&step.flow)?, &credential(&step.credential)?, &offered(&step.backup)?.signature, now)?;
                 json!({ "continue": platform(shared) })

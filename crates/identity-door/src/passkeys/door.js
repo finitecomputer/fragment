@@ -82,6 +82,15 @@ async function signed(k, purpose, flow) {
   return hex(await crypto.subtle.sign({ name: "Ed25519" }, k.key, enc.encode(message)));
 }
 
+// whether this browser's WebCrypto makes and signs with the backup key
+// (Ed25519: Chrome 137, Firefox 129, Safari 17), found before any words
+// are shown, so none are written down for a key the browser cannot use
+const OLD_BROWSER = "This browser cannot use backup words: update it, or open this page in another browser.";
+const ed25519 = keyOf(new Uint8Array(16)).then((k) => signed(k, "check", "")).then(() => true, () => false);
+async function needEd25519() {
+  if (!(await ed25519)) throw new Error(OLD_BROWSER);
+}
+
 // new words: shown, and answered once the person types them back
 async function newWords() {
   const entropy = crypto.getRandomValues(new Uint8Array(16));
@@ -149,7 +158,7 @@ function onward(to) {
 // still works
 const enroll = document.getElementById("enroll");
 if (enroll) {
-  newWords().then((entropy) => {
+  ed25519.then((ok) => (ok ? newWords() : Promise.reject(new Error(OLD_BROWSER)))).then((entropy) => {
     enroll.hidden = false;
     say("Your words are saved here. Now make your passkey.");
     enroll.addEventListener("submit", (ev) => {
@@ -165,18 +174,23 @@ if (enroll) {
         onward(done.continue);
       });
     });
-  });
+  }, (e) => say(e.message, true));
 }
 
-// a lost passkey: the backup words sign for a new one
+// a lost passkey: the backup words sign for a new one, checked by the door
+// before the device makes it (a passkey made for words the door refuses
+// could take the place of one of that device's that worked)
 const recover = document.getElementById("recover");
 recover?.addEventListener("submit", (ev) => {
   ev.preventDefault();
   run(recover, async () => {
+    await needEd25519();
     const k = await keyOf(await entropyOf(recover.words.value));
     const begun = await post("/passkeys/recover/begin", { email: recover.email.value });
+    const backup = { signature: await signed(k, "recover", begun.flow) };
+    await post("/passkeys/recover/check", { flow: begun.flow, backup });
     const credential = await create(begun.options);
-    const done = await post("/passkeys/recover/finish", { flow: begun.flow, credential, backup: { signature: await signed(k, "recover", begun.flow) } });
+    const done = await post("/passkeys/recover/finish", { flow: begun.flow, credential, backup });
     recover.hidden = true;
     say("Your new passkey is made. Your other passkeys no longer sign in.");
     onward(done.continue);
@@ -188,6 +202,7 @@ const replace = document.getElementById("replace");
 replace?.addEventListener("submit", (ev) => {
   ev.preventDefault();
   run(replace, async () => {
+    await needEd25519();
     const k = await keyOf(await newWords());
     const begun = await post("/passkeys/backup/begin", { email: replace.email.value });
     const credential = await get(begun.options);

@@ -65,7 +65,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 use webauthn_rs::prelude::{
-    CreationChallengeResponse, Credential, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Uuid, Webauthn, WebauthnBuilder,
+    CreationChallengeResponse, Credential, CredentialID, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Uuid, Webauthn, WebauthnBuilder,
 };
 
 use crate::codes::random_code;
@@ -160,8 +160,9 @@ enum Flow {
     Enroll { invite_sha256: String, email: String, account: Uuid, reg: PasskeyRegistration },
     /// Another passkey for an account: first its own passkey's assertion…
     AddProve { account: Uuid, auth: PasskeyAuthentication },
-    /// …then the new passkey.
-    AddMake { account: Uuid, reg: PasskeyRegistration },
+    /// …then the new passkey, and which of the account's approved it: a
+    /// passkey taken away since (a recovery) approves nothing.
+    AddMake { account: Uuid, by: CredentialID, reg: PasskeyRegistration },
     /// A lost passkey's account: a new passkey, signed for by its backup
     /// key, to replace all of its passkeys.
     Recover { account: Uuid, reg: PasskeyRegistration },
@@ -434,7 +435,7 @@ impl Passkeys {
         let (spent, Flow::SignIn { begun, account, auth }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not a sign-in: start again"));
         };
-        let a = self.prove(spent, account, credential, &auth, now_s)?;
+        let (a, _) = self.prove(spent, account, credential, &auth, now_s)?;
         Ok((begun, self.person(&a)))
     }
 
@@ -443,13 +444,14 @@ impl Passkeys {
     /// one change of the state: the account as it is now. webauthn-rs
     /// checks the counter against the flow's snapshot of the passkeys; it
     /// is checked again here against the passkey as it is now, since two
-    /// flows begun together share a snapshot.
-    fn prove(&self, flow: Spent, account: Uuid, credential: &PublicKeyCredential, auth: &PasskeyAuthentication, now_s: i64) -> Result<Account, PasskeyError> {
+    /// flows begun together share a snapshot. The account, and which of its
+    /// passkeys answered.
+    fn prove(&self, flow: Spent, account: Uuid, credential: &PublicKeyCredential, auth: &PasskeyAuthentication, now_s: i64) -> Result<(Account, CredentialID), PasskeyError> {
         self.prove_then(flow, account, credential, auth, now_s, |_| Ok(()))
     }
 
     /// `prove`, and `then` changes the account in the same change.
-    fn prove_then(&self, flow: Spent, account: Uuid, credential: &PublicKeyCredential, auth: &PasskeyAuthentication, now_s: i64, then: impl FnOnce(&mut Account) -> Result<(), PasskeyError>) -> Result<Account, PasskeyError> {
+    fn prove_then(&self, flow: Spent, account: Uuid, credential: &PublicKeyCredential, auth: &PasskeyAuthentication, now_s: i64, then: impl FnOnce(&mut Account) -> Result<(), PasskeyError>) -> Result<(Account, CredentialID), PasskeyError> {
         let result = self.webauthn.finish_passkey_authentication(credential, auth).map_err(|_| PasskeyError::Refused("that passkey did not answer for this account"))?;
         self.store.change(|st| {
             let a = st.by_id_mut(account).ok_or(PasskeyError::Refused("that account is gone"))?;
@@ -465,7 +467,7 @@ impl Passkeys {
                 p.update_credential(&result);
             }
             then(a)?;
-            Ok(a.clone())
+            Ok((a.clone(), result.cred_id().clone()))
         })
     }
 
@@ -486,31 +488,35 @@ impl Passkeys {
         let (spent, Flow::AddProve { account, auth }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not a passkey's approval: start again"));
         };
-        let a = self.prove(spent, account, credential, &auth, now_s)?;
+        let (a, by) = self.prove(spent, account, credential, &auth, now_s)?;
         add_room(&a, now_s)?;
         let exclude = a.passkeys.iter().map(|p| p.cred_id().clone()).collect();
         let (ccr, reg) = self.webauthn.start_passkey_registration(a.id, &a.email, &a.email, Some(exclude)).map_err(webauthn_error)?;
-        Ok((self.seal(Flow::AddMake { account: a.id, reg }, now_s)?, ccr))
+        Ok((self.seal(Flow::AddMake { account: a.id, by, reg }, now_s)?, ccr))
     }
 
     /// The new passkey, kept: its flow spent into the account with it, so
-    /// one approval makes one passkey.
+    /// one approval makes one passkey, and only while the passkey that
+    /// approved it is still the account's.
     pub fn add_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential, now_s: i64) -> Result<(), PasskeyError> {
-        let (spent, Flow::AddMake { account, reg }) = self.open(flow, now_s)? else {
+        let (spent, Flow::AddMake { account, by, reg }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not a new passkey: start again"));
         };
         let passkey = self.webauthn.finish_passkey_registration(credential, &reg).map_err(|_| PasskeyError::Refused("that passkey was not made for this account"))?;
-        self.keep(spent, account, passkey, now_s)?;
+        self.keep(spent, account, &by, passkey, now_s)?;
         eprintln!("identity-door: account {account} added a passkey (approved by its own)");
         Ok(())
     }
 
-    fn keep(&self, flow: Spent, account: Uuid, passkey: Passkey, now_s: i64) -> Result<(), PasskeyError> {
+    fn keep(&self, flow: Spent, account: Uuid, by: &CredentialID, passkey: Passkey, now_s: i64) -> Result<(), PasskeyError> {
         self.store.change(|st| {
             if st.credential_taken(&passkey) {
                 return Err(PasskeyError::Refused("that passkey is already an account's"));
             }
             let a = st.by_id_mut(account).ok_or(PasskeyError::Refused("that account is gone"))?;
+            if !a.passkeys.iter().any(|p| p.cred_id() == by) {
+                return Err(PasskeyError::Refused("the passkey that approved this is no longer this account's: start again"));
+            }
             if a.passkeys.len() >= PASSKEYS_MAX {
                 return Err(FULL);
             }
@@ -534,6 +540,24 @@ impl Passkeys {
         }
         let (ccr, reg) = self.webauthn.start_passkey_registration(a.id, &a.email, &a.email, None).map_err(webauthn_error)?;
         Ok((self.seal(Flow::Recover { account: a.id, reg }, now_s)?, ccr))
+    }
+
+    /// Whether `signature` (hex) is the account's backup key's, signed for
+    /// this recovery, before the browser makes its passkey: a device asked
+    /// to make one for words the door then refuses could put it in place of
+    /// a passkey of its own that worked. The flow is not spent;
+    /// `recover_finish` decides, and checks again.
+    pub fn recover_check(&self, flow: &str, signature: &str, now_s: i64) -> Result<(), PasskeyError> {
+        let (_, Flow::Recover { account, .. }) = self.open(flow, now_s)? else {
+            return Err(PasskeyError::Refused("this is not a recovery: start again"));
+        };
+        let st = self.store.read()?;
+        let a = st.accounts.iter().find(|a| a.id == account).ok_or(PasskeyError::Refused("that account is gone"))?;
+        let key = a.backup.as_ref().and_then(Backup::key).ok_or(UNSIGNED)?;
+        if !backup::verify(&key, Purpose::Recover, flow, signature) {
+            return Err(UNSIGNED);
+        }
+        Ok(())
     }
 
     /// The new passkey, kept in place of all of the account's, once its
@@ -999,17 +1023,37 @@ mod tests {
         let (elsewhere, _) = p.recover_begin(email, 1_002).unwrap();
         let misplaced = offer(&words, Purpose::Recover, &elsewhere).signature;
         assert!(matches!(p.recover_finish(&flow, &answer, &misplaced, 1_002), Err(PasskeyError::Refused(_))), "signed for another flow");
-        assert!(matches!(p.recover_finish(&flow, &answer, &offer(&words, Purpose::Replace, &flow).signature, 1_002), Err(PasskeyError::Refused(_))), "signed for another purpose");
+        let purpose = offer(&words, Purpose::Replace, &flow).signature;
+        assert!(matches!(p.recover_finish(&flow, &answer, &purpose, 1_002), Err(PasskeyError::Refused(_))), "signed for another purpose");
+        // the check before the device makes a passkey refuses the same, and
+        // takes the right words without spending the flow
+        for (bad, why) in [(&wrong, "other words"), (&misplaced, "another flow"), (&purpose, "another purpose")] {
+            assert!(matches!(p.recover_check(&flow, bad, 1_002), Err(PasskeyError::Refused(_))), "checked: {why}");
+        }
+        let right = offer(&words, Purpose::Recover, &elsewhere).signature;
+        p.recover_check(&elsewhere, &right, 1_002).unwrap();
+        p.recover_check(&elsewhere, &right, 1_002).unwrap();
+        assert!(matches!(p.recover_check(&elsewhere, &right, 1_002 + FLOW_TTL_S), Err(PasskeyError::Refused(_))), "checked: a flow past its life");
         assert!(sign_in(&p, &phone, email, 1_003).is_ok(), "a refused recovery changes nothing");
 
+        // approvals the lost phone gave before the recovery, finished after it
+        let (flow, options) = p.add_begin(email, 1_004).unwrap();
+        let (approved, approved_options) = p.add_prove(&flow, &phone.get(&options), 1_004).unwrap();
+        let (renewal, options) = p.replace_begin(email, 1_004).unwrap();
+        let renewal_proof = phone.get(&options);
         let (before, before_options) = p.recover_begin(email, 1_004).unwrap();
         let again = restarted(&p);
         let signed = offer(&words, Purpose::Recover, &before).signature;
+        again.recover_check(&before, &signed, 1_005).unwrap();
         let answer = spare.create(&before_options);
         again.recover_finish(&before, &answer, &signed, 1_005).unwrap();
         assert!(matches!(again.recover_finish(&before, &answer, &signed, 1_005), Err(PasskeyError::Refused(_))), "a replay");
         assert!(sign_in(&again, &phone, email, 1_006).is_err(), "the lost phone signs no one in");
         assert!(sign_in(&again, &laptop, email, 1_006).is_err(), "nor the lost laptop");
+        let late = again.add_finish(&approved, &Device::new().create(&approved_options), 1_006);
+        assert!(matches!(late, Err(PasskeyError::Refused(why)) if why.contains("no longer")), "nor adds a passkey by an approval it gave before: {late:?}");
+        let late = again.replace_finish(&renewal, &renewal_proof, &offer(&words_for("thief"), Purpose::Replace, &renewal), 1_006);
+        assert!(matches!(late, Err(PasskeyError::Refused(why)) if why.contains("no longer")), "nor saves new words by one: {late:?}");
         assert_eq!(sign_in(&again, &spare, email, 1_006).unwrap().email, email, "the new passkey signs the person in");
         let a = again.store.read().unwrap().by_email(email).unwrap().clone();
         assert_eq!((a.passkeys.len(), a.backup.map(|b| b.made_at_s)), (1, Some(1_000)), "one passkey, the same backup key");
@@ -1053,6 +1097,7 @@ mod tests {
         let (stale, stale_options) = p.recover_begin(email, 1_002).unwrap();
         p.replace_finish(&flow, &proof, &offer(&new, Purpose::Replace, &flow), 1_002).unwrap();
         assert!(matches!(p.replace_finish(&flow, &proof, &offer(&new, Purpose::Replace, &flow), 1_002), Err(PasskeyError::Refused(_))), "a replay");
+        assert!(matches!(p.recover_check(&stale, &offer(&old, Purpose::Recover, &stale).signature, 1_003), Err(PasskeyError::Refused(_))), "the old words, checked");
         let late = p.recover_finish(&stale, &Device::new().create(&stale_options), &offer(&old, Purpose::Recover, &stale).signature, 1_003);
         assert!(matches!(late, Err(PasskeyError::Refused(_))), "a recovery begun with the old words: {late:?}");
         assert!(recover(&p, &Device::new(), email, &old, 1_003).is_err(), "the old words recover nothing");
@@ -1275,10 +1320,13 @@ mod tests {
         Offered { public_key: Some(backup::public_hex(&key)), signature: backup::sign(&key, purpose, flow) }
     }
 
-    /// `email`'s account recovered by `words` onto `device`.
+    /// `email`'s account recovered by `words` onto `device`, as the door's
+    /// page does it: the words checked before the device makes a passkey.
     fn recover(p: &Passkeys, device: &Device, email: &str, words: &str, now: i64) -> Result<(), PasskeyError> {
         let (flow, options) = p.recover_begin(email, now)?;
-        p.recover_finish(&flow, &device.create(&options), &offer(words, Purpose::Recover, &flow).signature, now)
+        let signature = offer(words, Purpose::Recover, &flow).signature;
+        p.recover_check(&flow, &signature, now)?;
+        p.recover_finish(&flow, &device.create(&options), &signature, now)
     }
 
     /// New `words` for `email`'s account, approved by `device`.

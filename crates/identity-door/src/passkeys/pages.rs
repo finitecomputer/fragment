@@ -8,7 +8,9 @@
 /// The door's script: BIP-39's English list as `WORDS`, then door.js.
 pub const SCRIPT: &str = concat!("\"use strict\";\nconst WORDS = `\n", include_str!("bip39-english.txt"), "`.trim().split(\"\\n\");\n", include_str!("door.js"));
 
-const STYLE: &str = "body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#fafaf9;color:#1c1917}\
+// `[hidden]` first: a form's `display:grid` would otherwise show what
+// the page hides
+const STYLE: &str = "[hidden]{display:none!important}body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#fafaf9;color:#1c1917}\
 main{max-width:26rem;margin:12vh auto;padding:0 16px}h1{font-size:1.4rem;margin:0 0 1rem}\
 form{display:grid;gap:.6rem;margin:0 0 1.6rem}input{font:inherit;padding:.55rem .7rem;border:1px solid #d6d3d1;border-radius:8px}\
 button{font:inherit;padding:.6rem;border:0;border-radius:8px;background:#1c1917;color:#fafaf9;cursor:pointer}\

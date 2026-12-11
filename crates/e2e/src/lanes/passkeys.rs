@@ -90,9 +90,15 @@ fn said(b: &mut Lease, page: &Page) -> (String, bool) {
     (v[0].as_str().unwrap_or("").to_string(), v[1].as_bool().unwrap_or(false))
 }
 
+/// Whether the door's page shows its element `id` (laid out and visible,
+/// not just without `hidden`: a style can show what the page hides).
+fn shows(id: &str) -> String {
+    format!("document.getElementById({}).checkVisibility()", json!(id))
+}
+
 /// The words the door's page shows, once it shows them (its `#shown`).
 fn shown_words(b: &mut Lease, page: &Page) -> String {
-    b.until(page, "document.querySelectorAll('#shown li').length === 12 && !document.getElementById('words').hidden", WAIT);
+    b.until(page, &format!("document.querySelectorAll('#shown li').length === 12 && {}", shows("words")), WAIT);
     b.eval(page, "Array.from(document.querySelectorAll('#shown li'), (li) => li.textContent).join(' ')").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
@@ -206,25 +212,25 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     b.navigate(&page, &invite)?;
     anyhow::ensure!(ready(&mut b, &page), "the invite's page is ready");
     let words = shown_words(&mut b, &page);
-    let before = b.eval(&page, "document.getElementById('enroll').hidden")?;
+    let before = b.eval(&page, &shows("enroll"))?;
     let mut wrong: Vec<&str> = words.split(' ').collect();
     wrong.swap(0, 1);
     type_back(&mut b, &page, &wrong.join(" "))?;
     b.until(&page, "document.getElementById('said').textContent !== ''", WAIT);
     let (mistyped, mistyped_refused) = said(&mut b, &page);
-    let still = b.eval(&page, "document.getElementById('enroll').hidden")?;
+    let still = b.eval(&page, &shows("enroll"))?;
     s.ok(
-        "the invite's page shows 12 backup words before any passkey, and words typed back out of order go no further",
-        words.split(' ').count() == 12 && before == Value::Bool(true) && mistyped_refused && still == Value::Bool(true),
-        json!({ "words": words.split(' ').count(), "said": mistyped }),
+        "the invite's page shows 12 backup words before any passkey (its button not shown), and words typed back out of order go no further",
+        words.split(' ').count() == 12 && before == Value::Bool(false) && mistyped_refused && still == Value::Bool(false),
+        json!({ "words": words.split(' ').count(), "said": mistyped, "the passkey's button shown, before": before, "and after": still }),
     );
 
     // typed back right, the invite makes the passkey and the account with
     // the words' key, and sends the person on to the platform
     type_back(&mut b, &page, &words)?;
-    b.until(&page, "!document.getElementById('enroll').hidden", WAIT);
+    b.until(&page, &shows("enroll"), WAIT);
     b.eval(&page, "document.querySelector('#enroll button').click()")?;
-    let shown = b.until(&page, "!document.getElementById('made').hidden", WAIT);
+    let shown = b.until(&page, &shows("made"), WAIT);
     let next = b.eval(&page, "document.querySelector('#made a').href")?;
     let on_phone = b.passkeys_on(&page, &phone)?;
     let kept = account_in(state, ada);
@@ -237,6 +243,23 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     b.navigate(&page, &invite)?;
     let used = b.eval(&page, "document.title")?;
     s.ok("the invite is used: its page is gone", used == "No such invite", &used);
+
+    // a browser whose WebCrypto has no Ed25519 (Chrome before 137) is told
+    // so before any words are shown: none are written down for nothing
+    let (asked, _, _) = ask(port, inviter, "old@home.e2e.test", "old")?;
+    let old = asked.body["invite"].as_str().unwrap_or("").to_string();
+    let no_ed25519 = "(() => { const imp = crypto.subtle.importKey.bind(crypto.subtle); crypto.subtle.importKey = (f, k, a, ...r) => (a?.name ?? a) === 'Ed25519' ? Promise.reject(new DOMException('Unrecognized name', 'NotSupportedError')) : imp(f, k, a, ...r); })()";
+    let older = b.open_with_script(&old, no_ed25519)?;
+    anyhow::ensure!(ready(&mut b, &older), "the old browser's invite page is ready");
+    b.until(&older, "document.getElementById('said').textContent !== ''", WAIT);
+    let (told, told_bad) = said(&mut b, &older);
+    let shown_old = b.eval(&older, &format!("[{}, {}]", shows("words"), shows("enroll")))?;
+    b.close(older)?;
+    s.ok(
+        "a browser without WebCrypto's Ed25519 is told to update before any backup words or passkey button are shown",
+        told_bad && told.contains("update it") && shown_old == json!([false, false]),
+        json!({ "said": told, "words and button shown": shown_old }),
+    );
 
     // the passkey alone signs the person in to the platform
     let session = sign_in(&mut b, &page, api, &door_url, ada)?;
@@ -283,6 +306,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     b.eval(&page, "document.getElementById('lost').click()")?;
     let at_recovery = b.until(&page, "location.pathname.endsWith('/passkeys/recover')", WAIT);
     let (recovered, recover_refused) = recover(&mut b, &page, ada, &words)?;
+    let form_shown = b.eval(&page, &shows("recover"))?;
     let on_spare = b.passkeys_on(&page, &spare)?;
     let passkeys_kept = account_in(state, ada)["passkeys"].as_array().map_or(0, Vec::len);
     let via = sign_in(&mut b, &page, api, &door_url, ada)?;
@@ -292,8 +316,8 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     };
     s.ok(
         "with every device lost, the sign-in's \"Lost your passkey?\" opens the recovery; the backup words make a new passkey, which replaces the account's others and signs the same person in",
-        at_door && at_recovery && !recover_refused && recovered.contains("Your new passkey is made") && on_spare == 1 && passkeys_kept == 1 && me["id"] == id.as_str(),
-        json!({ "said": recovered, "passkeys on the new device": on_spare, "the account's passkeys": passkeys_kept, "me": me }),
+        at_door && at_recovery && !recover_refused && recovered.contains("Your new passkey is made") && form_shown == Value::Bool(false) && on_spare == 1 && passkeys_kept == 1 && me["id"] == id.as_str(),
+        json!({ "said": recovered, "the form still shown": form_shown, "passkeys on the new device": on_spare, "the account's passkeys": passkeys_kept, "me": me }),
     );
 
     // new words, approved by the person's passkey, end the old ones
@@ -306,12 +330,14 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     let (replaced, replace_refused) = said(&mut b, &page);
     let new_key = backup::key_of(&new_words).map(|k| backup::public_hex(&k)).unwrap_or_default();
     let kept = account_in(state, ada);
+    let held = b.passkey_ids(&page, &spare)?;
     b.navigate(&page, &format!("{door_url}/passkeys/recover"))?;
     let (old, old_refused) = recover(&mut b, &page, ada, &words)?;
+    let still_held = b.passkey_ids(&page, &spare)?;
     s.ok(
-        "new backup words, approved by the person's passkey, replace the old: the door keeps the new words' key, and the old words recover nothing",
-        !replace_refused && replaced.contains("new backup words are saved") && new_words != words && kept["backup"]["public_key"] == new_key.as_str() && old_refused,
-        json!({ "said": replaced, "backup kept": kept["backup"], "new words' key": new_key, "the old words": old }),
+        "new backup words, approved by the person's passkey, replace the old: the door keeps the new words' key, and the old words recover nothing, refused before the device is asked for a passkey (its passkeys are as they were)",
+        !replace_refused && replaced.contains("new backup words are saved") && new_words != words && kept["backup"]["public_key"] == new_key.as_str() && old_refused && held.len() == 1 && still_held == held,
+        json!({ "said": replaced, "backup kept": kept["backup"], "new words' key": new_key, "the old words": old, "the device's passkeys, before": held, "and after": still_held }),
     );
 
     // a door restarted keeps its accounts and their passkeys
