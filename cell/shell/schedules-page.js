@@ -44,13 +44,14 @@ import {
 } from "./schedules-cron.js";
 import {
   formatEventTimeRange,
+  invokeCalendarOp,
   isBandEvent,
   isUtcDayAligned,
   layoutTimedEvents,
   normalizeCalendars,
   normalizeEvents,
-  opId,
   parseAllDayRange,
+  parseAttendeesInput,
   parseCalendarSource,
   parseLocalDateTimeInput,
   spanAcrossDays,
@@ -245,9 +246,10 @@ export function createSchedulesPage(page, h) {
   // Discovered Calendar Source v1 fragments (FIN-1100):
   // fragmentName -> { fragment, ops, calendars, capabilities, events, loadedRange, failed }
   let calendarSources = new Map();
-  // fragmentName -> number of its latest events read: only that read's answer
-  // (or failure) lands, so an older one can't undo a newer one (an edit).
+  // fragmentName -> number of its latest events/discovery read: only that
+  // read's answer (or failure) lands, so an older one can't undo a newer one.
   let sourceReqSeq = new Map();
+  let sourceDiscSeq = new Map();
   let sourcesDiscovered = false;
   let sourcesDiscovering = false;
   let creatingCalendar = false;
@@ -276,6 +278,7 @@ export function createSchedulesPage(page, h) {
   let openOverflow = null; // { at, items: Row[] }
   let confirmDeleteKey = null;
   let confirmDeleteEventKey = null;
+  let deleteNotifyGuests = false;
   let confirmPauseKey = null;
   let busyKey = null;
   let actionError = null; // { key, message, billing }
@@ -419,19 +422,76 @@ export function createSchedulesPage(page, h) {
     return out;
   }
 
+  function selectedCalendarIds(calendars) {
+    return (calendars || []).filter((c) => isCalChecked(c)).map((c) => c.id);
+  }
+
+  function srcSupportsNotify(source) {
+    return calendarSources.get(source)?.capabilities?.notify === true;
+  }
+
+  function sameStringList(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].toLowerCase() !== b[i].toLowerCase()) return false;
+    }
+    return true;
+  }
+
+  async function fetchSourceEvents(name, src, reqFrom, reqTo, targetIds) {
+    const kind = src.kinds?.events ?? "query";
+    if (src.acceptsCalendars === false) {
+      const evRes = await invokeCalendarOp(h.api, h.seg, name, "events", { from: reqFrom, to: reqTo }, kind);
+      const result = evRes?.result ?? evRes;
+      return {
+        events: normalizeEvents(name, evRes, src.calendars),
+        truncated: Boolean(result?.truncated),
+      };
+    }
+    // Batch selected calendar IDs within the manifest's declared `calendars.maxItems`
+    // limit so accounts with >32 calendars never fail input validation (Council S8/A20/N10).
+    const chunkSize = src.maxCalendars && src.maxCalendars > 0 ? src.maxCalendars : targetIds.length;
+    const merged = [];
+    const seen = new Set();
+    let truncated = false;
+    for (let i = 0; i < targetIds.length; i += chunkSize) {
+      const chunk = targetIds.slice(i, i + chunkSize);
+      const evRes = await invokeCalendarOp(h.api, h.seg, name, "events", { from: reqFrom, to: reqTo, calendars: chunk }, kind);
+      const result = evRes?.result ?? evRes;
+      if (result?.truncated) truncated = true;
+      for (const ev of normalizeEvents(name, evRes, src.calendars)) {
+        if (seen.has(ev.key)) continue;
+        seen.add(ev.key);
+        merged.push(ev);
+      }
+    }
+    merged.sort((a, b) => a.start - b.start || b.end - a.end || (a.key < b.key ? -1 : 1));
+    return { events: merged, truncated };
+  }
+
   async function loadCalendarSource(name, parsed, mine) {
-    const at = `/api/f/${h.seg(name)}`;
+    const discSeq = (sourceDiscSeq.get(name) ?? 0) + 1;
+    sourceDiscSeq.set(name, discSeq);
+    const kinds = parsed.kinds ?? { calendars: "query", events: "query", add: "mutation", change: "mutation", remove: "mutation" };
     try {
-      const calRes = await h.api("POST", `${at}/ops/calendars`, { id: opId("cals"), input: {} });
-      if (mine !== visit) return;
+      const calRes = await invokeCalendarOp(h.api, h.seg, name, "calendars", {}, kinds.calendars);
+      if (mine !== visit || sourceDiscSeq.get(name) !== discSeq) return;
       const { calendars, capabilities } = normalizeCalendars(name, calRes, parsed.ops);
+      const calResult = calRes?.result ?? calRes;
       const entry = {
         fragment: name,
         ops: parsed.ops,
+        kinds,
+        acceptsCalendars: parsed.acceptsCalendars !== false,
+        maxCalendars: parsed.maxCalendars ?? null,
         calendars,
+        calendarsTruncated: Boolean(calResult?.truncated),
         capabilities,
         events: calendarSources.get(name)?.events ?? [],
         loadedRange: null,
+        loadedCalendars: new Set(),
+        inFlightCalendars: null,
+        truncated: Boolean(calResult?.truncated),
         failed: false,
         error: null,
         parsed,
@@ -439,10 +499,10 @@ export function createSchedulesPage(page, h) {
       calendarSources.set(name, entry);
       render();
     } catch (e) {
-      if (mine !== visit) return;
+      if (mine !== visit || sourceDiscSeq.get(name) !== discSeq) return;
       const existing = calendarSources.get(name);
       if (existing) markSourceFailed(existing, e);
-      else calendarSources.set(name, markSourceFailed({ fragment: name, ops: parsed.ops, calendars: [], capabilities: parsed.ops, events: [], loadedRange: null, parsed }, e));
+      else calendarSources.set(name, markSourceFailed({ fragment: name, ops: parsed.ops, kinds, acceptsCalendars: parsed.acceptsCalendars !== false, maxCalendars: parsed.maxCalendars ?? null, calendars: [], calendarsTruncated: false, capabilities: parsed.ops, events: [], loadedRange: null, loadedCalendars: new Set(), inFlightCalendars: null, truncated: false, parsed }, e));
       render();
       return;
     }
@@ -484,26 +544,44 @@ export function createSchedulesPage(page, h) {
       return;
     }
     const vis = visibleRange();
-    if (!force && src.loadedRange && vis.from >= src.loadedRange.from && vis.to <= src.loadedRange.to) return;
+    const reqFrom = vis.from;
+    const reqTo = vis.to;
+    const targetIds = selectedCalendarIds(src.calendars);
+    const hasAllSelected = targetIds.every((id) => src.loadedCalendars?.has(id));
+    if (!force && !src.failed && !src.truncated && hasAllSelected && src.loadedRange && reqFrom >= src.loadedRange.from && reqTo <= src.loadedRange.to) return;
     const seq = (sourceReqSeq.get(name) ?? 0) + 1;
     sourceReqSeq.set(name, seq);
-    const at = `/api/f/${h.seg(name)}`;
-    // the person moved to other dates while this was read: read those
     const movedOn = () => {
       const nowVis = visibleRange();
-      return nowVis.from !== vis.from || nowVis.to !== vis.to;
+      return nowVis.from !== reqFrom || nowVis.to !== reqTo;
     };
+    if (!targetIds.length) {
+      src.events = [];
+      src.loadedRange = { from: reqFrom, to: reqTo };
+      src.loadedCalendars = new Set();
+      src.inFlightCalendars = null;
+      src.truncated = Boolean(src.calendarsTruncated);
+      src.failed = false;
+      src.error = null;
+      src.retrying = false;
+      render();
+      return;
+    }
+    src.inFlightCalendars = new Set(targetIds);
     try {
-      const evRes = await h.api("POST", `${at}/ops/events`, { id: opId("evs"), input: { from: vis.from, to: vis.to } });
+      const { events, truncated } = await fetchSourceEvents(name, src, reqFrom, reqTo, targetIds);
       if (mine !== visit || sourceReqSeq.get(name) !== seq) return;
       const cur = calendarSources.get(name);
       if (!cur) return;
+      cur.inFlightCalendars = null;
       if (movedOn()) {
         refreshOneSourceEvents(name, mine, true);
         return;
       }
-      cur.events = normalizeEvents(name, evRes, cur.calendars);
-      cur.loadedRange = { from: vis.from, to: vis.to };
+      cur.events = events;
+      cur.loadedRange = { from: reqFrom, to: reqTo };
+      cur.loadedCalendars = new Set(targetIds);
+      cur.truncated = Boolean(truncated || cur.calendarsTruncated);
       cur.failed = false;
       cur.error = null;
       cur.retrying = false;
@@ -512,6 +590,7 @@ export function createSchedulesPage(page, h) {
       if (mine !== visit || sourceReqSeq.get(name) !== seq) return;
       const cur = calendarSources.get(name);
       if (!cur) return;
+      cur.inFlightCalendars = null;
       if (movedOn()) {
         refreshOneSourceEvents(name, mine, true);
         return;
@@ -612,6 +691,8 @@ export function createSchedulesPage(page, h) {
       endDate: toLocalDateInput(startMs),
       location: "",
       notes: "",
+      attendees: "",
+      notify: true,
       busy: false,
       error: null,
     };
@@ -622,18 +703,35 @@ export function createSchedulesPage(page, h) {
     if (!ev?.canUpdate) return;
     clearPopovers();
     const utcDay = isUtcDayAligned(ev);
+    const startDT = toLocalDateTimeInput(ev.start);
+    const endDT = toLocalDateTimeInput(ev.end);
+    const startDate = toLocalDateInput(ev.start, utcDay);
+    const endDate = toLocalDateInput(Math.max(ev.start, ev.end - 1), utcDay);
+    const location = ev.location || "";
+    const notes = ev.notes || "";
+    const attendees = Array.isArray(ev.attendees) ? ev.attendees.join(", ") : "";
     openEditor = {
       mode: "edit",
       event: ev,
       calKey: ev.calKey,
       title: ev.title,
       allDay: !!ev.allDay,
-      startDT: toLocalDateTimeInput(ev.start),
-      endDT: toLocalDateTimeInput(ev.end),
-      startDate: toLocalDateInput(ev.start, utcDay),
-      endDate: toLocalDateInput(Math.max(ev.start, ev.end - 1), utcDay),
-      location: ev.location || "",
-      notes: ev.notes || "",
+      startDT,
+      endDT,
+      startDate,
+      endDate,
+      location,
+      notes,
+      attendees,
+      origAllDay: !!ev.allDay,
+      origStartDT: startDT,
+      origEndDT: endDT,
+      origStartDate: startDate,
+      origEndDate: endDate,
+      origLocation: location,
+      origNotes: notes,
+      origAttendees: attendees,
+      notify: false,
       busy: false,
       error: null,
     };
@@ -649,26 +747,43 @@ export function createSchedulesPage(page, h) {
       render();
       return;
     }
+    const allDayChanged = ed.mode === "create" || !!ed.allDay !== !!ed.origAllDay;
+    const startChanged =
+      ed.mode === "create"
+      || allDayChanged
+      || (ed.allDay ? ed.startDate !== ed.origStartDate : ed.startDT !== ed.origStartDT);
+    const endChanged =
+      ed.mode === "create"
+      || allDayChanged
+      || (ed.allDay ? ed.endDate !== ed.origEndDate : ed.endDT !== ed.origEndDT);
+    const timeChanged = allDayChanged || startChanged || endChanged;
     let start;
     let end;
-    if (ed.allDay) {
-      const r = parseAllDayRange(ed.startDate, ed.endDate);
-      if (!r) {
-        ed.error = ed.startDate && ed.endDate && ed.endDate < ed.startDate
-          ? "End date must be on or after the start date."
-          : "Choose valid start and end dates.";
-        render();
-        return;
-      }
-      start = r.start;
-      end = r.end;
-    } else {
-      start = parseLocalDateTimeInput(ed.startDT);
-      end = parseLocalDateTimeInput(ed.endDT);
-      if (start === null || end === null || end <= start) {
-        ed.error = "End time must be after start time.";
-        render();
-        return;
+    if (timeChanged) {
+      if (ed.allDay) {
+        const r = parseAllDayRange(ed.startDate, ed.endDate);
+        if (!r) {
+          ed.error = ed.startDate && ed.endDate && ed.endDate < ed.startDate
+            ? "End date must be on or after the start date."
+            : "Choose valid start and end dates.";
+          render();
+          return;
+        }
+        start = startChanged ? r.start : ed.event.start;
+        end = endChanged ? r.end : ed.event.end;
+        if (end <= start) {
+          ed.error = "Choose valid start and end dates.";
+          render();
+          return;
+        }
+      } else {
+        start = startChanged ? parseLocalDateTimeInput(ed.startDT) : ed.event.start;
+        end = endChanged ? parseLocalDateTimeInput(ed.endDT) : ed.event.end;
+        if (start === null || end === null || end <= start) {
+          ed.error = "End time must be after start time.";
+          render();
+          return;
+        }
       }
     }
     const targetCal = allCalendars().find((c) => c.key === ed.calKey);
@@ -680,29 +795,71 @@ export function createSchedulesPage(page, h) {
       return;
     }
 
+    const srcKinds = calendarSources.get(source)?.kinds;
+    const canNotify = srcSupportsNotify(source);
+    const attendees = parseAttendeesInput(ed.attendees ?? "");
+
+    if (ed.mode === "edit") {
+      // Send ONLY changed fields so untouched HTML bodies, attendee RSVP metadata,
+      // sub-minute timestamps, long notes/locations, or iCalendar properties are
+      // never overwritten (Council F2/O2/A7/S3).
+      const input = { id: ed.event.id };
+      if (calendar !== ed.event.calendar) input.calendar = calendar;
+      if (title !== ed.event.title) input.title = title;
+      if (allDayChanged) {
+        input.start = start;
+        input.end = end;
+        input.allDay = !!ed.allDay;
+      } else {
+        if (startChanged) input.start = start;
+        if (endChanged) input.end = end;
+      }
+      const nextLoc = (ed.location ?? "").trim();
+      if (nextLoc !== (ed.origLocation ?? "").trim()) input.location = nextLoc;
+      const nextNotes = (ed.notes ?? "").trim();
+      if (nextNotes !== (ed.origNotes ?? "").trim()) input.notes = nextNotes;
+      const origAtt = Array.isArray(ed.event.attendees) ? ed.event.attendees : [];
+      // Compare against captured raw input before parsing/deduplicating (Council S3).
+      const attendeesEdited = (ed.attendees ?? "").trim() !== (ed.origAttendees ?? "").trim();
+      if (attendeesEdited && !sameStringList(attendees, origAtt)) input.attendees = attendees;
+      if (Object.keys(input).length === 1) {
+        openEditor = null;
+        render();
+        return;
+      }
+      if (canNotify && (origAtt.length > 0 || attendees.length > 0)) {
+        input.notify = !!ed.notify;
+      }
+      ed.busy = true;
+      ed.error = null;
+      render();
+      try {
+        await invokeCalendarOp(h.api, h.seg, source, "change", input, srcKinds?.change ?? "mutation");
+        openEditor = null;
+        await refreshOneSourceEvents(source, visit, true);
+        render();
+      } catch (e) {
+        if (openEditor === ed) {
+          ed.busy = false;
+          ed.error = e?.message ?? String(e);
+          render();
+        }
+      }
+      return;
+    }
+
     ed.busy = true;
     ed.error = null;
     render();
-    const at = `/api/f/${h.seg(source)}`;
     try {
-      if (ed.mode === "create") {
-        const input = { calendar, title, start, end, allDay: !!ed.allDay };
-        if (ed.location.trim()) input.location = ed.location.trim();
-        if (ed.notes.trim()) input.notes = ed.notes.trim();
-        await h.api("POST", `${at}/ops/add`, { id: opId("add"), input });
-      } else {
-        const input = {
-          id: ed.event.id,
-          calendar,
-          title,
-          start,
-          end,
-          allDay: !!ed.allDay,
-          location: ed.location.trim(),
-          notes: ed.notes.trim(),
-        };
-        await h.api("POST", `${at}/ops/change`, { id: opId("chg"), input });
+      const input = { calendar, title, start, end, allDay: !!ed.allDay };
+      if (ed.location.trim()) input.location = ed.location.trim();
+      if (ed.notes.trim()) input.notes = ed.notes.trim();
+      if (attendees.length) {
+        input.attendees = attendees;
+        if (canNotify) input.notify = !!ed.notify;
       }
+      await invokeCalendarOp(h.api, h.seg, source, "add", input, srcKinds?.add ?? "mutation");
       if (openEditor === ed) openEditor = null;
       await refreshOneSourceEvents(source, visit, true);
       render();
@@ -720,10 +877,15 @@ export function createSchedulesPage(page, h) {
     busyKey = ev.key;
     actionError = null;
     render();
-    const at = `/api/f/${h.seg(ev.source)}`;
+    const srcKinds = calendarSources.get(ev.source)?.kinds;
+    const input = { id: ev.id };
+    if (srcSupportsNotify(ev.source) && (ev.attendees?.length || 0) > 0) {
+      input.notify = !!deleteNotifyGuests;
+    }
     try {
-      await h.api("POST", `${at}/ops/remove`, { id: opId("rm"), input: { id: ev.id } });
+      await invokeCalendarOp(h.api, h.seg, ev.source, "remove", input, srcKinds?.remove ?? "mutation");
       confirmDeleteEventKey = null;
+      deleteNotifyGuests = false;
       if (openEventKey === ev.key) openEventKey = null;
       await refreshOneSourceEvents(ev.source, visit, true);
     } catch (e) {
@@ -1351,6 +1513,14 @@ export function createSchedulesPage(page, h) {
         cb.onchange = () => {
           setCalChecked(cal, cb.checked);
           render();
+          // Check active in-flight calendar set as well as completed response so
+          // re-checking a calendar during an excluding fetch still loads it (Council S6).
+          const covered = src.inFlightCalendars
+            ? src.inFlightCalendars.has(cal.id)
+            : src.loadedCalendars?.has(cal.id) && !src.truncated;
+          if (cb.checked && !covered) {
+            refreshOneSourceEvents(src.fragment, visit, true);
+          }
         };
         const nameWrap = el("span", "schedules-rail-name");
         const titleText = showSourceTag && labelOf(src.fragment) !== cal.name
@@ -1362,6 +1532,12 @@ export function createSchedulesPage(page, h) {
           lbl.append(el("span", "schedules-rail-ro", "Read-only"));
         }
         calGroup.append(lbl);
+      }
+      if (src.truncated) {
+        calGroup.append(h.named(el("p", "muted schedules-rail-note"), src.fragment, (t) => `${t}: showing partial events (range limit reached)`));
+      }
+      if (src.failed) {
+        calGroup.append(h.named(el("p", "muted schedules-rail-note"), src.fragment, (t) => `${t} did not load`));
       }
     }
     for (const src of extSources) {
@@ -1536,6 +1712,35 @@ export function createSchedulesPage(page, h) {
     locIn.oninput = () => { ed.location = locIn.value; };
     form.append(locIn);
 
+    const attIn = el("input", "schedules-ev-input");
+    attIn.type = "text";
+    attIn.placeholder = "Invite attendees (comma-separated emails, optional)";
+    attIn.maxLength = 1000;
+    attIn.value = ed.attendees ?? "";
+    setAttr(attIn, "aria-label", "Attendees");
+    const chosenSource = ed.mode === "edit" ? ed.event.source : chosenCal?.source;
+    const canNotify = chosenSource ? srcSupportsNotify(chosenSource) : false;
+    const hasGuestsNow = () =>
+      parseAttendeesInput(ed.attendees ?? "").length > 0
+      || (ed.mode === "edit" && (ed.event.attendees?.length || 0) > 0);
+    let notifyLbl = null;
+    if (canNotify) {
+      notifyLbl = el("label", "schedules-ev-check");
+      const notifyCb = el("input");
+      notifyCb.type = "checkbox";
+      notifyCb.checked = !!ed.notify;
+      notifyCb.onchange = () => { ed.notify = notifyCb.checked; };
+      setAttr(notifyCb, "aria-label", ed.mode === "edit" ? "Notify guests of changes" : "Email invitations to guests");
+      notifyLbl.append(notifyCb, el("span", null, ed.mode === "edit" ? "Notify guests of changes" : "Email invitations to guests"));
+      notifyLbl.hidden = !hasGuestsNow();
+    }
+    attIn.oninput = () => {
+      ed.attendees = attIn.value;
+      if (notifyLbl) notifyLbl.hidden = !hasGuestsNow();
+    };
+    form.append(attIn);
+    if (notifyLbl) form.append(notifyLbl);
+
     const notesIn = el("textarea", "schedules-ev-textarea");
     notesIn.placeholder = "Notes (optional)";
     notesIn.rows = 2;
@@ -1598,9 +1803,19 @@ export function createSchedulesPage(page, h) {
     const acts = el("div", "schedules-pop-acts");
     if (confirmDeleteEventKey === ev.key && ev.canDelete) {
       acts.append(el("span", "schedules-pop-confirm-text", "Delete this event?"));
+      if (srcSupportsNotify(ev.source) && (ev.attendees?.length || 0) > 0) {
+        const notifyLbl = el("label", "schedules-ev-check");
+        const notifyCb = el("input");
+        notifyCb.type = "checkbox";
+        notifyCb.checked = !!deleteNotifyGuests;
+        notifyCb.onchange = () => { deleteNotifyGuests = notifyCb.checked; };
+        setAttr(notifyCb, "aria-label", "Notify guests of cancellation");
+        notifyLbl.append(notifyCb, el("span", null, "Notify guests of cancellation"));
+        nodes.push(notifyLbl);
+      }
       const cancel = el("button", "schedules-act", "Cancel");
       cancel.type = "button";
-      cancel.onclick = () => { confirmDeleteEventKey = null; render(); };
+      cancel.onclick = () => { confirmDeleteEventKey = null; deleteNotifyGuests = false; render(); };
       const confirm = el("button", "schedules-act danger", "Delete");
       confirm.type = "button";
       confirm.disabled = busyKey === ev.key;
@@ -1625,7 +1840,7 @@ export function createSchedulesPage(page, h) {
         const delBtn = el("button", "schedules-act danger", "Delete");
         delBtn.type = "button";
         delBtn.disabled = busyKey === ev.key;
-        delBtn.onclick = () => { confirmDeleteEventKey = ev.key; render(); };
+        delBtn.onclick = () => { confirmDeleteEventKey = ev.key; deleteNotifyGuests = false; render(); };
         acts.append(delBtn);
       }
     }

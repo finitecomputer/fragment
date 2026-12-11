@@ -31,9 +31,17 @@ At deploy time `fragment_core::manifest::parse` checks that:
 
 - `calendar` is `{ "version": 1 }`.
 - `operations.calendars` and `operations.events` are declared as `query`
-  operations.
+  or `job` operations.
 - Any declared `operations.add`, `operations.change`, or
-  `operations.remove` is a `mutation`.
+  `operations.remove` is a `mutation` or `job`.
+
+Native SQLite calendars use `query` and `mutation` (synchronous answers).
+Live external calendar connectors (such as `google-calendar`, Outlook, or
+CalDAV) declare `job` operations with `"ephemeral": true` so each read and
+write calls the external API live through `job.fetch` and a lent credential
+(FIN-1101) without mirroring external events into SQLite, and the platform
+scrubs `runs.output` after its short 60-second delivery window (readable
+only by the run's initiator).
 
 When the person opens Schedules, the shell reads `GET /api/f/{name}/manifest`
 on the person's own non-chat, non-skills, non-sessions fragments. Any
@@ -43,8 +51,9 @@ automatically — no template name or special platform list is checked.
 ## 2. Standard operations
 
 All operations are invoked through the normal operation route
-`POST /api/f/{name}/ops/{op}` with `{ "id": "<idempotency-id>", "input": { ... } }`
-and answer `{ "result": ..., "replayed": bool }`.
+`POST /api/f/{name}/ops/{op}` with `{ "id": "<idempotency-id>", "input": { ... } }`.
+- For `query` / `mutation` operations, the call answers `{ "result": ..., "replayed": bool }` immediately.
+- For `job` operations, the call answers `{ "result": { "run": <n>, "status": ... }, "replayed": bool }` and the caller reads `GET /api/f/{name}/runs/{id}` until `status === "succeeded"` (using `run.output`) or `status === "held"` (surfacing `run.error`).
 
 ### `calendars` (required `query`)
 
@@ -64,7 +73,8 @@ and answer `{ "result": ..., "replayed": bool }`.
     "capabilities": {
       "create": true,
       "update": true,
-      "delete": true
+      "delete": true,
+      "notify": false
     }
   }
   ```
