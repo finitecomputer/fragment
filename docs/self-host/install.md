@@ -1657,7 +1657,7 @@ In the VM (`limactl shell computers`), Step 3, as written.
 **The engine:** Step 4's, up to the placer, with these settings in
 `/etc/sandcastle/engine.json`:
 
-- `client_uid` and `client_gid`: as on Studio A;
+- `client_uid` and `client_gid`: this VM's user's ids (`id -u`, `id -g`);
 - `memory_mib_max`: the VM's memory less 4 GB, in MiB;
 - `front_door`: the same names as Studio A's, sent to Studio A over the
   tailnet, so these agents reach your platform and apps as Studio A's do:
