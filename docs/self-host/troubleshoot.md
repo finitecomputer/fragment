@@ -501,6 +501,12 @@ each from its last save.
   com.apple/fragment-computers -s nat` shows the `rdr` line. If it
   doesn't, `sudo launchctl kickstart -k
   system/chat.finite.fragment-computers-pf`.
+- **Tailscale's Mac app runs there, not `tailscaled`.** Under the app,
+  pf's redirect never reaches the VM: on that Mac, `curl -s -o /dev/null
+  -w '%{http_code}\n' http://127.0.0.1:7300/v1/health` prints `401`, but
+  the same call from Studio A's box to `STUDIO_B_IP` times out. Remove
+  the app and install `tailscaled`
+  ([install.md Step 1](install.md#step-1-tailscale-each-mac)).
 - **The tailnet doesn't let Studio A reach it.** From Studio A's box,
   `curl -s -o /dev/null -w '%{http_code}\n'
   http://STUDIO_B_IP:7300/v1/health` prints `401`. If it times out, check

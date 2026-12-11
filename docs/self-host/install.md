@@ -1819,8 +1819,8 @@ It prints `copied`. If it doesn't, Studio B keeps the list it had: run
 it again. Do this again at each upgrade, after `activate` and before
 Fragment starts on the new release ([operate.md](operate.md#upgrades)).
 
-**Check:** in Studio B's VM, `sudo cat /etc/sandcastle/release-images.json`
-matches Studio A's.
+**Check:** `sha256sum /etc/sandcastle/release-images.json` prints the
+same in Studio B's VM as in Studio A's box.
 
 ### On Studio A: add Studio B to the placer
 

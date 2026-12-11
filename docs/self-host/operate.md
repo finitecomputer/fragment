@@ -412,9 +412,10 @@ again. Step 3 below shows the release and commit the backup names.
    `/etc/sandcastle/engine.json` again. If the restored `engine.json`
    names `page_reporting` (`sudo grep -c page_reporting
    /etc/sandcastle/engine.json` prints more than `0`), remove it. Either
-   way, restart the engine and the placer after (`systemctl restart
-   sandcastle-engine sandcastle-placer`;
-   [Step 4](install.md#step-4-the-sandcastle-engine)).
+   way, restart the engine after (`systemctl restart sandcastle-engine`;
+   [Step 4](install.md#step-4-the-sandcastle-engine)), and the placer if
+   the box has one (`[ ! -e /etc/sandcastle-placer/placer.json ] ||
+   systemctl restart sandcastle-placer`).
 
    If you added Macs for computers, restart each one's engine and node
    too, in its VM: `sudo systemctl restart sandcastle-engine
@@ -432,10 +433,12 @@ again. Step 3 below shows the release and commit the backup names.
    and node.
 
    A new restore target's placer runs computers on its own Mac alone:
-   its settings aren't in the backup. Once Fragment runs, add back each
-   Mac you added
-   ([install.md](install.md#on-studio-a-add-studio-b-to-the-placer)).
-   Its secret came back with the backup, in `~/fragment-box/secrets/`.
+   its settings aren't in the backup. Once Fragment runs, and your
+   tailnet's rules let each Mac you added reach this one (ports 443 and
+   7301), add it back
+   ([install.md](install.md#on-studio-a-add-studio-b-to-the-placer)),
+   and run that section's checks from its VM. Its secret came back with
+   the backup, in `~/fragment-box/secrets/`.
 7. **Start it all again,** in the box:
 
    ```sh
@@ -472,10 +475,12 @@ folder.
    box its memory: stop its VM and remove its LaunchDaemons, as
    [install.md](install.md#taking-a-mac-out) says on that Mac.
 3. Build the restore target on Studio B and restore onto it as above,
-   with Studio B's tailnet address in its pf rules.
+   with Studio B's tailnet address in its pf rules. Add back the Macs
+   you added only after the next step.
 4. In your tailnet policy, swap the addresses of `studio-a` and
    `studio-b` under `hosts`
-   ([prepare.md](prepare.md#tailscale)).
+   ([prepare.md](prepare.md#tailscale)). Then add back each Mac you
+   added, as the restore's step 6 says.
 5. Point the four DNS records at Studio B's tailnet address.
 6. Sign in, and check that a person's agents, chats and files are there.
 
@@ -493,13 +498,19 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 ### Test a restore
 
 Once a month, and once at install, restore the latest backup into a
-scratch VM on Studio B, while Studio A keeps serving:
+scratch VM on Studio B, while Studio A keeps serving. If Studio B runs
+agents' computers, its VM leaves no memory for a scratch box: use
+another Mac for the test.
 
-1. Build the restore target there and restore as above, with two
+1. Build the restore target there and restore as above, with these
    changes, so the scratch box never acts as Studio A:
    - in step 5, also leave out tsidp's state: add `--exclude
      /var/lib/tsidp`. Two copies of the `idp` device on one tailnet
      clash;
+   - in steps 5 and 6, skip everything about Macs you added: don't
+     restart them, don't point them anywhere, and never add one to the
+     scratch box's placer. They belong to Studio A, and their computers
+     are its people's;
    - in step 7, only `systemctl daemon-reload && systemctl restart nginx
      && systemctl start fragment-box`. Then make sure tsidp and the
      backup timer stay off, even after a reboot (a timer there would back
@@ -603,11 +614,14 @@ write the release's agents' system image to
    can roll back to the release before. When the new release changes how
    data is stored, you can't: the backup is the way back.
 
-   If you added Macs for computers, copy the list `activate` just wrote
-   to each of them now, before anything starts the new release
-   ([install.md](install.md#the-agents-system-image-list)). A Mac without
-   it prepares the new image in a virtual machine of its own, which takes
-   about half an hour.
+   If you added Macs for computers, stop the backup timer before
+   `activate` (`sudo systemctl stop fragment-box-backup.timer`): a backup
+   restarts Fragment, which would start the new release before the Macs
+   have its list. Right after `activate`, copy the list it wrote to each
+   of them ([install.md](install.md#the-agents-system-image-list)), then
+   `sudo systemctl start fragment-box-backup.timer`. A Mac without the
+   list prepares the new image in a virtual machine of its own, which
+   takes about half an hour.
 3. If macrofiche changed, stop the backup timer, Fragment and macrofiche
    first (`sudo systemctl stop fragment-box-backup.timer fragment-box
    macrofiche`): building it replaces the git it runs, and a backup would
@@ -638,20 +652,20 @@ write the release's agents' system image to
    The journal shows `serving on`, then `front door:` with your names.
    If it shows nothing yet, run that line again a few seconds later.
 
-   **If step 2's `check` warned that the engine has no placer in front
-   of it,** add the placer now. Each part can be done again, so if you
-   stop part way, start again here:
+   **If `/etc/fragment-box/box.jsonc`'s `engine` still names
+   `/var/lib/sandcastle/engine.sock`,** your box has no placer yet: add
+   it now, in this order. Each part can be done again, so if you stop
+   part way, start again here:
 
    - Write its settings and its service, start it, and run its Check
      ([install.md Step 4](install.md#step-4-the-sandcastle-engine), The
-     placer). Don't go on until the placer answers: Fragment still names
-     the engine itself.
-   - In `/etc/fragment-box/box.jsonc`, set `"engine":
-     "/run/sandcastle-placer/engine.sock"`. In
-     `/etc/systemd/system/fragment-box.service`, add
+     placer). Don't go on until the placer answers.
+   - In `/etc/systemd/system/fragment-box.service`, add
      `sandcastle-placer.service` to the `After=` and `Wants=` lines, as
      [install.md Step 11](install.md#step-11-the-stack-as-a-service) has
      them, then `sudo systemctl daemon-reload`.
+   - Last, in `/etc/fragment-box/box.jsonc`, set `"engine":
+     "/run/sandcastle-placer/engine.sock"`.
 
    Port 7301 waits for your next planned VM restart: add its forward to
    `~/fragment-box/box.yaml` (`limactl edit box`, with the VM stopped)

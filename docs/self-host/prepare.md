@@ -174,7 +174,7 @@ advance, since some need a person at the Mac.
 - **People's devices are not tagged.** tsidp refuses sign-in from tagged
   devices. Leave Studio A untagged too: the box's calls to tsidp come
   from it.
-- **Tailscale's open-source `tailscaled` on both Macs,** not Tailscale's
+- **Tailscale's open-source `tailscaled` on each Mac,** not Tailscale's
   Mac apps. It starts at boot, before anyone logs in; the apps connect
   only once someone logs in ([Step 1](install.md#step-1-tailscale-each-mac)).
 - **MagicDNS on, and HTTPS certificates on** (admin console, DNS). Note
