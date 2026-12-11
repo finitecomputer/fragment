@@ -426,7 +426,7 @@ mod tests {
                 }
             }
         }
-        for rewritten in ["apps-finite", "git-finite", "brain-finite", "google-workspace-finite", "image-generation-finite", "model-council-finite", "chat-attachments-finite", "cocod-finite", "nostr-agent-interface-cli-finite", "x-api-finite", "official-records-finite", "people-and-companies-finite", "deep-web-research-finite", "pdf-ocr-finite", "music-generation-finite", "trading-agent-finite", "polymarket-finite", "design-finite", "slides-finite"] {
+        for rewritten in ["apps-finite", "git-finite", "brain-finite", "calendar-finite", "google-workspace-finite", "image-generation-finite", "model-council-finite", "chat-attachments-finite", "cocod-finite", "nostr-agent-interface-cli-finite", "x-api-finite", "official-records-finite", "people-and-companies-finite", "deep-web-research-finite", "pdf-ocr-finite", "music-generation-finite", "trading-agent-finite", "polymarket-finite", "design-finite", "slides-finite"] {
             assert!(names.contains(rewritten), "{rewritten}");
         }
         // Hermes clips indexed skill descriptions at 60 chars (skill_utils.py SKILL_PROMPT_DESC_LIMIT);
@@ -470,6 +470,30 @@ mod tests {
             assert_eq!(skill_connection(none), None, "{none:?}");
         }
         assert!(data_file("skills", "fragment.json").is_none() && data_file("skills", "skills/nope/SKILL.md").is_none());
+    }
+
+    /// Goal: `calendar-finite` and the provider skills (`google-workspace-finite`,
+    /// `microsoft-finite`) point to each other without contradicting direct
+    /// connections or Calendar Source v1 contracts.
+    #[test]
+    fn calendar_skill_and_provider_pointers_are_aligned() {
+        let skills = template("skills").expect("skills");
+        let read = |path: &str| {
+            let f = data_file("skills", path).unwrap_or_else(|| panic!("missing {path}"));
+            String::from_utf8(bytes_of(skills, f)).expect("UTF-8")
+        };
+        let cal = read("skills/productivity/calendar-finite/SKILL.md");
+        let gws = read("skills/productivity/google-workspace-finite/SKILL.md");
+        let ms = read("skills/productivity/microsoft-finite/SKILL.md");
+
+        assert!(cal.contains("google-workspace-finite") && cal.contains("microsoft-finite"), "calendar-finite points to both provider skills");
+        assert!(cal.contains("fragment runs") && cal.contains("ephemeral"), "calendar-finite teaches job polling for live connectors");
+        assert!(cal.contains("get(\"data\""), "calendar-finite unwraps the fragment --json {{ok, data}} envelope");
+        assert!(cal.contains("UTC midnight") && cal.contains("ZoneInfo"), "calendar-finite teaches timezone and all-day UTC midnight rules");
+        assert!(cal.contains("fragment schedule"), "calendar-finite distinguishes events from agent routines");
+        assert!(gws.contains("calendar-finite"), "google-workspace-finite points back to calendar-finite");
+        assert!(ms.contains("calendar-finite"), "microsoft-finite points back to calendar-finite");
+        assert_eq!(skill_connection(&cal), None, "calendar-finite is a multi-source router, not a single-provider connection skill");
     }
 
     /// Goal (2026-11-20, docs/computers.md "Room to restore"): the disk
