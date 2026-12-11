@@ -432,24 +432,89 @@ fn until_answers(bound: Duration, mut answers: impl FnMut() -> Result<()>) -> Re
 
 /// The runtime and its engine: the release's celld and esbuild, the
 /// config's sandcastle engine, which must answer now, and the node's
-/// settings (`celld_settings`), which the release's celld must take.
-pub fn celld_tools(config: &Config, release: &Release) -> Result<devstack::celld::CelldTools> {
+/// settings (`celld_settings`, with its share of memory, `node_mib`),
+/// which the release's celld must take.
+pub fn celld_tools(config: &Config, release: &Release, node_mib: Option<u64>) -> Result<devstack::celld::CelldTools> {
     let engine = devstack::celld::Engine::Krun(config.engine.clone());
     engine.check()?;
     let celld = release.bin("celld");
-    let settings = celld_settings(config)?;
+    let settings = celld_settings(config, node_mib)?;
     takes_box_settings(&celld, &settings)?;
     Ok(devstack::celld::CelldTools { celld, esbuild: release.bin("esbuild"), engine, settings })
 }
 
 /// What the box sets for its node's celld: its egress (`egress_settings`),
-/// its handlers' budget (`HANDLER_BUDGET_S`), and that its computers
-/// outlive the node's process (`KEEP_VAR`).
-pub fn celld_settings(config: &Config) -> Result<Vec<(String, String)>> {
+/// its handlers' budget (`HANDLER_BUDGET_S`), that its computers outlive
+/// the node's process (`KEEP_VAR`), and the memory it may use, its share
+/// of the machine (`Split`), when the split is sound.
+pub fn celld_settings(config: &Config, node_mib: Option<u64>) -> Result<Vec<(String, String)>> {
     let mut settings = egress_settings(config)?;
     settings.push((HANDLER_BUDGET_VAR.into(), HANDLER_BUDGET_S.to_string()));
     settings.push((KEEP_VAR.into(), "1".into()));
+    if let Some(mib) = node_mib {
+        settings.push((MEMORY_VAR.into(), mib.to_string()));
+    }
     Ok(settings)
+}
+
+/// celld's setting for the memory its node may use, in MiB: it draws its
+/// pressure lines in it (it sheds cells at 80%, and its own RSS's hard
+/// line is 95%), never in the whole machine, whose rest is the computers'
+/// and the system's. Without it, celld takes the whole machine as its own.
+pub const MEMORY_VAR: &str = "CELLD_MEMORY_MB";
+/// What the box keeps for the rest of itself, beside its node and its
+/// computers: the system, OpenBao, the door, the code store and the engine.
+pub const SYSTEM_MIB: u64 = 2048;
+/// The least memory the box's node may have (celld: every chat, page and
+/// app). With less, it sheds cells while it is still small.
+pub const NODE_MIN_MIB: u64 = 2048;
+/// Where the machine says how much memory it has (`MemTotal`).
+pub const MEMINFO: &str = "/proc/meminfo";
+
+/// The machine's memory, as the box splits it (FIN-1237): the computers'
+/// budget (the engine's `memory_mib_max`, which the engine admits each
+/// computer by, refusing one past it), the system's (`SYSTEM_MIB`), and
+/// the node's share, the rest, which celld draws its lines in
+/// (`MEMORY_VAR`). The node never counts the computers: their room is the
+/// engine's call, and busy computers never close the box to chats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Split {
+    pub machine_mib: u64,
+    pub computers_mib: u64,
+    pub node_mib: u64,
+}
+
+impl Split {
+    /// `machine_mib` split with `computers_mib` for the computers, or why
+    /// that leaves the node too little.
+    pub fn of(machine_mib: u64, computers_mib: u64) -> Result<Split> {
+        let node_mib = machine_mib.saturating_sub(computers_mib).saturating_sub(SYSTEM_MIB);
+        let most = machine_mib.saturating_sub(SYSTEM_MIB + NODE_MIN_MIB);
+        anyhow::ensure!(most > 0, "this machine has {machine_mib} MiB of memory: a box needs more than {} MiB ({SYSTEM_MIB} MiB for the system, {NODE_MIN_MIB} MiB for chats and pages) before any computer", SYSTEM_MIB + NODE_MIN_MIB);
+        anyhow::ensure!(
+            node_mib >= NODE_MIN_MIB,
+            "the engine's memory_mib_max ({computers_mib} MiB for computers) leaves chats and pages {node_mib} MiB of this machine's {machine_mib} MiB, with {SYSTEM_MIB} MiB kept for the system. They need at least {NODE_MIN_MIB} MiB, or the box refuses them while its computers are busy. Set \"memory_mib_max\" to at most {most} in {ENGINE_CONFIG} (install.md Step 4) and restart the engine"
+        );
+        Ok(Split { machine_mib, computers_mib, node_mib })
+    }
+
+    /// The split in words, as `check` and a start say it.
+    pub fn line(&self) -> String {
+        format!("memory {} MiB: computers {} MiB (the engine's memory_mib_max), chats and pages {} MiB, the system {SYSTEM_MIB} MiB", self.machine_mib, self.computers_mib, self.node_mib)
+    }
+}
+
+/// The machine's memory (`meminfo`'s `MemTotal`) and the engine's budget
+/// for computers (its config's `memory_mib_max`), split (`Split::of`).
+pub fn memory_split(engine_config: &Path, meminfo: &Path) -> Result<Split> {
+    let read = fs::read_to_string(meminfo).with_context(|| format!("read {}", meminfo.display()))?;
+    let kib = read.lines().find_map(|l| l.strip_prefix("MemTotal:")).and_then(|r| r.trim().strip_suffix("kB")).and_then(|n| n.trim().parse::<u64>().ok());
+    let machine_mib = kib.with_context(|| format!("{} names no MemTotal in kB", meminfo.display()))? / 1024;
+    let engine: serde_json::Value = serde_json::from_slice(&fs::read(engine_config).with_context(|| format!("read {}", engine_config.display()))?).with_context(|| format!("{} is not JSON", engine_config.display()))?;
+    let computers_mib = engine.get("memory_mib_max").and_then(|v| v.as_u64()).with_context(|| {
+        format!("{} names no \"memory_mib_max\": how much memory its computers may take isn't known, so the box can't keep the rest for chats and pages. Set it (install.md Step 4) and restart the engine", engine_config.display())
+    })?;
+    Split::of(machine_mib, computers_mib)
 }
 
 /// celld's setting that keeps a node's containers across its processes
@@ -538,7 +603,7 @@ fn base_urls(models: &serde_json::Value, out: &mut Vec<String>) {
 pub fn takes_box_settings(celld: &Path, settings: &[(String, String)]) -> Result<()> {
     let run = |env: &[(String, String)]| -> Result<std::process::Output> {
         let mut cmd = std::process::Command::new(celld);
-        cmd.arg("--version").env_remove(PUBLIC_ONLY_VAR).env_remove(SERVICES_VAR).env_remove(KEEP_VAR);
+        cmd.arg("--version").env_remove(PUBLIC_ONLY_VAR).env_remove(SERVICES_VAR).env_remove(KEEP_VAR).env_remove(MEMORY_VAR);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -558,6 +623,12 @@ pub fn takes_box_settings(celld: &Path, settings: &[(String, String)]) -> Result
         "{} predates {KEEP_VAR}: it would destroy every agent's computer at each start and stop of Fragment, with what it had not saved. Use a release whose celld keeps them",
         celld.display()
     );
+    let probe = run(&[(MEMORY_VAR.into(), "not-a-size".into())])?;
+    anyhow::ensure!(
+        !probe.status.success() && String::from_utf8_lossy(&probe.stderr).contains(MEMORY_VAR),
+        "{} predates {MEMORY_VAR}: it would count the computers' memory as its own, and refuse every chat and page while they are busy (FIN-1237). Use a release whose celld takes it",
+        celld.display()
+    );
     Ok(())
 }
 
@@ -573,7 +644,13 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     let _running = state.hold_run()?;
     let engine = devstack::celld::Engine::Krun(config.engine.clone());
     until_answers(ENGINE_WAIT, || engine.check())?;
-    let tools = celld_tools(config, release)?;
+    // a split that overfills the machine is `check`'s to refuse: a start
+    // says so and goes on, its node drawing its lines in the whole machine
+    // as before, rather than leave the box down after an upgrade
+    let split = memory_split(Path::new(ENGINE_CONFIG), Path::new(MEMINFO))
+        .inspect_err(|e| println!("fragment-box: warning: {e:#}. Until then chats and pages take their lines from the whole machine, and may be refused while computers are busy"))
+        .ok();
+    let tools = celld_tools(config, release, split.map(|s| s.node_mib))?;
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
     }
@@ -628,6 +705,9 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
     println!("  egress:    public addresses only, and the box's own {}", tools.settings.iter().find(|(k, _)| k == SERVICES_VAR).map_or("", |(_, v)| v.as_str()));
     println!("  handlers:  up to {HANDLER_BUDGET_S} s each (one alarm's wall, and a minute)");
+    if let Some(split) = split {
+        println!("  {}", split.line());
+    }
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
     match (&config.public_inbox, &inbox) {
@@ -828,7 +908,9 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
     if state.root.exists() {
         outside_releases(&state.root, release)?;
     }
-    celld_tools(config, release)?;
+    let list = engine_settings(config, release, Path::new(ENGINE_CONFIG))?;
+    let split = memory_split(Path::new(ENGINE_CONFIG), Path::new(MEMINFO))?;
+    celld_tools(config, release, Some(split.node_mib))?;
     let image = computer_image(release, config)?;
     store_answers(&config.codestore.url)?;
     let vouched = fragment_identity_door::Vouched::new(&config.vouched_domains).map_err(|e| anyhow::anyhow!("door.vouched_domains: {e}"))?;
@@ -838,12 +920,12 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
     }
     connections(config, release)?;
     store_key(config)?;
-    let list = engine_settings(config, release, Path::new(ENGINE_CONFIG))?;
     let mut said = vec![
         format!("release {} ({}, schema {}, {})", release.manifest.version, release.manifest.commit, release.manifest.schema, release.manifest.celld),
         format!("platform {}, fragments <name>.{}, door {}", config.platform_url, config.fragments, config.door_url),
         format!("state {}", state.root.display()),
         format!("computers on {}", image["image"].as_str().unwrap_or_default()),
+        split.line(),
         match config.connections.is_empty() {
             true => "connections: none".to_string(),
             false => format!("connections: {}", config.connections.iter().map(|c| c.row.as_str()).collect::<Vec<_>>().join(", ")),
@@ -1080,13 +1162,47 @@ mod tests {
     fn the_node_gives_handlers_one_alarms_wall() {
         let root = scratch();
         let config = config(&root);
-        let settings = celld_settings(&config).unwrap();
+        let settings = celld_settings(&config, None).unwrap();
         let budget: u64 = settings.iter().find(|(k, _)| k == HANDLER_BUDGET_VAR).map(|(_, v)| v.parse().unwrap()).expect("the budget is set");
         assert_eq!(budget, 960, "one drive of 15 minutes, and a minute");
         assert!(budget * 1_000 > ALARM_WALL_MS as u64 && budget > 300);
         assert_eq!(settings[..2], egress_settings(&config).unwrap()[..], "the egress beside it");
         // FIN-1077: its computers outlive the node's process, for its next start
         assert!(settings.contains(&(KEEP_VAR.to_string(), "1".to_string())), "the node keeps its computers: {settings:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal (FIN-1237): the box gives its node the machine's memory less
+    /// the computers' budget and the system's, and refuses a budget that
+    /// leaves chats and pages too little, saying what to set; the node is
+    /// told its share, and only a sound one. Valid: the guide's split (the
+    /// machine less 8 GB for computers), the least share. Invalid: the
+    /// lab's overfilled box (12 GiB of a 14 GiB machine), a budget past
+    /// the machine, a machine too small for a box, an engine config with
+    /// no budget, a meminfo with no total.
+    #[test]
+    fn the_box_splits_its_memory_and_refuses_a_split_that_overfills_it() {
+        assert_eq!(Split::of(65_536, 65_536 - 8_192).unwrap(), Split { machine_mib: 65_536, computers_mib: 57_344, node_mib: 6_144 });
+        assert_eq!(Split::of(16_384, 16_384 - SYSTEM_MIB - NODE_MIN_MIB).unwrap().node_mib, NODE_MIN_MIB, "the least share");
+        let lab = Split::of(13_963, 12_288).unwrap_err().to_string();
+        assert!(lab.contains("leaves chats and pages 0 MiB") && lab.contains("at most 9867") && lab.contains(ENGINE_CONFIG), "{lab}");
+        assert!(Split::of(8_192, 1 << 40).is_err(), "a budget past the machine");
+        assert!(Split::of(4_096, 0).unwrap_err().to_string().contains("before any computer"));
+        // read as the box reads them
+        let root = scratch();
+        let (engine, meminfo) = (root.join("engine.json"), root.join("meminfo"));
+        fs::write(&meminfo, "MemTotal:       14298344 kB\nMemFree:          1024 kB\n").unwrap();
+        fs::write(&engine, r#"{"memory_mib_max": 6144, "pull": true}"#).unwrap();
+        assert_eq!(memory_split(&engine, &meminfo).unwrap(), Split { machine_mib: 13_963, computers_mib: 6_144, node_mib: 5_771 });
+        fs::write(&engine, r#"{"memory_mib_max": 12288}"#).unwrap();
+        assert!(memory_split(&engine, &meminfo).unwrap_err().to_string().contains("at most 9867"));
+        fs::write(&engine, r#"{"pull": true}"#).unwrap();
+        assert!(memory_split(&engine, &meminfo).unwrap_err().to_string().contains("names no \"memory_mib_max\""));
+        fs::write(&meminfo, "MemFree: 1024 kB\n").unwrap();
+        assert!(format!("{:#}", memory_split(&engine, &meminfo).unwrap_err()).contains("MemTotal"));
+        let config = config(&root);
+        assert!(celld_settings(&config, Some(5_771)).unwrap().contains(&(MEMORY_VAR.to_string(), "5771".to_string())));
+        assert!(!celld_settings(&config, None).unwrap().iter().any(|(k, _)| k == MEMORY_VAR), "no share, none told: celld takes the machine");
         fs::remove_dir_all(&root).unwrap();
     }
 

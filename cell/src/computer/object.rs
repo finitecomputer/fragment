@@ -1807,7 +1807,7 @@ impl ComputerCell {
         if self.call("adopt", std::slice::from_ref(&g)).await?.as_bool() != Some(true) {
             return Ok(Some(match life.saving() {
                 Some(Saving::Stop { .. }) => self.stopped(generation),
-                _ => Event::Exited { generation },
+                _ => Event::Exited { generation, why: None },
             }));
         }
         let id = self.must(MetaKey::Id)?;
@@ -3030,8 +3030,9 @@ impl ComputerCell {
     /// report (`StartFailed`, `RestoreFailed`, `SnapshotFailed`), so its wake
     /// goes on in one place: nothing here. One from the snapshot that
     /// stopped on its own before it came up is the start's own failure (the
-    /// snapshot is forgotten), never a strike.
-    fn exit_of(&self, generation: u64) -> CellResult<Option<Event>> {
+    /// snapshot is forgotten), never a strike. `why`: the runtime's own
+    /// word on it, when it said one (a start it refused for want of room).
+    fn exit_of(&self, generation: u64, why: Option<String>) -> CellResult<Option<Event>> {
         // a failing start's own destroy is the lifecycle's to tell from a
         // crash (`Phase::Starting`'s `destroying`): reported as it is
         let starting = matches!(self.lifecycle()?.phase, Phase::Starting { generation: g, destroying: false, .. } if g == generation);
@@ -3040,7 +3041,7 @@ impl ComputerCell {
             console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "snapshot": "stopped", "generation": generation, "forgot": forgot }));
             return Ok(Some(Event::SnapshotFailed { generation, why: "its container stopped as it started from the snapshot".into() }));
         }
-        Ok(Some(Event::Exited { generation }))
+        Ok(Some(Event::Exited { generation, why }))
     }
 
     /// Its start `generation` failed and destroys what it started next:
@@ -4631,7 +4632,7 @@ impl ComputerCell {
             }
             calls::Exited::PATH => {
                 let b: calls::Exited = decode(&body)?;
-                if let Some(event) = self.exit_of(b.generation)? {
+                if let Some(event) = self.exit_of(b.generation, b.why)? {
                     self.drive(event).await?;
                 }
                 reply::<calls::Exited>(Ok(calls::Noted { ok: true }))

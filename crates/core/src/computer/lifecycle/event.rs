@@ -119,10 +119,16 @@ pub enum Event {
     /// not have shipped (FPAC's crash bound, about a second). Its life ends
     /// unsaved, saying so (Codex on #1552).
     AsleepUnshipped { generation: u64 },
-    /// The container stopped on its own (a crash, the runtime's idle stop).
+    /// The container stopped on its own (a crash, the runtime's idle stop,
+    /// a start the runtime refused). `why`: the runtime's own word on it,
+    /// when it said one (cell/entry.mjs, its `monitor()`'s rejection).
     /// Heard during a sleep's stop, which signalled it, it is nothing: that
     /// stop reports its end itself (`Asleep`).
-    Exited { generation: u64 },
+    Exited {
+        generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
     /// The start `generation` failed, and destroys what it started next:
     /// that container's exit is no crash (`Phase::Starting`'s
     /// `destroying`), and the start's own report follows. Kept with the

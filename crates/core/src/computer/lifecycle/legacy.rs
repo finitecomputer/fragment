@@ -123,7 +123,7 @@ mod tests {
         // a start: it fails, and its own destroy's exit is no crash
         let mut l = old("starting");
         l.apply(Event::StartFailing { generation: 1 }, T + 2_000);
-        assert!(l.apply(Event::Exited { generation: 1 }, T + 2_100).actions.is_empty());
+        assert!(l.apply(Event::Exited { generation: 1, why: None }, T + 2_100).actions.is_empty());
         assert_eq!(l.failures, 0, "no strike for its own destroy");
         let s = l.apply(Event::RestoreFailed { generation: 1, why: "an archive gone".into(), older: true }, T + 2_200);
         assert_eq!((l.failures, s.alarm_ms), (0, Some(T + 2_200)), "a fallback to an older save: no strike, at once");

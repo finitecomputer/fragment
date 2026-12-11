@@ -179,7 +179,12 @@ during a start.
 - **Capacity:** the engine admits a VM by its instance's memory, up to its
   `memory_mib_max`; a computer is 2 vCPU and 6 GiB (decision 13), so this
   box's 32 GiB admits five awake at once, and a start past it is refused
-  (429) and tried again by the cell. The whole e2e keeps more awake than
+  (429) and tried again by the cell; after three tries, its owner is told
+  there's no room for another computer right now. The node never counts
+  the computers: it draws its own memory lines in its share of the box
+  (`CELLD_MEMORY_MB`: the box's memory less the budget and 2 GiB for the
+  system, `fragment-box`'s `Split`), so busy computers never close the
+  box to chats and pages (FIN-1237). The whole e2e keeps more awake than
   that, so its later computer sections on celld meet refusals; each runs
   alone within it. A box sizes the budget for the computers it keeps awake
   (a stub guest uses about 250 MB of its 6 GiB).

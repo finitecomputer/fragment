@@ -223,12 +223,20 @@ fn ask_again(unchanged: bool) -> &'static str {
     }
 }
 
+/// What a runtime's refusal of a start for want of room says: a
+/// self-hosted box's engine answers 429 when its memory for computers is
+/// spent, which its runtime passes on as `start container failed with
+/// [429] …` (FIN-1237).
+const NO_ROOM: &str = "[429]";
+
 /// Why a computer won't start, in plain words; the platform's own stay in
 /// the notice's detail, for whoever helps. No time it may not keep: a big
 /// restore takes a start up to 15 minutes (#1001).
 fn wont_start(why: &str) -> &'static str {
     let lower = why.to_ascii_lowercase();
-    if why.contains("not ready within") {
+    if why.contains(NO_ROOM) {
+        "There's no room on its server for another computer right now, so it can't start."
+    } else if why.contains("not ready within") {
         "It didn't finish starting in time."
     } else if why.contains("kept stopping") {
         "It kept stopping as soon as it started."
@@ -390,6 +398,10 @@ mod tests {
         assert_eq!(wont_start("the image's check of the save failed"), "Its saved files didn't pass their check.");
         assert_eq!(wont_start("Restore of archive 4 failed"), "Its save couldn't be restored.");
         assert_eq!(wont_start("the image would not pull"), "It couldn't start.");
+        // a box out of room for it, as the lifecycle keeps the runtime's
+        // refusal (FIN-1237), never a computer that kept stopping
+        let refused = "its container kept stopping: start 4 stopped before it was ready: start container failed with [429] the node's memory for VMs is spent (12288 of 12288 MiB)";
+        assert_eq!(wont_start(refused), "There's no room on its server for another computer right now, so it can't start.");
     }
 
     /// Goal: a changelog configured at a path of its own
