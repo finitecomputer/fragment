@@ -48,6 +48,28 @@ impl Call for InvitesFor {
     type Answer = serde_json::Value;
 }
 
+/// `POST /invites/at-site`: the person a session on fragment `fragment`'s
+/// origin names (`token`, its cookie's), when an invite to that fragment
+/// waits on their emails (`waiting_to`); none when none does, the session
+/// is not live, or it is no person's. What that origin's refusal of them
+/// shows first instead (auth.rs `refused_by_fragment`, FIN-1092): one
+/// call, reading their own invite to this fragment alone, so its answer
+/// tells no one of anyone else's.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InviteAtSite {
+    pub token: String,
+    pub fragment: String,
+}
+
+impl Call for InviteAtSite {
+    const PATH: &'static str = "/invites/at-site";
+    type Answer = Option<Identity>;
+
+    fn checked(answer: Option<Identity>) -> CellResult<Option<Identity>> {
+        answer.map(super::calls::identity_checked).transpose()
+    }
+}
+
 /// `POST /invites/notices`: what the registry tells the person `person`
 /// (FIN-458, `GET /api/notices`; the router resolved them): each invite
 /// waiting on an email of theirs, in words (`fragment_core::registry::said`).
@@ -265,6 +287,21 @@ impl RegistryCell {
         Ok(serde_json::json!({ "invites": self.waiting_on(&who.id)? }))
     }
 
+    /// `InviteAtSite`: the person the fragment's session names, when an
+    /// invite to it waits on their emails. A session that is not live, or
+    /// another fragment's, names no one here.
+    fn invite_at_site(&self, b: InviteAtSite) -> CellResult<Option<Identity>> {
+        let who = match self.live_session(&b.token, Some(&b.fragment), false) {
+            Ok(live) => live.session.identity,
+            Err(e) if e.code == ErrorCode::Unauthenticated => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if who.kind != IdentityKind::Person {
+            return Ok(None);
+        }
+        Ok(self.waiting_to(&who.id, &b.fragment)?.map(|_| who))
+    }
+
     /// The invites waiting on `person`'s emails, as the wire names them
     /// (proto's `WaitingInvite`; a row with a role has its title: they are
     /// written together), and passed on as read: the cell's Wasm carries no
@@ -407,6 +444,7 @@ impl RegistryCell {
         Some(match path {
             InviteEmail::PATH => reply::<InviteEmail>(async { self.invite(body(bytes)?).await }.await),
             InvitesFor::PATH => reply::<InvitesFor>(body(bytes).and_then(|b| self.waiting_for(b))),
+            InviteAtSite::PATH => reply::<InviteAtSite>(body(bytes).and_then(|b| self.invite_at_site(b))),
             NoticesOf::PATH => reply::<NoticesOf>(body(bytes).and_then(|b| self.notices_of(b))),
             AnswerInvite::PATH => reply::<AnswerInvite>(async { self.answer_invite(body(bytes)?).await }.await),
             ForgetInvite::PATH => reply::<ForgetInvite>(async { self.forget_invite(body(bytes)?).await }.await),
