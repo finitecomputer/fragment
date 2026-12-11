@@ -78,12 +78,12 @@ export function createConnections({ api, el, section, named, seg, computer, getA
   // A connect for each access the person may pick, read only and read and
   // write (the platform never picks for them): `verb` and the access in
   // words, each its own press (its window opened by that press); of a row
-  // that offers one, one press, `verb` alone. `body` as `connectButton`'s;
-  // each button's `data-access` is its access.
-  function accessButtons(p, verb, said, body = {}, action = "connect") {
+  // that offers one, one press, `singleVerb` alone (defaults to `verb`).
+  // `body` as `connectButton`'s; each button's `data-access` is its access.
+  function accessButtons(p, verb, said, body = {}, action = "connect", singleVerb = verb) {
     const accesses = offered(p);
     return accesses.map((access) => {
-      const go = connectButton(p, accesses.length > 1 ? `${verb} ${ACCESS[access]}` : verb, said, { ...body, access });
+      const go = connectButton(p, accesses.length > 1 ? `${verb} ${ACCESS[access]}` : singleVerb, said, { ...body, access });
       go.dataset.action = action;
       go.dataset.access = access;
       return go;
@@ -676,7 +676,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     const theirs = several ? p.accounts.filter((a) => !a.disconnecting) : [];
     if (several && theirs.length && theirs.length < (p.accountsMax ?? 1)) {
       if (p.install) details.push(install());
-      actions.append(...accessButtons(p, offered(p).length > 1 ? "Add" : "Add account", said, { add: true }, "add-account"));
+      actions.append(...accessButtons(p, "Add", said, { add: true }, "add-account", "Add account"));
       details.push(said);
     }
     // what the person left unticked when they connected it: a reconnect
