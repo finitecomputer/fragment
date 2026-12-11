@@ -648,6 +648,8 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     }
     let notices = || api.signed(w.owner, "GET", "/api/notices", None).map(|r| r.body["notices"].clone()).unwrap_or(Value::Null);
     let spending = || notices().as_array().and_then(|l| l.iter().find(|n| n["kind"] == "spending").cloned());
+    // gone from a list that was read: a failed read is not its absence
+    let unlisted = || notices().as_array().is_some_and(|l| !l.iter().any(|n| n["kind"] == "spending"));
     let told = s.eventually(Duration::from_secs(20), || spending().is_some());
     let seen_before = s.upstream.seen().len();
     let after = say(s, 157, &speak(SPOKEN))?;
@@ -669,7 +671,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
         json!({ "spent": spent, "calls": calls, "notice": notice, "after": after }),
     );
     let in_chat = spend_notice_in_chat(s, api, w.owner)?;
-    let listed = s.eventually(Duration::from_secs(20), || spending().is_none());
+    let listed = s.eventually(Duration::from_secs(20), &unlisted);
     s.ok(
         SWAP_CHECKS[40],
         in_chat.as_ref().is_some_and(|c| c["shown"] == json!({ "said": "Your agents spent over $5 on tools in the last hour", "buttons": ["Dismiss"] }) && c["gone"] == true) && listed,
@@ -686,7 +688,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     let at_ten = |n: &Value| n["title"] == "Your agents spent over $10 on tools in the last hour" && n["read"] != true;
     let back = s.eventually(Duration::from_secs(20), || spending().is_some_and(|n| at_ten(&n)));
     let redismissed = api.signed(w.owner, "POST", "/api/notices/dismiss", Some(&json!({ "id": fragment_core::ledger::said::SPENDING_ID })))?;
-    let gone_again = s.eventually(Duration::from_secs(20), || spending().is_none());
+    let gone_again = s.eventually(Duration::from_secs(20), &unlisted);
     s.ok(
         SWAP_CHECKS[52],
         back && redismissed.status == 200 && gone_again,
