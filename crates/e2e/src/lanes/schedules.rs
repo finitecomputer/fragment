@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use super::jobs::jobs_fragment;
+use super::jobs::{jobs_fragment, settle, started};
 use crate::api::Api;
 use crate::Suite;
 
