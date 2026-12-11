@@ -8,8 +8,20 @@ that are yours to make, with a fifth you can leave for later.
 
 ### What each Mac does
 
-Fragment runs on one Mac, Studio A. The second Mac, Studio B, is the
-spare. It can do any of these:
+Fragment runs on one Mac, Studio A: the platform, all its data, and
+agents' computers. **Each Mac you add runs more agents' computers,** so
+more agents can be awake at once ([Hardware](#hardware) says how many).
+Studio A starts each computer on the Mac with the most room for it. A
+computer on a Mac that goes away starts again on another Mac, from its
+last save. An added Mac keeps no data of its own: only the computers
+running on it.
+
+You can add a Mac at any time after the install
+([install.md](install.md#another-mac-for-agents-computers)), and take
+one out again.
+
+A second Mac, Studio B, can also do any of these, beside running
+computers or instead:
 
 - **Run your own models**, if you choose local models (below).
 - **Hold the backups' first copy** (below).
@@ -93,8 +105,8 @@ and how.
 
 ## Hardware
 
-- **Apple silicon M3 or later** in Studio A, and in Studio B if it may
-  ever serve. An M1 or M2 Mac can't run agents' computers: they need
+- **Apple silicon M3 or later** in Studio A, and in each Mac that runs
+  agents' computers or may ever serve. An M1 or M2 Mac can't run agents' computers: they need
   nested virtualization, which Apple offers from M3 on. Check with
   `sysctl -n machdep.cpu.brand_string`.
 - **macOS 15 or later.** Check with `sw_vers -productVersion`.
@@ -118,6 +130,12 @@ and how.
   50 people.
   Watch memory in the first weeks
   ([operate.md](operate.md#the-daily-health-check)) and adjust.
+
+  **Each Mac you add** gives its own VM the Mac's memory less 16 GB, and
+  its computers' budget is that VM's memory less 4 GB, since nothing else
+  runs there. It runs at most 16 computers too. So a second Mac Studio
+  with 128 GB adds 16 agents awake at once: enough for about 100 people
+  in all.
 - **Disk.** The box needs 64 GB for agents' system images (a few GB for
   each release it has run), plus
   about 20 GB per person, and should stay under 70% full. So give it 64
@@ -126,7 +144,8 @@ and how.
   Mac's disk that grows as it fills, so the Mac's free space must cover
   it. You can make it bigger later
   ([troubleshoot.md](troubleshoot.md#the-boxs-disk-is-more-than-70-full)),
-  but never smaller.
+  but never smaller. A Mac you add needs 200 GB free for its VM: the
+  agents' system images, and what its computers write between saves.
 - **Wired Ethernet** for both Macs, each with a fixed address on your
   office network (a DHCP reservation), so you can reach it there when the
   tailnet can't. A Mac at its FileVault unlock screen can't sign in to a
@@ -155,13 +174,13 @@ advance, since some need a person at the Mac.
 - **People's devices are not tagged.** tsidp refuses sign-in from tagged
   devices. Leave Studio A untagged too: the box's calls to tsidp come
   from it.
-- **Tailscale's open-source `tailscaled` on both Macs,** not Tailscale's
+- **Tailscale's open-source `tailscaled` on each Mac,** not Tailscale's
   Mac apps. It starts at boot, before anyone logs in; the apps connect
   only once someone logs in ([Step 1](install.md#step-1-tailscale-each-mac)).
 - **MagicDNS on, and HTTPS certificates on** (admin console, DNS). Note
   that HTTPS certificates are public record, so your tailnet's name is
   too.
-- **Key expiry disabled** for both Macs and for the `idp` device you add
+- **Key expiry disabled** for each Mac and for the `idp` device you add
   in [Step 9](install.md#step-9-sign-in-tsidp-and-the-door). By default a
   device's key expires after 180 days and the device drops off the
   tailnet.
@@ -183,13 +202,22 @@ advance, since some need a person at the Mac.
     { "src": ["autogroup:member"], "dst": ["studio-a", "idp"], "ip": ["tcp:443"] },
     // admins reach both Macs by SSH and Screen Sharing
     { "src": ["autogroup:admin"], "dst": ["studio-a", "studio-b"], "ip": ["tcp:22", "tcp:5900"] },
-    // Studio A reaches Studio B: the backups, and your model servers' ports
-    { "src": ["studio-a"], "dst": ["studio-b"], "ip": ["tcp:22", "tcp:<model server ports>"] },
+    // Studio A reaches Studio B: the backups, its agents' computers, and
+    // your model servers' ports
+    { "src": ["studio-a"], "dst": ["studio-b"], "ip": ["tcp:22", "tcp:7300", "tcp:<model server ports>"] },
+    // Studio B's agents' computers reach your platform and apps, and hand
+    // their requests back to Fragment
+    { "src": ["studio-b"], "dst": ["studio-a"], "ip": ["tcp:443", "tcp:7301"] },
     // Studio A reaches tsidp, and may register clients there
     { "src": ["studio-a"], "dst": ["idp"], "ip": ["tcp:443"],
       "app": { "tailscale.com/cap/tsidp": [{ "allow_dcr": true, "users": ["*"], "resources": ["*"] }] } },
   ],
   ```
+
+  Leave out what Studio B doesn't do: port 7300 and Studio B's own rule
+  if it runs no computers, port 22 if it holds no backups. Each other Mac
+  you add for computers gets a `hosts` entry and the same two rules as
+  Studio B, with its own name.
 
   Remove the policy's allow-all rule (a new tailnet's default lets every
   device reach every other) and any rule broader than these. Then check
@@ -387,7 +415,7 @@ After the install, you decide whether Finite keeps that access.
 
 You are ready when you have:
 
-- [ ] Studio A (and Studio B), M3 or later, macOS 15 or later, wired, on
+- [ ] Studio A (and each Mac you add), M3 or later, macOS 15 or later, wired, on
       a UPS;
 - [ ] decided what Studio B does, FileVault, models and backups;
 - [ ] the tailnet set up as above, with both Macs on it;

@@ -445,8 +445,120 @@ The next stop takes the new unit, even with Fragment running.
 Restarting the engine stops every awake computer.
 
 **Fix:** none needed. Each computer starts again from its last save the
-next time it's used. To change the engine on purpose, stop Fragment
-first ([operate.md](operate.md#upgrades)).
+next time it's used. To change the engine or the placer on purpose, stop
+Fragment first ([operate.md](operate.md#start-stop-and-restart)).
+
+### Every agent that was awake shows its computer "Won't start"
+
+**Cause:** the placer restarted, or stopped, while Fragment ran.
+Fragment read that as the end of each awake computer and started each
+again, but the old copies still run, so each new start is refused.
+
+**Fix:** each person whose computer shows it opens Settings, Computer,
+and presses **Restart computer**. Their computer starts again within
+seconds, from its last save. Restarting Fragment doesn't do it. Before
+you restart the placer yourself, stop Fragment
+([operate.md](operate.md#start-stop-and-restart)).
+
+### Fragment won't start, and its log names `/run/sandcastle-placer/engine.sock`
+
+**Cause:** the placer isn't running. Fragment reaches the engine
+through it.
+
+**Fix:** in the box, `systemctl status sandcastle-placer` and
+`journalctl -u sandcastle-placer -n 20`. If the log says the settings
+can't be read, fix `/etc/sandcastle-placer/placer.json`: `sudo jq -e .
+/etc/sandcastle-placer/placer.json` names the place JSON breaks, and the
+log names a setting it refuses. Then `sudo systemctl restart
+sandcastle-placer`, and Fragment starts within a minute. If the placer
+stopped while Fragment ran, see also
+[Every agent that was awake shows its computer "Won't start"](#every-agent-that-was-awake-shows-its-computer-wont-start).
+
+If the log names `/var/lib/sandcastle-placer/state.json`, the placer's
+record of where each computer runs can't be read. Without it, the
+placer takes in each computer it finds running. A Mac you added may
+still run an old copy of a computer that runs elsewhere now, so end
+those first: in the VM of each Mac you added, `sudo systemctl stop
+sandcastle-node sandcastle-engine`. Then, in the box, move the record
+aside with Fragment stopped:
+
+```sh
+sudo systemctl stop fragment-box
+sudo mv /var/lib/sandcastle-placer/state.json /var/lib/sandcastle-placer/state.json.unreadable
+sudo systemctl restart sandcastle-placer
+sudo systemctl start fragment-box
+```
+
+Then start each added Mac's engine and node again (`sudo systemctl
+start sandcastle-engine sandcastle-node`). Their computers start again
+from their last saves. Send the moved file to Finite.
+
+### A Mac you added doesn't answer
+
+`fragment-box check` warns `machine studio-b (over the tailnet) doesn't
+answer`. No computer starts there while it doesn't. Its computers' agents
+wait up to 2 minutes, then their computers start again on another Mac,
+each from its last save.
+
+**Cause and fix:** look, in this order:
+
+- **The Mac or its VM is down.** On that Mac, `limactl list` shows
+  `computers` as `Running`. If it doesn't, see
+  [After a reboot, the site never comes back](#after-a-reboot-the-site-never-comes-back),
+  with `fragment-computers-vm` in place of `fragment-box-vm`.
+- **Its engine or node is down.** In its VM, `systemctl is-active
+  sandcastle-engine sandcastle-node` prints `active` twice. If not,
+  `journalctl -u sandcastle-node -n 20` says why.
+- **pf isn't sending the port on.** On that Mac, `sudo pfctl -a
+  com.apple/fragment-computers -s nat` shows the `rdr` line. If it
+  doesn't, `sudo launchctl kickstart -k
+  system/chat.finite.fragment-computers-pf`.
+- **Tailscale's Mac app runs there, not `tailscaled`.** Under the app,
+  pf's redirect never reaches the VM: on that Mac, `curl -s -o /dev/null
+  -w '%{http_code}\n' http://127.0.0.1:7300/v1/health` prints `401`, but
+  the same call from Studio A's box to `STUDIO_B_IP` times out. Remove
+  the app and install `tailscaled`
+  ([install.md Step 1](install.md#step-1-tailscale-each-mac)).
+- **The tailnet doesn't let Studio A reach it.** From Studio A's box,
+  `curl -s -o /dev/null -w '%{http_code}\n'
+  http://STUDIO_B_IP:7300/v1/health` prints `401`. If it times out, check
+  your tailnet policy's rule for port 7300
+  ([prepare.md](prepare.md#tailscale)).
+- **The secrets differ.** If that `curl` prints `401` and the warning
+  says `unauthorized`, the secret in the box isn't the node's: copy it
+  again ([install.md](install.md#on-studio-a-add-studio-b-to-the-placer)).
+
+Once it answers, the computers still running there from before are
+stopped: the ones Fragment started again elsewhere are the only copies.
+
+### Agents' computers on a Mac you added lose their latest work
+
+They start again from older saves, or their agents say a save failed.
+
+**Cause:** that Mac's computers save, and reach Fragment, through
+Studio A's port 7301, and something on the way refuses them.
+
+**Fix:** in that Mac's VM, `curl -s -o /dev/null -w '%{http_code}\n'
+http://TAILNET_IP:7301/` prints `404`: Studio A's placer answers there.
+If it times out, check on Studio A that `box.yaml` forwards port 7301
+and pf sends it on (`sudo pfctl -a com.apple/fragment-box -s nat` shows
+its `rdr` line;
+[install.md Step 8](install.md#step-8-the-front-door)), and that your
+tailnet policy lets that Mac reach Studio A on port 7301
+([prepare.md](prepare.md#tailscale)).
+
+### Agents on a Mac you added can't open the platform or its apps
+
+**Cause:** that Mac's engine sends your names to Studio A's tailnet
+address on port 443 (its `front_door`), and something on the way refuses
+them.
+
+**Fix:** in that Mac's VM, `journalctl -u sandcastle-engine | grep
+'front door'` names `TAILNET_IP:443`, Studio A's address. Then, in the
+same VM, `curl -sS -o /dev/null -w '%{http_code}\n' --resolve
+chat.example.net:443:TAILNET_IP https://chat.example.net/` prints `200`.
+If it times out, your tailnet policy doesn't let that Mac reach Studio A
+on port 443 ([prepare.md](prepare.md#tailscale)).
 
 ### A computer takes many seconds to start instead of under one
 
@@ -636,6 +748,12 @@ compresses the box's memory to survive, and everything in it slows down.
 Lower `memory_mib_max` in `/etc/sandcastle/engine.json` to match
 ([Step 4](install.md#step-4-the-sandcastle-engine)).
 
+On a Mac you added, the computers placed there slow down. The same fix
+applies to its `computers` VM and the `engine.json` in it
+([install.md](install.md#another-mac-for-agents-computers)). Anything
+else that Mac runs, such as your own models or apps open on its
+desktop, needs its memory beside the VM and macOS's 16 GB.
+
 ### `check` says `memory_mib_max` leaves chats and pages too little
 
 **Cause:** the computers' budget takes nearly all of the box's memory.
@@ -657,12 +775,16 @@ Or give the box more memory, as above.
 
 ### An agent's computer won't start: "There's no room on its server for another computer right now"
 
-**Cause:** the computers that are awake fill the computers' budget
-(`memory_mib_max`). The engine refuses another until one goes to sleep.
+**Cause:** no Mac that answers has room for another computer. The
+computers awake there fill its budget (`memory_mib_max`), or the number
+of computers its engine runs at once. The placer refuses another until
+one goes to sleep. `fragment-box check` shows the free memory of each
+Mac that answers, and warns for one that doesn't.
 
 **Fix:** wait for an agent to finish and its computer to sleep, then press
-Restart on the notice. If this happens often, give the box more memory and
-raise the budget to match.
+Restart on the notice. If this happens often, add a Mac for computers
+([install.md](install.md#another-mac-for-agents-computers)), or give
+the box more memory and raise the budget to match.
 
 ### The Mac's memory use only grows while the box runs
 
