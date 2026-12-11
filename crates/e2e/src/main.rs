@@ -584,6 +584,10 @@ pub struct Suite {
     /// OpenRouter: an own key's sign-in (the browser's and the cell's
     /// own calls), and its models (a guest's, through `upstream`).
     pub openrouter: Fake<fragment_fakes::openrouter::OpenRouter>,
+    /// Fake Gmail API v1 (`gmail.googleapis.com`, `/gmail/v1/*`) and Google
+    /// Drive API v3 (`www.googleapis.com`, `/drive/v3/*`) through `upstream`,
+    /// for the FIN-1120 Google Chute lane.
+    pub google_chute: Fake<fragment_fakes::google_chute::GoogleChute>,
     /// The fleet's operator (`FRAGMENT_OPERATORS`): a key a person approves
     /// when a lane needs it.
     pub operator: Keys,
@@ -2011,6 +2015,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     let node_computers = computers || celld.is_some();
     let hidden = rehearse.is_some();
     let openrouter = fragment_fakes::openrouter::OpenRouter::start()?;
+    let google_chute = fragment_fakes::google_chute::GoogleChute::new();
     let listener = devstack::hold_port(0)?;
     let mut s = Suite {
         only,
@@ -2055,8 +2060,17 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         host_secret: devstack::random_hex(32),
         test_secret,
         workos: Fake::of(hidden, "WorkOS", fragment_fakes::workos::WorkOs::start(WORKOS_CLIENT, WORKOS_KEY)?),
-        upstream: Fake::of(hidden, "upstream", fragment_fakes::upstream::Upstream::start_with(vec![(SWAP_ROUTER_HOST.into(), openrouter.handler())])?),
+        upstream: Fake::of(
+            hidden,
+            "upstream",
+            fragment_fakes::upstream::Upstream::start_with_routes(vec![
+                (SWAP_ROUTER_HOST.into(), String::new(), openrouter.handler()),
+                (fragment_fakes::google_chute::GMAIL_HOST.into(), "/gmail/v1/".into(), google_chute.gmail_handler()),
+                (fragment_fakes::google_chute::DRIVE_HOST.into(), "/drive/v3/".into(), google_chute.drive_handler()),
+            ])?,
+        ),
         openrouter: Fake::of(hidden, "OpenRouter", openrouter),
+        google_chute: Fake::of(hidden, "Google Chute", google_chute),
         operator: Keys::generate(),
         mover: Keys::generate(),
         wiper: Some(Keys::generate()),

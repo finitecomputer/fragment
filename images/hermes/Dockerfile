@@ -98,6 +98,7 @@ COPY templates/blank templates/blank
 COPY templates/board templates/board
 COPY templates/calories templates/calories
 COPY templates/doc templates/doc
+COPY templates/google-chute templates/google-chute
 COPY templates/inbox templates/inbox
 COPY templates/notes templates/notes
 COPY templates/slides templates/slides

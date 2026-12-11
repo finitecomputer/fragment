@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Google Chute</title>
+  <link rel="stylesheet" href="./__fragment.css">
+  <style>
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: 1rem; }
+    .title-row { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+    .badge { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .55rem; border-radius: 999px; font-size: var(--text-sm); font-weight: 600; background: color-mix(in srgb, var(--success) 15%, transparent); color: var(--success); border: 1px solid color-mix(in srgb, var(--success) 32%, transparent); }
+    .badge.neutral { background: var(--soft); color: var(--fg); border-color: var(--line-strong); }
+    .badge.warn { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+    .badge.err { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, transparent); }
+    .subtitle { margin: 0 0 1rem; color: var(--muted); font-size: var(--text-sm); line-height: 1.5; }
+    .card { padding: 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); margin-bottom: 1rem; }
+    .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .75rem; }
+    .card-head h2 { margin: 0; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+    .field { display: flex; flex-direction: column; gap: .3rem; min-width: 0; }
+    .field.full { grid-column: 1 / -1; }
+    .field label { font-size: var(--text-sm); font-weight: 600; color: var(--fg); }
+    .field .help { font-size: var(--text-sm); color: var(--muted); margin: 0; }
+    .group-box { padding: .8rem; border: 1px solid var(--line); border-radius: calc(var(--radius) - 2px); background: var(--soft); display: flex; flex-direction: column; gap: .65rem; min-width: 0; }
+    .group-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+    .group-head h3 { margin: 0; font-size: .95rem; }
+    .scope-pill { font-size: var(--text-sm); color: var(--muted); font-family: var(--font-mono); }
+    .checks { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; padding-top: .25rem; }
+    .check { display: inline-flex; align-items: center; gap: .45rem; font-size: .9375rem; cursor: pointer; }
+    .actions { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; margin-top: 1rem; }
+    button.secondary { background: var(--soft); color: var(--fg); border: 1px solid var(--line-strong); }
+    button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: .6rem; margin-bottom: .75rem; }
+    .stat { padding: .6rem .75rem; border-radius: calc(var(--radius) - 2px); background: var(--soft); min-width: 0; }
+    .stat-label { font-size: var(--text-sm); color: var(--muted); }
+    .stat-value { font-weight: 600; font-family: var(--font-mono); font-size: .875rem; overflow-wrap: anywhere; margin-top: .15rem; }
+    .banner { padding: .7rem .85rem; border-radius: calc(var(--radius) - 2px); font-size: var(--text-sm); margin-bottom: .75rem; overflow-wrap: anywhere; }
+    .banner.error { background: color-mix(in srgb, var(--danger) 12%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); color: var(--danger); }
+    .banner.info { background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent); color: var(--fg); }
+    .steps { margin: .4rem 0 0; padding-left: 1.25rem; color: var(--muted); font-size: var(--text-sm); line-height: 1.55; }
+    .steps li + li { margin-top: .35rem; }
+    .mono { font-family: var(--font-mono); font-size: .85em; overflow-wrap: anywhere; }
+    .note { margin: .5rem 0 0; color: var(--muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+    @media (max-width: 600px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="title-row">
+        <h1>Google Chute</h1>
+        <span class="badge" id="posture-badge">Read-only GET</span>
+        <span class="badge neutral">Ephemeral runs</span>
+        <span class="badge warn" id="state-badge" hidden>Not configured</span>
+      </div>
+      <button id="sync-btn" type="button" disabled>Sync now</button>
+    </header>
+    <p class="subtitle">Curated narrow funnel from one Gmail label and/or one Google Drive folder into a Brain's <code>raw/gmail/</code> and <code>raw/gdrive/</code> archives. Private (<strong>Only you</strong>), strictly read-only <code>GET</code> requests, ephemeral job runs, no raw Google content stored in chute SQLite, and untrusted-source markers on every capture.</p>
+
+    <section class="card" id="status-card">
+      <div class="card-head">
+        <h2>Sync status</h2>
+        <span class="mono" id="account-label"></span>
+      </div>
+      <div class="banner error" id="error-banner" hidden></div>
+      <div class="banner info" id="notice-banner" hidden></div>
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-label">Last sync</div>
+          <div class="stat-value" id="stat-last-sync">Never</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Captured / Deduped</div>
+          <div class="stat-value" id="stat-counts">0 / 0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Gmail cursor</div>
+          <div class="stat-value" id="stat-gmail-cursor">—</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Drive cursor</div>
+          <div class="stat-value" id="stat-drive-cursor">—</div>
+        </div>
+      </div>
+      <p class="note" id="commit-note"></p>
+      <p class="note" id="skipped-note" hidden></p>
+      <div class="actions">
+        <button id="discover-btn" class="secondary" type="button">Load labels &amp; folders</button>
+        <button id="reset-btn" class="ghost" type="button" disabled>Reset cursors</button>
+        <button id="clear-btn" class="ghost" type="button" disabled>Clear config</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Curated funnel configuration</h2>
+      </div>
+      <form id="config-form">
+        <div class="grid">
+          <div class="group-box">
+            <div class="group-head">
+              <h3>Gmail label (optional)</h3>
+              <span class="scope-pill" id="gmail-scope-pill">raw/gmail/</span>
+            </div>
+            <div class="field">
+              <label for="gmail-pick">Choose discovered label</label>
+              <select id="gmail-pick" name="gmailPick">
+                <option value="">None (skip Gmail)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="gmail-label-id">Label ID</label>
+              <input id="gmail-label-id" name="gmailLabelId" type="text" placeholder="e.g. Label_42 (blank to skip)" autocomplete="off">
+              <p class="help">Only messages carrying this exact label are fetched. Whole-mailbox sync is disabled.</p>
+            </div>
+          </div>
+
+          <div class="group-box">
+            <div class="group-head">
+              <h3>Google Drive folder (optional)</h3>
+              <span class="scope-pill" id="drive-scope-pill">raw/gdrive/</span>
+            </div>
+            <div class="field">
+              <label for="drive-pick">Choose discovered folder</label>
+              <select id="drive-pick" name="drivePick">
+                <option value="">None (skip Google Drive)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="drive-folder-id">Folder ID</label>
+              <input id="drive-folder-id" name="driveFolderId" type="text" placeholder="e.g. 1AbCdEf... (blank to skip)" autocomplete="off">
+              <p class="help">Only files directly inside this folder are captured. Drive <code>root</code> is disallowed.</p>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="brain">Target Brain fragment</label>
+            <input id="brain" name="brain" type="text" placeholder="hrf-brain--a1b2" required autocomplete="off">
+            <p class="help">Full fragment name (<code>label--suffix</code>) granted <code>ingest</code>. Captured Google content inherits the Brain's visibility and members — keep the Brain private for confidential mail or docs.</p>
+          </div>
+
+          <div class="field">
+            <label for="wiki">Target wiki</label>
+            <input id="wiki" name="wiki" type="text" placeholder="research" required autocomplete="off">
+            <p class="help">Existing wiki folder on the Brain (captures land in <code>&lt;wiki&gt;/raw/gmail/</code> and <code>&lt;wiki&gt;/raw/gdrive/</code>).</p>
+          </div>
+
+          <div class="field full">
+            <div class="checks">
+              <label class="check">
+                <input id="enabled" type="checkbox" checked>
+                <span>Auto-sync every 15 minutes</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="save-btn" type="submit">Save configuration</button>
+          <span class="note" id="save-feedback" aria-live="polite"></span>
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Setup &amp; permissions</h2>
+      </div>
+      <ol class="steps">
+        <li>Connect <strong>Google</strong> in <strong>Settings → Connections</strong> using <strong>Read only</strong> access (<code>gmail.readonly</code> and/or <code>drive.readonly</code>).</li>
+        <li>Lend your Google account to this private app as <code>GOOGLE_TOKEN</code> in Settings → Connections → Google → Apps, or run:
+          <div class="mono" id="cmd-lend">fragment connection lend google &lt;this-chute&gt; GOOGLE_TOKEN --account &lt;account-id&gt;</div>
+        </li>
+        <li>Grant this chute permission to call <code>ingest</code> on your target Brain:
+          <div class="mono" id="cmd-grant">fragment grant add &lt;this-chute&gt; &lt;brain&gt; ingest</div>
+        </li>
+        <li>Click <strong>Load labels &amp; folders</strong>, pick one dedicated Gmail label and/or one Drive folder, save, and click <strong>Sync now</strong>. Google Sheets CSV export captures the first worksheet; non-text binaries are skipped with a status note.</li>
+      </ol>
+    </section>
+  </main>
+
+  <script type="module">
+    import * as fragment from "./__fragment.js";
+
+    const $ = (id) => document.getElementById(id);
+    const stateBadge = $("state-badge");
+    const errorBanner = $("error-banner");
+    const noticeBanner = $("notice-banner");
+    const discoverBtn = $("discover-btn");
+    const syncBtn = $("sync-btn");
+    const resetBtn = $("reset-btn");
+    const clearBtn = $("clear-btn");
+    const saveBtn = $("save-btn");
+    const saveFeedback = $("save-feedback");
+    const gmailPickEl = $("gmail-pick");
+    const gmailLabelIdEl = $("gmail-label-id");
+    const drivePickEl = $("drive-pick");
+    const driveFolderIdEl = $("drive-folder-id");
+    const brainEl = $("brain");
+    const wikiEl = $("wiki");
+    const enabledEl = $("enabled");
+
+    const hostLabel = location.hostname.split(".")[0] || "<this-chute>";
+    if (hostLabel.includes("--")) {
+      $("cmd-lend").textContent = `fragment connection lend google ${hostLabel} GOOGLE_TOKEN --account <account-id>`;
+      $("cmd-grant").textContent = `fragment grant add ${hostLabel} <brain> ingest`;
+    }
+
+    let latestStatus = null;
+    let formDirty = false;
+    let syncPending = false;
+    let discoverPending = false;
+
+    function fmtTime(ms) {
+      if (!ms) return "Never";
+      try {
+        return new Date(ms).toLocaleString();
+      } catch {
+        return String(ms);
+      }
+    }
+
+    function fmtGmailCursor(gmailCfg, state) {
+      if (!gmailCfg) return "Off";
+      if (!state) return "Not synced";
+      if (state.backfillPageToken) return "Backfilling…";
+      if (state.historyPageToken) return `History paging (#${state.historyBaseId || state.historyId || "?"})`;
+      if (state.historyId) return `historyId ${state.historyId}`;
+      return "Ready";
+    }
+
+    function fmtDriveCursor(driveCfg, state) {
+      if (!driveCfg) return "Off";
+      if (!state) return "Not synced";
+      if (state.backfillPageToken) return "Backfilling…";
+      if (state.changesPageToken) return `token ${state.changesPageToken}`;
+      return "Ready";
+    }
+
+    function populateGmailPicker(catalog, selectedId) {
+      const labels = Array.isArray(catalog?.labels) ? catalog.labels : [];
+      const userLabels = labels.filter((l) => l.type === "user");
+      const sysLabels = labels.filter((l) => l.type !== "user");
+      const nodes = [];
+      const noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = labels.length > 0 ? "None (skip Gmail)" : "Load labels & folders first…";
+      nodes.push(noneOpt);
+
+      if (userLabels.length > 0) {
+        const grp = document.createElement("optgroup");
+        grp.label = "User labels";
+        for (const l of userLabels) {
+          const opt = document.createElement("option");
+          opt.value = l.id;
+          opt.textContent = l.name;
+          grp.appendChild(opt);
+        }
+        nodes.push(grp);
+      }
+      if (sysLabels.length > 0) {
+        const grp = document.createElement("optgroup");
+        grp.label = "System labels";
+        for (const l of sysLabels) {
+          const opt = document.createElement("option");
+          opt.value = l.id;
+          opt.textContent = l.name;
+          grp.appendChild(opt);
+        }
+        nodes.push(grp);
+      }
+
+      gmailPickEl.replaceChildren(...nodes);
+      gmailPickEl.value = selectedId && labels.some((l) => l.id === selectedId) ? selectedId : "";
+    }
+
+    function populateDrivePicker(catalog, selectedId) {
+      const folders = Array.isArray(catalog?.folders) ? catalog.folders : [];
+      const nodes = [];
+      const noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = folders.length > 0 ? "None (skip Google Drive)" : "Load labels & folders first…";
+      nodes.push(noneOpt);
+
+      for (const f of folders) {
+        const opt = document.createElement("option");
+        opt.value = f.id;
+        opt.textContent = f.name;
+        nodes.push(opt);
+      }
+
+      drivePickEl.replaceChildren(...nodes);
+      drivePickEl.value = selectedId && folders.some((f) => f.id === selectedId) ? selectedId : "";
+    }
+
+    function selectedLabelName(id) {
+      const labels = latestStatus?.catalog?.labels || [];
+      const found = labels.find((l) => l.id === id);
+      return found?.name || (latestStatus?.config?.gmail?.labelId === id ? latestStatus.config.gmail.labelName : id);
+    }
+
+    function selectedFolderName(id) {
+      const folders = latestStatus?.catalog?.folders || [];
+      const found = folders.find((f) => f.id === id);
+      return found?.name || (latestStatus?.config?.gdrive?.folderId === id ? latestStatus.config.gdrive.folderName : id);
+    }
+
+    function render(status) {
+      latestStatus = status;
+      const { config, cursors, catalog, telemetry } = status;
+
+      $("account-label").textContent = catalog?.accountEmail || "";
+      $("gmail-scope-pill").textContent = catalog
+        ? (catalog.gmailScopeOk ? "gmail.readonly OK" : "gmail scope missing")
+        : "raw/gmail/";
+      $("drive-scope-pill").textContent = catalog
+        ? (catalog.driveScopeOk ? "drive.readonly OK" : "drive scope missing")
+        : "raw/gdrive/";
+
+      if (telemetry.syncing || syncPending) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge warn";
+        stateBadge.textContent = "Syncing…";
+      } else if (telemetry.backoffUntil) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge warn";
+        stateBadge.textContent = "Rate limited";
+      } else if (telemetry.lastError) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge err";
+        stateBadge.textContent = "Sync error";
+      } else if (!config) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge warn";
+        stateBadge.textContent = "Not configured";
+      } else if (!config.enabled) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge warn";
+        stateBadge.textContent = "Paused";
+      } else if (telemetry.hasMore) {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge warn";
+        stateBadge.textContent = "Backfilling";
+      } else {
+        stateBadge.hidden = false;
+        stateBadge.className = "badge";
+        stateBadge.textContent = "Active";
+      }
+
+      const activeErr = telemetry.lastError || telemetry.discoverError;
+      if (activeErr) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = activeErr;
+      } else {
+        errorBanner.hidden = true;
+        errorBanner.textContent = "";
+      }
+
+      if (telemetry.backoffUntil && !telemetry.syncing) {
+        noticeBanner.hidden = false;
+        noticeBanner.textContent = `Google API quota backoff active until ${fmtTime(telemetry.backoffUntil)}. Click Sync now to retry immediately.`;
+      } else if (telemetry.hasMore && !activeErr) {
+        noticeBanner.hidden = false;
+        noticeBanner.textContent = "More pages remain in the current backfill. Click Sync now or wait for the next 15-minute tick.";
+      } else if (config && !telemetry.lastSyncAt && !activeErr) {
+        const parts = [];
+        if (config.gmail) parts.push(`Gmail label "${config.gmail.labelName}"`);
+        if (config.gdrive) parts.push(`Drive folder "${config.gdrive.folderName}"`);
+        noticeBanner.hidden = false;
+        noticeBanner.textContent = `Configured for ${parts.join(" + ")} → ${config.brain}/${config.wiki}/raw/. Click Sync now to run the first capture.`;
+      } else {
+        noticeBanner.hidden = true;
+        noticeBanner.textContent = "";
+      }
+
+      $("stat-last-sync").textContent = fmtTime(telemetry.lastSuccessAt || telemetry.lastSyncAt);
+      $("stat-counts").textContent = `${telemetry.totalCreated} / ${telemetry.totalDuplicates}`;
+      $("stat-gmail-cursor").textContent = fmtGmailCursor(config?.gmail, cursors?.gmail);
+      $("stat-drive-cursor").textContent = fmtDriveCursor(config?.gdrive, cursors?.gdrive);
+      $("commit-note").textContent = telemetry.lastCommit
+        ? `Last confirmed Brain commit: ${telemetry.lastCommit.slice(0, 12)} (${telemetry.syncCount} completed syncs)`
+        : "No Brain commits recorded yet.";
+
+      const skippedEl = $("skipped-note");
+      if (telemetry.totalSkipped > 0 || cursors?.gdrive?.lastSkippedNote) {
+        skippedEl.hidden = false;
+        skippedEl.textContent = `Skipped non-text/oversized files: ${telemetry.totalSkipped}${cursors?.gdrive?.lastSkippedNote ? ` · Latest: ${cursors.gdrive.lastSkippedNote}` : ""}`;
+      } else {
+        skippedEl.hidden = true;
+        skippedEl.textContent = "";
+      }
+
+      syncBtn.disabled = !config || telemetry.syncing || syncPending;
+      resetBtn.disabled = !config || telemetry.syncing;
+      clearBtn.disabled = !config || telemetry.syncing;
+      discoverBtn.disabled = discoverPending;
+
+      if (!formDirty) {
+        const gid = config?.gmail?.labelId || "";
+        const did = config?.gdrive?.folderId || "";
+        populateGmailPicker(catalog, gid);
+        populateDrivePicker(catalog, did);
+        gmailLabelIdEl.value = gid;
+        driveFolderIdEl.value = did;
+        brainEl.value = config?.brain || "";
+        wikiEl.value = config?.wiki || "";
+        enabledEl.checked = config ? Boolean(config.enabled) : true;
+      } else {
+        populateGmailPicker(catalog, gmailLabelIdEl.value.trim());
+        populateDrivePicker(catalog, driveFolderIdEl.value.trim());
+      }
+
+      if (config?.brain && hostLabel.includes("--")) {
+        $("cmd-grant").textContent = `fragment grant add ${hostLabel} ${config.brain} ingest`;
+      }
+    }
+
+    gmailPickEl.addEventListener("change", () => {
+      formDirty = true;
+      gmailLabelIdEl.value = gmailPickEl.value;
+    });
+
+    drivePickEl.addEventListener("change", () => {
+      formDirty = true;
+      driveFolderIdEl.value = drivePickEl.value;
+    });
+
+    for (const el of [gmailLabelIdEl, driveFolderIdEl, brainEl, wikiEl, enabledEl]) {
+      el.addEventListener("input", () => { formDirty = true; });
+      el.addEventListener("change", () => { formDirty = true; });
+    }
+
+    $("config-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      saveBtn.disabled = true;
+      saveFeedback.textContent = "Saving…";
+      try {
+        const gid = gmailLabelIdEl.value.trim();
+        const did = driveFolderIdEl.value.trim();
+        await fragment.call("configure", {
+          gmailLabelId: gid || null,
+          gmailLabelName: gid ? selectedLabelName(gid) : null,
+          driveFolderId: did || null,
+          driveFolderName: did ? selectedFolderName(did) : null,
+          brain: brainEl.value.trim(),
+          wiki: wikiEl.value.trim(),
+          enabled: enabledEl.checked,
+        });
+        formDirty = false;
+        saveFeedback.textContent = "Saved.";
+      } catch (err) {
+        saveFeedback.textContent = err.message || "Could not save configuration.";
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    discoverBtn.addEventListener("click", async () => {
+      discoverPending = true;
+      discoverBtn.disabled = true;
+      discoverBtn.textContent = "Loading…";
+      try {
+        await fragment.call("discover", {});
+      } catch (err) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = err.message || "Failed to load Gmail labels and Drive folders.";
+      } finally {
+        discoverPending = false;
+        discoverBtn.disabled = false;
+        discoverBtn.textContent = "Load labels & folders";
+      }
+    });
+
+    syncBtn.addEventListener("click", async () => {
+      syncPending = true;
+      syncBtn.disabled = true;
+      syncBtn.textContent = "Syncing…";
+      try {
+        await fragment.call("sync", { force: true });
+      } catch (err) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = err.message || "Failed to start sync.";
+      } finally {
+        syncPending = false;
+        syncBtn.textContent = "Sync now";
+        if (latestStatus) render(latestStatus);
+      }
+    });
+
+    resetBtn.addEventListener("click", async () => {
+      resetBtn.disabled = true;
+      try {
+        await fragment.call("reset_cursors", {});
+      } catch (err) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = err.message || "Could not reset cursors.";
+      } finally {
+        if (latestStatus) render(latestStatus);
+      }
+    });
+
+    clearBtn.addEventListener("click", async () => {
+      clearBtn.disabled = true;
+      try {
+        await fragment.call("clear_config", {});
+        formDirty = false;
+      } catch (err) {
+        errorBanner.hidden = false;
+        errorBanner.textContent = err.message || "Could not clear configuration.";
+      } finally {
+        if (latestStatus) render(latestStatus);
+      }
+    });
+
+    fragment.live("status", {}, render, (err) => {
+      errorBanner.hidden = false;
+      errorBanner.textContent = err.message || "Could not load status.";
+    });
+  </script>
+</body>
+</html>

@@ -9,10 +9,10 @@ You are helping a person build on Fragment, at {{platform}}. A fragment
 is a small web app at its own link, {{fragment}}: pages, an app of
 named operations over its own SQLite, channels that every open page
 follows live (multiplayer is built in), and members with roles. Make one
-when your person wants something on the web that keeps its state or
-that others use with them: a shared list, a tracker, a poll, notes, a
-webhook inbox, a small site. Your person signs in at {{platform}}, where
-their apps are, and shares them from there or through you.
+when your person wants a stateful or shared web tool: a list, tracker,
+poll, notes, webhook inbox, or small site. Your person signs in at
+{{platform}}, where their apps are, and shares them from there or through
+you.
 
 This page is the handoff. {{platform}}/llms-full.txt (the same text as
 `fragment guide`) is the whole manual (the folder, operations, jobs and
@@ -21,8 +21,7 @@ errors): read it all before you build past a template.
 
 ## Install
 
-macOS or Linux, with no sudo (on Windows, run it in WSL). The same line
-updates it:
+macOS or Linux, no sudo (Windows: WSL). The same line updates it:
 
 ```
 mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
@@ -61,7 +60,7 @@ a guest only edits what is shared with them.
 ## Build, deploy, share
 
 ```
-fragment init my-app --template todo --title "My app"   # a folder, live, prints its links; templates: blank|board|calories|doc|inbox|notes|slides|todo
+fragment init my-app --template todo --title "My app"   # a folder, live, prints its links; templates: blank|board|calories|doc|google-chute|inbox|notes|slides|todo
 fragment deploy my-app --dir my-app              # after an edit: sync the folder, then put it live
 fragment status my-app                           # its links, its live commit, why its code was refused, its page's errors
 fragment events my-app --tail 30                 # what happened there: believe it over your memory
@@ -69,7 +68,7 @@ fragment call my-app add --input '{"text":"hi"}' # one of its operations
 fragment visibility my-app link                  # public | link (anyone with the share link) | members
 fragment members add my-app bea@example.com --role editor   # by email; viewer | editor
 fragment list                                    # your person's fragments
-fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc
+fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc|google-chute
 fragment write <name> site/index.html --from index.html     # one text file to main
 fragment deploy <name>                           # main goes live: the site and the app
 fragment mcp <name> [--write]                    # its described operations as an MCP server's tools
