@@ -23,6 +23,7 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::orgs::{before, body, param};
 use crate::registry::admin;
+use crate::registry::announcements::{AnnouncementListCall, AnnouncementNew, AnnouncementRetract};
 use crate::registry::billing::TrialEnd;
 use crate::registry::content::{ContentOf, MarkInvoiced, NominatePayer, OfferAdmin};
 use crate::registry::orgs::{CompKind, CompSeatCall, EndComp, OrgOf};
@@ -30,7 +31,6 @@ use crate::registry::trials::{TrialChange, TrialGet, TrialList, TrialNew};
 use crate::{ask_registry, json_answer, read_body};
 
 pub(crate) mod reads;
-mod running;
 
 /// The cell's binding to the admin Worker (cell/wrangler.jsonc `services`).
 const BINDING: &str = "ADMIN";
@@ -100,16 +100,15 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         // the finite.computer move's moves, and staff's acts on one
         (m, ["migrations", rest @ ..]) => crate::migrations::admin(env, cfg, &by, m, rest, url, &bytes).await,
         (Method::Post, ["objects", class, "wake"]) => json_answer(&crate::routed::wake(env, class, body(&bytes)?).await?),
-        // a deployment's stop, and its start again: running computers put
-        // to sleep, then woken, each as its owner would (admin/running.rs)
-        (Method::Post, ["computers", "sleep-running"]) => json_answer(&running::sleep_running(env, &by).await?),
-        (Method::Post, ["computers", "wake"]) => json_answer(&running::wake(env, &by, &bytes).await?),
         (Method::Get, ["log"]) => {
             let before = param(url, "before").map(|b| b.parse::<u64>().map_err(|_| CellError::invalid("`before` is an entry's number"))).transpose()?;
             json_answer(&reads::log(env, before).await?)
         }
         (Method::Post, ["trials"]) => json_answer(&ask_registry(env, &TrialNew { by, code: body(&bytes)? }).await?),
         (Method::Get, ["trials"]) => json_answer(&ask_registry(env, &TrialList {}).await?),
+        (Method::Get, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementListCall {}).await?),
+        (Method::Post, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementNew { by, announcement: body(&bytes)? }).await?),
+        (Method::Delete, ["notifications", id]) => json_answer(&ask_registry(env, &AnnouncementRetract { by, id: id.to_string() }).await?),
         (Method::Get, ["trials", id]) => json_answer(&ask_registry(env, &TrialGet { id: id.to_string() }).await?),
         (Method::Patch, ["trials", id]) => json_answer(&ask_registry(env, &TrialChange { by, id: id.to_string(), change: body(&bytes)? }).await?),
         (Method::Post, ["trials", id, "send"]) => {

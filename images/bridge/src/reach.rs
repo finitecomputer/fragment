@@ -101,15 +101,31 @@ pub struct Told {
     failures: Failures,
 }
 
+/// The state now, and whether a read should say it: changed since last
+/// said, or due again (`RESAY_MS`).
+fn state_now() -> (String, bool) {
+    let state = state_query(&std::fs::read_to_string(crate::hosts::STATE).unwrap_or_default());
+    let now = crate::log::now_ms() as i64;
+    let (said, at) = SAID.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let due = !state.is_empty() && (said != state || now.saturating_sub(at) >= RESAY_MS);
+    (state, due)
+}
+
+/// Whether the guest has its state to say (`state_now`): a read of its
+/// view is due for it. Its failures go with whichever read comes next (a
+/// platform that did not answer has its notices socket opened again,
+/// which reads the view).
+pub fn due() -> bool {
+    state_now().1
+}
+
 /// What the next read of the view says: the state when it changed since
 /// last said, and the failures when any, taken (`unsaid` gives them back).
 pub fn query() -> (String, Told) {
-    let state = state_query(&std::fs::read_to_string(crate::hosts::STATE).unwrap_or_default());
+    let (state, due) = state_now();
     let taken = std::mem::take(&mut *failures());
     let mut q = vec![];
-    let now = crate::log::now_ms() as i64;
-    let (said, at) = SAID.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    if !state.is_empty() && (said != state || now.saturating_sub(at) >= RESAY_MS) {
+    if due {
         q.push(state.clone());
     }
     if taken.failed > 0 {

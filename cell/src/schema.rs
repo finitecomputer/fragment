@@ -236,8 +236,9 @@ pub(crate) fn fragment_lever(raw: &JsValue, sql: SqlStorage, id: &str, op: &str,
             // step 11's `records.author`, step 12's `pending.code` and step
             // 15's askers and lend, and step 16's `records.carried`, on step
             // 1's tables (a later step's table, `record_schedules`, went
-            // whole above); and step 1's index step 15 replaced
-            let later = "ALTER TABLE ended DROP COLUMN search; ALTER TABLE records DROP COLUMN author; ALTER TABLE pending DROP COLUMN code; ALTER TABLE records DROP COLUMN asker; ALTER TABLE runs DROP COLUMN asker; ALTER TABLE runs DROP COLUMN acting_for; ALTER TABLE runs DROP COLUMN output_expires_at; ALTER TABLE members DROP COLUMN lend; ALTER TABLE records DROP COLUMN carried; CREATE UNIQUE INDEX runs_call ON runs (principal, call_id) WHERE call_id IS NOT NULL; DROP TABLE _schema";
+            // whole above); step 1's index step 15 replaced; and step 1's
+            // column step 22 renamed (`ended_agents.computer`, its `host`)
+            let later = "ALTER TABLE ended DROP COLUMN search; ALTER TABLE records DROP COLUMN author; ALTER TABLE pending DROP COLUMN code; ALTER TABLE records DROP COLUMN asker; ALTER TABLE runs DROP COLUMN asker; ALTER TABLE runs DROP COLUMN acting_for; ALTER TABLE runs DROP COLUMN output_expires_at; ALTER TABLE members DROP COLUMN lend; ALTER TABLE records DROP COLUMN carried; CREATE UNIQUE INDEX runs_call ON runs (principal, call_id) WHERE call_id IS NOT NULL; ALTER TABLE ended_agents RENAME COLUMN host TO computer; DROP TABLE _schema";
             sql.exec(&format!("{later}; {plant}"), None)?;
             Ok(json!({ "members": columns(&sql, "members")?, "runs": columns(&sql, "runs")? }))
         }

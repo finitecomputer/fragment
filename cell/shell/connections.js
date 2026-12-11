@@ -8,6 +8,14 @@ import { closeOnOutsidePress } from "./dialog.js";
 // rolled back): the wire adds fields, so a reader takes each as optional.
 export const providerLabel = (p) => p.name || p.provider;
 
+// Both Settings and guided setup require a specific connected account.
+export const availableAccounts = (p) => (p.accounts ?? [p]).filter((a) => !a.disconnecting && a.state === "connected");
+
+export function lendConnection(api, provider, app, key, selected, life) {
+  if (!life || !selected?.approval) throw new Error("Refresh and choose the app and connection again.");
+  return api("PUT", `/api/connections/${encodeURIComponent(provider)}/apps/${encodeURIComponent(app)}`, { key, account: selected.id, approval: selected.approval, life });
+}
+
 // Provider/account UI keeps failed removals for the current settings visit.
 export function createConnections({ api, el, section, named, seg, computer, getAgents, allFragments = () => [], computerIs, asks, isOpen, reopenSettings }) {
   // ---- connections (decisions 22, 37 and 44): every provider the platform
@@ -546,7 +554,9 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     }
     return s;
   }
-  function providerCard(p, offered, agents, uses, month, appLends = []) {
+  // `providers`, every provider listed; named so as not to hide `offered(p)`,
+  // one provider's accesses
+  function providerCard(p, providers, agents, uses, month, appLends = []) {
     const name = providerLabel(p);
     const card = el("article", "provider");
     card.dataset.provider = p.provider;
@@ -554,7 +564,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     card.dataset.state = p.state;
     const several = Array.isArray(p.accounts);
     // an own key signed in to is the person's account there
-    const kind = p.kind === "operator" ? "Included with your seat" : p.signIn || p.kind === "connection" ? "Your account" : "Your key";
+    const kind = p.kind === "operator" ? "Included with your seat" : p.signIn || p.kind === "connection" ? (several ? "Your accounts" : "Your account") : "Your key";
     const stateName =
       p.kind === "operator" ? "On for your agents" : p.signIn ? (p.state === "set" ? "Connected" : "Not connected") : PROVIDER_STATE[p.state] ?? p.state;
     const price = p.kind === "operator" ? perCall(p.charged) : null;
@@ -677,7 +687,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     const theirs = several ? p.accounts.filter((a) => !a.disconnecting) : [];
     if (several && theirs.length && theirs.length < (p.accountsMax ?? 1)) {
       if (p.install) details.push(install());
-      actions.append(...accessButtons(p, `Add another ${name} account`, said, { add: true }, "add-account"));
+      actions.append(...accessButtons(p, offered(p).length > 1 ? "Add" : "Add account", said, { add: true }, "add-account"));
       details.push(said);
     }
     // what the person left unticked when they connected it: a reconnect
@@ -793,7 +803,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
           if (!lock.take()) return;
           const visit = asks.now("settings");
           openSheet = { provider: p.provider, visit };
-          const all = offered.map((x) => x.provider);
+          const all = providers.map((x) => x.provider);
           const now = a.connections ?? all;
           const next = allowed ? now.filter((x) => x !== p.provider) : [...new Set([...now, p.provider])];
           const list = all.every((x) => next.includes(x)) ? null : next;
@@ -840,8 +850,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     }
     // Apps lent this connected account (FIN-1101): explicit per-app, per-account grants
     if (p.kind === "connection") {
-      const connectedAccounts = several ? (p.accounts ?? []).filter((a) => !a.disconnecting && a.state === "connected") : [];
-      const canLendNow = several ? connectedAccounts.length > 0 : p.state === "connected";
+      const connectedAccounts = availableAccounts(p);
+      const canLendNow = connectedAccounts.length > 0;
       if (appLends.length || canLendNow) {
         const appsBlock = el("div", "provider-block provider-app-lends");
         appsBlock.append(el("h4", null, "Apps"));
@@ -903,6 +913,11 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             if (several) {
               accPick = el("select", "provider-lend-pick");
               accPick.setAttribute("aria-label", "Connected account");
+              const prompt = el("option", null, "Choose an account…");
+              prompt.value = "";
+              prompt.disabled = true;
+              prompt.selected = true;
+              accPick.append(prompt);
               for (const a of connectedAccounts) {
                 const opt = el("option", null, a.account || a.id);
                 opt.value = a.id;
@@ -920,8 +935,14 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             grantBtn.disabled = true;
             // one lend at a time: editing the form while one is in flight does not open another
             let lending = false;
-            const ready = () => { grantBtn.disabled = lending || !appPick.value || !keyIn.value.trim(); };
-            appPick.onchange = ready;
+            const ready = () => { grantBtn.disabled = lending || !appPick.value || (accPick && !accPick.value) || !keyIn.value.trim(); };
+            let selection;
+            appPick.onchange = () => {
+              // The list names an app, while its status identifies this life.
+              selection = appPick.value && api("GET", `/api/f/${seg(appPick.value)}/status`).catch(() => null);
+              ready();
+            };
+            if (accPick) accPick.onchange = ready;
             keyIn.oninput = ready;
             const errLine = el("p", "form-error");
             errLine.hidden = true;
@@ -932,13 +953,15 @@ export function createConnections({ api, el, section, named, seg, computer, getA
               const app = appPick.value;
               const key = keyIn.value.trim();
               const account = accPick ? accPick.value : undefined;
-              if (lending || !app || !key) return;
+              if (lending || !app || !key || (accPick && !account)) return;
               lending = true;
               errLine.hidden = true;
               grantBtn.disabled = true;
               openSheet = { provider: p.provider, visit };
               try {
-                await api("PUT", `/api/connections/${encodeURIComponent(p.provider)}/apps/${seg(app)}`, account ? { key, account } : { key });
+                const selected = connectedAccounts.find((a) => a.id === account);
+                const status = await selection;
+                await lendConnection(api, p.provider, app, key, selected, status?.name === app && status.npub);
                 await reopenSettings();
               } catch (e) {
                 errLine.textContent = e.message;
@@ -1313,32 +1336,29 @@ export function createSimplex({ api, el, actionLine, named, seg, computer, title
     frame.contentWindow?.postMessage(reply, e.origin);
   };
   addEventListener("message", onMessage);
-  // An agent's SimpleX on its computer, where its computer keeps it: an
-  // always-on computer whose image does SimpleX (its view's `simplex`: its
-  // bridge said so), with its links and a moved chat to keep there
-  // (FIN-463), until they move to doors (D4). Its row: Set up, its
-  // computer's link page, and Open once it has its SimpleX chat (its
-  // computer makes one as its link is made: the list says so, never a
-  // guess). Anywhere else, none: Settings' SimpleX is its connector's
-  // (createConnector's `SIMPLEX`), on every seat.
+  // An agent's SimpleX link on its computer, made before doors, where its
+  // computer keeps it until it moves to a door (D4): an always-on computer
+  // whose image does SimpleX (its view's `simplex`: its bridge said so),
+  // and the agent's SimpleX chat its computer made as that link was made
+  // (the list says so, never a guess). Its row: Open, its chat, and Set
+  // up, its computer's link page (whom it is linked to, Unlink, Link again
+  // to reconnect, and a chat moved from finite.computer to keep, FIN-463).
+  // A new SimpleX link is a door (FIN-947): every other agent's row is its
+  // connector's (createConnector's `SIMPLEX`), whatever its Sleep setting.
   const onComputer = () => !!(computer()?.simplex && computer()?.alwaysOn);
   function computerRow(a) {
-    if (!onComputer()) return null;
+    const chat = onComputer() ? simplexChatOf(a.fragment) : null;
+    if (!chat) return null;
     const go = el("button", "row", "Set up");
     go.type = "button";
     go.dataset.simplexFor = a.fragment;
     go.dataset.simplexComputer = "";
     go.onclick = () => openSimplex(a.fragment);
-    const actions = [go];
-    const chat = simplexChatOf(a.fragment);
-    if (chat) {
-      const open = el("button", "row", "Open");
-      open.type = "button";
-      open.dataset.simplexOpen = chat.name;
-      open.onclick = () => openChat(chat.name);
-      actions.unshift(open);
-    }
-    return markOffer(actionLine(named(el("span"), a.fragment), ...actions), a.fragment, "doors");
+    const open = el("button", "row", "Open");
+    open.type = "button";
+    open.dataset.simplexOpen = chat.name;
+    open.onclick = () => openChat(chat.name);
+    return markOffer(actionLine(named(el("span"), a.fragment), open, go), a.fragment, "doors");
   }
   // what its rows are drawn from: a change redraws the section
   const computerKey = () => JSON.stringify([onComputer(), (computer()?.agents ?? []).map((a) => [a.fragment, simplexChatOf(a.fragment)?.name ?? null])]);
@@ -1353,8 +1373,9 @@ export function createSimplex({ api, el, actionLine, named, seg, computer, title
 // the connector setup dialog (connector-setup.js), a connector made first
 // and bound as the agent's door when it has none; and, with one, Open, its
 // chat. Setting up again is how a person reconnects (a new token, a new
-// link, on that page). Where its computer keeps an agent's SimpleX
-// (createSimplex `computerRow`), its row is that one instead.
+// link, on that page). Where its computer keeps an agent's SimpleX link
+// made before doors (createSimplex `computerRow`), its row is that one
+// instead.
 // Which chat is whose is read, never assumed: each of the person's own
 // chats with reach (a door is reach: reach.rs) and each this page bound,
 // its door as its owner reads it (`GET /api/f/{name}/door`), once for
@@ -1555,10 +1576,15 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     what.title = kind.tag[1];
     tags.append(el("span", "role-tag connector-tag", "Experimental"), what);
     s.append(tags, el("p", "muted", doors ? kind.said : `Couldn't read your ${kind.title} chats.`));
+    // every chat with reach the list holds now read whole: a connector is
+    // labelled as its computer's SimpleX chat is, and is no link there, so
+    // until its binding is read (its read failed, or under way: another
+    // tab made it) no agent's row is its computer's
+    const read = !!doors && reaching().every((name) => doors.has(name));
     const rows = agentsNow().map((a) => {
       // an agent whose SimpleX is a connector's (its computer's moved into
       // one: docs/bridge.md, "SimpleX") has that connector's row
-      const its = kind === SIMPLEX && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
+      const its = kind === SIMPLEX && read && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
       if (its) return its;
       const connector = boundOf(kind.door, a.fragment);
       const busy = making.has(`${kind.door} ${a.fragment}`);

@@ -282,6 +282,14 @@ pub struct AnswerAsk {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LendConnection {
+    /// Refuse if the account or its permissions changed since GET /api/connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub approval: Option<String>,
+    /// If supplied, the app must still be the one the person chose (its npub).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub life: Option<String>,
     /// The placeholder name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`).
     pub key: String,
     /// The connected account id (`GET /api/connections`'s `accounts[].id`);

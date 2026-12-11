@@ -213,7 +213,7 @@ fn a_tab_use_not_heard_yet_is_work_at_a_stop() {
     l.apply(Event::TabUsed, T + 60_000);
     let saved = turn_saved_at(&mut l, T + 61_000);
     assert!(saved < T + 60_000 + TAB_USED_EVERY_MS, "the save is within the use's minute");
-    let s = l.apply(Event::Exited { generation: g }, saved + 5_000);
+    let s = l.apply(Event::Exited { generation: g, no_room: false }, saved + 5_000);
     let ended = s.ended.expect("a life ends");
     assert_eq!((ended.by, ended.quiet, ended.unchanged), (LifeEnd::Exit, false, false), "a crash, its loss told: {ended:?}");
     // past the minute, a save holds every use: the same stop is a sleep
@@ -222,7 +222,7 @@ fn a_tab_use_not_heard_yet_is_work_at_a_stop() {
     l.apply(Event::Opened { socket: Socket::Tab }, T + 10_000);
     l.apply(Event::TabUsed, T + 60_000);
     let saved = turn_saved_at(&mut l, T + 60_000 + TAB_USED_EVERY_MS);
-    let s = l.apply(Event::Exited { generation: g }, saved + 5_000);
+    let s = l.apply(Event::Exited { generation: g, no_room: false }, saved + 5_000);
     let ended = s.ended.expect("a life ends");
     assert_eq!((ended.by, ended.saved, ended.quiet), (LifeEnd::Sleep, true, true), "{ended:?}");
 }
@@ -276,7 +276,7 @@ fn its_owners_sleep_still_counts_a_tab_use_not_heard_yet() {
     l.apply(Event::TabUsed, T + 60_000);
     let saved = turn_saved_at(&mut l, T + 61_000);
     l.apply(Event::Sleep, saved + 1_000);
-    let ended = l.apply(Event::Exited { generation: g }, saved + 2_000).ended.expect("a life ends");
+    let ended = l.apply(Event::Exited { generation: g, no_room: false }, saved + 2_000).ended.expect("a life ends");
     assert_eq!((ended.by, ended.quiet, ended.unchanged), (LifeEnd::Exit, false, false), "{ended:?}");
 }
 
@@ -301,7 +301,7 @@ fn an_earlier_lifes_tab_use_is_not_this_ones() {
     let Some(Action::Start { generation }) = s.actions.first().cloned() else { panic!("{s:?}") };
     l.apply(Event::Ready { generation }, T + 25_000);
     l.apply(Event::Opened { socket: Socket::Tab }, T + 26_000);
-    let ended = l.apply(Event::Exited { generation }, T + 30_000).ended.expect("a life ends");
+    let ended = l.apply(Event::Exited { generation, no_room: false }, T + 30_000).ended.expect("a life ends");
     assert_eq!((ended.by, ended.quiet, ended.unchanged), (LifeEnd::Exit, false, true), "a silent tab's opening on a life that changed nothing: {ended:?}");
 }
 
@@ -419,7 +419,7 @@ fn a_wake_during_sleep_starts_it_again_after() {
     let s = owed(&mut l, &s, T + IDLE_MS + 5_000);
     assert!(s.actions.contains(&Action::Start { generation: g1 + 1 }), "{s:?}");
     // the old generation's late reports are ignored
-    for e in [Event::Ready { generation: g1 }, Event::Asleep { generation: g1 }, Event::Exited { generation: g1 }, Event::StartFailed { generation: g1, why: "late".into() }] {
+    for e in [Event::Ready { generation: g1 }, Event::Asleep { generation: g1 }, Event::Exited { generation: g1, no_room: false }, Event::StartFailed { generation: g1, why: "late".into() }] {
         let before = l.clone();
         assert!(l.apply(e, T + IDLE_MS + 6_000).actions.is_empty());
         assert_eq!(l, before);
@@ -516,7 +516,7 @@ fn it_survives_a_restart() {
     let mut old: Value = serde_json::to_value(&l).unwrap();
     old.as_object_mut().unwrap().retain(|k, _| k != "ready" && k != "fell_back");
     let mut old: Lifecycle = serde_json::from_value(old).unwrap();
-    let s = old.apply(Event::Exited { generation: old.generation() }, T + 6_000);
+    let s = old.apply(Event::Exited { generation: old.generation(), no_room: false }, T + 6_000);
     assert_eq!(s.ended, None, "{s:?}");
 }
 
@@ -602,7 +602,7 @@ fn a_computer_stored_by_the_previous_release_goes_on_as_it_would_have() {
     // a start: it fails, and its own destroy's exit is no crash
     let mut l = prev("starting");
     l.apply(Event::StartFailing { generation: 1 }, T + 2_000);
-    assert!(l.apply(Event::Exited { generation: 1 }, T + 2_100).actions.is_empty());
+    assert!(l.apply(Event::Exited { generation: 1, no_room: false }, T + 2_100).actions.is_empty());
     assert_eq!(l.failures, 0, "no strike for its own destroy");
     let s = l.apply(Event::RestoreFailed { generation: 1, why: "an archive gone".into(), older: true }, T + 2_200);
     assert_eq!((l.failures, s.alarm_ms), (0, Some(T + 2_200)), "a fallback to an older save: no strike, at once");
@@ -699,7 +699,7 @@ fn an_awake_computer_heard_late_is_metered_to_when_it_was_shown_up() {
     assert_eq!(meters(&l.apply(Event::Alarm, late)), vec![(T + 3_000, T + 5_000)], "its next alarm, 3 days late");
     assert_eq!(meters(&l.apply(Event::Alarm, late + METER_EVERY_MS)), vec![(late, late + METER_EVERY_MS)], "metered on from there, as it is heard again");
     let (mut l, g) = awake();
-    let s = l.apply(Event::Exited { generation: g }, late);
+    let s = l.apply(Event::Exited { generation: g, no_room: false }, late);
     assert_eq!(meters(&s), vec![(T + 3_000, T + 5_000)], "its exit, heard 3 days late");
     assert!(s.ended.is_some_and(|e| e.by == LifeEnd::Exit && e.at_ms == late), "{s:?}");
     let (mut l, _) = awake();
@@ -1193,7 +1193,7 @@ fn a_host_stop_after_a_cancelled_sleeps_save_is_a_sleep() {
     let (mut l, g, _) = idle_sleep(true);
     l.apply(Event::Wake { why: Wake::Tab }, at);
     l.apply(Event::Saved { generation: g, seq: 1 }, at + 1_000);
-    let s = l.apply(Event::Exited { generation: g }, at + 2_000);
+    let s = l.apply(Event::Exited { generation: g, no_room: false }, at + 2_000);
     assert_eq!(s.ended.map(|e| (e.by, e.saved, e.quiet)), Some((LifeEnd::Sleep, true, true)), "{s:?}");
     assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && l.failures() == 0 && !l.start_due(at + 2_000), "{l:?}");
     // a message's cancel: its work not taken up, a crash, started again
@@ -1201,7 +1201,7 @@ fn a_host_stop_after_a_cancelled_sleeps_save_is_a_sleep() {
     l.apply(Event::Posted { at_ms: at - 100 }, at);
     l.apply(Event::Wake { why: Wake::Record }, at);
     l.apply(Event::Saved { generation: g, seq: 1 }, at + 1_000);
-    let s = l.apply(Event::Exited { generation: g }, at + 2_000);
+    let s = l.apply(Event::Exited { generation: g, no_room: false }, at + 2_000);
     assert_eq!(s.ended.map(|e| e.by), Some(LifeEnd::Exit), "{s:?}");
     assert!(l.start_due(at + 2_000), "started again for its message: {l:?}");
 }
@@ -1440,7 +1440,7 @@ fn an_exports_ask_ends_with_its_life() {
     assert!(saves.is_empty(), "no save for an export that stopped asking: {saves:?}");
     // a crash forgets it as well
     l.apply(Event::ExportAsked { since_ms: T }, T + 70_000);
-    l.apply(Event::Exited { generation: g }, T + 70_001);
+    l.apply(Event::Exited { generation: g, no_room: false }, T + 70_001);
     assert!(l.next_alarm().is_none_or(|at| at > T + 70_001 + 1_000) || !matches!(l.phase, Phase::Awake { .. }));
     let ended = serde_json::to_value(&l).unwrap();
     assert!(ended.get("export_due_ms").is_none(), "nothing due after its life ended: {ended}");
@@ -1602,4 +1602,53 @@ fn a_disks_sleep_whose_final_flush_did_not_finish_ends_unsaved() {
     assert_eq!((ended.by, ended.saved), (LifeEnd::Sleep, false), "{s:?}");
     assert!(matches!(s.note, SaveNote::Says(_)), "it says so: {:?}", s.note);
     assert!(matches!(l.phase, Phase::Asleep { .. }));
+}
+
+/// Goal: a life of the platform's own (a disk's compaction) is minted only
+/// asleep, and takes the next start's number, so the wake after it starts
+/// a later life (whose head the compaction's can't beat). Method: minted
+/// awake, then asleep, then woken.
+#[test]
+fn a_compaction_is_minted_asleep_and_the_next_wake_starts_after_it() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    assert_eq!(l.mint(), None, "awake: a life runs");
+    let s = l.apply(Event::Alarm, T + 3_000 + IDLE_MS);
+    assert!(s.actions.contains(&Action::Sleep { generation: g }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, T + 9_000 + IDLE_MS);
+    assert_eq!(l.phase, Phase::ASLEEP);
+    let e = l.mint().expect("asleep, no start due");
+    assert_eq!((e, l.generation(), l.running()), (g + 1, g + 1, None));
+    let s = l.apply(Event::Wake { why: Wake::Tab }, T + 2 * IDLE_MS);
+    assert!(s.actions.contains(&Action::Start { generation: e + 1 }), "{s:?}");
+    assert_eq!(l.running(), Some(e + 1));
+}
+
+/// Goal (Codex on #1633's merge): a compaction takes a number while the
+/// computer sleeps, so a page that read it before asks a restart of the
+/// start that slept. That restart is still its owner's to make: it
+/// starts, as any restart asleep does. The same press asked again once
+/// that start is under way is made already, as before. Method: slept,
+/// two compactions minted, a restart of each number read, then of the
+/// slept start once its restart started.
+#[test]
+fn a_restart_read_before_a_compaction_still_starts() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    let s = l.apply(Event::Alarm, T + 3_000 + IDLE_MS);
+    assert!(s.actions.contains(&Action::Sleep { generation: g }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, T + 9_000 + IDLE_MS);
+    let e = l.mint().expect("asleep, no start due");
+    let e2 = l.mint().expect("asleep still");
+    for asked in [g, e, e2] {
+        assert!(l.restarts(asked), "a restart of {asked}, read before or between the compactions {e} and {e2}");
+    }
+    let at = T + 2 * IDLE_MS;
+    let s = l.apply(Event::Restart { generation: g }, at);
+    let s = owed(&mut l, &s, at);
+    assert!(s.actions.contains(&Action::Start { generation: e2 + 1 }), "{s:?}");
+    for asked in [g, e, e2] {
+        assert!(!l.restarts(asked), "the same press asked again once its start is under way: made already ({asked})");
+    }
+    assert!(l.restarts(e2 + 1));
 }

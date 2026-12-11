@@ -1901,7 +1901,7 @@ impl Manager {
         }
         let staged = s.staged.clone().ok_or_else(|| Refused::new(404, "there is no SimpleX chat from your old agent to keep: link SimpleX instead"))?;
         // no core of its own runs on what it is about to replace, nor under a hold
-        if self.hold.exists() {
+        if crate::marker::held(&self.hold) {
             self.slots.get_mut(f).expect("its slot").adopting = None;
             return Err(Refused::new(503, "this computer is saving: try again in a moment"));
         }
@@ -2171,7 +2171,7 @@ impl Manager {
     }
 
     async fn tick(&mut self) {
-        let held = self.hold.exists();
+        let held = crate::marker::held(&self.hold);
         if held && !self.held {
             self.held = true;
             crate::ev!("simplex.hold", { "cores": self.running() });
@@ -2470,7 +2470,7 @@ impl Manager {
         // not running, then held: the bridge's answer to a hold that came
         // as this start began waits for it, and it is called off
         self.quiet.store(false, Ordering::SeqCst);
-        if self.hold.exists() {
+        if crate::marker::held(&self.hold) {
             self.quiet.store(self.running() == 0, Ordering::SeqCst);
             return;
         }
@@ -3462,6 +3462,7 @@ mod tests {
             restored: restored.map(|(generation, rollback)| api::Restored { generation, rollback }),
             disk: None,
             simplex_moved: vec![],
+            partial: false,
         }
     }
 

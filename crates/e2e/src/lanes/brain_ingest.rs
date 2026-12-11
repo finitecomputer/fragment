@@ -6,6 +6,7 @@
 //! and live revocation when ungranting, leaving a shared brain, or sharing the
 //! chute.
 
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{ensure, Result};
@@ -13,6 +14,7 @@ use fragment_core::npub;
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
+use super::super::computers::cron_now;
 use super::jobs;
 use crate::api::{url_enc, Api};
 use crate::Suite;
@@ -113,7 +115,7 @@ fn run_via_trigger(s: &Suite, api: &Api, owner: &Keys, chute: &str, id: &str, br
     Ok(jobs::settle(api, owner, chute, found_id.unwrap(), &["succeeded", "held", "blocked"], WAIT))
 }
 
-pub(super) fn run(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
+pub(super) fn run(s: &mut Suite, api: &Api, owner: &Keys, home: &Path) -> Result<()> {
     let teammate = api.person()?;
     let owner_id = api.identity(owner)?;
     let teammate_id = api.identity(&teammate)?;
@@ -399,5 +401,332 @@ pub(super) fn run(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
     );
 
     let _ = npub::display(&owner_id);
+    run_gardening(s, api, owner, home, &teammate, &owner_id)?;
+    Ok(())
+}
+
+fn make_agent_fragment(s: &mut Suite, api: &Api, owner: &Keys, label_prefix: &str) -> Result<String> {
+    let name = s.named(api, owner, label_prefix)?;
+    let r = api.signed(owner, "POST", "/api/fragments", Some(&json!({ "name": name, "template": "agent", "title": label_prefix })))?;
+    ensure!(r.status == 200, "create agent fragment {name}: {r}");
+    Ok(name)
+}
+
+fn make_chat_fragment(s: &mut Suite, api: &Api, owner: &Keys, label_prefix: &str) -> Result<String> {
+    let name = s.named(api, owner, label_prefix)?;
+    let r = api.signed(owner, "POST", "/api/fragments", Some(&json!({ "name": name, "template": "chat", "title": label_prefix })))?;
+    ensure!(r.status == 200, "create chat fragment {name}: {r}");
+    Ok(name)
+}
+
+fn events(api: &Api, keys: &Keys, fragment: &str) -> Vec<Value> {
+    api.signed(keys, "GET", &format!("/api/f/{fragment}/events?tail=50"), None)
+        .ok()
+        .and_then(|r| r.body["events"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// Default Brain Gardening end-to-end tests:
+/// - empty brain starts with Gardener off (no schedule, $0)
+/// - CLI `fragment grant add <chute> <brain> ingest` auto-enables default daily quiet Gardener
+/// - `pending == 0` skips firing cleanly (`schedule.skipped`, 0 agent wakeups)
+/// - ingesting captures causes the next tick to fire and append a quiet routine to the Gardener's `tasks`
+/// - `ack_captures` with `summary` updates `lastGardenedAt` / `lastSummary` and makes the next tick skip again
+/// - changing cadence, setting `digestChat`, reassigning Gardener (old agent's schedule never collides), and `"Garden now"` (`POST .../fire`)
+/// - `FIN-720` live membership safety: demoting or removing the Gardener's owner from a shared brain stops gardening immediately (even on `force: true`)
+fn run_gardening(s: &mut Suite, api: &Api, owner: &Keys, home: &Path, teammate: &Keys, owner_id: &str) -> Result<()> {
+    let brain = make_brain(s, api, owner, "garden-brain", "eng")?;
+    let chute = make_chute(s, api, owner, "garden-chute")?;
+    let agent1 = make_agent_fragment(s, api, owner, "gardener-a")?;
+    let agent2 = make_agent_fragment(s, api, owner, "gardener-b")?;
+    let digest_chat = make_chat_fragment(s, api, owner, "digest-chat")?;
+
+    // 1. Empty brain starts with Gardener off and no active schedule.
+    let initial = api.op(owner, &brain, "gardener_status", "gs-init", json!({ "brain": brain }))?;
+    let initial_check = api.op(owner, &brain, "gardener_check", "gc-init", json!({ "agent": agent1 }))?;
+    s.ok(
+        "empty brain has Gardener off by default with no schedule and due=false",
+        initial.status == 200
+            && initial.body["result"]["cadence"] == "off"
+            && initial.body["result"]["agent"].is_null()
+            && initial.body["result"]["pending"] == 0
+            && initial.body["result"]["schedule"].is_null()
+            && initial_check.body["result"]["due"] == false,
+        json!({ "status": initial.body, "check": initial_check.body }),
+    );
+
+    // 2. Granting the first chute via CLI (`fragment grant add`) auto-enables default daily quiet Gardener!
+    let grant_out = s.cli(api, home, &["grant", "add", &chute, &brain, "ingest"]);
+    let after_grant = api.op(owner, &brain, "gardener_status", "gs-auto", json!({ "brain": brain }))?;
+    let auto_agent = after_grant.body["result"]["agent"].as_str().unwrap_or("").to_string();
+    let auto_sid = after_grant.body["result"]["scheduleId"].as_i64().unwrap_or(0);
+    let auto_scheds = if !auto_agent.is_empty() {
+        api.signed(owner, "GET", &format!("/api/f/{auto_agent}/schedules"), None)?.body["schedules"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let has_when = auto_scheds.iter().any(|sc| {
+        sc["id"] == auto_sid
+            && sc["when"]["fragment"] == brain
+            && sc["when"]["op"] == "gardener_check"
+            && sc["when"]["field"] == "due"
+            && sc["record"]["kind"] == "routine"
+            && sc["record"]["chat"].is_null()
+    });
+    s.ok(
+        "granting a brain's first chute via CLI auto-enables default daily quiet Gardener with a pre-fire guard",
+        grant_out.status.success()
+            && after_grant.body["result"]["cadence"] == "daily"
+            && after_grant.body["result"]["autoEnabled"] == true
+            && after_grant.body["result"]["digestChat"].is_null()
+            && auto_sid > 0
+            && has_when,
+        json!({
+            "stdout": String::from_utf8_lossy(&grant_out.stdout),
+            "stderr": String::from_utf8_lossy(&grant_out.stderr),
+            "status": after_grant.body,
+            "schedules": auto_scheds,
+        }),
+    );
+
+    // Explicitly assign `agent1` as the designated Gardener (quiet, daily) so we control exact agent fragment.
+    let set_a1 = s.cli_json(api, home, &["gardener", "set", &brain, "--cadence", "daily", "--agent", &agent1, "--quiet", "--json"])?;
+    let sid1 = set_a1["scheduleId"].as_i64().unwrap_or(0);
+    ensure!(sid1 > 0, "gardener set agent1 returned scheduleId: {set_a1}");
+
+    // 3. With pending == 0, triggering a tick skips cleanly (ZERO records appended to agent1's tasks!).
+    let tasks1 = || jobs::records(api, owner, &agent1, "tasks");
+    let before_quiet = tasks1().len();
+    let skipped_before = events(api, owner, &agent1).iter().filter(|e| e["kind"] == "schedule.skipped").count();
+    cron_now(api, &agent1)?;
+    let saw_skip = s.eventually(WAIT, || {
+        events(api, owner, &agent1).iter().filter(|e| e["kind"] == "schedule.skipped").count() > skipped_before
+    });
+    s.ok(
+        "Gardener schedule skips firing at $0 (zero agent wakeup) when pending == 0",
+        saw_skip && tasks1().len() == before_quiet,
+        json!({ "tasks_len": tasks1().len(), "before": before_quiet, "saw_skip": saw_skip }),
+    );
+
+    // 4. Ingesting captures causes the next tick to fire and wake the designated Gardener quietly!
+    let ingested = run_push(
+        api,
+        owner,
+        &chute,
+        "garden-cap-1",
+        &brain,
+        json!([{
+            "source": "email",
+            "externalId": "g-1",
+            "wiki": "eng",
+            "title": "Design note",
+            "occurredAt": "2026-12-07T09:00:00Z",
+            "markdown": "# Design note\n\nDefault gardening skips quiet days."
+        }]),
+    )?;
+    ensure!(ingested["status"] == "succeeded" && ingested["output"]["created"] == 1, "ingest capture: {ingested}");
+    cron_now(api, &agent1)?;
+    let woke = s.eventually(WAIT, || tasks1().len() == before_quiet + 1);
+    let routine_rec = tasks1().last().cloned().unwrap_or_default();
+    s.ok(
+        "after ingest adds pending captures, the next tick wakes the designated Gardener with a quiet routine",
+        woke
+            && routine_rec["author"] == "platform"
+            && routine_rec["asker"] == owner_id
+            && routine_rec["body"]["kind"] == "routine"
+            && routine_rec["body"]["chat"].is_null()
+            && routine_rec["body"]["text"].as_str().is_some_and(|t| t.contains("[SILENT]") && t.contains(&brain)),
+        &routine_rec,
+    );
+
+    // 5. ack_captures resets pending to 0, records lastGardenedAt & lastSummary, and makes the next tick skip again!
+    let pend = api.op(owner, &brain, "pending_captures", "g-pend-1", json!({}))?;
+    let cap_id = pend.body["result"]["captures"][0]["id"].as_i64().unwrap_or(0);
+    let acked = api.op(owner, &brain, "ack_captures", "g-ack-1", json!({ "ids": [cap_id], "summary": "Synthesized Design note into eng/wiki" }))?;
+    let st_after_ack = api.op(owner, &brain, "gardener_status", "gs-ack", json!({ "brain": brain }))?;
+    let skipped_before2 = events(api, owner, &agent1).iter().filter(|e| e["kind"] == "schedule.skipped").count();
+    cron_now(api, &agent1)?;
+    let saw_skip2 = s.eventually(WAIT, || {
+        events(api, owner, &agent1).iter().filter(|e| e["kind"] == "schedule.skipped").count() > skipped_before2
+    });
+    s.ok(
+        "ack_captures updates lastGardenedAt/lastSummary and resets pending to 0 so the next tick skips again",
+        acked.body["result"]["remaining"] == 0
+            && st_after_ack.body["result"]["pending"] == 0
+            && st_after_ack.body["result"]["lastGardenedAt"].as_i64().is_some()
+            && st_after_ack.body["result"]["lastSummary"] == "Synthesized Design note into eng/wiki"
+            && saw_skip2
+            && tasks1().len() == before_quiet + 1,
+        json!({ "status": st_after_ack.body, "tasks_len": tasks1().len(), "saw_skip2": saw_skip2 }),
+    );
+
+    // 6. Changing cadence, setting digestChat, reassigning Gardener (old agent never collides), and "Garden now"!
+    // Also verify CLI rejects wrong-kind fragments for --agent and --digest-chat.
+    let bad_agent = s.cli(api, home, &["gardener", "set", &brain, "--agent", &digest_chat]);
+    let bad_chat = s.cli(api, home, &["gardener", "set", &brain, "--digest-chat", &agent1]);
+    s.ok(
+        "CLI gardener set rejects non-agent for --agent and non-chat for --digest-chat",
+        !bad_agent.status.success() && !bad_chat.status.success(),
+        json!({
+            "bad_agent_err": String::from_utf8_lossy(&bad_agent.stderr),
+            "bad_chat_err": String::from_utf8_lossy(&bad_chat.stderr),
+        }),
+    );
+
+    // Keep a stray schedule on agent1 bound to the current revision before reassigning to agent2.
+    let cur_rev = set_a1["revision"].as_u64().unwrap_or(1);
+    let stray = api.signed(
+        owner,
+        "POST",
+        &format!("/api/f/{agent1}/schedules"),
+        Some(&json!({
+            "cron": "0 8 * * *",
+            "channel": "tasks",
+            "record": { "kind": "routine", "text": "Stale agent1 gardener" },
+            "when": { "fragment": brain, "op": "gardener_check", "input": { "agent": agent1, "revision": cur_rev }, "field": "due" }
+        })),
+    )?;
+    ensure!(stray.status == 200, "add stray schedule on agent1: {stray}");
+    let stray_sid = stray.body["schedule"]["id"].as_i64().unwrap_or(0);
+
+    let set_a2 = s.cli_json(
+        api,
+        home,
+        &["gardener", "set", &brain, "--cadence", "hourly", "--agent", &agent2, "--digest-chat", &digest_chat, "--json"],
+    )?;
+    let sid2 = set_a2["scheduleId"].as_i64().unwrap_or(0);
+    ensure!(sid2 > 0, "gardener set agent2 returned scheduleId: {set_a2}");
+
+    // "Garden now" with pending == 0 and force=false skips cleanly; with force=true fires immediately!
+    let tasks2 = || jobs::records(api, owner, &agent2, "tasks");
+    let before_a2 = tasks2().len();
+    let run_skip = s.cli_json(api, home, &["gardener", "run", &brain, "--json"])?;
+    let run_force = s.cli_json(api, home, &["gardener", "run", &brain, "--force", "--json"])?;
+    let forced_rec = tasks2().last().cloned().unwrap_or_default();
+    s.ok(
+        "Garden now skips when pending == 0 (unless --force) and delivers digestChat routine immediately when forced",
+        run_skip["fired"] == false
+            && run_skip["skipped"] == true
+            && run_force["fired"] == true
+            && tasks2().len() == before_a2 + 1
+            && forced_rec["body"]["chat"] == digest_chat
+            && forced_rec["body"]["text"].as_str().is_some_and(|t| t.contains("concise digest")),
+        json!({ "run_skip": run_skip, "run_force": run_force, "record": forced_rec }),
+    );
+
+    // Add a new capture: stray schedule on agent1 must NOT fire (non-designated!), while agent2 fires on Garden now (force=false)!
+    let ingested2 = run_push(
+        api,
+        owner,
+        &chute,
+        "garden-cap-2",
+        &brain,
+        json!([{
+            "source": "linear",
+            "externalId": "FIN-2",
+            "wiki": "eng",
+            "title": "Follow-up",
+            "occurredAt": "2026-12-07T10:00:00Z",
+            "markdown": "# Follow-up\n\nReassignment prevents collisions."
+        }]),
+    )?;
+    ensure!(ingested2["status"] == "succeeded", "ingest cap 2: {ingested2}");
+    let a1_before_stray = tasks1().len();
+    let a1_unfired_before = events(api, owner, &agent1).iter().filter(|e| e["kind"] == "schedule.unfired").count();
+    cron_now(api, &agent1)?;
+    let a1_refused = s.eventually(WAIT, || {
+        events(api, owner, &agent1).iter().filter(|e| e["kind"] == "schedule.unfired").count() > a1_unfired_before
+    });
+    let run_now = s.cli_json(api, home, &["gardener", "run", &brain, "--json"])?;
+    s.ok(
+        "reassigning Gardener stops the old agent from colliding even with pending captures, while the new Gardener runs immediately",
+        a1_refused && tasks1().len() == a1_before_stray && run_now["fired"] == true && tasks2().len() == before_a2 + 2,
+        json!({ "a1_refused": a1_refused, "a1_tasks": tasks1().len(), "run_now": run_now, "a2_tasks": tasks2().len() }),
+    );
+
+    // Even if the brain is later reassigned back to agent1, the old-revision stray schedule NEVER revives (even on force: true)!
+    let back_a1 = s.cli_json(api, home, &["gardener", "set", &brain, "--agent", &agent1, "--quiet", "--json"])?;
+    ensure!(back_a1["scheduleId"].as_i64().is_some(), "reassign back to agent1: {back_a1}");
+    let stale_fire = api.signed(owner, "POST", &format!("/api/f/{agent1}/schedules/{stray_sid}/fire"), Some(&json!({ "force": true })))?;
+    s.ok(
+        "stale schedule bound to an earlier revision is refused even on force: true after reassigning back to the same agent",
+        stale_fire.status == 403,
+        &stale_fire.body,
+    );
+
+    // 7. FIN-720 live membership safety on a shared team brain:
+    // Teammate owns `shared_brain`, adds `owner` as editor, and `owner`'s `agent2` is designated Gardener.
+    let shared_brain = make_brain(s, api, teammate, "garden-shared", "team")?;
+    ensure!(api.share(&shared_brain, owner_id, "editor")?.status == 200, "add owner as editor on shared_brain");
+    let shared_grant = api.signed(owner, "PUT", &format!("/api/f/{chute}/grants"), Some(&json!({ "target": shared_brain, "op": "ingest" })))?;
+    ensure!(shared_grant.status == 200, "grant chute -> shared_brain/ingest: {shared_grant}");
+    let shared_cap = run_push(
+        api,
+        owner,
+        &chute,
+        "shared-garden-1",
+        &shared_brain,
+        json!([{
+            "source": "slack",
+            "externalId": "S1:1",
+            "wiki": "team",
+            "title": "Shared item",
+            "occurredAt": "2026-12-07T11:00:00Z",
+            "markdown": "team capture"
+        }]),
+    )?;
+    ensure!(shared_cap["status"] == "succeeded", "ingest into shared_brain: {shared_cap}");
+
+    let shared_agent = make_agent_fragment(s, api, owner, "gardener-shared")?;
+    let set_shared = s.cli_json(api, home, &["gardener", "set", &shared_brain, "--cadence", "daily", "--agent", &shared_agent, "--quiet", "--json"])?;
+    let shared_sid = set_shared["scheduleId"].as_i64().unwrap_or(0);
+    ensure!(shared_sid > 0, "set shared_brain gardener: {set_shared}");
+
+    // While owner is editor, tick fires cleanly.
+    let shared_tasks = || jobs::records(api, owner, &shared_agent, "tasks");
+    let shared_before = shared_tasks().len();
+    cron_now(api, &shared_agent)?;
+    let shared_fired = s.eventually(WAIT, || shared_tasks().len() == shared_before + 1);
+    ensure!(shared_fired, "shared brain gardener fired while owner was editor");
+
+    // Teammate demotes owner to viewer: gardener_check requires editor, so tick MUST NOT fire, force fire MUST 403, and CLI status flags needsGardener!
+    let demoted = api.signed(teammate, "PUT", &format!("/api/f/{shared_brain}/members/{owner_id}"), Some(&json!({ "role": "viewer" })))?;
+    ensure!(demoted.status == 200, "demote owner to viewer: {demoted}");
+    let unfired_before = events(api, owner, &shared_agent).iter().filter(|e| e["kind"] == "schedule.unfired").count();
+    cron_now(api, &shared_agent)?;
+    let saw_unfired_viewer = s.eventually(WAIT, || {
+        events(api, owner, &shared_agent).iter().filter(|e| e["kind"] == "schedule.unfired").count() > unfired_before
+    });
+    let force_after_demote = api.signed(owner, "POST", &format!("/api/f/{shared_agent}/schedules/{shared_sid}/fire"), Some(&json!({ "force": true })))?;
+    let status_demoted = s.cli_json(api, home, &["gardener", "status", &shared_brain, "--json"])?;
+
+    // Teammate removes owner completely: still never fires (`schedule.unfired`).
+    let removed = api.signed(teammate, "DELETE", &format!("/api/f/{shared_brain}/members/{owner_id}"), None)?;
+    ensure!(removed.status == 200, "remove owner from shared_brain: {removed}");
+    let unfired_before2 = events(api, owner, &shared_agent).iter().filter(|e| e["kind"] == "schedule.unfired").count();
+    cron_now(api, &shared_agent)?;
+    let saw_unfired_removed = s.eventually(WAIT, || {
+        events(api, owner, &shared_agent).iter().filter(|e| e["kind"] == "schedule.unfired").count() > unfired_before2
+    });
+    s.ok(
+        "FIN-720: demoting or removing the Gardener's owner from a shared brain stops gardening immediately (even on force fire) and flags needsGardener",
+        shared_fired
+            && saw_unfired_viewer
+            && force_after_demote.status == 403
+            && status_demoted["needsGardener"] == true
+            && saw_unfired_removed
+            && shared_tasks().len() == shared_before + 1,
+        json!({
+            "shared_fired": shared_fired,
+            "saw_unfired_viewer": saw_unfired_viewer,
+            "force_status": force_after_demote.status,
+            "status_demoted": status_demoted,
+            "saw_unfired_removed": saw_unfired_removed,
+            "tasks_len": shared_tasks().len(),
+        }),
+    );
     Ok(())
 }

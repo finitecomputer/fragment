@@ -144,25 +144,54 @@ impl Base {
     }
 }
 
+/// Why a WebSocket did not open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsError {
+    /// The platform answered the upgrade with this 4xx: it does not serve
+    /// the route (one before it), or not to this caller. Asking again
+    /// changes nothing.
+    Refused { status: u16, why: String },
+    /// Anything else (unreached, a 5xx, no answer in time): asking again
+    /// may pass.
+    Failed(String),
+}
+
+impl std::fmt::Display for WsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WsError::Refused { why, .. } | WsError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Opens a WebSocket client to `base` + `path`, with `headers`.
 pub async fn connect_ws(base: &Base, path: &str, headers: &[(&str, String)]) -> Result<ClientWs, String> {
+    open_ws(base, path, headers).await.map_err(|e| e.to_string())
+}
+
+/// `connect_ws`, saying why it did not open.
+pub async fn open_ws(base: &Base, path: &str, headers: &[(&str, String)]) -> Result<ClientWs, WsError> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Error;
     let url = base.url(path).replacen("http://", "ws://", 1);
-    let mut req = url.as_str().into_client_request().map_err(|e| format!("{url}: {e}"))?;
+    let mut req = url.as_str().into_client_request().map_err(|e| WsError::Failed(format!("{url}: {e}")))?;
     for (name, value) in headers {
-        let name = hyper::header::HeaderName::from_bytes(name.as_bytes()).map_err(|e| e.to_string())?;
-        req.headers_mut().insert(name, value.parse().map_err(|_| "a header value that is not text".to_string())?);
+        let name = hyper::header::HeaderName::from_bytes(name.as_bytes()).map_err(|e| WsError::Failed(e.to_string()))?;
+        req.headers_mut().insert(name, value.parse().map_err(|_| WsError::Failed("a header value that is not text".into()))?);
     }
     let open = async {
         let tcp = TcpStream::connect((base.host.as_str(), base.port)).await.map_err(|e| {
             // the platform unreached: counted for its next read of the view
             let why = format!("{url}: {e}");
             crate::reach::failed(&why);
-            why
+            WsError::Failed(why)
         })?;
         let _ = tcp.set_nodelay(true);
-        let (ws, _) = tokio_tungstenite::client_async_with_config(req, tcp, Some(ws_config())).await.map_err(|e| format!("{url}: {e}"))?;
-        Ok::<_, String>(ws)
+        let (ws, _) = tokio_tungstenite::client_async_with_config(req, tcp, Some(ws_config())).await.map_err(|e| match e {
+            Error::Http(r) if r.status().is_client_error() => WsError::Refused { status: r.status().as_u16(), why: format!("{url}: {}", Error::Http(r)) },
+            e => WsError::Failed(format!("{url}: {e}")),
+        })?;
+        Ok::<_, WsError>(ws)
     };
     match tokio::time::timeout(Duration::from_millis(limits::WS_OPEN_TIMEOUT_MS), open).await {
         Ok(r) => r,
@@ -170,7 +199,7 @@ pub async fn connect_ws(base: &Base, path: &str, headers: &[(&str, String)]) -> 
             // the platform unreached: counted for its next read of the view
             let why = format!("{url}: no answer in {} ms", limits::WS_OPEN_TIMEOUT_MS);
             crate::reach::failed(&why);
-            Err(why)
+            Err(WsError::Failed(why))
         }
     }
 }

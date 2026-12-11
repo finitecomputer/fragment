@@ -235,7 +235,10 @@ no secrets, and `fragment-box check` reads it as `fragment`.
 - `client_uid` and `client_gid`: the `fragment` user's ids in the box
   (`id -u`, `id -g`; Lima gives it the Mac user's, such as 501).
 - `memory_mib_max`: the computers' budget, the box's memory less 8 GB, in
-  MiB ([prepare.md](prepare.md#hardware)).
+  MiB ([prepare.md](prepare.md#hardware)). The rest is for chats, pages
+  and apps, and 2 GiB of it for the system. `fragment-box check` shows
+  this split, and refuses a budget that leaves chats and pages less than
+  2 GiB.
 - `front_door`: sends the box's own names on port 443 to nginx in the
   box, on a port nginx keeps for agents' computers (8443, Step 8), so
   agents can open your platform and apps:
@@ -958,16 +961,12 @@ Wants=network-online.target sandcastle-engine.service macrofiche.service
 User=fragment
 Group=fragment
 ExecStart=/opt/fragment-box/current/bin/fragment-box run --config /etc/fragment-box/box.jsonc
-# A stop first saves every running agent's computer and puts it to sleep
-# (the next start wakes it again), by the release that is running, which
-# after an upgrade or a rollback isn't the current one yet. Then it sends
-# Ctrl-C (SIGINT) to all of Fragment's processes: it stops celld, then
-# exits cleanly
-ExecStop=/bin/sh -c 'exec /proc/$$MAINPID/exe stop --config /etc/fragment-box/box.jsonc'
+# A stop sends Ctrl-C (SIGINT) to all of Fragment's processes: it stops
+# celld, then exits cleanly. The agents' computers keep running, and each
+# agent takes its own back when Fragment starts again
 KillMode=control-group
 KillSignal=SIGINT
-# A save takes seconds; the stop waits 14 minutes at most for them
-TimeoutStopSec=900
+TimeoutStopSec=90
 # Fragment exits with an error when celld or OpenBao ends without a stop,
 # and systemd starts it again 10 seconds later
 Restart=on-failure
@@ -1179,10 +1178,8 @@ watching:
 2. Make an agent. It answers, on your model.
 3. Ask it to run `uname -m` on its computer. It says `aarch64`.
 4. Ask it to write a file. Then, in the box, restart Fragment (`sudo
-   systemctl restart fragment-box`). Its log says the agent's computer
-   was saved (`saved (save N)`) before it stopped, and, once Fragment is
-   back, that it woke (`woke … awake`). Ask the agent again: the file is
-   still there.
+   systemctl restart fragment-box`). Its computer keeps running through
+   the restart. Ask the agent again: the file is still there.
 5. Ask it to publish an app. The app opens at
    `https://<name>.apps.example.net`. Then ask the agent to open
    `https://chat.example.net` and the app's share link in its own

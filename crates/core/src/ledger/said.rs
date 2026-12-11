@@ -256,7 +256,7 @@ mod tests {
         let over = standing(Standing::ReadOnly { why: Why::Overdrawn }, false).expect("past the overdraft is told");
         assert_eq!(over.title, "Your fragments are read-only, and your agents are stopped");
         assert!(over.actions.is_empty(), "no pack where they may not buy one");
-        let list_json = |notices: Vec<Notice>| serde_json::to_string(&NoticeList { notices }).unwrap();
+        let list_json = |notices: Vec<Notice>| serde_json::to_string(&NoticeList { notices, changelog: None }).unwrap();
         let stopped_json = list_json(vec![out]);
         let over_json = list_json(vec![over]);
         let empty_json = list_json(vec![]);
@@ -306,7 +306,7 @@ mod tests {
             let (_, fresh) = ledger_fresh_notices(Some(&told(kept)), &told(now), now_ms);
             let watermark = FreshSince { credit_at: None, spending_at: fresh.then_some(now_ms) };
             let ack = NoticeAck { id: read.id.clone(), read_at: Some(read_at), dismissed_at: None };
-            let list = finalize(&[told(now).as_bytes()], &[ack], true, "https://finite.chat", watermark).expect("the told list reads");
+            let list = finalize(&[told(now).as_bytes()], &[ack], "https://finite.chat", None, watermark).expect("the told list reads");
             list.list.notices.iter().find(|n| n.kind == "spending").expect("the warning is shown").read
         };
         let five = spending(5_100_000, Some(4_000)).expect("past $5");

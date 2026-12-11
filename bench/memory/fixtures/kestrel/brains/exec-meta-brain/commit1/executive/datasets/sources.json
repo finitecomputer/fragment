@@ -1,0 +1,39 @@
+[
+  {
+    "logical": "eng-brain",
+    "paths": [
+      "engineering/wiki/deploys.md",
+      "engineering/wiki/beacon-firmware.md",
+      "engineering/wiki/relay-gateway.md",
+      "engineering/wiki/projects-helios-hyperion.md"
+    ],
+    "outputs": [
+      "executive/wiki/q4-company-overview.md",
+      "executive/wiki/engineering-summary.md"
+    ]
+  },
+  {
+    "logical": "sales-brain",
+    "paths": [
+      "sales/wiki/pricing.md",
+      "sales/wiki/sla-tiers.md",
+      "sales/wiki/accounts/northwind-grid.md"
+    ],
+    "outputs": [
+      "executive/wiki/q4-company-overview.md",
+      "executive/wiki/commercial-summary.md"
+    ]
+  },
+  {
+    "logical": "ops-brain",
+    "paths": [
+      "ops/wiki/vendor-policy.md",
+      "ops/wiki/inventory-thresholds.md",
+      "ops/wiki/boise-warehouse.md"
+    ],
+    "outputs": [
+      "executive/wiki/q4-company-overview.md",
+      "executive/wiki/operations-summary.md"
+    ]
+  }
+]
