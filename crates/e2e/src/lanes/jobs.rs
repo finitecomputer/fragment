@@ -567,6 +567,7 @@ fn ephemeral_job_outputs(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
     let (viewer, viewer_id) = api.own_agent(owner)?;
     let (name, created) = jobs_fragment(s, api, owner, "jobephem", |m| {
         m["operations"]["nap"]["ephemeral"] = json!(true);
+        m["operations"]["fragile"]["ephemeral"] = json!(true);
     })?;
     let r = api.signed(owner, "PUT", &format!("/api/f/{name}/members/{viewer_id}"), Some(&json!({ "role": "viewer" })))?;
     s.ok("(viewer added to ephemeral-job fragment)", r.status == 200, &r);
@@ -575,6 +576,32 @@ fn ephemeral_job_outputs(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
     let id = started(&r);
     let done = settle(api, owner, &name, id, &["succeeded", "held"], long);
     s.ok("an ephemeral job's initiator reads its output within the delivery window", done["status"] == "succeeded" && done["output"]["slept"] == 50, &done);
+
+    s.ok("successful ephemeral runs shed input immediately", done["input"].is_null(), &done);
+    let same = api.op(owner, &name, "nap", "ephem1", json!({ "ms": 50 }))?;
+    let conflict = api.op(owner, &name, "nap", "ephem1", json!({ "ms": 51 }))?;
+    s.ok("shedding input preserves duplicate protection", started(&same) == id && conflict.status == 409, &conflict);
+    let r = api.op(owner, &name, "fragile", "private", json!({}))?;
+    let failed = started(&r);
+    let held = settle(api, owner, &name, failed, &["held", "succeeded"], long);
+    let other = run(api, &viewer, &name, failed)?;
+    let list = api.signed(&viewer, "GET", &format!("/api/f/{name}/runs?status=held"), None)?;
+    s.ok(
+        "only the initiator sees ephemeral failure details, including in history",
+        held["status"] == "held" && held["input"] == json!({}) && held["error"].is_string()
+            && other.body["withheld"] == true && other.body["input"].is_null() && other.body["error"].is_null()
+            && list.body["runs"][0]["id"] == failed && list.body["runs"][0]["error"].is_null(),
+        &other,
+    );
+    let edit = api.signed(owner, "PUT", &format!("/api/f/{name}/members/{viewer_id}"), Some(&json!({ "role": "editor" })))?;
+    let replay = format!("/api/f/{name}/replay");
+    let body = json!({ "run": failed });
+    let denied = api.signed(&viewer, "POST", &replay, Some(&body))?;
+    s.ok("another editor cannot replay a private failure", edit.status == 200 && denied.status == 403, &denied);
+    api.op(owner, &name, "set_flag", "open", json!({ "on": true }))?;
+    let retry = api.signed(owner, "POST", &replay, Some(&body))?;
+    let retried = settle(api, owner, &name, failed, &["succeeded", "held"], long);
+    s.ok("initiator can retry and success sheds the retained input", retry.status == 200 && retried["status"] == "succeeded" && retried["input"].is_null(), &retried);
 
     let as_viewer = run(api, &viewer, &name, id)?;
     s.ok(

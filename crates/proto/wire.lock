@@ -48,6 +48,7 @@ bound FragmentStatus.reach default false
 bound FragmentStatus.title default null
 bound LeftBehind.bytes range u64
 bound LendConnection.account default null
+bound LendConnection.life default null
 bound ListedFragment.agentRole default null
 bound ListedFragment.agents default []
 bound ListedFragment.archived default false
@@ -331,6 +332,7 @@ field Lend.accounts required boolean
 field Lend.spend required boolean
 field LendConnection.account optional string|null
 field LendConnection.key required string
+field LendConnection.life optional string|null
 field LendSecret.key required string
 field ListWatchFrame.changed.type required "changed"
 field ListWatchFrame.hello.type required "hello"

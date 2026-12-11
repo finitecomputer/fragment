@@ -91,16 +91,15 @@ pub fn check_app_target(kind: FragmentKind, only_you: bool, others_wrote: bool, 
     if !matches!(kind, FragmentKind::App | FragmentKind::Brain) {
         return Err(AppTargetError::NotApp);
     }
-    if unmade {
-        return Err(AppTargetError::Unmade);
-    }
-    if others_wrote {
-        return Err(AppTargetError::OthersWrote);
-    }
-    if !only_you {
-        return Err(AppTargetError::Shared);
-    }
-    Ok(())
+    // Ownership was checked by the caller. The private-app policy is
+    // shared with grants to invoke another fragment.
+    use crate::call_grants::{check_source, SourcePolicyError};
+    check_source(true, only_you, others_wrote, unmade).map_err(|why| match why {
+        SourcePolicyError::Shared => AppTargetError::Shared,
+        SourcePolicyError::OthersWrote => AppTargetError::OthersWrote,
+        SourcePolicyError::Unmade => AppTargetError::Unmade,
+        SourcePolicyError::NoOwner => AppTargetError::NotApp,
+    })
 }
 
 /// Validates grant parameters before touching storage.

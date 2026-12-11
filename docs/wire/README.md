@@ -896,6 +896,7 @@ in, closed. `PUT /api/connections/{provider}/apps/{app}` (FIN-1101): lends one o
 | --- | --- | --- | --- |
 | `account` | `string` or `null` | optional | The connected account id (`GET /api/connections`'s `accounts[].id`); required when the provider supports multiple accounts, omitted for single-account providers. |
 | `key` | `string` | required | The placeholder name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`). |
+| `life` | `string` or `null` | optional | If supplied, the app must still be the one the person chose (its npub). |
 
 ### `LendSecret`
 
