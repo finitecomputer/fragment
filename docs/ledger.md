@@ -236,9 +236,11 @@ platform. Unset, a deployment charges the defaults' fee and margin, and
 its book is the one it was, byte for byte. A box that takes the setting
 in a new release keeps its rows as they were charged; each batch after
 it, one queued before it included, is priced with the new book, kept
-under its own `book:<digest>`. An OpenRouter slot's cost on a box stays
-grossed up by OpenRouter's own fee on its credits, which the client
-pays.
+under its own `book:<digest>`. OpenRouter's own fee on its credits is
+the client's cost too, so a box charges it whole: a call's reported cost
+at $1.055 a dollar, and a slot's ceiling (a quote's, and a call's whose
+answer names no cost) grossed up against the book's own credits fee
+(`price::openrouter`), none on a box.
 
 - **A video's seconds** (crate::media's video model, a third party's in
   Cloudflare's catalog, paid by Unified Billing): `tokens` of a row per
