@@ -122,6 +122,9 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         &before,
     );
 
+    let stale = api.signed(&ada, "PUT", &format!("/api/connections/{PROVIDER}/apps/{cal}"), Some(&json!({ "key": "API_KEY", "life": ada_id })))?;
+    s.ok("an approval for a different app life is refused", stale.status == 409, &stale);
+
     // Valid grant: single-account provider -> owned private app.
     let grant = api.signed(&ada, "PUT", &format!("/api/connections/{PROVIDER}/apps/{cal}"), Some(&json!({ "key": "API_KEY" })))?;
     let listed = api.signed(&ada, "GET", &format!("/api/connections/lends?app={cal}&provider={PROVIDER}"), None)?;
@@ -474,7 +477,7 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         let several_open = b.until(&page, &format!("document.querySelector('{several_card} dialog.provider-sheet')?.open && !!document.querySelector('{several_card} .provider-lend-form')"), wait);
         let shots = s.dir("conn-lends");
         let extra = std::env::var("FRAGMENT_FIN1101_SHOTS").ok().map(std::path::PathBuf::from);
-        let picker_js = format!("(() => {{ const f = document.querySelector('{several_card} .provider-lend-form'); if (!f) return null; f.scrollIntoView({{ block: 'center' }}); const picks = [...f.querySelectorAll('.provider-lend-pick')]; const acc = picks.find((p) => p.getAttribute('aria-label') === 'Connected account'); const k = f.querySelector('.provider-lend-key'); return {{ app: picks[0]?.value, accounts: acc ? [...acc.options].map((o) => o.textContent) : [], keyWhole: k.scrollWidth <= k.clientWidth, formFits: f.scrollWidth <= f.clientWidth && f.getBoundingClientRect().right <= innerWidth }}; }})()");
+        let picker_js = format!("(() => {{ const f = document.querySelector('{several_card} .provider-lend-form'); if (!f) return null; f.scrollIntoView({{ block: 'center' }}); const picks = [...f.querySelectorAll('.provider-lend-pick')]; const acc = picks.find((p) => p.getAttribute('aria-label') === 'Connected account'); const k = f.querySelector('.provider-lend-key'); return {{ app: picks[0]?.value, selected: acc?.value, accounts: acc ? [...acc.options].map((o) => o.textContent) : [], keyWhole: k.scrollWidth <= k.clientWidth, formFits: f.scrollWidth <= f.clientWidth && f.getBoundingClientRect().right <= innerWidth }}; }})()");
         let mut picker = json!(null);
         for (name, w, h, mobile, scheme) in [
             ("settings-lends-several-1280-light.png", 1280, 900, false, "light"),
@@ -500,6 +503,7 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
             several_ready
                 && several_open
                 && picker["app"] == ""
+                && picker["selected"] == ""
                 && accounts.iter().any(|a| a == "work-cal@oauth.test")
                 && accounts.iter().any(|a| a == "home-cal@oauth.test")
                 && picker["keyWhole"] == true

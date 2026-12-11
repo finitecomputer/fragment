@@ -1176,6 +1176,14 @@
           "key": {
             "description": "The placeholder name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`).",
             "type": "string"
+          },
+          "life": {
+            "default": null,
+            "description": "If supplied, the app must still be the one the person chose (its npub).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

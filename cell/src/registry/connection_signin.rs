@@ -304,9 +304,12 @@ impl RegistryCell {
         // of several, the account it takes, whatever stays fenced: asked
         // again once Pipes deleted it, it is the person's own; clear its
         // nickname and default preference too
+        // An empty ID denotes the provider's single slot. Real account IDs
+        // are nonempty. Its disconnect must outlive a successful reconnect.
+        let slot = b.account.as_deref().unwrap_or_default();
+        self.exec(connection_signin::DISCONNECTING, [row(), vec![slot.into(), SqlStorageValue::Integer(js::now_ms())]].concat())?;
+        self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
         if let Some(id) = &b.account {
-            self.exec(connection_signin::DISCONNECTING, [row(), vec![id.as_str().into(), SqlStorageValue::Integer(js::now_ms())]].concat())?;
-            self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
             self.exec(connection_signin::DELETE_ACCOUNT_NICKNAME, [row(), vec![id.as_str().into()]].concat())?;
             self.exec(connection_signin::DELETE_ACCOUNT_DEFAULT, [row(), vec![id.as_str().into()]].concat())?;
         } else if matches!(b.lasting, Lasting::Provider) {

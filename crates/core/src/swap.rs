@@ -411,7 +411,7 @@ const METHOD_OVERRIDES: [&str; 3] = ["x-http-method-override", "x-http-method", 
 /// another path: a segment holding a `/` or `\` (encoded), a `;`, a `%`
 /// left after decoding, a space or a control byte, or a `.` or `..`
 /// segment.
-pub(crate) fn plain_segments(path: &str) -> Option<Vec<Vec<u8>>> {
+fn plain_segments(path: &str) -> Option<Vec<Vec<u8>>> {
     let mut out = vec![];
     for raw in path.split('/') {
         let s = crate::site::percent_decoded(raw.as_bytes());
