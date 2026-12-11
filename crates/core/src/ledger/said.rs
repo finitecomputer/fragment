@@ -114,7 +114,9 @@ pub fn spending(micros: i64, until_ms: Option<i64>) -> Option<Notice> {
         agent: None,
         quiet: false,
         read: false,
-        dismissible: false,
+        // only news, so its person may put it away until it is news again
+        // (FIN-1245; `notice::finalize` with `spending_at`)
+        dismissible: true,
         at: None,
     })
 }
@@ -324,5 +326,34 @@ mod tests {
         // pruned its ack), and $5 is passed again: unread
         let again = spending(5_200_000, Some(9_000)).expect("past $5");
         assert!(!inbox(&five, &again, 5_000, &five, 1_010), "a recurrence after it lapsed is unread");
+    }
+
+    /// Goal: a person may dismiss the hour's spending warning (FIN-1245),
+    /// and it stays gone through the same step and a step down, but shows
+    /// again when it passes its next step or comes back after it lapsed:
+    /// a dismissal gives way to the ledger's freshness as a read does.
+    #[test]
+    fn a_dismissed_spending_warning_stays_gone_until_it_is_news_again() {
+        use crate::notice::{finalize, FreshSince, NoticeAck};
+        let told = |n: &Notice| json!({ "notices": [n] }).to_string();
+        // the ledger's tell, then the inbox: whether the warning is shown
+        // after a dismissal taken at `dismissed_at`
+        let shown = |kept: &Notice, now: &Notice, now_ms: i64, dismissed_at: i64| -> bool {
+            let (_, fresh) = ledger_fresh_notices(Some(&told(kept)), &told(now), now_ms);
+            let watermark = FreshSince { credit_at: None, spending_at: fresh.then_some(now_ms) };
+            let ack = NoticeAck { id: SPENDING_ID.into(), read_at: Some(dismissed_at), dismissed_at: Some(dismissed_at) };
+            let list = finalize(&[told(now).as_bytes()], &[ack], "https://finite.chat", None, watermark).expect("the told list reads");
+            list.list.notices.iter().any(|n| n.kind == "spending")
+        };
+        let five = spending(5_100_000, Some(4_000)).expect("past $5");
+        assert!(five.dismissible, "the warning may be dismissed");
+        let still = spending(5_400_000, Some(4_000)).expect("past $5");
+        assert!(!shown(&five, &still, 2_000, 1_010), "dismissed, an unchanged step stays gone");
+        let ten = spending(10_200_000, Some(4_000)).expect("past $10");
+        assert!(shown(&five, &ten, 2_500, 1_010), "a doubling shows again");
+        let six = spending(6_000_000, Some(4_000)).expect("past $5");
+        assert!(!shown(&ten, &six, 3_000, 2_600), "dismissed at $10, a step down stays gone");
+        let again = spending(5_200_000, Some(9_000)).expect("past $5");
+        assert!(shown(&five, &again, 5_000, 1_010), "a recurrence after it lapsed shows again");
     }
 }

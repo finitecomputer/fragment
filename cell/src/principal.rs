@@ -550,12 +550,15 @@ impl PrincipalCell {
             return Err(CellError::invalid(format!("invalid notice id {:?}", call.id)));
         }
         let now = crate::js::now_ms();
+        // a dismissal moves on: one notice back as news under its old id
+        // (the hour's spending, FIN-1245) is put away by the newer, which a
+        // first one's time would not (`notice::finalize`, `FreshSince`)
         let rows = self.rows(
             "INSERT INTO notice_acks (id, read_at, dismissed_at) VALUES (?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET
-               read_at = COALESCE(notice_acks.read_at, excluded.read_at),
-               dismissed_at = COALESCE(notice_acks.dismissed_at, excluded.dismissed_at)
-             WHERE notice_acks.dismissed_at IS NULL RETURNING id",
+               read_at = MAX(COALESCE(notice_acks.read_at, excluded.read_at), excluded.read_at),
+               dismissed_at = excluded.dismissed_at
+             WHERE notice_acks.dismissed_at IS NULL OR notice_acks.dismissed_at < excluded.dismissed_at RETURNING id",
             vec![call.id.as_str().into(), SqlStorageValue::Integer(now), SqlStorageValue::Integer(now)],
         )?;
         if !rows.is_empty() {

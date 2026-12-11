@@ -76,7 +76,7 @@ pub(super) const SWAP_CHECKS: &[&str] = &[
     "browser-use: a session's start and a task's are each charged five minutes, and a call around them (a status read) nothing",
     "x: a search is charged the posts its answer counts (meta.result_count), and a lookup whose answer counts none nothing",
     "past $5 of its agents' calls on shared keys in an hour, its owner is told so (a spending notice, the same until the next step, counting down to an end ahead on the real clock), and nothing pauses: the key's next call goes through and is charged",
-    "its owner sees it over the agent's chat, in the server's words, with no button",
+    "its owner sees it over the agent's chat, in the server's words, with Dismiss alone; dismissed, it leaves the page and their notices",
     "a connection whose accounts live at hosts of their own (Salesforce's orgs): a call to its account's own host, as Pipes' metadata names it, is swapped the account's credential, and one to its named host Pipes' token",
     "a call to another account's host under its suffix (another org's) is refused, naming its own account's host, and reaches no one",
     "an account whose Pipes metadata names no host under the suffix, or another host, has its calls there refused, reaching no one",
@@ -88,6 +88,7 @@ pub(super) const SWAP_CHECKS: &[&str] = &[
     "over plain http a provider's host is not caught (HTTPS alone is): the call goes out as it came, with its placeholder, and no key is put on it",
     "an un-narrowed agent receives distinct account-bound placeholders for all connected accounts (env on default only) and can use both accounts in the same session",
     "per-agent account narrowing (accountSets) allows only the chosen subset and refuses narrowed-away account placeholders with 403",
+    "the spending notice dismissed comes back, unread, once the hour's spend passes its next step, and a second dismissal puts it away again",
 ];
 
 /// What one call of a charge's unit is charged (`<vendor>:<unit>`).
@@ -647,6 +648,8 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     }
     let notices = || api.signed(w.owner, "GET", "/api/notices", None).map(|r| r.body["notices"].clone()).unwrap_or(Value::Null);
     let spending = || notices().as_array().and_then(|l| l.iter().find(|n| n["kind"] == "spending").cloned());
+    // gone from a list that was read: a failed read is not its absence
+    let unlisted = || notices().as_array().is_some_and(|l| !l.iter().any(|n| n["kind"] == "spending"));
     let told = s.eventually(Duration::from_secs(20), || spending().is_some());
     let seen_before = s.upstream.seen().len();
     let after = say(s, 157, &speak(SPOKEN))?;
@@ -668,10 +671,28 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
         json!({ "spent": spent, "calls": calls, "notice": notice, "after": after }),
     );
     let in_chat = spend_notice_in_chat(s, api, w.owner)?;
+    let listed = s.eventually(Duration::from_secs(20), &unlisted);
     s.ok(
         SWAP_CHECKS[40],
-        in_chat.as_ref().is_some_and(|shown| *shown == json!({ "said": "Your agents spent over $5 on tools in the last hour", "buttons": [] })),
-        json!({ "inChat": in_chat }),
+        in_chat.as_ref().is_some_and(|c| c["shown"] == json!({ "said": "Your agents spent over $5 on tools in the last hour", "buttons": ["Dismiss"] }) && c["gone"] == true) && listed,
+        json!({ "inChat": in_chat, "goneFromNotices": listed }),
+    );
+    // dismissed, it is back past its next step, and goes again when
+    // dismissed again (FIN-1245): a dismissal holds until it is news
+    let spent_now: i64 = held().iter().filter_map(charged).sum();
+    let more = (2 * step - spent_now + each - 1) / each;
+    anyhow::ensure!((1..=6).contains(&more), "a few long calls pass the next step: {more}");
+    for n in 0..more as u32 {
+        say(s, 158 + n, &speak(&long))?;
+    }
+    let at_ten = |n: &Value| n["title"] == "Your agents spent over $10 on tools in the last hour" && n["read"] != true;
+    let back = s.eventually(Duration::from_secs(20), || spending().is_some_and(|n| at_ten(&n)));
+    let redismissed = api.signed(w.owner, "POST", "/api/notices/dismiss", Some(&json!({ "id": fragment_core::ledger::said::SPENDING_ID })))?;
+    let gone_again = s.eventually(Duration::from_secs(20), &unlisted);
+    s.ok(
+        SWAP_CHECKS[52],
+        back && redismissed.status == 200 && gone_again,
+        json!({ "spentBefore": spent_now, "calls": more, "back": back, "dismissed": redismissed.status, "goneAgain": gone_again }),
     );
     Ok(turns)
 }
@@ -680,9 +701,13 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
 /// it: its words and its buttons; null while it is not shown.
 const SPEND_NOTICE: &str = "(() => { const box = document.getElementById('computer-notices'); const r = box?.querySelector('.computer-notice[data-kind=\"spending\"]'); if (!r || box.hidden) return null; return { said: r.querySelector('strong')?.textContent ?? null, buttons: [...r.querySelectorAll('button')].map((x) => x.textContent) }; })()";
 
+/// Dismisses the hour's spending notice as its person does, by its button.
+const SPEND_DISMISS: &str = "(() => { const d = document.querySelector('#computer-notices .computer-notice[data-kind=\"spending\"] button[data-answer=\"dismiss\"]'); d?.click(); return !!d; })()";
+
 /// The person's chat page in Chrome (the shell, signed in as `owner`): the
-/// spending notice as it shows, shot at 1280 and 390 wide, light, in the
-/// run's `spend-notice/`. None without Chrome.
+/// spending notice as it shows (`shown`), shot at 1280 and 390 wide, light,
+/// in the run's `spend-notice/`, then whether its Dismiss takes it off the
+/// page (`gone`). None without Chrome.
 fn spend_notice_in_chat(s: &mut Suite, api: &Api, owner: &crate::Keys) -> Result<Option<Value>> {
     let Some(mut b) = s.browser()? else { return Ok(None) };
     let shots = s.dir("spend-notice");
@@ -696,8 +721,10 @@ fn spend_notice_in_chat(s: &mut Suite, api: &Api, owner: &crate::Keys) -> Result
         !shown.is_null()
     });
     super::telegram_settings::shoot(&mut b, &page, &shots, "s1-spending", Some("#computer-notices"))?;
+    let pressed = b.eval(&page, SPEND_DISMISS).unwrap_or(Value::Null) == true;
+    let gone = pressed && s.eventually(Duration::from_secs(20), || b.eval(&page, SPEND_NOTICE).is_ok_and(|v| v.is_null()));
     b.close(page)?;
-    Ok(Some(shown))
+    Ok(Some(json!({ "shown": shown, "gone": gone })))
 }
 
 /// The checks `model_checks` makes, as a run without the stub or the fakes

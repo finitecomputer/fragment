@@ -264,8 +264,9 @@ pub struct FinalizedNotices {
 /// Durable freshness watermarks for recurring notices whose wire `id` can stay
 /// stable across escalations or recurrences (`"credit"`, and the hour's
 /// `"spending"`: `crate::ledger::said::SPENDING_ID`).
-/// A read acknowledgement older than its watermark (`read_at < since`) does not
-/// mark the newer occurrence as read.
+/// A read or dismissal older than its watermark (`read_at < since`,
+/// `dismissed_at < since`) does not mark the newer occurrence as read, nor
+/// hide it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FreshSince {
     pub credit_at: Option<i64>,
@@ -316,13 +317,13 @@ pub fn finalize(
         })
         .collect();
     let map: HashMap<&str, &NoticeAck> = acks.iter().map(|a| (a.id.as_str(), a)).collect();
-    notices.retain(|n| !(n.dismissible && map.get(n.id.as_str()).is_some_and(|a| a.dismissed_at.is_some())));
+    // a dismissal, as a read, holds only until its notice is news again
+    let current = |n: &Notice, at: i64| fresh.for_notice(&n.id).is_none_or(|since| at >= since);
+    notices.retain(|n| !(n.dismissible && map.get(n.id.as_str()).and_then(|a| a.dismissed_at).is_some_and(|at| current(n, at))));
     let base = platform_origin.trim_end_matches('/');
     for n in &mut notices {
-        if let Some(read_at) = map.get(n.id.as_str()).and_then(|a| a.read_at) {
-            if fresh.for_notice(&n.id).is_none_or(|since| read_at >= since) {
-                n.read = true;
-            }
+        if map.get(n.id.as_str()).and_then(|a| a.read_at).is_some_and(|at| current(n, at)) {
+            n.read = true;
         }
         for a in &mut n.actions {
             if let Some(open) = a.open.as_mut() {
