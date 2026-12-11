@@ -32,7 +32,7 @@ use fragment_fakes::http::{Response, Server};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
-use super::passkeys::{ask, door_on, ready, said, shown_words, sign_in, type_back, WAIT};
+use super::passkeys::{ask, door_on, ready, said, shown_words, shows, sign_in, type_back, WAIT};
 use crate::api::{url_enc, Api, Call};
 use crate::browser::{Lease, Page, Watched};
 use crate::{Need, Suite, DOOR_CLIENT};
@@ -205,9 +205,9 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     // the backup words first, typed back, then the passkey
     let words = shown_words(&mut b, &page);
     type_back(&mut b, &page, &words)?;
-    b.until(&page, "!document.getElementById('enroll').hidden", WAIT);
+    b.until(&page, &shows("enroll"), WAIT);
     b.eval(&page, "document.querySelector('#enroll button').click()")?;
-    let made = b.until(&page, "!document.getElementById('made').hidden", WAIT) && b.passkeys_on(&page, &phone)? == 1;
+    let made = b.until(&page, &shows("made"), WAIT) && b.passkeys_on(&page, &phone)? == 1;
     anyhow::ensure!(made, "the invite made the person's passkey: {:?}", said(&mut b, &page));
 
     // the embedder's page: the home's shell in its frame, signed out
