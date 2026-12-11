@@ -48,6 +48,7 @@ Use the lightest reliable source for the question:
 | Exchange-specific crypto OHLCV or orderbook | `ccxt` |
 | Macro series: rates, CPI, GDP, unemployment, yield curve | FRED's public CSV download (no key) |
 | Event probabilities / market sentiment / valuation odds | `polymarket-finite` |
+| Official Tiingo / Marketstack / CFTC / SEC 13F / Treasury records | Load `official-records-finite` (uses pre-wired `FIRECRAWL_API_KEY`; no separate Tiingo/Marketstack key needed) |
 | Private company valuation or latest funding rounds | Hermes native web research |
 
 Notes:

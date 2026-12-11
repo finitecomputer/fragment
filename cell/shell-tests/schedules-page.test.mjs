@@ -227,6 +227,67 @@ test("a week's heading names its days in one range: one month, two months, two y
   assert.equal(await heading(2026, 11, 30), "Dec 28, 2026 – Jan 3, 2027");
 });
 
+test("List keeps Calendar's frame: its header, Sources and composer stay; each row in the calendar's words, time and colour; Sources' choices hold", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const store = new Map([["finite.schedules.tab.v1", "list"]]);
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) } });
+  try {
+    const colours = { ada: "#111111", feeds: "#222222" };
+    const t = richPage([{ name: "ada", kind: "agent", role: "owner" }, { name: "feeds", kind: "app", role: "owner" }], fixedNow, { colorOf: (n) => colours[n] });
+    t.p.open();
+    t.settlePending((c) => c.path === "/api/f/ada/schedules", {
+      schedules: [routine(1, "Morning brief", fixedNow + 3600_000, { cron: "30 14 * * *", said: "every day at 14:30 UTC" }), routine(2, "Archive", undefined, { paused: true })],
+    });
+    t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+    t.settlePending((c) => c.path === "/api/f/feeds/schedules", { schedules: [] });
+    t.settlePending((c) => c.path === "/api/f/feeds/triggers", { triggers: [{ cron: "*/5 * * * *", run: "ping", said: "every 5 minutes", paused: false, nextAt: fixedNow + 300_000 }] });
+    await settle();
+    const all = () => walk(t.root);
+    const find = (cls) => all().find((n) => n.className === cls);
+    const layout = find("schedules-layout is-list");
+    assert.ok(layout, "List is drawn in the page's one frame, marked as List");
+    // the same header, Sources and composer as the calendar; only its own controls set aside
+    const pane = find("schedules-cal-pane");
+    assert.ok(walk(pane).includes(find("schedules-list-pane")), "List sits where the calendar does");
+    assert.equal(find("schedules-rail").hidden, false, "Sources stays open beside List");
+    assert.ok(find("schedules-ask-input"), "the composer stays");
+    assert.equal(find("schedules-cal-main").hidden, true);
+    assert.equal(find("schedules-list-sum").textContent, "3 schedules · 1 paused");
+    // soonest first, the paused last under its own heading
+    const rows = () => all().filter((n) => n.className === "schedules-row").map((r) => walk(r).find((n) => n.className === "label").textContent);
+    assert.deepEqual(rows(), ["ping", "Morning brief", "Archive"]);
+    const list = find("schedules-list");
+    assert.deepEqual(list.children.map((n) => n.className === "schedules-list-divider" ? "— Paused —" : walk(n).find((m) => m.className === "label").textContent), ["ping", "Morning brief", "— Paused —", "Archive"]);
+    // the calendar's words in the person's own time, not the server's UTC, and its colour
+    const brief = list.children.find((n) => walk(n).some((m) => m.textContent === "Morning brief"));
+    const local = new Date(Date.UTC(2026, 11, 9, 14, 30)).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+    assert.equal(walk(brief).find((n) => n.className === "schedules-said").textContent, `Every day at ${local}`);
+    assert.equal(brief.style["--c"], "#111111");
+    // Sources' choices hold in List: a fragment unticked, then paused ones hidden
+    const tick = (name, on) => {
+      const lbl = all().find((n) => n.className === "schedules-rail-check" && walk(n).some((m) => m.textContent === name));
+      const cb = lbl.children.find((n) => n.tag === "input");
+      cb.checked = on;
+      cb.onchange();
+    };
+    tick("Title of ada", false);
+    assert.deepEqual(rows(), ["ping"]);
+    tick("Title of ada", true);
+    tick("Show paused", false);
+    assert.deepEqual(rows(), ["ping", "Morning brief"]);
+    assert.ok(!find("schedules-list-divider"));
+    // a day pressed in Sources' month opens that day on the calendar
+    all().find((n) => n.className.startsWith("schedules-mini-day") && walk(n).some((m) => m.textContent === "17")).onclick();
+    assert.equal(store.get("finite.schedules.tab.v1"), "calendar");
+    assert.ok(find("schedules-layout"), "the frame stays, now as the calendar");
+    assert.equal(find("schedules-list-pane").hidden, true);
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
+    else delete globalThis.localStorage;
+  }
+});
+
 test("calendar separates Repeating Band (>4/day) from timed pins, never projects before now, and marks recorded failures", async () => {
   // Wed Dec 9 2026 11:15 local
   const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
@@ -254,7 +315,7 @@ test("calendar separates Repeating Band (>4/day) from timed pins, never projects
   });
   t.settlePending((c) => c.path.includes("/runs?op=sync_feeds&status=held"), { runs: [] });
   t.settlePending((c) => c.path.includes("/channels/tasks"), {
-    records: [{ seq: 1, at: tueFail, dueAt: tueFail, scheduleId: 1, author: "platform", kind: "message", body: { kind: "routine", text: "Morning brief", chat: "c" } }],
+    records: [{ seq: 1, at: tueFail, dueAt: tueFail, schedule: 1, author: "platform", kind: "message", body: { kind: "routine", text: "Morning brief", chat: "c" } }],
   });
   await settle();
 

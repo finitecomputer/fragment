@@ -129,6 +129,10 @@ pub const FRAGMENT: Class = Class {
         step!("carried_asks", "fragment/0016_carried_asks.sql"),
         step!("asks", "fragment/0017_asks.sql"),
         step!("owner_ask", "fragment/0018_owner_ask.sql"),
+        step!("call_grants", "fragment/0019_call_grants.sql"),
+        step!("schedule_when", "fragment/0020_schedule_when.sql"),
+        step!("agent_wakes_forward_only", "fragment/0021_agent_wakes_forward_only.sql"),
+        step!("agent_host_forward_only", "fragment/0022_agent_host_forward_only.sql"),
     ],
     variants: &[Variant {
         name: "members",
@@ -161,6 +165,9 @@ pub const REGISTRY: Class = Class {
         step!("site_lives", "registry/0017_site_lives.sql"),
         step!("access_asks", "registry/0018_access_asks.sql"),
         step!("connection_account_prefs", "registry/0019_connection_account_prefs.sql"),
+        step!("site_signin_lives", "registry/0020_site_signin_lives.sql"),
+        step!("vault_binds", "registry/0021_vault_binds.sql"),
+        step!("announcements", "registry/0022_announcements.sql"),
     ],
     variants: &[],
     kept: &[],
@@ -168,7 +175,7 @@ pub const REGISTRY: Class = Class {
 
 pub const PRINCIPAL: Class = Class {
     name: "Principal",
-    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql")],
+    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql"), step!("notice_acks", "principal/0006_notice_acks.sql")],
     variants: &[],
     kept: &["wiped"],
 };
@@ -183,15 +190,19 @@ pub const SEARCH_INDEX: Class = Class { name: "SearchIndex", steps: &[step!("bas
 
 /// A person's Vault (FIN-466): its secrets; a wipe empties it and keeps
 /// the row that says so.
-pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vault/0001_baseline.sql"), step!("claims", "vault/0002_claims.sql"), step!("receipts", "vault/0003_receipts.sql"), step!("own_keys", "vault/0004_own_keys.sql")], variants: &[], kept: &["wiped"] };
+pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vault/0001_baseline.sql"), step!("claims", "vault/0002_claims.sql"), step!("receipts", "vault/0003_receipts.sql"), step!("own_keys", "vault/0004_own_keys.sql"), step!("spaced_values_forward_only", "vault/0005_spaced_values_forward_only.sql")], variants: &[], kept: &["wiped"] };
 
 /// Every platform class, as the lock lists them.
 /// The finite.computer move's one object (docs/migrations.md): removable
 /// with the move, by a `deleted_classes` tag (the debt ledger).
 pub const MIGRATIONS: Class = Class { name: "Migrations", steps: &[step!("baseline", "migrations/0001_baseline.sql"), step!("opened_manifest", "migrations/0002_opened_manifest.sql"), step!("routine_generation", "migrations/0003_routine_generation.sql"), step!("people_by_person", "migrations/0004_people_by_person.sql"), step!("people_comped", "migrations/0005_people_comped.sql"), step!("withdrawn_why", "migrations/0006_withdrawn_why.sql"), step!("waiting_forward_only", "migrations/0007_waiting_forward_only.sql")], variants: &[], kept: &[] };
 
+/// An agent's runtime on the platform (cell/src/finite_agent/object.rs):
+/// its turns and memory, all derived, one object per agent life.
+pub const FINITE_AGENT: Class = Class { name: "FiniteAgent", steps: &[step!("baseline", "finiteagent/0001_baseline.sql")], variants: &[], kept: &[] };
+
 /// Every platform class, as the lock lists them.
-pub const CLASSES: [&Class; 8] = [&FRAGMENT, &REGISTRY, &PRINCIPAL, &LEDGER, &COMPUTER, &SEARCH_INDEX, &VAULT, &MIGRATIONS];
+pub const CLASSES: [&Class; 9] = [&FRAGMENT, &REGISTRY, &PRINCIPAL, &LEDGER, &COMPUTER, &SEARCH_INDEX, &VAULT, &MIGRATIONS, &FINITE_AGENT];
 
 /// What the runner needs of an object's SQLite: statements run, and rows
 /// read, each an object of its columns. The cell's is the object's
@@ -1001,7 +1012,7 @@ mod tests {
         assert_eq!(commits, ["035ee8e8", "33e323cd", "76adcb35", "7b84dcd3", "e62d9991"]);
         for commit in &commits {
             // a class made since versions has no object from before them
-            for class in CLASSES.into_iter().filter(|c| c.name != SEARCH_INDEX.name && c.name != VAULT.name && c.name != MIGRATIONS.name) {
+            for class in CLASSES.into_iter().filter(|c| c.name != SEARCH_INDEX.name && c.name != VAULT.name && c.name != MIGRATIONS.name && c.name != FINITE_AGENT.name) {
                 let ddl = std::fs::read_to_string(root.join(commit).join(format!("{}.sql", class.name.to_ascii_lowercase()))).expect("a class's schema");
                 let db = Lite::new();
                 db.exec(&ddl).expect("as it ran");

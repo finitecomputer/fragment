@@ -30,21 +30,34 @@ use crate::routed::{Routed, Signed};
 pub(crate) const BODY_MAX_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, ctx: &Context) -> CellResult<Response> {
+    // what this fan-out waited on, for its client (`Server-Timing`)
+    let route_t0 = crate::js::now_ms();
+    let mut laps = crate::js::Laps::start();
     let body = crate::read_body(&mut req, BODY_MAX_BYTES).await?;
     let who = crate::signer_for(env, &req, url, &body).await?;
+    laps.lap("auth");
     let asked: Across = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
     across::check(&asked).map_err(CellError::invalid)?;
     let limit = asked.limit.unwrap_or(wire::RESULTS_DEFAULT);
-    let vector = question_vector(env, cfg, &who, &asked, ctx).await?;
+    let vector = question_vector(env, cfg, &who, &asked, ctx, &mut laps).await?;
     // the space the question is in, which an answer's cosines must name
     let space = vector.as_ref().map(|_| cfg.models.embeddings.search_space());
     let semantic = vector.is_some();
     let inner = json!(Forwarded { query: across::query(&asked, Some(across::asked_limit(limit))), vector }).to_string();
-    let answers = join_all(asked.fragments.iter().map(|name| ask(env, url, &who, name, &inner))).await;
+    let fanout_t0 = crate::js::now_ms();
+    let answers = join_all(asked.fragments.iter().map(|name| async {
+        let t0 = crate::js::now_ms();
+        let res = ask(env, url, &who, name, &inner).await;
+        (res, (crate::js::now_ms() - t0).max(0))
+    }))
+    .await;
+    laps.took("fanout", crate::js::now_ms() - fanout_t0);
+    let mut frag_ms: Vec<i64> = Vec::with_capacity(answers.len());
     let mut fragments = Vec::with_capacity(answers.len());
     let mut replies: Vec<across::Reply> = Vec::with_capacity(answers.len());
     let mut legs: Vec<Vec<across::Legs>> = Vec::with_capacity(answers.len());
-    for (name, answer) in asked.fragments.iter().zip(answers) {
+    for (name, (answer, ms)) in asked.fragments.iter().zip(answers) {
+        frag_ms.push(ms);
         let reply = match answer {
             Ok((status, bytes)) => across::reached(status, &bytes, space.as_ref()),
             Err(e) => across::Reply { state: Reached::Failed, message: Some(e.message), hits: vec![], cosines: false, words: None },
@@ -52,6 +65,11 @@ pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, 
         legs.push(reply.hits.iter().enumerate().map(|(i, h)| across::legs(h, i, reply.cosines)).collect());
         fragments.push(Asked { name: name.clone(), state: reply.state, message: reply.message.clone() });
         replies.push(reply);
+    }
+    if !frag_ms.is_empty() {
+        frag_ms.sort_unstable();
+        laps.took("frag_p50", frag_ms[frag_ms.len() / 2]);
+        laps.took("frag_max", frag_ms[frag_ms.len() - 1]);
     }
     across::pool_words(&fragment_core::search_index::words_of(&asked.q), &replies, &mut legs);
     let results: Vec<Value> = across::merge(&legs, limit)
@@ -69,13 +87,15 @@ pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, 
             hit
         })
         .collect();
-    Ok(Response::from_json(&json!({ "results": results, "fragments": fragments, "semantic": if semantic { "on" } else { "off" } }))?)
+    let resp = Response::from_json(&json!({ "results": results, "fragments": fragments, "semantic": if semantic { "on" } else { "off" } }))?;
+    laps.took("total", crate::js::now_ms() - route_t0);
+    Ok(laps.stamp(resp)?)
 }
 
 /// The question's vector (base64, the deployment's space), embedded once
 /// and paid by its asker; none for words alone, on a deployment that
 /// embeds nothing, or when the model refused it (searched by its words).
-async fn question_vector(env: &Env, cfg: &Config, who: &Signed, asked: &Across, ctx: &Context) -> CellResult<Option<String>> {
+async fn question_vector(env: &Env, cfg: &Config, who: &Signed, asked: &Across, ctx: &Context, laps: &mut crate::js::Laps) -> CellResult<Option<String>> {
     if asked.mode == wire::Mode::Lexical || cfg.models.embeddings_refused().is_some() {
         return Ok(None);
     }
@@ -86,10 +106,11 @@ async fn question_vector(env: &Env, cfg: &Config, who: &Signed, asked: &Across, 
     let Some(payer) = payer else { return Ok(None) };
     // after the slot's query prefix, as each child's chunks after its
     // document prefix (searchable.rs)
-    Ok(match embedded(env, &[cfg.models.embeddings.question(&asked.q)], &payer, agent, None, ctx, None).await? {
+    Ok(match embedded(env, &[cfg.models.embeddings.question(&asked.q)], &payer, agent, None, ctx, Some(laps)).await? {
         Embedding::Vectors { vectors, .. } => vectors.into_iter().next().map(|v| rules::vector_b64(&v)),
-        Embedding::Refused { status, text, .. } => {
-            console_warn!("{}", json!({ "event": "search.across-unembedded", "status": status, "why": text }));
+        // its status, never the vendor's words, which may echo the query
+        Embedding::Refused { status, .. } => {
+            console_warn!("{}", json!({ "event": "search.across-unembedded", "status": status }));
             None
         }
     })

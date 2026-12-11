@@ -1000,6 +1000,17 @@ impl Browser {
         Ok(self.send("Storage.getCookies", params, None)?["cookies"].as_array().cloned().unwrap_or_default())
     }
 
+    /// Every cookie of this browser's context gone (a person signed out of
+    /// everything, their passkeys kept).
+    pub fn clear_cookies(&mut self) -> Result<()> {
+        let mut params = json!({});
+        if let Some(context) = &self.context {
+            params["browserContextId"] = json!(context);
+        }
+        self.send("Storage.clearCookies", params, None)?;
+        Ok(())
+    }
+
     /// A touch screen's pointer (`on`): coarse, five touch points, as a
     /// phone's; off, the page's own again (headless: none at all).
     pub fn touch(&mut self, page: &Page, on: bool) -> Result<()> {
@@ -1012,6 +1023,28 @@ impl Browser {
     pub fn user_agent(&mut self, page: &Page, agent: &str) -> Result<()> {
         self.send("Emulation.setUserAgentOverride", json!({ "userAgent": agent }), Some(&page.session))?;
         Ok(())
+    }
+
+    /// A passkey device for `page`'s browser (CDP's WebAuthn domain): a
+    /// platform authenticator that verifies its user by itself, its id
+    /// back. Its passkeys live as long as it does.
+    pub fn authenticator(&mut self, page: &Page) -> Result<String> {
+        self.send("WebAuthn.enable", json!({}), Some(&page.session))?;
+        let options = json!({ "protocol": "ctap2", "transport": "internal", "hasResidentKey": true, "hasUserVerification": true, "isUserVerified": true, "automaticPresenceSimulation": true });
+        let r = self.send("WebAuthn.addVirtualAuthenticator", json!({ "options": options }), Some(&page.session))?;
+        r["authenticatorId"].as_str().map(str::to_string).context("WebAuthn.addVirtualAuthenticator named no authenticator")
+    }
+
+    /// The device gone, its passkeys with it (a lost phone).
+    pub fn lose_authenticator(&mut self, page: &Page, id: &str) -> Result<()> {
+        self.send("WebAuthn.removeVirtualAuthenticator", json!({ "authenticatorId": id }), Some(&page.session))?;
+        Ok(())
+    }
+
+    /// How many passkeys the device holds.
+    pub fn passkeys_on(&mut self, page: &Page, id: &str) -> Result<usize> {
+        let r = self.send("WebAuthn.getCredentials", json!({ "authenticatorId": id }), Some(&page.session))?;
+        Ok(r["credentials"].as_array().map_or(0, Vec::len))
     }
 
     /// A script run in each of `page`'s next documents, before their own.

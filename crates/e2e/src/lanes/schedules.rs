@@ -223,6 +223,14 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
         b.color_scheme(&page, scheme)?;
         b.screenshot(&page, &shots.join(name))?;
     }
+    // a mid-width window with Sources open leaves List less than its table:
+    // its rows stack, so no name is cut (or squeezed to nothing) beside Pause
+    b.viewport(&page, 960, 900, false)?;
+    b.color_scheme(&page, "light")?;
+    let labels = "[...document.querySelectorAll('.schedules-line .label')]";
+    let roomy = b.until(&page, &format!("innerWidth === 960 && !document.querySelector('.schedules-rail').hidden && {labels}.length === 4 && {labels}.every((l) => l.clientWidth > 0 && l.scrollWidth <= l.clientWidth)"), wait);
+    b.screenshot(&page, &shots.join("list-960-light.png"))?;
+    s.ok("beside Sources in a mid-width window, each schedule's name is whole", roomy, b.eval(&page, &format!("{labels}.map((l) => ({{ name: l.textContent, shown: l.clientWidth, needs: l.scrollWidth }}))"))?);
     b.viewport(&page, 390, 844, true)?;
     // measured once the phone's layout has settled: polled, a frame of the
     // desktop's layout (or of the List drawn again, with no rows) passes

@@ -87,7 +87,7 @@ impl Scenario {
     async fn open(name: &'static str, script: PathBuf, recording: Option<PathBuf>, settings: fragment_bridge::engine::Settings, drain: Duration) -> Scenario {
         let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
         fake.with(|w| {
-            w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"runtime":"claude"}"#));
+            w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(r#"{"runtime":"claude"}"#));
         });
         let chat = fake.chat("talk", &["juniper"]);
         let dir = support::dir(&format!("claude-{name}"));
@@ -256,7 +256,7 @@ impl Scenario {
     }
 
     async fn following(&self) {
-        self.fake.until(wait(), "the bridge to follow its channels", |w| w.live_sockets() >= 2).await;
+        self.fake.until(wait(), "the bridge to follow its channels", |w| w.follows() >= 2).await;
     }
 
     fn done(&self) {
@@ -291,7 +291,7 @@ async fn a_reply() {
 async fn an_agents_claude_settings_reach_claude_code() {
     let s = Scenario::new("settings").await;
     s.fake.with(|w| {
-        w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"runtime":"claude","tier":"cheap","model":"glm-5-3-flash","claude":{"model":"haiku","effort":"low"}}"#));
+        w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(r#"{"runtime":"claude","tier":"cheap","model":"glm-5-3-flash","claude":{"model":"haiku","effort":"low"}}"#));
     });
     let bridge = s.start();
     s.following().await;

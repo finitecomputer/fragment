@@ -111,6 +111,26 @@ test("localCadence produces readable local wording", () => {
   assert.match(localCadence("30 14 * * *", "every day at 14:30 UTC", ref), /^Every day at \d{1,2}:30 (AM|PM)$/);
 });
 
+test("localCadence says a local wording only when it is true there: an offset zone's minute, a day restriction across midnight", () => {
+  const prev = process.env.TZ;
+  const ref = Date.UTC(2026, 11, 9, 12, 0);
+  try {
+    // UTC :30 is :00 in India (UTC+5:30)
+    process.env.TZ = "Asia/Kolkata";
+    assert.equal(localCadence("30 * * * *", "every hour at :30", ref), "Every hour");
+    assert.equal(localCadence("*/15 * * * *", "every 15 minutes", ref), "Every 15 min · all day");
+    // Monday to Saturday in UTC is Sunday evening to Saturday evening in
+    // Chicago: no local day runs all day every day, so the server's words stay
+    process.env.TZ = "America/Chicago";
+    assert.equal(localCadence("*/15 * * * mon-sat", "every 15 minutes, Monday to Saturday", ref), "Every 15 minutes, Monday to Saturday");
+    assert.equal(localCadence("*/15 * * * *", "every 15 minutes", ref), "Every 15 min · all day");
+    assert.equal(localCadence("0 * * * *", "every hour at :00", ref), "Every hour");
+  } finally {
+    if (prev === undefined) delete process.env.TZ;
+    else process.env.TZ = prev;
+  }
+});
+
 test("normalizeAppRuns filters by via=cron & exact trigger, maps held->failed and blocked!=failed, tracks horizon", () => {
   const raw = [
     { id: "r1", via: "cron", trigger: "*/5 * * * *", status: "succeeded", createdAt: 3000, finishedAt: 3400 },
@@ -128,12 +148,12 @@ test("normalizeAppRuns filters by via=cron & exact trigger, maps held->failed an
   assert.equal(bounded.horizonAt, 1500);
 });
 
-test("normalizeRoutineFires attributes strictly by scheduleId and never cross-attributes unkeyed records (S13)", () => {
+test("normalizeRoutineFires attributes strictly by schedule id and never cross-attributes unkeyed records (S13)", () => {
   const s1 = { id: 10, record: { kind: "routine", text: "Check inbox", chat: "c1" } };
   const s2 = { id: 11, record: { kind: "routine", text: "Check inbox", chat: "c1" } };
   const records = [
-    { seq: 1, at: 1000, dueAt: 1000, scheduleId: 10, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
-    { seq: 2, at: 2000, dueAt: 2000, scheduleId: 11, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
+    { seq: 1, at: 1000, dueAt: 1000, schedule: 10, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
+    { seq: 2, at: 2000, dueAt: 2000, schedule: 11, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
     // Unkeyed platform message must NOT be attributed to either schedule
     { seq: 3, at: 500, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
   ];

@@ -16,13 +16,16 @@ impl Lifecycle {
 
     /// Whether its owner's restart of start `asked` (0: whatever runs) is
     /// one to make: it names its newest start, the one that runs, starts,
-    /// sleeps, slept or would not start. A restart of an earlier one was
-    /// made already (the same press, asked again): nothing now.
+    /// sleeps, slept or would not start, or a life the platform took
+    /// since it slept (`mint`), which a page may have read instead. A
+    /// restart of an earlier one was made already (the same press, asked
+    /// again): nothing now.
     pub fn restarts(&self, asked: u64) -> bool {
-        asked == 0 || asked == self.generation
+        asked == 0 || asked == self.generation || self.minted_past.is_some_and(|slept| (slept..self.generation).contains(&asked))
     }
 
     pub(super) fn start(&mut self, now_ms: i64, step: &mut Step) {
+        self.minted_past = None;
         self.generation += 1;
         // whatever started it, a start owed or a retry is made (`Asleep`'s
         // `retry` goes with the phase)
@@ -186,17 +189,18 @@ impl Lifecycle {
         self.failing = None;
         self.save_failures = 0;
         // a start owed is due now, made by the alarm that asks for it (or
-        // at once by a request: `start_due`), never in what is left of the
-        // invocation that saw it go: a Durable Object's alarm runs for 15
-        // minutes at most, and a sleep's steps take most of one, as a
-        // failed restore's start does (`limits::ALARM_WALL_MS`)
+        // by a wake that comes first: `start_due`), never in what is left
+        // of the invocation that saw it go, a request's or an alarm's: a
+        // Durable Object's alarm runs for 15 minutes at most, and a sleep's
+        // steps take most of one, as a failed restore's start does
+        // (`limits::ALARM_WALL_MS`)
         if owed || self.wanted(now_ms) {
             self.phase = Phase::Asleep { retry: Some(Retry { at_ms: now_ms, owed: true }) };
         }
     }
 
     /// Whether a start is due at `now_ms` (asleep, its retry's pause or a
-    /// start owed come): an alarm makes it, or a request may at once.
+    /// start owed come): an alarm makes it, or a wake that comes first.
     pub fn start_due(&self, now_ms: i64) -> bool {
         matches!(self.phase, Phase::Asleep { retry: Some(r) } if now_ms >= r.at_ms)
     }
@@ -276,7 +280,7 @@ pub fn alive(heard_ms: Option<i64>, started_ms: i64, waiting_ms: i64, now_ms: i6
 
 #[cfg(test)]
 mod tests {
-    use fragment_proto::computer::{ComputerNotice, LifeEnd, LossCause, RestoreSource};
+    use fragment_proto::computer::{ComputerNotice, ComputerPhase, LifeEnd, LossCause, RestoreSource};
 
     use super::*;
     use crate::computer::testing::{bare, owed, save_asked, started, Computer, IMAGE, T};
@@ -359,47 +363,62 @@ mod tests {
         assert!(l.apply(Event::Alarm, due).actions.is_empty() && l.next_alarm().is_none(), "no retry after its owner's sleep");
     }
 
-    /// Goal (#1020's review): a request makes every start owed after the
-    /// one before it failed, as it waits, within `STARTS_OWED_MAX`: its
-    /// owner's restart whose newest save will not restore goes on to the
-    /// one before it, and answers once that is up, never asleep between.
-    /// Valid (the older save's start is up), the bound (the longest chain
-    /// the fallbacks allow is `STARTS_OWED_MAX`, then a strike). Method:
-    /// the cell's `drive_with` as a loop over the lifecycle, each start
-    /// reported as the DO would.
+    /// Goal (FIN-1176): each start owed after the one before it failed is
+    /// made by an alarm of its own, never in the request that woke it: a
+    /// wake whose newest saves will not restore makes its own start alone,
+    /// and answers `starting`; the alarm that start's failure asks for at
+    /// once makes the start from the save before, and so on. So a request
+    /// waits for one start at most, and a self-hosted box's handler needs
+    /// one alarm's wall (crates/box). Valid (past two bad saves, up from
+    /// the third, two starts the alarms'), invalid (a failure reported
+    /// again, or an earlier start's reported late, changes nothing),
+    /// replay (the alarm again as its start is under way makes none),
+    /// restart (between a failure and its alarm, the lifecycle and saves
+    /// read back as a new isolate reads them still owe that start, its
+    /// alarm at once), and the bound (the longest chain the fallbacks allow
+    /// is `STARTS_OWED_MAX`, then a strike). Method: the lifecycle and its
+    /// saves as the DO drives them, each step one invocation's.
     #[test]
-    fn a_request_makes_each_start_owed_in_turn() {
+    fn each_start_owed_is_made_by_an_alarm_of_its_own() {
         let mut c = Computer::new();
-        c.wake();
-        c.sleep(Some("b1"));
-        c.wake();
-        c.turn_saved("b2");
-        let g = c.life.generation();
-        // its owner's restart: the request's sleep saves b3, which will not restore
-        c.saves.restart_fresh();
-        assert_eq!(c.apply(Event::Restart { generation: g }).actions, vec![Action::Sleep { generation: g }]);
-        c.saved_as("b3");
-        let s = c.apply(Event::Asleep { generation: g });
-        assert!(c.life.start_due(c.now), "{s:?}");
-        let mut bad = vec!["b3"];
-        let mut made = 0;
-        let mut restored = None;
-        while c.life.start_due(c.now) {
-            made += 1;
-            assert!(made <= STARTS_OWED_MAX, "a request's starts are bounded");
-            let s = c.apply(Event::Alarm);
-            let Some(Action::Start { generation }) = s.actions.first().cloned() else { panic!("each start due is made: {s:?}") };
-            match bad.pop() {
-                Some(id) => {
-                    let older = c.saves.unusable(id);
-                    assert!(older, "an older save to fall back to");
-                    c.apply(Event::RestoreFailed { generation, why: format!("{id}'s archive is corrupt"), older });
-                }
-                None => restored = c.come_up(generation).save,
-            }
+        for id in ["b1", "b2", "b3"] {
+            c.wake();
+            c.sleep(Some(id));
         }
-        assert_eq!((made, restored.as_deref()), (2, Some("b2")), "the restart's start, then the one past its bad save");
-        assert!(matches!(c.life.phase, Phase::Awake { .. }), "the request answers once it is up: {:?}", c.life.phase);
+        // its owner's wake: b3, then b2, will not restore
+        let s = c.apply(Event::Wake { why: Wake::Owner });
+        let Some(Action::Start { generation: first }) = s.actions.first().cloned() else { panic!("the wake makes its own start: {s:?}") };
+        let mut bad = vec!["b2", "b3"];
+        let (mut made, mut generation) = (1, first);
+        let restored = loop {
+            let Some(id) = bad.pop() else { break c.come_up(generation) };
+            let older = c.saves.unusable(id);
+            assert!(older, "a save before {id}");
+            let s = c.apply(Event::RestoreFailed { generation, why: format!("{id}'s archive is corrupt"), older });
+            let failed_at = c.now;
+            // what saw it fail (the wake's request, or the alarm before)
+            // makes nothing more, and its owner is told it is starting
+            assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && s.alarm_ms == Some(failed_at), "never in the invocation that saw it fail: {s:?}");
+            assert_eq!(c.life.shown(c.now), ComputerPhase::Starting);
+            // invalid: its failure, reported again, changes nothing
+            let again = c.apply(Event::RestoreFailed { generation, why: "again".into(), older: true });
+            assert!(again.actions.is_empty() && again.alarm_ms == Some(failed_at) && c.life.start_due(c.now), "{again:?}");
+            // restart: a new isolate reads them as stored, and still owes it
+            c.life = serde_json::from_str(&serde_json::to_string(&c.life).unwrap()).unwrap();
+            c.saves = serde_json::from_str(&serde_json::to_string(&c.saves).unwrap()).unwrap();
+            assert!(c.life.start_due(c.now) && c.life.next_alarm() == Some(failed_at), "{:?}", c.life);
+            // its alarm makes it, once
+            let s = c.apply(Event::Alarm);
+            assert_eq!(s.actions, vec![Action::Start { generation: generation + 1 }], "the alarm makes the start owed");
+            // replay: the alarm again, that start under way, makes none
+            assert!(c.apply(Event::Alarm).actions.is_empty() && !c.life.start_due(c.now));
+            // invalid: the earlier start's failure, late, is not this one's
+            let late = c.apply(Event::RestoreFailed { generation, why: "late".into(), older: true });
+            assert!(late.actions.is_empty() && matches!(c.life.phase, Phase::Starting { generation: g, .. } if g == generation + 1), "{late:?}: {:?}", c.life);
+            (made, generation) = (made + 1, generation + 1);
+        };
+        assert_eq!((made, restored.save.as_deref()), (3, Some("b1")), "the wake's start, then one past each bad save, each an alarm's");
+        assert!(matches!(c.life.phase, Phase::Awake { generation: g, .. } if g == generation) && c.life.failures() == 0, "up, no strike: {:?}", c.life.phase);
         // the longest chain: owed after a crash, past a snapshot, past every kept save
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
@@ -1074,7 +1093,7 @@ mod tests {
         let s = c.apply(Event::Wake { why: Wake::Record });
         let Some(Action::Start { generation }) = s.actions.first().cloned() else { panic!("{s:?}") };
         let plan = c.saves.plan(Some(IMAGE));
-        assert_eq!(plan, Plan::Snapshot { id: "s1".into(), image: IMAGE.into(), held: true });
+        assert_eq!(plan, Plan::Snapshot { id: "s1".into(), image: IMAGE.into() });
         c.saves.starting(generation, plan.source());
         assert_eq!(c.saves.start_from(generation), Some(RestoreSource::Snapshot), "its exit now is the start's own failure");
         assert_eq!(c.saves.snapshot_failed().map(|s| s.id), Some("s1".into()));

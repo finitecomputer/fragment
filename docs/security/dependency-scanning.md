@@ -19,6 +19,7 @@ its own workflow, `.github/workflows/audit.yml`. It was added for FIN-576.
 |---|---|---|
 | `Cargo.lock` | the CLI, the shared core and protocol crates, the identity door, dev and test tooling | cargo-deny, RustSec |
 | `cell/Cargo.lock` | the production Cloudflare Worker (the cell) | cargo-deny, RustSec |
+| `crates/finite-agent/Cargo.lock` | the platform's agent runtime's engine, alone (its tests; the module builds from `cell/Cargo.lock`) | cargo-deny, RustSec |
 | `images/Cargo.lock` | what runs on computers: the bridge, the stub, Hermes' boot, the SimpleX door | cargo-deny, RustSec |
 | `bench/search/Cargo.lock` | the search index benchmark (never shipped) | cargo-deny, RustSec |
 | `package-lock.json` | the JavaScript the platform builds and deploys with: wrangler, esbuild, and the Cloudflare Sandbox SDK that the cell bundles | npm audit, GitHub Advisory Database |
