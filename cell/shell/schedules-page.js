@@ -42,11 +42,29 @@ import {
   startOfMonth,
   startOfWeek,
 } from "./schedules-cron.js";
+import {
+  formatEventTimeRange,
+  invokeCalendarOp,
+  isBandEvent,
+  isUtcDayAligned,
+  layoutTimedEvents,
+  normalizeCalendars,
+  normalizeEvents,
+  parseAllDayRange,
+  parseAttendeesInput,
+  parseCalendarSource,
+  parseLocalDateTimeInput,
+  spanAcrossDays,
+  toLocalDateInput,
+  toLocalDateTimeInput,
+} from "./schedules-sources.js";
 
 // fragments read at once
 export const READS_AT_ONCE = 4;
 // a routine's name: its text's first line, at most this many characters
 const NAME_MAX = 80;
+// a calendar source's own reason for not loading, as much as one line holds
+const ERROR_MAX = 200;
 const HOUR_PX = 48;
 const HISTORY_LIMIT = 200;
 const ASK_MAX_CHARS = 4000;
@@ -54,6 +72,7 @@ const ASK_MAX_CHARS = 4000;
 const TAB_KEY = "finite.schedules.tab.v1";
 const VIEW_KEY = "finite.schedules.view.v1";
 const HIDDEN_KEY = "finite.schedules.hidden.v1";
+const SHOWN_KEY = "finite.schedules.shown.v1";
 const PAUSED_KEY = "finite.schedules.showPaused.v1";
 const RAIL_KEY = "finite.schedules.rail.v1";
 
@@ -163,9 +182,9 @@ function writeStore(key, value) {
   } catch {}
 }
 
-function readHiddenSet() {
+function readStoredSet(key) {
   try {
-    const raw = readStore(HIDDEN_KEY, "[]");
+    const raw = readStore(key, "[]");
     const parsed = JSON.parse(raw);
     return new Set(Array.isArray(parsed) ? parsed : []);
   } catch {
@@ -224,6 +243,18 @@ export function createSchedulesPage(page, h) {
   let workRecordsCache = new Map();
   let historyInflight = new Set();
 
+  // Discovered Calendar Source v1 fragments (FIN-1100):
+  // fragmentName -> { fragment, ops, calendars, capabilities, events, loadedRange, failed }
+  let calendarSources = new Map();
+  // fragmentName -> number of its latest events/discovery read: only that
+  // read's answer (or failure) lands, so an older one can't undo a newer one.
+  let sourceReqSeq = new Map();
+  let sourceDiscSeq = new Map();
+  let sourcesDiscovered = false;
+  let sourcesDiscovering = false;
+  let creatingCalendar = false;
+  let createCalendarError = null;
+
   // View & filter state (Agents + Apps both ON by default; paused ghosts ON)
   let tab = readStore(TAB_KEY, "calendar") === "list" ? "list" : "calendar";
   let view = (() => {
@@ -233,16 +264,21 @@ export function createSchedulesPage(page, h) {
   })();
   let anchor = startOfDay(nowFn());
   let miniMonth = startOfMonth(anchor);
-  let hiddenSources = readHiddenSet();
+  let hiddenSources = readStoredSet(HIDDEN_KEY);
+  let shownSources = readStoredSet(SHOWN_KEY);
   let showPaused = readStore(PAUSED_KEY, "1") !== "0";
   // the wide window's rail, kept; a phone's drawer is its own, this visit's
   let railOpen = readStore(RAIL_KEY, "1") !== "0";
   let drawerOpen = false;
 
-  // Interactive popover, overflow list (S10), & inline confirm state (S1)
+  // Interactive popover, overflow list (S10), event detail/editor, & inline confirm state (S1)
   let openItemKey = null;
+  let openEventKey = null;
+  let openEditor = null;
   let openOverflow = null; // { at, items: Row[] }
   let confirmDeleteKey = null;
+  let confirmDeleteEventKey = null;
+  let deleteNotifyGuests = false;
   let confirmPauseKey = null;
   let busyKey = null;
   let actionError = null; // { key, message, billing }
@@ -313,14 +349,550 @@ export function createSchedulesPage(page, h) {
       anchor = d.getTime();
     }
     miniMonth = startOfMonth(anchor);
-    openItemKey = null;
-    openOverflow = null;
-    confirmDeleteKey = null;
-    confirmPauseKey = null;
+    clearPopovers();
     render();
     if (tab === "calendar") {
       const { rows } = scheduleRows(answers);
       if (rows.length) loadHistoryBatch(rows, visit, false);
+      refreshCalendarEvents(visit, false);
+    }
+  }
+
+  function clearPopovers() {
+    openItemKey = null;
+    openEventKey = null;
+    openEditor = null;
+    openOverflow = null;
+    confirmDeleteKey = null;
+    confirmDeleteEventKey = null;
+    confirmPauseKey = null;
+  }
+
+  // ---- Calendar Source v1 discovery, reading, and editing (FIN-1100) ----
+
+  function isCalChecked(cal) {
+    if (hiddenSources.has(cal.key)) return false;
+    if (shownSources.has(cal.key)) return true;
+    return cal.shown !== false;
+  }
+
+  function setCalChecked(cal, checked) {
+    if (checked) {
+      hiddenSources.delete(cal.key);
+      if (cal.shown === false) shownSources.add(cal.key);
+    } else {
+      hiddenSources.add(cal.key);
+      shownSources.delete(cal.key);
+    }
+    writeStore(HIDDEN_KEY, JSON.stringify([...hiddenSources]));
+    writeStore(SHOWN_KEY, JSON.stringify([...shownSources]));
+  }
+
+  function allCalendars() {
+    const out = [];
+    for (const src of calendarSources.values()) {
+      for (const c of src.calendars) out.push(c);
+    }
+    return out;
+  }
+
+  function creatableCalendars() {
+    return allCalendars().filter((c) => c.canCreate);
+  }
+
+  function allEvents() {
+    const out = [];
+    for (const src of calendarSources.values()) {
+      for (const ev of src.events) out.push(ev);
+    }
+    return out;
+  }
+
+  function visibleEvents(from, to) {
+    const calMap = new Map(allCalendars().map((c) => [c.key, c]));
+    const out = [];
+    for (const ev of allEvents()) {
+      if (ev.end <= from || ev.start >= to) continue;
+      const cal = calMap.get(ev.calKey);
+      if (cal && !isCalChecked(cal)) continue;
+      if (!cal && hiddenSources.has(ev.calKey)) continue;
+      out.push(ev);
+    }
+    out.sort((a, b) => a.start - b.start || b.end - a.end || (a.key < b.key ? -1 : 1));
+    return out;
+  }
+
+  function selectedCalendarIds(calendars) {
+    return (calendars || []).filter((c) => isCalChecked(c)).map((c) => c.id);
+  }
+
+  function srcSupportsNotify(source) {
+    return calendarSources.get(source)?.capabilities?.notify === true;
+  }
+
+  function sameStringList(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].toLowerCase() !== b[i].toLowerCase()) return false;
+    }
+    return true;
+  }
+
+  async function fetchSourceEvents(name, src, reqFrom, reqTo, targetIds) {
+    const kind = src.kinds?.events ?? "query";
+    if (src.acceptsCalendars === false) {
+      const evRes = await invokeCalendarOp(h.api, h.seg, name, "events", { from: reqFrom, to: reqTo }, kind);
+      const result = evRes?.result ?? evRes;
+      return {
+        events: normalizeEvents(name, evRes, src.calendars),
+        truncated: Boolean(result?.truncated),
+      };
+    }
+    // Batch selected calendar IDs within the manifest's declared `calendars.maxItems`
+    // limit so accounts with >32 calendars never fail input validation (Council S8/A20/N10).
+    const chunkSize = src.maxCalendars && src.maxCalendars > 0 ? src.maxCalendars : targetIds.length;
+    const merged = [];
+    const seen = new Set();
+    let truncated = false;
+    for (let i = 0; i < targetIds.length; i += chunkSize) {
+      const chunk = targetIds.slice(i, i + chunkSize);
+      const evRes = await invokeCalendarOp(h.api, h.seg, name, "events", { from: reqFrom, to: reqTo, calendars: chunk }, kind);
+      const result = evRes?.result ?? evRes;
+      if (result?.truncated) truncated = true;
+      for (const ev of normalizeEvents(name, evRes, src.calendars)) {
+        if (seen.has(ev.key)) continue;
+        seen.add(ev.key);
+        merged.push(ev);
+      }
+    }
+    merged.sort((a, b) => a.start - b.start || b.end - a.end || (a.key < b.key ? -1 : 1));
+    return { events: merged, truncated };
+  }
+
+  async function loadCalendarSource(name, parsed, mine) {
+    const discSeq = (sourceDiscSeq.get(name) ?? 0) + 1;
+    sourceDiscSeq.set(name, discSeq);
+    const kinds = parsed.kinds ?? { calendars: "query", events: "query", add: "mutation", change: "mutation", remove: "mutation" };
+    try {
+      const calRes = await invokeCalendarOp(h.api, h.seg, name, "calendars", {}, kinds.calendars);
+      if (mine !== visit || sourceDiscSeq.get(name) !== discSeq) return;
+      const { calendars, capabilities } = normalizeCalendars(name, calRes, parsed.ops);
+      const calResult = calRes?.result ?? calRes;
+      const entry = {
+        fragment: name,
+        ops: parsed.ops,
+        kinds,
+        acceptsCalendars: parsed.acceptsCalendars !== false,
+        maxCalendars: parsed.maxCalendars ?? null,
+        calendars,
+        calendarsTruncated: Boolean(calResult?.truncated),
+        capabilities,
+        events: calendarSources.get(name)?.events ?? [],
+        loadedRange: null,
+        loadedCalendars: new Set(),
+        inFlightCalendars: null,
+        truncated: Boolean(calResult?.truncated),
+        failed: false,
+        error: null,
+        parsed,
+      };
+      calendarSources.set(name, entry);
+      render();
+    } catch (e) {
+      if (mine !== visit || sourceDiscSeq.get(name) !== discSeq) return;
+      const existing = calendarSources.get(name);
+      if (existing) markSourceFailed(existing, e);
+      else calendarSources.set(name, markSourceFailed({ fragment: name, ops: parsed.ops, kinds, acceptsCalendars: parsed.acceptsCalendars !== false, maxCalendars: parsed.maxCalendars ?? null, calendars: [], calendarsTruncated: false, capabilities: parsed.ops, events: [], loadedRange: null, loadedCalendars: new Set(), inFlightCalendars: null, truncated: false, parsed }, e));
+      render();
+      return;
+    }
+    // the range is read once the calendars are in, so dates the person moved
+    // to meanwhile are the ones read
+    await refreshOneSourceEvents(name, mine, true);
+  }
+
+  // A source that did not answer says why (its own words: reconnect, 403, …),
+  // and shows none of an earlier range's events as if they were this one's.
+  function markSourceFailed(src, e) {
+    src.failed = true;
+    src.retrying = false;
+    const said = typeof e?.message === "string" ? e.message.trim() : "";
+    const flat = said.replace(/\s+/g, " ");
+    src.error = flat ? (flat.length > ERROR_MAX ? `${flat.slice(0, ERROR_MAX - 1).trimEnd()}…` : flat) : null;
+    src.events = [];
+    src.loadedRange = null;
+    return src;
+  }
+
+  function retrySource(name) {
+    const src = calendarSources.get(name);
+    if (!src || src.retrying) return;
+    src.retrying = true;
+    render();
+    if (src.calendars.length) refreshOneSourceEvents(name, visit, true);
+    else loadCalendarSource(name, src.parsed ?? { version: 1, ops: src.ops }, visit);
+  }
+
+  async function refreshOneSourceEvents(name, mine, force = false) {
+    const src = calendarSources.get(name);
+    if (!src) return;
+    // Its calendars never loaded: there is nothing to read events from, and
+    // the failure stands (with its Retry) until discovery itself succeeds. A
+    // forced refresh (the minute tick, Retry) asks for the calendars again.
+    if (src.failed && !src.calendars.length) {
+      if (force && src.parsed) await loadCalendarSource(name, src.parsed, mine);
+      return;
+    }
+    const vis = visibleRange();
+    const reqFrom = vis.from;
+    const reqTo = vis.to;
+    const targetIds = selectedCalendarIds(src.calendars);
+    const hasAllSelected = targetIds.every((id) => src.loadedCalendars?.has(id));
+    if (!force && !src.failed && !src.truncated && hasAllSelected && src.loadedRange && reqFrom >= src.loadedRange.from && reqTo <= src.loadedRange.to) return;
+    const seq = (sourceReqSeq.get(name) ?? 0) + 1;
+    sourceReqSeq.set(name, seq);
+    const movedOn = () => {
+      const nowVis = visibleRange();
+      return nowVis.from !== reqFrom || nowVis.to !== reqTo;
+    };
+    if (!targetIds.length) {
+      src.events = [];
+      src.loadedRange = { from: reqFrom, to: reqTo };
+      src.loadedCalendars = new Set();
+      src.inFlightCalendars = null;
+      src.truncated = Boolean(src.calendarsTruncated);
+      src.failed = false;
+      src.error = null;
+      src.retrying = false;
+      render();
+      return;
+    }
+    src.inFlightCalendars = new Set(targetIds);
+    try {
+      const { events, truncated } = await fetchSourceEvents(name, src, reqFrom, reqTo, targetIds);
+      if (mine !== visit || sourceReqSeq.get(name) !== seq) return;
+      const cur = calendarSources.get(name);
+      if (!cur) return;
+      cur.inFlightCalendars = null;
+      if (movedOn()) {
+        refreshOneSourceEvents(name, mine, true);
+        return;
+      }
+      cur.events = events;
+      cur.loadedRange = { from: reqFrom, to: reqTo };
+      cur.loadedCalendars = new Set(targetIds);
+      cur.truncated = Boolean(truncated || cur.calendarsTruncated);
+      cur.failed = false;
+      cur.error = null;
+      cur.retrying = false;
+      render();
+    } catch (e) {
+      if (mine !== visit || sourceReqSeq.get(name) !== seq) return;
+      const cur = calendarSources.get(name);
+      if (!cur) return;
+      cur.inFlightCalendars = null;
+      if (movedOn()) {
+        refreshOneSourceEvents(name, mine, true);
+        return;
+      }
+      markSourceFailed(cur, e);
+      render();
+    }
+  }
+
+  async function refreshCalendarEvents(mine, force = false) {
+    const names = [...calendarSources.keys()];
+    if (!names.length) return;
+    let idx = 0;
+    const worker = async () => {
+      while (idx < names.length && mine === visit && shown) {
+        await refreshOneSourceEvents(names[idx++], mine, force);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(READS_AT_ONCE, names.length) }, worker));
+  }
+
+  async function discoverCalendarSources(mine) {
+    if (sourcesDiscovered || sourcesDiscovering || mine !== visit) return;
+    sourcesDiscovering = true;
+    const candidates = h.fragments().filter((f) => asked(f) && f.kind !== "agent").map((f) => f.name);
+    let idx = 0;
+    const worker = async () => {
+      while (idx < candidates.length && mine === visit && shown) {
+        const name = candidates[idx++];
+        const manifest = await h.api("GET", `/api/f/${h.seg(name)}/manifest`).catch(() => null);
+        if (mine !== visit) return;
+        const parsed = parseCalendarSource(manifest);
+        if (parsed) await loadCalendarSource(name, parsed, mine);
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(READS_AT_ONCE, candidates.length) }, worker));
+      if (mine === visit) sourcesDiscovered = true;
+    } finally {
+      if (mine === visit) {
+        sourcesDiscovering = false;
+        render();
+      }
+    }
+  }
+
+  async function createPersonalCalendar() {
+    if (creatingCalendar) return;
+    creatingCalendar = true;
+    createCalendarError = null;
+    render();
+    try {
+      const made = await h.api("POST", "/api/fragments", {
+        label: "calendar",
+        template: "calendar",
+        visibility: "members",
+        title: "Calendar",
+      });
+      await h.refreshFragments?.().catch?.(() => {});
+      if (made?.name) {
+        await loadCalendarSource(made.name, { version: 1, ops: { create: true, update: true, delete: true } }, visit);
+      }
+    } catch (e) {
+      createCalendarError = e?.message ?? String(e);
+    } finally {
+      creatingCalendar = false;
+      render();
+    }
+  }
+
+  function openCreateEditor(dayMs = anchor, hour = null) {
+    const cals = creatableCalendars();
+    if (!cals.length) return;
+    const chosen = cals.find((c) => isCalChecked(c)) ?? cals[0];
+    let startMs;
+    if (hour !== null) {
+      const d = new Date(dayMs);
+      d.setHours(Math.max(0, Math.min(23, hour)), 0, 0, 0);
+      startMs = d.getTime();
+    } else {
+      const now = nowFn();
+      const d = new Date(dayMs);
+      const nd = new Date(now);
+      const nextH = d.toDateString() === nd.toDateString() ? Math.min(23, nd.getHours() + 1) : 9;
+      d.setHours(nextH, 0, 0, 0);
+      startMs = d.getTime();
+    }
+    const endMs = startMs + HOUR_MS;
+    clearPopovers();
+    openEditor = {
+      mode: "create",
+      calKey: chosen.key,
+      title: "",
+      allDay: false,
+      startDT: toLocalDateTimeInput(startMs),
+      endDT: toLocalDateTimeInput(endMs),
+      startDate: toLocalDateInput(startMs),
+      endDate: toLocalDateInput(startMs),
+      location: "",
+      notes: "",
+      attendees: "",
+      notify: true,
+      busy: false,
+      error: null,
+    };
+    render();
+  }
+
+  function openEditEditor(ev) {
+    if (!ev?.canUpdate) return;
+    clearPopovers();
+    const utcDay = isUtcDayAligned(ev);
+    const startDT = toLocalDateTimeInput(ev.start);
+    const endDT = toLocalDateTimeInput(ev.end);
+    const startDate = toLocalDateInput(ev.start, utcDay);
+    const endDate = toLocalDateInput(Math.max(ev.start, ev.end - 1), utcDay);
+    const location = ev.location || "";
+    const notes = ev.notes || "";
+    const attendees = Array.isArray(ev.attendees) ? ev.attendees.join(", ") : "";
+    openEditor = {
+      mode: "edit",
+      event: ev,
+      calKey: ev.calKey,
+      title: ev.title,
+      allDay: !!ev.allDay,
+      startDT,
+      endDT,
+      startDate,
+      endDate,
+      location,
+      notes,
+      attendees,
+      origAllDay: !!ev.allDay,
+      origStartDT: startDT,
+      origEndDT: endDT,
+      origStartDate: startDate,
+      origEndDate: endDate,
+      origLocation: location,
+      origNotes: notes,
+      origAttendees: attendees,
+      notify: false,
+      busy: false,
+      error: null,
+    };
+    render();
+  }
+
+  async function submitEventEditor() {
+    const ed = openEditor;
+    if (!ed || ed.busy) return;
+    const title = (ed.title ?? "").trim();
+    if (!title) {
+      ed.error = "Title is required.";
+      render();
+      return;
+    }
+    const allDayChanged = ed.mode === "create" || !!ed.allDay !== !!ed.origAllDay;
+    const startChanged =
+      ed.mode === "create"
+      || allDayChanged
+      || (ed.allDay ? ed.startDate !== ed.origStartDate : ed.startDT !== ed.origStartDT);
+    const endChanged =
+      ed.mode === "create"
+      || allDayChanged
+      || (ed.allDay ? ed.endDate !== ed.origEndDate : ed.endDT !== ed.origEndDT);
+    const timeChanged = allDayChanged || startChanged || endChanged;
+    let start;
+    let end;
+    if (timeChanged) {
+      if (ed.allDay) {
+        const r = parseAllDayRange(ed.startDate, ed.endDate);
+        if (!r) {
+          ed.error = ed.startDate && ed.endDate && ed.endDate < ed.startDate
+            ? "End date must be on or after the start date."
+            : "Choose valid start and end dates.";
+          render();
+          return;
+        }
+        start = startChanged ? r.start : ed.event.start;
+        end = endChanged ? r.end : ed.event.end;
+        if (end <= start) {
+          ed.error = "Choose valid start and end dates.";
+          render();
+          return;
+        }
+      } else {
+        start = startChanged ? parseLocalDateTimeInput(ed.startDT) : ed.event.start;
+        end = endChanged ? parseLocalDateTimeInput(ed.endDT) : ed.event.end;
+        if (start === null || end === null || end <= start) {
+          ed.error = "End time must be after start time.";
+          render();
+          return;
+        }
+      }
+    }
+    const targetCal = allCalendars().find((c) => c.key === ed.calKey);
+    const source = ed.mode === "edit" ? ed.event.source : targetCal?.source;
+    const calendar = targetCal?.id ?? ed.event?.calendar;
+    if (!source || !calendar) {
+      ed.error = "Choose a writable calendar.";
+      render();
+      return;
+    }
+
+    const srcKinds = calendarSources.get(source)?.kinds;
+    const canNotify = srcSupportsNotify(source);
+    const attendees = parseAttendeesInput(ed.attendees ?? "");
+
+    if (ed.mode === "edit") {
+      // Send ONLY changed fields so untouched HTML bodies, attendee RSVP metadata,
+      // sub-minute timestamps, long notes/locations, or iCalendar properties are
+      // never overwritten (Council F2/O2/A7/S3).
+      const input = { id: ed.event.id };
+      if (calendar !== ed.event.calendar) input.calendar = calendar;
+      if (title !== ed.event.title) input.title = title;
+      if (allDayChanged) {
+        input.start = start;
+        input.end = end;
+        input.allDay = !!ed.allDay;
+      } else {
+        if (startChanged) input.start = start;
+        if (endChanged) input.end = end;
+      }
+      const nextLoc = (ed.location ?? "").trim();
+      if (nextLoc !== (ed.origLocation ?? "").trim()) input.location = nextLoc;
+      const nextNotes = (ed.notes ?? "").trim();
+      if (nextNotes !== (ed.origNotes ?? "").trim()) input.notes = nextNotes;
+      const origAtt = Array.isArray(ed.event.attendees) ? ed.event.attendees : [];
+      // Compare against captured raw input before parsing/deduplicating (Council S3).
+      const attendeesEdited = (ed.attendees ?? "").trim() !== (ed.origAttendees ?? "").trim();
+      if (attendeesEdited && !sameStringList(attendees, origAtt)) input.attendees = attendees;
+      if (Object.keys(input).length === 1) {
+        openEditor = null;
+        render();
+        return;
+      }
+      if (canNotify && (origAtt.length > 0 || attendees.length > 0)) {
+        input.notify = !!ed.notify;
+      }
+      ed.busy = true;
+      ed.error = null;
+      render();
+      try {
+        await invokeCalendarOp(h.api, h.seg, source, "change", input, srcKinds?.change ?? "mutation");
+        openEditor = null;
+        await refreshOneSourceEvents(source, visit, true);
+        render();
+      } catch (e) {
+        if (openEditor === ed) {
+          ed.busy = false;
+          ed.error = e?.message ?? String(e);
+          render();
+        }
+      }
+      return;
+    }
+
+    ed.busy = true;
+    ed.error = null;
+    render();
+    try {
+      const input = { calendar, title, start, end, allDay: !!ed.allDay };
+      if (ed.location.trim()) input.location = ed.location.trim();
+      if (ed.notes.trim()) input.notes = ed.notes.trim();
+      if (attendees.length) {
+        input.attendees = attendees;
+        if (canNotify) input.notify = !!ed.notify;
+      }
+      await invokeCalendarOp(h.api, h.seg, source, "add", input, srcKinds?.add ?? "mutation");
+      if (openEditor === ed) openEditor = null;
+      await refreshOneSourceEvents(source, visit, true);
+      render();
+    } catch (e) {
+      if (openEditor === ed) {
+        ed.busy = false;
+        ed.error = e?.message ?? String(e);
+        render();
+      }
+    }
+  }
+
+  async function deleteCalendarEvent(ev) {
+    if (!ev?.canDelete || busyKey) return;
+    busyKey = ev.key;
+    actionError = null;
+    render();
+    const srcKinds = calendarSources.get(ev.source)?.kinds;
+    const input = { id: ev.id };
+    if (srcSupportsNotify(ev.source) && (ev.attendees?.length || 0) > 0) {
+      input.notify = !!deleteNotifyGuests;
+    }
+    try {
+      await invokeCalendarOp(h.api, h.seg, ev.source, "remove", input, srcKinds?.remove ?? "mutation");
+      confirmDeleteEventKey = null;
+      deleteNotifyGuests = false;
+      if (openEventKey === ev.key) openEventKey = null;
+      await refreshOneSourceEvents(ev.source, visit, true);
+    } catch (e) {
+      actionError = { key: ev.key, message: e?.message ?? String(e), billing: isSpendingLimitError(e) };
+    } finally {
+      busyKey = null;
+      render();
     }
   }
 
@@ -559,15 +1131,14 @@ export function createSchedulesPage(page, h) {
   function showTab(t) {
     tab = t;
     writeStore(TAB_KEY, t);
-    openItemKey = null;
-    openOverflow = null;
-    confirmDeleteKey = null;
-    confirmPauseKey = null;
+    clearPopovers();
     render();
-    // S2: Switching from List -> Calendar triggers history load if not fetched yet.
+    // S2: Switching from List -> Calendar triggers history load and Calendar Source discovery.
     if (tab === "calendar") {
       const { rows } = scheduleRows(answers);
       if (rows.length) loadHistoryBatch(rows, visit, false);
+      discoverCalendarSources(visit);
+      refreshCalendarEvents(visit, false);
     }
   }
 
@@ -597,8 +1168,9 @@ export function createSchedulesPage(page, h) {
     todayBtn.onclick = () => {
       anchor = startOfDay(nowFn());
       miniMonth = startOfMonth(anchor);
-      openItemKey = null;
+      clearPopovers();
       render();
+      refreshCalendarEvents(visit, false);
     };
     const prevBtn = el("button", "schedules-icon-btn", "‹");
     prevBtn.type = "button";
@@ -621,13 +1193,19 @@ export function createSchedulesPage(page, h) {
       b.onclick = () => {
         view = v;
         writeStore(VIEW_KEY, v);
-        openItemKey = null;
+        clearPopovers();
         freshScroll = true;
         render();
+        refreshCalendarEvents(visit, false);
       };
       return b;
     });
     views.append(...viewButtons);
+
+    const newEventBtn = el("button", "schedules-new-ev-btn", "+ Event");
+    newEventBtn.type = "button";
+    newEventBtn.hidden = true;
+    newEventBtn.onclick = () => openCreateEditor(anchor);
 
     const railBtn = el("button", "schedules-rail-btn", "Sources");
     railBtn.type = "button";
@@ -637,7 +1215,7 @@ export function createSchedulesPage(page, h) {
     const calNav = el("span", "schedules-cal-only");
     calNav.append(todayBtn, prevBtn, nextBtn, rangeEl, tzEl);
     const calViews = el("span", "schedules-cal-only");
-    calViews.append(views);
+    calViews.append(newEventBtn, views);
     const listSum = el("span", "schedules-list-sum");
     controls.append(calNav, listSum, spacer, calViews, railBtn);
     head.append(headLeft, controls);
@@ -697,6 +1275,7 @@ export function createSchedulesPage(page, h) {
       rangeEl,
       tzEl,
       viewButtons,
+      newEventBtn,
       railBtn,
       calPane,
       calBody,
@@ -848,9 +1427,13 @@ export function createSchedulesPage(page, h) {
       btn.onclick = () => {
         anchor = startOfDay(dayMs);
         miniMonth = startOfMonth(anchor);
-        openItemKey = null;
-        if (tab === "calendar") render();
-        else showTab("calendar");
+        clearPopovers();
+        if (tab === "calendar") {
+          render();
+          refreshCalendarEvents(visit, false);
+        } else {
+          showTab("calendar");
+        }
       };
       grid.append(btn);
     }
@@ -907,28 +1490,82 @@ export function createSchedulesPage(page, h) {
     makeGroup("Agents", agents);
     makeGroup("Apps", apps);
 
-    // Seamless extension point for FIN-1100 pluggable Calendar Sources.
+    // Calendar Sources (FIN-1100): every owned fragment implementing Calendar Source v1
+    // (plus any static h.calendarSources() passed by tests/embedders).
+    const discoveredSources = [...calendarSources.values()];
     const extSources = typeof h.calendarSources === "function" ? h.calendarSources() : [];
-    if (extSources.length) {
-      const g = el("div", "schedules-rail-group");
-      g.append(el("h2", null, "Calendars"));
-      for (const src of extSources) {
+    const hasWritable = creatableCalendars().length > 0;
+    const calGroup = el("div", "schedules-rail-group");
+    calGroup.append(el("h2", null, "Calendars"));
+    const showSourceTag = discoveredSources.length > 1;
+    for (const src of discoveredSources) {
+      if (src.failed && !src.calendars.length) {
+        calGroup.append(h.named(el("p", "muted schedules-rail-note"), src.fragment, (t) => `${t} did not load`));
+        continue;
+      }
+      for (const cal of src.calendars) {
         const lbl = el("label", "schedules-rail-check");
-        setStyle(lbl, "--c", src.color ?? hashColor(src.id));
+        lbl.dataset.calKey = cal.key;
+        setStyle(lbl, "--c", cal.color);
         const cb = el("input");
         cb.type = "checkbox";
-        cb.checked = !hiddenSources.has(src.id);
+        cb.checked = isCalChecked(cal);
         cb.onchange = () => {
-          if (cb.checked) hiddenSources.delete(src.id);
-          else hiddenSources.add(src.id);
-          writeStore(HIDDEN_KEY, JSON.stringify([...hiddenSources]));
+          setCalChecked(cal, cb.checked);
           render();
+          // Check active in-flight calendar set as well as completed response so
+          // re-checking a calendar during an excluding fetch still loads it (Council S6).
+          const covered = src.inFlightCalendars
+            ? src.inFlightCalendars.has(cal.id)
+            : src.loadedCalendars?.has(cal.id) && !src.truncated;
+          if (cb.checked && !covered) {
+            refreshOneSourceEvents(src.fragment, visit, true);
+          }
         };
-        lbl.append(cb, el("span", "schedules-rail-name", src.name));
-        g.append(lbl);
+        const nameWrap = el("span", "schedules-rail-name");
+        const titleText = showSourceTag && labelOf(src.fragment) !== cal.name
+          ? `${cal.name} · ${labelOf(src.fragment)}`
+          : cal.name;
+        nameWrap.textContent = titleText;
+        lbl.append(cb, nameWrap);
+        if (!cal.writable) {
+          lbl.append(el("span", "schedules-rail-ro", "Read-only"));
+        }
+        calGroup.append(lbl);
       }
-      nodes.push(g);
+      if (src.truncated) {
+        calGroup.append(h.named(el("p", "muted schedules-rail-note"), src.fragment, (t) => `${t}: showing partial events (range limit reached)`));
+      }
+      if (src.failed) {
+        calGroup.append(h.named(el("p", "muted schedules-rail-note"), src.fragment, (t) => `${t} did not load`));
+      }
     }
+    for (const src of extSources) {
+      const lbl = el("label", "schedules-rail-check");
+      setStyle(lbl, "--c", src.color ?? hashColor(src.id));
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.checked = !hiddenSources.has(src.id);
+      cb.onchange = () => {
+        if (cb.checked) hiddenSources.delete(src.id);
+        else hiddenSources.add(src.id);
+        writeStore(HIDDEN_KEY, JSON.stringify([...hiddenSources]));
+        render();
+      };
+      lbl.append(cb, el("span", "schedules-rail-name", src.name));
+      calGroup.append(lbl);
+    }
+    if (!hasWritable && sourcesDiscovered) {
+      const addCalBtn = el("button", "schedules-rail-add", creatingCalendar ? "Creating calendar…" : "+ Personal calendar");
+      addCalBtn.type = "button";
+      addCalBtn.disabled = creatingCalendar;
+      addCalBtn.onclick = () => createPersonalCalendar();
+      calGroup.append(addCalBtn);
+      if (createCalendarError) {
+        calGroup.append(el("div", "schedules-inline-error", createCalendarError));
+      }
+    }
+    nodes.push(calGroup);
 
     const pausedCount = rows.filter((r) => r.paused).length;
     if (pausedCount > 0) {
@@ -952,24 +1589,286 @@ export function createSchedulesPage(page, h) {
   }
 
   function openPopoverFor(item) {
+    clearPopovers();
     openItemKey = item.key;
-    openOverflow = null;
-    confirmDeleteKey = null;
-    confirmPauseKey = null;
     actionError = null;
     ensureHistory(item, visit);
     render();
   }
 
-  function openOverflowFor(at, list) {
-    openItemKey = null;
-    openOverflow = { at, items: list };
-    confirmDeleteKey = null;
-    confirmPauseKey = null;
+  function openEventPopover(ev) {
+    clearPopovers();
+    openEventKey = ev.key;
+    actionError = null;
     render();
   }
 
+  function openOverflowFor(at, list) {
+    clearPopovers();
+    openOverflow = { at, items: list };
+    render();
+  }
+
+  function renderEventEditorPopover(ed) {
+    const cals = ed.mode === "edit"
+      ? (calendarSources.get(ed.event.source)?.calendars.filter((c) => c.canUpdate) ?? [])
+      : creatableCalendars();
+    const chosenCal = cals.find((c) => c.key === ed.calKey) ?? cals[0];
+    // The minute tick and every source that answers render the page again:
+    // an editor already drawn for the same state keeps its fields, focus and
+    // caret (every field writes through to `ed` as it is typed).
+    const shape = editorShape(ed, cals);
+    if (parts.popover._editor === ed && parts.popover._shape === shape && !parts.popover.hidden) return;
+    parts.popover._editor = ed;
+    parts.popover._shape = shape;
+    parts.popover.hidden = false;
+    setStyle(parts.popover, "--c", chosenCal?.color ?? "#80afe9");
+
+    const head = el("div", "schedules-pop-head");
+    const swatch = el("span", "schedules-pop-swatch");
+    const titles = el("div", "schedules-pop-titles");
+    titles.append(el("h3", null, ed.mode === "edit" ? "Edit event" : "New event"));
+    const closeBtn = el("button", "schedules-icon-btn schedules-pop-close", "×");
+    closeBtn.type = "button";
+    setAttr(closeBtn, "aria-label", "Close");
+    closeBtn.onclick = () => { openEditor = null; render(); };
+    head.append(swatch, titles, closeBtn);
+
+    const form = el("form", "schedules-ev-form");
+    form.onsubmit = (e) => {
+      e?.preventDefault?.();
+      submitEventEditor();
+    };
+
+    const titleIn = el("input", "schedules-ev-input");
+    titleIn.type = "text";
+    titleIn.placeholder = "Event title";
+    titleIn.maxLength = 200;
+    titleIn.value = ed.title;
+    setAttr(titleIn, "aria-label", "Event title");
+    titleIn.oninput = () => { ed.title = titleIn.value; };
+    form.append(titleIn);
+
+    if (cals.length) {
+      const calSel = el("select", "schedules-ev-select");
+      setAttr(calSel, "aria-label", "Calendar");
+      for (const c of cals) {
+        const opt = el("option", null, `${c.name} (${labelOf(c.source)})`);
+        opt.value = c.key;
+        calSel.append(opt);
+      }
+      calSel.value = chosenCal ? chosenCal.key : "";
+      calSel.onchange = () => { ed.calKey = calSel.value; render(); };
+      form.append(calSel);
+    }
+
+    const allDayLbl = el("label", "schedules-ev-check");
+    const allDayCb = el("input");
+    allDayCb.type = "checkbox";
+    allDayCb.checked = !!ed.allDay;
+    allDayCb.onchange = () => {
+      ed.allDay = allDayCb.checked;
+      render();
+    };
+    allDayLbl.append(allDayCb, el("span", null, "All day"));
+    form.append(allDayLbl);
+
+    const timeRow = el("div", "schedules-ev-row");
+    const startIn = el("input", "schedules-ev-input");
+    const endIn = el("input", "schedules-ev-input");
+    if (ed.allDay) {
+      startIn.type = "date";
+      endIn.type = "date";
+      startIn.value = ed.startDate;
+      endIn.value = ed.endDate;
+      setAttr(startIn, "aria-label", "Start date");
+      setAttr(endIn, "aria-label", "End date");
+      startIn.oninput = () => { ed.startDate = startIn.value; };
+      endIn.oninput = () => { ed.endDate = endIn.value; };
+    } else {
+      startIn.type = "datetime-local";
+      endIn.type = "datetime-local";
+      startIn.value = ed.startDT;
+      endIn.value = ed.endDT;
+      setAttr(startIn, "aria-label", "Start time");
+      setAttr(endIn, "aria-label", "End time");
+      startIn.oninput = () => { ed.startDT = startIn.value; };
+      endIn.oninput = () => { ed.endDT = endIn.value; };
+    }
+    const field = (text, input) => {
+      const lbl = el("label", "schedules-ev-field");
+      lbl.append(el("span", null, text), input);
+      return lbl;
+    };
+    timeRow.append(field("Start", startIn), field("End", endIn));
+    form.append(timeRow);
+
+    const locIn = el("input", "schedules-ev-input");
+    locIn.type = "text";
+    locIn.placeholder = "Location (optional)";
+    locIn.maxLength = 200;
+    locIn.value = ed.location;
+    setAttr(locIn, "aria-label", "Location");
+    locIn.oninput = () => { ed.location = locIn.value; };
+    form.append(locIn);
+
+    const attIn = el("input", "schedules-ev-input");
+    attIn.type = "text";
+    attIn.placeholder = "Invite attendees (comma-separated emails, optional)";
+    attIn.maxLength = 1000;
+    attIn.value = ed.attendees ?? "";
+    setAttr(attIn, "aria-label", "Attendees");
+    const chosenSource = ed.mode === "edit" ? ed.event.source : chosenCal?.source;
+    const canNotify = chosenSource ? srcSupportsNotify(chosenSource) : false;
+    const hasGuestsNow = () =>
+      parseAttendeesInput(ed.attendees ?? "").length > 0
+      || (ed.mode === "edit" && (ed.event.attendees?.length || 0) > 0);
+    let notifyLbl = null;
+    if (canNotify) {
+      notifyLbl = el("label", "schedules-ev-check");
+      const notifyCb = el("input");
+      notifyCb.type = "checkbox";
+      notifyCb.checked = !!ed.notify;
+      notifyCb.onchange = () => { ed.notify = notifyCb.checked; };
+      setAttr(notifyCb, "aria-label", ed.mode === "edit" ? "Notify guests of changes" : "Email invitations to guests");
+      notifyLbl.append(notifyCb, el("span", null, ed.mode === "edit" ? "Notify guests of changes" : "Email invitations to guests"));
+      notifyLbl.hidden = !hasGuestsNow();
+    }
+    attIn.oninput = () => {
+      ed.attendees = attIn.value;
+      if (notifyLbl) notifyLbl.hidden = !hasGuestsNow();
+    };
+    form.append(attIn);
+    if (notifyLbl) form.append(notifyLbl);
+
+    const notesIn = el("textarea", "schedules-ev-textarea");
+    notesIn.placeholder = "Notes (optional)";
+    notesIn.rows = 2;
+    notesIn.maxLength = 4000;
+    notesIn.value = ed.notes;
+    setAttr(notesIn, "aria-label", "Notes");
+    notesIn.oninput = () => { ed.notes = notesIn.value; };
+    form.append(notesIn);
+
+    if (ed.error) form.append(el("div", "schedules-inline-error", ed.error));
+
+    const acts = el("div", "schedules-pop-acts");
+    const cancelBtn = el("button", "schedules-act", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.onclick = () => { openEditor = null; render(); };
+    const saveBtn = el("button", "schedules-act primary", ed.busy ? "Saving…" : ed.mode === "edit" ? "Save changes" : "Create event");
+    saveBtn.type = "submit";
+    saveBtn.disabled = !!ed.busy;
+    acts.append(cancelBtn, saveBtn);
+    form.append(acts);
+
+    parts.popover.replaceChildren(head, form);
+  }
+
+  function renderEventDetailPopover(ev) {
+    parts.popover.hidden = false;
+    setStyle(parts.popover, "--c", ev.color);
+
+    const head = el("div", "schedules-pop-head");
+    const swatch = el("span", "schedules-pop-swatch");
+    const titles = el("div", "schedules-pop-titles");
+    const sub = el("div", "schedules-pop-sub", `${ev.calendarName || "Calendar"} · `);
+    sub.append(h.named(el("span"), ev.source));
+    if (!ev.canUpdate && !ev.canDelete) sub.append(el("span", "schedules-chip", "Read-only"));
+    titles.append(el("h3", null, ev.title), sub);
+    const closeBtn = el("button", "schedules-icon-btn schedules-pop-close", "×");
+    closeBtn.type = "button";
+    setAttr(closeBtn, "aria-label", "Close");
+    closeBtn.onclick = () => { openEventKey = null; confirmDeleteEventKey = null; render(); };
+    head.append(swatch, titles, closeBtn);
+
+    const meta = el("div", "schedules-pop-meta");
+    meta.append(el("div", "schedules-pop-cadence", formatEventTimeRange(ev)));
+    if (ev.location) meta.append(el("div", "schedules-pop-next", `Location: ${ev.location}`));
+    if (ev.attendees?.length) meta.append(el("div", "schedules-pop-next", `Attendees: ${ev.attendees.join(", ")}`));
+    if (ev.notes) meta.append(el("div", "schedules-pop-prompt", ev.notes));
+
+    const nodes = [head, meta];
+    if (actionError && actionError.key === ev.key) {
+      const errLine = el("div", "schedules-inline-error", actionError.message);
+      if (actionError.billing && typeof h.openBilling === "function") {
+        const bill = el("button", "schedules-link-btn", "Open billing");
+        bill.type = "button";
+        bill.onclick = () => h.openBilling();
+        errLine.append(bill);
+      }
+      nodes.push(errLine);
+    }
+
+    const acts = el("div", "schedules-pop-acts");
+    if (confirmDeleteEventKey === ev.key && ev.canDelete) {
+      acts.append(el("span", "schedules-pop-confirm-text", "Delete this event?"));
+      if (srcSupportsNotify(ev.source) && (ev.attendees?.length || 0) > 0) {
+        const notifyLbl = el("label", "schedules-ev-check");
+        const notifyCb = el("input");
+        notifyCb.type = "checkbox";
+        notifyCb.checked = !!deleteNotifyGuests;
+        notifyCb.onchange = () => { deleteNotifyGuests = notifyCb.checked; };
+        setAttr(notifyCb, "aria-label", "Notify guests of cancellation");
+        notifyLbl.append(notifyCb, el("span", null, "Notify guests of cancellation"));
+        nodes.push(notifyLbl);
+      }
+      const cancel = el("button", "schedules-act", "Cancel");
+      cancel.type = "button";
+      cancel.onclick = () => { confirmDeleteEventKey = null; deleteNotifyGuests = false; render(); };
+      const confirm = el("button", "schedules-act danger", "Delete");
+      confirm.type = "button";
+      confirm.disabled = busyKey === ev.key;
+      confirm.onclick = () => deleteCalendarEvent(ev);
+      acts.append(cancel, confirm);
+    } else {
+      if (ev.canUpdate) {
+        const editBtn = el("button", "schedules-act", "Edit");
+        editBtn.type = "button";
+        editBtn.onclick = () => openEditEditor(ev);
+        acts.append(editBtn);
+      }
+      const openFragBtn = el("button", "schedules-link-btn", "Open calendar →");
+      openFragBtn.type = "button";
+      openFragBtn.onclick = () => {
+        openEventKey = null;
+        h.openApp(ev.source);
+        h.leaveSidebar();
+      };
+      acts.append(openFragBtn);
+      if (ev.canDelete) {
+        const delBtn = el("button", "schedules-act danger", "Delete");
+        delBtn.type = "button";
+        delBtn.disabled = busyKey === ev.key;
+        delBtn.onclick = () => { confirmDeleteEventKey = ev.key; deleteNotifyGuests = false; render(); };
+        acts.append(delBtn);
+      }
+    }
+    nodes.push(acts);
+    parts.popover.replaceChildren(...nodes);
+  }
+
+  // What an editor's fields are drawn from; a change redraws it.
+  function editorShape(ed, cals) {
+    return JSON.stringify([ed.mode, ed.calKey, !!ed.allDay, !!ed.busy, ed.error ?? "", cals.map((c) => [c.key, c.name, c.color, c.source])]);
+  }
+
   function renderPopover(rows) {
+    if (openEditor) {
+      renderEventEditorPopover(openEditor);
+      return;
+    }
+    parts.popover._editor = null;
+
+    if (openEventKey) {
+      const ev = allEvents().find((e) => e.key === openEventKey);
+      if (ev) {
+        renderEventDetailPopover(ev);
+        return;
+      }
+      openEventKey = null;
+    }
+
     // S10: Overflow popover listing every stacked job in a crowded slot.
     if (openOverflow && !openItemKey) {
       parts.popover.hidden = false;
@@ -1152,11 +2051,18 @@ export function createSchedulesPage(page, h) {
     parts.popover.replaceChildren(...nodes);
   }
 
-  function renderDaysView(vis, items) {
+  function renderDaysView(vis, items, events) {
     const now = nowFn();
     const todayKey = localDayKey(now);
     const { days, from, to } = vis;
     const cols = days.length;
+
+    const bandEvents = [];
+    const timedEvents = [];
+    for (const ev of events) {
+      if (isBandEvent(ev)) bandEvents.push(ev);
+      else timedEvents.push(ev);
+    }
 
     const repeatItems = [];
     const momentItems = [];
@@ -1191,6 +2097,27 @@ export function createSchedulesPage(page, h) {
       heads.append(cell);
     }
     container.append(heads);
+
+    // All-day & multi-day events strip (FIN-1100)
+    const spannedBand = bandEvents.map((ev) => ({ ev, span: spanAcrossDays(ev, days) })).filter((x) => x.span);
+    if (spannedBand.length) {
+      const adBand = el("div", "schedules-allday-band");
+      setStyle(adBand, "--cols", String(cols));
+      const adGutter = el("div", "schedules-band-gutter", "All-day");
+      setStyle(adGutter, "grid-row", `1 / span ${spannedBand.length}`);
+      adBand.append(adGutter);
+      for (const { ev, span } of spannedBand) {
+        const bar = el("button", "schedules-allday-bar");
+        bar.type = "button";
+        bar.dataset.eventKey = ev.key;
+        setStyle(bar, "--c", ev.color);
+        setStyle(bar, "grid-column", `${span.startCol + 1} / span ${span.span}`);
+        bar.append(el("span", "schedules-allday-title", ev.title));
+        bar.onclick = () => openEventPopover(ev);
+        adBand.append(bar);
+      }
+      container.append(adBand);
+    }
 
     // Pinned Repeating Band (Option A: > 4 fires/day)
     if (repeatItems.length) {
@@ -1264,6 +2191,16 @@ export function createSchedulesPage(page, h) {
       const col = el("div", "schedules-day-col");
       const k = localDayKey(dayMs);
       if (dayEnd <= now) toggleClass(col, "is-past-day", true);
+      const canAddHere = creatableCalendars().length > 0;
+      if (canAddHere) {
+        col.onclick = (clickEv) => {
+          if (clickEv?.target && clickEv.target !== col) return;
+          const rect = col.getBoundingClientRect?.();
+          const relY = rect && typeof clickEv?.clientY === "number" ? clickEv.clientY - rect.top : 9 * HOUR_PX;
+          const hr = Math.max(0, Math.min(23, Math.floor(relY / HOUR_PX)));
+          openCreateEditor(dayMs, hr);
+        };
+      }
 
       // Past veil + red "now" line on today — local clock minutes for DST parity with pins (S9)
       if (k === todayKey) {
@@ -1275,6 +2212,40 @@ export function createSchedulesPage(page, h) {
         const line = el("div", "schedules-now-line");
         setStyle(line, "top", `${nowPx}px`);
         col.append(veil, line);
+      }
+
+      // Calendar Source duration event blocks (FIN-1100): visually distinct
+      // tinted blocks spanning start -> end beneath single-line routine pins.
+      const laidEvents = layoutTimedEvents(timedEvents, dayMs, dayEnd);
+      for (const { ev, clipStart, clipEnd, lane, lanes } of laidEvents) {
+        const sd = new Date(clipStart);
+        const startMins = clipStart <= dayMs ? 0 : sd.getHours() * 60 + sd.getMinutes();
+        const durationMins = Math.max(20, Math.round((clipEnd - clipStart) / 60_000));
+        if (earliestMinute === null || startMins < earliestMinute) earliestMinute = startMins;
+        const topPx = Math.max(0, Math.min(24 * HOUR_PX - 22, Math.round((startMins / 60) * HOUR_PX)));
+        const heightPx = Math.max(22, Math.min(24 * HOUR_PX - topPx, Math.round((durationMins / 60) * HOUR_PX) - 2));
+        const block = el("button", "schedules-ev-block");
+        block.type = "button";
+        block.dataset.eventKey = ev.key;
+        setStyle(block, "--c", ev.color);
+        setStyle(block, "top", `${topPx}px`);
+        setStyle(block, "height", `${heightPx}px`);
+        setStyle(block, "left", `calc(${(lane / lanes) * 100}% + 3px)`);
+        setStyle(block, "width", `calc(${100 / lanes}% - 6px)`);
+        if (ev.end <= now) toggleClass(block, "is-past", true);
+        if (!ev.canUpdate && !ev.canDelete) toggleClass(block, "is-ro", true);
+        block.append(el("span", "schedules-ev-title", ev.title));
+        if (heightPx >= 34) {
+          block.append(el("span", "schedules-ev-time", `${formatTimeShort(ev.start)} – ${formatTimeShort(ev.end)}`));
+        }
+        if (heightPx >= 52 && ev.location) {
+          block.append(el("span", "schedules-ev-loc", ev.location));
+        }
+        block.onclick = (e) => {
+          e?.stopPropagation?.();
+          openEventPopover(ev);
+        };
+        col.append(block);
       }
 
       // Collect pins for this day:
@@ -1365,7 +2336,7 @@ export function createSchedulesPage(page, h) {
     return container;
   }
 
-  function renderMonthView(vis, items) {
+  function renderMonthView(vis, items, events) {
     const now = nowFn();
     const todayKey = localDayKey(now);
     const curMonth = new Date(vis.monthStart).getMonth();
@@ -1415,29 +2386,58 @@ export function createSchedulesPage(page, h) {
             const futureT = showFuture ? cls.times.find((t) => t >= d0 && t < d1 && t > now) : null;
             // S5: Use recorded run timestamp for past runs, projected time only for strictly future runs.
             const at = futureT ?? pastDayRuns[0]?.at ?? d0;
-            dayChips[di].push({ item, at, failed });
+            dayChips[di].push({ kind: "schedule", item, at, failed });
           }
         }
       }
+
+      // Overlay Calendar Source events in Month view (FIN-1100):
+      // all-day / multi-day spans go in weekBars; single-day timed events in dayChips.
+      for (const ev of events) {
+        if (ev.end <= weekFrom || ev.start >= weekTo) continue;
+        if (isBandEvent(ev)) {
+          const sp = spanAcrossDays(ev, weekDays);
+          if (sp) weekBars.push({ kind: "event", ev, startCol: sp.startCol, span: sp.span });
+        } else {
+          for (let di = 0; di < 7; di++) {
+            const d0 = weekDays[di];
+            const d1 = addDays(d0, 1);
+            if (ev.end > d0 && ev.start < d1) {
+              dayChips[di].push({ kind: "event", ev, at: Math.max(ev.start, d0) });
+            }
+          }
+        }
+      }
+
+      for (const list of dayChips) list.sort((a, b) => a.at - b.at);
 
       if (weekBars.length) {
         const barsGrid = el("div", "schedules-month-bars");
         for (const b of weekBars.slice(0, 3)) {
           const bar = el("button", "schedules-month-bar");
           bar.type = "button";
-          setStyle(bar, "--c", colorFor(b.item.fragment));
-          setStyle(bar, "grid-column", `${b.startCol} / span ${b.span}`);
-          if (b.item.kind === "cron") toggleClass(bar, "is-app", true);
-          if (b.item.paused) toggleClass(bar, "is-paused", true);
-          if (b.failed) toggleClass(bar, "is-failed", true);
-          bar.append(el("span", "name", b.item.name));
-          if (b.failed) bar.append(el("span", "schedules-pin-mark is-failed", "!"));
-          bar.onclick = () => openPopoverFor(b.item);
+          if (b.kind === "event") {
+            bar.dataset.eventKey = b.ev.key;
+            setStyle(bar, "--c", b.ev.color);
+            setStyle(bar, "grid-column", `${b.startCol} / span ${b.span}`);
+            toggleClass(bar, "is-event", true);
+            bar.append(el("span", "name", b.ev.title));
+            bar.onclick = () => openEventPopover(b.ev);
+          } else {
+            setStyle(bar, "--c", colorFor(b.item.fragment));
+            setStyle(bar, "grid-column", `${b.startCol} / span ${b.span}`);
+            if (b.item.kind === "cron") toggleClass(bar, "is-app", true);
+            if (b.item.paused) toggleClass(bar, "is-paused", true);
+            if (b.failed) toggleClass(bar, "is-failed", true);
+            bar.append(el("span", "name", b.item.name));
+            if (b.failed) bar.append(el("span", "schedules-pin-mark is-failed", "!"));
+            bar.onclick = () => openPopoverFor(b.item);
+          }
           barsGrid.append(bar);
         }
         if (weekBars.length > 3) {
           // the rest of this week's bars are in its Week (a phone's Day) view
-          const extra = el("button", "schedules-month-more-bars", `+${weekBars.length - 3} repeating`);
+          const extra = el("button", "schedules-month-more-bars", `+${weekBars.length - 3} more`);
           extra.type = "button";
           setStyle(extra, "grid-column", "1 / span 7");
           extra.onclick = () => {
@@ -1447,9 +2447,9 @@ export function createSchedulesPage(page, h) {
             writeStore(VIEW_KEY, view);
             miniMonth = startOfMonth(anchor);
             freshScroll = true;
-            openItemKey = null;
-            openOverflow = null;
+            clearPopovers();
             render();
+            refreshCalendarEvents(visit, false);
           };
           barsGrid.append(extra);
         }
@@ -1472,17 +2472,26 @@ export function createSchedulesPage(page, h) {
           writeStore(VIEW_KEY, "day");
           freshScroll = true;
           render();
+          refreshCalendarEvents(visit, false);
         };
         cell.append(num);
         const chips = dayChips[di];
         for (const ch of chips.slice(0, 3)) {
           const chip = el("button", "schedules-month-chip");
           chip.type = "button";
-          setStyle(chip, "--c", colorFor(ch.item.fragment));
-          if (ch.item.paused) toggleClass(chip, "is-paused", true);
-          if (ch.failed) toggleClass(chip, "is-failed", true);
-          chip.append(el("span", "time", formatTimeShort(ch.at)), el("span", "name", ch.item.name));
-          chip.onclick = () => openPopoverFor(ch.item);
+          if (ch.kind === "event") {
+            chip.dataset.eventKey = ch.ev.key;
+            setStyle(chip, "--c", ch.ev.color);
+            toggleClass(chip, "is-event", true);
+            chip.append(el("span", "time", formatTimeShort(ch.at)), el("span", "name", ch.ev.title));
+            chip.onclick = () => openEventPopover(ch.ev);
+          } else {
+            setStyle(chip, "--c", colorFor(ch.item.fragment));
+            if (ch.item.paused) toggleClass(chip, "is-paused", true);
+            if (ch.failed) toggleClass(chip, "is-failed", true);
+            chip.append(el("span", "time", formatTimeShort(ch.at)), el("span", "name", ch.item.name));
+            chip.onclick = () => openPopoverFor(ch.item);
+          }
           cell.append(chip);
         }
         if (chips.length > 3) {
@@ -1500,14 +2509,38 @@ export function createSchedulesPage(page, h) {
     return wrap;
   }
 
+  // One line per calendar source that did not load, above the grid: its
+  // reason in its own words and a Retry (the rail, closed on a phone, is not
+  // where a failure can hide).
+  function sourceBanners() {
+    const out = [];
+    for (const src of calendarSources.values()) {
+      if (!src.failed) continue;
+      const banner = el("div", "schedules-src-banner");
+      banner.dataset.source = src.fragment;
+      setAttr(banner, "role", "status");
+      const text = el("span", "schedules-src-banner-text");
+      text.append(h.named(el("b"), src.fragment, (t) => `${t} did not load`));
+      if (src.error) text.append(el("span", null, ` · ${src.error}`));
+      const retry = el("button", "schedules-act", src.retrying ? "Retrying…" : "Retry");
+      retry.type = "button";
+      retry.disabled = !!src.retrying;
+      retry.onclick = () => retrySource(src.fragment);
+      banner.append(text, retry);
+      out.push(banner);
+    }
+    return out;
+  }
+
   function renderCalendar(rows) {
     parts.rangeEl.textContent = rangeHeading();
     parts.tzEl.textContent = localTimeZoneLabel(nowFn());
     for (const b of parts.viewButtons) setAttr(b, "aria-pressed", String(b.dataset.view === view));
+    parts.newEventBtn.hidden = creatableCalendars().length === 0;
     renderRail(rows);
 
-    if (!rows.length && !reading) {
-      parts.calMain.replaceChildren(el("p", "muted schedules-empty schedules-cal-empty", "No schedules yet. Ask your agent below to set up a daily briefing or routine."));
+    if (!rows.length && !calendarSources.size && !reading && !sourcesDiscovering) {
+      parts.calMain.replaceChildren(el("p", "muted schedules-empty schedules-cal-empty", "No schedules or calendars yet. Ask your agent below or add a personal calendar from Sources."));
       renderPopover(rows);
       return;
     }
@@ -1522,6 +2555,7 @@ export function createSchedulesPage(page, h) {
       const hist = historyFor(item);
       visibleItems.push({ item, cron, cls, hist });
     }
+    const visEvents = visibleEvents(vis.from, vis.to);
 
     // S11: Capture scrollTop before replacing calMain so history responses and
     // minute ticks never jump the user back to the top. A grid still where the
@@ -1539,8 +2573,8 @@ export function createSchedulesPage(page, h) {
         scrollMine = null;
       }
     }
-    const body = view === "month" ? renderMonthView(vis, visibleItems) : renderDaysView(vis, visibleItems);
-    parts.calMain.replaceChildren(body);
+    const body = view === "month" ? renderMonthView(vis, visibleItems, visEvents) : renderDaysView(vis, visibleItems, visEvents);
+    parts.calMain.replaceChildren(...sourceBanners(), body);
     // Apply scrollTop AFTER mounting into DOM so browsers don't clamp it to 0 (S11).
     const mountedScroll = parts.calMain.querySelector?.(".schedules-grid-scroll");
     if (mountedScroll && typeof mountedScroll.scrollTop === "number" && typeof body._scrollTarget === "number") {
@@ -1612,6 +2646,9 @@ export function createSchedulesPage(page, h) {
     chanRecordsCache = new Map();
     workRecordsCache = new Map();
     historyInflight = new Set();
+    calendarSources = new Map();
+    sourcesDiscovered = false;
+    sourcesDiscovering = false;
     const names = h.fragments().filter(asked).map((f) => f.name);
     reading = names.length;
     let next = 0;
@@ -1625,20 +2662,18 @@ export function createSchedulesPage(page, h) {
     await Promise.all(Array.from({ length: Math.min(READS_AT_ONCE, names.length) }, worker));
     if (mine !== visit) return;
     render();
-    // Background history fetch once schedules are known (only when on calendar view)
-    const { rows } = scheduleRows(answers);
-    if (rows.length && tab === "calendar") {
-      loadHistoryBatch(rows, mine);
+    // Background history fetch & Calendar Source v1 discovery (only when on calendar view)
+    if (tab === "calendar") {
+      const { rows } = scheduleRows(answers);
+      if (rows.length) loadHistoryBatch(rows, mine);
+      discoverCalendarSources(mine);
     }
   }
 
   function onKey(ev) {
     if (ev.key !== "Escape") return;
-    if (openItemKey || openOverflow) {
-      openItemKey = null;
-      openOverflow = null;
-      confirmDeleteKey = null;
-      confirmPauseKey = null;
+    if (openItemKey || openEventKey || openEditor || openOverflow) {
+      clearPopovers();
       render();
     } else if (shown && isNarrow() && railShown()) {
       setRail(false);
@@ -1656,11 +2691,9 @@ export function createSchedulesPage(page, h) {
       savedScrollTop = null;
       scrollMine = null;
       drawerOpen = false;
-      openItemKey = null;
-      openOverflow = null;
-      confirmDeleteKey = null;
-      confirmPauseKey = null;
+      clearPopovers();
       actionError = null;
+      createCalendarError = null;
       anchor = startOfDay(nowFn());
       miniMonth = startOfMonth(anchor);
       globalThis.addEventListener?.("keydown", onKey);
@@ -1670,10 +2703,10 @@ export function createSchedulesPage(page, h) {
         tickTimer = setInterval(() => {
           if (!shown || tab !== "calendar") return;
           render();
-          // S2: Refresh history quietly as the now-line advances so newly
-          // completed runs appear instead of vanishing behind a frozen cache.
+          // S2: Refresh history and calendar source events quietly as the now-line advances.
           const { rows } = scheduleRows(answers);
           if (rows.length) loadHistoryBatch(rows, visit, true);
+          refreshCalendarEvents(visit, true);
         }, 60_000);
         tickTimer.unref?.();
       }
@@ -1682,10 +2715,7 @@ export function createSchedulesPage(page, h) {
     close() {
       shown = false;
       ++visit;
-      openItemKey = null;
-      openOverflow = null;
-      confirmDeleteKey = null;
-      confirmPauseKey = null;
+      clearPopovers();
       savedScrollTop = null;
       globalThis.removeEventListener?.("keydown", onKey);
       globalThis.removeEventListener?.("resize", onResize);
