@@ -105,8 +105,14 @@ issue or Drive doc), ingest writes a new dated snapshot beside the old one
 and indexes only the latest snapshot in search while keeping older snapshots
 in git for citations.
 
-A scheduled Gardener routine (your normal agent with editor access to the
-brain) sweeps new raw captures into wiki/, index.md and log.md:
+A single designated Gardener routine (by default off on empty brains,
+auto-enabled daily when the first chute is granted, quiet unless a digest
+chat is chosen, and skipped at $0 when pending is 0) sweeps new raw
+captures into wiki/, index.md and log.md:
+
+    fragment gardener status <brain>
+    fragment gardener set <brain> --cadence daily --agent <agent> [--digest-chat <chat> | --quiet]
+    fragment gardener run <brain> [--force]
 
 1. List unsynthesized captures (optionally narrowed by wiki or source):
 
@@ -123,10 +129,15 @@ brain) sweeps new raw captures into wiki/, index.md and log.md:
    capture has supersededBy set, prefer reading the latest snapshot.
 
 3. Mark the swept captures synthesized so the next routine starts after
-   them (pass "synthesized": false to re-queue a capture if needed):
+   them, passing a concise one-line summary (pass "synthesized": false
+   to re-queue a capture if needed):
 
-    fragment call <brain> ack_captures --input '{"ids": [1, 2, 3]}'
+    fragment call <brain> ack_captures --input '{"ids": [1, 2, 3], "summary": "Synthesized 3 notes into eng/wiki"}'
     fragment call <brain> ack_captures --input '{"upToId": 42, "wiki": "eng"}'
+
+4. If the routine runs in quiet mode (no digest chat configured), reply
+   with exactly [SILENT] unless an error blocked gardening. If a digest
+   chat is configured, post a brief summary of what changed there.
 
 ## Search
 

@@ -100,7 +100,16 @@ const CAPTURES_LIMIT_MAX = 200;
 const RESERVED_WIKIS = new Set(["site", "applib"]);
 const SAFE_SEGMENT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SAFE_EXTERNAL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+const SAFE_FRAGMENT_NAME = /^[a-z0-9][a-z0-9-]{0,62}--[a-z0-9]{4,16}$/;
 const ISO_DATE_PREFIX = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/;
+// Default Brain Gardening presets (UTC cron expressions).
+const GARDENER_CRONS = Object.freeze({
+  off: null,
+  hourly: "0 * * * *",
+  daily: "0 9 * * *",
+  weekly: "0 9 * * mon",
+});
+const GARDENER_SUMMARY_MAX = 500;
 
 // the fragment's own machinery, which is not the brain's knowledge
 const hidden = (p) =>
@@ -233,6 +242,81 @@ function frontmatterMatches(text, { source, externalId, contentHash }) {
     lines.includes(`external_id: ${JSON.stringify(externalId)}`) &&
     lines.includes(`content_hash: ${JSON.stringify(`sha256:${contentHash}`)}`)
   );
+}
+
+function defaultGardenerConfig() {
+  return {
+    revision: 0,
+    cadence: "off",
+    agent: null,
+    agentIdentity: null,
+    agentOwner: null,
+    digestChat: null,
+    scheduleId: null,
+    explicitlyDisabled: false,
+    autoEnabled: false,
+    lastGardenedAt: null,
+    lastSummary: null,
+    configuredBy: null,
+    configuredAt: null,
+  };
+}
+
+function normalizeFragmentOpt(value, field) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value !== "string" || !SAFE_FRAGMENT_NAME.test(value.trim())) {
+    throw new Error(`${field} must be a full fragment name (<label>--<suffix>) or null`);
+  }
+  return value.trim();
+}
+
+function normalizeIdOpt(value, field) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value !== "string" || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error(`${field} must be a single-line identity string or null`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128) throw new Error(`${field} must be 1..=128 characters`);
+  return trimmed;
+}
+
+function buildGardenerPrompt({ brain, digestChat }) {
+  const target = brain || "<this-brain>";
+  const header = brain ? `Garden brain ${brain}` : "Garden brain";
+  const delivery = digestChat
+    ? "After calling ack_captures, post a concise digest of what you synthesized and which wiki pages changed in this chat."
+    : "After calling ack_captures, reply with exactly [SILENT] so no message is posted to chat unless an error prevented gardening.";
+  return [
+    header,
+    "",
+    `Follow the brain's gardening guide (fragment call ${target} guide --input '{}'):`,
+    `1. List unsynthesized captures: fragment call ${target} pending_captures --input '{"limit":50}'. If pending is 0, stop and reply with exactly [SILENT].`,
+    "2. Read each new raw file under <wiki>/raw/ (preferring the latest snapshot if supersededBy is set), synthesize durable knowledge into <wiki>/wiki/, update <wiki>/index.md, append one dated summary entry to <wiki>/log.md, and note follow-ups in <wiki>/inventory/. Never edit files in raw/.",
+    `3. Mark swept captures synthesized with a short one-line summary: fragment call ${target} ack_captures --input '{"ids":[...],"summary":"<concise summary>"}'.`,
+    `4. ${delivery}`,
+  ].join("\n");
+}
+
+function buildGardenerRecord({ brain, digestChat }) {
+  const record = { kind: "routine", text: buildGardenerPrompt({ brain, digestChat }) };
+  if (digestChat) record.chat = digestChat;
+  return record;
+}
+
+function buildGardenerSchedule(cfg, brain) {
+  const cron = GARDENER_CRONS[cfg.cadence] ?? null;
+  if (!cron || !cfg.agent || !brain) return null;
+  return {
+    cron,
+    channel: "tasks",
+    record: buildGardenerRecord({ brain, digestChat: cfg.digestChat }),
+    when: {
+      fragment: brain,
+      op: "gardener_check",
+      input: { agent: cfg.agent, revision: cfg.revision ?? 0 },
+      field: "due",
+    },
+  };
 }
 
 // A page as its index's source: its sections, each with the headings above
@@ -1118,12 +1202,17 @@ export class App extends DurableObject {
   }
 
   // Gardener acknowledgement mutation: marks captures as synthesized (or
-  // clears synthesized_at when `synthesized: false`).
-  ack_captures({ ids = null, paths = null, upToId = null, wiki = null, source = null, synthesized = true } = {}) {
+  // clears synthesized_at when `synthesized: false`), and records
+  // `lastGardenedAt` / `lastSummary` on the brain's Gardener state.
+  ack_captures({ ids = null, paths = null, upToId = null, wiki = null, source = null, synthesized = true, summary = null } = {}) {
     const sql = this.ctx.storage.sql;
+    const cleanedSummary = typeof summary === "string" ? cleanLine(summary).slice(0, GARDENER_SUMMARY_MAX) : "";
     const hasFilter = (Array.isArray(ids) && ids.length > 0) || (Array.isArray(paths) && paths.length > 0) || Number.isSafeInteger(upToId);
-    if (!hasFilter) throw new Error("ack_captures requires ids, paths, or upToId");
-    const stamp = synthesized ? Date.now() : null;
+    if (!hasFilter && !(synthesized && cleanedSummary)) {
+      throw new Error("ack_captures requires ids, paths, upToId, or summary");
+    }
+    const now = Date.now();
+    const stamp = synthesized ? now : null;
     let updated = 0;
     if (Array.isArray(ids) && ids.length > 0) {
       for (const id of ids) {
@@ -1151,8 +1240,236 @@ export class App extends DurableObject {
       const res = sql.exec(`UPDATE captures SET synthesized_at = ? WHERE ${clauses.join(" AND ")} RETURNING id`, ...args).toArray();
       updated += res.length;
     }
+    if (synthesized && (updated > 0 || cleanedSummary)) {
+      const cfg = this.#gardenerConfig();
+      cfg.lastGardenedAt = now;
+      if (cleanedSummary) cfg.lastSummary = cleanedSummary;
+      else if (updated > 0) cfg.lastSummary = `Synthesized ${updated} capture${updated === 1 ? "" : "s"}`;
+      this.#setGardenerConfig(cfg);
+    }
     const remaining = sql.exec("SELECT COUNT(*) AS n FROM captures WHERE synthesized_at IS NULL").one().n;
     return { updated, remaining };
+  }
+
+  #gardenerConfig() {
+    const raw = this.#get("gardener");
+    if (!raw) return defaultGardenerConfig();
+    try {
+      const parsed = JSON.parse(raw);
+      return { ...defaultGardenerConfig(), ...(parsed && typeof parsed === "object" ? parsed : {}) };
+    } catch {
+      return defaultGardenerConfig();
+    }
+  }
+
+  #setGardenerConfig(cfg) {
+    this.#set("gardener", JSON.stringify(cfg));
+  }
+
+  #captureCounts() {
+    const sql = this.ctx.storage.sql;
+    const pending = sql.exec("SELECT COUNT(*) AS n FROM captures WHERE synthesized_at IS NULL").one().n;
+    const totalCaptures = sql.exec("SELECT COUNT(*) AS n FROM captures").one().n;
+    return { pending, totalCaptures };
+  }
+
+  #gardenerView(cfg, brain = null) {
+    const { pending, totalCaptures } = this.#captureCounts();
+    const cron = GARDENER_CRONS[cfg.cadence] ?? null;
+    const schedule = buildGardenerSchedule(cfg, brain);
+    const manualRecord = brain ? buildGardenerRecord({ brain, digestChat: cfg.digestChat }) : null;
+    return {
+      revision: cfg.revision ?? 0,
+      cadence: cfg.cadence,
+      cron,
+      agent: cfg.agent,
+      agentIdentity: cfg.agentIdentity,
+      agentOwner: cfg.agentOwner,
+      digestChat: cfg.digestChat,
+      scheduleId: cfg.scheduleId,
+      explicitlyDisabled: cfg.explicitlyDisabled,
+      autoEnabled: cfg.autoEnabled,
+      lastGardenedAt: cfg.lastGardenedAt,
+      lastSummary: cfg.lastSummary,
+      pending,
+      totalCaptures,
+      configuredBy: cfg.configuredBy,
+      configuredAt: cfg.configuredAt,
+      schedule,
+      manualRecord,
+    };
+  }
+
+  // Gardener status query (viewer): returns the designated Gardener config,
+  // live pending count, last gardened timestamp/summary, and schedule spec.
+  gardener_status({ brain = null } = {}) {
+    const brainName = normalizeFragmentOpt(brain, "brain");
+    return this.#gardenerView(this.#gardenerConfig(), brainName);
+  }
+
+  // Gardener configuration mutation (editor): updates cadence, designated
+  // agent, digest chat, or scheduleId. Uses monotonic `revision` and optional
+  // `expectedRevision` compare-and-swap so concurrent editors cannot clobber
+  // each other and orphaned schedules from earlier revisions never fire again.
+  // With `auto: true`, enables the default daily quiet Gardener once (e.g.
+  // when the first chute is configured) without overwriting existing config or
+  // an explicit "off" choice; `resetAuto: true` rolls back an incomplete auto
+  // enable without marking the brain explicitly disabled.
+  gardener_configure(input = {}, call) {
+    const cfg = this.#gardenerConfig();
+    cfg.revision = Number.isSafeInteger(cfg.revision) && cfg.revision >= 0 ? cfg.revision : 0;
+    const brainName = normalizeFragmentOpt(input.brain, "brain");
+    const previousAgent = cfg.agent;
+    const previousScheduleId = cfg.scheduleId;
+    const auto = input.auto === true;
+    const resetAuto = input.resetAuto === true;
+
+    if (input.expectedRevision !== undefined) {
+      if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) {
+        throw new Error("expectedRevision must be a non-negative integer");
+      }
+      if (cfg.revision !== input.expectedRevision) {
+        throw new Error(`conflict: Gardener settings changed (expected revision ${input.expectedRevision}, current is ${cfg.revision}); reload and try again`);
+      }
+    }
+
+    if (resetAuto) {
+      if (!cfg.autoEnabled || cfg.scheduleId !== null) {
+        return { changed: false, previousAgent, previousScheduleId, ...this.#gardenerView(cfg, brainName) };
+      }
+      const next = {
+        ...cfg,
+        revision: cfg.revision + 1,
+        cadence: "off",
+        agent: null,
+        agentIdentity: null,
+        agentOwner: null,
+        digestChat: null,
+        scheduleId: null,
+        explicitlyDisabled: false,
+        autoEnabled: false,
+        configuredBy: call?.principal ?? cfg.configuredBy,
+        configuredAt: Date.now(),
+      };
+      this.#setGardenerConfig(next);
+      return { changed: true, previousAgent, previousScheduleId, ...this.#gardenerView(next, brainName) };
+    }
+
+    if (auto) {
+      if (cfg.explicitlyDisabled || cfg.cadence !== "off" || cfg.agent !== null) {
+        return { changed: false, previousAgent, previousScheduleId, ...this.#gardenerView(cfg, brainName) };
+      }
+      const agent = normalizeFragmentOpt(input.agent, "agent");
+      if (!agent) throw new Error("auto gardener_configure requires agent");
+      const cadence = input.cadence !== undefined ? input.cadence : "daily";
+      if (!Object.hasOwn(GARDENER_CRONS, cadence) || cadence === "off") {
+        throw new Error("auto gardener_configure requires cadence hourly, daily, or weekly");
+      }
+      cfg.revision += 1;
+      cfg.cadence = cadence;
+      cfg.agent = agent;
+      cfg.agentIdentity = normalizeIdOpt(input.agentIdentity, "agentIdentity");
+      cfg.agentOwner = normalizeIdOpt(input.agentOwner, "agentOwner") ?? call?.principal ?? null;
+      cfg.digestChat = normalizeFragmentOpt(input.digestChat, "digestChat");
+      cfg.scheduleId = Number.isSafeInteger(input.scheduleId) && input.scheduleId >= 1 ? input.scheduleId : null;
+      cfg.explicitlyDisabled = false;
+      cfg.autoEnabled = true;
+      cfg.configuredBy = call?.principal ?? null;
+      cfg.configuredAt = Date.now();
+      this.#setGardenerConfig(cfg);
+      return { changed: true, previousAgent, previousScheduleId, ...this.#gardenerView(cfg, brainName) };
+    }
+
+    const scheduleOnly =
+      input.scheduleId !== undefined &&
+      input.cadence === undefined &&
+      input.agent === undefined &&
+      input.agentIdentity === undefined &&
+      input.agentOwner === undefined &&
+      input.digestChat === undefined;
+    if (scheduleOnly) {
+      const next = { ...cfg };
+      if (input.scheduleId === null) next.scheduleId = null;
+      else if (Number.isSafeInteger(input.scheduleId) && input.scheduleId >= 1) next.scheduleId = input.scheduleId;
+      else throw new Error("scheduleId must be a positive integer or null");
+      if (next.cadence === "off" && next.scheduleId !== null) {
+        throw new Error("cannot bind a scheduleId while Gardener cadence is off");
+      }
+      this.#setGardenerConfig(next);
+      return { changed: true, previousAgent, previousScheduleId, ...this.#gardenerView(next, brainName) };
+    }
+
+    const next = { ...cfg };
+    if (input.cadence !== undefined) {
+      if (!Object.hasOwn(GARDENER_CRONS, input.cadence)) {
+        throw new Error("cadence must be off, hourly, daily, or weekly");
+      }
+      next.cadence = input.cadence;
+    }
+    if (input.agent !== undefined) {
+      const nextAgent = normalizeFragmentOpt(input.agent, "agent");
+      if (nextAgent !== next.agent) {
+        next.agent = nextAgent;
+        next.agentIdentity = null;
+        next.agentOwner = nextAgent ? (call?.principal ?? null) : null;
+      }
+    }
+    if (input.agentIdentity !== undefined) next.agentIdentity = normalizeIdOpt(input.agentIdentity, "agentIdentity");
+    if (input.agentOwner !== undefined) next.agentOwner = normalizeIdOpt(input.agentOwner, "agentOwner") ?? (next.agent ? (call?.principal ?? null) : null);
+    if (input.digestChat !== undefined) next.digestChat = normalizeFragmentOpt(input.digestChat, "digestChat");
+    if (input.scheduleId !== undefined) {
+      if (input.scheduleId === null) next.scheduleId = null;
+      else if (Number.isSafeInteger(input.scheduleId) && input.scheduleId >= 1) next.scheduleId = input.scheduleId;
+      else throw new Error("scheduleId must be a positive integer or null");
+    } else {
+      // Any config save starts a fresh revision whose schedule must be installed
+      // and committed before Gardener health reports active.
+      next.scheduleId = null;
+    }
+    if (next.cadence !== "off" && !next.agent) {
+      throw new Error("enabling the Gardener requires a designated agent");
+    }
+    if (next.cadence === "off") {
+      next.explicitlyDisabled = true;
+      next.autoEnabled = false;
+      next.scheduleId = null;
+    } else {
+      next.explicitlyDisabled = false;
+      next.autoEnabled = false;
+    }
+    next.revision = cfg.revision + 1;
+    next.configuredBy = call?.principal ?? next.configuredBy;
+    next.configuredAt = Date.now();
+    this.#setGardenerConfig(next);
+    return { changed: true, previousAgent, previousScheduleId, ...this.#gardenerView(next, brainName) };
+  }
+
+  // Pre-fire guard query (editor role, enforced live by permit::decide for
+  // FIN-720): returns `due: true` only when gardening is active, `agent`
+  // matches the brain's single designated Gardener, `revision` matches the
+  // current Gardener configuration revision, and `pending > 0`. A stale
+  // `revision` throws (non-2xx) so neither scheduled ticks nor `force: true`
+  // can ever revive a superseded schedule.
+  gardener_check({ agent = null, revision = null } = {}) {
+    const cfg = this.#gardenerConfig();
+    const currentRev = Number.isSafeInteger(cfg.revision) && cfg.revision >= 0 ? cfg.revision : 0;
+    const { pending } = this.#captureCounts();
+    const checkedAgent = normalizeFragmentOpt(agent, "agent");
+    if (revision !== null && revision !== undefined) {
+      if (!Number.isSafeInteger(revision) || revision < 0) {
+        throw new Error("revision must be a non-negative integer or null");
+      }
+      if (currentRev !== revision) {
+        throw new Error(`stale Gardener schedule revision ${revision} (current is ${currentRev})`);
+      }
+    }
+    const active = cfg.cadence !== "off";
+    const designated = checkedAgent === null ? cfg.agent !== null : cfg.agent !== null && cfg.agent === checkedAgent;
+    if (revision !== null && revision !== undefined && (!active || !designated)) {
+      throw new Error("Gardener schedule is no longer active for this agent");
+    }
+    const due = active && designated && pending > 0;
+    return { due, pending, active, designated, revision: currentRev, revisionMatches: true, cadence: cfg.cadence, agent: cfg.agent };
   }
 
   // The brain's AGENTS.md, for an agent with the CLI.

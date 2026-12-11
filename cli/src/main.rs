@@ -2,9 +2,11 @@ mod api;
 mod apps;
 mod ask;
 mod auth;
+mod awake;
 mod blobs;
 mod codestorage;
 mod connected;
+mod gardener;
 mod home;
 mod mcp;
 mod notice;
@@ -209,7 +211,7 @@ enum Cmd {
     Init {
         /// Fragment name (also the folder name, created in the current dir)
         name: String,
-        /// Template name: todo (default) | blank | inbox | notes | calories | doc | slides | board (`fragment new --list`)
+        /// Template name: todo (default) | blank | inbox | notes | calories | changelog | doc | slides | board (`fragment new --list`)
         #[arg(long)]
         template: Option<String>,
         /// Display name (default: derived from the app's label, never the template's "Blank")
@@ -299,6 +301,13 @@ enum Cmd {
     Grant {
         #[command(subcommand)]
         sub: GrantCmd,
+    },
+    /// Configure, inspect, or manually trigger a brain's designated Gardener
+    /// routine (off on empty brains, auto-enabled daily on first chute, $0 on
+    /// quiet days when pending == 0)
+    Gardener {
+        #[command(subcommand)]
+        sub: GardenerCmd,
     },
     /// Your Vault: secrets your agents use without holding them (a token,
     /// a bot's, a Nostr key). A value is read from a hidden prompt or
@@ -479,6 +488,20 @@ enum Cmd {
         #[command(subcommand)]
         sub: ScheduleCmd,
     },
+    /// As an agent on a computer, from a turn: keep it awake for a job your
+    /// turn leaves running (a build, a crawl), up to 8 hours at a time. Its
+    /// owner sees why, and can stop it. `--end` lets it sleep again
+    Awake {
+        /// Why it stays awake, in one line its owner reads
+        #[arg(conflicts_with = "end")]
+        reason: Option<String>,
+        /// For how long: 90m, 2h, 1h30m (asking again moves the end later)
+        #[arg(long = "for", value_name = "TIME", conflicts_with = "end")]
+        time: Option<String>,
+        /// End your hold: it sleeps as it would have
+        #[arg(long)]
+        end: bool,
+    },
     /// An agent's home brought here from wherever it ran: what an import
     /// would bring (`survey`), and its files copied out (`extract`)
     Home {
@@ -540,7 +563,7 @@ enum Cmd {
     New {
         /// Target directory (created if missing)
         dir: Option<PathBuf>,
-        /// Template name: todo (default) | blank | inbox | notes | calories | doc | slides | board (`fragment new --list`)
+        /// Template name: todo (default) | blank | inbox | notes | calories | changelog | doc | slides | board (`fragment new --list`)
         #[arg(long)]
         template: Option<String>,
         /// List available templates
@@ -697,6 +720,47 @@ enum OperatorCmd {
     Log {
         #[arg(long)]
         before: Option<u64>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Publish a broadcast notification to users (`POST /api/admin/notifications`)
+    Notify {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        text: Option<String>,
+        /// Target audience: all (default), seats, or guests
+        #[arg(long, default_value = "all")]
+        audience: String,
+        /// Severity level: info (default) or warn
+        #[arg(long, default_value = "info")]
+        level: String,
+        /// Also show as a banner above chat (default: inbox only)
+        #[arg(long)]
+        banner: bool,
+        /// Link to the deployment's changelog fragment (optional anchor, e.g. 2026-12-04)
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        changelog: Option<String>,
+        /// Custom action button label (paired with --action-open)
+        #[arg(long)]
+        action_label: Option<String>,
+        /// Custom action target (`changelog`, `changelog#<anchor>`, `/settings#...`, https://, or mailto:)
+        #[arg(long)]
+        action_open: Option<String>,
+        /// Automatically expire this notification after this many days
+        #[arg(long)]
+        expires_days: Option<u32>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// List broadcast notifications (`GET /api/admin/notifications`)
+    Notifications {
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Retract a broadcast notification (`DELETE /api/admin/notifications/<id>`)
+    Unnotify {
+        id: String,
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
@@ -914,6 +978,49 @@ fn standing_text(s: &Standing) -> String {
     }
 }
 
+#[derive(clap::Args)]
+struct ScheduleAddArgs {
+    /// The fragment (on an agent's computer, the agent's own unless named)
+    fragment: Option<String>,
+    /// When: five fields in UTC, minute hour day month weekday
+    /// (weekdays by name: `mon-fri`), at most every 15 minutes:
+    /// "0 * * * *" every hour, "30 8 * * mon-fri" weekdays at 08:30 UTC
+    #[arg(long)]
+    cron: String,
+    /// The channel it appends to (one that takes posts)
+    #[arg(long, requires = "record", conflicts_with_all = ["routine", "chat"])]
+    channel: Option<String>,
+    /// The record's body, as JSON (at most 4 KiB)
+    #[arg(long, requires = "channel")]
+    record: Option<String>,
+    /// An agent's routine: what it is to do each time
+    #[arg(long)]
+    routine: Option<String>,
+    /// An agent's routine: the chat it is done in, one the agent is in;
+    /// none, its owner's home (where it reaches them as it fires)
+    #[arg(long, requires = "routine", conflicts_with = "new_chat")]
+    chat: Option<String>,
+    /// An agent's routine: create a new dedicated chat with this title
+    /// (with the agent added) so recurring runs stay out of your home chat
+    #[arg(long, value_name = "TITLE", requires = "routine", conflicts_with = "chat")]
+    new_chat: Option<String>,
+    /// Optional pre-fire guard: target fragment name (<label>--<suffix>);
+    /// omit to query this fragment itself
+    #[arg(long = "when-target", alias = "when-fragment", requires_all = ["when_op", "when_field"])]
+    when_fragment: Option<String>,
+    /// Optional pre-fire guard: declared query operation name to check
+    /// before firing (skips tick with zero wakeup when falsy)
+    #[arg(long = "when-op", requires = "when_field")]
+    when_op: Option<String>,
+    /// Optional pre-fire guard: dotted JSON field path in the query answer
+    /// (e.g. `pending` or `due`)
+    #[arg(long = "when-field", requires = "when_op")]
+    when_field: Option<String>,
+    /// Optional pre-fire guard: JSON object input for the query (default `{}`)
+    #[arg(long = "when-input", requires_all = ["when_op", "when_field"])]
+    when_input: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum ScheduleCmd {
     /// Add one: at each minute --cron names (UTC), the fragment appends
@@ -922,32 +1029,47 @@ enum ScheduleCmd {
     /// "routine", text, chat}` on its `tasks`), or, with no --chat, in its
     /// owner's home: the chat where it reaches them as it fires (their
     /// SimpleX when they chose it). The same one added again is that one
-    Add {
-        /// The fragment (on an agent's computer, the agent's own unless named)
-        fragment: Option<String>,
-        /// When: five fields in UTC, minute hour day month weekday
-        /// (weekdays by name: `mon-fri`), at most every 15 minutes:
-        /// "0 * * * *" every hour, "30 8 * * mon-fri" weekdays at 08:30 UTC
+    Add(Box<ScheduleAddArgs>),
+    /// Edit one in place: change its cadence, routine text, target chat, or record
+    Edit {
+        /// [FRAGMENT] ID
+        #[arg(num_args = 1..=2, value_names = ["FRAGMENT", "ID"], required = true)]
+        args: Vec<String>,
+        /// New cron expression (five fields in UTC, at most every 15 minutes)
         #[arg(long)]
-        cron: String,
-        /// The channel it appends to (one that takes posts)
-        #[arg(long, requires = "record", conflicts_with_all = ["routine", "chat"])]
+        cron: Option<String>,
+        /// New channel (for non-routine schedules)
+        #[arg(long, conflicts_with_all = ["routine", "chat", "new_chat", "home"])]
         channel: Option<String>,
-        /// The record's body, as JSON (at most 4 KiB)
-        #[arg(long, requires = "channel")]
+        /// New record body as JSON (for non-routine schedules)
+        #[arg(long, conflicts_with_all = ["routine", "chat", "new_chat", "home"])]
         record: Option<String>,
-        /// An agent's routine: what it is to do each time
+        /// Updated routine instructions (keeps the existing chat unless --chat/--new-chat/--home is given)
         #[arg(long)]
         routine: Option<String>,
-        /// An agent's routine: the chat it is done in, one the agent is in;
-        /// none, its owner's home (where it reaches them as it fires)
-        #[arg(long, requires = "routine")]
+        /// Move a routine to this chat (bare label or full name)
+        #[arg(long, conflicts_with_all = ["new_chat", "home"])]
         chat: Option<String>,
+        /// Create a new dedicated chat with this title and move the routine there
+        #[arg(long, value_name = "TITLE", conflicts_with_all = ["chat", "home"])]
+        new_chat: Option<String>,
+        /// Move a routine back to its owner's home chat (clears its pinned chat)
+        #[arg(long)]
+        home: bool,
     },
     /// List them: each one's id, schedule, channel and record
     List {
         /// The fragment (on an agent's computer, the agent's own unless named)
         fragment: Option<String>,
+    },
+    /// Trigger a scheduled record immediately between cron ticks
+    Fire {
+        /// [FRAGMENT] ID
+        #[arg(num_args = 1..=2, value_names = ["FRAGMENT", "ID"], required = true)]
+        args: Vec<String>,
+        /// Bypass a `when` guard's field truthiness check (live access checks still apply)
+        #[arg(long)]
+        force: bool,
     },
     /// Remove one: it fires no more
     Rm {
@@ -1006,11 +1128,53 @@ fn scheduled_record(channel: Option<String>, record: Option<String>, routine: Op
 /// `fragment schedule pause|resume [FRAGMENT] ID`.
 fn set_schedule(c: &api::Client, j: bool, args: Vec<String>, paused: bool) -> Result<()> {
     let (fragment, id) = fragment_and(c.agent(), args, if paused { "pause" } else { "resume" })?;
-    let v = c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &fragment_proto::SetSchedule { paused })?)?;
+    let body = fragment_proto::SetSchedule { paused: Some(paused), ..Default::default() };
+    let v = c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)?)?;
     json_exit(j, &v);
     let s: fragment_proto::Schedule = serde_json::from_value(v["schedule"].clone()).map_err(|e| anyhow!("the platform's schedule: {e}"))?;
     print_schedule(&s);
     Ok(())
+}
+
+/// Derives a valid fragment label from a dedicated routine chat title.
+fn routine_chat_label(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 28 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() { "routine".to_string() } else { trimmed }
+}
+
+/// Creates a dedicated private chat fragment titled `title` with `agent_fragment`'s
+/// identity already added as editor, returning its full fragment name.
+fn create_routine_chat(c: &api::Client, agent_fragment: &str, title: &str) -> Result<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(usage("--new-chat needs a non-empty title"));
+    }
+    let status: FragmentStatus = c.call_as(c.get(&format!("/api/f/{agent_fragment}/status"))?)?;
+    let label = routine_chat_label(title);
+    let req = fragment_proto::CreateFragment {
+        name: String::new(),
+        label: Some(label),
+        visibility: Some(Visibility::Members),
+        template: Some("chat".into()),
+        title: Some(title.to_string()),
+        agent: Some(status.npub),
+    };
+    let created: Created = c.call_as(c.post_json("/api/fragments", &req)?)?;
+    Ok(created.name)
 }
 
 /// A schedule as `fragment schedule` prints it.
@@ -1020,7 +1184,46 @@ fn print_schedule(s: &fragment_proto::Schedule) {
         None => "paused".to_string(),
     };
     println!("#{}\t{}\ton {}\t{when}", s.id, s.said, s.channel);
+    if let Some(ref g) = s.when {
+        let target = g.fragment.as_deref().unwrap_or("(self)");
+        println!("  when {target}/{}.{}", g.op, g.field);
+    }
     println!("  {}", s.record.to_string().chars().take(200).collect::<String>());
+}
+
+#[derive(Subcommand)]
+enum GardenerCmd {
+    /// Show a brain's Gardener cadence, designated agent, digest chat, live
+    /// health (`FIN-720`), last gardened time/summary, and pending count
+    Status {
+        /// Brain fragment name or label
+        brain: String,
+    },
+    /// Configure or reassign a brain's designated Gardener
+    Set {
+        /// Brain fragment name or label
+        brain: String,
+        /// Schedule cadence: off, hourly, daily, or weekly
+        #[arg(long, value_parser = ["off", "hourly", "daily", "weekly"])]
+        cadence: Option<String>,
+        /// Designated Gardener agent fragment name or label (defaults to your primary agent when enabling)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Post a concise digest into this chat fragment after gardening
+        #[arg(long = "digest-chat", conflicts_with = "quiet")]
+        digest_chat: Option<String>,
+        /// Keep gardening quiet (wiki-only updates, no chat digest)
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Trigger the brain's Gardener immediately ("Garden now")
+    Run {
+        /// Brain fragment name or label
+        brain: String,
+        /// Run even when pending == 0 (live membership checks still apply)
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1671,6 +1874,13 @@ fn json_exit(j: bool, data: &impl Serialize) {
     }
 }
 
+/// Preserves a `fragment_core::schedule::check` refusal's platform error code
+/// (`invalid_request`, `too_large`, `forbidden`, exit 1) instead of turning it
+/// into `invalid_usage` (exit 2).
+fn schedule_refusal(e: fragment_core::schedule::Refusal) -> anyhow::Error {
+    anyhow::Error::new(CodedError { code: Code::of(e.code()), msg: e.to_string() })
+}
+
 /// A mistake in how the command was called: `invalid_usage`, exit 2.
 fn usage(msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(CodedError { code: Code::InvalidUsage, msg: msg.into() })
@@ -2289,6 +2499,73 @@ fn run(cli: Cli) -> Result<()> {
             }
             return Ok(());
         }
+        Cmd::Operator { sub: OperatorCmd::Notify { title, text, audience, level, banner, changelog, action_label, action_open, expires_days, key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let (label, open) = match (changelog, action_label, action_open) {
+                (Some(anchor), label, None) => {
+                    let open = if anchor.is_empty() { "changelog".to_string() } else { format!("changelog#{}", anchor.trim_start_matches('#')) };
+                    (Some(label.unwrap_or_else(|| "What's new".into())), Some(open))
+                }
+                (None, label, open) => (label, open),
+                (Some(_), _, Some(_)) => return Err(usage("use either --changelog or --action-open, not both")),
+            };
+            let mut body = json!({
+                "title": title,
+                "audience": audience,
+                "level": level,
+                "quiet": !banner,
+            });
+            if let Some(t) = text {
+                body["text"] = json!(t);
+            }
+            if let Some(l) = label {
+                body["actionLabel"] = json!(l);
+            }
+            if let Some(o) = open {
+                body["actionOpen"] = json!(o);
+            }
+            if let Some(days) = expires_days {
+                if days == 0 {
+                    return Err(usage("--expires-days must be at least 1"));
+                }
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| anyhow::anyhow!("system clock before epoch"))?
+                    .as_millis() as i64;
+                body["expiresAt"] = json!(now_ms.saturating_add(i64::from(days) * 24 * 3_600 * 1_000));
+            }
+            let v = admin_answer(&c, c.post_json("/api/admin/notifications", &body)?)?;
+            json_exit(j, &v);
+            println!("{}  {} ({})", v["id"].as_str().unwrap_or("?"), v["title"].as_str().unwrap_or("?"), v["audience"].as_str().unwrap_or("?"));
+            return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::Notifications { key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let v = admin_answer(&c, c.get("/api/admin/notifications")?)?;
+            json_exit(j, &v);
+            for a in v["announcements"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {}  {}  {}{}",
+                    a["id"].as_str().unwrap_or("?"),
+                    a["audience"].as_str().unwrap_or("?"),
+                    a["title"].as_str().unwrap_or("?"),
+                    if a["quiet"] == true { "inbox" } else { "banner+inbox" },
+                    if a["retractedAt"].is_null() { "" } else { "  [retracted]" }
+                );
+            }
+            return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::Unnotify { id, key_file } } => {
+            anyhow::ensure!(
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "invalid notification id {id:?}"
+            );
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let v = admin_answer(&c, c.delete(&format!("/api/admin/notifications/{id}"))?)?;
+            json_exit(j, &v);
+            println!("retracted {}", v["id"].as_str().unwrap_or("?"));
+            return Ok(());
+        }
         Cmd::Operator { sub: OperatorCmd::Log { before, key_file } } => {
             let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
             let path = match before {
@@ -2555,6 +2832,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             std::process::exit(report.exit_code());
         }
+        Cmd::Awake { reason, time, end } => {
+            let held = awake::run(&c, reason, time, end)?;
+            json_exit(j, &held);
+            println!("{}", awake::said(&held, jiff::Timestamp::now().as_millisecond()));
+        }
         Cmd::Read { name, path } => {
             let r = c.get(&format!("/api/f/{name}/file?path={}", api::encode_q(&path)))?;
             if !r.ok() {
@@ -2640,13 +2922,20 @@ fn run(cli: Cli) -> Result<()> {
             if let (Some(report), false) = (synced, j) {
                 report.print();
             }
-            let Deployed::Live { live_tip, .. } = deployed else {
+            let Deployed::Live { live_tip, changed, .. } = deployed else {
                 let dir = dir.as_deref().unwrap_or(Path::new("."));
                 anyhow::bail!("sync refused a mass deletion — deploy aborted before moving live. If the deletions are intended, run `fragment sync {} --dir {} --apply-mass-delete` first, then deploy again.", name, dir.display());
             };
-            let st = refused_live(&c, &name, &live_tip)?;
+            let st = refused_live(&c, &name, &live_tip, changed)?;
             let live_url = &st.urls.canonical;
-            json_exit(j, &json!({ "live": live_url, "liveTip": live_tip }));
+            let mut data = json!({ "live": live_url, "liveTip": live_tip });
+            if let Some(changed) = changed {
+                data["changed"] = json!(changed);
+            }
+            json_exit(j, &data);
+            if changed == Some(false) {
+                println!("{}", nothing_changed(&live_tip));
+            }
             println!("live: {live_url}");
             if let (Visibility::Link, Some(tok)) = (st.visibility, &st.view_token) {
                 println!("share link: {}", share_link(live_url, tok));
@@ -2972,8 +3261,17 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Grant { sub } => match sub {
             GrantCmd::Add { name, target, op } => {
                 let g: CallGrant = c.call_as(c.put_json(&format!("/api/f/{name}/grants"), &PutCallGrant { target, op })?)?;
+                let auto_gardener = if g.op == "ingest" { gardener::auto_enable_if_brain(&c, &g.target) } else { None };
                 json_exit(j, &g);
                 println!("granted {name} -> {}/{}", g.target, g.op);
+                if let Some(auto) = auto_gardener {
+                    println!(
+                        "enabled default {} Gardener on {} for {} (quiet; runs only when captures are pending)",
+                        auto["cadence"].as_str().unwrap_or("daily"),
+                        auto["agent"].as_str().unwrap_or("?"),
+                        g.target,
+                    );
+                }
             }
             GrantCmd::List { name } => {
                 let v: CallGrantList = c.call_as(c.get(&format!("/api/f/{name}/grants"))?)?;
@@ -2986,6 +3284,45 @@ fn run(cli: Cli) -> Result<()> {
                 let v: CallGrantRemoved = c.call_as(c.delete(&format!("/api/f/{name}/grants/{target}/{op}"))?)?;
                 json_exit(j, &v);
                 println!("revoked {name} -> {}/{}", v.target, v.op);
+            }
+        },
+        Cmd::Gardener { sub } => match sub {
+            GardenerCmd::Status { brain } => {
+                let st = gardener::status(&c, &brain)?;
+                json_exit(j, &st);
+                let cadence = st["cadence"].as_str().unwrap_or("off");
+                let agent = st["agent"].as_str().unwrap_or("(none)");
+                let digest = st["digestChat"].as_str().unwrap_or("quiet (wiki only)");
+                let pending = st["pending"].as_u64().unwrap_or(0);
+                let last = st["lastGardenedAt"].as_i64().map(|ms| chrono_like(ms.max(0) as u64 / 1000)).unwrap_or_else(|| "never".into());
+                println!("{}  cadence: {cadence}  agent: {agent}  digest: {digest}", st["brain"].as_str().unwrap_or(&brain));
+                println!("last gardened: {last}  pending: {pending}");
+                if let Some(summary) = st["lastSummary"].as_str().filter(|s| !s.is_empty()) {
+                    println!("last summary: {summary}");
+                }
+                if st["needsGardener"] == true {
+                    println!("WARNING: {}", st["reason"].as_str().unwrap_or("designated Gardener lost access; reassign with `fragment gardener set`"));
+                }
+            }
+            GardenerCmd::Set { brain, cadence, agent, digest_chat, quiet } => {
+                let st = gardener::set(&c, &brain, cadence.as_deref(), agent.as_deref(), digest_chat.as_deref(), quiet)?;
+                json_exit(j, &st);
+                let cadence = st["cadence"].as_str().unwrap_or("off");
+                let agent = st["agent"].as_str().unwrap_or("(none)");
+                let digest = st["digestChat"].as_str().unwrap_or("quiet (wiki only)");
+                println!("{}  gardener updated: cadence={cadence}, agent={agent}, digest={digest}", st["brain"].as_str().unwrap_or(&brain));
+                if let Some(sid) = st["scheduleId"].as_i64() {
+                    println!("schedule #{sid} installed on {agent}");
+                }
+            }
+            GardenerCmd::Run { brain, force } => {
+                let res = gardener::run(&c, &brain, force)?;
+                json_exit(j, &res);
+                if res["fired"] == true {
+                    println!("triggered Gardener {} for {}", res["agent"].as_str().unwrap_or("?"), res["brain"].as_str().unwrap_or(&brain));
+                } else {
+                    println!("skipped: {} (pass --force to run anyway)", res["reason"].as_str().unwrap_or("no pending captures"));
+                }
             }
         },
         Cmd::Vault { sub } => match sub {
@@ -3354,15 +3691,160 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Schedule { sub } => match sub {
-            ScheduleCmd::Add { fragment, cron, channel, record, routine, chat } => {
+            ScheduleCmd::Add(args) => {
+                let ScheduleAddArgs { fragment, cron, channel, record, routine, chat, new_chat, when_fragment, when_op, when_field, when_input } = *args;
                 let fragment = schedule_fragment(c.agent(), fragment, "add")?;
-                let (channel, record) = scheduled_record(channel, record, routine, chat)?;
-                let v: fragment_proto::ScheduleAdded = c.call_as(c.post_json(&format!("/api/f/{fragment}/schedules"), &fragment_proto::AddSchedule { cron, channel, record })?)?;
+                let when = match (when_op, when_field) {
+                    (Some(op), Some(field)) => {
+                        let target = match when_fragment {
+                            Some(f) => Some(c.fragment(&f)?),
+                            None => None,
+                        };
+                        let input = match when_input {
+                            Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| usage(format!("--when-input must be JSON: {e}")))?),
+                            None => None,
+                        };
+                        Some(fragment_proto::ScheduleWhen { fragment: target, op, input, field })
+                    }
+                    _ => None,
+                };
+                let existing_chat = chat.map(|ch| c.fragment(&ch)).transpose()?;
+                // Validate cron/channel/record before creating any `--new-chat`
+                // fragment so invalid arguments never leave orphan chats behind.
+                let preview_chat = existing_chat.clone().or_else(|| new_chat.as_ref().map(|_| "routine-chat--a2b3".to_string()));
+                let (preview_ch, preview_rec) = scheduled_record(channel.clone(), record.clone(), routine.clone(), preview_chat)?;
+                fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                    cron: cron.clone(),
+                    channel: preview_ch,
+                    record: preview_rec,
+                    when: when.clone(),
+                })
+                .map_err(schedule_refusal)?;
+                let created_chat = match new_chat {
+                    Some(title) => Some(create_routine_chat(&c, &fragment, &title)?),
+                    None => None,
+                };
+                let resolved_chat = existing_chat.or_else(|| created_chat.clone());
+                let (channel, record) = scheduled_record(channel, record, routine, resolved_chat.clone())?;
+                let v: fragment_proto::ScheduleAdded = c
+                    .post_json(&format!("/api/f/{fragment}/schedules"), &fragment_proto::AddSchedule { cron, channel, record, when })
+                    .and_then(|req| c.call_as(req))
+                    .map_err(|e| match &created_chat {
+                        Some(ch) => e.context(format!("created chat {ch}; retry with --chat {ch}")),
+                        None => e,
+                    })?;
                 json_exit(j, &v);
                 println!("{} schedule #{} on {fragment}: {}, on {}", if v.replayed { "already had" } else { "added" }, v.schedule.id, v.schedule.said, v.schedule.channel);
+                if let Some(ch) = resolved_chat {
+                    println!("chat {ch}");
+                }
                 if let Some(at) = v.schedule.next_at {
                     println!("next {}", chrono_like(at.max(0) as u64 / 1000));
                 }
+            }
+            ScheduleCmd::Edit { args, cron, channel, record, routine, chat, new_chat, home } => {
+                let (fragment, id) = fragment_and(c.agent(), args, "edit")?;
+                let routine_edit = routine.is_some() || chat.is_some() || new_chat.is_some() || home;
+                if !routine_edit && cron.is_none() && channel.is_none() && record.is_none() {
+                    return Err(usage("say what to change: --cron, --routine, --chat, --new-chat, --home, --channel, or --record"));
+                }
+                let resolved_existing_chat = chat.map(|ch| c.fragment(&ch)).transpose()?;
+                let mut created_chat: Option<String> = None;
+                let v = if routine_edit {
+                    let numeric_id: i64 = id.parse().map_err(|_| usage(format!("a schedule's id is a number, not {id:?}")))?;
+                    let mut attempts = 0;
+                    let edit_res: Result<Value> = loop {
+                        let list: fragment_proto::ScheduleList = match c.get(&format!("/api/f/{fragment}/schedules")).and_then(|req| c.call_as(req)) {
+                            Ok(l) => l,
+                            Err(e) => break Err(e),
+                        };
+                        let Some(current) = list.schedules.into_iter().find(|s| s.id == numeric_id) else {
+                            break Err(anyhow!("no schedule #{id} on {fragment}"));
+                        };
+                        let original_record = current.record.clone();
+                        let mut obj = match current.record {
+                            Value::Object(map) if map.get("kind").and_then(Value::as_str) == Some("routine") => map,
+                            _ if routine.is_some() => {
+                                let mut map = serde_json::Map::new();
+                                map.insert("kind".into(), json!("routine"));
+                                map
+                            }
+                            _ => break Err(usage(format!("schedule #{id} is not a routine; pass --routine or --record instead"))),
+                        };
+                        if let Some(ref text) = routine {
+                            obj.insert("text".into(), json!(text));
+                        }
+                        let target_channel = if current.channel == "tasks" { None } else { Some("tasks".to_string()) };
+                        // Validate merged schedule before creating `--new-chat`.
+                        let mut preview = obj.clone();
+                        if home {
+                            preview.remove("chat");
+                        } else if let Some(ref ch) = resolved_existing_chat {
+                            preview.insert("chat".into(), json!(ch));
+                        } else if let Some(ref ch) = created_chat {
+                            preview.insert("chat".into(), json!(ch));
+                        } else if new_chat.is_some() {
+                            preview.insert("chat".into(), json!("routine-chat--a2b3"));
+                        }
+                        if let Err(e) = fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                            cron: cron.clone().unwrap_or_else(|| current.cron.clone()),
+                            channel: target_channel.clone().unwrap_or_else(|| current.channel.clone()),
+                            record: Value::Object(preview),
+                            when: None,
+                        }) {
+                            break Err(schedule_refusal(e));
+                        }
+                        if home {
+                            obj.remove("chat");
+                        } else if let Some(ref ch) = resolved_existing_chat {
+                            obj.insert("chat".into(), json!(ch));
+                        } else if let Some(ref title) = new_chat {
+                            let ch = match &created_chat {
+                                Some(existing) => existing.clone(),
+                                None => match create_routine_chat(&c, &fragment, title) {
+                                    Ok(made) => {
+                                        created_chat = Some(made.clone());
+                                        made
+                                    }
+                                    Err(e) => break Err(e),
+                                },
+                            };
+                            obj.insert("chat".into(), json!(ch));
+                        }
+                        let body = fragment_proto::SetSchedule {
+                            paused: None,
+                            cron: cron.clone(),
+                            channel: target_channel,
+                            record: Some(Value::Object(obj)),
+                            if_record: Some(original_record),
+                        };
+                        let put_res = c
+                            .put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)
+                            .and_then(|req| c.call(req));
+                        match put_res {
+                            Ok(v) => break Ok(v),
+                            Err(e) if attempts < 2 && e.downcast_ref::<CodedError>().is_some_and(|ce| ce.code == Code::Conflict) => {
+                                attempts += 1;
+                                continue;
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    edit_res.map_err(|e| match &created_chat {
+                        Some(ch) => e.context(format!("created chat {ch}; retry with --chat {ch}")),
+                        None => e,
+                    })?
+                } else {
+                    let parsed_record = match record {
+                        Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| usage(format!("--record is the record's body as JSON: {e}")))?),
+                        None => None,
+                    };
+                    let body = fragment_proto::SetSchedule { paused: None, cron, channel, record: parsed_record, if_record: None };
+                    c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)?)?
+                };
+                json_exit(j, &v);
+                let s: fragment_proto::Schedule = serde_json::from_value(v["schedule"].clone()).map_err(|e| anyhow!("the platform's schedule: {e}"))?;
+                print_schedule(&s);
             }
             ScheduleCmd::List { fragment } => {
                 let fragment = schedule_fragment(c.agent(), fragment, "list")?;
@@ -3373,6 +3855,17 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 if v.schedules.is_empty() {
                     println!("(no schedules)");
+                }
+            }
+            ScheduleCmd::Fire { args, force } => {
+                let (fragment, id) = fragment_and(c.agent(), args, "fire")?;
+                let v: fragment_proto::ScheduleFired =
+                    c.call_as(c.post_json(&format!("/api/f/{fragment}/schedules/{}/fire", encode_q(&id)), &fragment_proto::FireSchedule { force })?)?;
+                json_exit(j, &v);
+                if v.fired {
+                    println!("fired schedule #{id} on {fragment}");
+                } else {
+                    println!("skipped schedule #{id} on {fragment}: {}", v.reason.as_deref().unwrap_or("guard not met"));
                 }
             }
             ScheduleCmd::Rm { args } => {
@@ -3417,7 +3910,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Connection { sub: ConnectionCmd::Lend { provider, app, key, account } } => {
-            let req = fragment_proto::vault::LendConnection { key, account };
+            let req = fragment_proto::vault::LendConnection { key, account, life: None, approval: None };
             let lend: fragment_proto::vault::ConnectionLend = c.call_as(c.put_json(&format!("/api/connections/{provider}/apps/{app}"), &req)?)?;
             json_exit(j, &lend);
             let acc = lend.account_label.as_deref().or(lend.account.as_deref()).unwrap_or("default");
@@ -3444,7 +3937,16 @@ fn share_link(canonical: &str, token: &str) -> String {
 enum Deployed {
     /// the folder's sync refused a mass deletion, so nothing moved
     Guarded(sync::Report),
-    Live { synced: Option<sync::Report>, live_tip: String },
+    /// `changed`: whether the platform moved live (`Some(false)`: main's
+    /// files were live already, so nothing changed); `None` from a
+    /// platform that does not say
+    Live { synced: Option<sync::Report>, live_tip: String, changed: Option<bool> },
+}
+
+/// What `fragment deploy` says when it changed nothing, so neither a
+/// person nor an agent reads it as an update.
+fn nothing_changed(live_tip: &str) -> String {
+    format!("Nothing changed: live is still {}, which already holds main's files.", &live_tip[..12.min(live_tip.len())])
 }
 
 /// `fragment deploy`: syncs `dir` first when one is given (fragment.json
@@ -3466,19 +3968,22 @@ fn deploy(c: &api::Client, name: &str, dir: Option<&Path>, note: Option<&str>) -
     };
     let v: Value = c.call_as(c.post_json(&format!("/api/f/{name}/deploy"), &json!({ "note": note }))?)?;
     let live_tip = v["live"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("the platform's deploy named no live commit: {v}"))?.to_string();
-    Ok(Deployed::Live { synced, live_tip })
+    Ok(Deployed::Live { synced, live_tip, changed: v["changed"].as_bool() })
 }
 
 /// A fragment's status after a deploy to `live_tip`, or the refusal of
 /// what it put live: the deploy installed live (or refused its code)
-/// before it answered.
-fn refused_live(c: &api::Client, name: &str, live_tip: &str) -> Result<FragmentStatus> {
+/// before it answered. `changed` is the deploy's: one that moved nothing
+/// is not said to have moved live.
+fn refused_live(c: &api::Client, name: &str, live_tip: &str, changed: Option<bool>) -> Result<FragmentStatus> {
     let st: FragmentStatus = c.call_as(c.get(&format!("/api/f/{name}/status"))?)?;
     if let Some(why) = st.code.error.as_deref().filter(|_| st.code.sha.as_deref() != Some(live_tip)) {
-        return Err(anyhow::Error::new(CodedError {
-            code: Code::InvalidRequest,
-            msg: format!("live moved to {}, but the platform refused its code, so the last good code keeps serving: {why}", &live_tip[..12.min(live_tip.len())]),
-        }));
+        let short = &live_tip[..12.min(live_tip.len())];
+        let what = match changed {
+            Some(false) => format!("nothing changed: live is still {short}, and the platform refused its code"),
+            _ => format!("live moved to {short}, but the platform refused its code"),
+        };
+        return Err(anyhow::Error::new(CodedError { code: Code::InvalidRequest, msg: format!("{what}, so the last good code keeps serving: {why}") }));
     }
     Ok(st)
 }
@@ -3645,6 +4150,31 @@ mod tests {
         assert_eq!(code_of(scheduled_record(some("pings"), some("{not json"), None, None)), Code::InvalidUsage);
     }
 
+    /// Goal (FIN-1081): local schedule preflight preserves the platform error
+    /// contract (`invalid_request`, `too_large`, `forbidden` with exit status 1)
+    /// rather than downgrading refusals to `invalid_usage` (exit 2).
+    #[test]
+    fn schedule_preflight_preserves_refusal_codes_and_exit_status() {
+        let check_case = |cron: &str, channel: &str, record: Value, want_code: Code, want_json: &str| {
+            let err = fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                cron: cron.into(),
+                channel: channel.into(),
+                record,
+                when: None,
+            })
+            .map_err(schedule_refusal)
+            .expect_err("must refuse");
+            let code = classify_err(&err);
+            assert_eq!(code, want_code);
+            assert_eq!(code.as_str(), want_json);
+            assert_eq!(code.exit_status(), 1);
+        };
+        check_case("*/5 * * * *", "tasks", json!({ "kind": "routine", "text": "look again" }), Code::InvalidRequest, "invalid_request");
+        let huge = "x".repeat(fragment_proto::limits::RECORD_SCHEDULE_BODY_MAX_BYTES + 1);
+        check_case("0 9 * * *", "tasks", json!({ "kind": "routine", "text": huge }), Code::TooLarge, "too_large");
+        check_case("0 9 * * *", "chat", json!({ "text": "hi", "relayed": { "via": "telegram" } }), Code::Forbidden, "forbidden");
+    }
+
     /// Goal: the agent mode is on only when the computer names an agent, and
     /// says exactly what is wrong otherwise. Valid: an agent, alone or acting
     /// for an identity. Invalid: a name that is no agent fragment's, a `for`
@@ -3740,6 +4270,40 @@ mod tests {
             mock.take_requests(""),
             count(&[("GET storage-token", 1), ("GET branch", 1), ("GET files/metadata", 1), ("POST commit-pack", 1), ("POST deploy", 1), ("POST refresh", 1)])
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Goal: a deploy of a folder whose files live holds already commits
+    /// nothing and says nothing changed, naming live as it was; a deploy
+    /// that changes something says it changed. Method: the fake host
+    /// answers `changed` as the cell does; a deploy, the same deploy
+    /// again, then one after an edit, each one's answer and the second's
+    /// requests read.
+    #[test]
+    fn a_deploy_of_what_is_live_already_says_nothing_changed() {
+        let mock = crate::mockcs::start();
+        mock.seed_repo("t--k3x9", &[]);
+        let c = api::Client::new(&mock.url, auth::fixed(7));
+        let dir = std::env::temp_dir().join(format!("fragment-deploy-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("site")).unwrap();
+        std::fs::write(dir.join("site/index.html"), "<h1>one</h1>").unwrap();
+        let Deployed::Live { live_tip: first, changed, .. } = deploy(&c, "t--k3x9", Some(&dir), None).unwrap() else { panic!("a live deploy") };
+        assert_eq!(changed, Some(true), "the first deploy makes live");
+        mock.take_requests("");
+
+        let Deployed::Live { live_tip, changed, synced } = deploy(&c, "t--k3x9", Some(&dir), None).unwrap() else { panic!("a live deploy") };
+        assert_eq!((live_tip.as_str(), changed), (first.as_str(), Some(false)), "live where it was, and the answer says so");
+        assert!(synced.is_some_and(|r| r.pushed.is_empty()), "the folder's sync sent nothing");
+        let requests = mock.take_requests("");
+        assert_eq!(requests.get("POST commit-pack"), None, "no commit: {requests:?}");
+        assert_eq!(mock.branch("t--k3x9", "live"), Some(first.clone()));
+        assert_eq!(nothing_changed(&live_tip), format!("Nothing changed: live is still {}, which already holds main's files.", &first[..12]));
+
+        std::fs::write(dir.join("site/index.html"), "<h1>two</h1>").unwrap();
+        let Deployed::Live { live_tip, changed, .. } = deploy(&c, "t--k3x9", Some(&dir), None).unwrap() else { panic!("a live deploy") };
+        assert_eq!(changed, Some(true), "a deploy that changes something says so");
+        assert_ne!(live_tip, first);
         std::fs::remove_dir_all(&dir).ok();
     }
 

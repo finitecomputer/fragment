@@ -1,6 +1,6 @@
 //! The default book, at list price, each price with its source.
 
-use super::book::{StoragePrices, TokenPrices};
+use super::book::{KeyPrice, StoragePrices, TokenPrices};
 use super::limits::{BP, CREDITS_FEE_BP_DEFAULT};
 use crate::decide::Model;
 
@@ -68,7 +68,7 @@ pub const DEFAULT_MODELS: [(&str, TokenPrices); 15] = [
     // OpenRouter's (Finite's tiers' from 2026-10-15), for its usage queued
     // past a switch: its ceiling, $0.15 in (cached and written too) and
     // $0.50 out, with OpenRouter's 5.5% for the book's 5%
-    (crate::models::OPENROUTER_FLASH, TokenPrices { input: openrouter(150_000), cached_input: openrouter(150_000), cache_write: openrouter(150_000), output: openrouter(500_000) }),
+    (crate::models::OPENROUTER_FLASH, TokenPrices { input: or_hosted(150_000), cached_input: or_hosted(150_000), cache_write: or_hosted(150_000), output: or_hosted(500_000) }),
     // $1.40 in, $0.26 cached, $4.40 out
     ("@cf/zai-org/glm-5.3", TokenPrices { input: 1_400_000, cached_input: 260_000, cache_write: 1_400_000, output: 4_400_000 }),
     // $4 in, $0.20 cache read, $5 cache write, $20 out (the high tier, off for now)
@@ -92,15 +92,23 @@ pub const DEFAULT_MODELS: [(&str, TokenPrices); 15] = [
 /// price (openrouter.ai/docs/faq, read 2026-10-15).
 pub const OPENROUTER_FEE_BP: u32 = 550;
 
-/// A price OpenRouter bills at `list` as a row of the book: grossed up so
-/// that the row with the book's credits fee (AI Gateway's) is at least
-/// `list` with OpenRouter's, rounded up once.
-pub const fn openrouter(list: i64) -> i64 {
+/// A price OpenRouter bills at `list` as a row of a book whose credits fee
+/// (AI Gateway's) is `credits_fee_bp`: grossed up so that the row with
+/// that fee is at least `list` with OpenRouter's, rounded up once. A hosted
+/// book's fee is `CREDITS_FEE_BP_DEFAULT`; a self-hosted box's is none
+/// (`Prices::List`), so its row carries OpenRouter's whole fee (FIN-1238).
+/// A fee past OpenRouter's leaves the row at `list`.
+pub const fn openrouter(list: i64, credits_fee_bp: u32) -> i64 {
+    let fee = if credits_fee_bp < OPENROUTER_FEE_BP { credits_fee_bp } else { OPENROUTER_FEE_BP };
     let n = list as i128 * (BP + OPENROUTER_FEE_BP) as i128;
-    let d = (BP + CREDITS_FEE_BP_DEFAULT) as i128;
+    let d = (BP + fee) as i128;
     ((n + d - 1) / d) as i64
 }
 const _: () = assert!(OPENROUTER_FEE_BP >= CREDITS_FEE_BP_DEFAULT, "a gross-up never lowers a price");
+/// `openrouter` against the hosted book's credits fee: the defaults' row.
+const fn or_hosted(list: i64) -> i64 {
+    openrouter(list, CREDITS_FEE_BP_DEFAULT)
+}
 
 /// A Clef model's row: its input price for every input token, none out.
 const fn clef(m: Model) -> (&'static str, TokenPrices) {
@@ -110,8 +118,9 @@ const fn clef(m: Model) -> (&'static str, TokenPrices) {
 /// The default book's version, informational since a ledger takes any book
 /// whose contents differ from its own (docs/ledger.md; #451). Before, a
 /// ledger took only a newer version, so each change to the defaults
-/// raised it, and each still does: 15 for the operator keys' charges by
-/// their vendors' own numbers (2026-11-21, FIN-616), after 14 for Workers
+/// raised it, and each still does: 16 for a computer's disk writes
+/// (2026-12-02, FIN-783: `DEFAULT_DISK_WRITES`), after 15 for the operator
+/// keys' charges by their vendors' own numbers (2026-11-21, FIN-616), after 14 for Workers
 /// AI's DeepSeek V4.1 Flash, Inkling 2 Small and Gemma 4 26B (2026-11-16),
 /// after 13 for
 /// Firecrawl's credits by the call (2026-11-07), after 12 for Google Places' photos apart from its
@@ -126,7 +135,7 @@ const fn clef(m: Model) -> (&'static str, TokenPrices) {
 /// DeepSeek V4 Flash, past the 2 that finite.place's preview configs
 /// already carried. A deployment's `price_book_version` raises it further (its
 /// operator keys' prices); the book is the higher of the two.
-pub const DEFAULT_BOOK_VERSION: u32 = 15;
+pub const DEFAULT_BOOK_VERSION: u32 = 16;
 /// Workers AI: $0.011 per thousand neurons (spike S4: neurons × $0.000011
 /// matched tokens × the catalog price on every call). Images are priced
 /// in neurons too (crate::media).
@@ -152,6 +161,40 @@ pub const DEFAULT_STORAGE: StoragePrices = StoragePrices { r2: 15_000, sqlite: 2
 /// Workers Standard $0.30 per million requests, plus Durable Objects'
 /// $0.15 per million for the request each one makes of a fragment.
 pub const DEFAULT_REQUESTS: i64 = 450_000;
+/// What a computer's disk writes (docs/ledger.md, "A computer's disk
+/// writes"; FIN-783): each object its guest puts through the platform's
+/// route to R2, as two keys every book prices (`platform_keys`), so a
+/// release whose book lacks them charges nothing rather than reading a
+/// usage kind it does not know. Their list prices, before the margin
+/// (finitecomputer/fpac docs/costs.md, Cloudflare's prices read
+/// 2026-11-19):
+/// - `disk-writes/byte`: Containers' egress, $0.025 a GB in North America
+///   and Europe (developers.cloudflare.com/containers/pricing): every byte
+///   it ships leaves its container. The 1 TB a month the account includes
+///   is not passed on, nor the dearer regions ($0.04, $0.05).
+/// - `disk-writes/put`: R2 Standard's Class A operations, $4.50 a million
+///   (developers.cloudflare.com/r2/pricing): one for each object it puts,
+///   about 128 a GB in bulk (8 MiB segments), many more for a write a
+///   second.
+///
+/// A GB in 128 objects: $0.025576 at list, $0.038364 charged.
+pub const DEFAULT_DISK_WRITES: [(&str, i64, u64); 2] = [(DISK_WRITE_BYTES, 25_000, 1_000_000_000), (DISK_WRITE_PUTS, 4_500_000, 1_000_000)];
+/// The key a disk's written bytes are charged under (`DEFAULT_DISK_WRITES`).
+pub const DISK_WRITE_BYTES: &str = "disk-writes/byte";
+/// The key a disk's written objects are charged under (`DEFAULT_DISK_WRITES`).
+pub const DISK_WRITE_PUTS: &str = "disk-writes/put";
+
+/// Keys a book carries beyond its catalog's: the model slots' cost keys
+/// (`Models::cost_keys`: OpenRouter's, a transcription's) and the
+/// platform's own (`platform_keys`). A catalog leaves room for them
+/// (`Catalog::priced_once`), so its book stays within `PRICES_MAX`.
+pub const KEYS_RESERVED: usize = 4;
+
+/// The keys the platform prices itself, in every book whatever its
+/// operator keys: a computer's disk writes (`DEFAULT_DISK_WRITES`).
+pub fn platform_keys() -> Vec<KeyPrice> {
+    DEFAULT_DISK_WRITES.iter().map(|(key, micros, per)| KeyPrice { key: key.to_string(), micros: *micros, per: *per }).collect()
+}
 /// Dynamic Workers: $0.002 per unique dynamic worker per day.
 pub const DEFAULT_DYNAMIC_WORKERS: i64 = 2_000;
 /// Browser Rendering (now "Browser Run"): $0.09 per browser hour on
@@ -220,18 +263,24 @@ pub const DEFAULT_CHARGES: [(&str, &[DefaultCharge]); 7] = [
             DefaultCharge { calls: &["POST /v1/music", "POST /v1/music/stream", "POST /v1/music/detailed"], unit: "music", micros: 150_000, per: 1, ..NO_READ },
         ],
     ),
-    // Firecrawl: a scrape says its credits in `data.metadata.creditsUsed`
-    // (v1 and v2), a v2 search in `creditsUsed`
-    // (docs.firecrawl.dev/api-reference/v2-openapi.json; its scrape
-    // worker); a map says none and costs 1. Hobby's pay-as-you-go: $5 per
-    // 1,000 credits (firecrawl.dev/pricing). A crawl's, a batch scrape's
-    // and an extract's polls say the credits used so far, again each
-    // poll, so are not read.
+    // Firecrawl: a web scrape or v2 parse says its credits in
+    // `data.metadata.creditsUsed` (v1 and v2); an Alexandria scrape says them
+    // in `data.creditsCost`; a v2 search (and fallback scrape/parse shapes)
+    // says them in top-level `creditsUsed`, with a parse falling back to
+    // `data.metadata.numPages` when absent
+    // (docs.firecrawl.dev/api-reference/v2-openapi.json; verified live against
+    // api.firecrawl.dev scrape, parse and Alexandria responses); a map says
+    // none and costs 1. Hobby's pay-as-you-go: $5 per 1,000 credits
+    // (firecrawl.dev/pricing). A crawl's, a batch scrape's and an extract's
+    // polls say the credits used so far, again each poll, so are not read.
     (
         "firecrawl",
         &[
-            DefaultCharge { calls: &["POST /*/scrape"], json: Some("/data/metadata/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
-            DefaultCharge { calls: &["POST /v2/search"], json: Some("/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: &["POST /*/scrape", "POST /*/parse"], json: Some("/data/metadata/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: &["POST /*/scrape"], json: Some("/data/creditsCost"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: &["POST /*/scrape"], json: Some("/data/alexandria/0/creditsCost"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: &["POST /*/scrape", "POST /*/parse", "POST /v2/search"], json: Some("/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: &["POST /*/parse"], json: Some("/data/metadata/numPages"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
             DefaultCharge { calls: &["POST /*/map"], unit: "credit", micros: 5_000, per: 1, ..NO_READ },
         ],
     ),
@@ -305,7 +354,7 @@ mod tests {
     fn the_defaults_are_a_valid_book() {
         let book = PriceBook::defaults();
         assert_eq!(book.validate(), Ok(()));
-        assert_eq!(book.version, 15);
+        assert_eq!(book.version, 16);
         assert_eq!(book.models.len(), 15);
         assert_eq!((book.margin_bp, book.credits_fee_bp), (5_000, 500));
     }
@@ -416,6 +465,21 @@ mod tests {
         assert_eq!(keyed.key_charge("nonesuch"), None, "a key the book prices not");
     }
 
+    /// Goal (FIN-783): a disk's writes are charged their list prices with
+    /// the margin in every book, the default one too: a GB in 128 objects
+    /// is $0.038364; a million puts, $6.75.
+    #[test]
+    fn a_disks_writes_at_egress_and_puts() {
+        let book = PriceBook::defaults();
+        let bytes = book.price(&Usage::Key { key: DISK_WRITE_BYTES.into(), units: 1_000_000_000 }).unwrap();
+        let puts = book.price(&Usage::Key { key: DISK_WRITE_PUTS.into(), units: 128 }).unwrap();
+        assert_eq!((bytes.list, bytes.charge), (25_000, 37_500), "egress: $0.025 a GB at list");
+        assert_eq!((puts.list, puts.charge), (576, 864), "Class A: $4.50 a million at list");
+        assert_eq!(bytes.charge + puts.charge, 38_364, "$0.038364 a GB in 128 objects");
+        assert_eq!(book.price(&Usage::Key { key: DISK_WRITE_PUTS.into(), units: 1_000_000 }).unwrap().charge, 6_750_000);
+        assert_eq!(book.key_charge(DISK_WRITE_BYTES), Some((37_500, 1_000_000_000)));
+    }
+
     /// Goal: each vendor's own number is charged at its unit's list price
     /// and the margin, rounded up once a row: xAI's ticks (10^10 a dollar),
     /// ElevenLabs' characters, Firecrawl's credits, Klein's units, X's
@@ -439,6 +503,7 @@ mod tests {
         assert_eq!(charged("elevenlabs:character", 200), Priced { list: 16_000, cost: 16_000, charge: 24_000 }, "a 200-character reply, $0.08 per 1,000");
         assert_eq!(charged("elevenlabs:music", 1), Priced { list: 150_000, cost: 150_000, charge: 225_000 }, "a minute of music");
         assert_eq!(charged("firecrawl:credit", 5), Priced { list: 25_000, cost: 25_000, charge: 37_500 }, "a scrape of 5 credits");
+        assert_eq!(charged("firecrawl:credit", 0), Priced { list: 0, cost: 0, charge: 0 }, "a zero-credit discovery or free index call costs nothing");
         assert_eq!(charged("fal:flux-2-klein-9b", 1), Priced { list: 6_000, cost: 6_000, charge: 9_000 }, "a megapixel of Klein");
         assert_eq!(charged("x:post", 7), Priced { list: 35_000, cost: 35_000, charge: 52_500 }, "a search that returned 7 posts");
         assert_eq!(charged("perplexity:call", 1), Priced { list: 5_000, cost: 5_000, charge: 7_500 }, "$5 per 1,000 searches");

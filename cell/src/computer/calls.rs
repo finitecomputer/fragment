@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use fragment_core::computer::Wake;
 use fragment_core::connection_accounts::Held;
-use fragment_proto::computer::{ComputerView, ProviderState};
+use fragment_proto::computer::{AwakeHeld, AwakeStop, ComputerView, ProviderState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -168,6 +168,12 @@ pub(crate) struct WakeUp {
     /// When the record (or the join's notice) that brings it was posted.
     #[serde(default)]
     pub at: Option<i64>,
+    /// A record's: the frame its guest's notices socket is sent (`GET
+    /// /api/computer/notices`), `{"type":"posted", agent, fragment,
+    /// channel, seq}` as the fragment wrote it (deliveries.rs `wake`),
+    /// passed on as it is. None from a release before it.
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 impl Call for WakeUp {
@@ -183,6 +189,45 @@ pub(crate) struct Worked {}
 impl Call for Worked {
     const PATH: &'static str = "/computer/worked";
     type Answer = Done;
+}
+
+/// What its guest reads of it changed where it is not kept (an agent's
+/// `agent.json`, its owner's Vault or connections): its guest is told to
+/// read its view again (`ComputerCell::view_changed`). With `connections`,
+/// the states it kept of its owner's connections are forgotten first, and
+/// read again from where they are kept as its guest reads.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ViewChanged {
+    #[serde(default)]
+    pub connections: bool,
+}
+
+impl Call for ViewChanged {
+    const PATH: &'static str = "/computer/view-changed";
+    type Answer = Done;
+}
+
+/// One of its agents asks it to stay awake for a job its turns leave
+/// running (FIN-1198; `egress_api`'s `/api/computer/awake`), its ask checked
+/// (`awake_ask_refused`): a hold it keeps, or a 409 why not.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Awake {
+    pub agent: String,
+    pub reason: String,
+    pub for_ms: i64,
+}
+
+impl Call for Awake {
+    const PATH: &'static str = "/computer/awake";
+    type Answer = AwakeHeld;
+}
+
+/// One of its agents ends its awake hold (`fragment awake --end`), held or
+/// not: its owner's Stop's body, naming no hold (one decoder for both).
+impl Call for AwakeStop {
+    const PATH: &'static str = "/computer/awake-end";
+    type Answer = AwakeHeld;
 }
 
 /// Its owner's seat, as the registry pushes it (registry/orgs.rs).
@@ -497,10 +542,13 @@ impl Call for DiskHead {
 }
 
 /// The runtime's own report that start `generation`'s container exited
-/// (entry.mjs, which adds why; a test fleet's lever sends it as it does).
+/// (entry.mjs; a test fleet's lever sends it as it does), and `why` when
+/// the runtime said (its `monitor()`'s rejection: a start it refused).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Exited {
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 impl Call for Exited {

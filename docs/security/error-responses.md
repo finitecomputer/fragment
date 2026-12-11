@@ -49,6 +49,14 @@ Otherwise the cell makes up a random one. The whole message goes to the
 Worker's logs as one line, `{"refused": "host_failed", "reference": …,
 "message": …}`, and nowhere else.
 
+A call into an object that the runtime would not run is not one of these
+failures: Cloudflare's "Durable Object is overloaded", which a self-hosted
+box also says when it has no room left for the object. Nothing ran in the
+object, so the caller gets `node_full` (503), "the server is busy right now;
+try again shortly". It is not redacted, because the message is a fixed
+sentence. The runtime's own words go to the logs as one line,
+`{"event": "object.overloaded", …}` (`cell/src/routed.rs`).
+
 The pure rule and its tests are in `crates/core/src/public_error.rs`. The
 cell applies it at every edge where a refusal leaves for someone outside
 (`cell/src/error.rs`, `public_response` and `public_answer`):
@@ -66,7 +74,8 @@ cell applies it at every edge where a refusal leaves for someone outside
   port's runtime);
 - a computer's egress (`ComputerEgress::handle`, its guest's own door,
   which is not `fetch`): the computer object's refusal on
-  `/api/computer/keepalive` is said as at any edge, and no answer leaves
+  `/api/computer/keepalive` and `/api/computer/notices` is said as at any
+  edge, and no answer leaves
   there with the mark;
 - where a refusal leaves by no request's edge (`CellError::public_message`,
   with a reference of its own): a job's step the Workflow retries, whose
@@ -146,7 +155,7 @@ what the asker sent or may already see.
   call to the platform's API or a model re-enters the cell's own router
   (`crate::route`), so a platform failure there is redacted as at any
   edge before the guest reads it, and so is the computer object's refusal
-  on `/api/computer/keepalive`. A refusal the egress handler makes itself
+  on `/api/computer/keepalive` and `/api/computer/notices`. A refusal the egress handler makes itself
   (`ComputerEgress::handle`: signing, a route it has no answer for, an
   internal call's failure it wraps) keeps its whole message, unmarked:
   only that computer's guest (its owner's agent) reads it.

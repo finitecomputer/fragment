@@ -584,7 +584,8 @@ impl FragmentCell {
                     return Err(CellError::invalid(format!("repo is this fragment's name as repos were named before their owner: {own}")));
                 }
                 self.set_meta(MetaKey::Repo, &own)?;
-                // named so, by no life's key: a delete leaves it, a wipe takes it
+                // named by no life's key: a release rolled back to leaves it
+                // (`MetaKey::RepoOfLife`)
                 self.del_meta(MetaKey::RepoOfLife)?;
                 json!({ "repo": own })
             }
@@ -889,6 +890,15 @@ impl FragmentCell {
                 let id = body["schedule"].as_i64().ok_or_else(|| CellError::invalid("legacy-schedule names a schedule's id"))?;
                 let n = self.rows("UPDATE record_schedules SET asker = NULL WHERE id = ? RETURNING id", vec![SqlStorageValue::Integer(id)])?.len();
                 json!({ "schedules": n })
+            }
+            Some("legacy-wake") => {
+                // an agent's wake subscriptions here from before wakes went
+                // to agents (Fragment step 21, 2026-12-09): each naming the
+                // computer it wakes, as such rows were left (runs_on.rs)
+                let principal = body["principal"].as_str().ok_or_else(|| CellError::invalid("legacy-wake names an agent's principal"))?;
+                let computer = body["computer"].as_str().filter(|c| c.starts_with(crate::runs_on::COMPUTER_WAKE_PREFIX)).ok_or_else(|| CellError::invalid("legacy-wake names a computer"))?;
+                let n = self.rows("UPDATE subs SET url = ? WHERE principal = ? AND url LIKE 'agent:%' RETURNING id", vec![computer.into(), principal.into()])?.len();
+                json!({ "subs": n })
             }
             Some("records") => {
                 // posts filled in as a member made them (channels.rs `fill_records`)
