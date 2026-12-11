@@ -113,6 +113,35 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // FIN-1103: a live `outlook-calendar` connector fragment lent the owner's Microsoft 365 account
     s.workos.connect(&email, crate::MICROSOFT_CONNECTION, true);
     s.workos.grant(&email, crate::MICROSOFT_CONNECTION, &["https://graph.microsoft.com/Calendars.ReadWrite", "openid"]);
+    // FIN-1104: a live `caldav-calendar` connector fragment backed by a local fake CalDAV server and Vault-lent CALDAV_BASIC
+    let caldav_srv = fragment_fakes::caldav::CalDav::start()?;
+    let caldav = s.named(api, &keys, "caldavcal")?;
+    let caldav_res = api.create_with(&keys, json!({ "name": caldav, "template": "caldav-calendar", "visibility": "members", "title": "CalDAV Calendar" }))?;
+    let caldav_cfg = api.signed(
+        &keys,
+        "POST",
+        &format!("/api/f/{caldav}/ops/configure"),
+        Some(&json!({
+            "id": "caldav-cfg-1",
+            "input": { "calendarHomeUrl": caldav_srv.url("/dav/"), "authScheme": "basic" }
+        })),
+    )?;
+    let caldav_lend = api.signed(
+        &keys,
+        "PUT",
+        "/api/vault/caldav-basic",
+        Some(&json!({
+            "value": fragment_fakes::caldav::DEFAULT_BASIC_SECRET,
+            "hosts": ["127.0.0.1"],
+            "agents": [],
+            "apps": [{ "app": caldav, "key": "CALDAV_BASIC" }]
+        })),
+    )?;
+    s.ok(
+        "caldav-calendar connector creates private, configures its CalDAV URL, and accepts a Vault-lent CALDAV_BASIC secret",
+        caldav_res.status == 200 && caldav_cfg.status == 200 && caldav_lend.status == 200,
+        format!("{caldav_res}; {caldav_cfg}; {caldav_lend}"),
+    );
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = b.open(&format!("{}/settings", api.base))?;
     b.viewport(&page, 1280, 900, false)?;
@@ -151,22 +180,22 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let outlook = lent.body["lends"][0]["app"].as_str().context("Outlook calendar was not connected")?.to_string();
 
-    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds native & Outlook live Calendar events
+    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds native, Outlook, & CalDAV live Calendar events
     let cal_ready = b.until(
         &page,
-        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Design review')) && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Outlook Executive Review')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('v1.4 Launch')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('Outlook Summit'))",
+        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Design review')) && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Outlook Executive Review')) && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('CalDAV Dentist')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('v1.4 Launch')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('Outlook Summit')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('CalDAV Retreat'))",
         wait,
     );
     s.ok(
-        "Schedules opens on Calendar with Repeating Band, native calendar, custom read-only source, and live Outlook Calendar events",
+        "Schedules opens on Calendar with Repeating Band, native, custom read-only, live Outlook, and live CalDAV events",
         cal_ready,
         b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length, evs: document.querySelectorAll('.schedules-ev-block').length, allDay: document.querySelectorAll('.schedules-allday-bar').length })")?,
     );
     let rail_has_both = b.eval(
         &page,
-        "(() => { const t = document.querySelector('.schedules-rail')?.textContent || ''; return t.includes('Personal') && t.includes('Ship dates') && t.includes('Outlook Calendar') && t.includes('Company Holidays') && t.includes('Read-only'); })()",
+        "(() => { const t = document.querySelector('.schedules-rail')?.textContent || ''; return t.includes('Personal') && t.includes('Ship dates') && t.includes('Outlook Calendar') && t.includes('Company Holidays') && t.includes('CalDAV Personal') && t.includes('CalDAV Holidays') && t.includes('Read-only'); })()",
     )?;
-    s.ok("Schedules rail shows native, custom read-only, and live Outlook Calendar sources", rail_has_both == json!(true), b.eval(&page, "document.querySelector('.schedules-rail')?.textContent")?);
+    s.ok("Schedules rail shows native, custom read-only, live Outlook, and live CalDAV sources", rail_has_both == json!(true), b.eval(&page, "document.querySelector('.schedules-rail')?.textContent")?);
     // Daily pins are looked for in next week, all of it ahead: a week starts
     // Monday and its past shows only runs that happened, so late on a Sunday
     // this week holds none (and this lane records no runs).
@@ -186,7 +215,10 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.click(&page, "#schedules-page .schedules-today")?;
     b.until(&page, "!!document.querySelector('.schedules-day-head.today')", wait);
     // Capture real Calendar screenshots at 1280 and 390, light and dark
-    let extra_shots = std::env::var("FRAGMENT_FIN1103_SHOTS").ok().map(std::path::PathBuf::from);
+    let extra_shots = std::env::var("FRAGMENT_FIN1104_SHOTS")
+        .or_else(|_| std::env::var("FRAGMENT_FIN1103_SHOTS"))
+        .ok()
+        .map(std::path::PathBuf::from);
     if let Some(dir) = &extra_shots {
         std::fs::create_dir_all(dir)?;
     }
@@ -201,9 +233,87 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
         b.screenshot(&page, &shots.join(name))?;
     }
     s.ok("Calendar fits cleanly at 390px phone width", cal_fits, b.eval(&page, "({ sw: document.documentElement.scrollWidth, iw: innerWidth })")?);
+
+    // What a phone opens on (UI/UX council evidence): a fresh visit at 390 is
+    // the Day view, one whole column, titles whole.
+    b.eval(&page, "(localStorage.removeItem('finite.schedules.view.v1'), true)")?;
+    b.reload(&page)?;
+    let mut day_ready = b.until(
+        &page,
+        "location.pathname === '/schedules' && document.querySelector('.schedules-view-btn[data-view=day]')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('.schedules-day-col').length === 1",
+        wait,
+    );
+    // the seeded events sit on the UTC day, a local day ahead late in the
+    // evening west of Greenwich: step to the first day that has them
+    let has_events = "document.querySelectorAll('.schedules-ev-block').length >= 1";
+    let mut stepped = 0;
+    while day_ready && stepped < 3 && !b.until(&page, has_events, std::time::Duration::from_secs(if stepped == 0 { 15 } else { 10 })) {
+        b.eval(&page, "(document.querySelector('.schedules-icon-btn[aria-label=Next]').click(), true)")?;
+        stepped += 1;
+    }
+    day_ready = day_ready && b.until(&page, has_events, wait);
+    let day_seen = b.eval(&page, "({ cols: document.querySelectorAll('.schedules-day-col').length, sw: document.documentElement.scrollWidth, iw: innerWidth, blocks: [...document.querySelectorAll('.schedules-ev-block')].map((e) => ({ title: e.querySelector('.schedules-ev-title')?.textContent, width: Math.round(e.getBoundingClientRect().width) })) })")?;
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-390-day-light.png", "calendar-390-day-dark.png"])?;
+    s.ok(
+        "a phone's fresh visit opens the Day view: one column that fits, each event wide enough to read (not a week's 45px sliver)",
+        day_ready && day_seen["sw"].as_i64() <= day_seen["iw"].as_i64() && day_seen["blocks"].as_array().is_some_and(|t| !t.is_empty() && t.iter().all(|x| x["width"].as_i64().is_some_and(|w| w >= 100))),
+        &day_seen,
+    );
+    // the phone's Sources drawer: one tap opens it over a dimmed grid; Escape closes it
+    b.click(&page, ".schedules-rail-btn")?;
+    let drawer = b.until(&page, "!document.querySelector('.schedules-rail').hidden && !document.querySelector('.schedules-rail-backdrop').hidden && document.querySelector('.schedules-rail-btn').getAttribute('aria-pressed') === 'true' && !!document.querySelector('.schedules-rail-close')", wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-390-sources-light.png", "calendar-390-sources-dark.png"])?;
+    b.eval(&page, "(window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })), true)")?;
+    let drawer_closed = b.until(&page, "document.querySelector('.schedules-rail').hidden && document.querySelector('.schedules-rail-backdrop').hidden && document.querySelector('.schedules-rail-btn').getAttribute('aria-pressed') === 'false'", wait);
+    s.ok("a phone's Sources drawer opens with one tap over a dimmed grid, with its own ×, and Escape closes it", drawer && drawer_closed, b.eval(&page, "({ rail: document.querySelector('.schedules-rail').hidden, pressed: document.querySelector('.schedules-rail-btn').getAttribute('aria-pressed') })")?);
+    // the phone's new-event editor: labelled Start and End, and its actions reachable
+    b.click(&page, ".schedules-new-ev-btn")?;
+    let phone_editor = b.until(&page, "(() => { const p = document.querySelector('.schedules-popover'); if (!p || p.hidden) return false; const labels = [...p.querySelectorAll('.schedules-ev-field > span')].map((x) => x.textContent); const save = p.querySelector('button[type=submit]'); save.scrollIntoView({ block: 'nearest' }); const r = save.getBoundingClientRect(); return labels.join(',') === 'Start,End' && r.bottom <= innerHeight && r.right <= innerWidth; })()", wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-390-editor-light.png", "calendar-390-editor-dark.png"])?;
+    b.eval(&page, "(window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })), true)")?;
+    s.ok("a phone's event editor labels Start and End and keeps Create within reach", phone_editor, b.eval(&page, "document.querySelector('.schedules-popover')?.textContent")?);
     b.color_scheme(&page, "light")?;
     b.viewport(&page, 1280, 900, false)?;
     b.until(&page, "!!document.getElementById('settings')?.offsetParent", wait);
+    // Month at a desktop's width, then back to Week for what follows
+    b.click(&page, ".schedules-view-btn[data-view=month]")?;
+    let month_ready = b.until(&page, "document.querySelectorAll('.schedules-month-week').length === 6 && document.querySelectorAll('.schedules-month-chip.is-event, .schedules-month-bar.is-event').length >= 1", wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-month-1280-light.png", "calendar-month-1280-dark.png"])?;
+    s.ok("Month shows six weeks with calendar events beside schedules", month_ready, b.eval(&page, "document.querySelectorAll('.schedules-month-chip, .schedules-month-bar').length")?);
+    // and Month at a phone's width: six weeks that fit, nothing off the page
+    b.viewport(&page, 390, 844, true)?;
+    let month_phone = b.until(&page, "document.querySelectorAll('.schedules-month-week').length === 6 && document.documentElement.scrollWidth <= innerWidth", wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-month-390-light.png", "calendar-month-390-dark.png"])?;
+    b.viewport(&page, 1280, 900, false)?;
+    b.until(&page, "!!document.getElementById('settings')?.offsetParent", wait);
+    s.ok("Month fits at a phone's width", month_phone, b.eval(&page, "({ weeks: document.querySelectorAll('.schedules-month-week').length, sw: document.documentElement.scrollWidth, iw: innerWidth })")?);
+
+    // A source that stops answering (its Microsoft lend revoked) says why above
+    // the grid with Retry; lent again, Retry brings its events back.
+    // The page stays mounted with the Outlook event on screen; the minute
+    // tick's refresh finds the lend gone and drops the event it had shown.
+    b.click(&page, ".schedules-view-btn[data-view=week]")?;
+    let outlook_shown = b.until(&page, "[...document.querySelectorAll('.schedules-ev-block')].some((e) => e.textContent.includes('Outlook Executive Review'))", wait);
+    let unlent = api.signed(&keys, "DELETE", &format!("/api/connections/{}/apps/{outlook}/MICROSOFT_TOKEN", crate::MICROSOFT_CONNECTION), None)?;
+    let banner_js = format!("document.querySelector('.schedules-src-banner[data-source=\"{outlook}\"]')");
+    let banner_up = outlook_shown && b.until(&page, &format!("!!{banner_js} && {banner_js}.textContent.includes('did not load · ') && ![...document.querySelectorAll('.schedules-ev-block')].some((e) => e.textContent.includes('Outlook Executive Review'))"), std::time::Duration::from_secs(100));
+    let banner_text = b.eval(&page, &format!("{banner_js}?.textContent ?? null"))?;
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-source-error-1280-light.png", "calendar-source-error-1280-dark.png"])?;
+    b.viewport(&page, 390, 844, true)?;
+    let banner_phone = b.until(&page, &format!("(() => {{ const r = {banner_js}?.getBoundingClientRect(); return !!r && r.height > 0 && r.right <= innerWidth && r.top < innerHeight; }})()"), wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-source-error-390-light.png", "calendar-source-error-390-dark.png"])?;
+    b.color_scheme(&page, "light")?;
+    b.viewport(&page, 1280, 900, false)?;
+    b.until(&page, "!!document.getElementById('settings')?.offsetParent", wait);
+    s.ok(
+        "a calendar source that fails while shown says why above the grid, on a phone too, and drops the events it had shown",
+        unlent.status == 200 && banner_up && banner_phone,
+        json!({ "outlookShown": outlook_shown, "unlent": unlent.status, "banner": banner_text }),
+    );
+    let relent = api.signed(&keys, "PUT", &format!("/api/connections/{}/apps/{outlook}", crate::MICROSOFT_CONNECTION), Some(&json!({ "key": "MICROSOFT_TOKEN" })))?;
+    b.eval(&page, &format!("[...{banner_js}.querySelectorAll('button')].find((x) => x.textContent === 'Retry')?.click()"))?;
+    let retried = b.until(&page, &format!("!{banner_js} && [...document.querySelectorAll('.schedules-ev-block')].some((e) => e.textContent.includes('Outlook Executive Review'))"), std::time::Duration::from_secs(60));
+    s.ok("lent again, Retry clears the line and brings the source's events back", relent.status == 200 && retried, b.eval(&page, &format!("{banner_js}?.textContent ?? 'cleared'"))?);
 
     // Click custom read-only all-day bar -> Read-only popover with no Edit/Delete
     b.eval(&page, "[...document.querySelectorAll('.schedules-allday-bar')].find((e) => e.textContent.includes('v1.4 Launch'))?.click()")?;
@@ -333,6 +443,85 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && s.microsoft_calendar.calls() == ms_calls_before,
         json!({ "unlend": ms_unlend.body, "run": ms_revoked_run, "callsBefore": ms_calls_before, "callsAfter": s.microsoft_calendar.calls() }),
     );
+
+    // FIN-1104: Create, edit, and delete a CalDAV event with an attendee right from Schedules UI
+    b.click(&page, ".schedules-new-ev-btn")?;
+    b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
+    b.eval(
+        &page,
+        &format!(
+            "(() => {{ const sel = document.querySelector('.schedules-ev-form select'); sel.value = 'cal:{caldav}:/dav/personal/'; sel.dispatchEvent(new Event('change', {{ bubbles: true }})); const t = document.querySelector('.schedules-ev-form input[aria-label=\"Event title\"]'); t.value = 'CalDAV Piano Lesson'; t.dispatchEvent(new Event('input', {{ bubbles: true }})); const a = document.querySelector('.schedules-ev-form input[aria-label=\"Attendees\"]'); a.value = 'teacher@example.com'; a.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()"
+        ),
+    )?;
+    b.click(&page, ".schedules-ev-form button[type='submit']")?;
+    let dav_created_visible = b.until(
+        &page,
+        "document.querySelector('.schedules-popover').hidden && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('CalDAV Piano Lesson'))",
+        wait,
+    );
+    let dav_resources_now = caldav_srv.resources_in("/dav/personal/");
+    let created_in_dav = dav_resources_now.iter().any(|(_, ics)| {
+        ics.contains("SUMMARY:CalDAV Piano Lesson") && ics.contains("ATTENDEE:mailto:teacher@example.com")
+    });
+    s.ok(
+        "creating a CalDAV event from Schedules with an attendee lands live via PUT .ics on the CalDAV server",
+        dav_created_visible && created_in_dav,
+        json!({ "visible": dav_created_visible, "resources": dav_resources_now }),
+    );
+
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('CalDAV Piano Lesson'))?.click()")?;
+    b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'CalDAV Piano Lesson'", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-popover button')].find((x) => x.textContent === 'Edit')?.click()")?;
+    b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
+    b.eval(&page, "(() => { const t = document.querySelector('.schedules-ev-form input[aria-label=\"Event title\"]'); t.value = 'CalDAV Piano Recital'; t.dispatchEvent(new Event('input', { bubbles: true })); })()")?;
+    b.click(&page, ".schedules-ev-form button[type='submit']")?;
+    let dav_edited = b.until(&page, "document.querySelector('.schedules-popover').hidden && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('CalDAV Piano Recital'))", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('CalDAV Piano Recital'))?.click()")?;
+    b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'CalDAV Piano Recital'", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-popover button')].find((x) => x.textContent === 'Delete')?.click()")?;
+    b.until(&page, "document.querySelector('.schedules-popover')?.textContent.includes('Delete this event?')", wait);
+    b.eval(&page, "document.querySelector('.schedules-popover button.danger')?.click()")?;
+    let dav_deleted = b.until(&page, "document.querySelector('.schedules-popover').hidden && ![...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('CalDAV Piano Recital'))", wait);
+    let gone_in_dav = !caldav_srv.resources_in("/dav/personal/").iter().any(|(_, ics)| ics.contains("CalDAV Piano Recital") || ics.contains("CalDAV Piano Lesson"));
+    s.ok(
+        "editing and deleting a CalDAV event from Schedules updates the CalDAV server live via PUT and DELETE",
+        dav_edited && dav_deleted && gone_in_dav,
+        json!({ "edited": dav_edited, "deleted": dav_deleted, "goneInDav": gone_in_dav }),
+    );
+
+    // FIN-1104: Read-only CalDAV calendar refusal (403) + immediate cutoff when Vault secret is deleted
+    let dav_ro_start = api.op(
+        &keys,
+        &caldav,
+        "add",
+        "dav-ro-check",
+        json!({ "calendar": "/dav/readonly/", "title": "Blocked CalDAV write", "start": day_ms + 13 * 3_600_000, "end": day_ms + 14 * 3_600_000 }),
+    )?;
+    let dav_ro_run = settle(api, &keys, &caldav, started(&dav_ro_start), &["succeeded", "held"], wait);
+    s.ok(
+        "writing to a read-only CalDAV calendar (403) surfaces a clear read-only refusal",
+        dav_ro_run["status"] == "held" && dav_ro_run["error"].as_str().is_some_and(|e| e.contains("403") && e.contains("read-only")),
+        &dav_ro_run,
+    );
+
+    let dav_rm_vault = api.signed(&keys, "DELETE", "/api/vault/caldav-basic", None)?;
+    let dav_calls_before = caldav_srv.calls();
+    let dav_revoked_start = api.op(
+        &keys,
+        &caldav,
+        "events",
+        "dav-revoked-check",
+        json!({ "from": day_ms, "to": day_ms + 86_400_000 }),
+    )?;
+    let dav_revoked_run = settle(api, &keys, &caldav, started(&dav_revoked_start), &["succeeded", "held"], wait);
+    s.ok(
+        "removing the Vault-lent CALDAV_BASIC secret immediately stops the CalDAV connector without reaching the CalDAV server",
+        dav_rm_vault.status == 200
+            && dav_revoked_run["status"] == "held"
+            && caldav_srv.calls() == dav_calls_before,
+        json!({ "rmVault": dav_rm_vault.body, "run": dav_revoked_run, "callsBefore": dav_calls_before, "callsAfter": caldav_srv.calls() }),
+    );
+
     // Click Repeating Band bar -> popover opens with Pause control and no Delete button
     b.click(&page, ".schedules-repeat-bar")?;
     let pop_open = b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'ping'", wait);
@@ -353,10 +542,7 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && names.contains(&"Morning brief".to_string()),
         &seen,
     );
-    for (scheme, name) in [("light", "desktop-1280-light.png"), ("dark", "desktop-1280-dark.png")] {
-        b.color_scheme(&page, scheme)?;
-        b.screenshot(&page, &shots.join(name))?;
-    }
+    shoot(&mut b, &page, &shots, &extra_shots, ["desktop-1280-light.png", "desktop-1280-dark.png"])?;
     // a mid-width window with Sources open leaves List less than its table:
     // its rows stack, so no name is cut (or squeezed to nothing) beside Pause
     b.viewport(&page, 960, 900, false)?;
@@ -372,10 +558,7 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = b.eval(&page, "new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 300))");
     let whole = "document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.schedules-fragment, .schedules-line .label')].every((f) => f.scrollWidth <= f.clientWidth)";
     let fits = settled && b.eval(&page, whole)?.as_bool() == Some(true);
-    for (scheme, name) in [("light", "phone-390-light.png"), ("dark", "phone-390-dark.png")] {
-        b.color_scheme(&page, scheme)?;
-        b.screenshot(&page, &shots.join(name))?;
-    }
+    shoot(&mut b, &page, &shots, &extra_shots, ["phone-390-light.png", "phone-390-dark.png"])?;
     s.ok("at a phone's width nothing runs off the page, and each schedule's name and fragment's title is whole", fits, b.eval(&page, "[...document.querySelectorAll('.schedules-line .label')].map((l) => ({ name: l.textContent, whole: l.scrollWidth <= l.clientWidth }))")?);
     b.color_scheme(&page, "light")?;
     b.viewport(&page, 1280, 900, false)?;
@@ -447,5 +630,50 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let gone = b.until(&cal_page, &format!("!({x_js})"), wait);
     s.ok("× on the Calendar page asks once (Delete), and only the second press deletes", asked["still"] == true && asked["says"] == "Delete" && gone, &asked);
     b.close(cal_page)?;
+
+    // The connector templates' own pages (UI/UX council evidence): each fits a
+    // phone and reads in both schemes; CalDAV's form refuses credentials in its
+    // URL with a reason, and saves the server again.
+    for (name, label, h1) in [(&outlook, "outlook-calendar", "Outlook Calendar"), (&caldav, "caldav-calendar", "CalDAV Calendar")] {
+        let tpl = b.open(&api.site_url(name, "__signin?return=/"))?;
+        b.viewport(&tpl, 1280, 900, false)?;
+        let up = b.until(&tpl, &format!("document.querySelector('h1')?.textContent === {h1:?}"), wait);
+        if label == "caldav-calendar" {
+            b.until(&tpl, "!!document.getElementById('home-url')?.value", wait);
+        }
+        shoot(&mut b, &tpl, &shots, &extra_shots, [&format!("{label}-page-1280-light.png"), &format!("{label}-page-1280-dark.png")])?;
+        b.viewport(&tpl, 390, 844, true)?;
+        let fits = b.until(&tpl, "document.documentElement.scrollWidth <= innerWidth", wait);
+        shoot(&mut b, &tpl, &shots, &extra_shots, [&format!("{label}-page-390-light.png"), &format!("{label}-page-390-dark.png")])?;
+        s.ok(&format!("the {h1} page opens and fits a phone's width"), up && fits, b.eval(&tpl, "({ h1: document.querySelector('h1')?.textContent, sw: document.documentElement.scrollWidth, iw: innerWidth })")?);
+        if label == "caldav-calendar" {
+            b.viewport(&tpl, 1280, 900, false)?;
+            let saved_url = b.eval(&tpl, "document.getElementById('home-url').value")?;
+            b.eval(&tpl, "(() => { document.getElementById('home-url').value = 'https://me:secret@caldav.example.com/dav/'; document.getElementById('save-btn').click(); return true; })()")?;
+            let refused = b.until(&tpl, "document.getElementById('error').textContent.includes('do not include credentials') && !document.getElementById('save-btn').disabled", wait);
+            shoot(&mut b, &tpl, &shots, &extra_shots, ["caldav-calendar-page-error-1280-light.png", "caldav-calendar-page-error-1280-dark.png"])?;
+            b.eval(&tpl, &format!("(() => {{ document.getElementById('home-url').value = {saved_url}; document.getElementById('save-btn').click(); return true; }})()"))?;
+            let saved = b.until(&tpl, "document.getElementById('status').textContent === 'Saved.' && document.getElementById('error').textContent === ''", wait);
+            shoot(&mut b, &tpl, &shots, &extra_shots, ["caldav-calendar-page-saved-1280-light.png", "caldav-calendar-page-saved-1280-dark.png"])?;
+            s.ok("the CalDAV page refuses credentials in its URL with a reason, then saves the server again", refused && saved, b.eval(&tpl, "({ error: document.getElementById('error').textContent, status: document.getElementById('status').textContent })")?);
+        }
+        b.close(tpl)?;
+    }
+    Ok(())
+}
+
+/// One screenshot per color scheme, kept in the lane's folder (and copied to
+/// `FRAGMENT_FIN110x_SHOTS` when set); the page is left in light.
+fn shoot(b: &mut crate::browser::Lease, page: &crate::browser::Page, shots: &std::path::Path, extra: &Option<std::path::PathBuf>, names: [&str; 2]) -> Result<()> {
+    for (scheme, name) in [("light", names[0]), ("dark", names[1])] {
+        b.color_scheme(page, scheme)?;
+        let _ = b.eval(page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+        let p = shots.join(name);
+        b.screenshot(page, &p)?;
+        if let Some(dir) = extra {
+            std::fs::copy(&p, dir.join(name))?;
+        }
+    }
+    b.color_scheme(page, "light")?;
     Ok(())
 }

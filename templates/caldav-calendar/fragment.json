@@ -1,0 +1,133 @@
+{
+  "name": "caldav-calendar",
+  "calendar": {
+    "version": 1
+  },
+  "operations": {
+    "calendars": {
+      "kind": "job",
+      "role": "viewer",
+      "ephemeral": true,
+      "description": "Discover CalDAV calendars live via PROPFIND through the configured calendarHomeUrl and lent CALDAV_BASIC or CALDAV_TOKEN secret (ephemeral output; no events stored in SQLite): {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete}}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    "events": {
+      "kind": "job",
+      "role": "viewer",
+      "ephemeral": true,
+      "description": "Fetch live CalDAV events overlapping [from, to) in UTC epoch ms (at most 400 days) via REPORT calendar-query, optionally filtered to calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}], truncated?: boolean}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to"],
+        "properties": {
+          "from": { "type": "integer" },
+          "to": { "type": "integer" },
+          "calendars": {
+            "type": "array",
+            "maxItems": 32,
+            "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        }
+      }
+    },
+    "add": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Create an event live on a CalDAV calendar via PUT (defaults to the first writable calendar). `start` and `end` are UTC epoch ms (`end > start`). Answers {id, event}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "start", "end"],
+        "properties": {
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "start": { "type": "integer" },
+          "end": { "type": "integer" },
+          "allDay": { "type": "boolean" },
+          "location": { "type": "string", "maxLength": 200 },
+          "notes": { "type": "string", "maxLength": 4000 },
+          "attendees": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          }
+        }
+      }
+    },
+    "change": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Update an existing non-recurring CalDAV event in place by composite `id` (`<calendarId>::<resource>`); untouched iCalendar properties and components (e.g. VALARM, ORGANIZER, X-*) are preserved. Refuses recurring/multi-VEVENT resources. Answers {event}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "start": { "type": "integer" },
+          "end": { "type": "integer" },
+          "allDay": { "type": "boolean" },
+          "location": { "type": "string", "maxLength": 200 },
+          "notes": { "type": "string", "maxLength": 4000 },
+          "attendees": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          }
+        }
+      }
+    },
+    "remove": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Delete a non-recurring CalDAV event by composite `id` (`<calendarId>::<resource>`). Refuses recurring/multi-VEVENT resources and collection paths. Answers {removed}: 1, or 0 if it was already gone.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      }
+    },
+    "configure": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Set the CalDAV calendar-home (or calendar collection) URL and authentication scheme (`basic` using {{CALDAV_BASIC}} or `bearer` using {{CALDAV_TOKEN}}). Credentials are never stored here.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["calendarHomeUrl"],
+        "properties": {
+          "calendarHomeUrl": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "authScheme": { "type": "string", "enum": ["basic", "bearer"] }
+        }
+      }
+    },
+    "preferences": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Read this connector's configured CalDAV URL and auth scheme (never events or credentials).",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    }
+  },
+  "meta": {
+    "title": "CalDAV Calendar",
+    "description": "Live CalDAV (RFC 4791) calendar connector implementing Calendar Source v1. Reads and writes Fastmail, Nextcloud, iCloud, and Radicale calendars directly without mirroring events."
+  }
+}
