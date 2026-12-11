@@ -26,9 +26,15 @@
 //!   account's own first, as a sign-in is, then made; an account holds at
 //!   most `PASSKEYS_MAX`.
 //!
-//! There is no other way in, and no reset by an operator. A person who
-//! loses their passkey has no way back in yet: recovery comes with the
-//! backup key of the private-agents design.
+//! - *A lost passkey* comes back by the account's backup key (backup.rs):
+//!   twelve words the person saved when the account was made, from which
+//!   their browser makes the key that signs the recovery. The new passkey
+//!   replaces all of the account's, so a lost device signs no one in.
+//!   New words come as another passkey does, approved by one of the
+//!   account's own, and the old words stop working.
+//!
+//! There is no other way in, and no reset by an operator: lose both the
+//! passkeys and the words, and no one can get in, the operator included.
 //!
 //! **What the browser and the door share:** nothing but the page's flow.
 //! Each flow (a ceremony in progress: its challenge, and what it is for)
@@ -48,6 +54,7 @@
 //! subdomain is refused), the challenge, user verification, the
 //! signature by the passkey's public key, and its counter.
 
+pub mod backup;
 pub mod pages;
 pub mod store;
 
@@ -64,6 +71,7 @@ use webauthn_rs::prelude::{
 use crate::codes::random_code;
 use crate::person::{subject_of, Person};
 use crate::state::{Begun, StateKey};
+use backup::{Backup, Offered, Purpose};
 use store::{Account, Invite, Spent, State, Store, StoreError, EMAIL_BYTES_MAX, PASSKEYS_MAX, SPENT_MAX};
 
 /// A ceremony in progress, at most this long.
@@ -154,6 +162,11 @@ enum Flow {
     AddProve { account: Uuid, auth: PasskeyAuthentication },
     /// …then the new passkey.
     AddMake { account: Uuid, reg: PasskeyRegistration },
+    /// A lost passkey's account: a new passkey, signed for by its backup
+    /// key, to replace all of its passkeys.
+    Recover { account: Uuid, reg: PasskeyRegistration },
+    /// New backup words for an account, approved by its own passkey.
+    Replace { account: Uuid, auth: PasskeyAuthentication },
 }
 
 /// A flow as its token holds it: its own id (what spending it keeps), and
@@ -212,6 +225,20 @@ fn token() -> String {
 const FULL: PasskeyError = PasskeyError::Refused("this account holds as many passkeys as it may");
 /// What an account whose spent list is full is told (`SPENT_MAX`).
 const BUSY: PasskeyError = PasskeyError::Refused("this account signed in many times just now: try again in a few minutes");
+
+/// What a backup key that did not sign is told.
+const UNSIGNED: PasskeyError = PasskeyError::Refused("those words are not this account's backup key");
+
+/// The key a browser offers to keep, checked: its public key signed
+/// `purpose` for `flow`.
+fn offered_key(offered: &Offered, purpose: Purpose, flow: &str, now_s: i64) -> Result<Backup, PasskeyError> {
+    let public_key = offered.public_key.as_deref().ok_or(PasskeyError::Refused("no backup key: save your words first"))?;
+    let key = backup::public_key_of(public_key).ok_or(PasskeyError::Refused("that is not a backup key"))?;
+    if !backup::verify(&key, purpose, flow, &offered.signature) {
+        return Err(PasskeyError::Refused("the backup key did not sign this step: start again"));
+    }
+    Ok(Backup { public_key: public_key.to_ascii_lowercase(), made_at_s: now_s })
+}
 
 /// What a flow's token says once it is spent, or past its life.
 const GONE: PasskeyError = PasskeyError::Refused("this sign-in expired or was already answered: start again");
@@ -362,12 +389,15 @@ impl Passkeys {
         Ok((flow, ccr))
     }
 
-    /// The new account, made, its one passkey the one just made. Its flow
-    /// is spent with its invite: the same answer again finds no invite.
-    pub fn enroll_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential, now_s: i64) -> Result<(), PasskeyError> {
+    /// The new account, made, its one passkey the one just made and its
+    /// backup key the one `backup` offers, signed for this flow: both in one
+    /// change, or nothing. Its flow is spent with its invite: the same
+    /// answer again finds no invite.
+    pub fn enroll_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential, backup: &Offered, now_s: i64) -> Result<(), PasskeyError> {
         let (_, Flow::Enroll { invite_sha256, email, account, reg }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not an enrollment: start again"));
         };
+        let backup = offered_key(backup, Purpose::Enroll, flow, now_s)?;
         let passkey = self.webauthn.finish_passkey_registration(credential, &reg).map_err(|_| PasskeyError::Refused("that passkey was not made for this enrollment"))?;
         self.store.change(|st| {
             st.prune(now_s);
@@ -381,11 +411,11 @@ impl Passkeys {
                 return Err(PasskeyError::Refused("that passkey is another account's"));
             }
             st.invites.remove(at);
-            st.accounts.push(Account { id: account, email: email.clone(), created_at_s: now_s, passkeys: vec![passkey.clone()], spent: vec![], backup: None });
+            st.accounts.push(Account { id: account, email: email.clone(), created_at_s: now_s, passkeys: vec![passkey.clone()], spent: vec![], backup: Some(backup) });
             Ok(())
         })?;
         // its id, never its email: the door's log names no one
-        eprintln!("identity-door: account {account} enrolled a passkey (an invite spent)");
+        eprintln!("identity-door: account {account} enrolled a passkey and a backup key (an invite spent)");
         Ok(())
     }
 
@@ -415,6 +445,11 @@ impl Passkeys {
     /// is checked again here against the passkey as it is now, since two
     /// flows begun together share a snapshot.
     fn prove(&self, flow: Spent, account: Uuid, credential: &PublicKeyCredential, auth: &PasskeyAuthentication, now_s: i64) -> Result<Account, PasskeyError> {
+        self.prove_then(flow, account, credential, auth, now_s, |_| Ok(()))
+    }
+
+    /// `prove`, and `then` changes the account in the same change.
+    fn prove_then(&self, flow: Spent, account: Uuid, credential: &PublicKeyCredential, auth: &PasskeyAuthentication, now_s: i64, then: impl FnOnce(&mut Account) -> Result<(), PasskeyError>) -> Result<Account, PasskeyError> {
         let result = self.webauthn.finish_passkey_authentication(credential, auth).map_err(|_| PasskeyError::Refused("that passkey did not answer for this account"))?;
         self.store.change(|st| {
             let a = st.by_id_mut(account).ok_or(PasskeyError::Refused("that account is gone"))?;
@@ -429,6 +464,7 @@ impl Passkeys {
             for p in a.passkeys.iter_mut() {
                 p.update_credential(&result);
             }
+            then(a)?;
             Ok(a.clone())
         })
     }
@@ -482,6 +518,76 @@ impl Passkeys {
             a.passkeys.push(passkey);
             Ok(())
         })
+    }
+
+    // ---- a lost passkey: the backup key signs for a new one
+
+    /// A new passkey's ceremony for `email`'s account, if it has a backup
+    /// key and room in its spent list for the recovery's flow.
+    pub fn recover_begin(&self, email: &str, now_s: i64) -> Result<(String, CreationChallengeResponse), PasskeyError> {
+        let a = self.account(&self.store.read()?, email)?;
+        if a.backup.is_none() {
+            return Err(PasskeyError::Refused("this account has no backup key: sign in with a passkey, then save new words"));
+        }
+        if a.spent.iter().filter(|s| now_s.saturating_sub(s.at_s) < FLOW_TTL_S).count() >= SPENT_MAX {
+            return Err(BUSY);
+        }
+        let (ccr, reg) = self.webauthn.start_passkey_registration(a.id, &a.email, &a.email, None).map_err(webauthn_error)?;
+        Ok((self.seal(Flow::Recover { account: a.id, reg }, now_s)?, ccr))
+    }
+
+    /// The new passkey, kept in place of all of the account's, once its
+    /// backup key signed for this flow (`signature`, hex): spent into the
+    /// account as a sign-in's is, in one change. The backup key stays.
+    pub fn recover_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential, signature: &str, now_s: i64) -> Result<(), PasskeyError> {
+        let (spent, Flow::Recover { account, reg }) = self.open(flow, now_s)? else {
+            return Err(PasskeyError::Refused("this is not a recovery: start again"));
+        };
+        let passkey = self.webauthn.finish_passkey_registration(credential, &reg).map_err(|_| PasskeyError::Refused("that passkey was not made for this recovery"))?;
+        let replaced = self.store.change(|st| {
+            if st.accounts.iter().any(|a| a.id != account && a.passkeys.iter().any(|p| p.cred_id() == passkey.cred_id())) {
+                return Err(PasskeyError::Refused("that passkey is another account's"));
+            }
+            let a = st.by_id_mut(account).ok_or(PasskeyError::Refused("that account is gone"))?;
+            // checked by the account's backup key as it is in this change:
+            // new words saved since the recovery began end it
+            let key = a.backup.as_ref().and_then(Backup::key).ok_or(UNSIGNED)?;
+            if !backup::verify(&key, Purpose::Recover, flow, signature) {
+                return Err(UNSIGNED);
+            }
+            spend(a, spent, now_s)?;
+            Ok(std::mem::replace(&mut a.passkeys, vec![passkey]).len())
+        })?;
+        eprintln!("identity-door: account {account} recovered by its backup key ({replaced} passkeys replaced by a new one)");
+        Ok(())
+    }
+
+    // ---- new backup words: approved by one of the account's passkeys
+
+    pub fn replace_begin(&self, email: &str, now_s: i64) -> Result<(String, RequestChallengeResponse), PasskeyError> {
+        let a = self.account(&self.store.read()?, email)?;
+        if a.spent.iter().filter(|s| now_s.saturating_sub(s.at_s) < FLOW_TTL_S).count() >= SPENT_MAX {
+            return Err(BUSY);
+        }
+        let (rcr, auth) = self.webauthn.start_passkey_authentication(&a.passkeys).map_err(webauthn_error)?;
+        Ok((self.seal(Flow::Replace { account: a.id, auth }, now_s)?, rcr))
+    }
+
+    /// The account's own passkey answered, and the new key `backup` offers
+    /// signed for this flow: the new key kept in place of the old, in the
+    /// same change as the passkey's (`prove_then`). The old words recover
+    /// nothing from then on.
+    pub fn replace_finish(&self, flow: &str, credential: &PublicKeyCredential, backup: &Offered, now_s: i64) -> Result<(), PasskeyError> {
+        let (spent, Flow::Replace { account, auth }) = self.open(flow, now_s)? else {
+            return Err(PasskeyError::Refused("this is not new backup words' approval: start again"));
+        };
+        let backup = offered_key(backup, Purpose::Replace, flow, now_s)?;
+        self.prove_then(spent, account, credential, &auth, now_s, |a| {
+            a.backup = Some(backup);
+            Ok(())
+        })?;
+        eprintln!("identity-door: account {account} saved new backup words (approved by its own passkey)");
+        Ok(())
     }
 }
 
@@ -655,9 +761,9 @@ mod tests {
         let t = p.invite("dee@example.com", 3600, 1_000).unwrap();
         let (flow, ccr) = p.enroll_begin(&t, 1_000).unwrap();
         assert_eq!(ccr.public_key.rp.id, "home.example.com");
-        assert!(matches!(p.enroll_finish(&signing_in, &dummy_registration(), 1_000), Err(PasskeyError::Refused(_))), "a sign-in's flow is no enrollment's");
+        assert!(matches!(p.enroll_finish(&signing_in, &dummy_registration(), &offer(&words_for("dee@example.com"), Purpose::Enroll, &signing_in), 1_000), Err(PasskeyError::Refused(_))), "a sign-in's flow is no enrollment's");
         assert!(matches!(p.add_finish(&flow, &dummy_registration(), 1_000), Err(PasskeyError::Refused(_))), "an enrollment's flow is no new passkey's");
-        assert!(matches!(p.enroll_finish(&flow, &dummy_registration(), 1_000), Err(PasskeyError::Refused(_))), "a credential this enrollment never asked for");
+        assert!(matches!(p.enroll_finish(&flow, &dummy_registration(), &offer(&words_for("dee@example.com"), Purpose::Enroll, &flow), 1_000), Err(PasskeyError::Refused(_))), "a credential this enrollment never asked for");
         assert_eq!(p.store.read().unwrap().accounts.len(), 1, "nothing made");
         assert!(p.invite_email(&t, 1_000).is_ok(), "and the invite is not spent");
         assert!(p.open(&flow, 1_000 + FLOW_TTL_S - 1).is_ok());
@@ -715,9 +821,10 @@ mod tests {
         let (flow, options) = p.enroll_begin(&t, 1_000).unwrap();
         let (other, other_options) = p.enroll_begin(&t, 1_000).unwrap();
         let made = phone.create(&options);
-        p.enroll_finish(&flow, &made, 1_000).unwrap();
-        assert!(matches!(p.enroll_finish(&flow, &made, 1_001), Err(PasskeyError::Refused(_))), "a replay");
-        assert!(matches!(p.enroll_finish(&other, &Device::new().create(&other_options), 1_001), Err(PasskeyError::Refused(_))), "the invite is spent");
+        let words = words_for("gia@example.com");
+        p.enroll_finish(&flow, &made, &offer(&words, Purpose::Enroll, &flow), 1_000).unwrap();
+        assert!(matches!(p.enroll_finish(&flow, &made, &offer(&words, Purpose::Enroll, &flow), 1_001), Err(PasskeyError::Refused(_))), "a replay");
+        assert!(matches!(p.enroll_finish(&other, &Device::new().create(&other_options), &offer(&words, Purpose::Enroll, &other), 1_001), Err(PasskeyError::Refused(_))), "the invite is spent");
         assert!(p.invite_email(&t, 1_001).is_err());
         let again = restarted(&p);
         let st = again.store.read().unwrap();
@@ -832,6 +939,145 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    // Goal: an account is made with its backup key, in one change. Valid:
+    // the key the browser offers, signed for this enrollment, is kept, its
+    // public key alone. Invalid: no key, another key's signature, one for
+    // another purpose or another flow: nothing is made and the invite
+    // still works. Restart: the key is there after it.
+    #[test]
+    fn an_account_is_made_with_its_backup_key() {
+        let (p, d) = door("enroll-backup");
+        let phone = Device::new();
+        let words = words_for("kai@example.com");
+        let t = p.invite("kai@example.com", 3600, 1_000).unwrap();
+        let (flow, options) = p.enroll_begin(&t, 1_000).unwrap();
+        let made = phone.create(&options);
+        let (other, _) = p.enroll_begin(&t, 1_000).unwrap();
+        let mut stranger = offer(&words, Purpose::Enroll, &flow);
+        stranger.signature = offer(&words_for("x@example.com"), Purpose::Enroll, &flow).signature;
+        for (bad, why) in [
+            (Offered { public_key: None, ..offer(&words, Purpose::Enroll, &flow) }, "no key"),
+            (stranger, "another key's signature"),
+            (offer(&words, Purpose::Recover, &flow), "another purpose"),
+            (offer(&words, Purpose::Enroll, &other), "another flow"),
+            (Offered { public_key: Some("ab".into()), ..offer(&words, Purpose::Enroll, &flow) }, "not a key"),
+        ] {
+            assert!(matches!(p.enroll_finish(&flow, &made, &bad, 1_000), Err(PasskeyError::Refused(_))), "{why}");
+        }
+        assert!(p.store.read().unwrap().accounts.is_empty(), "nothing made");
+        assert_eq!(p.invite_email(&t, 1_000).unwrap(), "kai@example.com", "and the invite still works");
+        p.enroll_finish(&flow, &made, &offer(&words, Purpose::Enroll, &flow), 1_000).unwrap();
+        let kept = restarted(&p).store.read().unwrap().by_email("kai@example.com").unwrap().backup.clone().unwrap();
+        assert_eq!(kept, Backup { public_key: backup::public_hex(&backup::key_of(&words).unwrap()), made_at_s: 1_000 });
+        let file = std::fs::read_to_string(d.join("accounts.json")).unwrap();
+        assert!(!file.contains(words.split(' ').next().unwrap()), "no word is kept");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: a lost passkey comes back by the backup key alone. Valid: the
+    // words sign for a new passkey, which replaces all of the account's, so
+    // the lost devices sign no one in and the new one does; the backup
+    // key stays. Invalid: other words, or a signature for another flow,
+    // change nothing; an account with no backup key has no recovery.
+    // Replay: the same recovery again is refused. Restart: one begun
+    // before it finishes after it.
+    #[test]
+    fn the_backup_key_recovers_a_lost_passkey() {
+        let (p, d) = door("recover");
+        let (phone, laptop, spare) = (Device::new(), Device::new(), Device::new());
+        let email = "lea@example.com";
+        let words = words_for(email);
+        enroll(&p, &phone, email, 1_000);
+        let (flow, options) = p.add_begin(email, 1_001).unwrap();
+        let (made, options) = p.add_prove(&flow, &phone.get(&options), 1_001).unwrap();
+        p.add_finish(&made, &laptop.create(&options), 1_001).unwrap();
+
+        let (flow, options) = p.recover_begin(email, 1_002).unwrap();
+        let answer = spare.create(&options);
+        let wrong = offer(&words_for("not-lea@example.com"), Purpose::Recover, &flow).signature;
+        assert!(matches!(p.recover_finish(&flow, &answer, &wrong, 1_002), Err(PasskeyError::Refused(why)) if why.contains("backup key")), "other words");
+        let (elsewhere, _) = p.recover_begin(email, 1_002).unwrap();
+        let misplaced = offer(&words, Purpose::Recover, &elsewhere).signature;
+        assert!(matches!(p.recover_finish(&flow, &answer, &misplaced, 1_002), Err(PasskeyError::Refused(_))), "signed for another flow");
+        assert!(matches!(p.recover_finish(&flow, &answer, &offer(&words, Purpose::Replace, &flow).signature, 1_002), Err(PasskeyError::Refused(_))), "signed for another purpose");
+        assert!(sign_in(&p, &phone, email, 1_003).is_ok(), "a refused recovery changes nothing");
+
+        let (before, before_options) = p.recover_begin(email, 1_004).unwrap();
+        let again = restarted(&p);
+        let signed = offer(&words, Purpose::Recover, &before).signature;
+        let answer = spare.create(&before_options);
+        again.recover_finish(&before, &answer, &signed, 1_005).unwrap();
+        assert!(matches!(again.recover_finish(&before, &answer, &signed, 1_005), Err(PasskeyError::Refused(_))), "a replay");
+        assert!(sign_in(&again, &phone, email, 1_006).is_err(), "the lost phone signs no one in");
+        assert!(sign_in(&again, &laptop, email, 1_006).is_err(), "nor the lost laptop");
+        assert_eq!(sign_in(&again, &spare, email, 1_006).unwrap().email, email, "the new passkey signs the person in");
+        let a = again.store.read().unwrap().by_email(email).unwrap().clone();
+        assert_eq!((a.passkeys.len(), a.backup.map(|b| b.made_at_s)), (1, Some(1_000)), "one passkey, the same backup key");
+        assert!(recover(&again, &Device::new(), email, &words, 1_007).is_ok(), "the words recover again");
+
+        again
+            .store
+            .change(|st| -> Result<(), PasskeyError> {
+                st.by_email_mut(email).unwrap().backup = None;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(again.recover_begin(email, 1_008), Err(PasskeyError::Refused(why)) if why.contains("no backup key")), "an account with none");
+        assert!(matches!(again.recover_begin("nobody@example.com", 1_008), Err(PasskeyError::Refused(_))));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: new backup words come only by the account's own passkey, and
+    // the old ones stop working. Valid: the account's passkey approves the
+    // new key, which then recovers; an account made with none gets one so.
+    // Invalid: a device not the account's, or a new key that did not sign
+    // this approval, changes nothing. Replay: the same approval again is
+    // refused. A recovery begun with the old words, finished after the
+    // new ones were saved, is refused. Restart: the new key is kept.
+    #[test]
+    fn new_words_come_by_the_accounts_own_passkey() {
+        let (p, d) = door("replace");
+        let phone = Device::new();
+        let email = "max@example.com";
+        let (old, new) = (words_for(email), words_for("new words"));
+        enroll(&p, &phone, email, 1_000);
+
+        let (flow, options) = p.replace_begin(email, 1_001).unwrap();
+        assert!(matches!(p.replace_finish(&flow, &Device::new().get(&options), &offer(&new, Purpose::Replace, &flow), 1_001), Err(PasskeyError::Refused(_))), "a device not the account's");
+        let (elsewhere, _) = p.replace_begin(email, 1_001).unwrap();
+        let proof = phone.get(&options);
+        assert!(matches!(p.replace_finish(&flow, &proof, &offer(&new, Purpose::Replace, &elsewhere), 1_001), Err(PasskeyError::Refused(_))), "the new key signed another flow");
+        assert!(matches!(p.replace_finish(&flow, &proof, &offer(&new, Purpose::Enroll, &flow), 1_001), Err(PasskeyError::Refused(_))), "or another purpose");
+        assert_eq!(p.store.read().unwrap().by_email(email).unwrap().backup.as_ref().unwrap().made_at_s, 1_000, "nothing changed");
+
+        let (stale, stale_options) = p.recover_begin(email, 1_002).unwrap();
+        p.replace_finish(&flow, &proof, &offer(&new, Purpose::Replace, &flow), 1_002).unwrap();
+        assert!(matches!(p.replace_finish(&flow, &proof, &offer(&new, Purpose::Replace, &flow), 1_002), Err(PasskeyError::Refused(_))), "a replay");
+        let late = p.recover_finish(&stale, &Device::new().create(&stale_options), &offer(&old, Purpose::Recover, &stale).signature, 1_003);
+        assert!(matches!(late, Err(PasskeyError::Refused(_))), "a recovery begun with the old words: {late:?}");
+        assert!(recover(&p, &Device::new(), email, &old, 1_003).is_err(), "the old words recover nothing");
+        assert!(sign_in(&p, &phone, email, 1_004).is_ok(), "and the refusals changed nothing");
+        let again = restarted(&p);
+        let spare = Device::new();
+        assert!(recover(&again, &spare, email, &new, 1_005).is_ok(), "the new words recover, after a restart");
+        assert!(sign_in(&again, &spare, email, 1_006).is_ok());
+
+        // an account made before backup keys gets one by its passkey
+        let older = Device::new();
+        enroll(&again, &older, "ned@example.com", 1_010);
+        again
+            .store
+            .change(|st| -> Result<(), PasskeyError> {
+                st.by_email_mut("ned@example.com").unwrap().backup = None;
+                Ok(())
+            })
+            .unwrap();
+        assert!(again.recover_begin("ned@example.com", 1_011).is_err());
+        replace(&again, &older, "ned@example.com", &new, 1_011).unwrap();
+        assert!(recover(&again, &Device::new(), "ned@example.com", &new, 1_012).is_ok());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     // Goal: an approval leaves room for what it approves: with one slot
     // left in the account's spent list, the approval takes it, and the new
     // passkey is refused before the device is asked to make one.
@@ -867,8 +1113,8 @@ mod tests {
         let email = format!("{}@{}.com", "a".repeat(64), "b".repeat(EMAIL_BYTES_MAX - 69));
         assert_eq!(email.len(), EMAIL_BYTES_MAX);
         let spent = (0..SPENT_MAX).map(|_| Spent { id: token(), at_s: i64::MIN }).collect();
-        // a backup key's public key and its time, as FIN-622 proposes, at twice
-        let backup = Some(serde_json::json!({ "public_key": "ab".repeat(64), "made_at_s": i64::MIN }));
+        // a backup key's public key and its time, its key at twice its size
+        let backup = Some(Backup { public_key: "ab".repeat(64), made_at_s: i64::MIN });
         let worst = Account { id: Uuid::new_v4(), email: email.clone(), created_at_s: i64::MIN, passkeys, spent, backup };
         let invite = Invite { token_sha256: sha256_hex("t"), email, expires_at_s: i64::MIN };
         let (account, invite) = (serde_json::to_vec(&worst).unwrap().len() as u64, serde_json::to_vec(&invite).unwrap().len() as u64);
@@ -1010,11 +1256,35 @@ mod tests {
         }
     }
 
-    /// `email`'s account, enrolled by an invite with `device`.
+    /// `email`'s account, enrolled by an invite with `device`, its backup
+    /// words `words_for(email)`.
     fn enroll(p: &Passkeys, device: &Device, email: &str, now: i64) {
         let t = p.invite(email, 3600, now).unwrap();
         let (flow, options) = p.enroll_begin(&t, now).unwrap();
-        p.enroll_finish(&flow, &device.create(&options), now).unwrap();
+        p.enroll_finish(&flow, &device.create(&options), &offer(&words_for(email), Purpose::Enroll, &flow), now).unwrap();
+    }
+
+    /// Backup words of the tests' own, one set an email.
+    fn words_for(email: &str) -> String {
+        backup::words_of(Sha256::digest(email.as_bytes())[..16].try_into().unwrap())
+    }
+
+    /// What a browser sends for `words`' key, signed for `purpose` in `flow`.
+    fn offer(words: &str, purpose: Purpose, flow: &str) -> Offered {
+        let key = backup::key_of(words).unwrap();
+        Offered { public_key: Some(backup::public_hex(&key)), signature: backup::sign(&key, purpose, flow) }
+    }
+
+    /// `email`'s account recovered by `words` onto `device`.
+    fn recover(p: &Passkeys, device: &Device, email: &str, words: &str, now: i64) -> Result<(), PasskeyError> {
+        let (flow, options) = p.recover_begin(email, now)?;
+        p.recover_finish(&flow, &device.create(&options), &offer(words, Purpose::Recover, &flow).signature, now)
+    }
+
+    /// New `words` for `email`'s account, approved by `device`.
+    fn replace(p: &Passkeys, device: &Device, email: &str, words: &str, now: i64) -> Result<(), PasskeyError> {
+        let (flow, options) = p.replace_begin(email, now)?;
+        p.replace_finish(&flow, &device.get(&options), &offer(words, Purpose::Replace, &flow), now)
     }
 
     fn begun() -> Begun {

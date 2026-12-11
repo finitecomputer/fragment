@@ -6,10 +6,13 @@
 //! that door, as in `door`, and plain after.
 //!
 //! Goal: only the inviter's signed ask makes an invite, once; the invite
-//! makes the person's passkey on their device and sends them on to the
-//! platform; the person signs in to the platform with that passkey alone;
-//! their passkey adds another on their next device; a door restarted
-//! keeps its accounts.
+//! has the person save their backup words, then makes their passkey on
+//! their device and sends them on to the platform; the person signs in to
+//! the platform with that passkey alone; their passkey adds another on
+//! their next device; with every device lost, their backup words make a
+//! new passkey from the sign-in's "Lost your passkey?", which replaces the
+//! others; new words, approved by a passkey, end the old ones; a door
+//! restarted keeps its accounts.
 //! Method: Chrome, its WebAuthn virtual authenticator as the person's
 //! device (a platform authenticator that verifies its user), driving the
 //! door's own pages at `http://localhost:<port>` (a passkey's relying
@@ -21,7 +24,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use fragment_identity_door::passkeys::PasskeysConfig;
+use fragment_identity_door::passkeys::{backup, PasskeysConfig};
 use fragment_identity_door::{Client, Config, Door};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
@@ -85,6 +88,35 @@ fn ready(b: &mut Lease, page: &Page) -> bool {
 fn said(b: &mut Lease, page: &Page) -> (String, bool) {
     let v = b.eval(page, "(() => { const p = document.getElementById('said'); return [p?.textContent || '', p?.className === 'bad']; })()").unwrap_or(Value::Null);
     (v[0].as_str().unwrap_or("").to_string(), v[1].as_bool().unwrap_or(false))
+}
+
+/// The words the door's page shows, once it shows them (its `#shown`).
+fn shown_words(b: &mut Lease, page: &Page) -> String {
+    b.until(page, "document.querySelectorAll('#shown li').length === 12 && !document.getElementById('words').hidden", WAIT);
+    b.eval(page, "Array.from(document.querySelectorAll('#shown li'), (li) => li.textContent).join(' ')").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// The person types `words` back into the page's words form, as one who
+/// wrote them down does.
+fn type_back(b: &mut Lease, page: &Page, words: &str) -> Result<()> {
+    b.eval(page, &format!("(() => {{ const f = document.getElementById('keep'); f.words.value = {}; f.requestSubmit(); }})()", json!(words)))?;
+    Ok(())
+}
+
+/// The door's account for `email`, as its state file holds it.
+fn account_in(state: &Path, email: &str) -> Value {
+    let file: Value = std::fs::read(state.join("accounts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    file["accounts"].as_array().and_then(|a| a.iter().find(|a| a["email"] == email).cloned()).unwrap_or(Value::Null)
+}
+
+/// The person recovers `email`'s account at the door's recovery page with
+/// `words`, on the browser's device: what the page said, and whether as a
+/// refusal.
+fn recover(b: &mut Lease, page: &Page, email: &str, words: &str) -> Result<(String, bool)> {
+    anyhow::ensure!(ready(b, page), "the door's recovery page is ready");
+    b.eval(page, &format!("(() => {{ const f = document.getElementById('recover'); f.email.value = {}; f.words.value = {}; f.requestSubmit(); }})()", json!(email), json!(words)))?;
+    b.until(page, "document.getElementById('said').textContent !== ''", WAIT);
+    Ok(said(b, page))
 }
 
 /// The person signs in to the platform in the browser, through the door,
@@ -169,17 +201,38 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     let page = b.open("about:blank")?;
     let phone = b.authenticator(&page)?;
 
-    // the invite makes the passkey, and sends the person on to the platform
+    // the invite shows the backup words first; a person who types them
+    // back wrong goes no further
     b.navigate(&page, &invite)?;
     anyhow::ensure!(ready(&mut b, &page), "the invite's page is ready");
+    let words = shown_words(&mut b, &page);
+    let before = b.eval(&page, "document.getElementById('enroll').hidden")?;
+    let mut wrong: Vec<&str> = words.split(' ').collect();
+    wrong.swap(0, 1);
+    type_back(&mut b, &page, &wrong.join(" "))?;
+    b.until(&page, "document.getElementById('said').textContent !== ''", WAIT);
+    let (mistyped, mistyped_refused) = said(&mut b, &page);
+    let still = b.eval(&page, "document.getElementById('enroll').hidden")?;
+    s.ok(
+        "the invite's page shows 12 backup words before any passkey, and words typed back out of order go no further",
+        words.split(' ').count() == 12 && before == Value::Bool(true) && mistyped_refused && still == Value::Bool(true),
+        json!({ "words": words.split(' ').count(), "said": mistyped }),
+    );
+
+    // typed back right, the invite makes the passkey and the account with
+    // the words' key, and sends the person on to the platform
+    type_back(&mut b, &page, &words)?;
+    b.until(&page, "!document.getElementById('enroll').hidden", WAIT);
     b.eval(&page, "document.querySelector('#enroll button').click()")?;
     let shown = b.until(&page, "!document.getElementById('made').hidden", WAIT);
     let next = b.eval(&page, "document.querySelector('#made a').href")?;
     let on_phone = b.passkeys_on(&page, &phone)?;
+    let kept = account_in(state, ada);
+    let key = backup::key_of(&words).map(|k| backup::public_hex(&k)).unwrap_or_default();
     s.ok(
-        "the invite's page makes the person's passkey on their device (Chrome's virtual authenticator) and sends them on to the platform",
-        shown && on_phone == 1 && next.as_str() == Some(&format!("{}/", api.base)),
-        json!({ "said": said(&mut b, &page).0, "continue": next, "passkeys on the device": on_phone }),
+        "the invite's page makes the person's passkey on their device (Chrome's virtual authenticator) and their account with the backup key their words make (the door keeps its public key alone, the same key backup.rs makes of those words), and sends them on to the platform",
+        shown && on_phone == 1 && next.as_str() == Some(&format!("{}/", api.base)) && kept["backup"]["public_key"] == key.as_str() && !kept.to_string().contains(words.split(' ').next().unwrap_or("-")),
+        json!({ "said": said(&mut b, &page).0, "continue": next, "passkeys on the device": on_phone, "backup kept": kept["backup"], "words' key": key }),
     );
     b.navigate(&page, &invite)?;
     let used = b.eval(&page, "document.title")?;
@@ -217,6 +270,48 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
         "the person's passkey adds another on their next device, and that one signs in the same person",
         !add_refused && added.contains("The new passkey is added") && on_tablet == 1 && me["id"] == id.as_str(),
         json!({ "said": added, "passkeys on the new device": on_tablet, "me": me }),
+    );
+
+    // every device lost: the sign-in's "Lost your passkey?" opens the
+    // recovery, and the backup words make a new passkey, which replaces
+    // the others
+    b.lose_authenticator(&page, &tablet)?;
+    let spare = b.authenticator(&page)?;
+    b.clear_cookies()?;
+    b.navigate(&page, &format!("{}/auth/login?return=/x&login_hint={}", api.base, url_enc(ada)))?;
+    let at_door = b.until(&page, &format!("location.origin === '{door_url}' && document.querySelector('main')?.dataset.ready === '1'"), WAIT);
+    b.eval(&page, "document.getElementById('lost').click()")?;
+    let at_recovery = b.until(&page, "location.pathname.endsWith('/passkeys/recover')", WAIT);
+    let (recovered, recover_refused) = recover(&mut b, &page, ada, &words)?;
+    let on_spare = b.passkeys_on(&page, &spare)?;
+    let passkeys_kept = account_in(state, ada)["passkeys"].as_array().map_or(0, Vec::len);
+    let via = sign_in(&mut b, &page, api, &door_url, ada)?;
+    let me = match &via {
+        Some(s) => super::signin::who(api, s)?,
+        None => Value::Null,
+    };
+    s.ok(
+        "with every device lost, the sign-in's \"Lost your passkey?\" opens the recovery; the backup words make a new passkey, which replaces the account's others and signs the same person in",
+        at_door && at_recovery && !recover_refused && recovered.contains("Your new passkey is made") && on_spare == 1 && passkeys_kept == 1 && me["id"] == id.as_str(),
+        json!({ "said": recovered, "passkeys on the new device": on_spare, "the account's passkeys": passkeys_kept, "me": me }),
+    );
+
+    // new words, approved by the person's passkey, end the old ones
+    b.navigate(&page, &format!("{door_url}/passkeys"))?;
+    anyhow::ensure!(ready(&mut b, &page), "the door's passkey page is ready");
+    b.eval(&page, &format!("(() => {{ const f = document.getElementById('replace'); f.email.value = {}; f.requestSubmit(); }})()", json!(ada)))?;
+    let new_words = shown_words(&mut b, &page);
+    type_back(&mut b, &page, &new_words)?;
+    b.until(&page, "document.getElementById('said').textContent.includes('saved') || document.getElementById('said').className === 'bad'", WAIT);
+    let (replaced, replace_refused) = said(&mut b, &page);
+    let new_key = backup::key_of(&new_words).map(|k| backup::public_hex(&k)).unwrap_or_default();
+    let kept = account_in(state, ada);
+    b.navigate(&page, &format!("{door_url}/passkeys/recover"))?;
+    let (old, old_refused) = recover(&mut b, &page, ada, &words)?;
+    s.ok(
+        "new backup words, approved by the person's passkey, replace the old: the door keeps the new words' key, and the old words recover nothing",
+        !replace_refused && replaced.contains("new backup words are saved") && new_words != words && kept["backup"]["public_key"] == new_key.as_str() && old_refused,
+        json!({ "said": replaced, "backup kept": kept["backup"], "new words' key": new_key, "the old words": old }),
     );
 
     // a door restarted keeps its accounts and their passkeys

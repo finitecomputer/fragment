@@ -1,16 +1,20 @@
-//! The passkey door's pages: sign in, enroll from an invite, and add a
-//! passkey. Each is one small HTML page and the door's own script (door.js), from the
-//! door's own origin, nothing loaded from anywhere else; every value in
-//! them is escaped.
+//! The passkey door's pages: sign in, enroll from an invite, add a
+//! passkey or save new backup words, and recover a lost passkey by the
+//! backup key. Each is one small HTML page and the door's own script
+//! (door.js, with BIP-39's list before it, backup.rs), from the door's own
+//! origin, nothing loaded from anywhere else; every value in them is
+//! escaped.
 
-pub const SCRIPT: &str = include_str!("door.js");
+/// The door's script: BIP-39's English list as `WORDS`, then door.js.
+pub const SCRIPT: &str = concat!("\"use strict\";\nconst WORDS = `\n", include_str!("bip39-english.txt"), "`.trim().split(\"\\n\");\n", include_str!("door.js"));
 
 const STYLE: &str = "body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#fafaf9;color:#1c1917}\
 main{max-width:26rem;margin:12vh auto;padding:0 16px}h1{font-size:1.4rem;margin:0 0 1rem}\
 form{display:grid;gap:.6rem;margin:0 0 1.6rem}input{font:inherit;padding:.55rem .7rem;border:1px solid #d6d3d1;border-radius:8px}\
 button{font:inherit;padding:.6rem;border:0;border-radius:8px;background:#1c1917;color:#fafaf9;cursor:pointer}\
-button:disabled{opacity:.5}.bad{color:#b91c1c}\
-@media (prefers-color-scheme:dark){body{background:#1c1917;color:#f5f5f4}input{background:#292524;color:inherit;border-color:#44403c}\
+button:disabled{opacity:.5}.bad{color:#b91c1c}textarea{font:inherit;padding:.55rem .7rem;border:1px solid #d6d3d1;border-radius:8px}\
+ol.words{columns:2;font:600 1rem/1.8 ui-monospace,monospace;padding-left:2rem;margin:0 0 1rem}h2{font-size:1.1rem;margin:1.6rem 0 .5rem}\
+@media (prefers-color-scheme:dark){body{background:#1c1917;color:#f5f5f4}input,textarea{background:#292524;color:inherit;border-color:#44403c}\
 button{background:#f5f5f4;color:#1c1917}}";
 
 fn esc(s: &str) -> String {
@@ -35,32 +39,60 @@ pub fn signin(base: &str, sealed: &str, hint: Option<&str>) -> String {
         &[("base", base), ("state", sealed)],
         &format!(
             "<form id=\"signin\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Email\" value=\"{hint}\" required>\
-<button>Sign in with your passkey</button></form><p><a href=\"{}/passkeys\">Add a passkey on another device</a></p>",
-            esc(base)
+<button>Sign in with your passkey</button></form><p><a href=\"{b}/passkeys\">Add a passkey on another device</a></p>\
+<p><a id=\"lost\" href=\"{b}/passkeys/recover\">Lost your passkey?</a></p>",
+            b = esc(base)
         ),
     )
 }
 
-/// An invite's page: make the account's first passkey.
+/// Backup words, new: shown, then typed back (door.js `newWords`).
+const WORDS_SECTION: &str = "<section id=\"words\" hidden><h2>Your backup words</h2>\
+<p>Write these 12 words down, in order, and keep them somewhere safe. They are the only way back in if you lose your passkey. \
+Lose both, and nobody can get into this account, not even the people who run this home.</p><ol id=\"shown\" class=\"words\"></ol>\
+<form id=\"keep\"><textarea name=\"words\" rows=\"3\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" placeholder=\"Type the 12 words back\" required></textarea>\
+<button>I saved them</button></form></section>";
+
+/// An invite's page: save the account's backup words, then make its first
+/// passkey; the account is made with both, or not at all.
 pub fn enroll(base: &str, invite: &str, email: &str) -> String {
     page(
-        "Make your passkey",
+        "Make your account",
         &[("base", base), ("invite", invite)],
         &format!(
-            "<form id=\"enroll\"><p>For {}.</p><button>Make a passkey</button></form>\
+            "<p>For {}.</p>{WORDS_SECTION}<form id=\"enroll\" hidden><button>Make a passkey</button></form>\
 <section id=\"made\" hidden><p><a>Continue</a></p></section>",
             esc(email)
         ),
     )
 }
 
-/// Another passkey, approved by one of the account's own.
+/// A lost passkey: the account's email and backup words make a new one,
+/// which replaces the others.
+pub fn recover(base: &str) -> String {
+    page(
+        "Lost your passkey?",
+        &[("base", base)],
+        "<p>Your backup words make a new passkey on this device. Your other passkeys stop working.</p>\
+<form id=\"recover\"><input name=\"email\" type=\"email\" autocomplete=\"username\" placeholder=\"Email\" required>\
+<textarea name=\"words\" rows=\"3\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" placeholder=\"Your 12 backup words\" required></textarea>\
+<button>Make a new passkey</button></form><section id=\"made\" hidden><p><a>Continue</a></p></section>",
+    )
+}
+
+/// Another passkey, or new backup words, each approved by one of the
+/// account's own.
 pub fn manage(base: &str) -> String {
     page(
         "Passkeys",
         &[("base", base)],
-        "<form id=\"add\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Email\" required>\
-<button>Add a passkey (use one you have first)</button></form>",
+        &format!(
+            "<form id=\"add\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Email\" required>\
+<button>Add a passkey (use one you have first)</button></form>\
+<h2>Backup words</h2><p>New words replace your old ones, which stop working.</p>\
+<form id=\"replace\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Email\" required>\
+<button>Make new backup words</button></form>{WORDS_SECTION}"
+        ),
     )
 }
 
@@ -78,6 +110,8 @@ mod tests {
         assert_eq!(p.matches("<script").count(), 1, "one script, the door's own");
         let e = enroll("/__door", "tok", "a<b@example.com");
         assert!(e.contains("a&lt;b@example.com") && e.contains("data-invite=\"tok\""));
-        assert!(!p.contains("http") && !e.contains("http") && !manage("/__door").contains("http"), "nothing loaded from elsewhere");
+        assert!(!p.contains("http") && !e.contains("http") && !manage("/__door").contains("http") && !recover("/__door").contains("http"), "nothing loaded from elsewhere");
+        assert!(p.contains("href=\"/__door/passkeys/recover\""), "the sign-in says where a lost passkey goes");
+        assert!(SCRIPT.starts_with("\"use strict\";\nconst WORDS = `\nabandon\n") && SCRIPT.contains("zoo\n`.trim()"), "the list, before the script");
     }
 }
