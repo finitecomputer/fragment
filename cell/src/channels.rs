@@ -232,9 +232,6 @@ struct RecordRow {
     /// Whose ask the platform wrote it for (a schedule's fire: Fragment
     /// step 15); `None` on any other.
     asker: Option<String>,
-    /// What keyed the write (`schedule:<id>:<due>` for a scheduled record
-    /// firing, `post:…` for a post, `<ledger>#<run>` for a mutation effect).
-    op: Option<String>,
     kind: String,
     body: String,
     #[serde(default)]
