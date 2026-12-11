@@ -11,8 +11,9 @@ export const providerLabel = (p) => p.name || p.provider;
 // Both Settings and guided setup require a specific connected account.
 export const availableAccounts = (p) => (p.accounts ?? [p]).filter((a) => !a.disconnecting && a.state === "connected");
 
-export function lendConnection(api, provider, app, key, account, life) {
-  return api("PUT", `/api/connections/${encodeURIComponent(provider)}/apps/${encodeURIComponent(app)}`, { key, account, life });
+export function lendConnection(api, provider, app, key, selected, life) {
+  if (!life || !selected?.approval) throw new Error("Refresh and choose the app and connection again.");
+  return api("PUT", `/api/connections/${encodeURIComponent(provider)}/apps/${encodeURIComponent(app)}`, { key, account: selected.id, approval: selected.approval, life });
 }
 
 // Provider/account UI keeps failed removals for the current settings visit.
@@ -935,7 +936,12 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             // one lend at a time: editing the form while one is in flight does not open another
             let lending = false;
             const ready = () => { grantBtn.disabled = lending || !appPick.value || (accPick && !accPick.value) || !keyIn.value.trim(); };
-            appPick.onchange = ready;
+            let selection;
+            appPick.onchange = () => {
+              // The list names an app, while its status identifies this life.
+              selection = appPick.value && api("GET", `/api/f/${seg(appPick.value)}/status`).catch(() => null);
+              ready();
+            };
             if (accPick) accPick.onchange = ready;
             keyIn.oninput = ready;
             const errLine = el("p", "form-error");
@@ -953,8 +959,9 @@ export function createConnections({ api, el, section, named, seg, computer, getA
               grantBtn.disabled = true;
               openSheet = { provider: p.provider, visit };
               try {
-                const life = ownPrivateApps.find((f) => f.name === app)?.npub;
-                await lendConnection(api, p.provider, app, key, account, life);
+                const selected = connectedAccounts.find((a) => a.id === account);
+                const status = await selection;
+                await lendConnection(api, p.provider, app, key, selected, status?.name === app && status.npub);
                 await reopenSettings();
               } catch (e) {
                 errLine.textContent = e.message;

@@ -208,6 +208,17 @@ impl RegistryCell {
         if let Some(t) = &turn {
             t.uncertain.set(Some(now + accounts::UNCERTAIN_HOLD_MS));
         }
+        // A single slot can change without a DELETE, even when no
+        // stable account ID is supplied. Retire prior lends and any
+        // approved while the new credential was being imported.
+        let retire_slot = || -> CellResult<()> {
+            if several.is_none() {
+                self.exec(connection_signin::DISCONNECTING, vec![pending.issuer.as_str().into(), pending.subject.as_str().into(),
+                    b.provider.as_str().into(), "".into(), SqlStorageValue::Integer(js::now_ms())])?;
+            }
+            Ok(())
+        };
+        retire_slot()?;
         let imported = match crate::custody::in_vaults(self.cfg)? {
             // kept in the person's Vault: the import as Pipes would land it
             // (`held_connections::land`), the first account its
@@ -218,6 +229,7 @@ impl RegistryCell {
             }
             false => keys::pipes_import(&self.env, api, &b.provider, &pending.subject, tokens.keeping(metadata), label.as_deref(), import.as_ref().map(|i: &Import| (i, identifier.as_deref()))).await,
         };
+        retire_slot()?;
         match &imported {
             Ok(i) if *i != Imported::Failed => self.exec(connection_signin::IMPORT_KNOWN, vec![sent.into()])?,
             _ => self.exec(connection_signin::IMPORT_UNKNOWN, vec![(js::now_ms() + accounts::UNCERTAIN_HOLD_MS).into(), sent.into()])?,

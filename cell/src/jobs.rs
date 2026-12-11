@@ -364,7 +364,7 @@ pub(crate) enum Admits {
 enum FillKind {
     Own,
     VaultSecret,
-    Connection,
+    Connection(Option<Vec<String>>),
 }
 
 /// What app code is handed of a record (a trigger's run, an inbox's
@@ -1164,7 +1164,7 @@ impl FragmentCell {
             .map_err(|why| permanent(why.message(name, &lend.provider)))?;
         let at = account_host.map(|a| (a, host));
         match crate::connections::vend_for_app(&self.env, self.cfg, &owner, &lend, at).await {
-            Ok(token) => Ok((token, FillKind::Connection)),
+            Ok((token, scopes)) => Ok((token, FillKind::Connection(scopes))),
             Err(e) if matches!(e.code, ErrorCode::NotConnected | ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
             Err(e) => Err(retry(e)),
         }
@@ -1500,7 +1500,7 @@ impl FragmentCell {
         };
         let to = if door.is_some() {
             format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path())
-        } else if strictest == FillKind::Connection {
+        } else if matches!(strictest, FillKind::Connection(_)) {
             match &self.cfg.swap_upstream {
                 Some(upstream) => {
                     headers.set("x-fragment-upstream-host", url.host_str().unwrap_or_default()).map_err(|e| permanent(e.to_string()))?;
@@ -1538,7 +1538,7 @@ impl FragmentCell {
         let refused = match strictest {
             FillKind::Own => Ok(None),
             FillKind::VaultSecret => self.lends_not(),
-            FillKind::Connection => self.connection_lends_not(),
+            FillKind::Connection(_) => self.connection_lends_not(),
         };
         if let Some(why) = refused.map_err(|e| StepFail::Retry(e.public_message()))? {
             return Err(permanent(why));
@@ -1563,7 +1563,12 @@ impl FragmentCell {
             return Err(permanent(format!("{host} answered more than {max} bytes; a fetch reads at most that")));
         }
         let out_headers: Map<String, Value> = answer.headers.entries().map(|(k, v)| (k.to_ascii_lowercase(), Value::String(redact(v)))).gathered();
-        Ok(json!({ "status": status, "headers": out_headers, "body": redact(String::from_utf8_lossy(&answer.body).into_owned()) }))
+        let mut result = json!({ "status": status, "headers": out_headers, "body": redact(String::from_utf8_lossy(&answer.body).into_owned()) });
+        // A provider's object ACL can be broader than this token's grant.
+        if let FillKind::Connection(scopes) = strictest {
+            result["connectionScopes"] = json!(scopes.unwrap_or_default());
+        }
+        Ok(result)
     }
 
     /// A door's answer to a fetch that keeps it (`keep`): a 2xx's body, the

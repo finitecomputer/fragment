@@ -1164,6 +1164,14 @@
               "null"
             ]
           },
+          "approval": {
+            "default": null,
+            "description": "Refuse if the account or its permissions changed since GET /api/connections.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "key": {
             "description": "The placeholder name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`).",
             "type": "string"

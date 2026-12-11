@@ -271,6 +271,9 @@ pub struct ProviderPrice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderView {
+    /// Opaque account and permissions shown when approving a connection lend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
     pub provider: String,
     /// What people call it (`fragment_core::notice::provider_name`: xAI,
     /// Google Places): the one source of every client's words for it.
@@ -388,6 +391,9 @@ impl ConnectionAccess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionAccount {
+    /// Opaque account and permissions shown when approving a connection lend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,

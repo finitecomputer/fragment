@@ -43,6 +43,9 @@ pub struct StoredLend {
     /// leaking into the public wire view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_identifier: Option<String>,
+    /// Fingerprint of the granted account and scopes. A changed connection needs consent again.
+    #[serde(default)]
+    pub approval: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
     pub granted_at: i64,
@@ -318,6 +321,7 @@ mod tests {
             key: key.into(),
             provider: provider.into(),
             account: account.map(str::to_string),
+            approval: "approved".into(),
             account_identifier: account.map(|a| format!("sub-{a}")),
             account_label: Some("alex@example.com".into()),
             granted_at: 1_700_000_000_000,
