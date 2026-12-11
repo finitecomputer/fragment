@@ -625,6 +625,11 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
     println!("  fragments: <name>.{}", config.fragments);
     println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)?["image"].as_str().unwrap_or_default());
+    if let Ok(Some(health)) = engine.health() {
+        for line in machines(&health) {
+            println!("             {line}");
+        }
+    }
     println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
     println!("  egress:    public addresses only, and the box's own {}", tools.settings.iter().find(|(k, _)| k == SERVICES_VAR).map_or("", |(_, v)| v.as_str()));
     println!("  handlers:  up to {HANDLER_BUDGET_S} s each (one alarm's wall, and a minute)");
@@ -643,6 +648,62 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     drop(bao);
     drop(inbox);
     end.result()
+}
+
+/// What the engine's health says of the machines that run computers: one
+/// line each, when a placer fronts several (sandcastle's docs/placer.md,
+/// its `placer.engines`), and a warning for each that doesn't answer. An
+/// engine of one machine says nothing more.
+pub fn machines(health: &serde_json::Value) -> Vec<String> {
+    let Some(engines) = health.pointer("/placer/engines").and_then(serde_json::Value::as_array) else { return vec![] };
+    let gone_after = health.pointer("/placer/gone_after_s").and_then(serde_json::Value::as_u64);
+    let gb = |mib: u64| format!("{:.0} GB", mib as f64 / 1024.0);
+    let computers = |n: u64| if n == 1 { "1 computer".to_string() } else { format!("{n} computers") };
+    engines
+        .iter()
+        .map(|e| {
+            let id = e.get("id").and_then(serde_json::Value::as_str).unwrap_or("?");
+            let place = if e.get("where").and_then(serde_json::Value::as_str) == Some("local") { "this Mac" } else { "over the tailnet" };
+            let n = e.get("placed").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let placed = computers(n);
+            let error = e.get("error").and_then(serde_json::Value::as_str);
+            let why = error.map_or(String::new(), |w| format!(" ({w})"));
+            let help = "see troubleshoot.md, \"A Mac you added doesn't answer\"";
+            match e.get("reach").and_then(serde_json::Value::as_str) {
+                Some("up") => {
+                    let room = match (e.get("memory_mib_max").and_then(serde_json::Value::as_u64), e.get("memory_mib").and_then(serde_json::Value::as_u64)) {
+                        (Some(max), Some(used)) => format!("{} of {} free for computers", gb(max.saturating_sub(used)), gb(max)),
+                        _ => "its room for computers unknown".to_string(),
+                    };
+                    format!("machine {id} ({place}): up, {room}, {placed} placed there")
+                }
+                // never up since the placer started, and refused or unanswered
+                // (a wrong secret, a closed port): the same as unreachable
+                Some("unreachable") | Some("unknown") if error.is_some() => {
+                    let (wait, they) = if n == 1 { ("waits", "it starts") } else { ("wait", "they start") };
+                    let then = gone_after.map_or(String::new(), |s| format!("; after {s} s without an answer, {they} on another machine at the next wake"));
+                    format!("warning: machine {id} ({place}) doesn't answer{why}. No computer starts there, and the {placed} placed there {wait} for it{then} ({help})")
+                }
+                Some("gone") => format!("warning: machine {id} ({place}) hasn't answered for too long{why}. The computers placed there start on another machine at their next wake ({help})"),
+                _ => format!("machine {id} ({place}): not asked yet"),
+            }
+        })
+        .collect()
+}
+
+/// What `check` says of the engine's health: each machine the placer
+/// runs computers on; a warning when the engine has no placer in front of
+/// it (a box installed before every box ran one adds it at its next
+/// upgrade), or doesn't answer.
+fn engine_lines(config: &Config, health: Result<Option<serde_json::Value>>) -> Vec<String> {
+    match health {
+        Ok(Some(health)) if health.get("placer").is_none() => vec![format!(
+            "warning: the engine at {} is this Mac's alone, with no placer in front of it, so no Mac you add can run computers: add the placer (install.md Step 4, The placer; operate.md, Upgrades)",
+            config.engine.display()
+        )],
+        Ok(health) => health.as_ref().map(machines).unwrap_or_default(),
+        Err(e) => vec![format!("warning: {e:#}: no computer starts until it answers")],
+    }
 }
 
 /// What `check` says of the public inbox.
@@ -853,6 +914,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
     if let Some(list) = list {
         said.extend(trust_warnings(release, &list).into_iter().map(|w| format!("warning: {w}")));
     }
+    said.extend(engine_lines(config, devstack::celld::Engine::Krun(config.engine.clone()).health()));
     said.push(check_line(config));
     if !state.root.exists() {
         said.push(format!("{} does not exist yet: the first start makes it", state.root.display()));
@@ -1089,6 +1151,49 @@ mod tests {
         assert!(settings.contains(&(KEEP_VAR.to_string(), "1".to_string())), "the node keeps its computers: {settings:?}");
         fs::remove_dir_all(&root).unwrap();
     }
+
+    /// Goal: `check` and `run` say each machine a placer runs computers on
+    /// (sandcastle's `placer.engines`): valid, one up with its room and
+    /// what is placed there; invalid, one that doesn't answer, or never
+    /// has (a wrong secret), or is gone, as a warning with the placer's
+    /// reason; an engine of one machine, or a health missing its numbers,
+    /// says what it knows and no more.
+    #[test]
+    fn check_says_each_machine() {
+        let health = serde_json::json!({ "placer": { "gone_after_s": 600, "engines": [
+            { "id": "studio-a", "where": "local", "reach": "up", "memory_mib": 12288, "memory_mib_max": 106496, "placed": 2, "error": null },
+            { "id": "studio-b", "where": "node", "reach": "unreachable", "memory_mib": 6144, "memory_mib_max": 106496, "placed": 1, "error": "connect: Connection refused" },
+            { "id": "studio-c", "where": "node", "reach": "up", "placed": 0 },
+            { "id": "studio-d", "where": "node", "reach": "gone", "placed": 0, "error": "timed out" },
+            { "id": "studio-e", "where": "node", "reach": "unknown", "placed": 0 },
+            { "id": "studio-f", "where": "node", "reach": "unknown", "placed": 0, "error": "401: unauthorized" },
+        ] } });
+        let lines = machines(&health);
+        assert_eq!(lines[0], "machine studio-a (this Mac): up, 92 GB of 104 GB free for computers, 2 computers placed there");
+        assert_eq!(
+            lines[1],
+            "warning: machine studio-b (over the tailnet) doesn't answer (connect: Connection refused). No computer starts there, and the 1 computer placed there waits for it; after 600 s without an answer, it starts on another machine at the next wake (see troubleshoot.md, \"A Mac you added doesn't answer\")"
+        );
+        assert_eq!(lines[2], "machine studio-c (over the tailnet): up, its room for computers unknown, 0 computers placed there");
+        assert!(lines[3].starts_with("warning: machine studio-d (over the tailnet) hasn't answered for too long (timed out). The computers placed there start on another machine"), "{}", lines[3]);
+        assert_eq!(lines[4], "machine studio-e (over the tailnet): not asked yet");
+        assert!(lines[5].starts_with("warning: machine studio-f (over the tailnet) doesn't answer (401: unauthorized). No computer starts there, and the 0 computers placed there wait"), "{}", lines[5]);
+        assert_eq!(lines.len(), 6);
+        assert!(machines(&serde_json::json!({ "vms": 0, "memory_mib_max": 6144 })).is_empty(), "one machine's engine: nothing more");
+        // what check says of each answer: the machines; a warning for an
+        // engine with no placer, naming the step that adds it; and for one
+        // that doesn't answer
+        let root = scratch();
+        let config = config(&root);
+        assert_eq!(engine_lines(&config, Ok(Some(health))).len(), 6);
+        let w = engine_lines(&config, Ok(Some(serde_json::json!({ "vms": 0 }))));
+        assert!(w.len() == 1 && w[0].starts_with("warning: the engine at ") && w[0].contains("no placer") && w[0].contains("install.md Step 4"), "{w:?}");
+        assert!(engine_lines(&config, Ok(None)).is_empty());
+        let w = engine_lines(&config, Err(anyhow::anyhow!("the krun engine at /run/x/engine.sock: refused")));
+        assert!(w.len() == 1 && w[0].starts_with("warning: the krun engine at /run/x/engine.sock") && w[0].ends_with("no computer starts until it answers"), "{w:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
 
     /// Goal: `check` refuses an engine config the box can't run on: one
     /// it can't read, one with no front door (computers couldn't reach the

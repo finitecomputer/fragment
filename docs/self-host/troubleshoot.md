@@ -442,11 +442,84 @@ The next stop takes the new unit, even with Fragment running.
 ### Every awake agent stopped at once
 
 **Cause:** the engine restarted, for an upgrade or after a crash.
-Restarting the engine stops every awake computer.
+Restarting the engine stops every awake computer. So does restarting
+the placer while Fragment runs: Fragment reads it as each computer's
+end.
 
 **Fix:** none needed. Each computer starts again from its last save the
-next time it's used. To change the engine on purpose, stop Fragment
-first ([operate.md](operate.md#upgrades)).
+next time it's used. To change the engine or the placer on purpose, stop
+Fragment first ([operate.md](operate.md#start-stop-and-restart)).
+
+### Fragment won't start, and its log names `/run/sandcastle-placer/engine.sock`
+
+**Cause:** the placer isn't running. Fragment reaches the engine
+through it.
+
+**Fix:** in the box, `systemctl status sandcastle-placer` and
+`journalctl -u sandcastle-placer -n 20`. If the log says the settings
+can't be read, fix `/etc/sandcastle-placer/placer.json`: `sudo jq -e .
+/etc/sandcastle-placer/placer.json` names the place JSON breaks, and the
+log names a setting it refuses. Then `sudo systemctl restart
+sandcastle-placer`, and Fragment starts within a minute.
+
+If the log names `/var/lib/sandcastle-placer/state.json`, the placer's
+record of where each computer runs can't be read. Move it aside, with
+Fragment stopped:
+
+```sh
+sudo systemctl stop fragment-box
+sudo mv /var/lib/sandcastle-placer/state.json /var/lib/sandcastle-placer/state.json.unreadable
+sudo systemctl restart sandcastle-placer
+sudo systemctl start fragment-box
+```
+
+The placer then takes in the computers each Mac runs, as it found them.
+Send the moved file to Finite.
+
+### A Mac you added doesn't answer
+
+`fragment-box check` warns `machine studio-b (over the tailnet) doesn't
+answer`. No computer starts there while it doesn't. Its computers' agents
+wait up to 2 minutes, then their computers start again on another Mac,
+each from its last save.
+
+**Cause and fix:** look, in this order:
+
+- **The Mac or its VM is down.** On that Mac, `limactl list` shows
+  `computers` as `Running`. If it doesn't, see
+  [After a reboot, the site never comes back](#after-a-reboot-the-site-never-comes-back),
+  with `fragment-computers-vm` in place of `fragment-box-vm`.
+- **Its engine or node is down.** In its VM, `systemctl is-active
+  sandcastle-engine sandcastle-node` prints `active` twice. If not,
+  `journalctl -u sandcastle-node -n 20` says why.
+- **pf isn't sending the port on.** On that Mac, `sudo pfctl -a
+  com.apple/fragment-computers -s nat` shows the `rdr` line. If it
+  doesn't, `sudo launchctl kickstart -k
+  system/chat.finite.fragment-computers-pf`.
+- **The tailnet doesn't let Studio A reach it.** From Studio A's box,
+  `curl -s -o /dev/null -w '%{http_code}\n'
+  http://STUDIO_B_IP:7300/v1/health` prints `401`. If it times out, check
+  your tailnet policy's rule for port 7300
+  ([prepare.md](prepare.md#tailscale)).
+- **The secrets differ.** If that `curl` prints `401` and the warning
+  says `unauthorized`, the secret in the box isn't the node's: copy it
+  again ([install.md](install.md#on-studio-a-add-studio-b-to-the-placer)).
+
+Once it answers, the computers still running there from before are
+stopped: the ones Fragment started again elsewhere are the only copies.
+
+### Agents on a Mac you added can't open the platform or its apps
+
+**Cause:** that Mac's engine sends your names to Studio A's tailnet
+address on port 443 (its `front_door`), and something on the way refuses
+them.
+
+**Fix:** in that Mac's VM, `journalctl -u sandcastle-engine | grep
+'front door'` names `TAILNET_IP:443`, Studio A's address. Then, in the
+same VM, `curl -sS -o /dev/null -w '%{http_code}\n' --resolve
+chat.example.net:443:TAILNET_IP https://chat.example.net/` prints `200`.
+If it times out, your tailnet policy doesn't let that Mac reach Studio A
+on port 443 ([prepare.md](prepare.md#tailscale)).
 
 ### A computer takes many seconds to start instead of under one
 
