@@ -1,0 +1,325 @@
+[
+  {
+    "model": "medium",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Juniper, an agent on Fragment.\n\nWhat you remember across chats (a stable view):\n<chat>\n(empty memory)\n</chat>"
+      },
+      {
+        "role": "user",
+        "content": "[Turn context: now=2026-12-09T12:00:00Z | active_chat=chat_1 (Status) | scope=owner | total_logged_messages=0 | recent_ids_in_chat=none]\n\nWhat is the Pro plan's price?"
+      }
+    ],
+    "max_tokens": 4096,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "reasoning_effort": "low"
+  },
+  {
+    "model": "medium",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Juniper, an agent on Fragment.\n\nWhat you remember across chats (a stable view):\n<chat>\n(empty memory)\n</chat>"
+      },
+      {
+        "role": "user",
+        "content": "[Turn context: now=2026-12-09T12:00:00Z | active_chat=chat_1 (Status) | scope=owner | total_logged_messages=0 | recent_ids_in_chat=none]\n\nWhat is the Pro plan's price?"
+      }
+    ],
+    "max_tokens": 4096,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "reasoning_effort": "low"
+  },
+  {
+    "model": "medium",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Juniper, an agent on Fragment.\n\nWhat you remember across chats (a stable view):\n<chat>\n(empty memory)\n</chat>"
+      },
+      {
+        "role": "user",
+        "content": "[Turn context: now=2026-12-09T12:00:00Z | active_chat=chat_1 (Status) | scope=owner | total_logged_messages=0 | recent_ids_in_chat=none]\n\nWhat is the Pro plan's price?"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "tc1",
+            "type": "function",
+            "function": {
+              "name": "run_code",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "Tool 'run_code' was not available in this request. Available tools: [].",
+        "tool_call_id": "tc1"
+      }
+    ],
+    "max_tokens": 4096,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "reasoning_effort": "low"
+  },
+  {
+    "model": "medium",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Juniper, an agent on Fragment.\n\nWhat you remember across chats (a stable view):\n<chat>\n(empty memory)\n</chat>"
+      },
+      {
+        "role": "user",
+        "content": "[Turn context: now=2026-12-09T12:00:00Z | active_chat=chat_1 (Status) | scope=owner | total_logged_messages=0 | recent_ids_in_chat=none]\n\nWhat is the Pro plan's price?"
+      }
+    ],
+    "max_tokens": 4096,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "reasoning_effort": "low"
+  },
+  {
+    "model": "medium",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Juniper, an agent on Fragment.\n\nWhat you remember across chats (a stable view):\n<chat>\n(empty memory)\n</chat>"
+      },
+      {
+        "role": "user",
+        "content": "[Turn context: now=2026-12-09T12:00:00Z | active_chat=chat_1 (Status) | scope=owner | total_logged_messages=0 | recent_ids_in_chat=none]\n\nWhat is the Pro plan's price?"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "tc1",
+            "type": "function",
+            "function": {
+              "name": "unparseable_tool_call",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "There is no tool \"\": no tools exist here. Answer in words.",
+        "tool_call_id": "tc1"
+      }
+    ],
+    "max_tokens": 4096,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "reasoning_effort": "low"
+  },
+  {
+    "model": "medium",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Juniper, an agent on Fragment.\n\nWhat you remember across chats (a stable view):\n<chat>\n(empty memory)\n</chat>"
+      },
+      {
+        "role": "user",
+        "content": "[Turn context: now=2026-12-09T12:00:00Z | active_chat=chat_1 (Status) | scope=owner | total_logged_messages=0 | recent_ids_in_chat=none]\n\nWhat is the Pro plan's price?"
+      }
+    ],
+    "max_tokens": 4096,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "reasoning_effort": "low"
+  },
+  {
+    "model": "medium",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Juniper, an agent on Fragment.\n\nWhat you remember across chats (a stable view):\n<chat>\n(empty memory)\n</chat>"
+      },
+      {
+        "role": "user",
+        "content": "[Turn context: now=2026-12-09T12:00:00Z | active_chat=chat_1 (Status) | scope=owner | total_logged_messages=0 | recent_ids_in_chat=none]\n\nWhat is the Pro plan's price?"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "tc1",
+            "type": "function",
+            "function": {
+              "name": "x",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "Tool 'x' was not available in this request. Available tools: [].",
+        "tool_call_id": "tc1"
+      }
+    ],
+    "max_tokens": 4096,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "reasoning_effort": "low"
+  },
+  {
+    "model": "medium",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Juniper, an agent on Fragment.\n\nWhat you remember across chats (a stable view):\n<chat>\n(empty memory)\n</chat>"
+      },
+      {
+        "role": "user",
+        "content": "[Turn context: now=2026-12-09T12:00:00Z | active_chat=chat_1 (Status) | scope=owner | total_logged_messages=0 | recent_ids_in_chat=none]\n\nWhat is the Pro plan's price?"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "tc1",
+            "type": "function",
+            "function": {
+              "name": "x",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "Tool 'x' was not available in this request. Available tools: [].",
+        "tool_call_id": "tc1"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "tc2",
+            "type": "function",
+            "function": {
+              "name": "x",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "Tool 'x' was not available in this request. Available tools: [].",
+        "tool_call_id": "tc2"
+      }
+    ],
+    "max_tokens": 4096,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "reasoning_effort": "low"
+  },
+  {
+    "model": "medium",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are Juniper, an agent on Fragment.\n\nWhat you remember across chats (a stable view):\n<chat>\n(empty memory)\n</chat>"
+      },
+      {
+        "role": "user",
+        "content": "[Turn context: now=2026-12-09T12:00:00Z | active_chat=chat_1 (Status) | scope=owner | total_logged_messages=0 | recent_ids_in_chat=none]\n\nWhat is the Pro plan's price?"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "tc1",
+            "type": "function",
+            "function": {
+              "name": "x",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "Tool 'x' was not available in this request. Available tools: [].",
+        "tool_call_id": "tc1"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "tc2",
+            "type": "function",
+            "function": {
+              "name": "x",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "Tool 'x' was not available in this request. Available tools: [].",
+        "tool_call_id": "tc2"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "tc3",
+            "type": "function",
+            "function": {
+              "name": "x",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "Tool 'x' was not available in this request. Available tools: [].",
+        "tool_call_id": "tc3"
+      }
+    ],
+    "max_tokens": 4096,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "reasoning_effort": "low"
+  }
+]

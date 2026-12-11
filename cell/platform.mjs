@@ -329,6 +329,17 @@ class Job {
     return this.#step("read", { fragment: app, op, input: JSON.parse(JSON.stringify(input ?? {})) });
   }
 
+  // Another fragment's operation, invoked as this app's owner under an
+  // explicit per-target grant (`PUT /api/f/<this>/grants`), while this app is
+  // theirs alone. Works from background cron and trigger runs. Pass
+  // `{ wait: true }` to wait for a target job's finished output.
+  invoke(app, op, input = {}, opts = {}) {
+    if (typeof app !== "string" || typeof op !== "string") throw new TypeError("job.invoke(fragment, op, input, opts): a fragment's name and its operation's");
+    const args = { fragment: app, op, input: JSON.parse(JSON.stringify(input ?? {})) };
+    if (opts && opts.wait === true) args.wait = true;
+    return this.#step("invoke", args);
+  }
+
   // An operation of this fragment, as the run's principal. Calling a job
   // starts it and resolves to { run, status }.
   call(op, input = {}) {
@@ -358,6 +369,24 @@ class Job {
         const c = content(path, data);
         if (contentSize(c) > FILE_WRITE_MAX_BYTES) throw new Error(`a job step writes at most ${FILE_WRITE_MAX_BYTES} bytes`);
         return step("files.write", { path, ...c, ...(expect !== undefined ? { expect } : {}) });
+      },
+      writeBatch: (entries) => {
+        if (!Array.isArray(entries) || entries.length === 0) throw new TypeError("job.files.writeBatch(entries): at least one file entry is required");
+        if (entries.length > FILE_WRITES_MAX) throw new Error(`a job step writes at most ${FILE_WRITES_MAX} files`);
+        const seen = new Set();
+        let total = 0;
+        const writes = entries.map((entry) => {
+          if (!entry || typeof entry !== "object") throw new TypeError("each writeBatch entry must be an object { path, content, expect? }");
+          const { path, content: data, expect } = entry;
+          checkPath(path);
+          if (seen.has(path)) throw new Error(`duplicate path in writeBatch: ${path}`);
+          seen.add(path);
+          const c = content(path, data);
+          total += contentSize(c);
+          if (total > FILE_WRITE_MAX_BYTES) throw new Error(`a job step writes at most ${FILE_WRITE_MAX_BYTES} bytes`);
+          return { path, ...c, ...(expect !== undefined ? { expect } : {}) };
+        });
+        return step("files.write_batch", { writes });
       },
       remove: (path, { expect } = {}) => (checkPath(path), step("files.remove", { path, ...(expect !== undefined ? { expect } : {}) })),
     };

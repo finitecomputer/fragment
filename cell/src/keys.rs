@@ -540,8 +540,8 @@ pub fn holds_operator_key(env: &Env, name: &str) -> bool {
 }
 
 /// The operator's key `name` (`secrets_store::operator_key`), which the
-/// deployment must bind.
-#[cfg(feature = "computer")]
+/// deployment must bind: a computer's to swap in, and the platform's for
+/// its own agents (`egress_vendor`).
 pub async fn operator_key(env: &Env, name: &str) -> CellResult<String> {
     required(env, &store::operator_key(name)).await
 }

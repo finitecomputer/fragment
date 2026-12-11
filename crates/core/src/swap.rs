@@ -25,7 +25,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::catalog::{Catalog, Half, Kind, Placement};
+use crate::catalog::{Catalog, Half, Kind, Placement, Provider};
 
 /// A connection's placeholder begins so, a key's so.
 pub const CONNECTION_PREFIX: &str = "fcx_";
@@ -395,6 +395,12 @@ pub fn resolved(wanted: &[Placeholder], answered: &[(Placeholder, String)]) -> B
     wanted.iter().filter_map(|w| answered.iter().find(|(p, s)| p == w && !s.is_empty()).map(|(_, s)| (w.clone(), s.clone()))).collect()
 }
 
+/// Whether `s` is a credential the swap may place: printable ASCII, a
+/// space only inside (no line break, so it never adds a header).
+fn credential_ok(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x20..=0x7e).contains(&b)) && !s.starts_with(' ') && !s.ends_with(' ')
+}
+
 /// Headers some servers read a request's method from instead of its own
 /// (`X-HTTP-Method-Override: GET` on a POST): a row's `deny` reads each.
 const METHOD_OVERRIDES: [&str; 3] = ["x-http-method-override", "x-http-method", "x-method-override"];
@@ -426,6 +432,29 @@ pub fn call_of<'a>(method: &'a str, headers: &'a [(String, String)], path: &str)
     let segments = plain_segments(path)?;
     let overrides = headers.iter().filter(|(n, _)| METHOD_OVERRIDES.contains(&n.as_str())).map(|(_, v)| v.trim());
     Some((std::iter::once(method).chain(overrides).collect(), segments))
+}
+
+/// A call the platform makes for its own agent (`PlatformEgress`'s
+/// `vendor` route), which holds no placeholder: the one operator row that
+/// takes `host`, its placeholder, and the header a guest's would ride in,
+/// in that row's first header placement. Planned with that header
+/// (`Plan::of`), the call is denied, placed, hidden and charged as a
+/// guest's is. Its tag names no agent: the platform knows which it is.
+pub fn platform_call<'a>(catalog: &'a Catalog, host: &str) -> Result<(&'a Provider, Placeholder, (String, String)), String> {
+    let rows: Vec<&Provider> = catalog.providers().iter().filter(|p| p.kind == Kind::Operator && p.takes(host).is_some()).collect();
+    let row = match rows.as_slice() {
+        [row] => *row,
+        [] => return Err(format!("no operator key is for {host}")),
+        _ => return Err(format!("more than one operator key is for {host}")),
+    };
+    let header = row.placements.iter().find_map(|pl| match pl {
+        Placement::Header { name, format } => Some((name, format)),
+        _ => None,
+    });
+    let (name, format) = header.ok_or_else(|| format!("{}'s key goes in no header", row.name))?;
+    let placeholder = Placeholder::new(Kind::Operator, &row.name, &"0".repeat(TAG_HEX));
+    let value = format.replacen("{}", &placeholder.text(), 1);
+    Ok((row, placeholder, (name.clone(), value)))
 }
 
 impl Plan {
@@ -513,11 +542,13 @@ impl Plan {
     /// header is its placement's format around the secret, a query
     /// parameter the secret (percent-encoded), a half of basic auth the
     /// secret (the other half as it came). Everything else goes as it came.
-    /// Every wanted placeholder is in `secrets`, each a printable token.
+    /// Every wanted placeholder is in `secrets`, each printable ASCII: a
+    /// token, or a Vault's value with a space inside, where its person's
+    /// place carries one (`vault::check`; a query's is encoded).
     pub fn apply(&self, headers: &[(String, String)], query: Option<&str>, catalog: &Catalog, secrets: &BTreeMap<Placeholder, String>) -> Outgoing {
         for w in &self.wanted {
             let s = secrets.get(w).expect("every wanted placeholder is resolved before the swap");
-            assert!(!s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b)), "a credential is a printable token (checked as it is resolved)");
+            assert!(credential_ok(s), "a credential is printable ASCII, a space only inside (checked as it is resolved)");
         }
         let at = |loc: &Location| self.found.iter().find(|f| &f.at == loc);
         let format_of = |f: &Found| {
@@ -602,6 +633,38 @@ mod tests {
 
     fn secrets(pairs: &[(&Placeholder, &str)]) -> BTreeMap<Placeholder, String> {
         pairs.iter().map(|(p, s)| ((*p).clone(), s.to_string())).collect()
+    }
+
+    /// Goal (a platform agent's vendor call): the platform places the
+    /// operator key of the one row that takes the host, where that row
+    /// takes it, and plans it as a guest's: placed, hidden, and refused
+    /// on a call the row denies. A host no operator key is for has none.
+    #[test]
+    fn the_platform_places_the_key_of_the_row_its_host_is_for() {
+        let c = catalog();
+        let (row, p, (name, value)) = platform_call(&c, "api.perplexity.ai").expect("perplexity's");
+        assert_eq!((row.name.as_str(), name.as_str()), ("perplexity", "authorization"));
+        assert_eq!(value, format!("Bearer {}", p.text()));
+        let headers = h(&[("content-type", "application/json"), (&name, &value)]);
+        let plan = Plan::of("POST", &headers, None, "/chat/completions", &c, "api.perplexity.ai").expect("planned as a guest's");
+        let keyed = secrets(&[(&p, "pplx-op")]);
+        let out = plan.apply(&headers, None, &c, &keyed);
+        assert_eq!(out.headers, h(&[("content-type", "application/json"), ("authorization", "Bearer pplx-op")]));
+        assert_eq!(plan.operator_keys(&c, &keyed, &out), vec![("perplexity".to_string(), "pplx-op".to_string())], "hidden in its answer");
+        let (_, _, (name, _)) = platform_call(&c, "places.googleapis.com").expect("a header and a query: the header");
+        assert_eq!(name, "x-goog-api-key");
+        assert_eq!(platform_call(&c, "gmail.googleapis.com").err(), Some("no operator key is for gmail.googleapis.com".into()), "a connection's host");
+        assert_eq!(platform_call(&c, "example.com").err(), Some("no operator key is for example.com".into()));
+        let only_basic = Catalog::parse(&json!([{ "name": "search", "kind": "operator", "hosts": ["api.search.test"], "placements": [{ "basic": "user" }], "env": ["SEARCH_API_KEY"] }]).to_string()).unwrap();
+        assert_eq!(platform_call(&only_basic, "api.search.test").err(), Some("search's key goes in no header".into()));
+        let denying = Catalog::parse(
+            &json!([{ "name": "crawl", "kind": "operator", "hosts": ["api.crawl.test"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["CRAWL_API_KEY"], "deny": ["* /*/team/**"] }]).to_string(),
+        )
+        .unwrap();
+        let (_, _, (name, value)) = platform_call(&denying, "api.crawl.test").unwrap();
+        let headers = h(&[(&name, &value)]);
+        assert!(Plan::of("POST", &headers, None, "/v2/search", &denying, "api.crawl.test").is_ok());
+        assert!(matches!(Plan::of("GET", &headers, None, "/v2/team/credit-usage", &denying, "api.crawl.test"), Err(SwapError::Denied { .. })), "a call its row denies");
     }
 
     /// Valid: a tag names its agent on its computer for its provider, and
@@ -845,12 +908,47 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a credential is a printable token")]
+    #[should_panic(expected = "a credential is printable ASCII")]
     fn a_secret_with_a_line_break_is_a_bug() {
         let c = catalog();
         let p = ph(Kind::Operator, "perplexity", "juniper--k3x9");
         let headers = h(&[("authorization", &p.text())]);
         Plan::of("GET", &headers, None, "/", &c, "api.perplexity.ai").unwrap().apply(&headers, None, &c, &secrets(&[(&p, "a\r\nx-evil: 1")]));
+    }
+
+    #[test]
+    #[should_panic(expected = "a credential is printable ASCII")]
+    fn a_secret_with_a_space_at_an_end_is_a_bug() {
+        let c = catalog();
+        let p = ph(Kind::Operator, "perplexity", "juniper--k3x9");
+        let headers = h(&[("authorization", &p.text())]);
+        Plan::of("GET", &headers, None, "/", &c, "api.perplexity.ai").unwrap().apply(&headers, None, &c, &secrets(&[(&p, "token ")]));
+    }
+
+    /// Valid (FIN-1144): a Vault value with a space inside, as its person
+    /// may keep one for a header or basic auth (`vault::check`), goes whole
+    /// in its header's format, and whole in basic auth's base64, the other
+    /// half as it came; in a query parameter (one kept before its place
+    /// moved there) it goes encoded, never splitting the query.
+    #[test]
+    fn a_vault_value_with_a_space_inside_goes_whole() {
+        let key = ph(Kind::Own, "acme", "ada--k3x9");
+        let row = |p: Placement| crate::vault::row("acme", vec!["api.acme.test".into()], p);
+        let spaced = "ab12 cd34";
+        let with = catalog().with(vec![row(Placement::Header { name: "authorization".into(), format: "Token {}".into() })]);
+        let headers = h(&[("authorization", &format!("Token {}", key.text()))]);
+        let out = Plan::of("GET", &headers, None, "/", &with, "api.acme.test").expect("planned").apply(&headers, None, &with, &secrets(&[(&key, spaced)]));
+        assert_eq!(out.headers, h(&[("authorization", "Token ab12 cd34")]));
+        let with = catalog().with(vec![row(Placement::Basic { half: Half::Password })]);
+        let given = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("ada:{}", key.text())));
+        let headers = h(&[("authorization", &given)]);
+        let out = Plan::of("GET", &headers, None, "/", &with, "api.acme.test").expect("planned").apply(&headers, None, &with, &secrets(&[(&key, spaced)]));
+        let sent = out.headers[0].1.strip_prefix("Basic ").map(|b| base64::engine::general_purpose::STANDARD.decode(b).unwrap());
+        assert_eq!(sent.as_deref(), Some(b"ada:ab12 cd34".as_slice()));
+        let with = catalog().with(vec![row(Placement::Query { name: "key".into() })]);
+        let query = format!("key={}&q=1", key.text());
+        let out = Plan::of("GET", &[], Some(&query), "/", &with, "api.acme.test").expect("planned").apply(&[], Some(&query), &with, &secrets(&[(&key, spaced)]));
+        assert_eq!(out.query.as_deref(), Some("key=ab12+cd34&q=1"));
     }
 
     /// Valid: a request's placeholders are found before any catalog is

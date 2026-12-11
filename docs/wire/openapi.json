@@ -1,9 +1,41 @@
 {
   "components": {
     "schemas": {
+      "AddSchedule": {
+        "additionalProperties": false,
+        "description": "`POST /api/f/<name>/schedules` (editor): a scheduled record (docs/api.md,\n\"Scheduled records\"): at each minute `cron` names (UTC), the fragment\nappends `record` to its channel `channel`, as itself (when `when`, if set,\nmatches).",
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "cron": {
+            "type": "string"
+          },
+          "record": true,
+          "when": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleWhen"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional pre-fire query guard evaluated as the schedule's asker."
+          }
+        },
+        "required": [
+          "cron",
+          "channel",
+          "record"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "AnswerAsk": {
         "additionalProperties": false,
-        "description": "`POST /api/vault/asks/{id}`: the person's answer — what they pasted for a\nnew secret, or `allow: true` to share or widen a secret they already keep.",
+        "description": "`POST /api/vault/asks/{id}`: the person's answer — what they pasted for a\nnew secret, `allow: true` to share or widen a secret they already keep,\nor `replace: true` with what they pasted to swap its value.",
         "properties": {
           "allow": {
             "default": false,
@@ -13,6 +45,11 @@
           "held": {
             "description": "Which secret its card showed held under the ask's name (its\nrevision, `\"none\"` for none), as the card's action carries it: the\nanswer grants what the card said, or nothing (409).",
             "type": "string"
+          },
+          "replace": {
+            "default": false,
+            "description": "True for Replace on a card for an existing secret (FIN-1144), with\n`value`: swaps its sealed value and keeps its place, hosts and\ngrants, adds the asking agent and unions any asked hosts, as Allow.",
+            "type": "boolean"
           },
           "value": {
             "default": null,
@@ -81,6 +118,11 @@
           "name": {
             "description": "The secret's name in its person's Vault (1 to 32 of `a-z0-9-`).",
             "type": "string"
+          },
+          "replace": {
+            "default": false,
+            "description": "A secret its person keeps already (its value refused, say): its\ncard leads with a masked field and Replace, which swaps the sealed\nvalue and keeps the rest (FIN-1144). For a new name, no different.\nWritten only when true, so an ask without it reads as before.",
+            "type": "boolean"
           },
           "why": {
             "description": "Why, in the agent's words, shown on the card: 1 to 200 characters.",
@@ -156,6 +198,69 @@
         ],
         "x-fragment-direction": "out",
         "x-fragment-open": true
+      },
+      "CallGrant": {
+        "description": "One granted cross-fragment operation call (`GET /api/f/<name>/grants`).",
+        "properties": {
+          "grantedAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "grantedBy": {
+            "type": "string"
+          },
+          "op": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "op",
+          "grantedBy",
+          "grantedAt"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "CallGrantList": {
+        "description": "`GET /api/f/<name>/grants` (viewer), ordered by `(target, op)`.",
+        "properties": {
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/CallGrant"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "grants"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "CallGrantRemoved": {
+        "description": "`DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person).",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "op": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "target",
+          "op"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
       },
       "ChannelNewest": {
         "description": "`GET /api/f/<name>/channels/<channel>/newest` (the channel's reader):\neach poster's newest record of each kind the channel keeps the newest\nof (`ChannelDecl::newest`), the newest first, at most\n`limits::NEWEST_KEPT_MAX`. A record the channel no longer keeps (past\nits retention) is none; a channel that keeps no kind answers none.",
@@ -256,6 +361,15 @@
           "principal": {
             "description": "npub, `anon:…`, or `platform`",
             "type": "string"
+          },
+          "schedule": {
+            "default": null,
+            "description": "The schedule id that fired this record (`record_schedules.id`; FIN-1081),\nstamped only on platform-appended schedule fires. Absent on all other records.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "seq": {
             "format": "int64",
@@ -513,6 +627,20 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "DismissNotice": {
+        "additionalProperties": false,
+        "description": "`POST /api/notices/dismiss`: dismiss a dismissible notice.",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "Docked": {
         "description": "Its answer: the fragment, and whether it is on their dock now.",
         "properties": {
@@ -671,7 +799,7 @@
           },
           {
             "const": "node_full",
-            "description": "503: the app is answering as many calls at once as the runtime lets\nit (a dynamic worker's concurrency limit); try again shortly.",
+            "description": "503: the runtime takes on no more work just now: the app is\nanswering as many calls at once as the runtime lets it (a dynamic\nworker's concurrency limit), or the server has no room to run one\nof the platform's objects (an overloaded Durable Object, a\nself-hosted box out of memory). Nothing ran; try again shortly.",
             "type": "string"
           },
           {
@@ -697,6 +825,19 @@
         ],
         "x-fragment-direction": "out",
         "x-fragment-open": true
+      },
+      "FireSchedule": {
+        "additionalProperties": false,
+        "description": "`POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled\nrecord immediately outside its regular cron tick.",
+        "properties": {
+          "force": {
+            "default": false,
+            "description": "When true, bypass the `when.field` truthiness check while still\nenforcing live target access and role checks.",
+            "type": "boolean"
+          }
+        },
+        "type": "object",
+        "x-fragment-direction": "in"
       },
       "FragmentKind": {
         "description": "What a fragment is to the people who use it (`fragment.json`'s `kind`,\ndecision 6): the shell lists each kind in its own place. An app unless\nit says otherwise.\n\nOpen (`x-fragment-open`, docs/wire): a kind this build does not know\nreads as `Other`.",
@@ -2042,6 +2183,23 @@
         ],
         "x-fragment-direction": "out"
       },
+      "MarkNoticesRead": {
+        "additionalProperties": false,
+        "description": "`POST /api/notices/read`: mark these notice IDs as read in the inbox.",
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "Member": {
         "properties": {
           "addedAt": {
@@ -2292,6 +2450,15 @@
               "null"
             ]
           },
+          "at": {
+            "default": null,
+            "description": "When the notice was created (ms since the epoch), for relative time in the inbox.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "detail": {
             "default": null,
             "description": "The platform's own words, small, for whoever helps (why a start\nfailed, as it said it).",
@@ -2299,6 +2466,11 @@
               "string",
               "null"
             ]
+          },
+          "dismissible": {
+            "default": false,
+            "description": "Whether the person may dismiss this notice (`POST /api/notices/dismiss`).",
+            "type": "boolean"
           },
           "field": {
             "anyOf": [
@@ -2334,6 +2506,16 @@
           "mustAnswer": {
             "default": false,
             "description": "It must be answered (FIN-458): a client shows it alone, over\neverything, until one of its actions goes through, and the read\nafter no longer has it. The first such in the list first: its\nowner lists its own oldest first. A client from before it shows it\nas any other.",
+            "type": "boolean"
+          },
+          "quiet": {
+            "default": false,
+            "description": "Shown in a notifications inbox alone, never in a banner: a client\nwith no inbox shows it nowhere. Every client is sent it.",
+            "type": "boolean"
+          },
+          "read": {
+            "default": false,
+            "description": "Whether the person has already read this notice in the inbox.",
             "type": "boolean"
           },
           "text": {
@@ -2450,6 +2632,14 @@
       "NoticeList": {
         "description": "`GET /api/notices`: the signer's notices, the most pressing first.",
         "properties": {
+          "changelog": {
+            "default": null,
+            "description": "The deployment's changelog fragment URL, when configured (`changelog_fragment`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "notices": {
             "items": {
               "$ref": "#/components/schemas/Notice"
@@ -2911,6 +3101,24 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "PutCallGrant": {
+        "additionalProperties": false,
+        "description": "`PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs\npermission to invoke `op` on `target` as this fragment's owner, while this\nfragment remains theirs alone (`only_you`, never written by others, not\nunmade). Checked live at use time.",
+        "properties": {
+          "op": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "op"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "PutDraft": {
         "description": "`PUT /api/f/<name>/channels/<channel>/draft`, by whoever may post\nthere: a record not written yet, as it is written (a reply as it\nstreams), shown to the channel's readers live and never stored (a\n`draft` frame on `__live`); `text: null` stops it. The record its poster\nthen writes with the same `turn` replaces it on a page.",
         "properties": {
@@ -3331,6 +3539,203 @@
         ],
         "type": "object",
         "x-fragment-direction": "out"
+      },
+      "Schedule": {
+        "description": "A scheduled record, as a fragment's viewers read it.",
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "createdBy": {
+            "description": "Who added it (an editor).",
+            "type": "string"
+          },
+          "cron": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "lastAt": {
+            "default": null,
+            "description": "When it last fired; none before its first.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "nextAt": {
+            "default": null,
+            "description": "When it fires next (ms since the epoch); none while paused.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "record": {
+            "description": "The record's body each fire appends."
+          },
+          "said": {
+            "description": "Its schedule in words (`fragment_core::schedule::said`).",
+            "type": "string"
+          },
+          "when": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleWhen"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional pre-fire query guard, when set."
+          }
+        },
+        "required": [
+          "id",
+          "cron",
+          "said",
+          "channel",
+          "record",
+          "createdBy",
+          "createdAt",
+          "paused"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ScheduleAdded": {
+        "description": "An add's answer: the schedule, and whether the same one was there\nalready (the same cron, channel, record, and `when` guard: added again,\nit is that one).",
+        "properties": {
+          "replayed": {
+            "type": "boolean"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/Schedule"
+          }
+        },
+        "required": [
+          "schedule",
+          "replayed"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ScheduleFired": {
+        "description": "`POST /api/f/<name>/schedules/<id>/fire` answer.",
+        "properties": {
+          "fired": {
+            "type": "boolean"
+          },
+          "reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "record": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChannelRecord"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/Schedule"
+          },
+          "skipped": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "fired",
+          "skipped",
+          "schedule"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ScheduleList": {
+        "description": "`GET /api/f/<name>/schedules` (viewer): oldest first.",
+        "properties": {
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/Schedule"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schedules"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ScheduleRemoved": {
+        "description": "`DELETE /api/f/<name>/schedules/<id>` answer.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "removed": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "removed"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ScheduleWhen": {
+        "additionalProperties": false,
+        "description": "Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`,\n`Schedule.when`): before a tick appends its record, the platform runs\nread-only query `op` on `fragment` (or this fragment when omitted) as the\nschedule's asker, and fires only when `field` in the query's JSON answer is\ntruthy (`true`, a finite number > 0, or a non-empty string, array, or object).",
+        "properties": {
+          "field": {
+            "description": "Dotted JSON field path in the query result (e.g. `\"pending\"` or `\"counts.due\"`).",
+            "type": "string"
+          },
+          "fragment": {
+            "default": null,
+            "description": "Target fragment (`<label>--<suffix>`). Omit to query this fragment itself.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input": {
+            "default": null,
+            "description": "Optional JSON object passed as input to the query (defaults to `{}`)."
+          },
+          "op": {
+            "description": "Declared `query` operation on the target fragment.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "field"
+        ],
+        "type": "object",
+        "x-fragment-direction": "both"
       },
       "SearchAnswer": {
         "description": "`GET /api/search?q=` (any signer): the signer's fragments whose title\nor name match every word of the query, then the messages that do,\nnewest first, from the fragments they hold a role on now.",
@@ -5092,6 +5497,386 @@
         ]
       }
     },
+    "/api/f/{name}/grants": {
+      "get": {
+        "operationId": "fragments.grants",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallGrantList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "The cross-fragment operation calls (`job.invoke`) granted to this fragment.",
+        "tags": [
+          "fragments"
+        ]
+      },
+      "put": {
+        "operationId": "fragments.grant",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutCallGrant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallGrant"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Grant this fragment permission to invoke one operation on another fragment as its owner; owner in person only, while this fragment is theirs alone.",
+        "tags": [
+          "fragments"
+        ]
+      }
+    },
+    "/api/f/{name}/grants/{target}/{op}": {
+      "delete": {
+        "operationId": "fragments.ungrant",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The target fragment's name, in full.",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The target operation's name.",
+            "in": "path",
+            "name": "op",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallGrantRemoved"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Revoke a cross-fragment operation grant; owner in person only.",
+        "tags": [
+          "fragments"
+        ]
+      }
+    },
     "/api/f/{name}/members": {
       "get": {
         "operationId": "members.list",
@@ -5331,6 +6116,542 @@
         "summary": "What of theirs an agent member's owner lends it here for someone else's ask (the share sheet's lend card); its owner's alone, in person.",
         "tags": [
           "members"
+        ]
+      }
+    },
+    "/api/f/{name}/schedules": {
+      "get": {
+        "operationId": "schedules.list",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "A fragment's scheduled records whose channels the caller may read, oldest first.",
+        "tags": [
+          "schedules"
+        ]
+      },
+      "post": {
+        "operationId": "schedules.add",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddSchedule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleAdded"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Add a scheduled record (with an optional generic pre-fire `when` query guard) on a postable channel.",
+        "tags": [
+          "schedules"
+        ]
+      }
+    },
+    "/api/f/{name}/schedules/{id}": {
+      "delete": {
+        "operationId": "schedules.remove",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The schedule's numeric id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleRemoved"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Remove a scheduled record.",
+        "tags": [
+          "schedules"
+        ]
+      }
+    },
+    "/api/f/{name}/schedules/{id}/fire": {
+      "post": {
+        "operationId": "schedules.fire",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The schedule's numeric id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FireSchedule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleFired"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Trigger a scheduled record immediately, evaluating any `when` guard (or bypassing its field check when `force` is true while still enforcing target access).",
+        "tags": [
+          "schedules"
         ]
       }
     },
@@ -8425,6 +9746,214 @@
         ]
       }
     },
+    "/api/notices/dismiss": {
+      "post": {
+        "operationId": "notices.dismiss",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DismissNotice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Dismiss a dismissible notice for the signed-in person.",
+        "tags": [
+          "notices"
+        ]
+      }
+    },
+    "/api/notices/read": {
+      "post": {
+        "operationId": "notices.read",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarkNoticesRead"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Mark one or more notice IDs as read for the signed-in person.",
+        "tags": [
+          "notices"
+        ]
+      }
+    },
     "/api/search": {
       "get": {
         "operationId": "search.find",
@@ -9597,6 +11126,10 @@
     {
       "description": "Who is in a fragment.",
       "name": "members"
+    },
+    {
+      "description": "A fragment's scheduled records, with optional pre-fire guards and manual triggers.",
+      "name": "schedules"
     },
     {
       "description": "A fragment's channels: its records, read, posted and drafted.",

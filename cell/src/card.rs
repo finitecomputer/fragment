@@ -230,7 +230,7 @@ impl FragmentCell {
         match crate::ledger::ask(&self.env, &owner, &MaySpend { spend: Spend::Write, fragment: None, by_owner: true }).await {
             Ok(_) => {}
             Err(e) if matches!(e.refused, Some(Refused::GuestPayer | Refused::ReadOnly { .. })) => return Ok(Err(Skip::OwnerPays)),
-            Err(e) => console_error!("{}", json!({ "event": "card.standing-unknown", "message": e.message })),
+            Err(e) => console_error!("{}", json!({ "event": "card.standing-unknown", "error": e.code })),
         }
         Ok(Ok(card::visit(&origin, visitor, &self.must(MetaKey::ViewToken)?)))
     }

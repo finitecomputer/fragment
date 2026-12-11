@@ -1,0 +1,50 @@
+[
+  {
+    "name": "web-search",
+    "description": "Search the web: its five best pages, each a URL, a title and a description. For what the brains don't hold; then read a page worth reading whole with web-scrape. Never put a private link, a token or a secret in a query.",
+    "method": "POST",
+    "host": "api.firecrawl.dev",
+    "path": "/v2/search",
+    "input": {
+      "type": "object",
+      "required": ["query"],
+      "properties": { "query": { "type": "string", "description": "What to search for, as you would type it into a search engine." } }
+    },
+    "fixed": { "limit": 5 },
+    "answer": "/data/web",
+    "sends": "Your query goes to api.firecrawl.dev (Firecrawl), a web service outside Finite that may keep it (non-ZDR)."
+  },
+  {
+    "name": "web-scrape",
+    "description": "Read one web page as Markdown, its main content. Never send a private link or one with a token in it: ask first.",
+    "method": "POST",
+    "host": "api.firecrawl.dev",
+    "path": "/v2/scrape",
+    "input": {
+      "type": "object",
+      "required": ["url"],
+      "properties": { "url": { "type": "string", "description": "The page's full URL, https://…" } }
+    },
+    "fixed": { "formats": ["markdown"], "onlyMainContent": true },
+    "answer": "/data/markdown",
+    "sends": "The URL goes to api.firecrawl.dev (Firecrawl), a web service outside Finite that fetches the page and may keep it (non-ZDR)."
+  },
+  {
+    "name": "web-map",
+    "description": "List a website's pages, up to 100 URLs from its sitemap and links, those matching `search` first: to find the page to read on a site you know.",
+    "method": "POST",
+    "host": "api.firecrawl.dev",
+    "path": "/v2/map",
+    "input": {
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "url": { "type": "string", "description": "The site's address, https://…" },
+        "search": { "type": "string", "description": "Words its pages' URLs or titles should hold." }
+      }
+    },
+    "fixed": { "limit": 100 },
+    "answer": "/links",
+    "sends": "The site's address and your words go to api.firecrawl.dev (Firecrawl), a web service outside Finite that may keep them (non-ZDR)."
+  }
+]

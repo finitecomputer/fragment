@@ -21,7 +21,8 @@
 //! Nothing here writes to `/data`. Each step prints one JSON line, which
 //! the platform logs, and exits 0 only when it did all it says, or when
 //! it waits for a later sleep for a reason that passes (`waits`: an entry
-//! gone as the copy walked, which a rename makes too; an image's own).
+//! gone as the copy walked, which a rename makes too; an image's own; too
+//! little room on its container's disk, which says so: `room`).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -85,19 +86,30 @@ const CHUNK_BYTES: usize = 1 << 20;
 /// A mount is waited for this long at most (`disk::MOUNT_MS_MAX`).
 const MOUNT_MS_MAX: u64 = 100_000;
 /// The unshipped budget the move's daemons are run with (`fpac mount
-/// --unshipped-max`, FPAC v0.1.4 on): `None` while the pinned FPAC has no
-/// such flag, its own 4 GiB (`FPAC_UNSHIPPED_BYTES`).
-const UNSHIPPED_BYTES: Option<u64> = None;
-const FPAC_UNSHIPPED_BYTES: u64 = 4 << 30;
+/// --unshipped-max`, FPAC v0.1.4 on): FPAC's least, one cut
+/// (`UNSHIPPED_BYTES_MIN`). A copy streams, so it needs no room for a
+/// burst: past one cut unshipped, its writes wait for shipping. With
+/// FPAC's own 4 GiB, a container whose restored `/data` was past about 10
+/// GB never had the room for a move's disk, and so never moved
+/// (FIN-1204). A read-only mount writes nothing, and asks no more.
+const UNSHIPPED_BYTES: u64 = 256 << 20;
 /// What FPAC keeps free on its cache's disk for everything else on it.
 const FPAC_HEADROOM_BYTES: u64 = 2 << 30;
 /// A move's daemon's cache, given (`--cache-max`) so FPAC's own floor of
-/// three budgets free (14 GiB, more than a container with a `/data` past
-/// about 2.4 GB has) is not asked: at most `CACHE_MAX_BYTES`, at least
+/// three budgets free is not asked: at most `CACHE_MAX_BYTES`, at least
 /// `CACHE_MIN_BYTES`, with `ROOM_SLACK_BYTES` more left free.
 const CACHE_MAX_BYTES: u64 = 2 << 30;
 const CACHE_MIN_BYTES: u64 = 256 << 20;
 const ROOM_SLACK_BYTES: u64 = 512 << 20;
+/// What a copy needs free on its container's disk: past it, it waits.
+pub const COPY_ROOM_BYTES: u64 = UNSHIPPED_BYTES + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES;
+/// Where the platform tells a computer's owner its disk is filling: at
+/// most `ROOM_TOLD_MAX` of room, what is free less the restore's floor
+/// (`fragment_core::computer::{ROOM_TOLD_MAX, RESTORE_FLOOR_MAX}`, which
+/// this workspace cannot name). A copy that waits for room is told at
+/// once (the platform reads its disk then): it needs less than that.
+const TOLD_FREE_BYTES: u64 = 3_000_000_000 + (1 << 28);
+const _: () = assert!(COPY_ROOM_BYTES < TOLD_FREE_BYTES, "a copy that waits for room leaves its owner told their disk is filling");
 /// The new disk's root holds this from its format; never moved or checked.
 const LOST_FOUND: &str = "lost+found";
 /// What a hold's answer is (the cell's `fragment_core::computer::left_out`).
@@ -513,9 +525,18 @@ fn free_bytes(dir: &Path) -> Result<u64, String> {
 
 /// Why a move's daemon did not mount.
 enum Unmounted {
-    /// Its cache's disk has too little room: a later sleep, no try spent.
-    Room(String),
+    /// Its cache's disk has `free` bytes free, under the `needs` its cache
+    /// asks: a later sleep, no try spent.
+    Room { free: u64, needs: u64 },
     Failed(String),
+}
+
+impl Unmounted {
+    /// A step's answer for a mount refused for room: it waits, saying so
+    /// (`room`: the platform reads its disk then, so its owner is told).
+    fn waits(free: u64, needs: u64) -> Value {
+        json!({ "move": "waits", "why": format!("the container's disk has {free} bytes free, and a move's disk needs {needs}"), "room": { "free": free, "needs": needs } })
+    }
 }
 
 impl From<String> for Unmounted {
@@ -546,19 +567,15 @@ fn mount(places: &Places, name: &str, dir: &Path, read_only: bool, deadline: Ins
     for d in [&state, &places.caches, dir] {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    let unshipped = UNSHIPPED_BYTES.unwrap_or(FPAC_UNSHIPPED_BYTES);
     let slack = if read_only { 0 } else { ROOM_SLACK_BYTES };
     let free = free_bytes(&places.caches)?;
-    let Some(cache_max) = cache_for(free, unshipped, slack) else {
-        let needs = unshipped + FPAC_HEADROOM_BYTES + slack + CACHE_MIN_BYTES;
-        return Err(Unmounted::Room(format!("the container's disk has {free} bytes free, and a move's disk needs {needs}")));
+    let Some(cache_max) = cache_for(free, UNSHIPPED_BYTES, slack) else {
+        return Err(Unmounted::Room { free, needs: UNSHIPPED_BYTES + FPAC_HEADROOM_BYTES + slack + CACHE_MIN_BYTES });
     };
     let out = File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let mut cmd = Command::new(FPAC);
     cmd.args(["mount", "--dir"]).arg(dir).arg("--state").arg(&state).arg("--cache").arg(&cache).arg("--cache-max").arg(cache_max.to_string());
-    if let Some(u) = UNSHIPPED_BYTES {
-        cmd.arg("--unshipped-max").arg(u.to_string());
-    }
+    cmd.arg("--unshipped-max").arg(UNSHIPPED_BYTES.to_string());
     if read_only {
         cmd.arg("--read-only");
     }
@@ -627,7 +644,7 @@ pub fn copy(places: &Places, skip: &[String], puts: &[Put], deadline: Instant) -
     let daemon = match mount(places, "copy", &places.dest, false, deadline) {
         Ok(d) => d,
         // too little room for its disk's cache: a later sleep, no try spent
-        Err(Unmounted::Room(why)) => return Ok(json!({ "move": "waits", "why": why })),
+        Err(Unmounted::Room { free, needs }) => return Ok(Unmounted::waits(free, needs)),
         Err(Unmounted::Failed(why)) => return Err(why),
     };
     let mount_ms = t0.elapsed().as_millis() as u64;
@@ -665,7 +682,7 @@ pub fn check(places: &Places, deadline: Instant) -> Result<Value, String> {
     let daemon = match mount(places, "check", &places.check, true, deadline) {
         Ok(d) => d,
         // too little room even with the copy's slack: a later sleep, no try
-        Err(Unmounted::Room(why)) => return Ok(json!({ "move": "waits", "why": why })),
+        Err(Unmounted::Room { free, needs }) => return Ok(Unmounted::waits(free, needs)),
         Err(Unmounted::Failed(why)) => return Err(why),
     };
     let mount_ms = t0.elapsed().as_millis() as u64;
@@ -859,28 +876,38 @@ mod tests {
 
     /// Goal: a move's daemon's cache fits what its disk has free: FPAC's
     /// budget and headroom and some slack left, at most 2 GiB, at least
-    /// 256 MiB, or none (the copy waits for a later sleep). A container of
-    /// 17.4 GB free under Hermes' image moves a `/data` up to about 10 GB
-    /// with FPAC's 4 GiB budget (no `--unshipped-max`), about 14 GB with 512 MiB.
+    /// 256 MiB, or none (the copy waits for a later sleep, saying how much
+    /// it found and needs).
     #[test]
     fn a_moves_cache_fits_the_room_its_disk_has() {
         let gib = 1u64 << 30;
-        let four = FPAC_UNSHIPPED_BYTES;
-        let slack = ROOM_SLACK_BYTES;
-        assert_eq!(cache_for(20 * gib, four, slack), Some(CACHE_MAX_BYTES), "room to spare: the most");
-        let least = four + FPAC_HEADROOM_BYTES + slack + CACHE_MIN_BYTES;
-        assert_eq!(cache_for(least, four, slack), Some(CACHE_MIN_BYTES), "just enough: the least");
-        assert_eq!(cache_for(least - 1, four, slack), None, "less: none");
-        assert_eq!(cache_for(0, four, slack), None);
+        let (budget, slack) = (UNSHIPPED_BYTES, ROOM_SLACK_BYTES);
+        assert_eq!(cache_for(20 * gib, budget, slack), Some(CACHE_MAX_BYTES), "room to spare: the most");
+        assert_eq!(cache_for(COPY_ROOM_BYTES, budget, slack), Some(CACHE_MIN_BYTES), "just enough: the least");
+        assert_eq!(cache_for(COPY_ROOM_BYTES - 1, budget, slack), None, "less: none");
+        assert_eq!(cache_for(0, budget, slack), None);
         // the check after a copy admitted at its least, its manifest and
         // state written meanwhile (under the slack), still mounts
-        assert_eq!(cache_for(least - (slack / 2), four, 0), Some(CACHE_MIN_BYTES + slack / 2));
-        let low = 512 << 20;
-        assert!(cache_for(least - 1, low, slack).is_some(), "a lower budget asks less room");
-        // the largest /data a 17.4 GB container moves, each budget
-        let largest = |unshipped: u64| 17_400_000_000u64 - (unshipped + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES);
-        assert!((9_000_000_000..11_000_000_000).contains(&largest(four)), "{}", largest(four));
-        assert!((13_000_000_000..15_000_000_000).contains(&largest(low)), "{}", largest(low));
+        assert_eq!(cache_for(COPY_ROOM_BYTES - (slack / 2), budget, 0), Some(CACHE_MIN_BYTES + slack / 2));
+        let waits = Unmounted::waits(5, COPY_ROOM_BYTES);
+        assert_eq!((&waits["move"], &waits["room"]), (&json!("waits"), &json!({ "free": 5, "needs": COPY_ROOM_BYTES })), "{waits}");
+    }
+
+    /// Goal (FIN-1204): a computer whose restored `/data` was past about 10
+    /// GB moves. Under Hermes' image a container has about 17.4 GB free
+    /// before `/data` (docs/computers.md, "Room to restore"); FPAC's own
+    /// 4 GiB budget left a copy room for about 10 GB of it, and one cut's
+    /// for about 14 GB. Past that, it is within about 3 GB of a full
+    /// disk, and its owner is told so (`TOLD_FREE_BYTES`).
+    #[test]
+    fn a_data_past_ten_gb_moves() {
+        let before = (4u64 << 30) + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES;
+        let free_with = |data: u64| 17_400_000_000u64 - data;
+        assert!(cache_for(free_with(12_000_000_000), 4 << 30, ROOM_SLACK_BYTES).is_none(), "FPAC's own budget: a 12 GB /data waited");
+        assert!(cache_for(free_with(12_000_000_000), UNSHIPPED_BYTES, ROOM_SLACK_BYTES).is_some(), "one cut's: it moves");
+        let largest = |needs: u64| 17_400_000_000u64 - needs;
+        assert!((10_000_000_000..10_200_000_000).contains(&largest(before)), "{}", largest(before));
+        assert!((14_000_000_000..14_200_000_000).contains(&largest(COPY_ROOM_BYTES)), "{}", largest(COPY_ROOM_BYTES));
     }
 
     /// Goal (Codex on FIN-851): a `/data` that holds `lost+found` is never

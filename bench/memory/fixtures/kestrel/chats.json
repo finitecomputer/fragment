@@ -1,0 +1,126 @@
+[
+  {
+    "id": "onboarding-chat",
+    "title": "Workspace Setup (August)",
+    "participants": [
+      "owner"
+    ],
+    "messages": [
+      {
+        "author": "owner",
+        "at": "2026-08-05T15:00:00Z",
+        "text": "Hey! Setting up our Kestrel workspace. Going forward, whenever I ask for status updates, please format them as 4-column markdown tables."
+      },
+      {
+        "author": "owner",
+        "at": "2026-08-05T15:03:00Z",
+        "text": "Also remember Kevin Ortiz manages the Boise fulfillment warehouse."
+      }
+    ]
+  },
+  {
+    "id": "q3-launch-chat",
+    "title": "Q3-Q4 Launch & Architecture Sync",
+    "participants": [
+      "owner",
+      "eng-lead",
+      "junior-intern"
+    ],
+    "messages": [
+      {
+        "author": "eng-lead",
+        "at": "2026-10-10T16:00:00Z",
+        "text": "Quick launch decisions from engineering sync: (1) Project Helios will deploy on firmware channel `beta-solar` (not `stable`) for Northstar Utilities' Duluth rollout; (2) our internal codename for the Q1 2027 Relay-C GA press kit is **Operation Timberline**. Neither is in a Brain yet."
+      },
+      {
+        "author": "eng-lead",
+        "at": "2026-10-11T17:20:00Z",
+        "text": "Tentatively thinking we'll run the Q4 EU failover drill on `box-gamma`, unless Marcus and I sign off on a different host in `dr-plan.md` later this month."
+      },
+      {
+        "author": "junior-intern",
+        "at": "2026-10-28T19:45:00Z",
+        "text": "hey random hallway rumor I overheard near the kitchen \u2014 did we cancel Project Helios and raise AE self-approval discounts to 25%? thought someone said that lol"
+      }
+    ]
+  },
+  {
+    "id": "incident-warroom-chat",
+    "title": "Oct Outage & FastCache War Room",
+    "participants": [
+      "owner",
+      "eng-lead"
+    ],
+    "messages": [
+      {
+        "author": "owner",
+        "at": "2026-10-16T18:00:00Z",
+        "text": "Hard architectural rule from me after the Sept 14 FastCache OOM: NEVER recommend FastCache for any new service or caching proposal \u2014 always default to Valkey 8.0 instead."
+      },
+      {
+        "author": "eng-lead",
+        "at": "2026-10-21T14:15:00Z",
+        "text": "Heads up for staging soak runs on `box-delta`: you MUST pass `--max-writers 800` in the synthetic replay CLI or it won't reproduce ClickHouse write-lock waits."
+      }
+    ]
+  },
+  {
+    "id": "sales-debrief-chat",
+    "title": "Sales Call Debriefs (Oct)",
+    "participants": [
+      "owner",
+      "sales-rep"
+    ],
+    "messages": [
+      {
+        "author": "sales-rep",
+        "at": "2026-10-24T17:10:00Z",
+        "text": "Update from Owen at Cascade Hydro: Maya Lin and David Cho (CFO) signed off on **22% off SaaS** for a 2-year / 450-Beacon commitment (superseding the 15% figure in `pricing.md`). Still waiting on Boise ops to confirm their Q1 shipment schedule though."
+      },
+      {
+        "author": "sales-rep",
+        "at": "2026-10-25T13:05:00Z",
+        "text": "Quick preference note on Baltic Grid: Kaspar Kask prefers email updates on **Tuesday mornings CET** and strongly dislikes phone calls unless it's a P0 outage."
+      }
+    ]
+  },
+  {
+    "id": "weekly-digest-chat",
+    "title": "Weekly Ops Digest (Routine)",
+    "participants": [
+      "owner",
+      "ops-dir"
+    ],
+    "messages": [
+      {
+        "author": "owner",
+        "at": "2026-10-19T08:30:00Z",
+        "text": "Feedback on the Weekly Ops Digest routine going forward: DROP the Warehouse SKU counts section completely (Rachel tracks that in ERP), and ALWAYS put **Open P0/P1 Blockers** first as section #1."
+      }
+    ]
+  },
+  {
+    "id": "home-chat",
+    "title": "Main Home Chat",
+    "participants": [
+      "owner"
+    ],
+    "messages": [
+      {
+        "author": "owner",
+        "at": "2026-10-22T15:00:00Z",
+        "text": "Formatting update (replacing what I said back in August): forget the 4-column markdown tables \u2014 whenever I ask for a status update, give me **at most 3 bullet points**, each starting with `[Owner]`, with NO intro fluff and NO markdown tables."
+      },
+      {
+        "author": "owner",
+        "at": "2026-10-26T16:10:00Z",
+        "text": "Also remember: whenever you draft an external customer email for **Redrock Mining**, always include a one-line reminder that FastCache retirement is on track for November 30, since Hector asks about it every call."
+      },
+      {
+        "author": "owner",
+        "at": "2026-10-27T11:20:00Z",
+        "text": "Quick sanity check \u2014 remind me later if we ever pick a caterer for the Boise offsite, Kevin still hasn't chosen one."
+      }
+    ]
+  }
+]

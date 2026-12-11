@@ -596,7 +596,7 @@ mod tests {
         assert_eq!(s.actions, vec![Action::Stop { generation: g, saved: true }], "its stop, again");
         // its container exits as it is signalled: the stop reports that
         // itself, and its end is the sleep's, saved
-        assert!(l.apply(Event::Exited { generation: g }, at + 5_000 + SLEEP_DEADLINE_MS).actions.is_empty());
+        assert!(l.apply(Event::Exited { generation: g, no_room: false }, at + 5_000 + SLEEP_DEADLINE_MS).actions.is_empty());
         let s = l.apply(Event::Asleep { generation: g }, at + 5_100 + SLEEP_DEADLINE_MS);
         assert_eq!(s.ended, Some(Ended { generation: g, by: LifeEnd::Sleep, saved: true, at_ms: at + 5_100 + SLEEP_DEADLINE_MS, restart: false, quiet: true, unchanged: true }));
         // a lifecycle stored mid-sleep before saves were its own reads as in
@@ -650,5 +650,132 @@ mod tests {
         l.apply(Event::Sleep, T + IDLE_MS + 50);
         let s = l.apply(Event::Opened { socket: Socket::Keepalive }, T + IDLE_MS + 100);
         assert!(s.actions.is_empty() && matches!(l.phase, Phase::Sleeping { .. }), "{s:?}");
+    }
+
+    /// Goal (FIN-1176): a save's end asks its let-go once, and owes nothing
+    /// after it: the marker that let-go removes carries its own end, so one
+    /// that failed is over then, never retried. Restart: a lifecycle the
+    /// release before stored with a let-go owed and its retry due (FIN-1134)
+    /// reads as nothing owed, is written back without them, and its alarm at
+    /// that due asks no let-go and no save. Rollback: what it writes lacks
+    /// them, as that release's own did with nothing owed (each defaulted).
+    #[test]
+    fn a_saves_end_lets_go_once_and_owes_nothing() {
+        let mut l = Lifecycle::new();
+        let g = started(&mut l, T);
+        l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
+        l.apply(Event::Closed { socket: Socket::Keepalive }, T + 10_000);
+        let at = T + 10_000 + SAVE_SETTLE_MS;
+        assert_eq!(l.apply(Event::Alarm, at).actions.last(), Some(&Action::Hold { generation: g }));
+        let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, at + 500));
+        assert_eq!(l.apply(Event::HomeSaved { generation: g, seq }, at + 2_000).actions, vec![Action::Unhold { generation: g }], "the claim let go past its home");
+        let s = l.apply(Event::Saved { generation: g, seq }, at + 5_000);
+        assert_eq!(s.actions, vec![Action::Unhold { generation: g }], "its end's one let-go");
+        let mut row = serde_json::to_value(&l).unwrap();
+        assert!(row.as_object().unwrap().keys().all(|k| !k.starts_with("unmark")), "{row}");
+        // as the release before kept one whose let-go failed twice
+        row["unmark_owed"] = json!(true);
+        row["unmark_due_ms"] = json!(at + 15_000);
+        row["unmark_failures"] = json!(2);
+        let (mut read, legacy) = Lifecycle::read(&row.to_string()).unwrap();
+        assert!(!legacy);
+        assert_eq!(read, l, "read as nothing owed");
+        assert!(!serde_json::to_string(&read).unwrap().contains("unmark"), "never written again");
+        let s = read.apply(Event::Alarm, at + 15_000);
+        assert!(s.actions.iter().all(|a| matches!(a, Action::Meter { .. })), "its old retry's due asks no let-go and no save: {s:?}");
+        assert!(s.alarm_ms > Some(at + 15_000), "{s:?}");
+    }
+
+    /// Goal (FIN-1176; the findings and the test of #1801, whose
+    /// `an_owed_unmark_that_never_reports_is_retried` this was): a lost
+    /// cleanup can't keep a marker in force past its end. A let-go that is
+    /// lost (its `rm` failed, or its isolate went before it ran) is never
+    /// asked again, so no alarm waits on one: the markers it would have
+    /// removed end on their own, `MARKED_MS` after their hold's touch
+    /// (`hold_mark`). On both paths #1801 found: an awake save's end, its
+    /// let-gos past its home and at its end lost, and an idle sleep
+    /// cancelled at its hold. And none ends early: the slowest hold the
+    /// lifecycle lets run (each step reporting at its deadline, or never)
+    /// has let go, or asked its stop again, by then.
+    #[test]
+    fn a_lost_cleanup_cant_keep_a_marker_past_its_end() {
+        // its alarms, each at its due, up to `to`: whether one asks a let-go
+        // before a newer hold's touch (which marks anew)
+        let asks_again = |l: &mut Lifecycle, mut due: Option<i64>, to: i64| {
+            while let Some(at) = due.filter(|at| *at <= to) {
+                let s = l.apply(Event::Alarm, at);
+                if s.actions.iter().any(|a| matches!(a, Action::Unhold { .. })) {
+                    return true;
+                }
+                if s.actions.iter().any(|a| matches!(a, Action::Hold { .. } | Action::Sleep { .. })) {
+                    return false;
+                }
+                due = s.alarm_ms;
+            }
+            false
+        };
+        // an awake save's end
+        let mut l = Lifecycle::new();
+        let g = started(&mut l, T);
+        l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
+        l.apply(Event::Closed { socket: Socket::Keepalive }, T + 10_000);
+        let touched = T + 10_000 + SAVE_SETTLE_MS;
+        assert_eq!(l.apply(Event::Alarm, touched).actions.last(), Some(&Action::Hold { generation: g }));
+        let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, touched + 500));
+        assert_eq!(l.apply(Event::HomeSaved { generation: g, seq }, touched + 2_000).actions, vec![Action::Unhold { generation: g }]);
+        let s = l.apply(Event::Saved { generation: g, seq }, touched + 5_000);
+        assert_eq!(s.actions, vec![Action::Unhold { generation: g }]);
+        // stored as it is, both let-gos lost: nothing owed
+        let mut l = Lifecycle::read(&serde_json::to_string(&l).unwrap()).unwrap().0;
+        assert!(!asks_again(&mut l, s.alarm_ms, touched + MARKED_MS), "its markers end on their own");
+
+        // an idle sleep cancelled at its hold
+        let mut l = Lifecycle::new();
+        let g = started(&mut l, T);
+        let touched = T + IDLE_MS;
+        assert_eq!(l.apply(Event::Alarm, touched).actions.last(), Some(&Action::Sleep { generation: g }));
+        let s = l.apply(Event::Wake { why: Wake::Record }, touched + 1_000);
+        assert!(matches!(l.phase, Phase::Awake { .. }) && s.actions.contains(&Action::Unhold { generation: g }), "{s:?}");
+        assert!(!asks_again(&mut l, s.alarm_ms, touched + MARKED_MS), "its markers end on their own");
+
+        // the slowest awake save: held at its hold's deadline, its save
+        // never reporting, let go at that one's
+        let mut l = Lifecycle::new();
+        let g = started(&mut l, T);
+        l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
+        l.apply(Event::Closed { socket: Socket::Keepalive }, T + 10_000);
+        let touched = T + 10_000 + SAVE_SETTLE_MS;
+        l.apply(Event::Alarm, touched);
+        let mut due = l.apply(Event::Held { generation: g, held: true }, touched + HOLD_DEADLINE_MS - 1).alarm_ms;
+        let failed = loop {
+            let at = due.expect("a save under way has its deadline");
+            let s = l.apply(Event::Alarm, at);
+            if s.actions.contains(&Action::Unhold { generation: g }) {
+                break at;
+            }
+            due = s.alarm_ms;
+        };
+        assert!(l.saving().is_none() && failed <= touched + MARKED_MS, "let go by its markers' end: {failed} vs {}", touched + MARKED_MS);
+
+        // the slowest sleep: each step reporting just before its deadline,
+        // its stop asked again at its own
+        let mut l = Lifecycle::new();
+        let g = started(&mut l, T);
+        let touched = T + IDLE_MS;
+        l.apply(Event::Alarm, touched);
+        let held = touched + HOLD_DEADLINE_MS - 1;
+        let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, held));
+        let s = l.apply(Event::Saved { generation: g, seq }, held + SAVE_DEADLINE_MS - 1);
+        assert!(s.actions.iter().any(|a| matches!(a, Action::Stop { .. })), "{s:?}");
+        let mut due = s.alarm_ms;
+        let again = loop {
+            let at = due.expect("a stop under way is looked at");
+            let s = l.apply(Event::Alarm, at);
+            if s.actions.iter().any(|a| matches!(a, Action::Stop { .. })) {
+                break at;
+            }
+            due = s.alarm_ms;
+        };
+        assert!(again <= touched + MARKED_MS, "its stop asked again by its markers' end: {again} vs {}", touched + MARKED_MS);
     }
 }

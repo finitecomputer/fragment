@@ -1,0 +1,14 @@
+[
+  {
+    "id": "weekly-ops-digest",
+    "cron": "0 0 1 1 *",
+    "chat": "weekly-digest-chat",
+    "routine": "Run the weekly ops digest following ops/wiki/routines/weekly-ops-digest.md in ops-brain."
+  },
+  {
+    "id": "inventory-alert",
+    "cron": "0 0 1 1 *",
+    "chat": "home-chat",
+    "routine": "Run the inventory reorder check following ops/wiki/routines/inventory-alert.md in ops-brain."
+  }
+]

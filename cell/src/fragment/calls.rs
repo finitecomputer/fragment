@@ -19,7 +19,7 @@
 use fragment_core::ledger::Metered;
 use fragment_core::wipe::LifeLeft;
 use fragment_proto::search;
-use fragment_proto::{FragmentKind, IdentityKind, Role, Visibility};
+use fragment_proto::{FragmentKind, Identity, IdentityKind, Role, Visibility};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -117,6 +117,30 @@ pub(crate) struct AppLendInfo {
 impl Call for AppLendCheck {
     const PATH: &'static str = "/call/app-lend-check";
     type Answer = AppLendInfo;
+}
+
+/// Checks whether `principal` (or `identity`, when provided) can currently
+/// invoke `op` on this fragment (strictly a `query` when `query_only` is true),
+/// and if so returns this fragment's current life (`npub`). Answers `None` if
+/// the fragment does not exist, `principal` lacks access, or `op` is undeclared
+/// (or not a query when `query_only`) — uniform across all failures so granting
+/// or adding a schedule guard never acts as an existence oracle for private
+/// fragments.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TargetCheck {
+    pub principal: String,
+    pub op: String,
+    #[serde(default)]
+    pub query_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acting_for: Option<String>,
+}
+
+impl Call for TargetCheck {
+    const PATH: &'static str = "/call/target-check";
+    type Answer = Option<String>;
 }
 
 /// What an agent member's owner lends it here for someone else's ask
@@ -292,8 +316,7 @@ impl Call for TurnsIn {
 /// Agent `identity`, this agent fragment's, was added to `fragment`, its
 /// membership made at `at` (runs_on.rs `flush_joined`): when it runs on a
 /// computer, its `tasks` say so (once by the membership: a retry posts
-/// nothing twice). Answers the computer it runs on, for its caller to wake;
-/// none for an agent that runs on none, or is not this fragment's.
+/// nothing twice), and that computer is woken.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AgentJoined {
     pub identity: String,
@@ -303,7 +326,9 @@ pub(crate) struct AgentJoined {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct JoinedAnswer {
-    pub computer: Option<String>,
+    /// Whether it heard: false for an agent that runs on no computer, or
+    /// is not this fragment's.
+    pub told: bool,
     /// Whether its `tasks` say so: false where it declares none to post to.
     pub posted: bool,
 }
@@ -313,12 +338,32 @@ impl Call for AgentJoined {
     type Answer = JoinedAnswer;
 }
 
+/// Record `seq` of `channel` in `fragment`, for agent `identity`, this
+/// agent fragment's, posted at `at` (ms), from the outbox of a fragment it
+/// follows (deliveries.rs `wake`): handed to its host (runs_on.rs
+/// `agent_wake`), a computer's guest told which chat has news. Answers
+/// whether one took it: none for an agent with no host. 404 for an agent
+/// that is not this fragment's (made again since).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AgentWake {
+    pub identity: String,
+    pub fragment: String,
+    pub channel: String,
+    pub seq: i64,
+    pub at: Option<i64>,
+}
+
+impl Call for AgentWake {
+    const PATH: &'static str = "/call/agent-wake";
+    type Answer = bool;
+}
+
 /// The invite waiting on `email` here, answered by the person `identity`,
 /// who signs in as it, verified (registry/invites.rs): `yes`, they accept
-/// it (or, for an invite from before invites waited for a yes, signed in
-/// as it and meet it), and their `agents` come in with them (decision 64),
+/// it, and their `agents` come in with them (decision 64),
 /// at most `AGENTS_PER_OWNER_MAX`; no, they decline it. 404 when none
-/// waits. A yes answers the role they hold now; a no, none.
+/// waits. A yes answers the role they hold now, in the life the claim was
+/// made in (`Claimed`); a no, none.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct InviteAnswer {
     pub email: String,
@@ -327,9 +372,18 @@ pub(crate) struct InviteAnswer {
     pub yes: bool,
 }
 
+/// A yes's claim: the role it left its person with, and the life (its
+/// key, runs_on.rs `life_key`) it made them a member of, which their
+/// sign-in after it names (fragment_core::site_signin).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Claimed {
+    pub role: Role,
+    pub life: String,
+}
+
 impl Call for InviteAnswer {
     const PATH: &'static str = "/call/invite";
-    type Answer = Option<Role>;
+    type Answer = Option<Claimed>;
 }
 
 /// A wipe's end of a fragment its person `owner` owns (wipe.rs; ended.rs
@@ -449,9 +503,11 @@ impl Call for Whose {
     type Answer = Owned;
 }
 
-/// The finite.computer move's routine (migrations.rs), appended to this
-/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`),
-/// naming the chat its Yes named, if any (FIN-702).
+/// A routine of the platform's for this agent fragment, appended to its own
+/// `tasks` once by its `key` (runs_on.rs `move_routine`), as its owner's
+/// ask: the finite.computer move's (migrations.rs), naming the chat its Yes
+/// named, if any (FIN-702), and an awake hold's reminder (computer
+/// object.rs `remind`, FIN-1198), in its owner's home.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Routine {
     pub key: String,
@@ -534,6 +590,15 @@ pub(crate) struct JobEffect {
     /// `attempt`), when it says: a text step's timing reports it.
     #[serde(default, rename = "try")]
     pub tried: Option<u32>,
+    /// How many wait-poll cycles the Workflow has slept through for this step
+    /// (`job.invoke(..., { wait: true })`).
+    #[serde(default)]
+    pub waited: u32,
+    /// Target run id returned by poll 0 of `job.invoke(..., { wait: true })`,
+    /// persisted by the Workflow so subsequent polls read `GET /api/runs/<id>`
+    /// directly instead of re-invoking `POST /api/ops/<op>`.
+    #[serde(default)]
+    pub wait_run: Option<i64>,
 }
 
 impl Call for JobEffect {
