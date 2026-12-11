@@ -359,7 +359,9 @@ f.dataset.src = `/auth/frame?name=${{encodeURIComponent({app})}}&return=/`; f.sr
     );
     let _ = b.eval_in_frame(&page, &base, &lapsed);
     let noted = until_in_frame(&mut b, &page, &base, "document.querySelector('.frame-note a.allow')?.target === '_self'");
-    let mint_link = b.eval_in_frame(&page, "/auth/frame?name=", "document.querySelector('a[href=\"/auth/login\"]')?.target ?? null").unwrap_or(Value::Null);
+    // the mint's page, read from the shell's frame (one origin, one process:
+    // a frame in a frame of another site is no target of its own)
+    let mint_link = b.eval_in_frame(&page, &base, "document.querySelector('iframe[data-fragment]')?.contentDocument?.querySelector('a[href=\"/auth/login\"]')?.target ?? null").unwrap_or(Value::Null);
     if noted {
         b.eval_in_frame(&page, &base, "document.querySelector('.frame-note a.allow').click()")?;
     }
