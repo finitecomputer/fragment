@@ -442,13 +442,23 @@ The next stop takes the new unit, even with Fragment running.
 ### Every awake agent stopped at once
 
 **Cause:** the engine restarted, for an upgrade or after a crash.
-Restarting the engine stops every awake computer. So does restarting
-the placer while Fragment runs: Fragment reads it as each computer's
-end.
+Restarting the engine stops every awake computer.
 
 **Fix:** none needed. Each computer starts again from its last save the
 next time it's used. To change the engine or the placer on purpose, stop
 Fragment first ([operate.md](operate.md#start-stop-and-restart)).
+
+### Every agent that was awake shows its computer "Won't start"
+
+**Cause:** the placer restarted, or stopped, while Fragment ran.
+Fragment read that as the end of each awake computer and started each
+again, but the old copies still run, so each new start is refused.
+
+**Fix:** each person whose computer shows it opens Settings, Computer,
+and presses **Restart computer**. Their computer starts again within
+seconds, from its last save. Restarting Fragment doesn't do it. Before
+you restart the placer yourself, stop Fragment
+([operate.md](operate.md#start-stop-and-restart)).
 
 ### Fragment won't start, and its log names `/run/sandcastle-placer/engine.sock`
 
@@ -460,7 +470,9 @@ through it.
 can't be read, fix `/etc/sandcastle-placer/placer.json`: `sudo jq -e .
 /etc/sandcastle-placer/placer.json` names the place JSON breaks, and the
 log names a setting it refuses. Then `sudo systemctl restart
-sandcastle-placer`, and Fragment starts within a minute.
+sandcastle-placer`, and Fragment starts within a minute. If the placer
+stopped while Fragment ran, see also
+[Every agent that was awake shows its computer "Won't start"](#every-agent-that-was-awake-shows-its-computer-wont-start).
 
 If the log names `/var/lib/sandcastle-placer/state.json`, the placer's
 record of where each computer runs can't be read. Without it, the

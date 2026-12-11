@@ -76,8 +76,11 @@ Mac restarts](#after-a-mac-restarts).
 **The placer** stays up while Fragment restarts. Restart it only with
 Fragment stopped: Fragment holds a call open to the placer for each
 awake computer, and a restart that cuts those calls reads to Fragment as
-each computer's end. Stopped first, Fragment takes each computer back
-when it starts:
+each computer's end. Each awake computer then won't start until its
+owner restarts it
+([troubleshoot.md](troubleshoot.md#every-agent-that-was-awake-shows-its-computer-wont-start)).
+Stopped first, Fragment takes each computer back, still running, when
+it starts:
 
 ```sh
 sudo systemctl stop fragment-box
