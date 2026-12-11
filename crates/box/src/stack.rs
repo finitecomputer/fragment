@@ -482,6 +482,9 @@ pub const MEMINFO: &str = "/proc/meminfo";
 /// the node's share, the rest, which celld draws its lines in
 /// (`MEMORY_VAR`). The node never counts the computers: their room is the
 /// engine's call, and busy computers never close the box to chats.
+/// The budget is this machine's own engine's (`ENGINE_CONFIG`), never the
+/// sum a placer's health answers for every Mac it runs computers on: a
+/// computer on a Mac you added takes none of this machine's memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Split {
     pub machine_mib: u64,
@@ -505,7 +508,7 @@ impl Split {
 
     /// The split in words, as `check` and a start say it.
     pub fn line(&self) -> String {
-        format!("memory {} MiB: computers {} MiB (the engine's memory_mib_max), chats and pages {} MiB, the system {SYSTEM_MIB} MiB", self.machine_mib, self.computers_mib, self.node_mib)
+        format!("memory {} MiB: computers {} MiB (this Mac's engine's memory_mib_max), chats and pages {} MiB, the system {SYSTEM_MIB} MiB", self.machine_mib, self.computers_mib, self.node_mib)
     }
 }
 
@@ -516,7 +519,7 @@ pub fn machine_mib(meminfo: &Path) -> Result<u64> {
     Ok(kib.with_context(|| format!("{} names no MemTotal in kB", meminfo.display()))? / 1024)
 }
 
-/// The machine's memory (`machine_mib`) and the engine's budget for
+/// The machine's memory (`machine_mib`) and its own engine's budget for
 /// computers (its config's `memory_mib_max`), split (`Split::of`).
 pub fn memory_split(engine_config: &Path, meminfo: &Path) -> Result<Split> {
     let machine_mib = machine_mib(meminfo)?;
