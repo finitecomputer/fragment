@@ -11,6 +11,13 @@ SQLite.
 
 ## Setup
 
+In Schedules, open **Sources → Add calendar → Google**. Review the permissions
+for the account and choose **Allow**. This creates a private connector.
+The app can use the permissions of that connection, which may extend beyond
+calendars. Revoke access in **Settings → Connections**.
+
+### Manual setup
+
 1. Create the connector as a private (**Only you**) app:
 
    ```sh

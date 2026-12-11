@@ -18,6 +18,7 @@
 // excluding chats, skills and session archives (`asked`), so a person with
 // many chats wakes none.
 
+import { calendarSetup } from "./calendar-setup.js";
 import {
   DAY_MS,
   HOUR_MS,
@@ -252,7 +253,7 @@ export function createSchedulesPage(page, h) {
   let sourceDiscSeq = new Map();
   let sourcesDiscovered = false;
   let sourcesDiscovering = false;
-  let creatingCalendar = false;
+  let setupSheet = null;
   let createCalendarError = null;
 
   // View & filter state (Agents + Apps both ON by default; paused ghosts ON)
@@ -637,28 +638,28 @@ export function createSchedulesPage(page, h) {
     }
   }
 
-  async function createPersonalCalendar() {
-    if (creatingCalendar) return;
-    creatingCalendar = true;
+  function addCalendar() {
+    if (setupSheet?.open) return;
+    const mine = visit;
     createCalendarError = null;
-    render();
-    try {
-      const made = await h.api("POST", "/api/fragments", {
-        label: "calendar",
-        template: "calendar",
-        visibility: "members",
-        title: "Calendar",
-      });
-      await h.refreshFragments?.().catch?.(() => {});
-      if (made?.name) {
-        await loadCalendarSource(made.name, { version: 1, ops: { create: true, update: true, delete: true } }, visit);
-      }
-    } catch (e) {
-      createCalendarError = e?.message ?? String(e);
-    } finally {
-      creatingCalendar = false;
-      render();
-    }
+    setupSheet = calendarSetup({
+      api: h.api, el, connect: h.connect,
+      async onAdded(name) {
+        await h.refreshFragments?.().catch?.(() => {});
+        if (mine !== visit) return;
+        if (isNarrow()) setRail(false);
+        try {
+          const parsed = parseCalendarSource(await h.api("GET", `/api/f/${h.seg(name)}/manifest`));
+          if (mine !== visit) return;
+          if (!parsed) throw new Error("Calendar added. Reopen Schedules to load it.");
+          await loadCalendarSource(name, parsed, mine);
+        } catch (e) {
+          if (mine !== visit) return;
+          createCalendarError = e.message;
+          render();
+        }
+      },
+    });
   }
 
   function openCreateEditor(dayMs = anchor, hour = null) {
@@ -1494,7 +1495,6 @@ export function createSchedulesPage(page, h) {
     // (plus any static h.calendarSources() passed by tests/embedders).
     const discoveredSources = [...calendarSources.values()];
     const extSources = typeof h.calendarSources === "function" ? h.calendarSources() : [];
-    const hasWritable = creatableCalendars().length > 0;
     const calGroup = el("div", "schedules-rail-group");
     calGroup.append(el("h2", null, "Calendars"));
     const showSourceTag = discoveredSources.length > 1;
@@ -1555,11 +1555,10 @@ export function createSchedulesPage(page, h) {
       lbl.append(cb, el("span", "schedules-rail-name", src.name));
       calGroup.append(lbl);
     }
-    if (!hasWritable && sourcesDiscovered) {
-      const addCalBtn = el("button", "schedules-rail-add", creatingCalendar ? "Creating calendar…" : "+ Personal calendar");
+    if (sourcesDiscovered) {
+      const addCalBtn = el("button", "schedules-rail-add", "+ Add calendar");
       addCalBtn.type = "button";
-      addCalBtn.disabled = creatingCalendar;
-      addCalBtn.onclick = () => createPersonalCalendar();
+      addCalBtn.onclick = addCalendar;
       calGroup.append(addCalBtn);
       if (createCalendarError) {
         calGroup.append(el("div", "schedules-inline-error", createCalendarError));
@@ -2671,7 +2670,7 @@ export function createSchedulesPage(page, h) {
   }
 
   function onKey(ev) {
-    if (ev.key !== "Escape") return;
+    if (ev.key !== "Escape" || setupSheet?.open) return;
     if (openItemKey || openEventKey || openEditor || openOverflow) {
       clearPopovers();
       render();
@@ -2713,6 +2712,8 @@ export function createSchedulesPage(page, h) {
       readAll();
     },
     close() {
+      setupSheet?.close();
+      setupSheet = null;
       shown = false;
       ++visit;
       clearPopovers();

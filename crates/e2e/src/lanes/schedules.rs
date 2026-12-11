@@ -112,15 +112,6 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let session = api.sign_in(&email)?;
     s.workos.connect(&email, crate::SWAP_CONNECTION, true);
     s.workos.grant(&email, crate::SWAP_CONNECTION, &["https://www.googleapis.com/auth/calendar", "openid"]);
-    let gcal = s.named(api, &keys, "googlecal")?;
-    let gcal_res = api.create_with(&keys, json!({ "name": gcal, "template": "google-calendar", "visibility": "members", "title": "Google Calendar" }))?;
-    let gcal_lend = api.signed(&keys, "PUT", &format!("/api/connections/{}/apps/{gcal}", crate::SWAP_CONNECTION), Some(&json!({ "key": "GOOGLE_TOKEN" })))?;
-    s.ok(
-        "google-calendar connector creates private and accepts a lent Google connection",
-        gcal_res.status == 200 && gcal_lend.status == 200 && gcal_lend.body["key"] == "GOOGLE_TOKEN",
-        format!("{gcal_res}; {gcal_lend}"),
-    );
-
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = b.open(&format!("{}/settings", api.base))?;
     b.viewport(&page, 1280, 900, false)?;
@@ -128,6 +119,35 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let order = b.eval(&page, "[...document.querySelectorAll('#history-link, #apps-link, #schedules-link, #settings')].map((e) => e.id)")?;
     s.ok("the sidebar's Schedules is below Apps and above Settings", order == json!(["history-link", "apps-link", "schedules-link", "settings"]), &order);
     b.click(&page, "#schedules-link")?;
+    // Start with the person's existing connection. Only the Allow press
+    // creates a private fragment and grants it use of that account.
+    anyhow::ensure!(b.until(&page, "!!document.querySelector('.schedules-rail-add')", wait), "missing Add calendar");
+    b.click(&page, ".schedules-rail-add")?;
+    anyhow::ensure!(b.until(&page, "!!document.querySelector('.calendar-setup [data-provider=google]')", wait), "missing Google setup");
+    b.click(&page, ".calendar-setup [data-provider=google]")?;
+    let grants = "/api/connections/lends?provider=google";
+    let before = api.signed(&keys, "GET", grants, None)?;
+    s.ok("choosing a calendar provider alone never grants access", before.body["lends"] == json!([]), &before);
+    let setup_shots = s.dir("calendar-setup");
+    for (width, height, mobile) in [(390, 844, true), (1280, 900, false)] {
+        b.viewport(&page, width, height, mobile)?;
+        for scheme in ["dark", "light"] {
+            b.color_scheme(&page, scheme)?;
+            b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")?;
+            let fits = b.eval(&page, "(() => { const d = document.querySelector('.calendar-setup'); return d.open && d.scrollWidth <= d.clientWidth && !!d.querySelector('button.primary') && !d.querySelector('input'); })()")?;
+            s.ok("calendar consent fits and needs no technical key", fits == json!(true), &fits);
+            b.screenshot(&page, &setup_shots.join(format!("google-{width}-{scheme}.png")))?;
+        }
+    }
+    b.click(&page, ".calendar-setup button.primary")?;
+    let approved = b.until(&page, "!document.querySelector('.calendar-setup[open]') || !!document.querySelector('.calendar-setup .form-error')?.textContent", wait);
+    let lent = api.signed(&keys, "GET", grants, None)?;
+    s.ok(
+        "Google setup grants the private connector the selected account",
+        approved && lent.body["lends"].as_array().is_some_and(|l| l.len() == 1) && lent.body["lends"][0]["key"] == "GOOGLE_TOKEN",
+        b.eval(&page, "document.querySelector('.calendar-setup .form-error')?.textContent || 'closed'")?,
+    );
+    let gcal = lent.body["lends"][0]["app"].as_str().context("Google calendar was not connected")?.to_string();
 
     // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds native & live Google Calendar events
     let cal_ready = b.until(

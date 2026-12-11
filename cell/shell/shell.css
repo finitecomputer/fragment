@@ -1526,6 +1526,14 @@ label.settings-line { cursor: pointer; }
 .schedules-rail-count { color: var(--text-tertiary); font: var(--type-caption); font-variant-numeric: tabular-nums; }
 .schedules-rail-ro { flex: none; padding: 1px 5px; border-radius: 4px; background: var(--surface-subtle); color: var(--text-tertiary); font: var(--type-caption); font-size: 10px; }
 .schedules-rail-note { margin: 4px 0 0; font: var(--type-caption); }
+.calendar-setup .provider-sheet-head { display: block; }
+.calendar-setup .provider-sheet-body { display: grid; gap: 8px; }
+.calendar-setup .provider-sheet-body > button { display: flex; align-items: center; gap: 10px; padding: 12px; min-height: 44px; text-align: left; background: var(--surface-muted); border-radius: 10px; }
+.calendar-setup .provider-sheet-body > button:hover { background: var(--bg-hover); }
+.calendar-setup .provider-about, .calendar-setup .provider-status { margin: 0; }
+.calendar-setup .provider-access { overflow-wrap: anywhere; }
+.calendar-setup .form-error:not(:empty) { margin: 0 22px 22px; }
+.calendar-setup .form-error:empty { display: none; }
 .schedules-rail-add { margin-top: 6px; width: 100%; height: 28px; padding: 0 8px; border: 1px dashed var(--border-strong); border-radius: 6px; background: none; color: var(--text-secondary); font: var(--type-caption); font-weight: 500; text-align: left; cursor: pointer; }
 .schedules-rail-add:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
 .schedules-rail-add:disabled { opacity: .6; cursor: default; }
