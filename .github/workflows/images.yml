@@ -202,8 +202,10 @@ jobs:
   # The tests' container logs are kept on failure.
   #
   # The Docker lane is two jobs, side by side, each building only the image
-  # its tests run: the stub image's one test (`the_stub_image`), and the
-  # Hermes image's, every other. Built one after the other on one runner,
+  # its tests run: the stub image's (each named `the_stub_image…`, the
+  # filter both jobs use: a stub test named otherwise runs where no stub
+  # image is built, as on 2026-12-07), and the Hermes image's, every other.
+  # Built one after the other on one runner,
   # the stub's 4.6 minutes were the Hermes image's to wait out (the two
   # share no layer: their stages' cache mounts and copies differ), on the
   # merge queue's longest job (25 to 26.5 minutes, 2026-11-02). `docker
@@ -245,7 +247,7 @@ jobs:
         working-directory: .
         run: docker build --platform linux/${{ matrix.arch }} -f images/stub/Dockerfile -t fragment-stub:test .
       - name: the Docker lane, the stub image's
-        run: cargo test -p fragment-bridge --test docker --locked -- --ignored --exact the_stub_image --show-output
+        run: cargo test -p fragment-bridge --test docker --locked -- --ignored the_stub_image --show-output
         env:
           FRAGMENT_DOCKER_SKIP_BUILD: "1"
           RUST_BACKTRACE: "1"

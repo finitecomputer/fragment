@@ -30,9 +30,14 @@ ignore = [
     # signing path (the CLI's NIP-98, p256 tokens in fragment-core) is
     # noisy; verification handles public data only.
     { id = "RUSTSEC-2026-0387", reason = "needs the k256/p256 0.14 migration: FIN-636" },
-    # rsa 0.9 (Marvin, timing): in crates/fakes alone, the vendor fakes
-    # that sign test tokens on this machine and in CI. Nothing that ships
-    # links it (cargo tree -i rsa), so no secret of ours is at stake. No
-    # 0.9 release fixes it.
-    { id = "RUSTSEC-2023-0071", reason = "test fakes only (crates/fakes); nothing shipped links rsa" },
+    # rsa (Marvin, timing: recovers a private key from the timing of its
+    # use). 0.9 is in crates/fakes alone, the vendor fakes that sign test
+    # tokens on this machine and in CI; no 0.9 release fixes it. 0.10's
+    # release candidate is in the identity door, through webauthn-rs's
+    # crypto-glue, which only checks passkeys' RS256 signatures with their
+    # public keys; the 0.10 series carries the fix, but the advisory names
+    # 0.10.0 and later, so its candidates still match. Nothing that ships
+    # holds an RSA private key (cargo tree -i rsa@<version>), so no secret
+    # of ours is at stake.
+    { id = "RUSTSEC-2023-0071", reason = "the fakes sign test tokens (crates/fakes); the identity door only checks passkeys' RSA signatures; nothing shipped holds an RSA private key" },
 ]

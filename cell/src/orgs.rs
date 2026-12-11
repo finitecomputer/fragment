@@ -227,9 +227,16 @@ pub(crate) async fn operator(env: &Env, cfg: &Config, req: &Request, url: &Url, 
 /// `GET /admin` the page's (shell.rs `admin_page`).
 pub(crate) async fn session_operator(env: &Env, cfg: &Config, token: String) -> CellResult<Option<String>> {
     let view = ask_registry(env, &crate::registry::calls::View { identity: None, by: By::Session(token) }).await?;
+    Ok(is_operator(cfg, &view)?.then_some(view.id))
+}
+
+/// Whether a person, as the registry sees them, is one of the deployment's
+/// operators (decision 59): an identity it lists, or one who holds a key it
+/// lists, however they asked (signed, or through the shell's session).
+pub(crate) fn is_operator(cfg: &Config, view: &fragment_proto::IdentityView) -> CellResult<bool> {
     // bounded: an identity holds at most KEYS_PER_IDENTITY_MAX keys
     let keys: Vec<String> = view.keys.iter().filter(|k| k.revoked_at.is_none()).filter_map(|k| fragment_core::npub::parse(&k.npub)).collect();
-    Ok(permit::operator(cfg.operators()?, Some(&view.id), keys.iter().map(String::as_str)).then_some(view.id))
+    Ok(view.kind == fragment_proto::IdentityKind::Person && permit::operator(cfg.operators()?, Some(&view.id), keys.iter().map(String::as_str)))
 }
 
 /// A log page's `before`, a log entry's number when named.
@@ -277,7 +284,7 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
     match crate::mail::send(env, cfg, &mail).await {
         Ok(_) => true,
         Err(e) => {
-            console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.message }));
+            console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.code }));
             false
         }
     }
@@ -291,6 +298,6 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
 #[cfg(feature = "computer")]
 pub(crate) async fn computer_made(env: &Env, person: &str) -> CellResult<()> {
     ask_registry(env, &SyncSeat { person: person.to_string() }).await.inspect_err(|e| {
-        console_error!("{}", serde_json::json!({ "seat-sync": person, "failed": e.message }));
+        console_error!("{}", serde_json::json!({ "seat-sync": person, "failed": e.code }));
     })
 }

@@ -64,6 +64,7 @@ Ten are Fragment platform contracts:
 | chat-attachments-finite | A file sent in a Fragment chat as an attachment (`MEDIA:` in a reply), not by email or a path |
 | slides-finite | The slides template: a deck's build, its notes and presenting live |
 | disk-space-finite | Room on a computer's 20 GB disk: caches cleared, big files moved to storage (`fragment offload`) and back |
+| pdf-ocr-finite | 100% private local scanned-PDF OCR via `pymupdf` + on-demand `tesseract-ocr` (`0 MB` in base image, `$0`) |
 | team-rooms | A door's shared rooms (a Slack channel or DM): everyone reads the reply, and the asker may not be the owner (what a room's turn is told: docs/chat-records.md) |
 
 A connection's skill (Linear, Salesforce, Google) is not listed here: the
@@ -73,13 +74,16 @@ service with `fragment connection call <name>`; its catalog row is
 `deploy/providers/<name>.jsonc`, which a deployment names and never
 copies (that folder's README says how one is added).
 
-And six are integrations Paul retains:
+And nine are integrations Paul retains:
 
 | Skill | Its prerequisites |
 |---|---|
 | cocod-finite | Cashu wallet / Lightning payments; initialized wallet required |
 | nostr-agent-interface-cli-finite | Nostr CLI and schema discovery; signing material required for writes |
 | x-api-finite | Read-only app-bearer X API helper; operator key required |
+| official-records-finite | Firecrawl v2 Alexandria official records (OFAC/OpenSanctions, SEC/13F, FRED/Tiingo, FDA/ClinicalTrials, USPTO, CourtListener, eCFR, wider public catalog); operator key required |
+| people-and-companies-finite | Firecrawl v2 Alexandria people, contacts, LinkedIn, and company enrichment with per-record cost estimation and privacy guardrails; operator key required |
+| deep-web-research-finite | Firecrawl v2 `/map`, metered parallel `/scrape`, structured JSON, and prompt-injection checks; operator key required |
 | music-generation-finite | Direct ElevenLabs/FAL music execution; operator key required |
 | trading-agent-finite | Multi-source market analysis and charts; public reads are keyless |
 | polymarket-finite | Deterministic public-data helper; no trading or key required |

@@ -315,7 +315,7 @@ test("calendar separates Repeating Band (>4/day) from timed pins, never projects
   });
   t.settlePending((c) => c.path.includes("/runs?op=sync_feeds&status=held"), { runs: [] });
   t.settlePending((c) => c.path.includes("/channels/tasks"), {
-    records: [{ seq: 1, at: tueFail, dueAt: tueFail, scheduleId: 1, author: "platform", kind: "message", body: { kind: "routine", text: "Morning brief", chat: "c" } }],
+    records: [{ seq: 1, at: tueFail, dueAt: tueFail, schedule: 1, author: "platform", kind: "message", body: { kind: "routine", text: "Morning brief", chat: "c" } }],
   });
   await settle();
 

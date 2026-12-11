@@ -4,7 +4,7 @@
 //! is literally true.
 
 use fragment_proto::computer::ComputerNotice;
-use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel};
+use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, Until};
 use serde_json::{Map, Value};
 
 use crate::computer::limits::SET_ASIDE_KEPT_MS;
@@ -18,6 +18,9 @@ pub struct Facts<'a> {
     pub always_on: bool,
     /// Where its owner gets help when it won't start (`support_url_ok`).
     pub support: Option<&'a str>,
+    /// The deployment's changelog fragment URL (`changelog_fragment`), linked
+    /// from update notices as "What's new".
+    pub changelog: Option<&'a str>,
     pub now_ms: i64,
 }
 
@@ -33,6 +36,13 @@ fn body(key: &str, value: impl Into<Value>) -> Value {
     Value::Object(m)
 }
 
+/// An awake notice's Stop: `{agent, since}` (`AwakeStop`), that hold's.
+fn stop_hold(agent: &str, since: i64) -> Value {
+    let mut b = body("agent", agent);
+    b["since"] = since.into();
+    b
+}
+
 /// The OK of a notice that its newest save did not fit its disk:
 /// `{life, tooBig}` (`NoticeSeen`).
 fn seen_too_big(life: u64) -> Value {
@@ -43,7 +53,24 @@ fn seen_too_big(life: u64) -> Value {
 }
 
 fn notice(id: String, kind: &str, level: NoticeLevel, title: String) -> Notice {
-    Notice { id, kind: kind.into(), level, title, text: None, detail: None, until: None, actions: vec![], must_answer: false, image: None, field: None, agent: None }
+    Notice {
+        id,
+        kind: kind.into(),
+        level,
+        title,
+        text: None,
+        detail: None,
+        until: None,
+        actions: vec![],
+        must_answer: false,
+        image: None,
+        field: None,
+        agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
+    }
 }
 
 fn one(n: &ComputerNotice, f: &Facts) -> Notice {
@@ -87,7 +114,7 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
                     format!("It went back to {back_to}. The newer files are kept for {} days: you can still export them in Settings.", SET_ASIDE_KEPT_MS / (24 * 60 * 60_000))
                 }
                 (None, _, _, true) => "Nothing on it was saved yet, so it will start fresh. Your chats are all here.".into(),
-                (None, _, _, false) => "Nothing on it was saved yet, so it started fresh. Your chats are all here.".into(),
+                (None, unchanged, _, false) => format!("Nothing on it was saved yet, so it started fresh. Your chats are all here.{}", ask_again(*unchanged)),
                 // nothing ran on it after that save that may change its
                 // files: where it went back to, and no loss (a warning only
                 // where one is literally true)
@@ -100,7 +127,7 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
                     let lost = since.map_or("on it since its last save".to_string(), |since| format!("made in the {since} before it stopped"));
                     match pending {
                         true => format!("When it starts again, changes {lost} won't be there. Your chats are all here."),
-                        false => format!("Changes {lost} weren't kept. Your chats are all here."),
+                        false => format!("Changes {lost} weren't kept. Your chats are all here.{}", ask_again(false)),
                     }
                 }
             };
@@ -122,14 +149,27 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
         // of the disk")
         ComputerNotice::Update { version, room_first: true } => Notice {
             text: Some("Make room first: ask your agent to move big files to storage. Until then your computer stays as it is.".into()),
-            actions: vec![NoticeAction::post("Later", at("notices/later"), body("version", version.as_str()))],
+            actions: [
+                f.changelog.map(|base| NoticeAction::open("What's new", format!("{base}#{version}"))),
+                Some(NoticeAction::post("Later", at("notices/later"), body("version", version.as_str()))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             ..notice(format!("update:{version}:room"), "update", NoticeLevel::Info, "An update is ready for your computer".into())
         },
         ComputerNotice::Update { version, room_first: false } => Notice {
             // never restarted behind their agents' backs; an always-on
             // computer never sleeps, so never updates by itself
             text: Some(format!("Restart to get it; your chats and work are kept.{}", if f.always_on { "" } else { " It also updates by itself the next time your computer sleeps." })),
-            actions: vec![restart("Restart"), NoticeAction::post("Later", at("notices/later"), body("version", version.as_str()))],
+            actions: [
+                Some(restart("Restart")),
+                f.changelog.map(|base| NoticeAction::open("What's new", format!("{base}#{version}"))),
+                Some(NoticeAction::post("Later", at("notices/later"), body("version", version.as_str()))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             ..notice(format!("update:{version}"), "update", NoticeLevel::Info, "An update is ready for your computer".into())
         },
         ComputerNotice::DiskFilling { room, .. } => Notice {
@@ -146,6 +186,17 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
             text: Some(format!("For {}, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work.", span(f.now_ms.saturating_sub(*since)))),
             ..notice("unreached:dns".into(), "unreached", NoticeLevel::Warn, "Your computer can't look up web addresses".into())
         },
+        // what its agent asked, in its agent's open chat (FIN-1198): calm,
+        // its agent's own words, its countdown, and Stop, which ends the
+        // hold at once: it then sleeps as it would have with none (an open
+        // chat's wait still applies), so its words promise no "now"
+        ComputerNotice::Awake { agent, reason, since, until } => Notice {
+            text: Some(format!("Your agent asked, for: {reason}")),
+            until: Some(Until { at: *until, said: "It can sleep again".into() }),
+            actions: vec![NoticeAction::post("Stop", at("awake/stop"), stop_hold(agent, *since)).done("Stopped. Your computer will sleep once it's idle.")],
+            agent: Some(agent.clone()),
+            ..notice(format!("awake:{agent}:{since}"), "awake", NoticeLevel::Info, "Your computer is staying awake".into())
+        },
         ComputerNotice::Unreached { from, to, .. } => {
             let (from, to) = (from.unwrap_or(f.now_ms), to.unwrap_or(f.now_ms));
             Notice {
@@ -153,6 +204,22 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
                 ..notice(format!("unreached:{to}"), "unreached", NoticeLevel::Info, "Your computer couldn't reach Finite".into())
             }
         }
+    }
+}
+
+/// What a lost life's notice adds once its computer is back (not
+/// `pending`) when a turn may have run on it after its save (not
+/// `unchanged`): a message its agent was answering then may never be
+/// answered, as its computer came back from before it (FIN-1097: a Mac's
+/// power cut on a box). Its bridge takes a cut turn up again by itself
+/// when it can (FIN-501), and a message sent again while it does runs
+/// after it, twice over, so it asks for one only with no reply and no
+/// work on one; never while it is still stopped.
+fn ask_again(unchanged: bool) -> &'static str {
+    if unchanged {
+        ""
+    } else {
+        " If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again."
     }
 }
 
@@ -183,7 +250,7 @@ mod tests {
     const MIN: i64 = 60_000;
 
     fn facts() -> Facts<'static> {
-        Facts { computer: "computer:0123456789abcdef01234567", generation: 7, always_on: false, support: Some("mailto:help@example.com"), now_ms: 100 * MIN }
+        Facts { computer: "computer:0123456789abcdef01234567", generation: 7, always_on: false, support: Some("mailto:help@example.com"), changelog: None, now_ms: 100 * MIN }
     }
 
     fn post(n: &Notice) -> Vec<(String, String, serde_json::Value)> {
@@ -219,14 +286,19 @@ mod tests {
         };
         let told = back(false, Some(2), Some(60 * MIN));
         assert_eq!((told.level, told.title.as_str(), told.id.as_str()), (NoticeLevel::Info, "Your computer restarted", "went_back:6"));
-        assert_eq!(told.text.as_deref(), Some("Changes made in the 40 minutes before it stopped weren't kept. Your chats are all here."));
+        assert_eq!(told.text.as_deref(), Some("Changes made in the 40 minutes before it stopped weren't kept. Your chats are all here. If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again."));
         assert_eq!(post(&told), vec![("OK".into(), format!("{at}/notices/seen"), json!({ "life": 6 }))]);
         assert_eq!(back(true, Some(2), Some(60 * MIN)).text.as_deref(), Some("When it starts again, changes made in the 40 minutes before it stopped won't be there. Your chats are all here."));
         assert_eq!(back(true, Some(2), None).text.as_deref(), Some("When it starts again, changes on it since its last save won't be there. Your chats are all here."));
-        assert_eq!(back(false, None, None).text.as_deref(), Some("Nothing on it was saved yet, so it started fresh. Your chats are all here."));
+        // a turn may have run after its save, and its message may never be
+        // answered (FIN-1097): once it's back, its owner is asked to send it
+        // again if no reply and no work on one shows; while it's still
+        // stopped, not yet (its bridge may take the turn up when it starts)
+        assert_eq!(back(false, None, None).text.as_deref(), Some("Nothing on it was saved yet, so it started fresh. Your chats are all here. If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again."));
+        assert_eq!(back(true, None, None).text.as_deref(), Some("Nothing on it was saved yet, so it will start fresh. Your chats are all here."));
         // a loss within a minute of its save reads as words too (the e2e's shot: "in the a minute")
         let quick = said(&[ComputerNotice::WentBack { life: 6, cause: LossCause::Crash, ended_at: Some(20 * MIN + 30_000), pending: false, save: Some(2), saved_at: Some(20 * MIN), at: None, unchanged: false, too_big: false }], &f);
-        assert_eq!(quick[0].text.as_deref(), Some("Changes made in the 1 minute before it stopped weren't kept. Your chats are all here."));
+        assert_eq!(quick[0].text.as_deref(), Some("Changes made in the 1 minute before it stopped weren't kept. Your chats are all here. If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again."));
         assert_eq!(back(true, None, Some(60 * MIN)).title, "Your computer stopped");
         // no turn ran and no port tab was used after its save (11-18: a
         // tab left open overnight was told as 11 hours of changes lost):
@@ -258,6 +330,10 @@ mod tests {
         assert_eq!(post(update)[1], ("Later".into(), format!("{at}/notices/later"), json!({ "version": "0123456789ab" })));
         let always = said(&[ComputerNotice::Update { version: "0123456789ab".into(), room_first: false }], &Facts { always_on: true, ..facts() });
         assert_eq!(always[0].text.as_deref(), Some("Restart to get it; your chats and work are kept."), "an always-on computer never sleeps");
+        let with_changelog = said(&[ComputerNotice::Update { version: "0123456789ab".into(), room_first: false }], &Facts { changelog: Some("https://changelog--k3x9.finite.place"), ..facts() });
+        assert_eq!(with_changelog[0].actions.len(), 3);
+        assert_eq!(with_changelog[0].actions[1].label, "What's new");
+        assert_eq!(with_changelog[0].actions[1].open.as_deref(), Some("https://changelog--k3x9.finite.place#0123456789ab"));
         // its save may not restore beside the new image: room first, no restart
         let waits = &said(&[ComputerNotice::Update { version: "0123456789ab".into(), room_first: true }], &f)[0];
         assert_eq!(waits.text.as_deref(), Some("Make room first: ask your agent to move big files to storage. Until then your computer stays as it is."));
@@ -314,5 +390,26 @@ mod tests {
         assert_eq!(wont_start("the image's check of the save failed"), "Its saved files didn't pass their check.");
         assert_eq!(wont_start("Restore of archive 4 failed"), "Its save couldn't be restored.");
         assert_eq!(wont_start("the image would not pull"), "It couldn't start.");
+    }
+
+    /// Goal: a changelog configured at a path of its own
+    /// (`https://docs.example.com/releases/`) is opened at that path, as
+    /// written: the inbox's View full changelog at it (`NoticeList.changelog`,
+    /// the target resolved), an update's What's new at it with the version as
+    /// its anchor. A host that serves only `/releases/` answers both. One at
+    /// a path with no slash is kept as written too, and one at its root is
+    /// its origin.
+    #[test]
+    fn a_changelog_at_a_path_is_opened_at_that_exact_path() {
+        use crate::notice::ChangelogTarget;
+        let opened = |configured: &str| {
+            let base = ChangelogTarget::parse(configured).expect("an https URL").resolve(|_| unreachable!("not a fragment"));
+            let update = said(&[ComputerNotice::Update { version: "0123456789ab".into(), room_first: false }], &Facts { changelog: Some(&base), ..facts() });
+            let whats_new = update[0].actions.iter().find(|a| a.label == "What's new").and_then(|a| a.open.clone()).expect("What's new");
+            (base, whats_new)
+        };
+        assert_eq!(opened("https://docs.example.com/releases/"), ("https://docs.example.com/releases/".into(), "https://docs.example.com/releases/#0123456789ab".into()));
+        assert_eq!(opened("https://docs.example.com/releases"), ("https://docs.example.com/releases".into(), "https://docs.example.com/releases#0123456789ab".into()));
+        assert_eq!(opened("https://changelog.example.com/"), ("https://changelog.example.com".into(), "https://changelog.example.com#0123456789ab".into()));
     }
 }

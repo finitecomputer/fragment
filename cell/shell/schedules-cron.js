@@ -442,7 +442,7 @@ export function normalizeAppRuns(runs, cronExpr, limit = 200) {
 
 /**
  * Normalizes agent routine / scheduled record firings from a channel's records.
- * Attributes strictly by `record.scheduleId === schedule.id` (FIN-1099 / S13)
+ * Attributes strictly by `record.schedule === schedule.id` (FIN-1081 / FIN-1099)
  * so two schedules with identical bodies never cross-attribute.
  */
 export function normalizeRoutineFires(records, schedule, agentTitle = "") {
@@ -450,7 +450,7 @@ export function normalizeRoutineFires(records, schedule, agentTitle = "") {
   const out = [];
   for (const r of records) {
     if (!r || typeof r.at !== "number") continue;
-    if (typeof r.scheduleId !== "number" || r.scheduleId !== schedule.id) continue;
+    if (typeof r.schedule !== "number" || r.schedule !== schedule.id) continue;
     const chat = r.body?.chat ?? schedule.record?.chat ?? null;
     out.push({
       seq: r.seq,

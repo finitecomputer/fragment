@@ -33,6 +33,7 @@ import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
 import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
+import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
@@ -95,7 +96,7 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
+const state = { me: null, guest: false, fragments: [], limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -293,10 +294,14 @@ function unsaid() {
 }
 
 // ---- layout: sidebar | chat | viewer ----
+let closeNotifications = () => {};
 const layout = createLayout({
   grid: $("layout"),
   gutters: [$("gutter-left"), $("gutter-right")],
-  onChange: (shown) => { $("scrim").classList.toggle("on", $("layout").classList.contains("narrow") && (shown.left || shown.right)); },
+  onChange: (shown) => {
+    $("scrim").classList.toggle("on", $("layout").classList.contains("narrow") && (shown.left || shown.right));
+    if (!shown.left) closeNotifications();
+  },
 });
 const viewer = createViewer({
   stack: $("stack"),
@@ -352,6 +357,9 @@ function allowOf(name, lends = true) {
 // navigation on); any other frame (a files view's, a setup's, a port's) is
 // lent no microphone, and asks for none.
 function frameOf(src, title, name = null, { lends = false } = {}) {
+  // the changelog's stranger's view of this fragment goes first: one origin,
+  // its page could reach into this frame (`openPublicFragment`)
+  if (name && document.querySelector(`#stack .pane[data-key="public:changelog"] iframe`)?.dataset.changelog === name) viewer.close("public:changelog");
   const frame = el("iframe");
   frame.setAttribute("aria-label", title);
   frame.allow = name ? allowOf(name, lends) : "clipboard-write";
@@ -1119,9 +1127,9 @@ const agentOfChat = (name) => state.agents.get(chatAgentOf(name))?.fragment ?? n
 // is titled on its own, as any chat ("Your first chat": FIRST_CHAT), and
 // never by its agent: the agent's name is its fragment's alone.
 const agentsOwnChat = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null;
-const { faceControls, renderAgentFaces, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
+const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
   api, el, seg, byName, agentFace, titleOf, agents: () => state.agents, named, rename: (name) => rename(name), retitle: (name, title) => retitle(name, title), load, nameScreen, renderNames,
-  computer: () => state.computer, homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
+  computer: () => state.computer, computerIs: (v) => computerIs(v), homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
   primaryAgent: () => primaryAgent(), chats, own, me: () => state.me,
 });
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
@@ -1703,6 +1711,109 @@ addEventListener("message", async (e) => {
 // nothing does: its caller asks after the read that follows the action,
 // and `load` lets the newest read to land win, so the list it reads then
 // was read after the answer. Any other address, this page goes to.
+// A public, read-only fragment (the deployment's changelog), read as a
+// stranger (`openChangelog`): in the viewer only in a credentialless frame,
+// which sends none of the person's cookies (a session of theirs on it,
+// a frame's or a tab's) and changes none, never through `/auth/frame`; where
+// the browser has no such frame, in a tab of its own instead.
+// A frame of the same fragment open beside it (its app or its files, signed
+// in) is one origin with it, which its page could reach into: a tab then
+// too; and one opened after closes it (`frameOf`).
+function openPublicFragment(href, title = "What’s new") {
+  const name = fragmentOfUrl(new URL(href, location.href));
+  const beside = !!name && [...document.querySelectorAll("iframe[data-fragment]")].some((f) => f.dataset.fragment === name);
+  openChangelog(href, { beside, frame: (url) => framePublic(url, title, name), tab: (url) => window.open(url, "_blank", "noopener,noreferrer") });
+}
+function framePublic(href, title, name) {
+  const key = "public:changelog";
+  const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
+  if (shown) {
+    shown.dataset.src = href;
+    shown.dataset.changelog = name ?? "";
+    shown.src = href;
+    show({ key, title });
+    navigated();
+    return;
+  }
+  const frame = frameOf(href, title);
+  // set before it is shown, so its first load is credentialless too
+  frame.credentialless = true;
+  frame.dataset.changelog = name ?? "";
+  show({
+    key,
+    title,
+    icon: paneIcon("inbox"),
+    body: frame,
+    persist: false,
+    actions: [
+      {
+        icon: "reload",
+        title: "Reload",
+        onClick: () => {
+          const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame;
+          const target = f.dataset.src || href;
+          // Assigning an identical URL that carries a #hash is a browser no-op;
+          // reset through about:blank so Reload always fetches fresh entries.
+          f.src = "about:blank";
+          requestAnimationFrame(() => { f.src = target; });
+        },
+      },
+      { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.src || href, "_blank", "noopener,noreferrer"); } },
+    ],
+  });
+  navigated();
+}
+
+// The fragment `url` is a page of on this deployment (its host `ORIGIN`'s),
+// or none.
+function fragmentOfUrl(url) {
+  const [before, after] = ORIGIN.split("{name}");
+  const name = url.origin.startsWith(before) && url.origin.endsWith(after) ? url.origin.slice(before.length, url.origin.length - after.length) : null;
+  return name && FRAGMENT_NAME.test(name) ? name : null;
+}
+
+// Whether `url` is hosted on this deployment's fragment origin (`ORIGIN`),
+// so framing it inside the viewer won't be blocked by another deployment's
+// `frame-ancestors` policy.
+function isLocalFragmentUrl(url) {
+  const [before, after] = ORIGIN.split("{name}");
+  return Boolean(before && after && url.origin.startsWith(before) && url.origin.endsWith(after) && url.origin.length > before.length + after.length);
+}
+
+// Intercept notice links the shell can open natively: in-app `/settings#…`
+// anchors first, then a local changelog fragment on this deployment (framed
+// anonymously in the desktop viewer). External changelog URLs return false
+// so they open cleanly in a new tab instead of hitting cross-deployment CSP.
+function openNoticeLink(href) {
+  let url;
+  try {
+    url = new URL(href, location.href);
+  } catch {
+    return false;
+  }
+  if (url.origin === location.origin && url.pathname === SETTINGS) {
+    const hash = url.hash.slice(1);
+    openSettings()
+      .then(() => { if (hash) document.getElementById(hash)?.scrollIntoView?.({ behavior: "smooth", block: "start" }); })
+      .catch((e) => notice("Settings did not open", e.message));
+    leaveSidebar();
+    return true;
+  }
+  if (state.changelog) {
+    try {
+      const logUrl = new URL(state.changelog, location.href);
+      const prefix = logUrl.pathname.replace(/\/+$/, "");
+      const pathOk = !prefix || url.pathname === prefix || url.pathname.startsWith(`${prefix}/`);
+      if (url.origin === logUrl.origin && pathOk && isLocalFragmentUrl(url)) {
+        openPublicFragment(url.href, "What’s new");
+        leaveSidebar();
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
 function openPage(href) {
   let url;
   try {
@@ -2261,12 +2372,14 @@ const launcher = createLauncher({
 // asked before it never shows the computer as it was before: answered
 // after it, the read would undo it.
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
-const { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock } = createComputer({
+let renderNotifications = () => {};
+const { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act: actNotice, focusNotice, noticeError, noticePending } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer,
   notices: () => state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
   made: (c) => { asks.ask("computer"); state.computer = c; }, computerIs, reopenSettings, openScreen, markOffer,
-  reads: () => reads, load, openPage: (url) => openPage(url),
+  reads: () => reads, load, openPage: (url) => openPage(url), openNoticeLink,
+  onRender: () => renderNotifications(),
   focusedNotice: () => state.focusAsk,
   // the open chat, its agents and where it keeps room, for a notice about
   // one of them (none on a page, or from a chat that never said)
@@ -2305,6 +2418,50 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection, p
 // the docked card follows its chat's frame as the layout moves (a gutter
 // dragged, the desktop shown or hidden): the chat says only its own pixels
 if (typeof ResizeObserver === "function") new ResizeObserver(() => placeDock()).observe($("frames"));
+function applyNotices(told, ticket) {
+  // a release from before notices (FIN-458) has no such read (404: one going
+  // out, or rolled back): nothing told, and no failure
+  const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;
+  if (ticket < reads.noticesShown) return false;
+  reads.noticesShown = ticket;
+  reads.noticesFailed = !noticesRead.value;
+  if (noticesRead.value) {
+    state.notices = noticesRead.value.notices ?? [];
+    state.changelog = noticesRead.value.changelog ?? null;
+  }
+  return true;
+}
+async function refreshNotices() {
+  if (!state.me) return;
+  const ticket = ++reads.noticesAsked;
+  const told = await shellRead("/api/notices?field=1");
+  // Background refreshes (poll, focus, wake, inbox-open) keep the last known
+  // notices on transient errors or 503 deploys rather than raising the top
+  // error band or discarding an older load() that succeeds afterwards.
+  if (!told.value && told.error?.status !== 404) return;
+  if (applyNotices(told, ticket)) renderComputer();
+}
+const notificationsInbox = createNotifications({
+  button: $("notifications-button"),
+  badge: $("notifications-badge"),
+  toggleButton: $("toggle-left"),
+  toggleBadge: $("notifications-toggle-badge"),
+  popover: $("notifications-popover"),
+  el,
+  api,
+  notices: () => state.notices,
+  changelog: () => state.changelog,
+  act: actNotice,
+  noticeError,
+  noticePending,
+  focusBanner: (id) => { leaveSidebar(); focusNotice(id); },
+  openLink: openNoticeLink,
+  canRefresh: () => Boolean(state.me),
+  refresh: refreshNotices,
+  load,
+});
+renderNotifications = () => notificationsInbox.render();
+closeNotifications = () => notificationsInbox.close();
 // The computer as the platform last answered: shown at once.
 function computerIs(v) {
   if (!v?.computer) return;
@@ -2314,6 +2471,7 @@ function computerIs(v) {
   renderChats();
   rosterChanged();
   refreshConnectors();
+  renderDiagnose();
 }
 
 // ---- where the page is: `/` its chats, `/settings` its settings, `/apps`
@@ -2363,6 +2521,7 @@ const shelfHelpers = {
   retitle,
   originOf,
   openApp,
+  primaryAgent,
   reload: () => load(),
   state,
 };
@@ -2616,7 +2775,7 @@ const { connectionsSection } = createConnections({
   api, el, section, named, seg, computer: () => state.computer, getAgents: () => state.agents,
   computerIs: (v) => {
     computerIs(v);
-    state.agents = new Map((state.computer?.agents ?? []).map((x) => [x.identity, x]));
+    state.agents = agentsNow();
   },
   asks, isOpen: () => state.page === "Settings", reopenSettings,
 });
@@ -2630,9 +2789,11 @@ const onboarding = createOnboarding({
   api, ui: { $, el, notice },
   account: { person: () => state.me, isGuest: () => state.guest, setGuest, told: () => state.notices.length },
   fragments: { allFragments: () => state.fragments, chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg },
-  computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed, agents: () => state.agents, computerOf, computerIs },
+  // the first run is put off while their agents could not be read: their
+  // computer's, or an operator's on the platform (`readPlatformAgents`)
+  computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
   navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME },
-  reads: () => reads, load, skillsFragment, rosterChanged,
+  reads: () => reads, load, skillsFragment, rosterChanged, platformHosted: (fragment, identity) => platformHosted(fragment, identity),
 });
 const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirstAgent, resumeFirstRun, creatingAgent } = onboarding;
 
@@ -2646,13 +2807,54 @@ const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirst
 // Retry only a confirmed release mismatch, at 3, 6, 12, 24, then 30s,
 // bounded by eight minutes; other failures keep their usual Try again.
 const READ_DEPLOY_WAIT_MS = 8 * 60_000;
-const reads = { asked: 0, shown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false };
+const reads = { asked: 0, shown: 0, noticesAsked: 0, noticesShown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false };
 async function shellRead(path) {
   try { return { value: await api("GET", path) }; }
   catch (error) { return { error, deploying: error.status === 503 && error.code === "deploying" }; }
 }
+// A person's agents: their computer's, and, for an operator, those on the
+// platform (docs/cloudflare-v1.md, decision 15), which no computer lists.
+// Each agent fragment of theirs no computer runs is asked once a page
+// whether it runs there (`GET /api/platform/agents/{name}`, its answer
+// kept in `answered`; one made there is answered as it is, `platformHosted`).
+// One whose fragment is gone from their list (Remove) goes with it; one
+// taken off the platform another way is listed until the page is read
+// again. Until each is answered, their agents are unread (`platformUnread`).
+const platform = { agents: new Map(), answered: new Set(), reading: new Set() };
+const unhosted = () => {
+  const onComputer = new Set((state.computer?.agents ?? []).map((a) => a.fragment));
+  return state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name));
+};
+const platformUnread = () => !!state.me?.platformAgents && unhosted().some((f) => !platform.answered.has(f.name));
+async function readPlatformAgents() {
+  if (!state.me?.platformAgents) return;
+  const listed = (name) => state.fragments.some((f) => f.name === name);
+  for (const [id, a] of platform.agents) {
+    if (!listed(a.fragment)) platform.agents.delete(id);
+  }
+  const unasked = unhosted().filter((f) => !platform.answered.has(f.name) && !platform.reading.has(f.name));
+  await Promise.all(unasked.map(async (f) => {
+    platform.reading.add(f.name);
+    try {
+      const hosted = await api("GET", `/api/platform/agents/${seg(f.name)}`);
+      // one removed while it was asked is not put back
+      if (hosted?.identity && listed(f.name)) platformHosted(f.name, hosted.identity);
+      else platform.answered.add(f.name);
+    } catch {
+      // asked again by the next read
+    } finally {
+      platform.reading.delete(f.name);
+    }
+  }));
+}
+function platformHosted(fragment, identity) {
+  platform.answered.add(fragment);
+  platform.agents.set(identity, { fragment, identity, label: labelOf(fragment), owner: state.me?.id });
+}
+const agentsNow = () => new Map([...(state.computer?.agents ?? []).map((a) => [a.identity, a]), ...platform.agents]);
 async function load(changed = false) {
   const mine = ++reads.asked;
+  const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
   const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1")]);
   // a release from before notices (FIN-458) has no such read (404: one going
@@ -2703,14 +2905,15 @@ async function load(changed = false) {
     // newer than the one it brings: the next read brings the computer on
     if (asks.current(taken)) {
       state.computer = computers.computers?.[0] ?? null;
-      state.agents = new Map((state.computer?.agents ?? []).map((a) => [a.identity, a]));
+      await readPlatformAgents();
+      state.agents = agentsNow();
+      renderDiagnose();
     }
     state.support = computers.support ?? null;
   }
   // what they are told (FIN-458): failed, what the last read said stays,
   // and the band says it couldn't refresh, with Try again (computer.js)
-  reads.noticesFailed = !noticesRead.value;
-  if (noticesRead.value) state.notices = noticesRead.value.notices ?? [];
+  applyNotices(told, noticeTicket);
   renderChats();
   threads.refresh().catch(() => {});
   sessionArchive.load().catch(() => {});

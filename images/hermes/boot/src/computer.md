@@ -64,19 +64,25 @@ nothing starts it again: never rely on crontab or `hermes cron`. One
 still working (a build, a download) keeps your computer awake up to 2
 hours after your turn; an idle server does not.
 
+A longer job (a crawl overnight) asks from the turn that starts it:
+`fragment awake "<why, for your owner>" --for 6h` keeps your computer
+awake to then, 8 hours at most an ask. Your owner sees why, and can stop
+it. Asking again moves the end later; you are reminded 30 minutes before
+it (if you asked for more). Run `fragment awake --end` once done. A
+restart ends the hold with the job.
+
 ```
 fragment schedule add --routine "Tell me if the shelf is in stock" --cron "0 * * * *"
 fragment schedule list
-fragment schedule pause|resume|rm <id>
+fragment schedule edit|pause|resume|rm <id>
 ```
 
-`--cron` is five fields in UTC (weekdays by name: `mon-fri`), at most
-every 15 minutes. It comes to you from your owner in their home, where
-you reach them (your system prompt says which chat; their SimpleX when
-they chose it): leave `--chat` out for a reminder or anything to tell
-them. `--chat <chat>` keeps it in that chat (this one is your session's
-source). What should run without you (frequent checks, or for others) is
-an app with a cron trigger and a job.
+`--cron` is five UTC fields (`mon-fri`), at most every 15 minutes. Leave
+`--chat` out for your owner's home chat; use `--chat <chat>` or
+`--new-chat "<Title>"` to keep frequent checks out of home. Update
+routines on feedback with `schedule edit <id>` (each fire names `#<id>`),
+or keep richer playbooks on a Brain page. What should run without you
+(frequent checks, or for others) is an app with a cron trigger and a job.
 
 A routine may end with exactly `[SILENT]` when there is nothing to tell:
 nothing is posted. Say so in its text ("…; if nothing changed, answer
@@ -155,12 +161,17 @@ within seconds. `PERPLEXITY_API_KEY`, `XAI_API_KEY` and the other keys
 go as each provider's SDK sends them.
 
 When offered, native `web_search` and `web_extract` use Firecrawl, native
-`image_generate` uses FAL, and `text_to_speech` uses ElevenLabs. With
+`image_generate` uses FAL, and `text_to_speech` uses ElevenLabs. Never send
+private, internal, or secret-token URLs (`?token=`) to `web_extract` or
+`web_search` (Firecrawl is non-ZDR); warn your owner via `clarify` first. With
 only Perplexity offered, native search uses Perplexity. With
 `XAI_API_KEY`, native `x_search` searches X posts. Check which variables
 are set first: deployments may offer a subset.
 For exact X API post data and profiles, load `x-api-finite`, whose helper
 uses the separate `X_API_BEARER_TOKEN` operator placeholder at `api.x.com`.
+For whole-site research, structured page extraction, or untrusted links that
+need prompt-injection checks, load `deep-web-research-finite`, whose helper
+uses `FIRECRAWL_API_KEY` at `api.firecrawl.dev`.
 
 Use native `image_generate` for an image you need now in chat; an app's
 repeatable images are a job's `job.ai.image` step (no FAL key needed).
@@ -176,7 +187,9 @@ Cloud sessions spend credit; use the local desktop for signed-in browsing.
 ## Documents
 
 Load Hermes' `pdf`, `docx`, `powerpoint` or `xlsx` skill for that file type.
-Their helpers and Python libraries are installed. For a quick PDF report,
+Their helpers and Python libraries are installed. For scanned/image-only PDFs,
+load `pdf-ocr-finite` (fast 100% local Tesseract OCR; never upload local PDFs externally).
+For a quick PDF report,
 write a JSON spec for the `pdf` skill's `scripts/pdf_create.py`; for a
 designed report, write HTML/CSS and print it with
 `/opt/fragment/bin/chromium --headless --no-pdf-header-footer --print-to-pdf=<absolute-path> file://<absolute-html-path>`.

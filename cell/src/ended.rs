@@ -10,7 +10,7 @@
 //!
 //! The ended life's rows live in tables of their own: the ended lives
 //! (one row each, until all is cleaned), the lists each has still to
-//! tell, its repo, and an agent fragment's agent (its `computer` none
+//! tell, its repo, and an agent fragment's agent (its `host` none
 //! once that runs it no more), `migrate::FRAGMENT.kept` (crates/core/
 //! migrations/fragment). The delete keeps them while it drops the life's
 //! own and makes them again empty, as the life's steps made them
@@ -21,33 +21,31 @@
 //! (`deleteAll`).
 //!
 //! **An agent fragment's agent goes with it.** Its life's end records its
-//! agent (`ended_agents`): the alarm has its computer run it no more
-//! (`computer/unassign`, naming that agent, so a life made again under the
-//! name and assigned meanwhile keeps its place; the owner's pages are told)
-//! and the registry name it by the fragment no more (`ForgetAgent`). Until
+//! agent (`ended_agents`): the alarm has its host run it no more (its
+//! computer's `computer/unassign`, naming that agent, so a life made again
+//! under the name and assigned meanwhile keeps its place, the owner's pages
+//! told; the platform's runtime object deletes what it kept of it) and the
+//! registry name it by the fragment no more (`ForgetAgent`). Until
 //! then a deleted agent stayed on its computer: in its owner's agents, a
 //! chat's @ roster and Settings, counted in the computer's cap, its guest
 //! still running it. A computer gone (its owner's wipe) is done, as an
 //! agent unassigned already is (`fragment_core::ended::agent_left`).
 //!
 //! **Its code.storage repo goes with it** (Paul, 2026-11-18: a delete is
-//! when the files are really gone), when the repo is named by the life's
-//! own key (`fragment_core::ended::repo_goes`; its `RepoOfLife` mark). Its
-//! end records the repo beside it (`ended_repos`), which the alarm deletes
-//! with the rest, retried as the rest are: the life is cleaned up only
-//! once its repo is gone too. A name made again before that delete gets a
+//! when the files are really gone). Its end records the repo beside it
+//! (`ended_repos`), which the alarm deletes with the rest, retried as the
+//! rest are: the life is cleaned up only once its repo is gone too. A name made again before that delete gets a
 //! fresh repo of its own (`fragment_core::codestorage::repo_name`), so
 //! the delete never reaches it. A blessed fragment's repo is made at its
 //! first file (`seed::Making::SeedsLater`): one whose life ended while
 //! code.storage made it is recorded by that seed (`end_repo_of_no_life`).
 //!
 //! A repo named by its owner (a life made before repos were named by its
-//! key) stays with a delete: an older release, rolled back to, names a
-//! repo so, and its create of the name would find one whose delete was
-//! still to come (FIN-538). Those wait for a sweep once no rollback can
-//! reach such a release (FIN-540; docs/technical-debt-ledger.md). Nor does
-//! a delete reach copies an agent's computer synced, or exports people
-//! downloaded.
+//! key, 2026-11-18) goes as one named by its life's key does: no release
+//! that names repos so can be rolled back to, so nothing makes that name
+//! again (FIN-538). One a delete left before this release waits for a sweep
+//! (FIN-540; docs/technical-debt-ledger.md). Nor does a delete reach copies
+//! an agent's computer synced, or exports people downloaded.
 //!
 //! **A SimpleX connector's door goes with it.** Its end records its door
 //! (`ended_doors`, Fragment step 13), which the alarm ends (cell/door.mjs
@@ -60,7 +58,8 @@
 //! same end, its repo recorded however it is named (a wiped person never
 //! makes the name again), and no agent recorded: the wipe empties the
 //! computer before (its `computer` step) and the registry's rows after
-//! (`registry`).
+//! (`registry`). An agent on the platform is recorded all the same: its
+//! runtime object is no step of the wipe's.
 //!
 //! **A try that fails** is told apart (`fragment_core::ended`): a part
 //! already gone is done (a repo code.storage says is gone, or was never
@@ -81,6 +80,7 @@
 //! writes) holds no wipe.
 
 use fragment_core::ended::{self as rules, End, Failure};
+use fragment_core::host::Host;
 use fragment_core::npub;
 use fragment_core::seed::Stage;
 use fragment_core::wipe::{LifeLeft, LIVES_SHOWN_MAX};
@@ -187,13 +187,13 @@ struct EndedDoor {
     attempts: i64,
 }
 
-/// An ended life's agent, still to leave its computer (`computer`, none
-/// once it has) and the registry's names.
+/// An ended life's agent, still to leave its host (`host`, none once it
+/// has) and the registry's names.
 #[derive(Deserialize)]
 struct EndedAgent {
     incarnation: i64,
     identity: String,
-    computer: Option<String>,
+    host: Option<String>,
     attempts: i64,
     name: String,
 }
@@ -223,26 +223,26 @@ impl FragmentCell {
 
     /// A wipe's end of this life (docs/api.md, Operators): `end_life`, with
     /// no agent recorded, as the wipe empties its computer and the
-    /// registry's names itself.
+    /// registry's names itself; but one on the platform, whose runtime
+    /// object the wipe does not reach.
     pub(crate) fn end_life_wiped(&self) -> CellResult<Ended> {
         self.end(End::Wipe)
     }
 
     /// `end_life`, its agent recorded to leave its computer and the
     /// registry's names (a delete's), or not (a wipe's, which empties
-    /// both), and its repo recorded when it goes (`rules::repo_goes`).
+    /// both), and its repo recorded.
     fn end(&self, by: End) -> CellResult<Ended> {
-        let [name, created_at, owner, npub, version, identity, computer, search, repo, of_life, door_template] = self.metas([
+        let [name, created_at, owner, npub, version, identity, host, search, repo, door_template] = self.metas([
             MetaKey::Name,
             MetaKey::CreatedAt,
             MetaKey::Owner,
             MetaKey::Npub,
             MetaKey::IndexVersion,
             MetaKey::AgentIdentity,
-            MetaKey::Computer,
+            MetaKey::Host,
             MetaKey::Search,
             MetaKey::Repo,
-            MetaKey::RepoOfLife,
             MetaKey::DoorTemplate,
         ])?;
         let name = name.ok_or_else(|| missing(MetaKey::Name))?;
@@ -277,12 +277,10 @@ impl FragmentCell {
              ON CONFLICT (incarnation, principal) DO NOTHING",
             vec![SqlStorageValue::Integer(incarnation), SqlStorageValue::Integer(version), now],
         )?;
-        // its repo, deleted by the alarm: a wipe's always, a delete's when
-        // named by this life's key (an owner-named one stays: FIN-538); a
-        // life whose repo was not made (a blessed fragment's, made at its
-        // first file: `seed::Making::SeedsLater`) records none here,
-        // and its seed records one it makes after (`end_repo_of_no_life`)
-        let repo = repo.filter(|_| rules::repo_goes(by, of_life.is_some()));
+        // its repo, deleted by the alarm, however it is named; a life whose
+        // repo was not made (a blessed fragment's, made at its first file:
+        // `seed::Making::SeedsLater`) records none here, and its seed
+        // records one it makes after (`end_repo_of_no_life`)
         if let Some(repo) = &repo {
             assert!(!repo.is_empty(), "a made repo has a name");
             self.exec(
@@ -291,19 +289,22 @@ impl FragmentCell {
             )?;
         }
         // an agent fragment's agent, whose key was this life's alone: it
-        // ran on its owner's one computer (decision 13), named while it is
-        // assigned. Unassigned since, that computer is asked all the same
-        // (a no-op): nothing else reaches its row once this life is gone
-        if let (End::Delete, Some(identity)) = (by, identity) {
-            let computer = computer.unwrap_or_else(|| fragment_core::computer::default_computer_of(&owner));
+        // ran on its host, its owner's one computer (decision 13) or the
+        // platform, named while it is assigned. Unassigned since, that
+        // computer is asked all the same (a no-op): nothing else reaches
+        // its row once this life is gone. A wipe empties its computer and
+        // the registry's names itself, never what the platform kept
+        let platform = host.as_deref() == Some(fragment_core::host::PLATFORM);
+        if let (true, Some(identity)) = (matches!(by, End::Delete) || platform, identity) {
+            let host = host.unwrap_or_else(|| fragment_core::computer::default_computer_of(&owner));
             self.exec(
-                "INSERT INTO ended_agents (incarnation, identity, computer, next_at) VALUES (?, ?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
-                vec![SqlStorageValue::Integer(incarnation), identity.as_str().into(), computer.as_str().into(), SqlStorageValue::Integer(js::now_ms())],
+                "INSERT INTO ended_agents (incarnation, identity, host, next_at) VALUES (?, ?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
+                vec![SqlStorageValue::Integer(incarnation), identity.as_str().into(), host.as_str().into(), SqlStorageValue::Integer(js::now_ms())],
             )?;
         }
         // its database goes with the alarm; nothing runs in it from now
         if let Err(e) = js::abort_app_facet(&self.raw, &facet, "the fragment was deleted") {
-            console_warn!("{name}: stopping the app facet {facet}: {}", e.message);
+            console_warn!("{name}: stopping the app facet {facet}: {:?}", e.code);
         }
         for ws in self.state.get_websockets() {
             let _ = ws.close(Some(4004), Some("the fragment was deleted"));
@@ -402,7 +403,7 @@ impl FragmentCell {
             vec![SqlStorageValue::Integer(now), first.unwrap_or("").into(), SqlStorageValue::Integer(INDEX_FLUSH_MAX)],
         ) {
             Ok(due) => due,
-            Err(e) => return console_error!("the ended lives' lists did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("the ended lives' lists did not read ({:?})", e.code),
         };
         assert!(due.len() as i64 <= INDEX_FLUSH_MAX, "a flush tells a bounded batch");
         let told = join_all(due.iter().map(|u| {
@@ -410,7 +411,7 @@ impl FragmentCell {
             async move { self.tell_index(&u.principal, &change).await }
         }))
         .await;
-        let (mut failed, mut first_error) = (0usize, None::<String>);
+        let (mut failed, mut first_error) = (0usize, None::<&'static str>);
         for (u, told) in due.iter().zip(told) {
             let key = vec![SqlStorageValue::Integer(u.incarnation), u.principal.as_str().into()];
             let done = match told {
@@ -422,13 +423,14 @@ impl FragmentCell {
                         Failure::Refused(m) => Failure::Refused(format!("{}: {m}", u.principal)),
                     };
                     failed += 1;
-                    first_error.get_or_insert_with(|| failure.message().to_string());
+                    // its kind, never its words: those its row keeps (FIN-1108)
+                    first_error.get_or_insert(if matches!(failure, Failure::Refused(_)) { "refused" } else { "transient" });
                     let update = "UPDATE ended_index SET attempts = ?, next_at = ? WHERE incarnation = ? AND principal = ?";
                     self.failed_part(u.incarnation, PART_LISTS, u.attempts, &failure, update, key).map(|_| ())
                 }
             };
             if let Err(e) = done {
-                console_error!("{}: the ended life's row for {} did not write ({:?}): {}", u.name, u.principal, e.code, e.message);
+                console_error!("{}: the ended life's row for {} did not write ({:?})", u.name, u.principal, e.code);
             }
         }
         if let Some(first) = first_error {
@@ -471,14 +473,14 @@ impl FragmentCell {
         let search = match self.ended_records_search() {
             Ok(true) => "search",
             Ok(false) => "0 AS search",
-            Err(e) => return console_error!("the ended lives did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("the ended lives did not read ({:?})", e.code),
         };
         let due: Vec<Stored> = match self.typed(
             &format!("SELECT incarnation, name, npub, facet, attempts, {search} FROM ended WHERE stored = 1 AND next_at <= ? ORDER BY next_at LIMIT ?"),
             vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(CLEARED_PER_PASS)],
         ) {
             Ok(due) => due,
-            Err(e) => return console_error!("the ended lives did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("the ended lives did not read ({:?})", e.code),
         };
         for s in due {
             let cleared = async {
@@ -500,12 +502,12 @@ impl FragmentCell {
                     let failure = Failure::Transient(format!("its app's database or blobs ({:?}): {}", e.code, e.message));
                     let update = "UPDATE ended SET attempts = ?, next_at = ? WHERE incarnation = ?";
                     self.failed_part(s.incarnation, PART_STORED, s.attempts, &failure, update, vec![inc]).map(|r| {
-                        console_error!("{}: the ended life's facet or blobs did not go (try {}): {}", s.name, r.attempts, failure.message());
+                        console_error!("{}: the ended life's facet or blobs did not go (try {})", s.name, r.attempts);
                     })
                 }
             };
             if let Err(e) = wrote {
-                console_error!("{}: the ended life's row did not write ({:?}): {}", s.name, e.code, e.message);
+                console_error!("{}: the ended life's row did not write ({:?})", s.name, e.code);
             }
         }
     }
@@ -519,12 +521,12 @@ impl FragmentCell {
             vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(REPOS_PER_PASS)],
         ) {
             Ok(due) => due,
-            Err(e) => return console_error!("the ended lives' repos did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("the ended lives' repos did not read ({:?})", e.code),
         };
         assert!(due.len() as i64 <= REPOS_PER_PASS, "a pass deletes a bounded batch of repos");
         let cs = match self.cs() {
             Ok(cs) => cs,
-            Err(e) => return console_error!("no code.storage to delete the ended lives' repos ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("no code.storage to delete the ended lives' repos ({:?})", e.code),
         };
         for r in due {
             let inc = SqlStorageValue::Integer(r.incarnation);
@@ -536,12 +538,12 @@ impl FragmentCell {
                 Err(failure) => {
                     let update = "UPDATE ended_repos SET attempts = ?, next_at = ? WHERE incarnation = ?";
                     self.failed_part(r.incarnation, PART_REPO, r.attempts, &failure, update, vec![inc]).map(|after| {
-                        console_error!("the ended life {}'s repo {} did not go (try {}, held: {}): {}", r.incarnation, r.repo, after.attempts, rules::held(after.attempts), failure.message());
+                        console_error!("the ended life {}'s repo {} did not go (try {}, held: {})", r.incarnation, r.repo, after.attempts, rules::held(after.attempts));
                     })
                 }
             };
             if let Err(e) = wrote {
-                console_error!("the ended life {}'s repo row did not write ({:?}): {}", r.incarnation, e.code, e.message);
+                console_error!("the ended life {}'s repo row did not write ({:?})", r.incarnation, e.code);
             }
         }
     }
@@ -554,14 +556,14 @@ impl FragmentCell {
         match self.ended_records_doors() {
             Ok(true) => {}
             Ok(false) => return,
-            Err(e) => return console_error!("the ended doors did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("the ended doors did not read ({:?})", e.code),
         }
         let due: Vec<EndedDoor> = match self.typed(
             "SELECT incarnation, door, attempts FROM ended_doors WHERE next_at <= ? ORDER BY next_at LIMIT ?",
             vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(DOORS_PER_PASS)],
         ) {
             Ok(due) => due,
-            Err(e) => return console_error!("the ended doors did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("the ended doors did not read ({:?})", e.code),
         };
         assert!(due.len() as i64 <= DOORS_PER_PASS, "a pass ends a bounded batch of doors");
         for d in due {
@@ -576,12 +578,12 @@ impl FragmentCell {
                 Err(failure) => {
                     let update = "UPDATE ended_doors SET attempts = ?, next_at = ? WHERE incarnation = ?";
                     self.failed_part(d.incarnation, PART_DOOR, d.attempts, &failure, update, vec![inc]).map(|after| {
-                        console_error!("the ended life {}'s door {} did not end (try {}, held: {}): {}", d.incarnation, d.door, after.attempts, rules::held(after.attempts), failure.message());
+                        console_error!("the ended life {}'s door {} did not end (try {}, held: {})", d.incarnation, d.door, after.attempts, rules::held(after.attempts));
                     })
                 }
             };
             if let Err(e) = wrote {
-                console_error!("the ended life {}'s door row did not write ({:?}): {}", d.incarnation, e.code, e.message);
+                console_error!("the ended life {}'s door row did not write ({:?})", d.incarnation, e.code);
             }
         }
     }
@@ -594,12 +596,12 @@ impl FragmentCell {
     /// a computer done is not asked again.
     async fn clear_agents(&self) {
         let due: Vec<EndedAgent> = match self.typed(
-            "SELECT a.incarnation, a.identity, a.computer, a.attempts, e.name FROM ended_agents a JOIN ended e USING (incarnation)
+            "SELECT a.incarnation, a.identity, a.host, a.attempts, e.name FROM ended_agents a JOIN ended e USING (incarnation)
              WHERE a.next_at <= ? ORDER BY a.next_at LIMIT ?",
             vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(AGENTS_PER_PASS)],
         ) {
             Ok(due) => due,
-            Err(e) => return console_error!("the ended lives' agents did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("the ended lives' agents did not read ({:?})", e.code),
         };
         assert!(due.len() as i64 <= AGENTS_PER_PASS, "a pass takes a bounded batch of agents");
         for a in due {
@@ -612,27 +614,35 @@ impl FragmentCell {
                 Err(failure) => {
                     let update = "UPDATE ended_agents SET attempts = ?, next_at = ? WHERE incarnation = ?";
                     self.failed_part(a.incarnation, PART_AGENT, a.attempts, &failure, update, vec![inc]).map(|after| {
-                        console_error!("{}: the ended life's agent {} did not leave (try {}, held: {}): {}", a.name, a.identity, after.attempts, rules::held(after.attempts), failure.message());
+                        console_error!("{}: the ended life's agent {} did not leave (try {}, held: {})", a.name, a.identity, after.attempts, rules::held(after.attempts));
                     })
                 }
             };
             if let Err(e) = wrote {
-                console_error!("{}: the ended life's agent row did not write ({:?}): {}", a.name, e.code, e.message);
+                console_error!("{}: the ended life's agent row did not write ({:?})", a.name, e.code);
             }
         }
     }
 
-    /// One try of an ended agent's leaving: its computer's, then the
+    /// One try of an ended agent's leaving: its host's (its computer runs
+    /// it no more; the platform deletes what it kept of it), then the
     /// registry's (`fragment_core::ended::agent_left` tells their refusals
     /// apart: none found is done).
     async fn agent_leaves(&self, a: &EndedAgent) -> Result<(), Failure> {
         let here = |e: CellError| Failure::Transient(format!("its row ({:?}): {}", e.code, e.message));
-        if let Some(computer) = &a.computer {
-            let asked = crate::computer::calls::Unassign { fragment: a.name.clone(), identity: Some(a.identity.clone()) };
-            if let Err(e) = crate::computer::tell(&self.env, computer, &asked).await {
-                rules::agent_left(e.code, &format!("its computer {computer}: {}", e.message))?;
+        if let Some(host) = &a.host {
+            let left = match Host::parse(host) {
+                Some(Host::Computer(computer)) => {
+                    let asked = crate::computer::calls::Unassign { fragment: a.name.clone(), identity: Some(a.identity.clone()) };
+                    crate::computer::tell(&self.env, &computer, &asked).await
+                }
+                Some(Host::Platform) => crate::finite_agent::tell(&self.env, &a.identity, &crate::finite_agent::Forget {}).await,
+                None => Err(CellError::host(format!("an ended agent's host {host:?} is none"))),
+            };
+            if let Err(e) = left {
+                rules::agent_left(e.code, &format!("its host {host}: {}", e.message))?;
             }
-            self.exec("UPDATE ended_agents SET computer = NULL WHERE incarnation = ?", vec![SqlStorageValue::Integer(a.incarnation)]).map_err(here)?;
+            self.exec("UPDATE ended_agents SET host = NULL WHERE incarnation = ?", vec![SqlStorageValue::Integer(a.incarnation)]).map_err(here)?;
         }
         let forget = calls::ForgetAgent { identity: a.identity.clone(), fragment: a.name.clone() };
         match crate::ask_registry(&self.env, &forget).await {
@@ -649,7 +659,7 @@ impl FragmentCell {
         let doors = match self.ended_records_doors() {
             Ok(true) => "AND NOT EXISTS (SELECT 1 FROM ended_doors d WHERE d.incarnation = ended.incarnation)",
             Ok(false) => "",
-            Err(e) => return console_error!("the ended lives were not forgotten ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("the ended lives were not forgotten ({:?})", e.code),
         };
         let forgot = self.rows(
             &format!(
@@ -663,7 +673,7 @@ impl FragmentCell {
         );
         let forgot = match forgot {
             Ok(f) => f,
-            Err(e) => return console_error!("the ended lives were not forgotten ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("the ended lives were not forgotten ({:?})", e.code),
         };
         let now = js::now_ms();
         for f in &forgot {
@@ -675,7 +685,7 @@ impl FragmentCell {
         }
         // their errors with them
         if let Err(e) = self.exec("DELETE FROM ended_errors WHERE incarnation NOT IN (SELECT incarnation FROM ended)", vec![]) {
-            console_error!("the ended lives' errors were not forgotten ({:?}): {}", e.code, e.message);
+            console_error!("the ended lives' errors were not forgotten ({:?})", e.code);
         }
         let released = async {
             // a life, or a create's claim that holds, keeps its storage
@@ -690,7 +700,7 @@ impl FragmentCell {
         }
         .await;
         if let Err(e) = released {
-            console_error!("an ended fragment's storage was not released ({:?}): {}", e.code, e.message);
+            console_error!("an ended fragment's storage was not released ({:?})", e.code);
         }
     }
 

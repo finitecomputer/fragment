@@ -505,7 +505,7 @@ async fn disconnect(env: &Env, cfg: &Config, provider: &str, o: Option<&Connecti
         Some(revoke) => match revoke_grant(env, cfg, api, provider, user, account, revoke).await {
             Ok(r) => r,
             Err(e) => {
-                console_error!("{}", json!({ "connection-disconnect": provider, "not-revoked": e.message }));
+                console_error!("{}", json!({ "connection-disconnect": provider, "not-revoked": e.code }));
                 false
             }
         },
@@ -576,8 +576,9 @@ pub(crate) async fn wipe(env: &Env, cfg: &Config, person: &str, deadline: i64) -
         for id in ids {
             let ending = wiping::end_account(&mut vendor, &p.name, &id, revokes, kept(&p.name, &id)?, deadline, out.none_yet()).await?;
             match &ending {
-                Ending::Kept { why, tries } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "not-revoked": why, "tries": tries })),
-                Ending::Deleted { given_up: Some(why) } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "given-up": why })),
+                // the vendor's words, never: its code alone is ours
+                Ending::Kept { tries, .. } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "not-revoked": true, "tries": tries })),
+                Ending::Deleted { given_up: Some(_) } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "given-up": true })),
                 Ending::Deleted { given_up: None } | Ending::Cut => {}
             }
             let cut = ending == Ending::Cut;
@@ -673,19 +674,35 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
         Ok(_) => Ok(told.connections.unwrap_or_default()),
         Err(e) if e.code == ErrorCode::NotFound => Ok(told.connections.unwrap_or_default()),
         Err(e) => {
-            console_error!("{}", json!({ "connection-disconnect": provider, "computer-not-told": e.message }));
+            console_error!("{}", json!({ "connection-disconnect": provider, "computer-not-told": e.code }));
             Err(CellError::new(e.code, format!("{provider} is disconnected, but your computer could not be told yet: disconnect again ({})", e.message)))
         }
     }
 }
 
+/// The person's computer told their connections changed after a sign-in
+/// connected one (`computer::connections_changed`): it forgets the states
+/// it kept, and its guest reads its view again, those states read from
+/// where they are kept (a read of them that fails makes the view partial,
+/// which its guest reads again). So its guest has the connection at once,
+/// and no copy of the states read here can land after a disconnect's.
+/// Logged, never failed: the connection is made.
+async fn connected_told(req: &Request, env: &Env, url: &Url) {
+    match crate::auth::platform_session(req, env, url).await {
+        Ok(Some((_, live))) => crate::computer::connections_changed(env, &fragment_core::computer::default_computer_of(&live.identity.id)).await,
+        Ok(None) => {}
+        Err(e) => console_error!("{}", json!({ "connection-sign-in": "connected", "computer-not-told": e.code })),
+    }
+}
+
 /// Their own keys changed (M16: their Vault's): their open pages read
-/// their computer again, whose agents' models may change. Logged, never
-/// failed.
+/// their computer again, whose agents' models may change, and so does its
+/// guest. Logged, never failed.
 async fn own_changed(env: &Env, person: &str) {
     if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
-        console_error!("{{\"own-key\":\"changed\",\"told\":\"owner\",\"error\":{:?}}}", e.message);
+        console_error!("{}", json!({ "own-key": "changed", "told": "owner", "error": e.code }));
     }
+    crate::computer::view_changed(env, &fragment_core::computer::default_computer_of(person), "own-key").await;
 }
 
 /// A sign-in to `provider`'s own key, begun: the person's Vault keeps
@@ -848,7 +865,10 @@ async fn finish_connection(req: &Request, env: &Env, url: &Url, provider: &str) 
     let code = crate::auth::query(url, "code").filter(|c| own_signin::valid_code(c) && crate::auth::query(url, "error").is_none());
     let call = FinishConnection::of(bound, session, provider.to_string(), code);
     Ok(match crate::ask_registry(env, &call).await {
-        Ok(ConnectionFinished::Connected) => Ok(()),
+        Ok(ConnectionFinished::Connected) => {
+            connected_told(req, env, url).await;
+            Ok(())
+        }
         Ok(ConnectionFinished::NotUnderWay) => Err(Unfinished::NotUnderWay),
         Ok(ConnectionFinished::Declined) => Err(Unfinished::Declined),
         Ok(ConnectionFinished::CodeRefused) => Err(Unfinished::CodeRefused),
@@ -887,8 +907,9 @@ async fn finish(req: &Request, env: &Env, cfg: &Config, url: &Url, provider: &st
     let key = match own_signin::key_of(status, &answer) {
         Ok(k) => k,
         Err(own_signin::ExchangeError::Refused(..)) => return Ok(Err(Unfinished::CodeRefused)),
-        Err(own_signin::ExchangeError::Failed(why)) => {
-            console_error!("{}", json!({ "own-key-sign-in": provider, "no-key": why }));
+        Err(own_signin::ExchangeError::Failed(_)) => {
+            // the vendor's words, never (FIN-1108)
+            console_error!("{}", json!({ "own-key-sign-in": provider, "no-key": true }));
             return Ok(Err(Unfinished::NoKey));
         }
     };

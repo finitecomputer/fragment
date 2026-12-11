@@ -448,7 +448,7 @@ export function createSchedulesPage(page, h) {
         const chats = new Set();
         if (item.record?.chat) chats.add(item.record.chat);
         for (const r of res.records) {
-          if (r.scheduleId === item.scheduleId && r.body?.chat) chats.add(r.body.chat);
+          if (r.schedule === item.scheduleId && r.body?.chat) chats.add(r.body.chat);
         }
         for (const c of chats) await ensureWorkHistory(c, mine, force);
       }

@@ -22,6 +22,7 @@ use crate::error::{CellError, CellResult};
 use crate::fragment::json_response;
 use crate::js;
 use fragment_core::gather::Gathered;
+use fragment_core::host::Host;
 
 use super::*;
 
@@ -43,12 +44,14 @@ pub struct ComputerEgress;
 /// is_relay_header`): an answer the relay route did not make, which may be
 /// another's passed through (a fragment's, an app's). Headers are copied
 /// whole into a new set, since a fetched answer's own cannot be changed.
-fn unrelayed(resp: Response, computer: &str, route: &str, path: &str) -> Response {
+fn unrelayed(resp: Response, computer: &str, route: &str) -> Response {
     let forged: Vec<String> = resp.headers().keys().filter(|k| fragment_core::relay::is_relay_header(k)).collect();
     if forged.is_empty() {
         return resp;
     }
-    console_log!("{}", json!({ "egress": route, "computer": computer, "path": path, "dropped": forged }));
+    // how many, never their names (an answer's, which may hold anything)
+    // nor its path (what its agent reached: FIN-1108)
+    console_log!("{}", json!({ "egress": route, "computer": computer, "dropped": forged.len() }));
     let headers = Headers::new();
     for (k, v) in resp.headers().entries() {
         if !fragment_core::relay::is_relay_header(&k) {
@@ -66,7 +69,7 @@ impl ComputerEgress {
     pub async fn relay_closed(env: Env, computer: String, lease: String, bytes: f64) {
         let bytes = if bytes.is_finite() && bytes > 0.0 { bytes as u64 } else { 0 };
         if let Err(e) = tell(&env, &computer, &calls::RelayClose { lease, bytes }).await {
-            console_error!("{}", json!({ "computer": computer, "relay": "close unheard", "error": e.message }));
+            console_error!("{}", json!({ "computer": computer, "relay": "close unheard", "error": e.code }));
         }
     }
 
@@ -80,7 +83,7 @@ impl ComputerEgress {
         match call(&env, &computer, &calls::DiskHead { epoch, line }).await {
             Ok(answer) => js::to_js(&answer),
             Err(e) => {
-                console_error!("{}", json!({ "computer": computer, "disk": "head unheard", "error": e.message }));
+                console_error!("{}", json!({ "computer": computer, "disk": "head unheard", "error": e.code }));
                 js::to_js(&json!({ "refused": "the platform did not answer", "status": 503 }))
             }
         }
@@ -97,7 +100,7 @@ impl ComputerEgress {
         match call(&env, &computer, &calls::DiskUnusable { epoch, head, why, blank, unmountable }).await {
             Ok(answer) => js::to_js(&answer),
             Err(e) => {
-                console_error!("{}", json!({ "computer": computer, "disk": "unusable unheard", "error": e.message }));
+                console_error!("{}", json!({ "computer": computer, "disk": "unusable unheard", "error": e.code }));
                 js::to_js(&json!({ "taken": false }))
             }
         }
@@ -118,28 +121,42 @@ impl ComputerEgress {
         fragment_core::computer::fpac::HEAD_LINE_MAX_BYTES as f64
     }
 
-    pub async fn handle(request: worker_sys::web_sys::Request, env: Env, ctx: worker_sys::Context, computer: String, route: String, epoch: Option<f64>) -> worker_sys::web_sys::Response {
+    pub async fn handle(request: worker_sys::web_sys::Request, env: Env, ctx: worker_sys::Context, computer: String, route: String, epoch: Option<f64>, diagnose: Option<f64>) -> worker_sys::web_sys::Response {
         let req = Request::from(request);
         let ctx = Context::new(ctx);
         let (method, path) = (req.method().to_string(), req.path());
         // the life a disk start's route names (its props': entry.mjs)
         let epoch = epoch.filter(|e| e.is_finite() && *e >= 1.0).map(|e| e as u64);
+        // until when its owner lets Finite diagnose it (its props': FIN-1108)
+        let diagnose = diagnose.filter(|d| d.is_finite() && *d >= 1.0).map(|d| d as i64);
+        // a model call's agent, for its line
+        let agent = (route == "model").then(|| fragment_core::models::agent_named(req.headers().get(AGENT_HEADER).ok().flatten().as_deref(), req.headers().get("authorization").ok().flatten().as_deref()).ok()).flatten();
+        let t0 = js::now_ms();
         let answered = match route.as_str() {
             "api" => egress_api(req, &env, &ctx, &computer, epoch, false).await,
             "model" => egress_model(req, &env, &ctx, &computer).await,
-            "swap" => egress_swap(req, &env, &ctx, &computer).await,
+            "swap" => egress_swap(req, &env, &ctx, &computer, diagnose).await,
             "codestorage" => egress_codestorage(req, &env).await,
             r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
         };
         // one line per refusal (lesson 14): the guest's requests never reach
-        // wrangler's request log, being answered in-process
-        if let Err(e) = &answered {
-            console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "error": e.code, "message": e.message }));
-        } else if let Ok(r) = &answered {
-            if r.status_code() >= 400 {
-                console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "status": r.status_code() }));
-            }
-        }
+        // wrangler's request log, being answered in-process. A refusal is its
+        // computer's health, named by it with its code or status; its path,
+        // its words, and a model call's agent and time are what its agents
+        // did, only while its owner lets Finite diagnose it (FIN-1108)
+        let failed = match &answered {
+            Ok(r) if r.status_code() < 400 => None,
+            Ok(r) => Some(json!({ "egress": route, "computer": computer, "method": method, "status": r.status_code() })),
+            Err(e) => Some(json!({ "egress": route, "computer": computer, "method": method, "error": e.code })),
+        };
+        let now = js::now_ms();
+        let message = answered.as_ref().err().map(|e| e.message.clone());
+        let did = match route.as_str() {
+            "model" => json!({ "egress": "model", "computer": computer, "agent": agent, "path": path, "status": answered.as_ref().map(|r| r.status_code()).ok(), "message": message, "ms": now - t0 }),
+            _ if failed.is_some() => json!({ "path": path, "message": message }),
+            _ => Value::Null,
+        };
+        crate::diagnose::line(diagnose, now, failed.unwrap_or(Value::Null), did);
         // the egress's own refusal keeps its message, for this computer's
         // agent alone (docs/security/error-responses.md), never the
         // platform's mark; nor does any answer it passes on (`error::foreign`)
@@ -148,7 +165,7 @@ impl ComputerEgress {
         // (fragment_core::relay::HEADER): any other, a fragment's or an
         // app's passed through among them, is stripped of the family
         let relay_route = route == "api" && path == fragment_core::relay::ROUTE;
-        let resp = if relay_route { resp } else { unrelayed(resp, &computer, &route, &path) };
+        let resp = if relay_route { resp } else { unrelayed(resp, &computer, &route) };
         resp.into()
     }
 }
@@ -161,7 +178,6 @@ impl ComputerEgress {
 /// token names the code.storage the guest can reach: its egress's, on a
 /// local fleet (`egress_codestorage`).
 async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, epoch: Option<u64>, model_call: bool) -> CellResult<Response> {
-    let cfg = Config::from_env(env);
     let url = req.url()?;
     let path = url.path().to_string();
     match path.as_str() {
@@ -175,14 +191,14 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             // what its guest says of reaching what its agents need (FIN-1065,
             // FIN-1108): its names' pin and its DNS check, as changed, and its
             // calls that got no answer since its last read. Its owner is told
-            // (its Computer's notice); the line names no computer or agent, a
-            // count for the fleet's (Paul, 2026-12-05: no who-when records)
+            // (its Computer's notice); the line, its health, names its computer
+            // (FIN-1108: health lines name it, what its agents did doesn't)
             let word = |key: &str, words: &[&'static str]| url.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| words.iter().copied().find(|w| *w == v));
             let time = |key: &str| url.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<i64>().ok());
             let (pin, dns) = (word("pin", &["pinned", "theirs", "unpinned"]), word("dns", &["ok", "repinned", "failing"]));
             let (failed, lookups) = (number("failed"), number("lookups"));
             if pin.is_some() || dns.is_some() || failed.is_some() {
-                console_log!("{}", json!({ "guest": "reach", "pin": pin, "dns": dns, "failed": failed, "lookups": lookups }));
+                console_log!("{}", json!({ "guest": "reach", "computer": computer, "pin": pin, "dns": dns, "failed": failed, "lookups": lookups }));
             }
             let reach = fragment_core::computer::reach::Heard { dns: dns.map(str::to_string), dns_since: time("dnsSince"), failed_since: failed.filter(|n| *n > 0).and(time("failedSince")) };
             // its view, passed on to its guest as the computer wrote it
@@ -221,9 +237,36 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             headers.set("x-fragment-relay-ms", &fragment_core::relay::MS_MAX.to_string())?;
             return Ok(Response::empty()?.with_headers(headers));
         }
-        "/api/computer/keepalive" => {
+        // one of its agents keeps it awake for a job its turns leave running,
+        // or ends that (FIN-1198; docs/computers.md, "Awake holds"): asked
+        // from a turn, as the agent its header names, its computer's own
+        "/api/computer/awake" => {
+            let agent = req.headers().get(AGENT_HEADER)?.filter(|a| fragment_proto::valid_fragment_name(a)).ok_or_else(|| CellError::invalid("name the agent that asks (x-fragment-agent)"))?;
+            let held = match req.method() {
+                Method::Post => {
+                    let ask: fragment_proto::computer::AwakeAsk = serde_json::from_slice(&crate::read_body(&mut req, 1_024).await?).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+                    if let Some(why) = fragment_core::computer::awake_ask_refused(&ask.reason, ask.for_ms) {
+                        return Err(CellError::invalid(why));
+                    }
+                    call(env, computer, &calls::Awake { agent, reason: ask.reason, for_ms: ask.for_ms }).await?
+                }
+                Method::Delete => call(env, computer, &fragment_proto::computer::AwakeStop { agent, since: None }).await?,
+                _ => return Err(CellError::invalid("POST keeps it awake, DELETE ends that")),
+            };
+            return json_response(&held);
+        }
+        // the keepalive, and the notices socket (told which chat has news,
+        // keeping nothing awake): each the computer object's own WebSocket
+        "/api/computer/keepalive" | "/api/computer/notices" => {
+            let kind = path.trim_start_matches("/api/computer/");
+            // a page in the guest's browser could open it too (a browser
+            // names its page's origin on every WebSocket); the guest's own
+            // client names none
+            if kind == "notices" && req.headers().get("origin")?.is_some() {
+                return Err(CellError::new(ErrorCode::Forbidden, "the notices socket is the guest's own, not a page's"));
+            }
             let headers = Headers::new();
-            headers.set(KIND_HEADER, "keepalive")?;
+            headers.set(KIND_HEADER, kind)?;
             for k in ["upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"] {
                 if let Some(v) = req.headers().get(k)? {
                     headers.set(k, &v)?;
@@ -232,7 +275,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             headers.set("connection", "Upgrade")?;
             let mut init = RequestInit::new();
             init.with_method(Method::Get).with_headers(headers);
-            let inner = Request::new_with_init("https://computer.internal/keepalive", &init)?;
+            let inner = Request::new_with_init(&format!("https://computer.internal/{kind}"), &init)?;
             // the computer object's refusal, said to its guest as the edge says one
             let reference = crate::error::reference_of(&req)?;
             let answered = crate::routed::send(env, "COMPUTER", computer, inner).await?;
@@ -240,6 +283,23 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         }
         _ => {}
     }
+    as_agent(req, env, ctx, computer, model_call).await
+}
+
+/// A request as the agent its `x-fragment-agent` names, from `host` (the
+/// text of a computer whose guest sent it, or of the platform, whose
+/// runtime object did: `PlatformEgress`): the agent fragment signs it
+/// (NIP-98) only while that is its host (runs_on.rs `hosted_on`), and the
+/// router answers it as it would from the internet.
+pub(crate) async fn as_agent(mut req: Request, env: &Env, ctx: &Context, host: &str, model_call: bool) -> CellResult<Response> {
+    let cfg = Config::from_env(env);
+    let url = req.url()?;
+    let path = url.path().to_string();
+    let computer = match Host::parse(host) {
+        Some(Host::Computer(computer)) => Some(computer),
+        Some(Host::Platform) => None,
+        None => return Err(CellError::host(format!("{host:?} is no host"))),
+    };
     let agent = req.headers().get(AGENT_HEADER)?.ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "name the agent this acts as (x-fragment-agent)"))?;
     if !fragment_proto::valid_fragment_name(&agent) {
         return Err(CellError::invalid("x-fragment-agent names an agent fragment (<label>--<suffix>)"));
@@ -274,16 +334,17 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         _ if blob_put => vec![],
         _ => crate::read_body(&mut req, EGRESS_BODY_MAX_BYTES).await?,
     };
-    // a wake subscription is this computer's to ask for: the agent fragment
-    // that signs for it also records which computer it wakes
+    // a wake subscription is its host's to ask for, for an agent it runs:
+    // the agent fragment that signs for it names its identity, and each
+    // record wakes that agent (runs_on.rs)
     if method == Method::Post && path.ends_with("/subscriptions") {
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             if v["wake"] == true {
                 let fragment = target_fragment(&path).ok_or_else(|| CellError::invalid("a wake subscription is on a fragment"))?;
                 let channel = v["channel"].as_str().ok_or_else(|| CellError::invalid("name a channel"))?;
-                let who = crate::fragment::ask(env, &agent, "computer/identity", &json!({ "computer": computer })).await?;
+                let who = crate::fragment::ask(env, &agent, "computer/identity", &json!({ "host": host })).await?;
                 let identity = who["identity"].as_str().ok_or_else(|| CellError::host("the agent fragment named no identity"))?;
-                let body = json!({ "computer": computer, "identity": identity, "channel": channel });
+                let body = json!({ "agent": agent, "identity": identity, "channel": channel });
                 return json_response(&crate::fragment::ask(env, &fragment, "computer/subscribe", &body).await?);
             }
         }
@@ -293,7 +354,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         env,
         &agent,
         "computer/sign",
-        &json!({ "computer": computer, "method": method.as_ref(), "url": target, "payload": payload, "fragment": target_fragment(&path) }),
+        &json!({ "host": host, "method": method.as_ref(), "url": target, "payload": payload, "fragment": target_fragment(&path) }),
     )
     .await {
         // Only the model's signing preflight, before route() can dispatch
@@ -354,13 +415,14 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
     // docs/migrations.md). Each said in a line: a stalled move's computer
     // shows whether it was held. A hold that fails costs the read nothing:
     // the import's next word holds it.
-    if path.starts_with("/api/migrations/stages/") && answered.headers().has(crate::migrations::HEARD)? {
+    if let Some(computer) = computer.as_deref().filter(|_| path.starts_with("/api/migrations/stages/")).filter(|_| answered.headers().has(crate::migrations::HEARD).unwrap_or(false)) {
         match tell(env, computer, &calls::Worked {}).await {
             Ok(_) => console_log!("{}", json!({ "computer": computer, "import": "held" })),
-            Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.message })),
+            Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.code })),
         }
     }
-    if let Some(api) = fragment_core::codestorage::guest_api(&cfg.codestorage().api).filter(|_| storage_token && answered.status_code() == 200) {
+    // a computer's guest, which reaches code.storage on a local fleet through it
+    if let Some(api) = fragment_core::codestorage::guest_api(&cfg.codestorage().api).filter(|_| computer.is_some() && storage_token && answered.status_code() == 200) {
         let mut token: fragment_proto::StorageToken = answered.read_json().await?;
         token.api = api;
         return json_response(&token);
@@ -423,7 +485,7 @@ async fn egress_codestorage(mut req: Request, env: &Env) -> CellResult<Response>
 /// here, naming no agent (Hermes' `/model` asks it with no key and no
 /// header of ours): the ids every agent here may name
 /// (`Models::listed`), unmetered. Any other path is 404, unmetered.
-async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str) -> CellResult<Response> {
+pub(crate) async fn egress_model(mut req: Request, env: &Env, ctx: &Context, host: &str) -> CellResult<Response> {
     let (route, max) = match (req.method(), req.path().as_str()) {
         (Method::Post, "/v1/chat/completions") => ("/api/models/v1/chat/completions", crate::models::MODEL_BODY_MAX_BYTES),
         (Method::Post, "/v1/audio/transcriptions") => ("/api/models/v1/audio/transcriptions", fragment_core::transcribe::BODY_MAX_BYTES),
@@ -441,11 +503,13 @@ async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str
             headers.set(k, &v)?;
         }
     }
+    // its query goes on: `fragment`, the place the call is spent in (its cap)
+    let query = req.url()?.query().map(|q| format!("?{q}")).unwrap_or_default();
     let body = crate::read_body(&mut req, max).await?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(headers).with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
-    let api = Request::new_with_init(&format!("http://api.fragment.internal{route}"), &init)?;
-    egress_api(api, env, ctx, computer, None, true).await
+    let api = Request::new_with_init(&format!("http://api.fragment.internal{route}{query}"), &init)?;
+    as_agent(api, env, ctx, host, true).await
 }
 
 /// Whether `p` is its agent's person's Vault's: a key's placeholder whose
@@ -477,7 +541,7 @@ const HOP_HEADERS: [&str; 9] = ["connection", "keep-alive", "proxy-authorization
 /// (`uses::Used`; a shared key's charge in its hour here too,
 /// `computer/used`), in `wait_until`, never in the answer's way: a count
 /// lost is no call slowed (Paul, 2026-11-18).
-async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str) -> CellResult<Response> {
+async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str, diagnose: Option<i64>) -> CellResult<Response> {
     let cfg = Config::from_env(env);
     let url = req.url()?;
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
@@ -555,8 +619,130 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
         }
         payer = Some((agent, owner, identity));
     }
+    let swapped = Swapped {
+        method,
+        host,
+        path: url.path().to_string(),
+        query: url.query().map(str::to_string),
+        headers_in,
+        body,
+        answered,
+        vault_rows,
+        filled,
+        basic,
+        signed,
+        payer,
+        computer: Some(computer.to_string()),
+        waited: (grants_ms, own_ms),
+    };
+    send_swapped(swapped, cfg, env, ctx, diagnose).await
+}
+
+/// `PlatformEgress`'s `vendor` route: the platform's own agent's call to
+/// an operator key's host (a tool a skill declares, FiniteAgent's), as a
+/// computer's guest's swap is (`egress_swap`), but holding no placeholder:
+/// the platform places the key of the one catalog row that takes the host
+/// (`swap::platform_call`), so a row's deny and charges read it as a
+/// guest's. What the agent may use is its fragment's to grant, asked for
+/// the platform at each call (`computer/grants`), and someone else's open
+/// ask spends its owner's credit only as lent. It is charged to its owner
+/// through the one pipe (`send_swapped`). Only a computer counts a key's
+/// calls an hour, so a row that has them is refused here.
+pub(crate) async fn egress_vendor(mut req: Request, env: &Env, ctx: &Context) -> CellResult<Response> {
+    let cfg = Config::from_env(env);
+    let url = req.url()?;
+    if url.scheme() != "https" {
+        return Err(CellError::invalid("a vendor is called over https"));
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let agent = crate::finite_agent::calling_agent(&req)?;
+    let (row, placeholder, placed) = swap::platform_call(&cfg.providers, &host).map_err(|e| CellError::new(ErrorCode::Forbidden, e))?;
+    if row.calls_an_hour.is_some() {
+        return Err(CellError::new(ErrorCode::Forbidden, format!("{}'s calls are counted an hour on a computer: a platform agent doesn't call it", row.name)));
+    }
+    // what it asks in, and the key's place: nothing else it sent goes on
+    let mut headers_in: Vec<(String, String)> = req.headers().entries().filter(|(name, _)| name == "content-type" || name == "accept").collect();
+    headers_in.push(placed);
+    let method = req.method();
+    let body = match method {
+        Method::Get | Method::Head => vec![],
+        _ => crate::read_body(&mut req, EGRESS_BODY_MAX_BYTES).await?,
+    };
+    let (identity, owner) = crate::finite_agent::whose(env, &agent).await?;
+    let asked_at = js::now_ms();
+    let ask = json!({ "computer": fragment_core::host::PLATFORM, "identity": identity });
+    let grants: fragment_core::grants::Grants = crate::routed::ask_object(env, "FRAGMENT", &agent, "computer/grants", &ask).await?;
+    if !grants.valid() {
+        return Err(CellError::host(format!("{agent} answered grants no agent may hold")));
+    }
+    let grants_ms = Some(js::now_ms() - asked_at);
+    if let Some(ask) = permit::lend_asks(grants.lend.unwrap_or(fragment_proto::Lend::OWNER), Lent::Spend) {
+        let unasked = format!("{agent}'s owner hasn't lent it their credit for someone else's ask here");
+        return Err(crate::owner_ask::refused(env, &agent, None, (&owner, true), crate::owner_ask::lend_card(ask), &unasked).await);
+    }
+    if !grants.may_use(&row.name) {
+        return Err(CellError::new(ErrorCode::Forbidden, format!("{agent} may not use {}: its owner narrowed what it may use", row.name)));
+    }
+    let key = crate::keys::operator_key(env, &row.name).await?;
+    if key.is_empty() || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(CellError::new(ErrorCode::UpstreamFailed, format!("{}'s credential is not a printable token", row.name)));
+    }
+    let swapped = Swapped {
+        method,
+        host,
+        path: url.path().to_string(),
+        query: url.query().map(str::to_string),
+        headers_in,
+        body,
+        answered: vec![(placeholder, key)],
+        vault_rows: vec![],
+        filled: vec![],
+        basic: None,
+        signed: false,
+        payer: Some((agent, owner, identity)),
+        computer: None,
+        waited: (grants_ms, None),
+    };
+    send_swapped(swapped, cfg, env, ctx, None).await
+}
+
+/// A swap, planned from its request's parts as they came: the credentials
+/// resolved for its placeholders (`answered`, a Vault's `vault_rows` and
+/// what it `filled`), whose ledger its keys' calls go on (`payer`: agent
+/// fragment, owner, identity), and where it came from (`computer`: the
+/// computer whose guest sent it; none, the platform's own agent,
+/// `egress_vendor`).
+struct Swapped {
+    method: Method,
+    host: String,
+    path: String,
+    query: Option<String>,
+    headers_in: Vec<(String, String)>,
+    body: Vec<u8>,
+    answered: Vec<(Placeholder, String)>,
+    vault_rows: Vec<catalog::Provider>,
+    filled: Vec<(String, String)>,
+    /// A Vault's secret that goes as a half of basic auth, if one does.
+    basic: Option<String>,
+    signed: bool,
+    payer: Option<(String, String, String)>,
+    computer: Option<String>,
+    /// How long it waited on the agent's fragment's grants, and on its
+    /// person's Vault, from one start.
+    waited: (Option<i64>, Option<i64>),
+}
+
+/// `swapped`, sent: each credential in its place (`Plan::apply`), gated
+/// on its payer's standing, its answer's echoes of what it carried hidden,
+/// and each operator key's call charged to its payer and counted as its
+/// agent's, after the answer (`egress_swap`'s account). One pipe for a
+/// computer's guest and the platform's own agent.
+async fn send_swapped(swapped: Swapped, cfg: &'static Config, env: &Env, ctx: &Context, diagnose: Option<i64>) -> CellResult<Response> {
+    let Swapped { method, host, path, query: query_in, headers_in, body, answered, vault_rows, mut filled, basic, signed, payer, computer, waited: (grants_ms, own_ms) } = swapped;
+    let query = query_in.as_ref().map(|q| format!("?{q}")).unwrap_or_default();
+    let refused = |e: swap::SwapError| CellError::new(e.code(), e.to_string());
     let catalog = cfg.providers.with(vault_rows);
-    let plan = Plan::of(method.as_ref(), &headers_in, url.query(), url.path(), &catalog, &host).map_err(refused)?;
+    let plan = Plan::of(method.as_ref(), &headers_in, query_in.as_deref(), &path, &catalog, &host).map_err(refused)?;
     if signed && plan.wanted.len() > 1 {
         return Err(CellError::invalid("a request a Vault signs carries no other placeholder: its signature covers the request as it is sent"));
     }
@@ -564,7 +750,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
     if secrets.len() != plan.wanted.len() {
         return Err(CellError::host("the computer resolved fewer credentials than were asked for"));
     }
-    let out_parts = plan.apply(&headers_in, url.query(), &catalog, &secrets);
+    let out_parts = plan.apply(&headers_in, query_in.as_deref(), &catalog, &secrets);
     // a Vault's half of basic auth goes as the header's base64, which a
     // short password's own spellings would not name: named whole too
     if let Some(name) = &basic {
@@ -590,9 +776,9 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
     let target = match &cfg.swap_upstream {
         Some(upstream) => {
             headers.set("x-fragment-upstream-host", &host)?;
-            format!("{upstream}{}{query}", url.path())
+            format!("{upstream}{path}{query}")
         }
-        None => format!("https://{host}{}{query}", url.path()),
+        None => format!("https://{host}{path}{query}"),
     };
     let mut init = RequestInit::new();
     // a redirect is the guest's to follow: followed here, it would carry
@@ -614,30 +800,38 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
     limited.dedup();
     let out = Fetch::Request(out);
     let fetch = out.send();
-    let sent = match limited.is_empty() {
-        true => fetch.await,
-        false => {
+    let sent = match (limited.is_empty(), &computer) {
+        // the platform's own agent calls no key its row counts an hour
+        // (`egress_vendor` refuses one)
+        (true, _) | (false, None) => fetch.await,
+        (false, Some(computer)) => {
             let called = calls::Called { providers: limited };
             let (sent, counted) = futures_util::future::join(fetch, tell(env, computer, &called)).await;
             if let Err(e) = counted {
-                console_error!("{}", json!({ "event": "pipe.uncounted", "computer": computer, "providers": called.providers, "error": e.message }));
+                // which providers only while it is diagnosed: what its agents called
+                crate::diagnose::failed(diagnose, js::now_ms(), json!({ "event": "pipe.uncounted", "computer": computer, "error": e.code }), json!({ "providers": called.providers }));
             }
             sent
         }
     };
     let sent = sent.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("{host} did not answer: {e}")));
     let status = sent.as_ref().ok().map(Response::status_code);
-    // one line per swap (lesson 14), naming the providers, never a tag or a value
+    // one line per swap (lesson 14), never a tag or a value: what it
+    // reached and with which credentials is what its agent did, only while
+    // its owner lets Finite diagnose it, its computer named always only
+    // when it failed (its health: FIN-1108)
     if !plan.is_empty() {
         let names: Vec<String> = plan.wanted.iter().map(Placeholder::named).collect();
-        console_log!("{}", json!({ "egress": "swap", "computer": computer, "host": host, "method": method.as_ref(), "credentials": names, "status": status, "grantsMs": grants_ms, "ownMs": own_ms }));
+        let failed = !status.is_some_and(|s| s < 400);
+        let health = failed.then(|| json!({ "egress": "swap", "computer": computer, "method": method.as_ref(), "status": status }));
+        crate::diagnose::line(diagnose, js::now_ms(), health.unwrap_or(Value::Null), json!({ "egress": "swap", "computer": computer, "host": host, "method": method.as_ref(), "credentials": names, "status": status, "grantsMs": grants_ms, "ownMs": own_ms }));
     }
     // what each key's charges read (FIN-616): a header as its vendor sent
     // it, and a JSON pointer in the answer's one pass (`pipe::answer`)
     let rows: Vec<&'static catalog::Provider> = keys.iter().filter_map(|p| cfg.providers.named(&p.provider, p.connection)).collect();
     // a path no charge can read plainly (a row with no charges or deny
     // takes one) is for no charge, and its row's own price a call
-    let (methods, segments) = swap::call_of(method.as_ref(), &headers_in, url.path()).unwrap_or_else(|| (vec![method.as_ref()], vec![]));
+    let (methods, segments) = swap::call_of(method.as_ref(), &headers_in, &path).unwrap_or_else(|| (vec![method.as_ref()], vec![]));
     let for_call = |c: &&catalog::Charge| c.calls.iter().any(|d| methods.iter().any(|m| d.matches(m, &segments)));
     let mut pointers: Vec<String> = vec![];
     // only the charges for this call: a header's charge waits on no body
@@ -671,7 +865,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
         // a Vault's secret is no catalog row to count (its own uses are Later: FIN-466)
         let named: Vec<Placeholder> = plan.wanted.iter().filter(|p| cfg.providers.named(&p.provider, p.connection).is_some()).cloned().collect();
         let keys: Vec<Placeholder> = keys.into_iter().cloned().collect();
-        let (env, computer, method) = (env.clone(), computer.to_string(), method.as_ref().to_string());
+        let (env, method) = (env.clone(), method.as_ref().to_string());
         ctx.wait_until(async move {
             let numbers = said.await;
             let said = |c: &catalog::Charge| match (&c.header, &c.json) {
@@ -686,7 +880,9 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
             let used: Vec<(Placeholder, Option<Usage>)> = keys.into_iter().map(|p| (p.clone(), charged(&p))).collect();
             for (p, _) in used.iter().filter(|(_, usage)| usage.is_none()) {
                 // none of its charges priced it: charged nothing, said so
-                console_log!("{}", json!({ "event": "pipe.uncharged", "provider": p.provider, "host": host, "method": method, "status": answered, "headers": answer_headers }));
+                // where it went, and its answer's header names, only while its
+                // owner lets Finite diagnose it (FIN-1108)
+                crate::diagnose::line(diagnose, js::now_ms(), json!({ "event": "pipe.uncharged", "provider": p.provider, "method": method, "status": answered }), json!({ "computer": computer, "host": host, "headers": answer_headers }));
             }
             let at = js::now_ms();
             let uses: Vec<uses::Use> = named
@@ -697,7 +893,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
                     uses::Use { provider: p.provider.clone(), micros }
                 })
                 .collect();
-            let bill = |usage| (crate::pipe::Bill { payer: owner.clone(), reference: format!("key:{computer}:{}", js::random_hex::<12>()), agent: Some(identity.clone()), fragment: None, computer: Some(computer.clone()) }, Some(usage));
+            let bill = |usage| (crate::pipe::Bill { payer: owner.clone(), reference: format!("key:{}:{}", computer.as_deref().unwrap_or("platform"), js::random_hex::<12>()), agent: Some(identity.clone()), fragment: None, computer: computer.clone() }, Some(usage));
             crate::pipe::settle(&env, used.into_iter().filter_map(|(_, usage)| usage.map(bill)).collect()).await;
             if uses.is_empty() {
                 return;
@@ -706,7 +902,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
             // told as a notice (`uses::count`)
             let counted = Used { agent, at_ms: at, uses };
             if let Err(e) = crate::ledger::ask(&env, &owner, &counted).await {
-                console_error!("{}", json!({ "egress": "swap", "used": e.message }));
+                console_error!("{}", json!({ "egress": "swap", "computer": computer, "used": "failed", "error": e.code }));
             }
         });
     }

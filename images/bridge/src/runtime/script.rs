@@ -59,19 +59,29 @@
 //!   instead, which a save's compressor shrinks to almost nothing (a
 //!   stand-in store that holds no big object still saves many GB of them).
 //!   The reply: `filled <path> <bytes>`, or `fill refused: <why>`;
+//! - `crowd <MiB>`: the container's disk left with at most `<MiB>` MiB
+//!   free, by a file outside the data, allocated and never written (no
+//!   save holds it; a container snapshot may): a computer whose restored
+//!   `/data` takes its disk, whose move onto a disk waits for room
+//!   (FIN-1204). It replaces the one before, so more MiB than are free
+//!   takes nothing back; it never leaves less than 256 MiB free. Refused
+//!   on a disk bigger than a container's own (this host's, under Docker).
+//!   The reply: `crowded <bytes free>`, or
+//!   `crowd refused: <why>`;
 //! - `write <path> <text>`: the text in the file `<path>` under the data
 //!   root (`/data`), and `read <path>`: that file's text, or `none` (what a
 //!   save kept, and left out);
 //! - `think <text>`: one model call through the computer's model intercept
-//!   (`$FRAGMENT_MODEL`, the cheap tier, as the agent): the reply is the
-//!   model's answer; `think as <key> <text>` names its agent by its key
-//!   alone, `Authorization: Bearer <key>`, as an OpenAI SDK does; `think on
-//!   <model> <text>` names `<model>` (a model's id, or any name) instead of
-//!   the cheap tier;
+//!   (`$FRAGMENT_MODEL`, naming no model: the deployment's default route,
+//!   as the agent): the reply is the model's answer; `think as <key>
+//!   <text>` names its agent by its key alone, `Authorization: Bearer
+//!   <key>`, as an OpenAI SDK does; `think on <model> <text>` names
+//!   `<model>` (a model's id, or any name);
 //! - `models`: what the intercept lists (`GET /v1/models`, no agent named:
-//!   as Hermes' `/model` asks it) and what the computer's view names by the
-//!   route's names (`GET /api/computer`'s `models`): the reply is `models:
-//!   <ids, comma between>; given: <the view's, as JSON>`;
+//!   as Hermes' `/model` asks it) and the deployment's routes as the
+//!   computer's view lists them (`GET /api/computer`'s `models`, as this
+//!   image reads them): the reply is `models: <ids, comma between>; given:
+//!   <the view's, as JSON>`;
 //! - `transcribe <words> [as <key>] [header <agent>]`: a voice memo that
 //!   says `<words>` (a WAV the Workers AI fake reads them from) sent through
 //!   the intercept as an OpenAI SDK sends one, `POST
@@ -109,9 +119,9 @@
 //!   linked`, `door said <seq>`, `door bound`, `door poked <what>` (and
 //!   `, its share link shown` when the answer holds it), or `door
 //!   refused: <why>`;
-//! - `vault-ask <name> <host|-> <why>`: its person asked for a secret
-//!   with the fragment CLI, `fragment vault ask <name> --to <host> --why
-//!   <why>` (`-`: no host), as the agent,
+//! - `vault-ask [--replace] <name> <host|-> <why>`: its person asked for a
+//!   secret with the fragment CLI, `fragment vault ask <name> --to <host>
+//!   --why <why> [--replace]` (`-`: no host), as the agent,
 //!   the turn waiting on their card: the reply is `vault-asked <state>
 //!   <placeholder, or none>`, or `vault-ask refused: <why>`;
 //! - `ask <agent> <words>`: another agent of its computer asked `<words>`
@@ -245,6 +255,44 @@ pub async fn write_at_stop() {
     }
 }
 
+/// How long `linger-at-stop` keeps its bridge up past its disk's final
+/// flush, in seconds (0: not asked), and when that ends, once its first
+/// exit path reached it.
+static LINGER_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LINGER_UNTIL: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
+/// The most `linger-at-stop` asks: past any unsaved bound a lane runs.
+const LINGER_S_MAX: u64 = 3_600;
+
+/// `linger-at-stop <seconds>`: its bridge stays up that long past its
+/// disk's final flush, at most `LINGER_S_MAX`, as a guest that has shipped
+/// everything and posted its clean head but does not exit (FIN-1194's
+/// lane). The stub's bridge is its container's init, so its container
+/// stays up with it, until the platform destroys it.
+fn linger_at_stop(rest: &str) -> String {
+    match rest.parse::<u64>() {
+        Ok(s) if (1..=LINGER_S_MAX).contains(&s) => {
+            LINGER_S.store(s, std::sync::atomic::Ordering::SeqCst);
+            format!("linger at stop: {s} s")
+        }
+        _ => format!("say `linger-at-stop <seconds>`, 1 to {LINGER_S_MAX}"),
+    }
+}
+
+/// The wait `linger-at-stop` asked for, made now (its bridge's stop, past
+/// its final flush): every exit path that reaches it waits until the same
+/// end, counted from the first. Nothing when none was asked.
+pub async fn linger() {
+    let s = LINGER_S.load(std::sync::atomic::Ordering::SeqCst);
+    if s == 0 {
+        return;
+    }
+    let until = *LINGER_UNTIL.get_or_init(|| {
+        crate::ev!("script.linger_at_stop", { "s": s });
+        tokio::time::Instant::now() + Duration::from_secs(s)
+    });
+    tokio::time::sleep_until(until).await;
+}
+
 /// `fill-data <path> <MiB> [text]`: a file of that many MiB under the data
 /// root, at most `FILL_MIB_MAX`, of bytes that do not compress, or with
 /// `text` of numbered lines that do.
@@ -316,6 +364,57 @@ async fn fill_files(root: &std::path::Path, rest: &str) -> String {
         Ok(Ok(())) => format!("filled {rel} {count} files"),
         Ok(Err(e)) => format!("fill refused: {e}"),
         Err(e) => format!("fill refused: {e}"),
+    }
+}
+
+/// Where `crowd` allocates, outside the data: on the container's own disk.
+const CROWD: &str = "/var/tmp/fragment-crowd";
+/// The biggest disk `crowd` takes: a container's own is 20 GB at most
+/// (Containers' most); a bigger one is its host's, never crowded.
+const CROWD_DISK_MAX: u64 = 32_000_000_000;
+/// The least `crowd` leaves free (MiB): never a full disk (Codex on FIN-1204).
+const CROWD_LEFT_MIN_MIB: u64 = 256;
+
+/// `crowd <MiB>`: the disk holding `at` left with at most that many MiB
+/// free by the file `at`, allocated (`fallocate`, at once, no byte
+/// written), replacing any made before; refused on a disk past `disk_max`.
+async fn crowd(at: &std::path::Path, rest: &str, disk_max: u64) -> String {
+    let Some(mib) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).filter(|n| (CROWD_LEFT_MIN_MIB..=1 << 20).contains(n)) else {
+        return format!("say `crowd <MiB>`, {CROWD_LEFT_MIN_MIB} at least");
+    };
+    let at = at.to_path_buf();
+    let crowded = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        use std::os::fd::AsRawFd;
+        let _ = std::fs::remove_file(&at);
+        let dir = at.parent().ok_or("no folder")?;
+        let room = || -> Result<(u64, u64), String> {
+            let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+            // SAFETY: statvfs fills the struct it is given, for a NUL-ended path.
+            let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(c.as_ptr(), &mut v) } != 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            Ok(((v.f_blocks as u64).saturating_mul(v.f_frsize as u64), (v.f_bavail as u64).saturating_mul(v.f_frsize as u64)))
+        };
+        let (total, free) = room()?;
+        if total > disk_max {
+            return Err(format!("a disk of {total} bytes is no container's own"));
+        }
+        let take = free.saturating_sub(mib << 20);
+        if take > 0 {
+            let f = std::fs::File::create(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+            // SAFETY: an open file's descriptor; a plain syscall.
+            if unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, take as libc::off_t) } != 0 {
+                return Err(format!("fallocate: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Ok(room()?.1)
+    })
+    .await;
+    match crowded {
+        Ok(Ok(free)) => format!("crowded {free}"),
+        Ok(Err(e)) => format!("crowd refused: {e}"),
+        Err(e) => format!("crowd refused: {e}"),
     }
 }
 
@@ -560,7 +659,7 @@ trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
 
 /// One model call, `said` as the user's message, on `on` (a model's id or
-/// a name; the cheap tier unless named), as `agent`, named by its
+/// a name; none named, the default route), as `agent`, named by its
 /// `x-fragment-agent`, or by `key` alone (`Authorization: Bearer <key>`):
 /// the answer's text.
 async fn think(agent: &str, key: Option<&str>, on: Option<&str>, said: &str) -> Result<String, String> {
@@ -570,7 +669,11 @@ async fn think(agent: &str, key: Option<&str>, on: Option<&str>, said: &str) -> 
 
     let model = std::env::var("FRAGMENT_MODEL").map_err(|_| "no FRAGMENT_MODEL".to_string())?;
     let base = crate::net::Base::parse(&model)?;
-    let body = serde_json::json!({ "model": on.unwrap_or("cheap"), "messages": [{ "role": "user", "content": said }] }).to_string();
+    let mut body = serde_json::json!({ "messages": [{ "role": "user", "content": said }] });
+    if let Some(on) = on {
+        body["model"] = on.into();
+    }
+    let body = body.to_string();
     let named = match key {
         Some(k) => ("authorization", format!("Bearer {k}")),
         None => ("x-fragment-agent", agent.to_string()),
@@ -684,16 +787,24 @@ async fn ask_another(agent: &crate::runtime::Agent, chat: &str, turn: &str, rest
 /// CLI a minute past: this a little more.
 const VAULT_ASK_WAIT: Duration = Duration::from_secs(12 * 60);
 
-/// `vault-ask <name> <host|-> <why>`: the CLI's ask, as the agent
-/// (`vault-ask-nowait`: `--no-wait`, answered with the ask's id and link).
+/// `vault-ask [--replace] <name> <host|-> <why>`: the CLI's ask, as the
+/// agent (`vault-ask-nowait`: `--no-wait`, answered with the ask's id and
+/// link; `--replace`: a secret its person keeps, asked to be replaced).
 async fn vault_ask(agent: &crate::runtime::Agent, rest: &str, no_wait: bool) -> String {
+    let (replace, rest) = match rest.trim().strip_prefix("--replace ") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
     let mut words = rest.trim().splitn(3, char::is_whitespace);
     let (Some(name), Some(host), Some(why)) = (words.next(), words.next(), words.next()) else {
-        return "say `vault-ask <name> <host|-> <why>`".into();
+        return "say `vault-ask [--replace] <name> <host|-> <why>`".into();
     };
     let mut args = vec!["--json", "vault", "ask", name, "--why", why.trim()];
     if host != "-" {
         args.extend(["--to", host]);
+    }
+    if replace {
+        args.push("--replace");
     }
     if no_wait {
         args.push("--no-wait");
@@ -1120,11 +1231,17 @@ async fn turn(cfg: ScriptConfig, ts: TurnStart, mut rx: mpsc::Receiver<Heard>, e
     if let Some(rest) = ts.text.strip_prefix("at-stop ") {
         reply = at_stop(&cfg.data, rest.trim());
     }
+    if let Some(rest) = ts.text.strip_prefix("linger-at-stop ") {
+        reply = linger_at_stop(rest.trim());
+    }
     if let Some(rest) = ts.text.strip_prefix("fill-data ") {
         reply = fill_data(&cfg.data, rest.trim()).await;
     }
     if let Some(rest) = ts.text.strip_prefix("fill-files ") {
         reply = fill_files(&cfg.data, rest.trim()).await;
+    }
+    if let Some(rest) = ts.text.strip_prefix("crowd ") {
+        reply = crowd(std::path::Path::new(CROWD), rest.trim(), CROWD_DISK_MAX).await;
     }
     if let Some(rest) = ts.text.strip_prefix("read ") {
         reply = read_data(&cfg.data, rest.trim()).await;
@@ -1361,6 +1478,16 @@ mod tests {
         }
     }
 
+    /// `linger-at-stop`'s seconds: 1 to `LINGER_S_MAX`; anything else is
+    /// refused, saying how.
+    #[test]
+    fn linger_at_stop_takes_its_seconds_within_its_bound() {
+        for bad in ["", "0", "-1", "x", "1.5", "3601"] {
+            assert!(linger_at_stop(bad).starts_with("say `linger-at-stop"), "{bad}");
+        }
+        assert_eq!(linger_at_stop("2400"), "linger at stop: 2400 s");
+    }
+
     /// A rule is a word said, never text a word carries: `slowly` and
     /// `[SILENT]` say theirs; a token or a URL with one inside says none.
     #[test]
@@ -1440,6 +1567,16 @@ mod tests {
         assert!(fill_files(&root, "../escape 1").await.starts_with("fill refused"));
         assert!(fill_files(&root, "many 0").await.starts_with("say `fill-files"));
         assert!(fill_files(&root, "many 200001").await.starts_with("say `fill-files"));
+        // crowd: never on a disk bigger than a container's own (this one's,
+        // here); where it may, its file takes what is free past the MiB said
+        let at = root.join("crowd");
+        assert!(crowd(&at, "512", 1).await.starts_with("crowd refused: a disk of"), "a host's disk is never crowded");
+        assert!(!at.exists());
+        assert!(crowd(&at, "many", u64::MAX).await.starts_with("say `crowd <MiB>`"));
+        assert!(crowd(&at, "0", u64::MAX).await.starts_with("say `crowd <MiB>`"), "never a full disk");
+        assert!(!at.exists());
+        let free = crowd(&at, &(1 << 20).to_string(), u64::MAX).await;
+        assert!(free.starts_with("crowded ") && !at.exists(), "a disk with less free than that: nothing taken ({free})");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -14,7 +14,8 @@ impl ComputerCell {
     /// `hang-backups {ms}` makes its container's backups never answer, as a
     /// sick one's (r4, r6), and bounds its saves' backups by `ms` (0: its
     /// shim back); `hold-saves {on}` holds each save before its backups
-    /// until it is let go (`on: false`), within their budget; `alive-check
+    /// until it is let go (`on: false`), within their budget, and
+    /// `hold-work {on}` past its home's, before its work's; `alive-check
     /// {ms, freeze}` makes its next start wait
     /// `ms` for its guest to read its view, as a start from a snapshot does,
     /// with `freeze` its guest stopped so it never does (#362); `always-on
@@ -48,6 +49,10 @@ impl ComputerCell {
     /// `fpac` reads its disk's row; `fpac-head {head}`, asleep, makes
     /// `head` its disk's newest, the head it had the one before, as a life
     /// whose last head will not open leaves it;
+    /// `clean-age {ms?}` keeps its disk's cleaner off objects younger than
+    /// `ms` alone (none: a day); `clean` makes its cleaner's pass now;
+    /// `compact {ms?}` its disk's compaction now (`compact_ask`), its head
+    /// posted `ms` after the cleaner's answer (a wake meanwhile wins);
     /// `stored {ms?, on?}` reads its count of what it keeps in the bucket as
     /// it stands; `ms` puts its last count that much earlier (a day passing)
     /// and, as `on: true`, has its alarm count and send at once (its pause
@@ -108,6 +113,14 @@ impl ComputerCell {
                 console_log!("{}", json!({ "computer": id, "lever": "hold-saves", "on": on }));
                 Ok(json!({ "computer": id, "holdSaves": on }))
             }
+            "hold-work" => {
+                // its saves wait past their home's backup, before their
+                // work's, while on (off: the one waiting goes on)
+                let on = b.on.ok_or_else(|| CellError::invalid("hold-work names on: true or false"))?;
+                if on { self.set_meta(MetaKey::HoldWork, "1")? } else { self.delete_meta(MetaKey::HoldWork)? }
+                console_log!("{}", json!({ "computer": id, "lever": "hold-work", "on": on }));
+                Ok(json!({ "computer": id, "holdWork": on }))
+            }
             "snapshot-bound" => {
                 // its next sleep's snapshot is given `ms`, as one after a
                 // slow save is (0: what its sleep leaves it)
@@ -148,10 +161,15 @@ impl ComputerCell {
                 console_log!("{}", json!({ "computer": id, "lever": b.op, "ms": ms }));
                 Ok(json!({ "computer": id, "slowTell": ms }))
             }
-            "fail-starts" | "fail-takeover-destroys" => {
+            "fail-starts" | "fail-takeover-destroys" | "fail-unhold" => {
                 // the next `times` starts fail with their container up, or
-                // the next takeovers' destroys leave it running (0: none)
-                let key = if b.op == "fail-starts" { MetaKey::FailStarts } else { MetaKey::FailTakeOverDestroys };
+                // the next takeovers' destroys leave it running, or the next
+                // let-gos of a hold fail before their `rm` (0: none)
+                let key = match b.op.as_str() {
+                    "fail-starts" => MetaKey::FailStarts,
+                    "fail-unhold" => MetaKey::FailUnhold,
+                    _ => MetaKey::FailTakeOverDestroys,
+                };
                 let times = b.times.filter(|t| *t <= LEVER_FAILS_MAX).ok_or_else(|| CellError::invalid("it names its times, 0 to 10"))?;
                 self.set_meta(key, &times.to_string())?;
                 Ok(json!({ "computer": id }))
@@ -366,7 +384,7 @@ impl ComputerCell {
                 // computers share their host's disk, which never fills
                 let (total, free) = b.total.zip(b.free).filter(|(t, f)| *t > 0 && f <= t).ok_or_else(|| CellError::invalid("disk names its total and free bytes, free at most total"))?;
                 let d = fragment_core::computer::ComputerDisk { total, free, at: self.now(), generation: self.lifecycle()?.generation(), data: b.data };
-                let kept = self.update_saves(|s| s.measured(d))?;
+                let kept = self.disk_measured(d)?;
                 console_log!("{}", json!({ "computer": id, "lever": "disk", "total": total, "free": free, "data": b.data, "kept": kept }));
                 Ok(json!({ "computer": id, "disk": d, "kept": kept }))
             }
@@ -394,6 +412,9 @@ impl ComputerCell {
                 v["hangBackups"] = json!(self.meta(MetaKey::HangBackups)?.and_then(|n| n.parse::<i64>().ok()).unwrap_or(0));
                 v["holdSaves"] = json!(self.meta(MetaKey::HoldSaves)?.is_some());
                 v["stallUnhold"] = json!(self.meta(MetaKey::StallUnhold)?.is_some());
+                // a lever's hold on its work: "1" set, "waiting" with a save at it
+                v["holdWork"] = json!(self.meta(MetaKey::HoldWork)?);
+                v["failUnhold"] = json!(self.meta(MetaKey::FailUnhold)?.and_then(|n| n.parse::<u32>().ok()).unwrap_or(0));
                 // a lever's slow snapshot not yet taken (taken as it begins)
                 v["slowSnapshot"] = json!(self.meta(MetaKey::SlowSnapshot)?.is_some());
                 // a lever's slow tell not yet taken (taken as its wait begins)
@@ -404,6 +425,49 @@ impl ComputerCell {
                 v["offset"] = json!(self.clock().offset_ms);
                 v["alarm"] = json!(self.alarm_due().await?);
                 Ok(v)
+            }
+            "clean-age" => {
+                // its disk's cleaner keeps objects younger than `ms` (a test
+                // fleet's disk has nothing a day old); none: the day again
+                match b.ms {
+                    Some(ms) => self.set_meta(MetaKey::CleanAge, &ms.to_string())?,
+                    None => self.delete_meta(MetaKey::CleanAge)?,
+                }
+                Ok(json!({ "computer": id, "cleanAgeMs": b.ms }))
+            }
+            "clean" => {
+                // its disk's cleaner's pass now, as its alarm asks it: none
+                // when one may not run (awake, its head not clean, no
+                // cleaner), and never during its storage's turn
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count or a cleaner's pass is under way: ask again"));
+                }
+                let Some(ask) = self.clean_ask(&id)? else { return Ok(json!({ "computer": id, "cleaned": null })) };
+                self.counting.set(true);
+                let _ends = Ends(self.counting.clone());
+                let done = crate::cleaner::ask(&self.env, &ask).await?;
+                Ok(json!({ "computer": id, "cleaned": done, "delete": ask.delete }))
+            }
+            "compact" => {
+                // its disk's compaction now, as its alarm asks it after a
+                // cleaner's pass: none when one may not run; `ms`, its head
+                // posted that long after its answer, on its clock (a wake
+                // meanwhile wins)
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count or a cleaner's pass is under way: ask again"));
+                }
+                let Some(ask) = self.compact_ask(&id)? else { return Ok(json!({ "computer": id, "compacted": null })) };
+                self.counting.set(true);
+                let _ends = Ends(self.counting.clone());
+                let done = crate::cleaner::ask_compact(&self.env, &ask).await?;
+                if let Some(ms) = b.ms.filter(|ms| *ms > 0) {
+                    self.wait_clock(i64::from(ms)).await;
+                }
+                let head = match &done.head {
+                    Some(line) => self.disk_head(ask.epoch, line)?,
+                    None => Value::Null,
+                };
+                Ok(json!({ "computer": id, "epoch": ask.epoch, "compacted": done, "head": head }))
             }
             "stored" => {
                 let stored = match (b.on, b.ms) {
@@ -429,7 +493,9 @@ impl ComputerCell {
                     (None, None) => self.stored()?,
                 };
                 let owed = stored.owed_batch(&id).map(|b| b.rows);
-                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed }))
+                // and its disk's writes, as charged up to and owed
+                let written = written_of(&self.sql())?.map(|w| json!({ "settled": w.settled, "open": w.open.iter().map(|(e, o)| json!([e, o.bytes, o.objects, o.newer_at])).collect::<Vec<_>>(), "n": w.n, "owed": w.owed_batch(&id).map(|b| b.rows) }));
+                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed, "written": written }))
             }
             // its last count's disk bytes, as a test fleet sets them (no
             // test writes a disk tens of GB big): what its owner's view

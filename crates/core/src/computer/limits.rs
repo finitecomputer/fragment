@@ -19,9 +19,10 @@ pub const WONT_WAKE_RETRY_MS: i64 = 30 * 60_000;
 /// and a save's steps run inside the alarm whose events asked for them
 /// (the cell's `drive_events`): an idle sleep's hold, save and stop, an
 /// awake save's hold, save and unhold, all in one. Each of a computer's
-/// drives is bounded to fit it (cell/src/computer.rs); a request may run
-/// several, one start after another (`STARTS_OWED_MAX`), and a self-hosted
-/// box's runtime gives each handler room for them (crates/box).
+/// drives is bounded to fit it (cell/src/computer.rs), a request's as an
+/// alarm's: each start its events leave due is the next alarm's, never
+/// made in what is left of a drive, so a self-hosted box's runtime gives
+/// each handler this wall and a minute (crates/box).
 pub const ALARM_WALL_MS: i64 = 15 * 60_000;
 /// A start that has not reported ready by then has failed: a new image's
 /// first pull at a location takes 24–40 s (spike S3b), and a start from a
@@ -54,6 +55,17 @@ pub const STORED_PASS_MS: i64 = 30_000;
 /// this time.
 pub const STORED_LIST_MS: i64 = 20_000;
 const _: () = assert!(STORED_LIST_MS < STORED_PASS_MS && STORED_PASS_MS < STORED_EVERY_MS, "a listing fits its pass, and a pass its day");
+/// Its disk's cleaner's pass (cell/src/cleaner.rs), asked at most every
+/// `STORED_EVERY_MS`, after its count's attempt however that ended, is
+/// waited on this long, apart from the count's `STORED_PASS_MS`: a slow
+/// pass never holds up a count, nor a slow count a pass; one not answered
+/// by then is the next day's (what it deleted is gone; the rest is planned
+/// again).
+pub const STORED_CLEAN_MS: i64 = 60_000;
+/// Its disk's compaction (`computer::compact`), asked with its cleaner's
+/// pass, after it, is waited on this long: one not answered by then posts
+/// nothing (what it put is named by no head, and goes with a later pass).
+pub const STORED_COMPACT_MS: i64 = 60_000;
 /// A running computer is heard from at least every `METER_EVERY_MS` (its
 /// alarm), or each step of a save (`SAVE_DEADLINE_MS`), behind whose run
 /// that alarm can wait (`ALARM_WALL_MS`). An event that comes
@@ -95,6 +107,26 @@ pub const SAVE_RETRY_MS: i64 = 60_000;
 /// by default (`Rules`, the deployment's `computer_unsaved_max_ms`): thirty
 /// minutes, Paul's (2026-10-08; docs/computers.md, Lifecycle).
 pub const UNSAVED_MAX_MS_DEFAULT: i64 = 30 * 60_000;
+
+/// How long its owner lets Finite diagnose it once they switch it on
+/// (`PUT /api/computers/{id}/diagnose`): a day, Paul's (FIN-1108,
+/// 2026-12-05). It ends by itself; they may end it sooner.
+pub const DIAGNOSE_MS: i64 = 24 * 60 * 60_000;
+/// An awake hold (FIN-1198; docs/computers.md, "Awake holds") is asked for
+/// at most this long from its ask (FIN-1198's 8 h), and at least a minute:
+/// an agent asks again from a turn to keep it longer.
+pub const AWAKE_FOR_MAX_MS: i64 = 8 * 60 * 60_000;
+pub const AWAKE_FOR_MIN_MS: i64 = 60_000;
+/// An awake hold's reason, as its agent wrote it and its owner reads it:
+/// one line of at most this many characters.
+pub const AWAKE_REASON_MAX_CHARS: usize = 120;
+/// Awake holds a start keeps at most: one an agent, and a computer runs at
+/// most 16 agents (the cell's `AGENTS_MAX`).
+pub const AWAKE_HOLDS_MAX: usize = 16;
+/// An awake hold's agent is reminded this long before its end, once a hold
+/// (a turn of its own: `Action::Remind`), unless it asked, or asked again,
+/// with no more than this left: its turn then knew.
+pub const AWAKE_REMIND_MS: i64 = 30 * 60_000;
 /// Awake saves that fail in a row before its owner is told (`notices`): one
 /// that fails is tried again a minute later, and a blip need not alarm
 /// anyone. A sleep's that fails is told at once: the bound runs from it.
@@ -138,6 +170,22 @@ const _: () = assert!(DISK_EXIT_WAIT_MS < SLEEP_DEADLINE_MS, "a disk's stop fits
 /// Object's alarm leaves them, so a full disk's save fits): this catches a
 /// report its isolate lost.
 pub const SAVE_DEADLINE_MS: i64 = 13 * 60_000;
+/// How long a hold's markers (`hold_mark`: `hold` and `saving`) stand from
+/// their write: the lifetime each carries, which its guest believes from
+/// the file's mtime, on its own clock, no longer. The longest the
+/// lifecycle holds a guest from one touch: a sleep's hold, save and stop,
+/// each to its deadline (an awake save's hold, save and the disk read
+/// after it end sooner; a hold asked again touches again; a move onto a
+/// disk keeps it up, `HOLD_KEEP`). So a marker whose removal was lost ends
+/// on its own, never retried, and none ends while the hold that wrote it
+/// is under way (FIN-1176).
+pub const MARKED_MS: i64 = HOLD_DEADLINE_MS + SAVE_DEADLINE_MS + SLEEP_DEADLINE_MS;
+/// An image believes no marker whose end is further ahead than this, on
+/// its own clock (docs/computers.md, "The hold"; images/bridge limits.rs
+/// `MARKER_AHEAD_MAX_MS`): a file the platform did not write, or one dated
+/// that far ahead (its clock set back after the write).
+const MARKED_AHEAD_MAX_MS: i64 = 30 * 60_000;
+const _: () = assert!(MARKED_MS + 5 * 60_000 <= MARKED_AHEAD_MAX_MS, "a marker is believed by a guest whose clock was set back minutes after its write");
 /// Saves of `/data` kept: a wake restores the newest that restores, and
 /// falls back to the one before it (docs/computers.md, "Saves and what a
 /// wake restores"). Beside these, the save its running life came up from
@@ -158,9 +206,10 @@ pub const SET_ASIDE_MAX: usize = 2 * SAVES_KEPT;
 /// once): the one after its container went, one past a snapshot that
 /// would not start, and one past each kept save that would not restore
 /// (`restore_fallbacks`); the next failure is a strike, retried after a
-/// pause. A request makes them all as it waits (the cell's `drive_with`),
-/// as it does starts the container before them held up
-/// (`Event::StartBlocked`), and its alarm the rest.
+/// pause. Each is made by an alarm of its own (`Lifecycle::start_due`),
+/// as a start the container before it held up is (`Event::StartBlocked`):
+/// a request that wakes it waits for its own start alone, and answers
+/// `starting` while its alarms make the rest.
 pub const STARTS_OWED_MAX: u32 = SAVES_KEPT as u32 + 2;
 /// A start from a snapshot is up only once its guest has read its own view
 /// (`GET /api/computer`, which an image reads as its entrypoint starts:
@@ -183,6 +232,8 @@ const _: () = assert!(SAVE_RETRY_MS < SAVE_EVERY_MS && SAVE_EVERY_MS < UNSAVED_M
 const _: () = assert!(HOLD_WAIT_MS < HOLD_DEADLINE_MS, "a hold's wait fits its deadline");
 const _: () = assert!(STOP_LOOK_MS < SLEEP_DEADLINE_MS, "a stop is looked at before its deadline");
 const _: () = assert!(SAVES_KEPT >= 2, "a save to fall back to");
+const _: () = assert!(AWAKE_FOR_MIN_MS < IDLE_MS && IDLE_MS < AWAKE_FOR_MAX_MS && AWAKE_FOR_MAX_MS < 24 * 60 * 60_000, "an awake hold outlasts an idle wait, and stays within a day");
+const _: () = assert!(AWAKE_FOR_MIN_MS < AWAKE_REMIND_MS && AWAKE_REMIND_MS < AWAKE_FOR_MAX_MS, "a long hold is reminded, a short one is not");
 const _: () = assert!(SET_ASIDE_MAX >= SAVES_KEPT, "a choice's newer saves are all set aside");
 const _: () = assert!(UNSAVED_NOTICE_FAILURES >= 1, "told after a failure, never before");
 const _: () = assert!(ALIVE_MS < START_DEADLINE_MS, "a start's wait for its guest fits its deadline");

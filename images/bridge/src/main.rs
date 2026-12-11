@@ -172,9 +172,11 @@ fn on_signal(stop: tokio::sync::watch::Sender<bool>, disk: bool) {
         ev!("bridge.forced_exit");
         // no SimpleX core outlives the bridge, even now
         fragment_bridge::simplex::run::kill_cores();
-        // nor is its disk's final flush cut short (`flush_disk`)
+        // nor is its disk's final flush cut short (`flush_disk`), nor the
+        // stub's script's `linger-at-stop` past it
         if disk {
             flush_disk().await;
+            fragment_bridge::runtime::script::linger().await;
         }
         std::process::exit(0);
     });
@@ -213,8 +215,8 @@ async fn mount_disk() {
 
 /// Its disk's final flush, waited for (fragment_bridge::disk::flush).
 async fn flush_disk() {
-    if let Some((flushed, ms)) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
-        ev!("bridge.disk_flushed", { "flushed": flushed, "ms": ms });
+    if let Some(f) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
+        ev!("bridge.disk_flushed", { "flushed": f.flushed, "unmounted": f.unmounted, "ms": f.ms, "termed": f.ended.termed, "killed": f.ended.killed, "left": f.ended.left });
     }
 }
 
@@ -262,6 +264,7 @@ async fn main() {
                 restored: PathBuf::from(env_or("BRIDGE_RESTORED", "/run/computer/restored")),
                 hold: PathBuf::from(env_or("BRIDGE_HOLD", "/run/computer/hold")),
                 held: PathBuf::from(env_or("BRIDGE_HELD", "/run/computer/held")),
+                saving: PathBuf::from(env_or("BRIDGE_SAVING", "/run/computer/saving")),
                 left_out: left_out(),
                 settings: Settings { prompt_ttl_ms: parse_ms("BRIDGE_PROMPT_TTL_MS", limits::PROMPT_TTL_MS_DEFAULT), turn_idle_ms: parse_ms("BRIDGE_TURN_IDLE_MS", limits::TURN_IDLE_MS_MAX) },
                 agents_file: env("BRIDGE_AGENTS_FILE").map(PathBuf::from),
@@ -270,8 +273,8 @@ async fn main() {
                     0 => fail("BRIDGE_KEEPALIVE_PING_MS is more than 0"),
                     ms => ms,
                 }),
-                computer_every: Duration::from_millis(match parse_ms("BRIDGE_COMPUTER_EVERY_MS", limits::COMPUTER_EVERY_MS) {
-                    0 => fail("BRIDGE_COMPUTER_EVERY_MS is more than 0"),
+                list_every: Duration::from_millis(match parse_ms("BRIDGE_LIST_EVERY_MS", limits::DISCOVER_EVERY_MS) {
+                    0 => fail("BRIDGE_LIST_EVERY_MS is more than 0"),
                     ms => ms,
                 }),
                 simplex: simplex_config(),
@@ -285,6 +288,9 @@ async fn main() {
                 // flush ships (none on any other runtime)
                 fragment_bridge::runtime::script::write_at_stop().await;
                 flush_disk().await;
+                // and its `linger-at-stop`, a guest that stays up past its
+                // flush (FIN-1194's lane)
+                fragment_bridge::runtime::script::linger().await;
             }
             match ran {
                 Ok(()) => std::process::exit(0),

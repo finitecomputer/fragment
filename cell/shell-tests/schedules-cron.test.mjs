@@ -148,12 +148,12 @@ test("normalizeAppRuns filters by via=cron & exact trigger, maps held->failed an
   assert.equal(bounded.horizonAt, 1500);
 });
 
-test("normalizeRoutineFires attributes strictly by scheduleId and never cross-attributes unkeyed records (S13)", () => {
+test("normalizeRoutineFires attributes strictly by schedule id and never cross-attributes unkeyed records (S13)", () => {
   const s1 = { id: 10, record: { kind: "routine", text: "Check inbox", chat: "c1" } };
   const s2 = { id: 11, record: { kind: "routine", text: "Check inbox", chat: "c1" } };
   const records = [
-    { seq: 1, at: 1000, dueAt: 1000, scheduleId: 10, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
-    { seq: 2, at: 2000, dueAt: 2000, scheduleId: 11, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
+    { seq: 1, at: 1000, dueAt: 1000, schedule: 10, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
+    { seq: 2, at: 2000, dueAt: 2000, schedule: 11, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
     // Unkeyed platform message must NOT be attributed to either schedule
     { seq: 3, at: 500, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
   ];

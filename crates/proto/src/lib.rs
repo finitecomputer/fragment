@@ -75,6 +75,8 @@ pub mod limits {
     pub const APP_DB_MAX_BYTES: u64 = 16 * 1024 * 1024;
     /// Secrets per fragment.
     pub const SECRETS_MAX: usize = 100;
+    /// Per-target cross-fragment call grants (`job.invoke`) per fragment.
+    pub const CALL_GRANTS_MAX: usize = 32;
     /// Hosts one secret may go to (`fragment_core::secrets::may_fill`).
     pub const SECRET_HOSTS_MAX: usize = 8;
     /// A host a secret names: a DNS name's most.
@@ -319,6 +321,12 @@ pub mod limits {
     /// a channel record's `RECORD_BODY_MAX_BYTES`, and every fire stores
     /// it again.
     pub const RECORD_SCHEDULE_BODY_MAX_BYTES: usize = 4 * 1024;
+    /// A scheduled record's optional pre-fire `when` guard (`ScheduleWhen`):
+    /// dotted field path length, maximum path segments, and canonical JSON
+    /// input size.
+    pub const SCHEDULE_WHEN_FIELD_MAX_BYTES: usize = 128;
+    pub const SCHEDULE_WHEN_FIELD_SEGMENTS_MAX: usize = 8;
+    pub const SCHEDULE_WHEN_INPUT_MAX_BYTES: usize = 1024;
     /// Sign-ins begun and not yet finished that the platform keeps when the
     /// fleet does not say (`FRAGMENT_SIGNINS_PENDING_MAX`): each is good for
     /// ten minutes, so the oldest is let go only past about 166 starts a
@@ -1953,6 +1961,11 @@ pub struct IdentityView {
     /// Whether this answer made it (a registration's replay answers false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
+    /// `true` on a person's own `GET /api/identities/me` when they may put
+    /// an agent on the platform (docs/cloudflare-v1.md, decision 15): one of
+    /// the deployment's operators, while it runs agents there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_agents: Option<bool>,
 }
 
 /// `PUT /api/f/<name>/members/<npub>` (owner)
@@ -2074,6 +2087,45 @@ pub struct SecretInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SecretList {
     pub secrets: Vec<SecretInfo>,
+}
+
+/// `PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs
+/// permission to invoke `op` on `target` as this fragment's owner, while this
+/// fragment remains theirs alone (`only_you`, never written by others, not
+/// unmade). Checked live at use time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PutCallGrant {
+    pub target: String,
+    pub op: String,
+}
+
+/// One granted cross-fragment operation call (`GET /api/f/<name>/grants`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CallGrant {
+    pub target: String,
+    pub op: String,
+    pub granted_by: String,
+    pub granted_at: i64,
+}
+
+/// `GET /api/f/<name>/grants` (viewer), ordered by `(target, op)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CallGrantList {
+    pub grants: Vec<CallGrant>,
+}
+
+/// `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CallGrantRemoved {
+    pub ok: bool,
+    pub target: String,
+    pub op: String,
 }
 
 /// `PUT /api/f/<name>/visibility` (owner)
@@ -2368,6 +2420,11 @@ pub struct ChannelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub asker: Option<String>,
+    /// The schedule id that fired this record (`record_schedules.id`; FIN-1081),
+    /// stamped only on platform-appended schedule fires. Absent on all other records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub schedule: Option<i64>,
     /// Proof that its asker asked the agent reading it (docs/api.md, "Who
     /// asked: mandates"): on a channel read by an agent member as itself,
     /// a record a person wrote to it (or a door relayed for them, or a
@@ -2376,12 +2433,6 @@ pub struct ChannelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub mandate: Option<String>,
-    /// The schedule id that fired this record (`fragment_core::schedule::fire_key`),
-    /// when it was appended by a scheduled record firing (FIN-1099). Absent on
-    /// any other record.
-    #[serde(default, rename = "scheduleId", skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
-    pub schedule_id: Option<i64>,
     /// The scheduled minute (Unix ms, UTC) this firing was due for (FIN-1099).
     /// Absent on any other record.
     #[serde(default, rename = "dueAt", skip_serializing_if = "Option::is_none")]
@@ -2711,27 +2762,87 @@ pub struct SetPaused {
     pub paused: bool,
 }
 
+/// Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`,
+/// `Schedule.when`): before a tick appends its record, the platform runs
+/// read-only query `op` on `fragment` (or this fragment when omitted) as the
+/// schedule's asker, and fires only when `field` in the query's JSON answer is
+/// truthy (`true`, a finite number > 0, or a non-empty string, array, or object).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScheduleWhen {
+    /// Target fragment (`<label>--<suffix>`). Omit to query this fragment itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub fragment: Option<String>,
+    /// Declared `query` operation on the target fragment.
+    pub op: String,
+    /// Optional JSON object passed as input to the query (defaults to `{}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub input: Option<Value>,
+    /// Dotted JSON field path in the query result (e.g. `"pending"` or `"counts.due"`).
+    pub field: String,
+}
+
 /// `POST /api/f/<name>/schedules` (editor): a scheduled record (docs/api.md,
 /// "Scheduled records"): at each minute `cron` names (UTC), the fragment
-/// appends `record` to its channel `channel`, as itself.
+/// appends `record` to its channel `channel`, as itself (when `when`, if set,
+/// matches).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AddSchedule {
     pub cron: String,
     pub channel: String,
     pub record: Value,
+    /// Optional pre-fire query guard evaluated as the schedule's asker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub when: Option<ScheduleWhen>,
 }
 
-/// `PUT /api/f/<name>/schedules/<id>` (editor): a schedule paused (it fires
-/// no more until resumed) or resumed (from its next minute after now).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` (editor): update a schedule's pause
+/// state, cron, channel, and/or record in place (at least one field must be named).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetSchedule {
-    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub record: Option<Value>,
+    /// Optional optimistic-concurrency guard: when set, the server rejects the
+    /// update with `409 Conflict` if the stored record no longer matches.
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub if_record: Option<Value>,
+}
+
+/// `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled
+/// record immediately outside its regular cron tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FireSchedule {
+    /// When true, bypass the `when.field` truthiness check while still
+    /// enforcing live target access and role checks.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// A scheduled record, as a fragment's viewers read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
     pub id: i64,
@@ -2741,30 +2852,69 @@ pub struct Schedule {
     pub channel: String,
     /// The record's body each fire appends.
     pub record: Value,
+    /// Optional pre-fire query guard, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub when: Option<ScheduleWhen>,
     /// Who added it (an editor).
     pub created_by: String,
     pub created_at: i64,
     pub paused: bool,
     /// When it fires next (ms since the epoch); none while paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub next_at: Option<i64>,
     /// When it last fired; none before its first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub last_at: Option<i64>,
 }
 
 /// `GET /api/f/<name>/schedules` (viewer): oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ScheduleList {
     pub schedules: Vec<Schedule>,
 }
 
 /// An add's answer: the schedule, and whether the same one was there
-/// already (the same cron, channel and record: added again, it is that one).
+/// already (the same cron, channel, record, and `when` guard: added again,
+/// it is that one).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ScheduleAdded {
     pub schedule: Schedule,
     pub replayed: bool,
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduleUpdated {
+    pub schedule: Schedule,
+}
+
+/// `DELETE /api/f/<name>/schedules/<id>` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduleRemoved {
+    pub ok: bool,
+    pub removed: i64,
+}
+
+/// `POST /api/f/<name>/schedules/<id>/fire` answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduleFired {
+    pub fired: bool,
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub record: Option<ChannelRecord>,
+    pub schedule: Schedule,
 }
 
 /// `POST /api/f/<name>/replay` (editor): runs a held or blocked run again
@@ -2799,6 +2949,29 @@ pub fn canonical_json(v: &Value) -> String {
     let mut out = String::new();
     write_canonical(v, &mut out);
     out
+}
+
+/// The object key serde_json keeps for itself. Since 1.0.157 (the fix for
+/// RUSTSEC-2026-0649) it refuses to keep JSON as raw JSON when an object
+/// in it has this key first, and the platform keeps an operation's input,
+/// a record's body and an app's answer as raw JSON, written with each
+/// object's keys sorted (`canonical_json`; serde_json's own map sorts them
+/// too). So JSON with an object whose least key is this one is refused
+/// where it comes in (`kept_raw`), before anything is written.
+pub const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+/// Why serde_json would not keep some JSON as raw JSON (its error, `e`),
+/// in words.
+pub fn unkept_raw(e: &serde_json::Error) -> String {
+    format!("an object in it has {RESERVED_KEY:?} as its first key (keys sorted), which serde_json keeps for itself ({e})")
+}
+
+/// `json`, as `canonical_json` writes it, kept as serde_json keeps raw
+/// JSON, or why it would not be (`unkept_raw`). Only for JSON the
+/// platform wrote: any other refusal (whitespace, a syntax error) would be
+/// named wrongly.
+pub fn kept_raw(json: &str) -> Result<&RawValue, String> {
+    serde_json::from_str(json).map_err(|e| unkept_raw(&e))
 }
 
 fn write_canonical(v: &Value, out: &mut String) {
@@ -3053,17 +3226,17 @@ mod tests {
             kind: "said".into(),
             body: RawValue::from_string(stored.into()).unwrap(),
             asker: None,
+            schedule: None,
             mandate: None,
-            schedule_id: None,
             due_at: None,
         };
         let text = serde_json::to_string(&record).unwrap();
         assert_eq!(text, format!(r#"{{"channel":"room","seq":7,"at":1,"principal":"platform","kind":"said","body":{stored}}}"#));
-        let fired = ChannelRecord { schedule_id: Some(42), due_at: Some(1_790_000_000_000), ..record };
+        let fired = ChannelRecord { schedule: Some(42), due_at: Some(1_790_000_000_000), ..record };
         let fired_json = serde_json::to_string(&fired).unwrap();
-        assert!(fired_json.contains(r#""scheduleId":42,"dueAt":1790000000000"#), "{fired_json}");
+        assert!(fired_json.contains(r#""schedule":42"#) && fired_json.contains(r#""dueAt":1790000000000"#), "{fired_json}");
         let round: ChannelRecord = serde_json::from_str(&fired_json).unwrap();
-        assert_eq!((round.schedule_id, round.due_at), (Some(42), Some(1_790_000_000_000)));
+        assert_eq!((round.schedule, round.due_at), (Some(42), Some(1_790_000_000_000)));
     }
 
     /// Goal: who wrote a record says itself on the wire, and an older or a
@@ -3150,6 +3323,31 @@ mod tests {
         let b: Value = serde_json::from_str(r#"{"a":{"c":3,"d":2},"b":1}"#).unwrap();
         assert_eq!(canonical_json(&a), canonical_json(&b));
         assert_eq!(canonical_json(&a), r#"{"a":{"c":3,"d":2},"b":1}"#);
+    }
+
+    /// JSON as a client may send it: the reserved key after another, which
+    /// the parser keeps as an ordinary key (an object naming it first is
+    /// serde_json's own form, refused or unwrapped as it is parsed).
+    fn naming_it(before: &str) -> Value {
+        serde_json::from_str(&format!(r#"{{"text":"hi","x":[1,{{"{before}":1,"{RESERVED_KEY}":2}}]}}"#)).unwrap()
+    }
+
+    /// `kept_raw` refuses what serde_json refuses: an object whose least
+    /// key is `RESERVED_KEY` (`b` sorts after it, so it is written first),
+    /// as `to_raw_value` does on the same value (the append's path). With a
+    /// key that sorts before it (`!`), or none, both keep it. If serde_json
+    /// renames its key or changes its rule, this fails.
+    #[test]
+    fn kept_raw_refuses_what_serde_json_refuses() {
+        let named = naming_it("b");
+        let why = kept_raw(&canonical_json(&named)).unwrap_err();
+        assert!(why.contains(RESERVED_KEY), "{why}");
+        assert!(serde_json::value::to_raw_value(&named).is_err());
+        for kept in [naming_it("!"), serde_json::json!({ "text": "hi", "n": [1, { "m": 2 }] }), serde_json::json!({ "a": RESERVED_KEY })] {
+            let text = canonical_json(&kept);
+            assert_eq!(kept_raw(&text).map(RawValue::get), Ok(text.as_str()));
+            assert!(serde_json::value::to_raw_value(&kept).is_ok());
+        }
     }
 
     /// A delivery is its documented shape: `type` beside the record, whose
@@ -3412,5 +3610,15 @@ mod tests {
         assert_eq!(ErrorCode::ConflictingBody.status(), 409);
         assert_eq!(serde_json::to_value(ErrorCode::Deploying).unwrap(), "deploying");
         assert_eq!(ErrorCode::Deploying.status(), 503, "a deploy going out is tried again, as a 503 is");
+    }
+
+    #[test]
+    fn set_schedule_distinguishes_omitted_record_from_json_null() {
+        let omitted: SetSchedule = serde_json::from_str(r#"{"cron":"0 * * * *"}"#).unwrap();
+        assert_eq!(omitted.record, None);
+        assert_eq!(omitted.if_record, None);
+        let null_rec: SetSchedule = serde_json::from_str(r#"{"record":null,"if_record":null}"#).unwrap();
+        assert_eq!(null_rec.record, Some(Value::Null));
+        assert_eq!(null_rec.if_record, Some(Value::Null));
     }
 }
