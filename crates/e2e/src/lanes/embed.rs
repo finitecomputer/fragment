@@ -353,15 +353,16 @@ const said = go.closest('[data-provider]').querySelector('.provider-said'); cons
     // the mint's own page under it) signs in again in the embedder's frame,
     // never taking the embedder's page away
     let lapsed = format!(
-        "(async () => {{ await fetch('/auth/logout', {{ method: 'POST' }}); const f = document.createElement('iframe'); f.dataset.fragment = {app}; \
+        "(async () => {{ await fetch('/auth/logout', {{ method: 'POST' }}); const f = document.createElement('iframe'); f.id = 'e2e-lapsed'; f.dataset.fragment = {app}; \
 f.dataset.src = `/auth/frame?name=${{encodeURIComponent({app})}}&return=/`; f.src = f.dataset.src; document.body.append(f); return true; }})()",
         app = json!(app)
     );
     let _ = b.eval_in_frame(&page, &base, &lapsed);
     let noted = until_in_frame(&mut b, &page, &base, "document.querySelector('.frame-note a.allow')?.target === '_self'");
     // the mint's page, read from the shell's frame (one origin, one process:
-    // a frame in a frame of another site is no target of its own)
-    let mint_link = b.eval_in_frame(&page, &base, "document.querySelector('iframe[data-fragment]')?.contentDocument?.querySelector('a[href=\"/auth/login\"]')?.target ?? null").unwrap_or(Value::Null);
+    // a frame in a frame of another site is no target of its own); by its
+    // id, since the shell's own app frames carry `data-fragment` too
+    let mint_link = b.eval_in_frame(&page, &base, "document.getElementById('e2e-lapsed')?.contentDocument?.querySelector('a[href=\"/auth/login\"]')?.target ?? null").unwrap_or(Value::Null);
     if noted {
         b.eval_in_frame(&page, &base, "document.querySelector('.frame-note a.allow').click()")?;
     }
