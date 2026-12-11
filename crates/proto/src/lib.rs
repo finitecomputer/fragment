@@ -1966,6 +1966,30 @@ pub struct IdentityView {
     /// the deployment's operators, while it runs agents there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_agents: Option<bool>,
+    /// On a person's own `GET /api/identities/me`, their private home,
+    /// when the deployment lists one for them (docs/api.md, "A private
+    /// agent"): where the shell frames it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_home: Option<PrivateHome>,
+}
+
+/// A person's private home, as their own view names it: its origin, which
+/// the shell frames (and its page lets frame it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateHome {
+    pub origin: String,
+}
+
+/// `POST /api/admin/private-agent`'s answer (docs/api.md, "A private
+/// agent"): where the browser goes, the person's own invite at their home
+/// (`invited`), or, for an email with an account there, the home itself,
+/// to sign in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateAgent {
+    pub url: String,
+    pub invited: bool,
 }
 
 /// `PUT /api/f/<name>/members/<npub>` (owner)

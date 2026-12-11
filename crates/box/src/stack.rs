@@ -340,6 +340,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         workos: Some(devstack::WorkOsVars { client_id: DOOR_CLIENT.into(), api_key: client_secret, api_url: Some(config.door_url.clone()) }),
         stripe: None,
         observability: None,
+        private_homes: None,
         platform_url: config.platform_url.clone(),
         deploy_id: Some(release.manifest.version.clone()),
         // the CLI release it was packed with: its `/cli/` install's

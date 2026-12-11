@@ -114,7 +114,11 @@ fn frame_src(cfg: &Config, url: &Url) -> String {
     let platform = cfg.platform();
     let scheme = url.scheme();
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    format!("'self' {platform} {scheme}://*.{}{port}", cfg.host_suffix)
+    // and the private homes the deployment lists (docs/api.md, "A private
+    // agent"): the shell frames a person's own; their names are random, so
+    // the list names no one
+    let homes: String = cfg.private_homes.iter().map(|h| format!(" {}", h.origin())).collect();
+    format!("'self' {platform} {scheme}://*.{}{port}{homes}", cfg.host_suffix)
 }
 
 /// `GET /`, `GET /settings`, `GET /apps`, `GET /brains`, `GET /history`,

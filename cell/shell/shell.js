@@ -1127,7 +1127,7 @@ const agentOfChat = (name) => state.agents.get(chatAgentOf(name))?.fragment ?? n
 // is titled on its own, as any chat ("Your first chat": FIRST_CHAT), and
 // never by its agent: the agent's name is its fragment's alone.
 const agentsOwnChat = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null;
-const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
+const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, privateAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
   api, el, seg, byName, agentFace, titleOf, agents: () => state.agents, named, rename: (name) => rename(name), retitle: (name, title) => retitle(name, title), load, nameScreen, renderNames,
   computer: () => state.computer, computerIs: (v) => computerIs(v), homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
   primaryAgent: () => primaryAgent(), chats, own, me: () => state.me,
@@ -2624,6 +2624,42 @@ function leaveSchedules() {
 }
 $("schedules-link").onclick = () => openSchedules();
 
+// ---- the person's private home (docs/api.md, "A private agent"): its own
+// page in a window of the viewer, framed straight from its origin (where
+// its TLS ends), its passkeys lent to it; the row shows when their own
+// view names one (`privateHome`) ----
+function renderPrivateHome() {
+  $("private-link").hidden = !state.me?.privateHome;
+}
+function openPrivateHome() {
+  const origin = state.me?.privateHome?.origin;
+  if (!origin) return;
+  const key = "private:home";
+  const title = "Private agent";
+  const src = `${origin}/`;
+  const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
+  if (shown) {
+    show({ key, title });
+    leaveSidebar();
+    return;
+  }
+  const frame = frameOf(src, title);
+  frame.allow = `publickey-credentials-get ${origin}; clipboard-write ${origin}`;
+  show({
+    key,
+    title,
+    icon: paneIcon("lock"),
+    body: frame,
+    persist: false,
+    actions: [
+      { icon: "reload", title: "Reload", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; f.src = src; } },
+      { icon: "external", title: "Open in a new tab", onClick: () => window.open(src, "_blank", "noopener,noreferrer") },
+    ],
+  });
+  leaveSidebar();
+}
+$("private-link").onclick = () => openPrivateHome();
+
 // ---- the Skills page (skills-page.js): what their agents know, and the
 // optional skills they switch on, in the work area as Schedules is;
 // reached from Settings' Skills ----
@@ -2741,7 +2777,7 @@ const settings = createSettings({
     entered: () => { renderHeading(); renderChats(); leaveSidebar(); } },
   notices: { hideNotice, noticeCurrent: (gen) => asks.current(gen), notice },
   sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
-  agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
+  agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, privateAgentForm, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
   theme: { themes: THEMES, choice: themeChoice, choose: chooseTheme },
@@ -3019,6 +3055,7 @@ async function start(open) {
     throw e;
   }
   state.me = me;
+  renderPrivateHome();
   const [, mine] = await Promise.all([load(), api("GET", "/api/seat").catch(() => null)]);
   // a deploy refused their list (`load` throws any other failure): what
   // they have is unknown, not nothing, so the page waits as it starts

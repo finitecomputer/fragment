@@ -569,6 +569,9 @@ pub struct Suite {
     /// Workers Observability, faked: the operators' glance reads the log
     /// lines a lane plants in it.
     pub observability: Fake<fragment_fakes::observability::Observability>,
+    /// The operator's private home, its door the real one (lanes/
+    /// private_agent.rs): the node lists it. Local alone.
+    pub private_home: Option<lanes::PrivateHome>,
     org_key: String,
     host_secret: String,
     /// The node's test levers' secret (`FRAGMENT_TEST_SECRET`), made per run.
@@ -1143,6 +1146,7 @@ impl Suite {
                 script: OBSERVABILITY_SCRIPT.into(),
                 api_url: self.observability.node().url.clone(),
             }),
+            private_homes: self.private_home.as_ref().map(|h| h.vars(&self.operator)),
             platform_url: match self.shape {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
                 Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox => format!("http://127.0.0.1:{}", self.port),
@@ -2036,6 +2040,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         mail: Fake::of(hidden, "mail", fragment_fakes::mail::Mailer::start(0, false)?),
         stripe: Fake::of(hidden, "Stripe", fragment_fakes::stripe::Stripe::start(0, STRIPE_KEY)?),
         observability: Fake::of(hidden, "Workers Observability", fragment_fakes::observability::Observability::start(OBSERVABILITY_ACCOUNT, OBSERVABILITY_KEY)?),
+        private_home: None,
         org_key,
         host_secret: devstack::random_hex(32),
         test_secret,
@@ -2061,6 +2066,11 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     logs.armed = false;
     if let Some(k) = s.shard {
         println!("shard {k}/{}: {}", lanes::SHARDS.len(), lanes::SHARDS[k as usize - 1].join(", "));
+    }
+    // the operator's private home, before the node that lists it (not a
+    // rehearsal's: a preview lists none of the suite's)
+    if !hidden {
+        s.private_home = Some(lanes::PrivateHome::start(&s.scratch)?);
     }
     let t0 = Instant::now();
     s.start(true)?;
