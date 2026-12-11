@@ -2761,6 +2761,9 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let report = sync::sync_once(&c, &name, &dir, &opts).map_err(cs_anyhow)?;
+            if !report.read_only && opts.mode != Mode::Pull {
+                sync::record_checkout(&dir);
+            }
             // scriptable exit codes survive the envelope (3 conflicts, 4 guard)
             if j {
                 emit_ok(&report);

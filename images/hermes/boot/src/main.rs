@@ -912,7 +912,7 @@ fn work_dirs(profile: &Path, a: &Agent, ids: Option<(u32, u32)>) {
 /// The config is written before `.env`, so the directory is a profile to
 /// Hermes (an identity file) only once its config is whole.
 #[allow(clippy::too_many_arguments)]
-async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> bool {
+async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate], unsynced: &[dirty::DirtyCheckout]) -> bool {
     let t = Instant::now();
     let own = move |p: &Path| chown(p, ids);
     let dir = hermes::profile_dir(home, &a.fragment);
@@ -927,7 +927,7 @@ async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)
     // Which agent this profile is: what retiring it later reads.
     let _ = std::fs::write(dir.join(".fragment-agent"), &a.fragment);
     let face = read_face(api, a).await;
-    let main = write_config(api, a, &dir, ids, route, credential_env, &face, team).await;
+    let main = write_config(api, a, &dir, ids, route, credential_env, &face, team, unsynced).await;
     // who the agent is and its credentials, for Hermes and its terminal (the
     // fragment CLI, the skills' helpers, any SDK): written whole each time,
     // after the config
@@ -1103,7 +1103,7 @@ async fn read_face(api: &Api, a: &Agent) -> Result<fragment_bridge::api::Face, (
 /// (`profile.route_unknown`) and never to the agent. Answers the model it
 /// names, or none if it was left as it was.
 #[allow(clippy::too_many_arguments)]
-async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], face: &Result<fragment_bridge::api::Face, ()>, team: &[hermes::Teammate]) -> Option<hermes::MainModel> {
+async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], face: &Result<fragment_bridge::api::Face, ()>, team: &[hermes::Teammate], unsynced: &[dirty::DirtyCheckout]) -> Option<hermes::MainModel> {
     let config = dir.join("config.yaml");
     let answer = api.file(&a.fragment, &a.fragment, "agent.json", fragment_bridge::api::AGENT_JSON_MAX_BYTES).await;
     let picked = hermes::Picked::read(&answer).or_else(|| {
@@ -1124,20 +1124,7 @@ async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>,
     let (main, deep_unused) = main.with_deep(a, answer.as_ref().ok().and_then(|b| hermes::OwnModel::deep_of(b)));
     let reasoning = main.reasoning(hermes::Reasoning::of(answer.as_ref().ok().map(|b| b.as_ref())));
     let home = fragment_bridge::api::Home::of(answer.as_ref().ok().map(|b| b.as_ref()));
-    let work_dir = hermes::work_dir(&a.fragment);
-    let agent_home = hermes::home_dir(&a.fragment);
-    let unsynced = match tokio::task::spawn_blocking(move || dirty::scan_agent_work_bounded(&work_dir, &agent_home, dirty::SCAN_TIMEOUT)).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            ev!("profile.dirty_scan_abandoned", { "agent": a.fragment, "timeoutMs": dirty::SCAN_TIMEOUT.as_millis() as u64 });
-            Vec::new()
-        }
-        Err(e) => {
-            ev!("profile.dirty_scan_failed", { "agent": a.fragment, "error": e.to_string() });
-            Vec::new()
-        }
-    };
-    let text = hermes::profile_config_with_unsynced(a, name, role, home, team, &unsynced, &main, reasoning, route, credential_env, &dir.join(hermes::CREDENTIALS_FILE));
+    let text = hermes::profile_config_with_unsynced(a, name, role, home, team, unsynced, &main, reasoning, route, credential_env, &dir.join(hermes::CREDENTIALS_FILE));
     if std::fs::read_to_string(&config).ok().as_deref() != Some(text.as_str()) {
         write_whole(&config, &text, ids);
         if let (Some(own), Some(why)) = (&own, &unused) {
@@ -1206,7 +1193,7 @@ async fn profiles(api: &Api, agents: &[Agent], home: &Path, ids: Option<(u32, u3
     let profiles_root = home.join("profiles");
     let _ = std::fs::create_dir_all(&profiles_root);
     chown(&profiles_root, ids);
-    let results = futures_util::future::join_all(agents.iter().map(|a| write_profile(api, a, home, ids, route, credential_env, team))).await;
+    let results = futures_util::future::join_all(agents.iter().map(|a| write_profile(api, a, home, ids, route, credential_env, team, &[]))).await;
     let failed: BTreeSet<String> = agents.iter().zip(results).filter(|(_, ok)| !*ok).map(|(a, _)| a.fragment.clone()).collect();
     if let Ok(entries) = std::fs::read_dir(&profiles_root) {
         for e in entries.filter_map(Result::ok) {
@@ -1452,12 +1439,12 @@ fn record_credentials_result(failed: &mut BTreeSet<String>, fragment: &str, ok: 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restoring: &Restoring, failed_connections: &mut BTreeSet<String>, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> (Option<String>, agents::Restored) {
+async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restoring: &Restoring, failed_connections: &mut BTreeSet<String>, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate], dirty_state: &DirtyState) -> (Option<String>, agents::Restored) {
     let t = Instant::now();
     let names = |l: &[Agent]| l.iter().map(|a| a.fragment.clone()).collect::<Vec<_>>();
     ev!("agents.changed", { "added": names(&change.added), "removed": names(&change.removed), "credentials": names(&change.credentials), "agents": now.len() });
     for a in &change.added {
-        let ok = write_profile(api, a, home, ids, route, credential_env, team).await;
+        let ok = write_profile(api, a, home, ids, route, credential_env, team, &[]).await;
         record_credentials_result(failed_connections, &a.fragment, ok);
     }
     // an agent's credentials changed: its next turn reads them (its `.env`),
@@ -1473,7 +1460,8 @@ async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restor
             write_ready(now, &restored, failed_connections, home);
         }
         let face = read_face(api, a).await;
-        write_config(api, a, &hermes::profile_dir(home, &a.fragment), ids, route, credential_env, &face, team).await;
+        let unsynced = dirty_for(dirty_state, &a.fragment);
+        write_config(api, a, &hermes::profile_dir(home, &a.fragment), ids, route, credential_env, &face, team, &unsynced).await;
         ev!("profile.credentials", { "agent": a.fragment, "providers": a.credentials.iter().map(|c| c.provider.clone()).collect::<Vec<_>>(), "ok": ok });
     }
     if !change.added.is_empty() {
@@ -1526,6 +1514,70 @@ fn settle_platform() -> Option<bool> {
         ev!("skills.platform_failed", { "view": skills::PLATFORM_VIEW, "error": e.to_string() });
     }
     shown.ok()
+}
+
+/// Cached unsynced `fragment sync` checkouts per agent, populated off the boot
+/// and first-reply path by `spawn_dirty` only for agents with a checkout registry.
+type DirtyState = std::sync::Arc<std::sync::Mutex<BTreeMap<String, Vec<dirty::DirtyCheckout>>>>;
+
+fn dirty_for(state: &DirtyState, fragment: &str) -> Vec<dirty::DirtyCheckout> {
+    state.lock().expect("dirty state is never poisoned").get(fragment).cloned().unwrap_or_default()
+}
+
+/// Checks registered `fragment sync` checkouts for `candidates` off the boot
+/// and reply path (FIN-1117). Never runs while the platform holds the computer
+/// (`quiet`), never spawns if no agent has a checkout registry, and updates
+/// `state` in memory so `write_config` surfaces any dirty folders on the next
+/// turn.
+fn spawn_dirty(agents: &[Agent], state: &DirtyState, quiet: &std::sync::Arc<Quiet>) -> Option<tokio::task::JoinHandle<()>> {
+    if quiet.paused() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    let mut active_with_registry = BTreeSet::new();
+    for a in agents {
+        if dirty::has_registry(&hermes::home_dir(&a.fragment)) {
+            active_with_registry.insert(a.fragment.clone());
+            candidates.push(a.fragment.clone());
+        }
+    }
+    // Clear cached notices for agents that left or removed their checkout registry.
+    {
+        let mut map = state.lock().expect("dirty state is never poisoned");
+        map.retain(|frag, _| active_with_registry.contains(frag));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    // Counted before the hold is checked (as `restore` does): a hold begun
+    // after this line waits for this task, and one already active starts none.
+    let busy = Busy::new(quiet);
+    if quiet.paused() {
+        return None;
+    }
+    let (state, held) = (state.clone(), quiet.clone());
+    Some(tokio::spawn(async move {
+        let _busy = busy;
+        for fragment in candidates {
+            if held.paused() {
+                break;
+            }
+            let work_dir = hermes::work_dir(&fragment);
+            let agent_home = hermes::home_dir(&fragment);
+            match tokio::task::spawn_blocking(move || dirty::scan_agent_work_bounded(&work_dir, &agent_home, dirty::SCAN_TIMEOUT)).await {
+                Ok(Some(found)) => {
+                    let mut map = state.lock().expect("dirty state is never poisoned");
+                    if found.is_empty() {
+                        map.remove(&fragment);
+                    } else {
+                        map.insert(fragment, found);
+                    }
+                }
+                Ok(None) => ev!("profile.dirty_scan_abandoned", { "agent": fragment, "timeoutMs": dirty::SCAN_TIMEOUT.as_millis() as u64 }),
+                Err(e) => ev!("profile.dirty_scan_failed", { "agent": fragment, "error": e.to_string() }),
+            }
+        }
+    }))
 }
 
 /// What the last install of the managed skills found: the owner's skills
@@ -2112,6 +2164,14 @@ async fn boot_main() {
     // idle desktops: looked at on their cadence, never while held
     let mut last_idle_look = Instant::now();
     let stopping = Stopping::default();
+    // Unsynced `fragment sync` checkouts (FIN-1117): never checked on the boot
+    // or first-reply path. Checked in the background after `dirty_every`
+    // (default `SYNC_EVERY_MS`), only for agents that have a checkout registry,
+    // so `write_config` surfaces them on the next turn.
+    let dirty_every = env("HERMES_BOOT_DIRTY_MS").and_then(|v| v.parse::<u64>().ok()).map_or(SYNC_EVERY_MS, |v| v.max(1_000));
+    let dirty_state = DirtyState::default();
+    let mut dirty_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut last_dirty = Instant::now();
     // bounded by the computer's life: one tick or one signal per pass
     loop {
         // SIGTERM first: it means stop now (docs/computers.md)
@@ -2156,6 +2216,13 @@ async fn boot_main() {
             last_idle_look = Instant::now();
             stop_idle_desktops(&agents::hermes(&agents), &home, screen_idle_ms, &stopping);
         }
+        // Unsynced `fragment sync` checkouts (FIN-1117): checked off the wake
+        // and first-reply path, only for agents with a checkout registry.
+        let dirty_idle = dirty_task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished);
+        if dirty_idle && !quiet.paused() && last_dirty.elapsed() >= Duration::from_millis(dirty_every) {
+            last_dirty = Instant::now();
+            dirty_task = spawn_dirty(&agents::hermes(&agents), &dirty_state, &quiet);
+        }
         // What waits on the platform (each call up to its 15 s), cut short by
         // SIGTERM: a slow platform never holds the stop. Cut, it is done
         // again at the next boot (a profile written whole again, a sync
@@ -2180,7 +2247,8 @@ async fn boot_main() {
                             // none whose files a restore is syncing (`restore`)
                             let running = restoring.lock().expect("the restores are never poisoned").running.keys().cloned().collect::<BTreeSet<String>>();
                             for a in agents::hermes(&agents).iter().filter(|a| c.agents.iter().any(|n| n.fragment == a.fragment) && !running.contains(&a.fragment)) {
-                                let ok = write_profile(&api, a, &home, ids, &route, &credential_env, &team).await;
+                                let unsynced = dirty_for(&dirty_state, &a.fragment);
+                                let ok = write_profile(&api, a, &home, ids, &route, &credential_env, &team, &unsynced).await;
                                 record_credentials_result(&mut failed_connections, &a.fragment, ok);
                             }
                         }
@@ -2191,7 +2259,8 @@ async fn boot_main() {
                             ev!("profile.model_ids", { "ids": route.ids });
                             for a in agents::hermes(&agents).iter().filter(|a| c.agents.iter().any(|n| n.fragment == a.fragment)) {
                                 let face = read_face(&api, a).await;
-                                write_config(&api, a, &hermes::profile_dir(&home, &a.fragment), ids, &route, &credential_env, &face, &team).await;
+                                let unsynced = dirty_for(&dirty_state, &a.fragment);
+                                write_config(&api, a, &hermes::profile_dir(&home, &a.fragment), ids, &route, &credential_env, &face, &team, &unsynced).await;
                             }
                         }
                         // each new agent's runtime, and every agent's again on
@@ -2216,7 +2285,7 @@ async fn boot_main() {
                         let mut change = agents::diff(&agents::hermes(&agents), &agents::hermes(&now));
                         retry_failed_connections(&mut change, &now, &mut failed_connections);
                         if !change.is_empty() || ready_needs_publish(&now, &restored, &failed_connections, ready_now.as_deref()) {
-                            (ready_now, published) = follow_agents(&api, &change, &now, &restoring, &mut failed_connections, &home, ids, &route, &credential_env, &team).await;
+                            (ready_now, published) = follow_agents(&api, &change, &now, &restoring, &mut failed_connections, &home, ids, &route, &credential_env, &team, &dirty_state).await;
                         } else {
                             published = restored;
                         }
@@ -2240,7 +2309,8 @@ async fn boot_main() {
                 (faces, team) = team_of(&api, &agents, &home).await;
                 for (a, face) in agents.iter().zip(&faces).filter(|(a, _)| agents::of_hermes(a)) {
                     let dir = hermes::profile_dir(&home, &a.fragment);
-                    write_config(&api, a, &dir, ids, &route, &credential_env, face, &team).await;
+                    let unsynced = dirty_for(&dirty_state, &a.fragment);
+                    write_config(&api, a, &dir, ids, &route, &credential_env, face, &team, &unsynced).await;
                     write_identity(a, &dir, ids, face);
                 }
             }

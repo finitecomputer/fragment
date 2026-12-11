@@ -2,25 +2,28 @@
 //! work directory (FIN-1117).
 //!
 //! `fragment sync` writes `.fragment/state.json` (schemaVersion 3) into every
-//! synced folder with each synced file's `sha256`, `size`, and `mtime_ns`.
-//! If an agent edits files inside a local synced folder (such as
-//! `~/brains/<brain>`) without running `fragment sync` again, those edits stay
-//! on local disk and never reach `main` or the Brain's search index.
+//! synced folder and records writable checkout paths in
+//! `<agent_home>/.fragment/sync-checkouts.json`. If an agent edits files inside
+//! a local synced folder (such as `~/brains/<brain>`) without running
+//! `fragment sync` again, those edits stay on local disk and never reach `main`
+//! or the Brain's search index.
 //!
-//! This module scans an agent's work directory cheaply (no network, bounded
-//! depth/files/hash bytes/wall-clock deadline, never following symlinks,
-//! non-blocking reads on ignore/config/state files so FIFOs never stall boot,
-//! resolving global Git excludes strictly against the agent's home, skipping
-//! folders actively held by `fragment sync --watch`) and reports any folders
-//! with unsynced local changes so `hermes-boot` can surface them in the
-//! agent's live system prompt.
+//! `hermes-boot` never runs this scan on the boot/wake path. Off the reply path
+//! (on the awake background cadence), agents without a `sync-checkouts.json`
+//! registry pay zero filesystem scans; agents with registered checkouts have
+//! only those registered paths inspected (no recursive walk of `/data/work`,
+//! bounded files/hash bytes/wall-clock deadline, never following symlinks,
+//! non-blocking reads so FIFOs never stall, resolving global Git excludes
+//! strictly against the agent's home, skipping folders actively held by
+//! `fragment sync --watch`). Any dirty folders are surfaced in the agent's live
+//! system prompt on its next turn.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -33,11 +36,13 @@ use sha2::{Digest, Sha256};
 
 use fragment_bridge::records::hex;
 
-/// Maximum folder nesting under `work_dir` to search for `.fragment/state.json`
-/// (depth 3 covers `<work>/<dir>`, `<work>/home/<dir>`, and `<work>/home/brains/<dir>`).
-const MAX_DISCOVERY_DEPTH: usize = 3;
-/// Maximum candidate directories visited per agent scan.
-const MAX_DISCOVERY_DIRS: usize = 256;
+/// Schema version for `<agent_home>/.fragment/sync-checkouts.json` written by
+/// `fragment sync`.
+const CHECKOUT_REGISTRY_VERSION: u32 = 1;
+/// Maximum registered checkout paths read from `sync-checkouts.json`.
+const MAX_REGISTERED_DIRS: usize = 64;
+/// Maximum `sync-checkouts.json` size we will parse.
+const MAX_REGISTRY_BYTES: u64 = 64 * 1024;
 /// Maximum `.fragment/state.json` size we will parse.
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum size of any ignore or gitconfig file we will read.
@@ -78,6 +83,14 @@ pub struct DirtyCheckout {
     pub changed: usize,
     /// Up to `MAX_SAMPLES` changed relative paths, sorted.
     pub sample: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CheckoutRegistry {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    #[serde(default)]
+    dirs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -212,14 +225,34 @@ fn deadline_exceeded(cancelled: &AtomicBool, deadline: Instant) -> bool {
     cancelled.load(Ordering::Acquire) || Instant::now() >= deadline
 }
 
-/// Scans `work_dir` for `fragment sync` checkouts with unsynced local changes,
-/// resolving global Git excludes strictly against `agent_home` (never the boot
-/// process's `$HOME`) and abandoning the scan if it exceeds `timeout`.
+/// Fast symlink-safe check for whether `agent_home` has a `fragment sync`
+/// checkout registry marker. Agents that never run `fragment sync` return
+/// `false` and skip scanning completely.
+pub fn has_registry(agent_home: &Path) -> bool {
+    let frag_dir = agent_home.join(".fragment");
+    let Ok(frag_md) = fs::symlink_metadata(&frag_dir) else {
+        return false;
+    };
+    if frag_md.file_type().is_symlink() || !frag_md.is_dir() {
+        return false;
+    }
+    let reg = frag_dir.join("sync-checkouts.json");
+    fs::symlink_metadata(&reg).is_ok_and(|md| !md.file_type().is_symlink() && md.is_file())
+}
+
+/// Scans registered `fragment sync` checkouts under `work_dir` for unsynced
+/// local changes, resolving global Git excludes strictly against `agent_home`
+/// (never the boot process's `$HOME`) and abandoning the scan if it exceeds
+/// `timeout`.
 ///
+/// Returns `Some(vec![])` immediately if `agent_home` has no checkout registry.
 /// Returns `None` if the scan could not complete within `timeout` (or if the
 /// in-flight worker cap is saturated). Sorted by `display_path` so repeated
 /// scans produce stable system prompts.
 pub fn scan_agent_work_bounded(work_dir: &Path, agent_home: &Path, timeout: Duration) -> Option<Vec<DirtyCheckout>> {
+    if !has_registry(agent_home) {
+        return Some(Vec::new());
+    }
     let work = work_dir.to_path_buf();
     let home = agent_home.to_path_buf();
     run_with_deadline(timeout, move |cancelled, deadline| {
@@ -241,6 +274,11 @@ fn scan_agent_work_inner(
         return Some(Vec::new());
     }
 
+    let registered = read_registered_checkouts(work_dir, agent_home);
+    if registered.is_empty() {
+        return Some(Vec::new());
+    }
+
     // Match `ignore::WalkBuilder::new(dir)` as invoked by `fragment sync --dir <path>`
     // from the agent's working directory (`work_dir`): `WalkBuilder` anchors global
     // Git excludes at the process working directory (`GitignoreBuilder::new(cwd)`),
@@ -252,62 +290,27 @@ fn scan_agent_work_inner(
     };
 
     let mut out = Vec::new();
-    let mut visited_dirs = 0usize;
     let mut hash_budget = MAX_HASH_BYTES;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(work_dir.to_path_buf(), 0)];
 
-    while let Some((dir, depth)) = stack.pop() {
+    for dir in registered {
         if deadline_exceeded(cancelled, deadline) {
             return None;
         }
-        if visited_dirs >= MAX_DISCOVERY_DIRS {
-            break;
-        }
-        visited_dirs += 1;
-
-        if depth > 0 && has_journal(&dir) {
-            match inspect_checkout(
-                &dir,
-                work_dir,
-                agent_home,
-                &global_git,
-                &mut hash_budget,
-                cancelled,
-                deadline,
-            ) {
-                CheckoutOutcome::Dirty(dirty) => out.push(dirty),
-                CheckoutOutcome::Clean => {}
-                CheckoutOutcome::Aborted => return None,
-            }
+        if !has_journal(&dir) {
             continue;
         }
-        if depth >= MAX_DISCOVERY_DEPTH {
-            continue;
-        }
-
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<PathBuf> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if skip_discovery_dir(name) {
-                continue;
-            }
-            let Ok(md) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !md.file_type().is_symlink() && md.is_dir() {
-                children.push(path);
-            }
-        }
-        // Push in reverse sorted order so LIFO pops in ascending path order.
-        children.sort();
-        for child in children.into_iter().rev() {
-            stack.push((child, depth + 1));
+        match inspect_checkout(
+            &dir,
+            work_dir,
+            agent_home,
+            &global_git,
+            &mut hash_budget,
+            cancelled,
+            deadline,
+        ) {
+            CheckoutOutcome::Dirty(dirty) => out.push(dirty),
+            CheckoutOutcome::Clean => {}
+            CheckoutOutcome::Aborted => return None,
         }
     }
 
@@ -315,10 +318,61 @@ fn scan_agent_work_inner(
     Some(out)
 }
 
-fn skip_discovery_dir(name: &str) -> bool {
-    name.starts_with('.')
-        || matches!(name, "tmp" | "browser" | "node_modules" | "target" | "__pycache__")
-        || name.starts_with("python.")
+fn read_registered_checkouts(work_dir: &Path, agent_home: &Path) -> Vec<PathBuf> {
+    let frag_dir = agent_home.join(".fragment");
+    let Ok(frag_md) = fs::symlink_metadata(&frag_dir) else {
+        return Vec::new();
+    };
+    if frag_md.file_type().is_symlink() || !frag_md.is_dir() {
+        return Vec::new();
+    }
+    let reg_path = frag_dir.join("sync-checkouts.json");
+    let Some(bytes) = read_regular_file_nonblocking(&reg_path, MAX_REGISTRY_BYTES, true) else {
+        return Vec::new();
+    };
+    let Ok(reg) = serde_json::from_slice::<CheckoutRegistry>(&bytes) else {
+        return Vec::new();
+    };
+    if reg.schema_version != CHECKOUT_REGISTRY_VERSION {
+        return Vec::new();
+    }
+    let canon_work = fs::canonicalize(work_dir).ok();
+    let mut out = BTreeSet::new();
+    for raw in reg.dirs.into_iter().take(MAX_REGISTERED_DIRS) {
+        if let Some(resolved) = resolve_registered_dir(work_dir, canon_work.as_deref(), Path::new(&raw)) {
+            out.insert(resolved);
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Resolves a registered checkout path strictly under `work_dir`, rejecting
+/// paths outside `work_dir`, `..` traversal, and any symlink component below
+/// `work_dir`.
+fn resolve_registered_dir(work_dir: &Path, canon_work: Option<&Path>, raw: &Path) -> Option<PathBuf> {
+    if !raw.is_absolute() {
+        return None;
+    }
+    let rel = raw
+        .strip_prefix(work_dir)
+        .ok()
+        .or_else(|| canon_work.and_then(|c| raw.strip_prefix(c).ok()))?;
+    let mut cur = work_dir.to_path_buf();
+    let mut depth = 0usize;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                let md = fs::symlink_metadata(&cur).ok()?;
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return None;
+                }
+                depth += 1;
+            }
+            _ => return None,
+        }
+    }
+    (depth > 0).then_some(cur)
 }
 
 fn has_journal(dir: &Path) -> bool {
@@ -1049,6 +1103,26 @@ mod tests {
         }
     }
 
+    fn register_in(home: &Path, dirs: &[&Path]) {
+        let meta = home.join(".fragment");
+        fs::create_dir_all(&meta).unwrap();
+        let reg_path = meta.join("sync-checkouts.json");
+        let mut list: Vec<String> = fs::read(&reg_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v["dirs"].as_array().cloned())
+            .map(|a| a.into_iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        for d in dirs {
+            let p = fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()).to_str().unwrap().to_string();
+            if !list.contains(&p) {
+                list.push(p);
+            }
+        }
+        let body = serde_json::json!({ "schemaVersion": 1, "dirs": list });
+        fs::write(&reg_path, serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
     fn write_tracked(checkout: &Path, name: &str, files: &[(&str, &[u8])]) {
         let mut entries = serde_json::Map::new();
         for (rel, bytes) in files {
@@ -1080,6 +1154,14 @@ mod tests {
             "files": entries,
         });
         fs::write(state_dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        // Register the checkout under `<work>/home/.fragment/sync-checkouts.json` matching `fragment sync`.
+        if let Some(work_root) = checkout.ancestors().find(|a| {
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("fragment-dirty-"))
+        }) {
+            register_in(&work_root.join("home"), &[checkout]);
+        }
     }
 
     #[test]
@@ -1540,5 +1622,63 @@ mod tests {
         assert_eq!(eval_bash_arg(syn_arg, &home), home.join("my brains/exec-meta-brain"));
 
         fs::remove_dir_all(&work).ok();
+    }
+
+    #[test]
+    fn no_registry_marker_skips_scan_entirely() {
+        let work = tmp_work("no-registry");
+        let brain = work.join("home/brains/unregistered");
+        write_tracked(&brain, "unregistered--aa11", &[("wiki/a.md", b"v1")]);
+        fs::write(brain.join("wiki/a.md"), b"v2 dirty").unwrap();
+
+        // Remove the registry file: agents without `fragment sync` checkouts pay zero scan.
+        fs::remove_file(work.join("home/.fragment/sync-checkouts.json")).unwrap();
+        assert!(!has_registry(&work.join("home")));
+        assert!(scan(&work).is_empty(), "without registry marker, no scan runs");
+
+        fs::remove_dir_all(&work).ok();
+    }
+
+    #[test]
+    fn registry_ignores_outside_paths_symlinks_and_fifo() {
+        let work = tmp_work("registry-guard");
+        let outside = tmp_work("outside-dir");
+        let outside_brain = outside.join("home/brains/ext");
+        write_tracked(&outside_brain, "ext--bb22", &[("a.md", b"v1")]);
+        fs::write(outside_brain.join("a.md"), b"v2 dirty").unwrap();
+
+        let real_brain = work.join("home/brains/real");
+        write_tracked(&real_brain, "real--cc33", &[("a.md", b"v1")]);
+        fs::write(real_brain.join("a.md"), b"v2 dirty").unwrap();
+
+        let sym_brain = work.join("home/brains/link-brain");
+        std::os::unix::fs::symlink(&real_brain, &sym_brain).unwrap();
+
+        // Write a registry containing an outside path, a symlinked path, a relative path, and the real checkout.
+        let reg_path = work.join("home/.fragment/sync-checkouts.json");
+        let body = serde_json::json!({
+            "schemaVersion": 1,
+            "dirs": [
+                outside_brain.to_str().unwrap(),
+                sym_brain.to_str().unwrap(),
+                "home/brains/real",
+                work.to_str().unwrap(),
+                real_brain.to_str().unwrap(),
+            ]
+        });
+        fs::write(&reg_path, serde_json::to_vec(&body).unwrap()).unwrap();
+
+        let found = scan(&work);
+        assert_eq!(found.len(), 1, "only real registered checkout inside work_dir is scanned: {found:?}");
+        assert_eq!(found[0].fragment, "real--cc33");
+
+        // Replacing the registry with a FIFO never blocks and produces empty.
+        fs::remove_file(&reg_path).unwrap();
+        mkfifo(&reg_path);
+        assert!(!has_registry(&work.join("home")));
+        assert!(scan(&work).is_empty());
+
+        fs::remove_dir_all(&work).ok();
+        fs::remove_dir_all(&outside).ok();
     }
 }

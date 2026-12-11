@@ -28,7 +28,7 @@ mod verify;
 pub use pass::{pass_over, refresh_pins, sync_once};
 pub use refuse::{refuse_dir, DirRefused};
 pub use report::Report;
-pub use journal::SyncLock;
+pub use journal::{record_checkout, SyncLock};
 pub use scan::{read_local, syncable};
 pub use verify::verify;
 
