@@ -51,7 +51,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
   // true once the window is at the provider, still open. `body`, where the
   // person connects several accounts: `{add: true}` for another, `{account}`
   // for one of theirs again.
-  function connectButton(p, label, said, body = {}) {
+  function connectButton(p, label, said, body = {}, refresh = reopenSettings) {
     const go = el("button", "quiet", label);
     go.type = "button";
     go.onclick = async () => {
@@ -65,7 +65,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       try {
         const { url } = await api("POST", `/api/connections/${encodeURIComponent(p.provider)}/authorize`, body);
         w.location = url;
-        addEventListener("focus", () => reopenSettings().catch(() => {}), { once: true });
+        addEventListener("focus", () => refresh().catch(() => {}), { once: true });
       } catch (e) {
         w.close();
         said.textContent = e.message;
@@ -88,10 +88,10 @@ export function createConnections({ api, el, section, named, seg, computer, getA
   // words, each its own press (its window opened by that press); of a row
   // that offers one, one press, `verb` alone. `body` as `connectButton`'s;
   // each button's `data-access` is its access.
-  function accessButtons(p, verb, said, body = {}, action = "connect") {
+  function accessButtons(p, verb, said, body = {}, action = "connect", refresh) {
     const accesses = offered(p);
     return accesses.map((access) => {
-      const go = connectButton(p, accesses.length > 1 ? `${verb} ${ACCESS[access]}` : verb, said, { ...body, access });
+      const go = connectButton(p, accesses.length > 1 ? `${verb} ${ACCESS[access]}` : verb, said, { ...body, access }, refresh);
       go.dataset.action = action;
       go.dataset.access = access;
       return go;
@@ -1020,7 +1020,12 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     card.append(tile(false), body, light(), foot, open, sheet);
     return card;
   }
-  return { connectionsSection };
+  function connectAccount(p, said, refresh) {
+    const pending = p.accounts?.filter((a) => !a.disconnecting) ?? [];
+    if (pending.length) return pending.flatMap((a) => accessButtons(p, "Reconnect " + (a.account || a.id), said, { account: a.id }, "connect", refresh));
+    return accessButtons(p, "Connect", said, {}, "connect", refresh);
+  }
+  return { connectionsSection, connectAccount };
 }
 
 // Home reads and writes share the agent.json writer with model settings.
