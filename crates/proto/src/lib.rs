@@ -735,8 +735,11 @@ pub enum ErrorCode {
     /// 507: the app's database is at its cap (`limits::APP_DB_MAX_BYTES`);
     /// the mutation was rolled back.
     StorageFull,
-    /// 503: the app is answering as many calls at once as the runtime lets
-    /// it (a dynamic worker's concurrency limit); try again shortly.
+    /// 503: the runtime takes on no more work just now: the app is
+    /// answering as many calls at once as the runtime lets it (a dynamic
+    /// worker's concurrency limit), or the server has no room to run one
+    /// of the platform's objects (an overloaded Durable Object, a
+    /// self-hosted box out of memory). Nothing ran; try again shortly.
     NodeFull,
     /// 503: the computer won't wake (its starts kept failing); its owner
     /// can wake it to try again.
@@ -1977,6 +1980,11 @@ pub struct IdentityView {
     /// Whether this answer made it (a registration's replay answers false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
+    /// `true` on a person's own `GET /api/identities/me` when they may put
+    /// an agent on the platform (docs/cloudflare-v1.md, decision 15): one of
+    /// the deployment's operators, while it runs agents there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_agents: Option<bool>,
 }
 
 /// `PUT /api/f/<name>/members/<npub>` (owner)
@@ -2549,6 +2557,11 @@ pub struct ChannelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub asker: Option<String>,
+    /// The schedule id that fired this record (`record_schedules.id`; FIN-1081),
+    /// stamped only on platform-appended schedule fires. Absent on all other records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub schedule: Option<i64>,
     /// Proof that its asker asked the agent reading it (docs/api.md, "Who
     /// asked: mandates"): on a channel read by an agent member as itself,
     /// a record a person wrote to it (or a door relayed for them, or a
@@ -2921,13 +2934,30 @@ pub struct AddSchedule {
     pub when: Option<ScheduleWhen>,
 }
 
-/// `PUT /api/f/<name>/schedules/<id>` (editor): a schedule paused (it fires
-/// no more until resumed) or resumed (from its next minute after now).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` (editor): update a schedule's pause
+/// state, cron, channel, and/or record in place (at least one field must be named).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetSchedule {
-    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub record: Option<Value>,
+    /// Optional optimistic-concurrency guard: when set, the server rejects the
+    /// update with `409 Conflict` if the stored record no longer matches.
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub if_record: Option<Value>,
 }
 
 /// `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled
@@ -3328,6 +3358,7 @@ mod tests {
             kind: "said".into(),
             body: RawValue::from_string(stored.into()).unwrap(),
             asker: None,
+            schedule: None,
             mandate: None,
         };
         let text = serde_json::to_string(&record).unwrap();
@@ -3705,5 +3736,15 @@ mod tests {
         assert_eq!(ErrorCode::ConflictingBody.status(), 409);
         assert_eq!(serde_json::to_value(ErrorCode::Deploying).unwrap(), "deploying");
         assert_eq!(ErrorCode::Deploying.status(), 503, "a deploy going out is tried again, as a 503 is");
+    }
+
+    #[test]
+    fn set_schedule_distinguishes_omitted_record_from_json_null() {
+        let omitted: SetSchedule = serde_json::from_str(r#"{"cron":"0 * * * *"}"#).unwrap();
+        assert_eq!(omitted.record, None);
+        assert_eq!(omitted.if_record, None);
+        let null_rec: SetSchedule = serde_json::from_str(r#"{"record":null,"if_record":null}"#).unwrap();
+        assert_eq!(null_rec.record, Some(Value::Null));
+        assert_eq!(null_rec.if_record, Some(Value::Null));
     }
 }

@@ -21,8 +21,8 @@ use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
 use crate::vault::{AnswerAsk, AskSecret, ConnectionLend, ConnectionLendList, ConnectionLendRemoved, LendConnection, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
     AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, EmailChuteView, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList,
-    Microphone, Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, RotateEmailForwarding, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, ScheduleUpdated,
-    SearchAnswer, Seen, SetArchived, SetDock, SetMicrophone, SetPinned, SetSchedule, UpdateEmailChute,
+    Microphone, Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, RotateEmailForwarding, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen,
+    SetArchived, SetDock, SetMicrophone, SetPinned, UpdateEmailChute,
 };
 use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
 
@@ -244,13 +244,6 @@ pub const ROUTES: &[Route] = &[
                 required: false,
                 schema: shape::<String>,
                 doc: "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
-            },
-            Param {
-                name: "inbox",
-                at: ParamAt::Query,
-                required: false,
-                schema: shape::<String>,
-                doc: "`1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.",
             },
         ],
         request: None,
@@ -475,20 +468,6 @@ pub const ROUTES: &[Route] = &[
         request: Some(Body::Json(ty::<AddSchedule>())),
         answer: Answer::Json(ty::<ScheduleAdded>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, TooLarge, BudgetUsedUp],
-    },
-    Route {
-        operation: "schedules.set",
-        method: Method::Put,
-        path: "/api/f/{name}/schedules/{id}",
-        summary: "Pause or resume a scheduled record.",
-        auth: SIGNED,
-        params: &[
-            NAME,
-            Param { name: "id", at: ParamAt::Path, required: true, schema: shape::<i64>, doc: "The schedule's numeric id." },
-        ],
-        request: Some(Body::Json(ty::<SetSchedule>())),
-        answer: Answer::Json(ty::<ScheduleUpdated>()),
-        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, BudgetUsedUp],
     },
     Route {
         operation: "schedules.remove",

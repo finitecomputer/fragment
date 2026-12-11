@@ -93,10 +93,6 @@ pub struct Config {
     /// fragments are `<name>--<branch>.<suffix>`, beside the other
     /// branches' in one zone.
     host_label_suffix: Option<String>,
-    /// `FRAGMENT_COMPUTER_IMAGE`: the image a new computer is pinned to (a
-    /// name in wrangler.jsonc's `containers` images). Unset, the deployment
-    /// makes no computers.
-    pub computer_image: Option<String>,
     /// `FRAGMENT_UPLOAD_MAX_BYTES` (the deploy config's `upload_max_bytes`;
     /// default `limits::UPLOAD_MAX_BYTES_DEFAULT`, at most
     /// `limits::BLOB_MAX_BYTES`): the zone's request limit, the most one
@@ -108,6 +104,11 @@ pub struct Config {
     /// addresses (dev and e2e fleets, which call local fakes). Never on a
     /// shared fleet.
     pub egress_local: bool,
+    /// `FRAGMENT_PLATFORM_AGENTS=on` (the deploy config's
+    /// `platform_agents`): operators may run an agent on the platform
+    /// (finite_agent.rs). Off, its route is none, and its class and module
+    /// are deployed and never used (Paul, 2026-12-09: dark in production).
+    pub platform_agents: bool,
     /// `FRAGMENT_EGRESS_ALLOW` (the deploy config's `egress_allow`, comma
     /// separated): the local hosts an operator opens to jobs, push
     /// endpoints and subscriptions (a self-hosted org's intranet), never
@@ -154,6 +155,9 @@ pub struct Config {
     /// a push service may refuse one it cannot reach (Apple's answers 403
     /// `BadJwtToken`).
     pub platform_url: String,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (optional): the deployment's public
+    /// changelog fragment, as a local fragment name or external `https://` URL.
+    pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
     /// `FRAGMENT_INBOX_URL` (optional): where outside senders reach apps'
     /// inboxes (`POST <it>/api/f/<name>/inbox`), when that is not the
     /// platform's origin: a self-hosted box's public inbox, the one route
@@ -208,10 +212,8 @@ pub struct Config {
     pub cli_version: Option<String>,
     /// `FRAGMENT_DEPLOYED_AT`: when this release was deployed, whole
     /// seconds since 1970 (the deploy sets it; none where a fleet sets none,
-    /// dev's default). Every call into a platform object carries it beside
-    /// the release, and an object that refuses a call from a release
-    /// deployed after its own restarts onto it (fragment_core::release
-    /// `restarts`). A Worker variable, as the release is.
+    /// dev's default), which the platform's page names (shell.rs). A Worker
+    /// variable, as the release is.
     pub deployed_at: Option<u64>,
     /// `FRAGMENT_PROVIDERS` (and its parts after it, `providers`): the
     /// provider catalog (`fragment_core::catalog`),
@@ -225,7 +227,8 @@ pub struct Config {
     /// of the two) is informational (#451).
     pub providers: fragment_core::catalog::Catalog,
     /// The price book this release charges with (`configured_book`): the
-    /// core's defaults, each OpenRouter slot's ceiling from `models`, the
+    /// core's defaults at `FRAGMENT_PRICES`' fee and margin (a self-hosted
+    /// box's none), each OpenRouter slot's ceiling from `models`, the
     /// operator keys' prices from `providers`, and the version. Built and checked once per isolate; every call into a
     /// ledger is its own release's, so a ledger keeps none of its own
     /// (decision 62).
@@ -276,16 +279,14 @@ fn egress_local(env: &Env) -> bool {
 }
 
 /// Its release, as every build reads it, each as `Config` derives it: the
-/// release every call into an object carries and is checked against, when
-/// it was deployed (`routed::stamp`), and whether this fleet has test
-/// levers. What an object in a Wasm module of its own reads of its
+/// release every call into an object carries and is checked against
+/// (`routed::stamp`), and whether this fleet has test levers. What an object in a Wasm module of its own reads of its
 /// deployment (lib.rs, "One Worker, several Wasm modules") besides its own
 /// settings (`Computer`): not `Config`, whose build parses every setting
 /// (the models, the connectors, the egress list), code and time such a
 /// module would carry and spend again at its first object.
 pub struct Release {
     pub deploy_id: String,
-    pub deployed_at: Option<u64>,
     /// SearchIndex's alone: the Computer reads its own (`Computer`), and
     /// the cell's build its `Config`'s.
     #[cfg(feature = "search_index")]
@@ -299,7 +300,6 @@ impl Release {
     pub fn from_env(env: &Env) -> &'static Release {
         let release = RELEASE.get_or_init(|| Release {
             deploy_id: deploy_id(env),
-            deployed_at: deployed_at(env),
             #[cfg(feature = "search_index")]
             test_hooks: test_secret(env, levers_fleet(egress_local(env), var(env, "FRAGMENT_HOST_LABEL_SUFFIX").is_some())).is_some(),
         });
@@ -322,7 +322,9 @@ pub struct Computer {
     pub connectors: fragment_core::connectors::Policy,
     pub models: fragment_core::models::Models,
     pub book: fragment_core::price::PriceBook,
-    /// `FRAGMENT_COMPUTER_IMAGE`, as `Config`'s.
+    /// `FRAGMENT_COMPUTER_IMAGE`: the image a new computer is pinned to (a
+    /// name in wrangler.jsonc's `containers` images). Unset, the deployment
+    /// makes no computers.
     pub computer_image: Option<String>,
     /// `FRAGMENT_COMPUTER_SNAPSHOTS=off`: computers sleep without a
     /// container snapshot and wake from their image and backup (local
@@ -334,6 +336,12 @@ pub struct Computer {
     /// none else, and none made before. Unset or empty: none (production
     /// today).
     pub computer_disks: Vec<String>,
+    /// `FRAGMENT_DISK_CLEANER=delete` (the deploy config's
+    /// `computers.disk_cleaner`): the disks' cleaner deletes what its plan
+    /// names (docs/computers.md, "A disk"). Unset: it plans and says what it
+    /// would delete, and deletes nothing (approved on 2026-12-01: plan-only
+    /// on preview until it is flipped).
+    pub disk_cleaner_deletes: bool,
     /// `FRAGMENT_COMPUTER_UNSAVED_MAX_MS` (the deploy config's
     /// `computers.unsaved_max_ms`): how long a computer whose sleep's save
     /// keeps failing stays awake before it sleeps unsaved. See
@@ -352,6 +360,9 @@ pub struct Computer {
     /// a `mailto:` address (`fragment_core::computer::support_url_ok`).
     /// Unset, the shell shows them what to tell whoever runs it.
     pub support_url: Option<String>,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (the deploy config's `changelog_fragment`):
+    /// where update notices link "What's new".
+    pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
     codestorage: CodeStorageConfig,
     workos: Option<WorkOsConfig>,
     host_suffix: String,
@@ -382,13 +393,14 @@ impl Computer {
             deploy_id: deploy_id(env),
             test_hooks: test_secret.is_some(),
             levers_scoped: test_secret.is_some() && levers_fleet == fragment_core::levers::Fleet::Branch,
-            book: configured_book(&providers, &models, book_version(env)),
+            book: configured_book(&providers, &models, book_version(env), prices(env)),
             providers,
             models,
             connectors: connectors(env),
             computer_image: var(env, "FRAGMENT_COMPUTER_IMAGE"),
             computer_snapshots: var(env, "FRAGMENT_COMPUTER_SNAPSHOTS").as_deref() != Some("off"),
             computer_disks: var(env, "FRAGMENT_COMPUTER_DISKS").map(|v| v.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default(),
+            disk_cleaner_deletes: var(env, "FRAGMENT_DISK_CLEANER").as_deref() == Some("delete"),
             computer_unsaved_max_ms: var(env, "FRAGMENT_COMPUTER_UNSAVED_MAX_MS")
                 .map(|v| v.parse::<i64>().ok().filter(|ms| *ms >= 0).unwrap_or_else(|| panic!("FRAGMENT_COMPUTER_UNSAVED_MAX_MS is a whole number of ms, not {v:?}")))
                 .unwrap_or(fragment_core::computer::UNSAVED_MAX_MS_DEFAULT),
@@ -400,6 +412,7 @@ impl Computer {
                 assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
                 u
             }),
+            changelog_fragment: changelog_fragment(env),
             codestorage: codestorage(env),
             workos: workos(env),
             host_suffix: host_suffix(env),
@@ -428,6 +441,17 @@ impl Computer {
         let platform = url::Url::parse(&self.platform_url).ok()?;
         let port = platform.port().map(|p| format!(":{p}")).unwrap_or_default();
         Some(format!("{}://{label}{}.{suffix}{port}", platform.scheme(), self.host_label_suffix()))
+    }
+
+    /// Resolved URL of the configured changelog fragment, on the platform's
+    /// scheme and port (for local fragment names) or as configured (for external URLs).
+    pub fn changelog_url(&self) -> Option<String> {
+        let target = self.changelog_fragment.as_ref()?;
+        let platform = url::Url::parse(&self.platform_url).ok()?;
+        let port = platform.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let suffix = &self.host_suffix;
+        let branch = self.host_label_suffix();
+        Some(target.resolve(|name| format!("{}://{name}{branch}.{suffix}{port}", platform.scheme())))
     }
 }
 
@@ -513,6 +537,14 @@ fn models(env: &Env, egress_local: bool) -> fragment_core::models::Models {
     fragment_core::models::Models::parse(var(env, "FRAGMENT_MODELS").as_deref(), &fragment_core::price::PriceBook::defaults(), egress_local).unwrap_or_else(|e| panic!("FRAGMENT_MODELS: {e}"))
 }
 
+/// `FRAGMENT_PRICES`: what the deployment charges over list
+/// (`fragment_core::price::Prices`). Unset, the hosted platform's credits
+/// fee and margin; `list`, neither: a self-hosted box's, which crates/box
+/// sets and no deploy config names. Another value is a broken deploy.
+fn prices(env: &Env) -> fragment_core::price::Prices {
+    fragment_core::price::Prices::parse(var(env, "FRAGMENT_PRICES").as_deref()).unwrap_or_else(|e| panic!("{e}"))
+}
+
 /// `FRAGMENT_PRICE_BOOK_VERSION`, 1 when unset.
 fn book_version(env: &Env) -> u32 {
     var(env, "FRAGMENT_PRICE_BOOK_VERSION").map(|v| v.parse().unwrap_or_else(|_| panic!("FRAGMENT_PRICE_BOOK_VERSION is a whole number"))).unwrap_or(1)
@@ -588,23 +620,26 @@ fn deployed_at(env: &Env) -> Option<u64> {
 /// `FRAGMENT_DEPLOY_ID`.
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
-/// The price book a release charges with: the core's defaults, each model
-/// slot's ceiling (an OpenRouter tier's: `Models::priced`), the
-/// configuration's operator keys' prices, and the higher of its version
-/// and the defaults' (decision 4: pricing lives there). One the core
-/// refuses (its checks are the deploy's too, so none should come) is said
-/// aloud, and the defaults charge instead: a billing problem never stops
-/// an agent (decision 62).
-fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragment_core::models::Models, version: u32) -> fragment_core::price::PriceBook {
-    let mut book = models.priced(fragment_core::price::PriceBook::defaults());
+/// The price book a release charges with: the core's defaults, at the
+/// deployment's `prices` (a self-hosted box's at list), each model slot's
+/// ceiling (an OpenRouter tier's: `Models::priced`), the configuration's
+/// operator keys' prices, and the higher of its version and the defaults'
+/// (decision 4: pricing lives there). One the core refuses (its checks are
+/// the deploy's too, so none should come) is said aloud, and the defaults
+/// at the deployment's `prices` charge instead: a billing problem never
+/// stops an agent (decision 62).
+fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragment_core::models::Models, version: u32, prices: fragment_core::price::Prices) -> fragment_core::price::PriceBook {
+    let mut book = models.priced(prices.book(fragment_core::price::PriceBook::defaults()));
     book.keys = providers.key_prices();
     book.keys.extend(models.cost_keys());
+    // the platform's own (a computer's disk writes), whatever its keys
+    book.keys.extend(fragment_core::price::platform_keys());
     book.version = book.version.max(version);
     match book.validate() {
         Ok(()) => book,
         Err(fault) => {
             worker::console_error!("{}", serde_json::json!({ "event": "ledger.book-refused", "version": book.version, "fault": format!("{fault:?}") }));
-            fragment_core::price::PriceBook::defaults()
+            prices.book(fragment_core::price::PriceBook::defaults())
         }
     }
 }
@@ -650,7 +685,6 @@ impl Config {
             codestorage: codestorage(env),
             host_suffix,
             host_label_suffix,
-            computer_image: var(env, "FRAGMENT_COMPUTER_IMAGE"),
             uploads: {
                 let upload_max_bytes = var(env, "FRAGMENT_UPLOAD_MAX_BYTES")
                     .map(|v| v.parse::<u64>().ok().filter(|n| (1..=limits::BLOB_MAX_BYTES).contains(n)).unwrap_or_else(|| panic!("FRAGMENT_UPLOAD_MAX_BYTES is 1 to {} bytes, not {v:?}", limits::BLOB_MAX_BYTES)))
@@ -663,6 +697,7 @@ impl Config {
             },
             poll_interval_ms: var(env, "FRAGMENT_POLL_INTERVAL_S").and_then(|s| s.parse::<i64>().ok()).filter(|s| *s >= 1).unwrap_or(300) * 1000,
             egress_local,
+            platform_agents: var(env, "FRAGMENT_PLATFORM_AGENTS").is_some_and(|v| v == "on"),
             egress_allow,
             delivery_retry_s: pinned_retry_s.unwrap_or(10),
             delivery_retry_max_s: pinned_retry_s.unwrap_or(3600),
@@ -685,6 +720,7 @@ impl Config {
                 },
             }),
             platform_url,
+            changelog_fragment: changelog_fragment(env),
             inbox_url: inbox_url(env),
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
@@ -731,7 +767,7 @@ impl Config {
             deploy_id: deploy_id(env),
             cli_version: var(env, "FRAGMENT_CLI_VERSION").filter(|v| fragment_core::release::cli_version(v).is_some()),
             deployed_at: deployed_at(env),
-            book: configured_book(&providers, &models, book_version(env)),
+            book: configured_book(&providers, &models, book_version(env), prices(env)),
             providers,
             models,
             swap_upstream: var(env, "FRAGMENT_SWAP_UPSTREAM").map(|u| u.trim_end_matches('/').to_string()),
@@ -889,6 +925,19 @@ impl Config {
         let branch = self.host_label_suffix.as_deref().unwrap_or("");
         format!("{}://{host}{branch}.{}{port}", arrived.scheme(), self.host_suffix)
     }
+
+    /// Resolved URL of the configured changelog fragment for a request arriving
+    /// at `arrived`, or `None` when no changelog fragment is configured.
+    pub fn changelog_url(&self, arrived: &url::Url) -> Option<String> {
+        self.changelog_fragment.as_ref().map(|target| target.resolve(|name| self.origin(arrived, name)))
+    }
+}
+
+/// `FRAGMENT_CHANGELOG_FRAGMENT`, optional: a local fragment name or external `https://` URL.
+fn changelog_fragment(env: &Env) -> Option<fragment_core::notice::ChangelogTarget> {
+    var(env, "FRAGMENT_CHANGELOG_FRAGMENT").map(|c| {
+        fragment_core::notice::ChangelogTarget::parse(&c).unwrap_or_else(|| panic!("FRAGMENT_CHANGELOG_FRAGMENT is not a fragment name or https:// URL: {c:?}"))
+    })
 }
 
 /// `FRAGMENT_DEFAULT_PLAN`, `guest` when unset. Any other value is the

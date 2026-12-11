@@ -173,6 +173,7 @@ mod inputs;
 mod js_syntax;
 mod prepare;
 mod remote_loads;
+mod retire;
 #[cfg(test)]
 mod markdown_dom;
 #[cfg(test)]
@@ -232,6 +233,9 @@ const DEV_CONNECTION: &str = "sample";
 /// Their hosts are `.test` names: a call to one goes nowhere.
 const DEV_OPERATOR_KEYS: [(&str, i64, &str); 2] = [("web-search", 5_000, "dev-web-search-key"), ("page-reader", 10_000, "dev-page-reader-key")];
 const DEV_OWN_KEY: &str = "mailbox";
+/// Optional file holding a real Firecrawl API key for local dev / `--real-agent`
+/// runs (read from a file, like `FRAGMENT_DEV_MODEL_KEY_FILE`, never a CLI arg).
+const DEV_FIRECRAWL_KEY_FILE_ENV: &str = "FRAGMENT_DEV_FIRECRAWL_KEY_FILE";
 
 /// A command as errors show it: the program and its arguments only
 /// (`{cmd:?}` would print the environment set on it, where a deploy may
@@ -391,6 +395,21 @@ fn dev(args: &[String]) -> Result<()> {
         (Some(u), None) => format!("{u} (the fake)"),
         (None, _) => format!("WorkOS {}", workos.client_id),
     };
+    let firecrawl_key = match std::env::var_os(DEV_FIRECRAWL_KEY_FILE_ENV) {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {} ({DEV_FIRECRAWL_KEY_FILE_ENV})", Path::new(&path).display()))?;
+            let key = text.trim().to_string();
+            if key.is_empty() {
+                bail!("{DEV_FIRECRAWL_KEY_FILE_ENV} points to an empty file");
+            }
+            Some(key)
+        }
+        None => None,
+    };
+    let mut operator_key_values: Vec<(String, String)> = DEV_OPERATOR_KEYS.iter().map(|(name, _, key)| (name.to_string(), key.to_string())).collect();
+    if let Some(key) = firecrawl_key.clone() {
+        operator_key_values.push(("firecrawl".to_string(), key));
+    }
     let fleet = devstack::Fleet {
         host_secret: devstack::dev_secret("host-secret", || devstack::random_hex(32))?,
         codestorage_org: store.org.clone(),
@@ -424,6 +443,8 @@ fn dev(args: &[String]) -> Result<()> {
         inbound_email_prefix: None,
         // a dev person is a seat, with the month's included credit
         default_plan: Some("seat".into()),
+        // the hosted platform's fee and margin, as a deployment charges
+        prices: fragment_core::price::Prices::Marked,
         delivery_retry_s: None,
         workos: Some(workos),
         stripe: Some(devstack::StripeVars {
@@ -470,8 +491,8 @@ fn dev(args: &[String]) -> Result<()> {
         computer_disks: None,
         // with the WorkOS fake (dev's default), its stand-in provider; a real
         // WorkOS environment has no such provider, so then none
-        providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()))),
-        operator_key_values: DEV_OPERATOR_KEYS.iter().map(|(name, _, key)| (name.to_string(), key.to_string())).collect(),
+        providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()), firecrawl_key.is_some())),
+        operator_key_values,
         connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
         connection_tokens: None,
         swap_upstream: None,
@@ -518,6 +539,11 @@ fn dev(args: &[String]) -> Result<()> {
             None => println!("  models:       {} (the Workers AI fake: echoes, never a real model; --real-agent for real ones)", ai.url),
         },
     }
+    // models read from a file that names no transcription slot transcribe nothing
+    let models = real.as_ref().map(|r| &r.models).or(file.as_ref().map(|f| &f.models));
+    if models.is_some_and(|m| serde_json::from_str::<serde_json::Value>(m).ok().and_then(|v| v.get(fragment_core::transcribe::TRANSCRIPTION).cloned()).is_none()) {
+        println!("  transcription: none (its models name no `transcription` slot: a voice memo's transcription answers 404)");
+    }
     println!("  seats:        {} (the Stripe fake: its Checkout is a Pay button)", stripe.url);
     match &openbao {
         Some((bao, took)) => println!(
@@ -536,6 +562,9 @@ fn dev(args: &[String]) -> Result<()> {
         println!("  connections:  {DEV_CONNECTION} (the WorkOS fake's stand-in: connects at once, nothing real)");
     }
     println!("  keys:         {}, and your own {DEV_OWN_KEY} (stand-ins: their hosts are .test names)", DEV_OPERATOR_KEYS.map(|(name, _, _)| name).join(", "));
+    if firecrawl_key.is_some() {
+        println!("  firecrawl:    api.firecrawl.dev (operator key from {DEV_FIRECRAWL_KEY_FILE_ENV})");
+    }
     println!("  try one:      cargo xtask try todo | inbox   (in another terminal)");
     println!("  wipe someone: fragment --host http://127.0.0.1:{DEV_PORT} operator wipe <email> --yes --key-file {}", operator_file.display());
     // Ctrl-C stops the node, and xtask outlives it to remove the containers
@@ -711,8 +740,9 @@ fn dev_door(port: u16) -> Result<DevDoor> {
 
 /// Dev's provider catalog: its connection (`DEV_CONNECTION`) where its
 /// authorization is, at `oauth` (the WorkOS fake's `connection_oauth`), its
-/// operator keys (`DEV_OPERATOR_KEYS`) and its own key (`DEV_OWN_KEY`).
-fn dev_providers(oauth: Option<serde_json::Value>) -> String {
+/// operator keys (`DEV_OPERATOR_KEYS`), optional real `firecrawl` row when
+/// `FRAGMENT_DEV_FIRECRAWL_KEY_FILE` is set, and its own key (`DEV_OWN_KEY`).
+fn dev_providers(oauth: Option<serde_json::Value>, firecrawl: bool) -> String {
     let bearer = serde_json::json!([{ "header": "authorization", "format": "Bearer {}" }]);
     let env = |name: &str| format!("{}_API_KEY", name.to_uppercase().replace('-', "_"));
     let notes = ["A stand-in web search.", "A stand-in page reader."];
@@ -730,6 +760,20 @@ fn dev_providers(oauth: Option<serde_json::Value>) -> String {
         .collect();
     for ((name, micros, _), note) in DEV_OPERATOR_KEYS.iter().zip(notes) {
         rows.push(serde_json::json!({ "name": name, "kind": "operator", "hosts": [format!("{name}.test")], "placements": bearer, "env": [env(name)], "price": { "micros": micros, "per": 1 }, "note": note }));
+    }
+    if firecrawl {
+        rows.push(serde_json::json!({
+            "name": "firecrawl",
+            "kind": "operator",
+            "hosts": ["api.firecrawl.dev"],
+            "placements": bearer,
+            "env": ["FIRECRAWL_API_KEY"],
+            "deny": [
+                "* /*/team/**", "GET /*/crawl/active", "GET /*/crawl/ongoing",
+                "GET /v2/agent", "GET /v2/interact", "GET /v2/browser",
+                "GET /v2/monitor", "* /*/slack/**"
+            ]
+        }));
     }
     rows.push(serde_json::json!({ "name": DEV_OWN_KEY, "kind": "own", "hosts": [format!("{DEV_OWN_KEY}.test")], "placements": bearer, "env": [env(DEV_OWN_KEY)], "note": "Your own key for a stand-in mail service." }));
     serde_json::Value::Array(rows).to_string()
@@ -1015,10 +1059,23 @@ fn check() -> Result<()> {
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
         .current_dir(&root))?;
-    // the cell's build, then the admin Worker's, SearchIndex's module's and
-    // the Computer's (cell/src/lib.rs, "Two Workers, one crate"): each its
-    // own exports, and the object's code linted in its own build
-    for features in [&[][..], &["--no-default-features", "--features", "admin"], &["--no-default-features", "--features", "search_index"], &["--no-default-features", "--features", "computer"]] {
+    // the platform's runtime, a workspace of its own (crates/finite-agent:
+    // oi-kit's serde_json features stay out of the root's)
+    let engine = root.join("crates/finite-agent");
+    run(devstack::outside_cargo("cargo").args(["test"]).current_dir(&engine))?;
+    run(devstack::outside_cargo("cargo").args(["clippy", "--all-targets", "--", "-D", "warnings"]).current_dir(&engine))?;
+    // the cell's build, then the admin Worker's, SearchIndex's module's, the
+    // Computer's, FiniteAgent's and the disks' cleaner Worker's
+    // (cell/src/lib.rs, "Two Workers, one crate"): each its own exports, and
+    // the object's code linted in its own build
+    for features in [
+        &[][..],
+        &["--no-default-features", "--features", "admin"],
+        &["--no-default-features", "--features", "search_index"],
+        &["--no-default-features", "--features", "computer"],
+        &["--no-default-features", "--features", "finite_agent"],
+        &["--no-default-features", "--features", "cleaner"],
+    ] {
         run(devstack::outside_cargo("cargo")
             .args(["clippy", "--target", "wasm32-unknown-unknown"])
             .args(features)
@@ -1026,6 +1083,8 @@ fn check() -> Result<()> {
             .env("CARGO_ENCODED_RUSTFLAGS", build::CELL_TARGET_FLAGS.join("\x1f"))
             .current_dir(Path::new(&devstack::cell_dir())))?;
     }
+    // last, so its warnings are the last lines a reader sees; never fails
+    retire::warn(&root);
     Ok(())
 }
 
@@ -1054,7 +1113,7 @@ const INSTALL_FROM: &str = "{{platform}}/cli/";
 /// The exact release the README and the self-host guide fetch, on GitHub,
 /// until finite.chat and a box release serve `/cli/`
 /// (docs/technical-debt-ledger.md, "Two install lines name a CLI release
-/// by hand"; goes by 2026-12-31).
+/// by hand", which says by when it goes).
 const PINNED_CLI: &str = "https://github.com/finitecomputer/fragment/releases/download/v0.15.26/";
 /// Each copy of the install, and where it fetches from.
 const INSTALL_COPIES: [(&str, &str); 4] = [
@@ -1158,7 +1217,7 @@ mod tests {
     fn dev_providers_is_a_valid_catalog() {
         let access = serde_json::json!({ "read": { "scopes": ["mail.read", "openid"] }, "write": { "scopes": ["mail.read", "mail.send", "openid"] } });
         let oauth = serde_json::json!({ "authorize": "http://127.0.0.1:8794/test-oauth/authorize", "exchange": "http://127.0.0.1:8794/test-oauth/token", "client_id": "mock-connection-client", "access": access, "revoke": "http://127.0.0.1:8794/test-oauth/revoke" });
-        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(Some(oauth))).expect("rows");
+        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(Some(oauth), false)).expect("rows");
         let catalog = fragment_core::catalog::Catalog::of(rows).expect("dev's catalog");
         assert!(catalog.get(super::DEV_CONNECTION).is_some_and(|p| p.connection_oauth.is_some()));
         // its scopes are named as a real row's are, but for its sign-in's
@@ -1172,9 +1231,13 @@ mod tests {
         }
         assert!(catalog.get(super::DEV_OWN_KEY).is_some_and(|p| p.kind == fragment_core::catalog::Kind::Own));
         // with a real WorkOS environment: its keys, and no connection
-        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(None)).expect("rows");
+        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(None, false)).expect("rows");
         let catalog = fragment_core::catalog::Catalog::of(rows).expect("dev's catalog, no WorkOS fake");
         assert!(catalog.get(super::DEV_CONNECTION).is_none() && catalog.providers().len() == super::DEV_OPERATOR_KEYS.len() + 1);
+        // with optional local Firecrawl key: includes the real Firecrawl operator row and its default credit charges
+        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(None, true)).expect("rows with firecrawl");
+        let catalog = fragment_core::catalog::Catalog::of(rows).expect("dev's catalog with firecrawl");
+        assert!(catalog.get("firecrawl").is_some_and(|p| p.kind == fragment_core::catalog::Kind::Operator && !p.charges.is_empty() && p.hosts == ["api.firecrawl.dev"]));
     }
 
     /// Git's markers, the diff3 base's included, are caught at a line's

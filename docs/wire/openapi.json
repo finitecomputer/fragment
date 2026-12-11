@@ -362,6 +362,15 @@
             "description": "npub, `anon:…`, or `platform`",
             "type": "string"
           },
+          "schedule": {
+            "default": null,
+            "description": "The schedule id that fired this record (`record_schedules.id`; FIN-1081),\nstamped only on platform-appended schedule fires. Absent on all other records.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "seq": {
             "format": "int64",
             "type": "integer"
@@ -935,7 +944,7 @@
           },
           {
             "const": "node_full",
-            "description": "503: the app is answering as many calls at once as the runtime lets\nit (a dynamic worker's concurrency limit); try again shortly.",
+            "description": "503: the runtime takes on no more work just now: the app is\nanswering as many calls at once as the runtime lets it (a dynamic\nworker's concurrency limit), or the server has no room to run one\nof the platform's objects (an overloaded Durable Object, a\nself-hosted box out of memory). Nothing ran; try again shortly.",
             "type": "string"
           },
           {
@@ -1345,9 +1354,25 @@
               "null"
             ]
           },
+          "approval": {
+            "default": null,
+            "description": "Refuse if the account or its permissions changed since GET /api/connections.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "key": {
             "description": "The placeholder name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`).",
             "type": "string"
+          },
+          "life": {
+            "default": null,
+            "description": "If supplied, the app must still be the one the person chose (its npub).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2691,7 +2716,7 @@
           },
           "quiet": {
             "default": false,
-            "description": "Shown in the notifications inbox only (not in the top banner above chat).",
+            "description": "Shown in a notifications inbox alone, never in a banner: a client\nwith no inbox shows it nowhere. Every client is sent it.",
             "type": "boolean"
           },
           "read": {
@@ -2813,6 +2838,14 @@
       "NoticeList": {
         "description": "`GET /api/notices`: the signer's notices, the most pressing first.",
         "properties": {
+          "changelog": {
+            "default": null,
+            "description": "The deployment's changelog fragment URL, when configured (`changelog_fragment`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "notices": {
             "items": {
               "$ref": "#/components/schemas/Notice"
@@ -3893,19 +3926,6 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
-      "ScheduleUpdated": {
-        "description": "`PUT /api/f/<name>/schedules/<id>` answer.",
-        "properties": {
-          "schedule": {
-            "$ref": "#/components/schemas/Schedule"
-          }
-        },
-        "required": [
-          "schedule"
-        ],
-        "type": "object",
-        "x-fragment-direction": "out"
-      },
       "ScheduleWhen": {
         "additionalProperties": false,
         "description": "Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`,\n`Schedule.when`): before a tick appends its record, the platform runs\nread-only query `op` on `fragment` (or this fragment when omitted) as the\nschedule's asker, and fires only when `field` in the query's JSON answer is\ntruthy (`true`, a finite number > 0, or a non-empty string, array, or object).",
@@ -4175,20 +4195,6 @@
         },
         "required": [
           "pinned"
-        ],
-        "type": "object",
-        "x-fragment-direction": "in"
-      },
-      "SetSchedule": {
-        "additionalProperties": false,
-        "description": "`PUT /api/f/<name>/schedules/<id>` (editor): a schedule paused (it fires\nno more until resumed) or resumed (from its next minute after now).",
-        "properties": {
-          "paused": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "paused"
         ],
         "type": "object",
         "x-fragment-direction": "in"
@@ -7397,155 +7403,6 @@
         "tags": [
           "schedules"
         ]
-      },
-      "put": {
-        "operationId": "schedules.set",
-        "parameters": [
-          {
-            "description": "The fragment's name, in full.",
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "The schedule's numeric id.",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "format": "int64",
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SetSchedule"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ScheduleUpdated"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "`invalid_request`",
-            "x-fragment-codes": [
-              "invalid_request"
-            ]
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "`unauthenticated`",
-            "x-fragment-codes": [
-              "unauthenticated"
-            ]
-          },
-          "402": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "`budget_used_up`",
-            "x-fragment-codes": [
-              "budget_used_up"
-            ]
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "`forbidden`",
-            "x-fragment-codes": [
-              "forbidden"
-            ]
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "`not_found`",
-            "x-fragment-codes": [
-              "not_found"
-            ]
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "`schema_refused`",
-            "x-fragment-codes": [
-              "schema_refused"
-            ]
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "`deploying`",
-            "x-fragment-codes": [
-              "deploying"
-            ]
-          }
-        },
-        "security": [
-          {
-            "nip98": []
-          },
-          {
-            "session": []
-          }
-        ],
-        "summary": "Pause or resume a scheduled record.",
-        "tags": [
-          "schedules"
-        ]
       }
     },
     "/api/f/{name}/schedules/{id}/fire": {
@@ -10706,15 +10563,6 @@
             "description": "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
             "in": "query",
             "name": "field",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.",
-            "in": "query",
-            "name": "inbox",
             "required": false,
             "schema": {
               "type": "string"

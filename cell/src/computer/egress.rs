@@ -22,6 +22,7 @@ use crate::error::{CellError, CellResult};
 use crate::fragment::json_response;
 use crate::js;
 use fragment_core::gather::Gathered;
+use fragment_core::host::Host;
 
 use super::*;
 
@@ -177,7 +178,6 @@ impl ComputerEgress {
 /// token names the code.storage the guest can reach: its egress's, on a
 /// local fleet (`egress_codestorage`).
 async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, epoch: Option<u64>, model_call: bool) -> CellResult<Response> {
-    let cfg = Config::from_env(env);
     let url = req.url()?;
     let path = url.path().to_string();
     match path.as_str() {
@@ -237,9 +237,36 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             headers.set("x-fragment-relay-ms", &fragment_core::relay::MS_MAX.to_string())?;
             return Ok(Response::empty()?.with_headers(headers));
         }
-        "/api/computer/keepalive" => {
+        // one of its agents keeps it awake for a job its turns leave running,
+        // or ends that (FIN-1198; docs/computers.md, "Awake holds"): asked
+        // from a turn, as the agent its header names, its computer's own
+        "/api/computer/awake" => {
+            let agent = req.headers().get(AGENT_HEADER)?.filter(|a| fragment_proto::valid_fragment_name(a)).ok_or_else(|| CellError::invalid("name the agent that asks (x-fragment-agent)"))?;
+            let held = match req.method() {
+                Method::Post => {
+                    let ask: fragment_proto::computer::AwakeAsk = serde_json::from_slice(&crate::read_body(&mut req, 1_024).await?).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+                    if let Some(why) = fragment_core::computer::awake_ask_refused(&ask.reason, ask.for_ms) {
+                        return Err(CellError::invalid(why));
+                    }
+                    call(env, computer, &calls::Awake { agent, reason: ask.reason, for_ms: ask.for_ms }).await?
+                }
+                Method::Delete => call(env, computer, &fragment_proto::computer::AwakeStop { agent, since: None }).await?,
+                _ => return Err(CellError::invalid("POST keeps it awake, DELETE ends that")),
+            };
+            return json_response(&held);
+        }
+        // the keepalive, and the notices socket (told which chat has news,
+        // keeping nothing awake): each the computer object's own WebSocket
+        "/api/computer/keepalive" | "/api/computer/notices" => {
+            let kind = path.trim_start_matches("/api/computer/");
+            // a page in the guest's browser could open it too (a browser
+            // names its page's origin on every WebSocket); the guest's own
+            // client names none
+            if kind == "notices" && req.headers().get("origin")?.is_some() {
+                return Err(CellError::new(ErrorCode::Forbidden, "the notices socket is the guest's own, not a page's"));
+            }
             let headers = Headers::new();
-            headers.set(KIND_HEADER, "keepalive")?;
+            headers.set(KIND_HEADER, kind)?;
             for k in ["upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"] {
                 if let Some(v) = req.headers().get(k)? {
                     headers.set(k, &v)?;
@@ -248,7 +275,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             headers.set("connection", "Upgrade")?;
             let mut init = RequestInit::new();
             init.with_method(Method::Get).with_headers(headers);
-            let inner = Request::new_with_init("https://computer.internal/keepalive", &init)?;
+            let inner = Request::new_with_init(&format!("https://computer.internal/{kind}"), &init)?;
             // the computer object's refusal, said to its guest as the edge says one
             let reference = crate::error::reference_of(&req)?;
             let answered = crate::routed::send(env, "COMPUTER", computer, inner).await?;
@@ -256,6 +283,23 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         }
         _ => {}
     }
+    as_agent(req, env, ctx, computer, model_call).await
+}
+
+/// A request as the agent its `x-fragment-agent` names, from `host` (the
+/// text of a computer whose guest sent it, or of the platform, whose
+/// runtime object did: `PlatformEgress`): the agent fragment signs it
+/// (NIP-98) only while that is its host (runs_on.rs `hosted_on`), and the
+/// router answers it as it would from the internet.
+pub(crate) async fn as_agent(mut req: Request, env: &Env, ctx: &Context, host: &str, model_call: bool) -> CellResult<Response> {
+    let cfg = Config::from_env(env);
+    let url = req.url()?;
+    let path = url.path().to_string();
+    let computer = match Host::parse(host) {
+        Some(Host::Computer(computer)) => Some(computer),
+        Some(Host::Platform) => None,
+        None => return Err(CellError::host(format!("{host:?} is no host"))),
+    };
     let agent = req.headers().get(AGENT_HEADER)?.ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "name the agent this acts as (x-fragment-agent)"))?;
     if !fragment_proto::valid_fragment_name(&agent) {
         return Err(CellError::invalid("x-fragment-agent names an agent fragment (<label>--<suffix>)"));
@@ -290,16 +334,17 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         _ if blob_put => vec![],
         _ => crate::read_body(&mut req, EGRESS_BODY_MAX_BYTES).await?,
     };
-    // a wake subscription is this computer's to ask for: the agent fragment
-    // that signs for it also records which computer it wakes
+    // a wake subscription is its host's to ask for, for an agent it runs:
+    // the agent fragment that signs for it names its identity, and each
+    // record wakes that agent (runs_on.rs)
     if method == Method::Post && path.ends_with("/subscriptions") {
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             if v["wake"] == true {
                 let fragment = target_fragment(&path).ok_or_else(|| CellError::invalid("a wake subscription is on a fragment"))?;
                 let channel = v["channel"].as_str().ok_or_else(|| CellError::invalid("name a channel"))?;
-                let who = crate::fragment::ask(env, &agent, "computer/identity", &json!({ "computer": computer })).await?;
+                let who = crate::fragment::ask(env, &agent, "computer/identity", &json!({ "host": host })).await?;
                 let identity = who["identity"].as_str().ok_or_else(|| CellError::host("the agent fragment named no identity"))?;
-                let body = json!({ "computer": computer, "identity": identity, "channel": channel });
+                let body = json!({ "agent": agent, "identity": identity, "channel": channel });
                 return json_response(&crate::fragment::ask(env, &fragment, "computer/subscribe", &body).await?);
             }
         }
@@ -309,7 +354,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
         env,
         &agent,
         "computer/sign",
-        &json!({ "computer": computer, "method": method.as_ref(), "url": target, "payload": payload, "fragment": target_fragment(&path) }),
+        &json!({ "host": host, "method": method.as_ref(), "url": target, "payload": payload, "fragment": target_fragment(&path) }),
     )
     .await {
         // Only the model's signing preflight, before route() can dispatch
@@ -370,13 +415,14 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
     // docs/migrations.md). Each said in a line: a stalled move's computer
     // shows whether it was held. A hold that fails costs the read nothing:
     // the import's next word holds it.
-    if path.starts_with("/api/migrations/stages/") && answered.headers().has(crate::migrations::HEARD)? {
+    if let Some(computer) = computer.as_deref().filter(|_| path.starts_with("/api/migrations/stages/")).filter(|_| answered.headers().has(crate::migrations::HEARD).unwrap_or(false)) {
         match tell(env, computer, &calls::Worked {}).await {
             Ok(_) => console_log!("{}", json!({ "computer": computer, "import": "held" })),
             Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.code })),
         }
     }
-    if let Some(api) = fragment_core::codestorage::guest_api(&cfg.codestorage().api).filter(|_| storage_token && answered.status_code() == 200) {
+    // a computer's guest, which reaches code.storage on a local fleet through it
+    if let Some(api) = fragment_core::codestorage::guest_api(&cfg.codestorage().api).filter(|_| computer.is_some() && storage_token && answered.status_code() == 200) {
         let mut token: fragment_proto::StorageToken = answered.read_json().await?;
         token.api = api;
         return json_response(&token);
@@ -439,7 +485,7 @@ async fn egress_codestorage(mut req: Request, env: &Env) -> CellResult<Response>
 /// here, naming no agent (Hermes' `/model` asks it with no key and no
 /// header of ours): the ids every agent here may name
 /// (`Models::listed`), unmetered. Any other path is 404, unmetered.
-async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str) -> CellResult<Response> {
+pub(crate) async fn egress_model(mut req: Request, env: &Env, ctx: &Context, host: &str) -> CellResult<Response> {
     let (route, max) = match (req.method(), req.path().as_str()) {
         (Method::Post, "/v1/chat/completions") => ("/api/models/v1/chat/completions", crate::models::MODEL_BODY_MAX_BYTES),
         (Method::Post, "/v1/audio/transcriptions") => ("/api/models/v1/audio/transcriptions", fragment_core::transcribe::BODY_MAX_BYTES),
@@ -457,11 +503,13 @@ async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str
             headers.set(k, &v)?;
         }
     }
+    // its query goes on: `fragment`, the place the call is spent in (its cap)
+    let query = req.url()?.query().map(|q| format!("?{q}")).unwrap_or_default();
     let body = crate::read_body(&mut req, max).await?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(headers).with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
-    let api = Request::new_with_init(&format!("http://api.fragment.internal{route}"), &init)?;
-    egress_api(api, env, ctx, computer, None, true).await
+    let api = Request::new_with_init(&format!("http://api.fragment.internal{route}{query}"), &init)?;
+    as_agent(api, env, ctx, host, true).await
 }
 
 /// Whether `p` is its agent's person's Vault's: a key's placeholder whose
@@ -571,8 +619,130 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
         }
         payer = Some((agent, owner, identity));
     }
+    let swapped = Swapped {
+        method,
+        host,
+        path: url.path().to_string(),
+        query: url.query().map(str::to_string),
+        headers_in,
+        body,
+        answered,
+        vault_rows,
+        filled,
+        basic,
+        signed,
+        payer,
+        computer: Some(computer.to_string()),
+        waited: (grants_ms, own_ms),
+    };
+    send_swapped(swapped, cfg, env, ctx, diagnose).await
+}
+
+/// `PlatformEgress`'s `vendor` route: the platform's own agent's call to
+/// an operator key's host (a tool a skill declares, FiniteAgent's), as a
+/// computer's guest's swap is (`egress_swap`), but holding no placeholder:
+/// the platform places the key of the one catalog row that takes the host
+/// (`swap::platform_call`), so a row's deny and charges read it as a
+/// guest's. What the agent may use is its fragment's to grant, asked for
+/// the platform at each call (`computer/grants`), and someone else's open
+/// ask spends its owner's credit only as lent. It is charged to its owner
+/// through the one pipe (`send_swapped`). Only a computer counts a key's
+/// calls an hour, so a row that has them is refused here.
+pub(crate) async fn egress_vendor(mut req: Request, env: &Env, ctx: &Context) -> CellResult<Response> {
+    let cfg = Config::from_env(env);
+    let url = req.url()?;
+    if url.scheme() != "https" {
+        return Err(CellError::invalid("a vendor is called over https"));
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let agent = crate::finite_agent::calling_agent(&req)?;
+    let (row, placeholder, placed) = swap::platform_call(&cfg.providers, &host).map_err(|e| CellError::new(ErrorCode::Forbidden, e))?;
+    if row.calls_an_hour.is_some() {
+        return Err(CellError::new(ErrorCode::Forbidden, format!("{}'s calls are counted an hour on a computer: a platform agent doesn't call it", row.name)));
+    }
+    // what it asks in, and the key's place: nothing else it sent goes on
+    let mut headers_in: Vec<(String, String)> = req.headers().entries().filter(|(name, _)| name == "content-type" || name == "accept").collect();
+    headers_in.push(placed);
+    let method = req.method();
+    let body = match method {
+        Method::Get | Method::Head => vec![],
+        _ => crate::read_body(&mut req, EGRESS_BODY_MAX_BYTES).await?,
+    };
+    let (identity, owner) = crate::finite_agent::whose(env, &agent).await?;
+    let asked_at = js::now_ms();
+    let ask = json!({ "computer": fragment_core::host::PLATFORM, "identity": identity });
+    let grants: fragment_core::grants::Grants = crate::routed::ask_object(env, "FRAGMENT", &agent, "computer/grants", &ask).await?;
+    if !grants.valid() {
+        return Err(CellError::host(format!("{agent} answered grants no agent may hold")));
+    }
+    let grants_ms = Some(js::now_ms() - asked_at);
+    if let Some(ask) = permit::lend_asks(grants.lend.unwrap_or(fragment_proto::Lend::OWNER), Lent::Spend) {
+        let unasked = format!("{agent}'s owner hasn't lent it their credit for someone else's ask here");
+        return Err(crate::owner_ask::refused(env, &agent, None, (&owner, true), crate::owner_ask::lend_card(ask), &unasked).await);
+    }
+    if !grants.may_use(&row.name) {
+        return Err(CellError::new(ErrorCode::Forbidden, format!("{agent} may not use {}: its owner narrowed what it may use", row.name)));
+    }
+    let key = crate::keys::operator_key(env, &row.name).await?;
+    if key.is_empty() || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(CellError::new(ErrorCode::UpstreamFailed, format!("{}'s credential is not a printable token", row.name)));
+    }
+    let swapped = Swapped {
+        method,
+        host,
+        path: url.path().to_string(),
+        query: url.query().map(str::to_string),
+        headers_in,
+        body,
+        answered: vec![(placeholder, key)],
+        vault_rows: vec![],
+        filled: vec![],
+        basic: None,
+        signed: false,
+        payer: Some((agent, owner, identity)),
+        computer: None,
+        waited: (grants_ms, None),
+    };
+    send_swapped(swapped, cfg, env, ctx, None).await
+}
+
+/// A swap, planned from its request's parts as they came: the credentials
+/// resolved for its placeholders (`answered`, a Vault's `vault_rows` and
+/// what it `filled`), whose ledger its keys' calls go on (`payer`: agent
+/// fragment, owner, identity), and where it came from (`computer`: the
+/// computer whose guest sent it; none, the platform's own agent,
+/// `egress_vendor`).
+struct Swapped {
+    method: Method,
+    host: String,
+    path: String,
+    query: Option<String>,
+    headers_in: Vec<(String, String)>,
+    body: Vec<u8>,
+    answered: Vec<(Placeholder, String)>,
+    vault_rows: Vec<catalog::Provider>,
+    filled: Vec<(String, String)>,
+    /// A Vault's secret that goes as a half of basic auth, if one does.
+    basic: Option<String>,
+    signed: bool,
+    payer: Option<(String, String, String)>,
+    computer: Option<String>,
+    /// How long it waited on the agent's fragment's grants, and on its
+    /// person's Vault, from one start.
+    waited: (Option<i64>, Option<i64>),
+}
+
+/// `swapped`, sent: each credential in its place (`Plan::apply`), gated
+/// on its payer's standing, its answer's echoes of what it carried hidden,
+/// and each operator key's call charged to its payer and counted as its
+/// agent's, after the answer (`egress_swap`'s account). One pipe for a
+/// computer's guest and the platform's own agent.
+async fn send_swapped(swapped: Swapped, cfg: &'static Config, env: &Env, ctx: &Context, diagnose: Option<i64>) -> CellResult<Response> {
+    let Swapped { method, host, path, query: query_in, headers_in, body, answered, vault_rows, mut filled, basic, signed, payer, computer, waited: (grants_ms, own_ms) } = swapped;
+    let query = query_in.as_ref().map(|q| format!("?{q}")).unwrap_or_default();
+    let refused = |e: swap::SwapError| CellError::new(e.code(), e.to_string());
     let catalog = cfg.providers.with(vault_rows);
-    let plan = Plan::of(method.as_ref(), &headers_in, url.query(), url.path(), &catalog, &host).map_err(refused)?;
+    let plan = Plan::of(method.as_ref(), &headers_in, query_in.as_deref(), &path, &catalog, &host).map_err(refused)?;
     if signed && plan.wanted.len() > 1 {
         return Err(CellError::invalid("a request a Vault signs carries no other placeholder: its signature covers the request as it is sent"));
     }
@@ -580,7 +750,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
     if secrets.len() != plan.wanted.len() {
         return Err(CellError::host("the computer resolved fewer credentials than were asked for"));
     }
-    let out_parts = plan.apply(&headers_in, url.query(), &catalog, &secrets);
+    let out_parts = plan.apply(&headers_in, query_in.as_deref(), &catalog, &secrets);
     // a Vault's half of basic auth goes as the header's base64, which a
     // short password's own spellings would not name: named whole too
     if let Some(name) = &basic {
@@ -606,9 +776,9 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
     let target = match &cfg.swap_upstream {
         Some(upstream) => {
             headers.set("x-fragment-upstream-host", &host)?;
-            format!("{upstream}{}{query}", url.path())
+            format!("{upstream}{path}{query}")
         }
-        None => format!("https://{host}{}{query}", url.path()),
+        None => format!("https://{host}{path}{query}"),
     };
     let mut init = RequestInit::new();
     // a redirect is the guest's to follow: followed here, it would carry
@@ -630,9 +800,11 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
     limited.dedup();
     let out = Fetch::Request(out);
     let fetch = out.send();
-    let sent = match limited.is_empty() {
-        true => fetch.await,
-        false => {
+    let sent = match (limited.is_empty(), &computer) {
+        // the platform's own agent calls no key its row counts an hour
+        // (`egress_vendor` refuses one)
+        (true, _) | (false, None) => fetch.await,
+        (false, Some(computer)) => {
             let called = calls::Called { providers: limited };
             let (sent, counted) = futures_util::future::join(fetch, tell(env, computer, &called)).await;
             if let Err(e) = counted {
@@ -659,7 +831,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
     let rows: Vec<&'static catalog::Provider> = keys.iter().filter_map(|p| cfg.providers.named(&p.provider, p.connection)).collect();
     // a path no charge can read plainly (a row with no charges or deny
     // takes one) is for no charge, and its row's own price a call
-    let (methods, segments) = swap::call_of(method.as_ref(), &headers_in, url.path()).unwrap_or_else(|| (vec![method.as_ref()], vec![]));
+    let (methods, segments) = swap::call_of(method.as_ref(), &headers_in, &path).unwrap_or_else(|| (vec![method.as_ref()], vec![]));
     let for_call = |c: &&catalog::Charge| c.calls.iter().any(|d| methods.iter().any(|m| d.matches(m, &segments)));
     let mut pointers: Vec<String> = vec![];
     // only the charges for this call: a header's charge waits on no body
@@ -693,7 +865,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
         // a Vault's secret is no catalog row to count (its own uses are Later: FIN-466)
         let named: Vec<Placeholder> = plan.wanted.iter().filter(|p| cfg.providers.named(&p.provider, p.connection).is_some()).cloned().collect();
         let keys: Vec<Placeholder> = keys.into_iter().cloned().collect();
-        let (env, computer, method) = (env.clone(), computer.to_string(), method.as_ref().to_string());
+        let (env, method) = (env.clone(), method.as_ref().to_string());
         ctx.wait_until(async move {
             let numbers = said.await;
             let said = |c: &catalog::Charge| match (&c.header, &c.json) {
@@ -721,7 +893,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
                     uses::Use { provider: p.provider.clone(), micros }
                 })
                 .collect();
-            let bill = |usage| (crate::pipe::Bill { payer: owner.clone(), reference: format!("key:{computer}:{}", js::random_hex::<12>()), agent: Some(identity.clone()), fragment: None, computer: Some(computer.clone()) }, Some(usage));
+            let bill = |usage| (crate::pipe::Bill { payer: owner.clone(), reference: format!("key:{}:{}", computer.as_deref().unwrap_or("platform"), js::random_hex::<12>()), agent: Some(identity.clone()), fragment: None, computer: computer.clone() }, Some(usage));
             crate::pipe::settle(&env, used.into_iter().filter_map(|(_, usage)| usage.map(bill)).collect()).await;
             if uses.is_empty() {
                 return;

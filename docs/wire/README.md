@@ -167,7 +167,6 @@ What the platform tells a person, each in its own words, with what they may do a
 
 - Credentials: NIP-98, the shell's session
 - Query `field` (`string`, optional): `1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.
-- Query `inbox` (`string`, optional): `1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.
 - Answer: [`NoticeList`](#noticelist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
@@ -251,15 +250,6 @@ A fragment's scheduled records, with optional pre-fire guards and manual trigger
 - Credentials: NIP-98, the shell's session
 - Answer: [`ScheduleRemoved`](#scheduleremoved)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
-
-#### `schedules.set`
-
-`PUT /api/f/{name}/schedules/{id}`: Pause or resume a scheduled record.
-
-- Credentials: NIP-98, the shell's session
-- Body: [`SetSchedule`](#setschedule)
-- Answer: [`ScheduleUpdated`](#scheduleupdated)
-- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
 ### channels
 
@@ -711,6 +701,7 @@ out. One record in a channel. Records are appended by the platform (`events`, `o
 | `kind` | `string` | required |  |
 | `mandate` | `string` or `null` | optional | Proof that its asker asked the agent reading it (docs/api.md, "Who asked: mandates"): on a channel read by an agent member as itself, a record a person wrote to it (or a door relayed for them, or a schedule fired for them) carries one, which its calls carry in place of `for`. Absent elsewhere. |
 | `principal` | `string` | required | npub, `anon:…`, or `platform` |
+| `schedule` | `integer` or `null` | optional | The schedule id that fired this record (`record_schedules.id`; FIN-1081), stamped only on platform-appended schedule fires. Absent on all other records. |
 | `seq` | `integer` | required |  |
 
 ### `CodeStatus`
@@ -993,7 +984,9 @@ in, closed. `PUT /api/connections/{provider}/apps/{app}` (FIN-1101): lends one o
 | field | type | | |
 | --- | --- | --- | --- |
 | `account` | `string` or `null` | optional | The connected account id (`GET /api/connections`'s `accounts[].id`); required when the provider supports multiple accounts, omitted for single-account providers. |
+| `approval` | `string` or `null` | optional | Refuse if the account or its permissions changed since GET /api/connections. |
 | `key` | `string` | required | The placeholder name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`). |
+| `life` | `string` or `null` | optional | If supplied, the app must still be the one the person chose (its npub). |
 
 ### `LendSecret`
 
@@ -1295,7 +1288,7 @@ out. One thing a person is told, in the server's words, with what they may do ab
 | `kind` | `string` | required | What it is about (`spending`), for tests and logs. No client reads it to decide what to draw. |
 | `level` | [`NoticeLevel`](#noticelevel) | required |  |
 | `mustAnswer` | `boolean` | optional | It must be answered (FIN-458): a client shows it alone, over everything, until one of its actions goes through, and the read after no longer has it. The first such in the list first: its owner lists its own oldest first. A client from before it shows it as any other. |
-| `quiet` | `boolean` | optional | Shown in the notifications inbox only (not in the top banner above chat). |
+| `quiet` | `boolean` | optional | Shown in a notifications inbox alone, never in a banner: a client with no inbox shows it nowhere. Every client is sent it. |
 | `read` | `boolean` | optional | Whether the person has already read this notice in the inbox. |
 | `text` | `string` or `null` | optional | A sentence or two under it. |
 | `title` | `string` | required | One short line. |
@@ -1334,6 +1327,7 @@ out. `GET /api/notices`: the signer's notices, the most pressing first.
 
 | field | type | | |
 | --- | --- | --- | --- |
+| `changelog` | `string` or `null` | optional | The deployment's changelog fragment URL, when configured (`changelog_fragment`). |
 | `notices` | `array` of [`Notice`](#notice) | required |  |
 
 ### `Offer`
@@ -1710,14 +1704,6 @@ out. `DELETE /api/f/<name>/schedules/<id>` answer.
 | `ok` | `boolean` | required |  |
 | `removed` | `integer` | required |  |
 
-### `ScheduleUpdated`
-
-out. `PUT /api/f/<name>/schedules/<id>` answer.
-
-| field | type | | |
-| --- | --- | --- | --- |
-| `schedule` | [`Schedule`](#schedule) | required |  |
-
 ### `ScheduleWhen`
 
 both, closed. Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`, `Schedule.when`): before a tick appends its record, the platform runs read-only query `op` on `fragment` (or this fragment when omitted) as the schedule's asker, and fires only when `field` in the query's JSON answer is truthy (`true`, a finite number > 0, or a non-empty string, array, or object).
@@ -1828,14 +1814,6 @@ in. `PUT /api/fragments/{name}/pinned`: the signer's own choice of whether a fra
 | field | type | | |
 | --- | --- | --- | --- |
 | `pinned` | `boolean` | required |  |
-
-### `SetSchedule`
-
-in, closed. `PUT /api/f/<name>/schedules/<id>` (editor): a schedule paused (it fires no more until resumed) or resumed (from its next minute after now).
-
-| field | type | | |
-| --- | --- | --- | --- |
-| `paused` | `boolean` | required |  |
 
 ### `Sharing`
 

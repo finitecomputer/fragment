@@ -150,15 +150,21 @@ awake (a turn, a port tab open on it), and a sleep or a restart ends
 every process an agent started: a server, a background command, a
 download. Nothing starts those again. One still working (a build, a
 download) keeps the computer awake up to 2 hours after the agent's last
-turn; an idle server does not. What must outlive that is a routine, or
+turn; an idle server does not. A longer job asks, from the turn that
+starts it: `fragment awake "<why, for its owner>" --for 6h` keeps the
+computer awake to then (8 hours at most an ask; asking again moves the
+end later), its owner told why with a Stop, the agent reminded 30
+minutes before its end (a hold longer than that); `fragment awake --end` once the job is done. It holds only that start: a restart or a crash ends the
+job and the hold. What must outlive that is a routine, or
 an app (its crons and triggers run on the platform). The agent is an editor of its own fragment, so it adds
 one as any editor does; on a computer `fragment schedule` acts on the
 agent's own fragment unless another is named, and `--routine` builds the
 routine record:
 
 ```
-fragment schedule add --routine "Check the shelf; tell me once it is in stock" --cron "0 * * * *"
+fragment schedule add --routine "Check the shelf; tell me once it is in stock" --cron "0 * * * *" [--new-chat "Shelf Watch"]
 fragment schedule list
+fragment schedule edit 3 --routine "Check the shelf; group by store" [--cron …] [--chat C | --new-chat T | --home]
 fragment schedule pause 3        # it fires no more until resumed
 fragment schedule resume 3       # from its next minute, none it missed
 fragment schedule rm 3
@@ -296,6 +302,11 @@ fragment rollback my-thing [--to <sha>]   # live back to an earlier deploy
 
 A deploy whose `fragment.json` does not check keeps the last good code:
 `fragment status` says why under `code.error`.
+
+A deploy that finds main's files live already changes nothing, and says
+so: `Nothing changed: live is still <sha>` (`--json`: `"changed": false`).
+No commit is made and the app is as it was. A change you expected is not
+on main: look in the folder you deployed (`--dir`).
 
 Then check the page. Shortly after each deploy (not in its answer), the
 platform loads the page once in a browser for its preview card, as a
@@ -1174,7 +1185,9 @@ yourself; its page lists them:
 
 ```
 fragment schedule add juniper--k3x9 --routine "Summarize my calendar" --chat juniper-chat--k3x9 --cron "0 8 * * mon-fri"
+fragment schedule add juniper--k3x9 --routine "Watch inventory" --new-chat "Inventory Watch" --cron "0 * * * *"
 fragment schedule list juniper--k3x9            # each one's id, when in words, its channel and record
+fragment schedule edit juniper--k3x9 <id> --routine "…" [--cron …] [--chat C | --new-chat T | --home]
 fragment schedule pause|resume|rm juniper--k3x9 <id>
 ```
 
@@ -1414,9 +1427,11 @@ fragment mcp <name> [--write]            # its described operations as an MCP se
 fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON [--when-op OP --when-field F] [--when-target TARGET] [--when-input JSON]
-fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C] [--when-op OP --when-field F] [--when-target TARGET] [--when-input JSON]   # an agent's routine, on its tasks; no --chat: its owner's home
+fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C | --new-chat TITLE] [--when-op OP --when-field F] [--when-target TARGET] [--when-input JSON]   # an agent's routine, on its tasks; no --chat: its owner's home
+fragment schedule edit [<name>] <id> [--cron C] [--channel CH] [--record JSON] [--routine TEXT] [--chat C | --new-chat TITLE | --home]
 fragment schedule list [<name>]          fragment schedule pause|resume|rm [<name>] <id>
 fragment schedule fire [<name>] <id> [--force]   # trigger a schedule immediately between ticks
+fragment awake "<reason>" --for <90m|2h|1h30m> | --end   # an agent, from a turn: its computer awake for a job (8h at most), or let sleep
 fragment operator key <file>
 fragment operator wipe <email|npub> [--dry-run | --yes] [--key-file F]
 fragment operator people [--q Q] [--after A] [--key-file F]
@@ -1432,6 +1447,9 @@ fragment operator trials [--name N [--days D] [--capacity C] | --send <id> --to 
 fragment operator health [--key-file F]
 fragment operator wake <class> <ids-file> [--key-file F]   # start objects by Cloudflare's ids, schemas made current
 fragment operator log [--before N] [--key-file F]
+fragment operator notify --title T [--text S] [--audience all|seats|guests] [--level info|warn] [--banner] [--changelog [A]] [--action-label L --action-open U] [--expires-days N] [--key-file F]   # publish a broadcast notification (default: inbox only; --changelog links to the deployment's changelog fragment)
+fragment operator notifications [--key-file F]   # list broadcast notifications
+fragment operator unnotify <id> [--key-file F]   # retract a broadcast notification
 fragment operator credit <org> <usd> --why W --id REF [--key-file F]
 fragment operator budget <org> <usd> [--id I] [--key-file F]
 fragment operator payer <org> <email|npub> [--id I] [--key-file F]
