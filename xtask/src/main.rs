@@ -441,6 +441,8 @@ fn dev(args: &[String]) -> Result<()> {
         mail_from: Some(DEV_MAIL_FROM.into()),
         // a dev person is a seat, with the month's included credit
         default_plan: Some("seat".into()),
+        // the hosted platform's fee and margin, as a deployment charges
+        prices: fragment_core::price::Prices::Marked,
         delivery_retry_s: None,
         workos: Some(workos),
         stripe: Some(devstack::StripeVars {

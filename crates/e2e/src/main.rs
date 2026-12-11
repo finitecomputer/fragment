@@ -1121,6 +1121,8 @@ impl Suite {
             mail_url: (self.shape != Shape::Door).then(|| self.mail.node().url.clone()),
             mail_from: (self.shape != Shape::Door).then(|| MAIL_FROM.into()),
             default_plan: Some(DEFAULT_PLAN.into()),
+            // the hosted platform's fee and margin, as a deployment charges
+            prices: fragment_core::price::Prices::Marked,
             delivery_retry_s: Some(1),
             workos: Some(match self.shape {
                 Shape::Door => devstack::WorkOsVars {

@@ -11,7 +11,8 @@ routes are docs/api.md, Ledger; seats and Stripe are docs/billing.md.
 
 - **Integer micro-dollars, UTC months.** A row's charge is
   `ceil(list × (1 + fee) × (1 + margin))`, exact in 128 bits and rounded
-  up once per row.
+  up once per row. On a self-hosted box the fee and the margin are zero,
+  so a row's charge is its list price ("The price book").
 - **Idempotent by id.** Every mutation (a grant, a plan, a seat, an
   overdraft, a cap, a budget, a meter batch) carries its own id. The same
   id again answers as the first did and changes nothing; the same id with
@@ -224,6 +225,20 @@ it, and each book a ledger priced with is kept once as a command,
 `book:<digest>`, for the audit. The book's version (`priceBook`) is
 informational. The fee is AI Gateway's on credits, so it applies to
 `tokens` and `neurons` only.
+
+**A self-hosted box charges list** (FIN-1238). Its client pays each
+model provider directly, with its own key, so its book has no fee and
+no margin (`FRAGMENT_PRICES=list`, `price::Prices::List`, which
+crates/box sets and no deploy config names): a person's credit is spent
+at the prices the box's config names. It keeps the ledger whole: plans,
+included credit, caps, budgets and standing work as on the hosted
+platform. Unset, a deployment charges the defaults' fee and margin, and
+its book is the one it was, byte for byte. A box that takes the setting
+in a new release keeps its rows as they were charged; each batch after
+it, one queued before it included, is priced with the new book, kept
+under its own `book:<digest>`. An OpenRouter slot's cost on a box stays
+grossed up by OpenRouter's own fee on its credits, which the client
+pays.
 
 - **A video's seconds** (crate::media's video model, a third party's in
   Cloudflare's catalog, paid by Unified Billing): `tokens` of a row per
