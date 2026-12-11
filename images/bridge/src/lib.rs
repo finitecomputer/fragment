@@ -24,6 +24,7 @@ pub mod lease;
 pub mod limits;
 pub mod load;
 pub mod log;
+pub mod marker;
 pub mod moving;
 pub mod net;
 pub mod note;

@@ -53,6 +53,7 @@ use fragment_proto::computer::{ConnectionAccount, ProviderModel, ProviderPrice, 
 use fragment_proto::vault::LendConnection;
 use fragment_proto::{valid_fragment_name, valid_secret_name, ErrorCode, IdentityKind, Reason};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use worker::*;
 
 use crate::computer::calls::OwnKeys;
@@ -63,6 +64,15 @@ use crate::keys::PipesAccount;
 use crate::registry::calls::SubjectOf;
 use crate::routed::Signed;
 use fragment_core::gather::Gathered;
+
+// Bind what was shown to what we lend and what the job uses, without
+// exposing Pipes' private identifiers or depending on scope ordering.
+fn approval(a: &PipesAccount) -> String {
+    let mut scopes = a.scopes.clone().unwrap_or_default();
+    scopes.sort_unstable();
+    let view = json!([a.id, a.identifier, a.label, a.created_at, scopes]);
+    hex::encode(Sha256::digest(view.to_string()))
+}
 
 /// The WorkOS user the person signed in as, which their connections are.
 pub async fn workos_user(env: &Env, cfg: &Config, who: &str) -> CellResult<Option<String>> {
@@ -280,6 +290,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                         sign_in: p.oauth.as_ref().map(|o| ProviderSignIn { manage: o.manage.clone() }),
                         models: p.models.as_ref().map(|m| m.offer.iter().map(|o| ProviderModel { id: o.id.clone(), name: o.name.clone() }).collect()),
                         // the default account's, of several
+                        approval: account.filter(|a| a.state == ProviderState::Connected).map(approval),
                         account: account.and_then(|a| a.label.clone()),
                         granted: account.and_then(|a| a.scopes.clone()),
                         missing: account.and_then(|a| missing(p.connection_oauth.as_ref(), a)),
@@ -298,7 +309,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                                     };
                                     let nickname = (!a.fenced).then(|| listed.nicknames.get(&(p.name.clone(), id.clone())).cloned()).flatten();
                                     let default = !a.fenced && def_id == Some(id.as_str());
-                                    Some(ConnectionAccount { id, account: a.label.clone(), nickname, default, state: a.state, granted, missing, access, disconnecting: a.fenced })
+                                    Some(ConnectionAccount { id, approval: (!a.fenced && a.state == ProviderState::Connected).then(|| approval(a)), account: a.label.clone(), nickname, default, state: a.state, granted, missing, access, disconnecting: a.fenced })
                                 })
                                 .collect()
                         }),
@@ -338,6 +349,9 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             let req_body: LendConnection = crate::json_body(body)?;
             // 1. Verify target app ownership, life, kind, `only_you`, `!OthersWrote`, `!Unmade`.
             let info = crate::fragment::call(env, app, &crate::fragment::calls::AppLendCheck { owner: who.to_string() }).await?;
+            if req_body.life.as_ref().is_some_and(|life| life != &info.life) {
+                return Err(CellError::new(ErrorCode::Conflict, "this app changed since you selected it. Choose it again"));
+            }
             if let Err(why) = conn_lends::check_app_target(info.kind, info.only_you, info.others_wrote, info.unmade) {
                 let err = CellError::new(ErrorCode::Forbidden, why.message());
                 return Err(if why == AppTargetError::Shared { err.because(Reason::UnshareFirst) } else { err });
@@ -347,28 +361,18 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             // disconnect during validation always records `at >= granted_at` (Council A34).
             let granted_at = crate::js::now_ms();
             let mut listed = ListedAccounts::default();
-            let states = connection_states(env, cfg, who, workos_user(env, cfg, who), Some(&mut listed)).await?;
-            let (account_identifier, account_label) = match (p.several(), req_body.account.as_deref()) {
-                (true, Some(acc_id)) => {
-                    let theirs = listed.accounts.get(*provider).map(Vec::as_slice).unwrap_or_default();
-                    let found = theirs
-                        .iter()
-                        .find(|a| a.id.as_deref() == Some(acc_id) && !a.fenced)
-                        .ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no connected {provider} account {acc_id:?} of yours: GET /api/connections lists them")))?;
-                    if found.state != ProviderState::Connected {
-                        return Err(CellError::new(ErrorCode::Conflict, format!("reconnect {provider} account {acc_id:?} first before lending it to an app")));
-                    }
-                    (found.identifier.clone(), found.label.clone())
-                }
-                (false, None) => {
-                    if states.get(*provider).copied() != Some(ProviderState::Connected) {
-                        return Err(CellError::new(ErrorCode::Conflict, format!("connect {provider} first before lending it to an app")));
-                    }
-                    let first = listed.accounts.get(*provider).and_then(|v| v.first());
-                    (first.and_then(|a| a.identifier.clone()), first.and_then(|a| a.label.clone()))
-                }
-                _ => return Err(CellError::invalid("invalid account selection for provider")),
-            };
+            connection_states(env, cfg, who, workos_user(env, cfg, who), Some(&mut listed)).await?;
+            let accounts = listed.accounts.get(*provider).map(Vec::as_slice).unwrap_or_default();
+            let selected = accounts.iter().find(|a| !a.fenced && (!p.several() || a.id == req_body.account));
+            if p.several() && selected.is_none() {
+                return Err(CellError::new(ErrorCode::NotFound, format!("no such connected {provider} account of yours: GET /api/connections lists them")));
+            }
+            let selected = selected.filter(|a| a.state == ProviderState::Connected)
+                .ok_or_else(|| CellError::new(ErrorCode::Conflict, format!("connect {provider} first before lending it to an app")))?;
+            let current = approval(selected);
+            if req_body.approval.as_ref().is_some_and(|approved| approved != &current) {
+                return Err(CellError::new(ErrorCode::Conflict, "The account or permissions changed. Review the connection again."));
+            }
             // 3. Persist the grant bound to the exact account & app life in the owner's Vault.
             let stored = StoredLend {
                 app: (*app).to_string(),
@@ -376,8 +380,9 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                 key: req_body.key,
                 provider: (*provider).to_string(),
                 account: req_body.account,
-                account_identifier,
-                account_label,
+                approval: current,
+                account_identifier: selected.identifier.clone(),
+                account_label: selected.label.clone(),
                 granted_at,
             };
             let lend = crate::vault::conn_lend_put(env, who, &stored).await?;
@@ -560,10 +565,9 @@ pub(crate) async fn vend_for_app(
     person: &str,
     lend: &StoredLend,
     account_host: Option<(&AccountHost, &str)>,
-) -> CellResult<String> {
+) -> CellResult<(String, Option<Vec<String>>)> {
     let provider = lend.provider.as_str();
     let account = lend.account.as_deref();
-    let account_identifier = lend.account_identifier.as_deref();
     let granted_at = lend.granted_at;
     let p = cfg
         .providers
@@ -573,58 +577,40 @@ pub(crate) async fn vend_for_app(
     let user = workos_user(env, cfg, person)
         .await?
         .ok_or_else(|| CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: no account is connected")))?;
-    // Check ONLY the single lent provider/account's disconnect fence (no N-provider
-    // catalog fan-out on every job.fetch); custody::token enforces live active/reauth state.
     let fenced = fenced_at(env, cfg, &user).await?;
-    if fenced.providers.iter().any(|f| f == provider) {
-        return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: no account is connected")));
+    if fenced.providers.iter().any(|f| f == provider)
+        || fenced.accounts.iter().any(|f| f.provider == provider && Some(&f.identifier) == lend.account_identifier.as_ref())
+    {
+        return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: the lent account is disconnected")));
     }
-    if p.several() {
-        let Some(acc_id) = account else {
-            return Err(CellError::new(ErrorCode::NotConnected, format!("the {provider} lend names no account: grant it again")));
-        };
-        if let Some(ident) = account_identifier {
-            if fenced.accounts.iter().any(|f| f.provider == provider && f.identifier == ident) {
-                return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: the lent account is disconnected")));
-            }
-        }
-        // Check Registry's per-id disconnect timestamp: a stale lend granted on or before
-        // a recorded disconnect stays refused even if Vault revocation failed and the account
-        // was later reconnected, while a fresh lend granted after the disconnect works (Council S15/F-Na).
-        let issuer = crate::keys::workos(env, cfg).await?.issuer();
-        let asked = crate::registry::calls::Disconnected { identity: person.into(), issuer, provider: provider.to_string(), account: acc_id.to_string() };
-        let was = crate::ask_registry(env, &asked).await?;
-        if was.disconnected_at.is_some_and(|at| granted_at <= at) {
-            return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: the lent account is disconnected")));
-        }
-    }
-    let api = &cfg.workos()?.api;
+    // Check the account after minting, before the app can use the token.
+    // Ask just this provider, never the entire catalog per job.fetch.
     let whose = crate::custody::Whose { person, user: &user };
-    let (status, answer) = crate::custody::token(env, cfg, api, provider, whose, account, account_host.is_some()).await?;
-    if status != 200 {
-        crate::error::vendor_said("WorkOS", "token", status, answer["message"].as_str().unwrap_or_default());
-        return Err(CellError::new(ErrorCode::UpstreamFailed, format!("token provider refused {provider}'s token ({status})")));
-    }
-    if answer["active"] != true {
-        let why = match answer["error"].as_str() {
-            Some("needs_reauthorization") => format!("connect {provider} again: its account needs authorizing again"),
-            _ => format!("connect {provider} first: no account is connected"),
-        };
-        return Err(CellError::new(ErrorCode::NotConnected, why));
-    }
-    let token = match account_host {
-        None => answer["access_token"]["access_token"].as_str(),
-        Some(_) => answer["credential"]["value"].as_str(),
-    };
-    let token = token.filter(|t| !t.is_empty()).ok_or_else(|| CellError::new(ErrorCode::UpstreamFailed, "token provider answered no token"))?;
-    if let Some((a, host)) = account_host {
-        match a.of_metadata(&answer["credential"]["metadata"]) {
-            Some(its) if its == host => {}
-            Some(its) => return Err(CellError::new(ErrorCode::Forbidden, format!("this {provider} account is at {its}, not {host}: send its calls there"))),
-            None => return Err(CellError::new(ErrorCode::UpstreamFailed, format!("no account host under {} for this {provider} account: connect {provider} again", a.under))),
+    let token = crate::custody::access_token(env, cfg, provider, whose, account, account_host, |_| {}).await?;
+    let api = &cfg.workos()?.api;
+    let changed = || CellError::new(ErrorCode::NotConnected, format!("the {provider} connection changed: grant it again"));
+    let current = match (p.several(), account) {
+        (true, Some(id)) => {
+            let list = crate::custody::accounts(env, cfg, api, whose).await?;
+            accounts::listed(&list, provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?
+                .into_iter().find(|a| a.id.as_deref() == Some(id)).ok_or_else(changed)?
         }
+        (false, None) => crate::custody::state(env, cfg, api, provider, whose).await?,
+        _ => return Err(changed()),
+    };
+    if current.state != ProviderState::Connected || approval(&current) != lend.approval {
+        return Err(changed());
     }
-    Ok(token.to_string())
+    // A grant validated before disconnect may reach the Vault after cleanup.
+    // A later reconnect lifts the fence but never revives that old consent.
+    let issuer = crate::keys::workos(env, cfg).await?.issuer();
+    let asked = crate::registry::calls::Disconnected {
+        identity: person.into(), issuer, provider: provider.to_string(), account: account.unwrap_or_default().to_string(),
+    };
+    if crate::ask_registry(env, &asked).await?.disconnected_at.is_some_and(|at| granted_at <= at) {
+        return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: the lent account is disconnected")));
+    }
+    Ok((token, current.scopes))
 }
 
 /// Whether the cell may send a person's browser, or a code, to `url`:
@@ -849,13 +835,29 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
     }
 }
 
+/// The person's computer told their connections changed after a sign-in
+/// connected one (`computer::connections_changed`): it forgets the states
+/// it kept, and its guest reads its view again, those states read from
+/// where they are kept (a read of them that fails makes the view partial,
+/// which its guest reads again). So its guest has the connection at once,
+/// and no copy of the states read here can land after a disconnect's.
+/// Logged, never failed: the connection is made.
+async fn connected_told(req: &Request, env: &Env, url: &Url) {
+    match crate::auth::platform_session(req, env, url).await {
+        Ok(Some((_, live))) => crate::computer::connections_changed(env, &fragment_core::computer::default_computer_of(&live.identity.id)).await,
+        Ok(None) => {}
+        Err(e) => console_error!("{}", json!({ "connection-sign-in": "connected", "computer-not-told": e.code })),
+    }
+}
+
 /// Their own keys changed (M16: their Vault's): their open pages read
-/// their computer again, whose agents' models may change. Logged, never
-/// failed.
+/// their computer again, whose agents' models may change, and so does its
+/// guest. Logged, never failed.
 async fn own_changed(env: &Env, person: &str) {
     if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
         console_error!("{}", json!({ "own-key": "changed", "told": "owner", "error": e.code }));
     }
+    crate::computer::view_changed(env, &fragment_core::computer::default_computer_of(person), "own-key").await;
 }
 
 /// A sign-in to `provider`'s own key, begun: the person's Vault keeps
@@ -1018,7 +1020,10 @@ async fn finish_connection(req: &Request, env: &Env, url: &Url, provider: &str) 
     let code = crate::auth::query(url, "code").filter(|c| own_signin::valid_code(c) && crate::auth::query(url, "error").is_none());
     let call = FinishConnection::of(bound, session, provider.to_string(), code);
     Ok(match crate::ask_registry(env, &call).await {
-        Ok(ConnectionFinished::Connected) => Ok(()),
+        Ok(ConnectionFinished::Connected) => {
+            connected_told(req, env, url).await;
+            Ok(())
+        }
         Ok(ConnectionFinished::NotUnderWay) => Err(Unfinished::NotUnderWay),
         Ok(ConnectionFinished::Declined) => Err(Unfinished::Declined),
         Ok(ConnectionFinished::CodeRefused) => Err(Unfinished::CodeRefused),

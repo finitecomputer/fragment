@@ -27,11 +27,17 @@
   },
   // Models through this gateway: the cheap tier's DeepSeek V4.1 Flash, its
   // fallback Inkling 2 Small, and DeepSeek V4.1 Flash for vision, each the
-  // cell's default. No `models` here: a preview holds no OpenRouter key
-  // (`fragment-openrouter-key`), so its tiers run on Workers AI, and it
-  // deploys without one. A preview that should run Finite's own tiers adds
-  // deploy/example.jsonc's `models` once the key is in its store.
+  // cell's default. `models` names its transcription slot alone, Workers
+  // AI's Whisper (a config naming none transcribes nothing): a preview
+  // holds no OpenRouter key (`fragment-openrouter-key`), so its tiers run
+  // on Workers AI, and it deploys without one. A preview that should run
+  // Finite's own tiers adds deploy/example.jsonc's `models` once the key is
+  // in its store.
   "ai_gateway": "fragment-dev",
+  "models": {
+    "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo",
+                       "price": { "neurons_a_minute": 46.63 } }
+  },
   "default_plan": "seat",
   // Cloudflare's own record of each request, kept on a preview: hosted runs
   // are debugged with them (deploy/example.jsonc's `request_logs`).

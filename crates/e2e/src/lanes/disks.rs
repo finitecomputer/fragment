@@ -40,7 +40,19 @@ const CYCLES_MAX: u32 = 1_000;
 const CRASH_EVERY: u32 = 10;
 const FILL_MIB: u32 = 64;
 
-const DISK_CHECKS: [&str; 16] = [
+/// The disks' cleaner (FIN-783), checked beside DISK_CHECKS.
+const CLEAN_CHECK: &str = "asleep after many lives, its disk's cleaner (its age floor lowered: a test fleet's disk has nothing a day old) deletes what no kept checkpoint names, a second pass finds nothing more (a plan-only deployment's: plans it, deletes nothing, and plans the same again), and each head the pass planned from opens whole after it, every file read: its `back` (the life before, its segments replayed), then its head";
+
+/// The disks' compaction (FIN-783), checked beside DISK_CHECKS.
+const COMPACT_CHECK: &str = "asleep after a life that wrote three in four of the last life's files again, its disk's compaction (a life of the platform's own, minted after its count's, never charged) moves the live extents of the mostly dead segments into new ones, reads each back from the bucket against the old head before its head is taken, and its next wake opens that head, every file read; then a whole life on it writes, sleeps clean, and the wake after reads every file";
+const COMPACT_WAKE_CHECK: &str = "a wake during its disk's compaction wins: the compaction's head, posted after the wake began, is refused, and the wake opens the head before it, every file read";
+/// Files a compaction's checks write, a MiB each: three segments' worth.
+const COMPACT_FILES: usize = 24;
+/// How long the second compaction's head waits after its answer (the
+/// lever's `ms`), a wake asked meanwhile.
+const COMPACT_HOLD_MS: u32 = 15_000;
+
+const DISK_CHECKS: [&str; 17] = [
     "a computer made while its image goes on disks is on one: a new disk of 20,000 MiB, no head yet",
     "its first start mounts the new disk: the start line's path is disk, saying how long its mount took",
     "a sleep is a signal and a wait: its daemon's final flush posts that life's head, clean, its sleep line saying so, and no save is taken",
@@ -57,6 +69,7 @@ const DISK_CHECKS: [&str; 16] = [
     "a computer on a disk restores no save, so a restore's retry never touches it: damage armed for its next restores (the lever `damage-restores`) stays unspent through a blank first life's fall back to a new disk, and through a wake after an export took a save, no save found unusable and its writes read there",
     "a sleep whose disk's storage is unreachable at its final flush (the lever `fpac-refuse-at-stop`, past the old 150 s wait) keeps its container until that flush lands: a write made at its stop, which only that flush ships, is there after the next wake, its sleep clean",
     "a sleep whose storage refuses only the map pages its final checkpoint loads (the lever `fpac-refuse-pages-at-stop`, far past FPAC v0.1.0's six quick tries; the pages of a file its owner deleted from Storage, which that life never loaded) asks for them again until they answer: its stop lasts the outage, its head clean, and its life's write is there after the next wake",
+    "a sleep whose guest posts its clean head but stays up (the stub's `linger-at-stop`, past the unsaved bound) has its container destroyed once its exit wait passes, not at that bound: its sleep line says it never exited and slept clean, and a write made at its stop is there after the next wake (FIN-1194)",
 ];
 
 pub fn disks(s: &mut Suite, api: &Api) -> Result<()> {
@@ -215,6 +228,51 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     let read = talk.said(s, "read disk/crash.txt")?;
     s.ok(DISK_CHECKS[5], wrote == "wrote disk/crash.txt" && killed.status == 200 && came_back && first_line(&read) == "read disk/crash.txt: synced", json!({ "read": read, "killed": killed.body, "view": view()["restored"] }));
 
+    // its disk's cleaner, asleep after its lives: what no kept checkpoint
+    // names goes; then each head it planned from opens whole, its `back`
+    // first (the head a start falls back to), then its head (nothing
+    // planned between: no pass runs but these)
+    let last = format!("cycle-{}", cycles() - 1);
+    let (slept, _) = put_to_sleep(s, api, &owner, &id);
+    let heads = row();
+    let aged = lever_with(api, &id, json!({ "op": "clean-age", "ms": 0 }))?;
+    // its writes counted first, settled at once on this fleet (as a day
+    // later): the cleaner deletes nothing whose writes are not charged yet
+    let charged = lever_with(api, &id, json!({ "op": "stored", "ms": fragment_core::computer::STORED_EVERY_MS, "on": false }))?;
+    let first = lever(api, &id, "clean")?.body;
+    let again = lever(api, &id, "clean")?.body;
+    lever(api, &id, "clean-age")?;
+    let (mut opened, mut reads) = (vec![], vec![]);
+    for which in ["back", "head"] {
+        let asleep = which == "back" || put_to_sleep(s, api, &owner, &id).0;
+        let set = lever_with(api, &id, json!({ "op": "fpac-head", "head": heads[which] }))?;
+        // opened as set, never fallen back past (a fall back is kept: `fell`)
+        let fell = row()["fell"].clone();
+        let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+        opened.push(asleep && heads[which].is_string() && set.status == 200 && awake(s) && row()["fell"] == fell);
+        for (path, want) in [("disk/first.txt", "one"), ("disk/cycle.txt", last.as_str()), ("disk/crash.txt", "synced")] {
+            let read = talk.said(s, &format!("read {path}"))?;
+            reads.push((first_line(&read) == format!("read {path}: {want}"), format!("{which}: {read}")));
+        }
+    }
+    let woke = opened.iter().all(|o| *o);
+    let (done, more) = (&first["cleaned"], &again["cleaned"]);
+    println!("      (its cleaner: {} of {} objects planned ({} of {} bytes), {} deleted; a second pass planned {})", done["planned"], done["objects"], done["plannedBytes"], done["bytes"], done["deleted"], more["planned"]);
+    // a deployment that deletes (the e2e node's), or plans alone (a hosted
+    // run on one whose config says nothing: preview's default)
+    let passes = match first["delete"].as_bool() {
+        Some(true) => done["deleted"].as_u64().is_some_and(|d| d > 0) && done["deleted"] == done["planned"] && more["planned"] == 0,
+        Some(false) => done["planned"].as_u64().is_some_and(|p| p > 0) && done["deleted"] == 0 && more["planned"] == done["planned"] && more["deleted"] == 0,
+        None => false,
+    };
+    s.ok(
+        CLEAN_CHECK,
+        slept && aged.status == 200 && charged.status == 200 && charged.body["written"]["settled"].is_u64() && done["skipped"].is_null() && passes && woke && reads.iter().all(|(ok, _)| *ok),
+        json!({ "heads": { "head": heads["head"], "back": heads["back"] }, "first": first, "again": again, "opened": opened, "reads": reads.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
+    );
+
+    compact_checks(s, api, &owner, &id, &talk, first["delete"] == true)?;
+
     // a head that will not open: one naming a checkpoint never written
     let (slept, _) = put_to_sleep(s, api, &owner, &id);
     let good = row()["head"].clone();
@@ -294,6 +352,35 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
         DISK_CHECKS[14],
         at_stop == "at stop: disk/last-words.txt" && armed.status == 200 && slept && took_ms >= REFUSE_MS && clean && first_line(&read) == "read disk/last-words.txt: said at the stop" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true)) && slept_again,
         json!({ "atStop": at_stop, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again }),
+    );
+
+    // FIN-1194: a guest that posts its clean head and stays up (the stub's
+    // `linger-at-stop`, past its node's unsaved bound): its stop destroys
+    // its container once its exit wait passes, not at that bound
+    let lingers = talk.said(s, &format!("linger-at-stop {LINGER_S}"))?;
+    let at_stop = talk.said(s, "at-stop disk/lingered.txt said before it lingered")?;
+    let life = view()["restored"]["generation"].as_u64().unwrap_or(0);
+    let t0 = Instant::now();
+    let asleep = || {
+        let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})));
+        phase(api, &owner, &id) == "asleep"
+    };
+    let slept = s.eventually(LINGER_SLEEP, asleep);
+    let took_ms = t0.elapsed().as_millis() as u64;
+    // one held to the bound (before FIN-1194) is still left asleep, as
+    // every check leaves it, the lane going on past it
+    let _ = slept || s.eventually(Duration::from_millis(crate::DISKS_UNSAVED_MAX_MS) + WAKE, asleep);
+    let after = row();
+    let clean = head_of(&after["head"]).is_some_and(|(e, c)| e == life && c);
+    let last_sleep = lines(s).1.into_iter().rev().find(|l| l["sleep"]["generation"] == life).map(|l| l["sleep"].clone());
+    let read = talk.said(s, "read disk/lingered.txt")?;
+    let (slept_again, _) = put_to_sleep(s, api, &owner, &id);
+    let exit_wait = fragment_core::computer::DISK_EXIT_WAIT_MS as u64;
+    let line_says = |l: &Value| l["exited"] == false && l["clean"] == true && l["stopMs"].as_u64().is_some_and(|ms| (exit_wait..LINGER_STOP_MS).contains(&ms));
+    s.ok(
+        DISK_CHECKS[16],
+        lingers == format!("linger at stop: {LINGER_S} s") && at_stop == "at stop: disk/lingered.txt" && slept && took_ms >= exit_wait && clean && first_line(&read) == "read disk/lingered.txt: said before it lingered" && (!local || last_sleep.as_ref().is_some_and(line_says)) && slept_again,
+        json!({ "lingers": lingers, "atStop": at_stop, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again }),
     );
 
     // a sleep whose storage refuses the map pages its final checkpoint
@@ -466,7 +553,7 @@ const STALE_PACK_FILL_MIB: u32 = 1280;
 /// How long its daemon has to take that checkpoint and land everything.
 const STALE_PACK_SETTLE: Duration = Duration::from_secs(300);
 
-const MOVE_CHECKS: [&str; 11] = [
+const MOVE_CHECKS: [&str; 12] = [
     "a computer with saves (made as one before its deployment put computers on disks) moves onto a disk at a sleep whose save worked: one switch, a disk of 20,000 MiB, its head that life's and clean, came up, its move's state gone, its saves set aside and kept",
     "its next wake mounts the disk and finds the file it wrote on its saves; its sleep after is a disk's (that life's clean head, no save taken)",
     "an operator's start from a save it had before its move takes it back off its disk: its next wake restores that save, the file there, and its sleeps never move it again; on its disk, a start from any other save is refused",
@@ -478,6 +565,7 @@ const MOVE_CHECKS: [&str; 11] = [
     "a move after failed tries deletes what they left under its disk's prefix first, then moves it: its next wake is a disk's, the file there",
     "its owner's Restart of a computer with saves moves it, after a move that gave way: the start after is a disk's, the file there",
     "a wake asked as it moves ends that sleep's move, no try spent, its stop looked at once (not at its next minute): it wakes on its saves, the file there, what the move put kept for the next try to delete",
+    "a computer with saves whose container's disk has too little room for a move's (crowded, as a big restored /data leaves it) waits at its sleep, no try spent, its line saying it waits for room, and its owner is told its computer is almost full; a later sleep with room moves it (FIN-1204)",
 ];
 
 /// A computer with saves on a node whose new computers go on disks: made,
@@ -557,7 +645,8 @@ fn failed_move(s: &Suite, api: &Api, owner: &crate::Keys, id: &str, talker: &Tal
 /// a Restart's; with `FRAGMENT_E2E_MOVE_FILL_MIB`, a big one. Invalid:
 /// each step failed (the copy killed, the flush refused, the check
 /// refused, a hash changed), each leaving it on its saves; its tries
-/// spent; a wake as it moves, which it gives way to. Restart: its isolate
+/// spent; a wake as it moves, which it gives way to; too little room, which
+/// it waits for, its owner told. Restart: its isolate
 /// gone as it moves, gone on with at its stop's next look. Replay: a move
 /// after failed tries, their leftovers deleted first. The way back: an
 /// operator's start from an old save.
@@ -692,8 +781,36 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "restart": r.status, "view": view["restored"], "row": row, "read": read }),
     );
     let _ = moving_sleep(s, api, &owner, &id);
+
+    // too little room on its container's disk (FIN-1204): its move waits,
+    // its owner told, until a sleep with room moves it (its agent takes
+    // the crowd back: a start from its container's snapshot still has it)
+    let (owner, id, talker) = saves_computer(s, api)?;
+    let crowded = talker.said(s, api, &owner, &format!("crowd {CROWD_FREE_MIB}"))?;
+    let slept = moving_sleep(s, api, &owner, &id);
+    let row = moved_state(api, &id);
+    let notices = api.signed(&owner, "GET", "/api/notices", None)?.body["notices"].clone();
+    let told = notices.as_array().is_some_and(|n| n.iter().any(|v| v["kind"] == "disk_filling"));
+    let waited = lines(s, &id).into_iter().any(|l| l["move"] == "not now" && l["why"] == "its copy waits for room");
+    let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    let roomy = talker.said(s, api, &owner, &format!("crowd {UNCROWD_MIB}"))?;
+    let moved = moving_sleep(s, api, &owner, &id);
+    let after = moved_state(api, &id);
+    s.ok(
+        MOVE_CHECKS[11],
+        first_line(&crowded).starts_with("crowded ") && slept && row["disk"] == false && row["move"]["tries"] == 0 && row["move"]["life"].is_null() && told && (!local || waited) && read == "read disk/moved.txt: one" && restored["from"] != "disk" && first_line(&roomy).starts_with("crowded ") && moved && after["disk"] == true,
+        json!({ "crowded": crowded, "row": row, "notices": notices, "lineSaysWaits": waited, "read": read, "restored": restored, "roomy": roomy, "after": after }),
+    );
+    let _ = moving_sleep(s, api, &owner, &id);
     big_move(s, api)
 }
+
+/// What `crowd` leaves free on a container's disk: under the 3 GiB a
+/// move's copy needs (images/bridge/src/moving.rs, `COPY_ROOM_BYTES`), at
+/// most the room its owner is told at, and room enough for its sleep's save.
+const CROWD_FREE_MIB: u32 = 2048;
+/// More than any container's disk has free: `crowd` takes nothing.
+const UNCROWD_MIB: u32 = 1 << 20;
 
 /// A big move, asked for by `FRAGMENT_E2E_MOVE_FILL_MIB` (MiB of `/data`,
 /// written 256 MiB a message): too slow for every run, and on a node
@@ -762,6 +879,21 @@ const PAGES_REFUSE_MS: u64 = 30_000;
 const REFUSE_MS: u64 = 180_000;
 // kept within its node's unsaved bound, past its stop's exit wait and a look
 const _: () = assert!(REFUSE_MS + fragment_core::computer::DISK_EXIT_WAIT_MS as u64 + fragment_core::computer::STOP_LOOK_MS as u64 <= crate::DISKS_UNSAVED_MAX_MS, "the lane's outage ends within its node's unsaved bound");
+
+/// How long the stub's guest stays up past its final flush
+/// (`linger-at-stop`, in seconds; the stub's own bound is an hour): past
+/// its node's unsaved bound and the look after it, and past a deployment's
+/// default bound (30 minutes), so a stop held to that bound is seen held.
+const LINGER_S: u64 = 2_400;
+const _: () = assert!(LINGER_S * 1_000 > crate::DISKS_UNSAVED_MAX_MS + fragment_core::computer::STOP_LOOK_MS as u64 + fragment_core::computer::DISK_EXIT_WAIT_MS as u64 && LINGER_S <= 3_600);
+/// Its sleep's stop, from its signal, at most: its exit wait and a look
+/// (a look a moment early finds its exit wait not yet passed), well under
+/// its node's unsaved bound, which a stop held to it reaches.
+const LINGER_STOP_MS: u64 = fragment_core::computer::DISK_EXIT_WAIT_MS as u64 + 2 * fragment_core::computer::STOP_LOOK_MS as u64;
+/// Its sleep, from its ask: its hold and drain before its stop, that stop,
+/// and a look's lag.
+const LINGER_SLEEP: Duration = Duration::from_millis(LINGER_STOP_MS + 120_000);
+const _: () = assert!(LINGER_STOP_MS + 120_000 < crate::DISKS_UNSAVED_MAX_MS, "a stop held to its node's unsaved bound fails the check");
 
 /// Restores the checks arm to come damaged (the lever `damage-restores`'s
 /// `times`): a disk's start spends none.
@@ -1352,6 +1484,108 @@ impl Talk<'_> {
 /// is a file, and the crash took its last unsynced write).
 fn first_line(reply: &str) -> &str {
     reply.lines().next().unwrap_or_default()
+}
+
+/// Its disk's compaction (cell/src/cleaner.rs; FPAC's own `clean::compact`),
+/// from a computer awake on a disk: a life writes `COMPACT_FILES` files,
+/// the next three in four of them again, so the first's segments are about a
+/// quarter live; asleep, its compaction moves what lives of them, and the
+/// wake after opens its head. Then a compaction a wake overtakes. A
+/// deployment whose cleaner plans alone (`deletes` false) compacts nothing.
+fn compact_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, id: &str, talk: &Talk<'_>, deletes: bool) -> Result<()> {
+    if !deletes {
+        s.skip(COMPACT_CHECK, "this deployment's cleaner plans alone, so it compacts nothing");
+        s.skip(COMPACT_WAKE_CHECK, "this deployment's cleaner plans alone, so it compacts nothing");
+        return Ok(());
+    }
+    let row = || lever(api, id, "fpac").map(|r| r.body).unwrap_or(Value::Null);
+    let awake = |s: &Suite| s.eventually(WAKE, || phase(api, owner, id) == "awake");
+    let wake = |s: &Suite| {
+        let _ = api.signed(owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+        awake(s)
+    };
+    let files: Vec<String> = (0..COMPACT_FILES).map(|i| format!("disk/churn/f{i}.bin")).collect();
+    let again = |s: &mut Suite, keep: &dyn Fn(usize) -> bool| -> Result<Vec<String>> {
+        files.iter().enumerate().filter(|(i, _)| !keep(*i)).map(|(_, f)| talk.said(s, &format!("fill-data {f} 1"))).collect()
+    };
+    // every file, as each check reads it
+    let reads = |s: &mut Suite| -> Result<Vec<(bool, String)>> {
+        let mut out = Vec::new();
+        for (path, want) in [("disk/first.txt", "one"), ("disk/crash.txt", "synced"), ("disk/churn/kept.txt", "kept through a compaction")] {
+            let read = talk.said(s, &format!("read {path}"))?;
+            out.push((first_line(&read) == format!("read {path}: {want}"), read));
+        }
+        Ok(out)
+    };
+
+    let mut filled = again(s, &|_| false)?;
+    let kept = talk.said(s, "write disk/churn/kept.txt kept through a compaction")?;
+    let (slept_a, _) = put_to_sleep(s, api, owner, id);
+    let woke_b = wake(s);
+    filled.extend(again(s, &|i| i % 4 == 0)?);
+    let (slept_b, _) = put_to_sleep(s, api, owner, id);
+    let before = row();
+    let done = lever(api, id, "compact")?.body;
+    let after = row();
+    let written = lever(api, id, "stored")?.body["written"].clone();
+    let epoch = done["epoch"].as_u64().unwrap_or(0);
+    let c = &done["compacted"];
+    // its head taken: the disk's head is its, clean, the head before it its `back`
+    let taken = done["head"]["answer"] == "taken" && head_of(&after["head"]) == Some((epoch, true)) && after["back"] == before["head"];
+    let platforms = written["open"].as_array().is_some_and(|o| o.iter().any(|l| l[0] == epoch && l[1] == u64::MAX && l[2] == u64::MAX));
+    let fell = after["fell"].clone();
+    let woke_c = wake(s);
+    let read_c = reads(s)?;
+    // then a whole life on the compacted head: it writes (a file of its own,
+    // and a MiB of churn again), sleeps clean, and the wake after reads every
+    // file, that life's too
+    let life_c = head_of(&row()["head"]).map_or(0, |(e, _)| e);
+    let wrote_c = talk.said(s, "write disk/churn/after.txt written after a compaction")?;
+    let refilled = talk.said(s, &format!("fill-data {} 1", files[1]))?;
+    let (slept_c, _) = put_to_sleep(s, api, owner, id);
+    let head_c = row()["head"].clone();
+    let sleep_c = lines_of(s, id).1.into_iter().rev().find(|l| l["sleep"]["generation"] == life_c).map(|l| l["sleep"].clone());
+    let woke_d = wake(s);
+    let mut read_d = reads(s)?;
+    let after_c = talk.said(s, "read disk/churn/after.txt")?;
+    read_d.push((first_line(&after_c) == "read disk/churn/after.txt: written after a compaction", after_c));
+    let whole_life = life_c > epoch && wrote_c == "wrote disk/churn/after.txt" && refilled.starts_with("filled ") && slept_c
+        && head_of(&head_c) == Some((life_c, true)) && (s.hosted() || sleep_c.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && woke_d && read_d.iter().all(|(ok, _)| *ok);
+    println!("      (its compaction: {} segments, {} extents moved, {} objects ({} bytes) put, in {} rounds)", c["segments"], c["extents"], c["objects"], c["bytes"], c["rounds"]);
+    s.ok(
+        COMPACT_CHECK,
+        filled.iter().all(|f| f.starts_with("filled ")) && kept == "wrote disk/churn/kept.txt" && slept_a && woke_b && slept_b
+            && c["skipped"].is_null() && c["segments"].as_u64().is_some_and(|n| n > 0) && c["extents"].as_u64().is_some_and(|n| n > 0)
+            && epoch > head_of(&before["head"]).map_or(u64::MAX, |(e, _)| e) && taken && platforms
+            && woke_c && row()["fell"] == fell && read_c.iter().all(|(ok, _)| *ok) && whole_life,
+        json!({ "compacted": done, "before": { "head": before["head"], "back": before["back"] }, "after": { "head": after["head"], "back": after["back"] }, "written": written, "reads": read_c.iter().map(|(_, r)| r).collect::<Vec<_>>(), "life": { "epoch": life_c, "head": head_c, "sleep": sleep_c, "reads": read_d.iter().map(|(_, r)| r).collect::<Vec<_>>() } }),
+    );
+
+    // a wake during its compaction: asleep after another life that wrote
+    // half of those files again, a compaction whose head is posted
+    // COMPACT_HOLD_MS after its answer, and a wake asked meanwhile
+    let filled = again(s, &|i| i % 4 == 0 || i % 4 == 3)?;
+    let (slept_d, _) = put_to_sleep(s, api, owner, id);
+    let before = row();
+    let (held, asked) = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| lever_with(api, id, json!({ "op": "compact", "ms": COMPACT_HOLD_MS })));
+        std::thread::sleep(Duration::from_secs(2));
+        let asked = api.signed(owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({}))).map(|r| r.status).unwrap_or(0);
+        (pass.join().expect("the compaction's lever"), asked)
+    });
+    let held = held?.body;
+    let woke_e = awake(s);
+    let read_e = reads(s)?;
+    let after = row();
+    let epoch = held["epoch"].as_u64().unwrap_or(0);
+    // refused: its head never the disk's; the wake's life (later) opened the head before
+    let refused = held["compacted"]["head"].is_string() && held["head"]["status"] == 409 && head_of(&after["head"]).is_some_and(|(e, _)| e > epoch) && after["back"] == before["head"];
+    s.ok(
+        COMPACT_WAKE_CHECK,
+        filled.iter().all(|f| f.starts_with("filled ")) && slept_d && asked == 200 && refused && woke_e && read_e.iter().all(|(ok, _)| *ok),
+        json!({ "compacted": held, "asked": asked, "before": { "head": before["head"] }, "after": { "head": after["head"], "back": after["back"] }, "reads": read_e.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
+    );
+    Ok(())
 }
 
 /// A head's line's epoch, and whether it marks a clean sleep

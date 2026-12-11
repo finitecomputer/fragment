@@ -66,6 +66,9 @@ pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE iss
 pub const DISCONNECTED_AT: &str = "SELECT \
     (SELECT MAX(at) FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account = ?4) AS account_at, \
     (SELECT CASE WHEN COUNT(*) >= 64 THEN MIN(at) ELSE NULL END FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3) AS trimmed_before";
+/// Whether a person disconnected an account at a provider: (issuer,
+/// subject, provider, account).
+pub const DISCONNECTED: &str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
 /// Owner-chosen nickname for one of their connected accounts at a provider:
 /// (issuer, subject, provider, account, nickname, updated_at).
 pub const SET_ACCOUNT_NICKNAME: &str = "INSERT INTO connection_account_nicknames (issuer, subject, provider, account, nickname, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET nickname = excluded.nickname, updated_at = excluded.updated_at";

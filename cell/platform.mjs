@@ -251,6 +251,7 @@ class JobResponse {
     this.status = v.status;
     this.ok = v.status >= 200 && v.status < 300;
     this.headers = new Headers(v.headers || {});
+    if (v.connectionScopes) this.connectionScopes = v.connectionScopes;
     this.body = v.body ?? "";
     // a fetch that kept its door's file: the blob it is now, {sha256, size, type}
     this.blob = v.blob ?? null;

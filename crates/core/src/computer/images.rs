@@ -211,7 +211,7 @@ mod tests {
         assert!(does(&c, &said));
         // it crashes before its bridge says anything more: its next start
         // runs the pinned image, which never says so
-        let s = c.apply(Event::Exited { generation });
+        let s = c.apply(Event::Exited { generation, no_room: false });
         assert!(!does(&c, &said), "its next start runs the pinned image: nothing offered");
         match s.actions.iter().find(|a| matches!(a, Action::Start { .. })).cloned() {
             Some(Action::Start { generation }) => {

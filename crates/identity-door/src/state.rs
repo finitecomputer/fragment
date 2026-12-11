@@ -15,6 +15,7 @@
 
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -67,9 +68,20 @@ pub struct StateKey([u8; 32]);
 
 impl StateKey {
     pub fn of(secret: &[u8]) -> StateKey {
+        StateKey::derived(secret, b"v1")
+    }
+
+    /// The key a passkey ceremony's flow is sealed with (passkeys.rs): of
+    /// the same secret, but another key, so neither opens what the other
+    /// sealed.
+    pub fn of_flows(secret: &[u8]) -> StateKey {
+        StateKey::derived(secret, b"passkey flows v1")
+    }
+
+    fn derived(secret: &[u8], info: &[u8]) -> StateKey {
         assert!(secret.len() >= SECRET_MIN_BYTES, "the door's secret is checked at start");
         let mut key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(b"fragment identity door state"), secret).expand(b"v1", &mut key).expect("32 bytes is a valid HKDF-SHA256 length");
+        Hkdf::<Sha256>::new(Some(b"fragment identity door state"), secret).expand(info, &mut key).expect("32 bytes is a valid HKDF-SHA256 length");
         StateKey(key)
     }
 
@@ -77,26 +89,21 @@ impl StateKey {
         <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC takes any key")
     }
 
-    /// `begun`, sealed: its JSON in base64url, a dot, its HMAC. Refused
-    /// past `STATE_BYTES_MAX`: the platform's state is checked printable and
-    /// at most 1 KiB, but JSON escapes each `\` and `"` in it to two bytes,
-    /// so a hostile one can still seal past the bound `open` takes.
-    pub fn seal(&self, begun: &Begun) -> Result<String, StateError> {
-        let body = b64url(serde_json::to_string(begun).expect("a state serializes").as_bytes());
+    /// `value`, sealed: its JSON in base64url, a dot, its HMAC; `None`
+    /// past `max` bytes.
+    pub fn seal_value<T: Serialize>(&self, value: &T, max: usize) -> Option<String> {
+        let body = b64url(serde_json::to_string(value).expect("a sealed value serializes").as_bytes());
         let mut mac = self.mac();
         mac.update(body.as_bytes());
         let sealed = format!("{body}.{}", b64url(&mac.finalize().into_bytes()));
-        if sealed.len() > STATE_BYTES_MAX {
-            return Err(StateError::TooLong);
-        }
-        Ok(sealed)
+        (sealed.len() <= max).then_some(sealed)
     }
 
-    /// What a sealed state began with, if the door sealed it and it is not
-    /// past `STATE_TTL_S` at `now_s`.
-    pub fn open(&self, sealed: &str, now_s: i64) -> Result<Begun, StateError> {
+    /// What `sealed` holds, if this key sealed it (the tag checked in
+    /// constant time) and it is at most `max` bytes.
+    pub fn open_value<T: DeserializeOwned>(&self, sealed: &str, max: usize) -> Result<T, StateError> {
         use base64::Engine;
-        if sealed.len() > STATE_BYTES_MAX {
+        if sealed.len() > max {
             return Err(StateError::Malformed);
         }
         let Some((body, tag)) = sealed.split_once('.') else { return Err(StateError::Malformed) };
@@ -104,11 +111,24 @@ impl StateKey {
         let Ok(tag) = b64.decode(tag) else { return Err(StateError::Malformed) };
         let mut mac = self.mac();
         mac.update(body.as_bytes());
-        // constant time
         if mac.verify_slice(&tag).is_err() {
             return Err(StateError::Forged);
         }
-        let begun: Begun = b64.decode(body).ok().and_then(|json| serde_json::from_slice(&json).ok()).ok_or(StateError::Malformed)?;
+        b64.decode(body).ok().and_then(|json| serde_json::from_slice(&json).ok()).ok_or(StateError::Malformed)
+    }
+
+    /// `begun`, sealed. Refused past `STATE_BYTES_MAX`: the platform's
+    /// state is checked printable and at most 1 KiB, but JSON escapes each
+    /// `\` and `"` in it to two bytes, so a hostile one can still seal past
+    /// the bound `open` takes.
+    pub fn seal(&self, begun: &Begun) -> Result<String, StateError> {
+        self.seal_value(begun, STATE_BYTES_MAX).ok_or(StateError::TooLong)
+    }
+
+    /// What a sealed state began with, if the door sealed it and it is not
+    /// past `STATE_TTL_S` at `now_s`.
+    pub fn open(&self, sealed: &str, now_s: i64) -> Result<Begun, StateError> {
+        let begun: Begun = self.open_value(sealed, STATE_BYTES_MAX)?;
         let age = now_s.saturating_sub(begun.at_s);
         if !(0..STATE_TTL_S).contains(&age) {
             return Err(StateError::Expired);
@@ -145,6 +165,7 @@ mod tests {
         assert_eq!(key.open(&format!("{body}.{}", "A".repeat(43)), 1_000), Err(StateError::Forged));
         assert_eq!(key.open("nothing", 1_000), Err(StateError::Malformed));
         assert_eq!(key.open(&"a".repeat(STATE_BYTES_MAX + 1), 1_000), Err(StateError::Malformed));
+        assert_eq!(StateKey::of_flows(SECRET).open(&sealed, 1_000), Err(StateError::Forged), "a flow's key opens no sign-in's state");
     }
 
     /// Goal: the platform's state at its bound (1 KiB, printable) seals;
@@ -157,5 +178,25 @@ mod tests {
         assert_eq!(key.open(&key.seal(&plain).unwrap(), 1_000), Ok(plain));
         assert_eq!(key.seal(&Begun { client_state: Some("\\".repeat(1024)), ..begun() }), Err(StateError::TooLong));
         assert_eq!(key.seal(&Begun { client_state: Some("\"".repeat(1024)), ..begun() }), Err(StateError::TooLong));
+    }
+
+    /// Goal: any value seals as a sign-in's state does: it opens as itself
+    /// under the same key, within the bound it is given; past that bound it
+    /// seals to nothing and opens as nothing; read as another shape, it is
+    /// malformed, never something else.
+    #[test]
+    fn any_value_seals_as_a_state_does() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Other {
+            n: u32,
+            s: String,
+        }
+        let key = StateKey::of(SECRET);
+        let sealed = key.seal_value(&Other { n: 7, s: "x".into() }, 256).unwrap();
+        assert_eq!(key.open_value::<Other>(&sealed, 256), Ok(Other { n: 7, s: "x".into() }));
+        assert_eq!(key.open_value::<Other>(&sealed, sealed.len() - 1), Err(StateError::Malformed), "past its bound");
+        assert_eq!(key.seal_value(&Other { n: 7, s: "x".repeat(256) }, 256), None);
+        assert_eq!(key.open_value::<Begun>(&sealed, 256), Err(StateError::Malformed), "another shape");
+        assert_eq!(StateKey::of(b"another door secret of thirty-two bytes or more").open_value::<Other>(&sealed, 256), Err(StateError::Forged));
     }
 }

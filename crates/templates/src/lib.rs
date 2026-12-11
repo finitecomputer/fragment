@@ -228,11 +228,12 @@ pub fn built(at: &str, path: &str) -> bool {
 pub mod blessed;
 
 /// Every file the cell may read from its Static Assets, each once: the
-/// blessed and catalog templates', the shell's, browser files and agent docs.
+/// blessed and catalog templates', the shell's, browser files, agent docs
+/// and the skills' declared tools.
 #[cfg(feature = "platform")]
 pub fn release_files() -> Vec<&'static File> {
     let templates = blessed::BLESSED.iter().filter_map(|n| blessed::template(n)).chain(CATALOG);
-    let all = templates.flat_map(|t| t.files.iter()).chain(SHELL).chain(BROWSER.iter().copied()).chain([&SKILL_MD, &GUIDE_MD, &EXPORT_README]);
+    let all = templates.flat_map(|t| t.files.iter()).chain(SHELL).chain(BROWSER.iter().copied()).chain([&SKILL_MD, &GUIDE_MD, &EXPORT_README, &TOOLS_INDEX]);
     let mut seen = std::collections::BTreeSet::new();
     all.filter(|f| seen.insert(f.sha256)).collect()
 }

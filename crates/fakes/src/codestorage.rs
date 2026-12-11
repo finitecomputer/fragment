@@ -665,23 +665,28 @@ impl Inner {
                 return Response::json(200, &json!({ "ok": true }));
             }
             // the host's deploy (`POST /api/f/{name}/deploy`): live serves
-            // main's tip, as the cell's `go_live` leaves it; its steps after
-            // a rollback are the cell's, proven by the e2e's deploy lane
+            // main's tip, as the cell's `go_live` leaves it, and `changed`
+            // says whether it moved (not when main's files were live
+            // already); its steps after a rollback are the cell's, proven by
+            // the e2e's deploy lane
             if let Some(name) = path.strip_prefix("/api/f/").and_then(|p| p.strip_suffix("/deploy")).filter(|_| m == "POST") {
                 let Some(url) = st.url_of(name) else { return problem(404, &format!("no fragment {name}")) };
                 let Some(main) = st.repos[&url].branches.get("main").cloned() else { return problem(400, "nothing to deploy: main has no commits") };
-                let live = match st.repos[&url].branches.get("live").cloned() {
-                    Some(live) if live == main => live,
+                let (live, changed) = match st.repos[&url].branches.get("live").cloned() {
+                    Some(live) if live == main => (live, false),
+                    // after a rollback: a restore of main's tip whose files
+                    // live holds already changes nothing (the service's 412)
+                    Some(live) if st.repos[&url].is_ancestor(&main, &live) && st.repos[&url].same_files(&main, &live) => (live, false),
                     Some(live) if !st.repos[&url].is_ancestor(&live, &main) => {
                         let tree = st.repos[&url].commits[&main].tree.clone();
-                        st.commit(&url, Write { branch: "live", message: "deploy", author: "host", changes: &[], from: Some((&main, tree)) }).1
+                        (st.commit(&url, Write { branch: "live", message: "deploy", author: "host", changes: &[], from: Some((&main, tree)) }).1, true)
                     }
                     _ => {
                         st.move_branch(&url, "live", &main);
-                        main
+                        (main, true)
                     }
                 };
-                return Response::json(200, &json!({ "live": live }));
+                return Response::json(200, &json!({ "live": live, "changed": changed }));
             }
         }
         if path == "/api/repos" && m == "POST" {

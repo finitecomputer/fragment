@@ -1061,3 +1061,173 @@ it("explicit replay of a partially committed ingest run across UTC midnight keep
   assert.match(res.items[1].path, /\/2026-12-07-/, "second item kept anchored UTC date from attempt 1");
   assert.equal(app.pending_captures({}).pending, 2);
 });
+
+it("empty brain defaults Gardener to off and gardener_check is false until enabled with pending captures", async () => {
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n" });
+  const initial = app.gardener_status({ brain: "eng-brain--a1b2" });
+  assert.equal(initial.cadence, "off");
+  assert.equal(initial.cron, null);
+  assert.equal(initial.agent, null);
+  assert.equal(initial.digestChat, null);
+  assert.equal(initial.pending, 0);
+  assert.equal(initial.schedule, null);
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4" }).due, false);
+
+  // Auto-enable on first chute defaults to daily, quiet (digestChat: null), and still skips when pending == 0.
+  const auto = app.gardener_configure(
+    { auto: true, brain: "eng-brain--a1b2", agent: "juniper--c3d4", agentIdentity: "npub1juniper", agentOwner: "npub1alice" },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(auto.changed, true);
+  assert.equal(auto.cadence, "daily");
+  assert.equal(auto.cron, "0 9 * * *");
+  assert.equal(auto.digestChat, null);
+  assert.equal(auto.autoEnabled, true);
+  assert.equal(auto.schedule.channel, "tasks");
+  assert.equal(auto.schedule.record.chat, undefined, "quiet by default omits chat");
+  assert.match(auto.schedule.record.text, /\[SILENT\]/);
+  assert.deepEqual(auto.schedule.when, {
+    fragment: "eng-brain--a1b2",
+    op: "gardener_check",
+    input: { agent: "juniper--c3d4", revision: 1 },
+    field: "due",
+  });
+  assert.deepEqual(app.gardener_check({ agent: "juniper--c3d4", revision: 1 }), {
+    due: false,
+    pending: 0,
+    active: true,
+    designated: true,
+    revision: 1,
+    revisionMatches: true,
+    cadence: "daily",
+    agent: "juniper--c3d4",
+  });
+
+  // Calling auto-enable a second time is a no-op and never overwrites existing Gardener config.
+  const secondAuto = app.gardener_configure(
+    { auto: true, brain: "eng-brain--a1b2", agent: "other--e5f6" },
+    { principal: "npub1bob", role: "editor" },
+  );
+  assert.equal(secondAuto.changed, false);
+  assert.equal(secondAuto.agent, "juniper--c3d4");
+
+  // Ingesting a capture makes gardener_check return due=true for the designated Gardener only.
+  const h = jobHarness(app, fs);
+  await app.ingest(
+    { items: [{ source: "email", externalId: "m-1", wiki: "eng", title: "Hello", occurredAt: "2026-12-07", markdown: "body" }] },
+    h.job,
+  );
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4" }).due, true);
+  assert.equal(app.gardener_check({ agent: "other--e5f6" }).due, false, "non-designated agent never collides");
+
+  // Acknowledging captures with a summary updates lastGardenedAt, lastSummary, and resets due to false.
+  const pending = app.pending_captures({});
+  app.ack_captures({ ids: [pending.captures[0].id], summary: "Synthesized 1 email into eng/wiki/hello.md" });
+  const afterAck = app.gardener_status({ brain: "eng-brain--a1b2" });
+  assert.equal(afterAck.pending, 0);
+  assert.ok(typeof afterAck.lastGardenedAt === "number" && afterAck.lastGardenedAt > 0);
+  assert.equal(afterAck.lastSummary, "Synthesized 1 email into eng/wiki/hello.md");
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4" }).due, false);
+});
+
+it("gardener_configure supports cadence changes, digestChat, reassignment, and explicit off that resists auto-enable", async () => {
+  const { app } = await brain({ "eng/index.md": "# Engineering\n" });
+
+  // Enabling without an agent is refused.
+  assert.throws(() => app.gardener_configure({ cadence: "daily" }, { principal: "npub1alice", role: "owner" }), /designated agent/);
+
+  const set = app.gardener_configure(
+    {
+      brain: "eng-brain--a1b2",
+      cadence: "hourly",
+      agent: "juniper--c3d4",
+      agentIdentity: "npub1juniper",
+      agentOwner: "npub1alice",
+      digestChat: "support-chat--9999",
+      scheduleId: 12,
+    },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(set.cadence, "hourly");
+  assert.equal(set.cron, "0 * * * *");
+  assert.equal(set.digestChat, "support-chat--9999");
+  assert.equal(set.scheduleId, 12);
+  assert.equal(set.schedule.record.chat, "support-chat--9999");
+  assert.match(set.schedule.record.text, /concise digest/);
+
+  // Reassigning clears stale agent metadata and returns previousAgent / previousScheduleId for cleanup.
+  const reassigned = app.gardener_configure(
+    { brain: "eng-brain--a1b2", cadence: "weekly", agent: "wren--7777", agentOwner: "npub1bob", digestChat: null },
+    { principal: "npub1bob", role: "editor" },
+  );
+  assert.equal(reassigned.previousAgent, "juniper--c3d4");
+  assert.equal(reassigned.previousScheduleId, 12);
+  assert.equal(reassigned.cadence, "weekly");
+  assert.equal(reassigned.cron, "0 9 * * mon");
+  assert.equal(reassigned.agent, "wren--7777");
+  assert.equal(reassigned.digestChat, null);
+  assert.equal(reassigned.scheduleId, null);
+
+  // Turning off explicitly prevents subsequent auto-enable calls from turning it back on.
+  const off = app.gardener_configure({ brain: "eng-brain--a1b2", cadence: "off" }, { principal: "npub1alice", role: "owner" });
+  assert.equal(off.cadence, "off");
+  assert.equal(off.explicitlyDisabled, true);
+  assert.equal(off.schedule, null);
+  const resisted = app.gardener_configure({ auto: true, brain: "eng-brain--a1b2", agent: "juniper--c3d4" }, { principal: "npub1alice", role: "owner" });
+  assert.equal(resisted.changed, false);
+  assert.equal(resisted.cadence, "off");
+});
+
+it("gardener_configure enforces revision CAS, neutralizes stale revisions, and rolls back failed auto-enable", async () => {
+  const { app, fs } = await brain({ "eng/index.md": "# Engineering\n" });
+  const h = jobHarness(app, fs);
+  await app.ingest(
+    { items: [{ source: "email", externalId: "m-rev", wiki: "eng", title: "Rev", occurredAt: "2026-12-07", markdown: "body" }] },
+    h.job,
+  );
+
+  // Auto-enable followed by failed schedule install rolls back cleanly without setting explicitlyDisabled.
+  const a1 = app.gardener_configure(
+    { auto: true, brain: "eng-brain--k3x9", agent: "juniper--c3d4", expectedRevision: 0 },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(a1.revision, 1);
+  assert.equal(a1.scheduleId, null);
+  const rolled = app.gardener_configure(
+    { brain: "eng-brain--k3x9", resetAuto: true, expectedRevision: 1 },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(rolled.changed, true);
+  assert.equal(rolled.cadence, "off");
+  assert.equal(rolled.explicitlyDisabled, false);
+  assert.equal(rolled.revision, 2);
+
+  // Next auto-enable retries cleanly!
+  const a2 = app.gardener_configure(
+    { auto: true, brain: "eng-brain--k3x9", agent: "juniper--c3d4", expectedRevision: 2 },
+    { principal: "npub1alice", role: "owner" },
+  );
+  assert.equal(a2.changed, true);
+  assert.equal(a2.revision, 3);
+  // Schedule-only commit preserves revision=3 and rejects stale expectedRevision.
+  assert.throws(
+    () => app.gardener_configure({ brain: "eng-brain--k3x9", scheduleId: 99, expectedRevision: 2 }, { principal: "npub1alice", role: "owner" }),
+    /conflict:/,
+  );
+  const bound = app.gardener_configure({ brain: "eng-brain--k3x9", scheduleId: 99, expectedRevision: 3 }, { principal: "npub1alice", role: "owner" });
+  assert.equal(bound.revision, 3);
+  assert.equal(bound.scheduleId, 99);
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4", revision: 3 }).due, true);
+
+  // Reassign to wren (rev 4), then back to juniper (rev 5): stale schedule from rev 3 throws (refusing even force: true)!
+  const rev4 = app.gardener_configure({ brain: "eng-brain--k3x9", agent: "wren--7777", expectedRevision: 3 }, { principal: "npub1bob", role: "editor" });
+  assert.equal(rev4.revision, 4);
+  const rev5 = app.gardener_configure({ brain: "eng-brain--k3x9", agent: "juniper--c3d4", expectedRevision: 4 }, { principal: "npub1alice", role: "owner" });
+  assert.equal(rev5.revision, 5);
+  assert.throws(
+    () => app.gardener_check({ agent: "juniper--c3d4", revision: 3 }),
+    /stale Gardener schedule revision 3/,
+    "old revision schedule throws so even force: true never revives it",
+  );
+  assert.equal(app.gardener_check({ agent: "juniper--c3d4", revision: 5 }).due, true);
+});

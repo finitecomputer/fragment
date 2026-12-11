@@ -22,13 +22,8 @@
 use anyhow::Result;
 use fragment_core::price::dollars;
 use fragment_proto::ledger::{Planned, PlannedKey, PlannedModel, Quote, QuoteAsk, Standing, Unquoted, QUOTE_CALLS_MAX, QUOTE_ITEMS_MAX};
-use serde_json::{json, Value};
 
 use crate::api::Client;
-
-/// `fragment mcp`'s quote tool: a name no operation can have (an
-/// operation's is `a-z`, `0-9` and `_`: `valid_op_name`).
-pub const TOOL: &str = "fragment-quote";
 
 /// One amount of an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,47 +166,10 @@ pub fn said(asked: &[Planned], q: &Quote) -> Vec<String> {
     lines
 }
 
-/// The tool `fragment mcp` serves: the route's question, its answer.
-pub fn tool() -> Value {
-    let calls = json!({ "type": "integer", "minimum": 1, "maximum": QUOTE_CALLS_MAX, "description": "How many calls (absent, one)" });
-    let tokens = |what: &str| json!({ "type": "integer", "minimum": 0, "description": format!("{what} tokens a call") });
-    json!({
-        "name": TOOL,
-        "description": "What a planned job would cost your owner (you, if you are a person), priced with the same book the platform charges with, and what they have left this month. Quote before anything likely to cost more than about $1, or repeated or looping, and say both in one sentence. Each item is calls on a vendor's unit (`elevenlabs:character`, its units each call's characters; `perplexity:call`), a model's calls with their tokens (`cheap`, `medium`), or any other usage. An item the book does not price is said to be unknown, never guessed. It spends nothing; with no items it reads what is left.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["items"],
-            "properties": {
-                "items": {
-                    "type": "array",
-                    "maxItems": QUOTE_ITEMS_MAX,
-                    "items": { "oneOf": [
-                        { "type": "object", "required": ["key"], "additionalProperties": false, "properties": {
-                            "key": { "type": "string", "description": "A vendor's unit, `<vendor>:<unit>` (`perplexity:call`, `elevenlabs:character`, `xai:tick`)" },
-                            "units": { "type": "integer", "minimum": 0, "description": "Each call's units: a unit its vendor counts must say them (`elevenlabs:character` its text's characters, `xai:tick` its cost in ticks, 10^10 a dollar); absent, one" },
-                            "calls": calls,
-                        } },
-                        { "type": "object", "required": ["model"], "additionalProperties": false, "properties": {
-                            "model": { "type": "string", "description": "A tier (`cheap`, `medium`) or a model's id" },
-                            "input": tokens("Uncached input"), "cachedInput": tokens("Cached input"), "cacheWrite": tokens("Cache-written"), "output": tokens("Output"),
-                            "calls": calls,
-                        } },
-                        { "type": "object", "required": ["usage"], "additionalProperties": false, "properties": {
-                            "usage": { "type": "object", "description": "A ledger row's usage: {\"kind\": \"awake\", \"instance\": \"2vcpu-6gib\", \"ms\": 3600000}" },
-                            "calls": calls,
-                        } },
-                    ] },
-                },
-            },
-            "additionalProperties": false,
-        },
-        "annotations": { "readOnlyHint": true, "openWorldHint": false },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use fragment_proto::ledger::{LedgerStatus, Plan, Quoted, SeatState, Why};
 
     fn words(s: &str) -> Vec<String> {
@@ -301,8 +259,8 @@ mod tests {
     /// the friendly form parses it, reads back as the route's type.
     #[test]
     fn the_tools_items_are_the_routes() {
-        let t = tool();
-        assert_eq!(t["name"], TOOL);
+        let t = fragment_core::tools::quote();
+        assert_eq!(t["name"], fragment_core::tools::QUOTE);
         let items = parse(&words("elevenlabs:character 60000chars cheap 2000in 500out 40x")).unwrap();
         let back: QuoteAsk = serde_json::from_value(json!({ "items": items })).unwrap();
         assert_eq!(back.items, items);

@@ -87,6 +87,28 @@ pub fn forged<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
 /// The codes `redacted` says words for.
 pub const REDACTED: [ErrorCode; 2] = [ErrorCode::HostFailed, ErrorCode::RegistryUnavailable];
 
+/// The words a call into one of the platform's objects throws when the
+/// runtime will not run the object now: Cloudflare's for an object that
+/// takes no more work (its troubleshooting page, "Durable Object is
+/// overloaded"), and a self-hosted box's for a server with no room left
+/// for it (celld says Cloudflare's, as it does for the rest).
+pub const OVERLOADED: &str = "Durable Object is overloaded";
+
+/// What its caller hears then (`ErrorCode::NodeFull`, a 503).
+pub const BUSY: &str = "the server is busy right now; try again shortly";
+
+/// The code a call into one of the platform's objects that threw
+/// `thrown` answers: `node_full` when the runtime would not run the object
+/// (`OVERLOADED`), whose caller may try again shortly, else the
+/// platform's own failure (`host_failed`).
+pub fn thrown(thrown: &str) -> ErrorCode {
+    if thrown.contains(OVERLOADED) {
+        ErrorCode::NodeFull
+    } else {
+        ErrorCode::HostFailed
+    }
+}
+
 /// The most bytes of an OAuth error code a sign-in's page names.
 pub const OAUTH_ERROR_MAX_BYTES: usize = 64;
 
@@ -147,6 +169,26 @@ pub fn public_message(code: ErrorCode, message: &str, reference: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal: an object the runtime would not run now is a busy server,
+    /// never the platform's failure. Method: the words a call throws then,
+    /// Cloudflare's and a self-hosted box's as the cell's `worker::Error`
+    /// says them, and other throws (FIN-1237).
+    #[test]
+    fn an_object_the_runtime_will_not_run_is_a_busy_server() {
+        for busy in [
+            "Error: Durable Object is overloaded. Too many requests queued.",
+            "Error: Durable Object is overloaded. Requests queued for too long.",
+            "Error: Durable Object is overloaded. The node has no room to run it now (route failed: CapacityExhausted)",
+        ] {
+            assert_eq!(thrown(busy), ErrorCode::NodeFull, "{busy}");
+        }
+        for failed in ["Error: route failed: RuntimeFailed", "TypeError: Cannot read properties of undefined", "Error: Network connection lost.", ""] {
+            assert_eq!(thrown(failed), ErrorCode::HostFailed, "{failed}");
+        }
+        assert_eq!(ErrorCode::NodeFull.status(), 503);
+        assert_eq!(redacted(ErrorCode::NodeFull), None, "its words are the asker's: {BUSY}");
+    }
 
     /// Goal: the platform's own failure names none of its internals past
     /// the edge. Method: messages of the kinds the cell makes today (a
