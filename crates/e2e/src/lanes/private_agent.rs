@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use fragment_identity_door::passkeys::PasskeysConfig;
-use fragment_identity_door::{Config, Door};
+use fragment_identity_door::{Client, Config, Door};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
@@ -54,7 +54,10 @@ impl PrivateHome {
             state_dir: state.clone(),
             inviter: Some(inviter.pubkey_hex().to_string()),
         };
-        let door = Door::start(Config::with_passkeys(([127, 0, 0, 1], port).into(), &url, DOOR_SECRET.to_vec(), passkeys, vec![])?)?;
+        // the home's door signs people in to the home's own cell, its one
+        // client: this run starts no such cell, so its callback goes unused
+        let client = Client::with_secret(crate::DOOR_CLIENT, crate::DOOR_KEY, &[format!("{url}/auth/callback").as_str()])?;
+        let door = Door::start(Config::with_passkeys(([127, 0, 0, 1], port).into(), &url, DOOR_SECRET.to_vec(), passkeys, vec![client])?)?;
         Ok(PrivateHome { url, state, inviter, _door: door })
     }
 
