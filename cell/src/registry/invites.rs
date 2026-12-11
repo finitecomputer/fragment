@@ -12,20 +12,9 @@
 //! takes it from the fragment (the fragment's `InviteAnswer`). Signing in
 //! never makes a share, nor meets one. The mails a person has sent are
 //! capped by the day.
-//!
-//! An invite mailed before invites waited for a yes (its row names no
-//! role) said "sign in to open it": a sign-in as its email still meets it
-//! (`meet_invites`), each fragment making its person a member, until the
-//! last of them runs out (docs/technical-debt-ledger.md, "Invites from
-//! before their yes"). A claim of one that fails (the fragment
-//! unreachable, or full) keeps its invite's row, and its try is kept
-//! (`invite_claims`): the registry's alarm tries it again for whoever holds
-//! the email then, with the outboxes' backoff, at most `CLAIM_TRIES_MAX`
-//! tries in all (`fragment_core::backoff::claim_retry_ms`). Past them it
-//! waits on its person's next sign-in, which tries it afresh.
 
 use fragment_core::permit::{self, Reserved, Sharer};
-use fragment_core::{backoff, levers, mail};
+use fragment_core::{levers, mail};
 use fragment_proto::{limits, ErrorCode, Identity, IdentityKind, Reason, Role};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -38,13 +27,6 @@ use crate::fragment::calls::InviteAnswer;
 use crate::js;
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
-
-/// Fragments a sign-in, or a run of the alarm, tells at once that it met
-/// their invites.
-const CLAIMS_AT_ONCE: usize = 32;
-
-/// How soon the alarm's kept claims run again after a run that failed.
-const CLAIMS_LATER_MS: i64 = 60_000;
 
 /// The invites waiting on a person's emails, each as the wire names it
 /// (`waiting_on`): bound to the time now, then the person.
@@ -66,17 +48,51 @@ impl Call for InvitesFor {
     type Answer = serde_json::Value;
 }
 
+/// `POST /invites/at-site`: the person a session on fragment `fragment`'s
+/// origin names (`token`, its cookie's), when an invite to that fragment
+/// waits on their emails (`waiting_to`); none when none does, the session
+/// is not live, or it is no person's. What that origin's refusal of them
+/// shows first instead (auth.rs `refused_by_fragment`, FIN-1092): one
+/// call, reading their own invite to this fragment alone, so its answer
+/// tells no one of anyone else's.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InviteAtSite {
+    pub token: String,
+    pub fragment: String,
+}
+
+impl Call for InviteAtSite {
+    const PATH: &'static str = "/invites/at-site";
+    type Answer = Option<Identity>;
+
+    fn checked(answer: Option<Identity>) -> CellResult<Option<Identity>> {
+        answer.map(super::calls::identity_checked).transpose()
+    }
+}
+
 /// `POST /invites/notices`: what the registry tells the person `person`
 /// (FIN-458, `GET /api/notices`; the router resolved them): each invite
 /// waiting on an email of theirs, in words (`fragment_core::registry::said`).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct NoticesOf {
     pub person: String,
+    #[serde(default)]
+    pub changelog: Option<String>,
+}
+
+/// Internal answer of `Registry::notices_of`: notices whose audience is already
+/// resolved (plus `unseated_announcements` when `mine.seat` is `None`, filtered
+/// in `notices::route` against the person's actual ledger standing to match `/api/seat`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RegistryNotices {
+    pub notices: fragment_proto::notice::NoticeList,
+    #[serde(default)]
+    pub unseated_announcements: Vec<fragment_proto::notice::Announcement>,
 }
 
 impl Call for NoticesOf {
     const PATH: &'static str = "/invites/notices";
-    type Answer = fragment_proto::notice::NoticeList;
+    type Answer = RegistryNotices;
 }
 
 /// `POST /invites/answer`: the asker's yes (`yes`) or no to `fragment`'s
@@ -126,29 +142,8 @@ impl Call for ForgetInvite {
 }
 
 #[derive(Deserialize)]
-struct FragmentRow {
-    fragment: String,
-}
-
-#[derive(Deserialize)]
 struct EmailRow {
     email: String,
-}
-
-/// A kept claim that is due, as the alarm reads it: whether its invite
-/// still waits, and who holds its email now.
-#[derive(Deserialize)]
-struct KeptRow {
-    email: String,
-    fragment: String,
-    failed: i64,
-    waits: i64,
-    identity: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct DueRow {
-    due: Option<i64>,
 }
 
 impl RegistryCell {
@@ -292,6 +287,21 @@ impl RegistryCell {
         Ok(serde_json::json!({ "invites": self.waiting_on(&who.id)? }))
     }
 
+    /// `InviteAtSite`: the person the fragment's session names, when an
+    /// invite to it waits on their emails. A session that is not live, or
+    /// another fragment's, names no one here.
+    fn invite_at_site(&self, b: InviteAtSite) -> CellResult<Option<Identity>> {
+        let who = match self.live_session(&b.token, Some(&b.fragment), false) {
+            Ok(live) => live.session.identity,
+            Err(e) if e.code == ErrorCode::Unauthenticated => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if who.kind != IdentityKind::Person {
+            return Ok(None);
+        }
+        Ok(self.waiting_to(&who.id, &b.fragment)?.map(|_| who))
+    }
+
     /// The invites waiting on `person`'s emails, as the wire names them
     /// (proto's `WaitingInvite`; a row with a role has its title: they are
     /// written together), and passed on as read: the cell's Wasm carries no
@@ -322,7 +332,7 @@ impl RegistryCell {
     /// then the requests for access to their fragments, the newest first.
     /// A seat's lapse and its return are told their pages by their ledger,
     /// whose standing follows the seat (`ledger.rs` `told`).
-    fn notices_of(&self, b: NoticesOf) -> CellResult<fragment_proto::notice::NoticeList> {
+    fn notices_of(&self, b: NoticesOf) -> CellResult<RegistryNotices> {
         use fragment_core::registry::said;
         let mine = self.my_seat(&b.person)?;
         let sold = self.cfg.stripe().is_ok();
@@ -341,14 +351,27 @@ impl RegistryCell {
         });
         // the requests for access to their fragments (asks.rs)
         let asked = self.asked_of(&b.person)?;
-        Ok(fragment_proto::notice::NoticeList { notices: seat.into_iter().chain(invites).chain(asked).collect() })
+        let (announced, unseated_announcements) = match mine.seat.as_ref() {
+            Some(s) => {
+                let recipient = fragment_core::notice::AnnouncementRecipient::classify(Some(s.good), false);
+                (self.announcements_for(&b.person, recipient, b.changelog.as_deref())?, vec![])
+            }
+            None => (vec![], self.announcements_unseated(&b.person)?),
+        };
+        Ok(RegistryNotices {
+            notices: fragment_proto::notice::NoticeList {
+                notices: seat.into_iter().chain(invites).chain(asked).chain(announced).collect(),
+                changelog: None,
+            },
+            unseated_announcements,
+        })
     }
 
     /// The email of `person`'s that `fragment`'s invite waits on for their
     /// yes, or 404.
     fn invite_to(&self, person: &str, fragment: &str) -> CellResult<String> {
         let row = self.row::<EmailRow>(
-            "SELECT email FROM invites_waiting WHERE fragment = ? AND role IS NOT NULL AND expires_at > ?
+            "SELECT email FROM invites_waiting WHERE fragment = ? AND expires_at > ?
                AND email IN (SELECT email FROM subjects WHERE identity = ?) ORDER BY expires_at LIMIT 1",
             vec![fragment.into(), SqlStorageValue::Integer(js::now_ms()), person.into()],
         )?;
@@ -361,7 +384,6 @@ impl RegistryCell {
         let key = || vec![SqlStorageValue::from(email), SqlStorageValue::from(fragment)];
         let had = self.count("SELECT COUNT(*) AS n FROM invites_waiting WHERE email = ? AND fragment = ?", key())? > 0;
         self.exec("DELETE FROM invites_waiting WHERE email = ? AND fragment = ?", key())?;
-        self.exec("DELETE FROM invite_claims WHERE email = ? AND fragment = ?", key())?;
         Ok(had)
     }
 
@@ -404,7 +426,6 @@ impl RegistryCell {
         let emails: Vec<String> = match f.email {
             Some(email) => self.forget(&email, &f.fragment)?.then_some(email).into_iter().collect(),
             None => {
-                self.exec("DELETE FROM invite_claims WHERE fragment = ?", vec![f.fragment.as_str().into()])?;
                 let gone = self.rows::<EmailRow>("DELETE FROM invites_waiting WHERE fragment = ? RETURNING email", vec![f.fragment.as_str().into()])?;
                 // its life ended: no request for access to that life waits
                 // either (a newer life's stays: `fragment_core::registry::asks`)
@@ -423,106 +444,11 @@ impl RegistryCell {
         Some(match path {
             InviteEmail::PATH => reply::<InviteEmail>(async { self.invite(body(bytes)?).await }.await),
             InvitesFor::PATH => reply::<InvitesFor>(body(bytes).and_then(|b| self.waiting_for(b))),
+            InviteAtSite::PATH => reply::<InviteAtSite>(body(bytes).and_then(|b| self.invite_at_site(b))),
             NoticesOf::PATH => reply::<NoticesOf>(body(bytes).and_then(|b| self.notices_of(b))),
             AnswerInvite::PATH => reply::<AnswerInvite>(async { self.answer_invite(body(bytes)?).await }.await),
             ForgetInvite::PATH => reply::<ForgetInvite>(async { self.forget_invite(body(bytes)?).await }.await),
             _ => return None,
         })
-    }
-
-    /// A sign-in that verified `email` for the person `identity` meets the
-    /// invites from before invites waited for a yes (rows with no role):
-    /// each fragment makes them a member, as their mail said. A fragment
-    /// that has none waiting (revoked, met, deleted) is forgotten; one that
-    /// fails keeps its row, and its claim is kept for the alarm (this try
-    /// its first), and the sign-in goes on. The invites since wait for
-    /// their yes (`accept_invite`).
-    pub(super) async fn meet_invites(&self, email: &str, identity: &str) -> CellResult<()> {
-        let now = js::now_ms();
-        self.exec("DELETE FROM invites_waiting WHERE expires_at <= ?", vec![SqlStorageValue::Integer(now)])?;
-        let waiting = self.rows::<FragmentRow>(
-            "SELECT fragment FROM invites_waiting WHERE email = ? AND role IS NULL ORDER BY expires_at LIMIT ?",
-            vec![email.into(), SqlStorageValue::Integer(limits::INVITES_PER_EMAIL_MAX as i64)],
-        )?;
-        let claim = InviteAnswer { email: email.to_string(), identity: identity.to_string(), agents: self.agents_of(identity)?, yes: true };
-        for batch in waiting.chunks(CLAIMS_AT_ONCE) {
-            let answers = join_all(batch.iter().map(|w| crate::fragment::call(&self.env, &w.fragment, &claim))).await;
-            for (w, answer) in batch.iter().zip(answers) {
-                self.claimed(email, &w.fragment, 0, answer)?;
-            }
-        }
-        self.arm_claims().await
-    }
-
-    /// What a claim's answer leaves, `failed` tries having failed before it:
-    /// met, or none waiting there, its invite is forgotten here, and its
-    /// kept claim with it; failed, its claim is kept, due after its
-    /// backoff, or, past its tries, left to its person's next sign-in.
-    fn claimed<T>(&self, email: &str, fragment: &str, failed: i64, answer: CellResult<T>) -> CellResult<()> {
-        let failure = match answer {
-            Ok(_) => None,
-            Err(e) if e.code == ErrorCode::NotFound => None,
-            Err(e) => Some(e),
-        };
-        if let Some(e) = failure {
-            let failed = failed.saturating_add(1);
-            console_error!("{}", serde_json::json!({ "invite-claim": fragment, "tries": failed, "code": e.code }));
-            return match backoff::claim_retry_ms(failed) {
-                Some(wait) => self.exec(
-                    "INSERT INTO invite_claims (email, fragment, due, failed) VALUES (?, ?, ?, ?)
-                     ON CONFLICT (email, fragment) DO UPDATE SET due = excluded.due, failed = excluded.failed",
-                    vec![email.into(), fragment.into(), SqlStorageValue::Integer(js::now_ms() + wait), SqlStorageValue::Integer(failed)],
-                ),
-                None => self.exec("DELETE FROM invite_claims WHERE email = ? AND fragment = ?", vec![email.into(), fragment.into()]),
-            };
-        }
-        self.forget(email, fragment).map(|_| ())
-    }
-
-    /// The alarm's claims: a batch of the kept ones that are due, each for
-    /// whoever holds its email now, all at once. One whose invite waits no
-    /// more (met or expired), or whose email no one holds now (their wipe
-    /// ended them), or whose person a wipe of whom runs, is forgotten: its
-    /// invite, if it waits, waits on a sign-in again. Then the alarm is
-    /// armed for the next.
-    pub(super) async fn claims_alarm(&self) -> CellResult<()> {
-        let now = SqlStorageValue::Integer(js::now_ms());
-        let due = self.rows::<KeptRow>(
-            "SELECT c.email, c.fragment, c.failed,
-                    EXISTS (SELECT 1 FROM invites_waiting w WHERE w.email = c.email AND w.fragment = c.fragment AND w.expires_at > ? AND w.role IS NULL) AS waits,
-                    (SELECT identity FROM subjects WHERE email = c.email LIMIT 1) AS identity
-             FROM invite_claims c WHERE c.due <= ? ORDER BY c.due LIMIT ?",
-            vec![now.clone(), now, SqlStorageValue::Integer(CLAIMS_AT_ONCE as i64)],
-        )?;
-        let mut tried = Vec::with_capacity(due.len());
-        for kept in due {
-            match kept.identity {
-                Some(person) if kept.waits != 0 && !self.wiping(&person)? => tried.push((kept.email, kept.fragment, kept.failed, person)),
-                _ => self.exec("DELETE FROM invite_claims WHERE email = ? AND fragment = ?", vec![kept.email.as_str().into(), kept.fragment.as_str().into()])?,
-            }
-        }
-        // bounded: at most CLAIMS_AT_ONCE claims a run
-        let answers = join_all(tried.iter().map(|(email, fragment, _, person)| {
-            let claim = InviteAnswer { email: email.clone(), identity: person.clone(), agents: self.agents_of(person).unwrap_or_default(), yes: true };
-            async move { crate::fragment::call(&self.env, fragment, &claim).await }
-        }))
-        .await;
-        for ((email, fragment, failed, _), answer) in tried.iter().zip(answers) {
-            self.claimed(email, fragment, *failed, answer)?;
-        }
-        self.arm_claims().await
-    }
-
-    /// Arms the alarm for the earliest kept claim, unless it is armed sooner.
-    pub(super) async fn arm_claims(&self) -> CellResult<()> {
-        match self.row::<DueRow>("SELECT MIN(due) AS due FROM invite_claims", vec![])?.and_then(|r| r.due) {
-            Some(due) => self.arm_at(due).await,
-            None => Ok(()),
-        }
-    }
-
-    /// After a failed run: the next one soon, unless one is armed sooner.
-    pub(super) async fn claims_later(&self) -> CellResult<()> {
-        self.arm_at(js::now_ms() + CLAIMS_LATER_MS).await
     }
 }

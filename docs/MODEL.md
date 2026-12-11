@@ -109,6 +109,7 @@ Every change is checked against this table.
 | A person's connections | WorkOS Pipes (one account a provider, or several: `accounts_max`); one being made, the registry's `connection_signins` (docs/pipes-browser-binding.md) | a guest holds placeholders only |
 | What an agent may use of its owner's: the providers it is narrowed to, and which account it uses at each connection of several | the agent fragment's `meta` `grants` (`fragment_core::grants`), written only by its owner in person, through their computer's routes | none: its computer asks at each swap and each view; a row a computer kept before the move and still owes (`grants::Owed`, since Computer step 6) is taken once, by a fragment holding none of its own, then forgotten |
 | What an agent's owner lends it in a place for someone else's ask (spend, accounts and keys) | the place's member row of that agent (`members.lend`), set only by its owner in person (docs/api.md, "An agent's lend") | none: the agent's fragment asks the place for it at each use on someone else's ask (`LendOf`), so a switch holds from the next |
+| What other fragments' operations an owned private fragment may invoke (`job.invoke`) | the source fragment's `call_grants` table (Fragment step 19), set only by its owner in person while it is `only_you`, bound to each target's life (`target_life`) | none: `step_invoke` reads it at each use, and the target checks its own life and live membership on every call |
 | Whose ask each turn an agent runs is | the place's records (`mandate::asked_of`), proven by a mandate the place makes | the place's `asks` (opened as it hands its agent the record, opened again by the agent's claim there, closed by its end), told whole to its agent fragment's `turns` with their version (`calls::TurnsIn`), an older version changing nothing, and forgotten after `TURN_HELD_MS`; read only to sign the agent's calls that are not its presence (`mandate::presence`, `mandate::proof`), never wider than the asks told; whom each call is for comes of them (`mandate::signs`), its computer saying only what a call is for (`for` its owner, or itself). Its computer's word on its turns is not read |
 | Orgs, their admins and seats | the registry (docs/billing.md) | each holder's plan and standing pushed to their ledger in the registry's order (`SetSeat.seq`); the registry is the seat's one writer, through its seat log (registry/seat_log.rs), which writes each change to a seat in its org's governance log in the change's own turn (docs/billing.md, "Seat history") |
 | An org's credit and monthly budget (decisions 66 to 68) | its ledger (`org:<id>`) | none: operators grant and set them; its billing admins read them |
@@ -129,11 +130,13 @@ Every change is checked against this table.
 | Which connectors may be linked, and each one's relay targets | the deployment's `connectors` (`FRAGMENT_CONNECTORS`; absent, `connectors::Policy::default`) | none: every door and relay asks `Policy::authorize` at the time |
 | An agent's colour | its identity, through one function (`agent-color.js`) | none: never stored |
 | The model route's models, its routes (name, label, default) and each route's Fast and Deep | the deployment's `models` (`FRAGMENT_MODELS`) | ids only, in each computer's view and its owner's; `GET /v1/models` reads the config |
-| A computer's agents | the Computer DO's `agents` | the agent fragment's `computer` and the registry's `agent_fragments`; a delete unassigns it (cell/src/ended.rs) |
+| A computer's agents | the Computer DO's `agents` | the agent fragment's `host` and the registry's `agent_fragments`; a delete unassigns it (cell/src/ended.rs) |
+| Where an agent runs: one of its owner's computers, or the platform (`fragment_core::host`) | the agent fragment's `meta` `host` (decision 15), set by its owner's assign (an agent on the platform only by an operator, while the deployment's `platform_agents` is on) | a computer's `agents` above; a record for the agent goes to its fragment, which hands the turn to its host and signs only for it |
+| A platform-hosted agent's turns, and its memory index of what it has read | its runtime object, a `FiniteAgent` of its agent life (cell/src/finite_agent.rs) | derived: the agent's self stays in its fragment, its words in the chats; leaving the platform, its fragment's end or its person's wipe deletes all of it (`Forget`); its storage is counted with its agent fragment's (`host_bytes`) |
 | What a person's agents used of each provider, by month | their ledger's `uses` (`fragment_core::ledger::uses`), counted after each swap's answer, best effort | none; a computer's months from before the move (Computer step 7) are owed, taken once by id, then forgotten |
 | What a person's agents' calls on shared keys cost this last hour | their ledger's `spend_slots` (`fragment_core::ledger::uses::spend`), counted with each swap's uses | its `spending` notice, worked out on read, told at each step |
 | A computer's XFTP relays | the Computer DO: leases in memory, the day's bytes in `relay_day` | none |
-| A fragment's scheduled records | its supervisor's `record_schedules` (docs/api.md, "Scheduled records") | each fire appended once, keyed by schedule and minute; a computer keeps none |
+| A fragment's scheduled records | its supervisor's `record_schedules` (docs/api.md, "Scheduled records") | each fire appended once, keyed by schedule and minute; optional `when` guard (`Fragment` step 20) runs a read-only query as the schedule's asker before firing; a computer keeps none |
 | Money | each payer's ledger (docs/ledger.md) | meters batch rows to it, idempotently; each isolate's gate keeps an answer a minute at most |
 | A job's paid AI answer | the supervisor's `paid` receipts, by incarnation, run and step | its charge in the meter outbox (`step:<key>`), charged once; no provider call once a receipt exists, nor a video's while its attempt's call is in `making` |
 | Audit trail | the `events` channel | pin moves recorded as events |
@@ -213,7 +216,8 @@ its own (`fragment_core::release`).
   step 7, a move waiting for staff; Fragment step 9, an inbox's JSON
   `inbox_secret`, FIN-508; Computer step 5, an agent's grants taken by
   its fragment, #1309; Vault step 5, a value with a space inside,
-  FIN-1144).
+  FIN-1144; Fragment step 21, a wake subscription that names its agent;
+  Fragment step 22, an agent's `computer` renamed its `host`).
 
 A deploy is all at once (a gradual deployment would refuse between its
 two versions), and done when every object class answers it within 90 s

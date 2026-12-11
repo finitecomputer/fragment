@@ -333,17 +333,26 @@ mod tests {
         let keep = |body: &str, by: &str, asker: &str| format!("INSERT INTO record_schedules (cron, channel, body, created_by, created_at, asker) VALUES ('0 9 * * *', 'pings', '{body}', '{by}', 1, {asker})");
         db.exec(&keep("water", "npub1ben", "'npub1ben'")).expect("Ben's");
         db.exec(&keep("legacy", "npub1juniper", "NULL")).expect("one from before askers, its agent's");
-        let same = |body: &str, asker: &str, by: &str| -> Option<String> {
-            let clause = crate::schedule::SAME_SCHEDULE.replacen('?', "'0 9 * * *'", 1).replacen('?', "'pings'", 1).replacen('?', &format!("'{body}'"), 1).replacen('?', &format!("'{asker}'"), 1).replacen('?', &format!("'{by}'"), 1);
+        let same = |body: &str, asker: &str, by: &str, when: &str, life: &str| -> Option<String> {
+            let clause = crate::schedule::SAME_SCHEDULE
+                .replacen('?', "'0 9 * * *'", 1)
+                .replacen('?', "'pings'", 1)
+                .replacen('?', &format!("'{body}'"), 1)
+                .replacen('?', &format!("'{when}'"), 1)
+                .replacen('?', &format!("'{life}'"), 1)
+                .replacen('?', &format!("'{asker}'"), 1)
+                .replacen('?', &format!("'{by}'"), 1);
             let rows = db.rows(&format!("SELECT created_by, asker FROM record_schedules WHERE {clause} ORDER BY id LIMIT 1")).expect("the clause");
             rows.first().map(|r| format!("{} {}", r["created_by"].as_str().unwrap_or(""), r["asker"].as_str().unwrap_or("-")))
         };
-        assert_eq!(same("water", "npub1ben", "npub1ben"), Some("npub1ben npub1ben".into()), "Ben's retry: his");
-        assert_eq!(same("water", "npub1ana", "npub1ana"), None, "Ana's identical one is hers, not Ben's");
-        assert_eq!(same("water", "npub1ana", "npub1juniper"), None, "nor her agent's for her");
-        assert_eq!(same("legacy", "npub1ana", "npub1juniper"), Some("npub1juniper -".into()), "one from before askers: its maker's add finds it");
-        assert_eq!(same("legacy", "npub1ana", "npub1ana"), None, "and no one else's");
-        assert_eq!(same("legacy", "npub1ben", ""), None, "nor its maker's add on someone else's ask, which binds no maker");
+        assert_eq!(same("water", "npub1ben", "npub1ben", "", ""), Some("npub1ben npub1ben".into()), "Ben's retry: his");
+        assert_eq!(same("water", "npub1ben", "npub1ben", r#"{"field":"due","op":"check"}"#, ""), None, "a different when guard is a different schedule");
+        assert_eq!(same("water", "npub1ben", "npub1ben", "", "npub1newlife"), None, "a different target life is a different schedule");
+        assert_eq!(same("water", "npub1ana", "npub1ana", "", ""), None, "Ana's identical one is hers, not Ben's");
+        assert_eq!(same("water", "npub1ana", "npub1juniper", "", ""), None, "nor her agent's for her");
+        assert_eq!(same("legacy", "npub1ana", "npub1juniper", "", ""), Some("npub1juniper -".into()), "one from before askers: its maker's add finds it");
+        assert_eq!(same("legacy", "npub1ana", "npub1ana", "", ""), None, "and no one else's");
+        assert_eq!(same("legacy", "npub1ben", "", "", ""), None, "nor its maker's add on someone else's ask, which binds no maker");
     }
 
     /// Goal (FIN-720, Fragment step 15): a run's call id is its caller's,

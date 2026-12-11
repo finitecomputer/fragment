@@ -38,7 +38,7 @@ pub const CARGO_DENY_VERSION: &str = "0.20.2";
 
 /// Each Rust workspace with a Cargo.lock of its own, by its directory; each
 /// has its deny.toml there. A test holds this to the locks git tracks.
-pub const RUST_WORKSPACES: [&str; 5] = [".", "cell", "images", "bench/search", "bench/memory"];
+pub const RUST_WORKSPACES: [&str; 6] = [".", "cell", "crates/finite-agent", "images", "bench/search", "bench/memory"];
 
 /// Each directory with a package-lock.json. A test holds this to the locks
 /// git tracks.

@@ -3,9 +3,44 @@
 Shortcuts are allowed only through this ledger (engineering style §1).
 Each entry says what the shortcut is, where and why, its risk, and the
 condition that deletes it. An entry without a delete condition is
-unfinished design, not debt. From 2026-12-02, a PR that adds or changes
-an entry for code kept for older releases, moves or rollbacks also names
-the date by which it goes (AGENTS.md, "Rules and approvals").
+unfinished design, not debt.
+
+**Retirements.** An entry that is a second way to do one job, a path
+kept for older releases, clients or rollbacks, or a move's leftovers is a
+retirement: it is to be deleted, by a date. Its last line is
+`**Retire by:**` and a date (`YYYY-MM-DD`), or `after "<another entry's
+title>"` when that one must go first, then the Linear issue doing its
+work once there is one. The date lives here alone: the issue links the
+entry, and a comment in the code names the entry (AGENTS.md, "Rules and
+approvals"). `cargo xtask check` warns, never fails, for each date passed
+and for each entry waiting on one the ledger no longer holds
+(xtask/src/retire.rs). Moving a date is a PR that says why. A vendor's
+workaround that waits on someone else's fix, a gap waiting on a feature
+we have not scheduled, and a move still under way carry no date.
+
+## A bridge reads every chat and its view every 30 s while notices are refused
+
+- **Shortcut:** a bridge that the platform refuses
+  `GET /api/computer/notices` (a 4xx: a cell before that route) reads
+  every chat it follows, and its computer's view, every
+  `NOTICES_REFUSED_SWEEP_MS` (30 s), saying `notices.refused` each time.
+  One whose socket opens without saying `{"type":"computer"}` (a cell
+  with the route, before it told the view's changes) reads its view at
+  that beat while the socket is open (images/bridge/src/driver.rs,
+  `notices`).
+- **Why:** a computer's image is pinned apart from the cell's release, so
+  a cell rolled back past the route, or past the view's notices, can meet
+  a bridge that follows chats and its view by their notices alone;
+  without this it would hear nothing until it starts again.
+- **Risk:** while refused, a message waits up to 30 s for its turn, and
+  each awake computer reads every chat it follows every 30 s (200 chats:
+  about seven reads a second), and its view. Its view alone, read every
+  30 s against an older cell, is twice what the poll it replaced read.
+- **Delete when:** production has served the route and the view's
+  notices for a week with no rollback target before them, by 2027-01-31:
+  a refused socket is asked again on the backoff, as a failed one is,
+  the view is read only when told, and `NOTICES_REFUSED_SWEEP_MS` goes.
+- **Retire by:** 2027-01-31.
 
 ## A move's chat is a meta row
 
@@ -30,6 +65,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   forward only lands, and by 2027-03-31 with a step of its own if none
   has. That step adds `moves.chat` and `moves.repair`, copies each meta
   row into them and deletes them, and `chat_key` / `repair_key` go.
+- **Retire by:** 2027-03-31.
 
 ## Two install lines name a CLI release by hand
 
@@ -50,6 +86,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   (`Manifest::cli`), by 2026-12-31: the README fetches from
   `https://finite.chat/cli/`, the self-host guide from
   `https://chat.example.net/cli/`, and `PINNED_CLI` goes.
+- **Retire by:** 2026-12-31.
 
 ## The root lock's ws is newer than miniflare asks for
 
@@ -93,6 +130,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** production runs the release that stopped reading it
   (no rollback wanted past it), by 2026-12-31: create, the seed and the
   lever stop writing it, and `MetaKey::RepoOfLife` goes.
+- **Retire by:** 2026-12-31 (FIN-1176).
 
 ## An agent's ask of its person is polled
 
@@ -152,6 +190,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `its_life` takes a row's life only, the create asks the registry
   nothing, `UNBOUND`, `BINDS`, `FORGETS_UNBOUND` and `bind_lives` go, and
   the router passes every frame session resolved.
+- **Retire by:** 2026-12-22.
 
 ## Vault grants from before lives were kept
 
@@ -174,6 +213,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   step drops `vault_binds`; a grant naming no life is used by none;
   `LifeUse::Binds`, `bind_legacy`, `rules::ended`, `vault/ended`,
   fragment.rs `forget_grants`, `bind_all` and the sweep go.
+- **Retire by:** 2026-12-22.
 
 ## Seats held before their history began have no entry
 
@@ -192,6 +232,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** no seat row is left without an entry (each changed
   since, or a carry pass wrote one), and no statement reads a month
   before the history began.
+- **Retire by:** 2027-02-28: a carry pass once December's statements
+  are out.
 
 ## No mail without Email Sending
 
@@ -230,6 +272,35 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   provider and tells the provider a switch (Core 1.0's `prompt=login`),
   proven on preview as the self-host rule asks of a cell change.
 
+## The bridge reads a marker with no lifetime as before
+
+- **Shortcut:** the platform writes how long its hold lasts into
+  `/run/computer/hold` and `/run/computer/saving` (FIN-1176), and the
+  bridge believes each that long from its write. One with none it reads as it read
+  every marker before (images/bridge marker.rs): the hold while it
+  exists, the save's for `SAVING_MARKER_MAX_AGE_MS` (15 minutes) from its
+  mtime.
+- **Why:** a cell from before FIN-1176 (FIN-1134's, #1773) only touches
+  the files. Images and cells ship apart: an image is pinned per
+  computer, and a cell rolled back keeps the newer image on the
+  computers already running it. Without this, those computers would
+  never be held for a save, and their work backups would count as their
+  agents' work again, each save asking for the next (FIN-1134).
+- **Risk:** none beyond the release before's: that cell retries its
+  removals, and its markers are read as they always were. One more: that
+  cell's touch keeps what the file held, so a marker a newer cell failed
+  to remove is read with its lifetime from that touch, 20.5 minutes,
+  where that cell's own marker would hold while it exists. Its save and
+  its sleep fit in that; a move onto a disk longer than that, in that
+  cell's sleep, would not (its guest let go, the move fails, one try
+  spent). It takes a lost removal, a rollback and a long move on one
+  container.
+- **Delete when:** production's cell writes the lifetime, and so does
+  the release its rollback would go to (one production deploy after the
+  first that writes it), by 2027-01-31. Then a marker with no lifetime
+  is none, and `SAVING_MARKER_MAX_AGE_MS` goes.
+- **Retire by:** 2027-01-31.
+
 ## A computer's lifecycle reads its old flags
 
 - **Shortcut:** FIN-395 C moved what sat beside a computer's lifecycle
@@ -251,6 +322,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   14 days. The log sees only computers something touched, so cutting on
   it leaves one dormant since before FIN-395 C to lose that start, which
   its owner can make again: say so when cutting.
+- **Retire by:** 2027-01-15: one sweep of every computer (FIN-527)
+  retires this entry and the next three.
 
 ## A computer owes its agents' fragments the grant rows they had not taken
 
@@ -275,6 +348,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   and `taken`, `Owed`, `hand_over` and both levers go. The log sees only
   computers something touched, so its silence alone is not enough: say
   so if cutting on it.
+- **Retire by:** 2027-01-15 (FIN-527's sweep).
 
 ## An older CLI renames by its fragment.json
 
@@ -294,6 +368,9 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `face.changed` event from `fragment.json`. Then a Fragment step deletes
   the `title_read` rows, and the manifest route's title and mark,
   `title_read` and `title_from_read` go.
+- **Retire by:** 2027-01-15: one count of the images every computer runs
+  or is pinned to retires this entry and the three others waiting on an
+  older image.
 
 ## A repo whose create's answer is lost can outlive its life
 
@@ -342,6 +419,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `own-handover` go, its removals may, and `GET /api/connections` asks
   the computer and the Vault at once (it asks the Vault after the
   computer's hand-over until then).
+- **Retire by:** 2027-01-15 (FIN-527's sweep).
 
 ## A computer owes its owner's ledger its months of uses
 
@@ -366,6 +444,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `uses_later`, `hand_over_uses`, `TakeUses`, `/take-uses` and the lever
   go; a Ledger step may drop its `uses_taken:` rows. The log sees only
   computers something touched, so its silence alone is not enough.
+- **Retire by:** 2027-01-15 (FIN-527's sweep).
 
 ## The bridge copies the platform's file bounds; the app, an older platform's
 
@@ -426,6 +505,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** they are counted and narrowed. Then drop the sheet's
   switch for an agent's link (share.rs `alone_now`) and the
   `legacy-visibility` lever.
+- **Retire by:** 2027-01-31: the operators narrow the ones `fragment
+  operator reach` lists.
 
 ## An app facet's subrequests are the account's, for the facet's life
 
@@ -681,6 +762,24 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   `hermes_tool_workers_start_clean`'s first assertion then fails, saying
   so.
 
+## Hermes' hook gate knows a tool call by its provider's id alone
+
+- **Shortcut:** Hermes skips a `pre_tool_call` or `post_tool_call`
+  callback while the same callback still runs for the same call, and
+  knows the call by its `tool_call_id` alone. Some providers name every
+  response's first call alike (`call_0`), so two sessions calling a tool
+  at once collide: the second's tool is blocked (`pre_tool_call` fails
+  closed) or its step is lost. A delegated group's child ended without
+  running its command this way. The image's `hook_gate.py` (installed at
+  preload) adds the call's session and task to the key.
+- **Risk:** it replaces a pinned private function
+  (`plugins_dispatch._hook_call_identity`); an upstream rename stops the
+  gateway at its preload (`AttributeError`), so every Hermes Docker test
+  fails before such an image ships.
+- **Delete when:** upstream's key names the session:
+  `hermes_hooks_tell_sessions_apart`'s first assertion then fails, saying
+  so.
+
 ## Hermes' steps are timed by their names
 
 - **Shortcut:** Hermes logs nothing of how long its gateway's start and
@@ -697,6 +796,23 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** Hermes logs its own start and turn steps on stderr, or
   FIN-1203's gateway-start and first-turn wins are settled and nothing
   reads these lines.
+
+## Hermes' dashboard waits for a request
+
+- **Shortcut:** pinned Hermes imports and mounts its dashboard
+  (`hermes_cli.web_server`) as soon as its gateway is READY, beside a
+  wake's first turn, and a computer serves no dashboard. The image's
+  `dashboard_lazy.py` (installed at preload) replaces Hermes'
+  `gateway.run_api.warm_gateway_dashboard` by name with one that does
+  nothing, so the dashboard mounts on its first request, as Hermes' own
+  `GatewayDashboardMount` already does for a request that comes first.
+- **Risk:** a Hermes that renames the warm-up warms it again (slower
+  wakes, nothing broken), and `hermes_dashboard_waits_for_a_request`
+  fails on it. A Hermes that comes to need its dashboard mounted before
+  the first request finds it unmounted.
+- **Delete when:** Hermes no longer warms its dashboard at READY, or lets
+  a gateway turn that off, proven by `hermes_dashboard_waits_for_a_request`
+  passing without the patch.
 
 ## Hermes keeps its providers' variable names from its terminal
 
@@ -776,6 +892,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Risk:** none, but code: no release writes these names any more.
 - **Delete when:** the release after this one reaches production, so no
   queued row of the old names is left (`REF_KEEP_MS` has passed since).
+- **Retire by:** 2026-12-31: likely met already (FIN-616's charges
+  merged 2026-11-21).
 
 ## A vendor whose answer says no cost is charged an estimate
 
@@ -833,6 +951,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Risk:** a dead restore costs the wait and a restore.
 - **Delete when:** Cloudflare fixes #362 and a preview round shows no
   `snapshot: "dead"`, or snapshots go (`FRAGMENT_COMPUTER_SNAPSHOTS=off`).
+- **Retire by:** after "Archive saves beside FPAC disks": a computer on a
+  disk starts from no snapshot.
 
 ## An export can fail when its computer saves three times as it is copied
 
@@ -841,6 +961,35 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Risk:** a busy person's export of a large `/data` fails.
 - **Delete when:** the Computer DO holds a save until its export has
   copied it, with a test that saves three times mid-copy.
+
+## Archive saves beside FPAC disks
+
+- **Shortcut:** a computer keeps `/data` two ways. A computer on a disk
+  (docs/computers.md, "A disk") keeps it in FPAC's checksummed blocks: a
+  wake mounts it, with no restore, gate or snapshot, and it is saved only
+  for its owner's export (taken awake, as that export asks). Every other
+  computer is saved whole at each sleep and restored whole at each wake
+  (its three saves, `cell/backups.mjs`, the restore gate, room to
+  restore).
+  Production puts no computer on a disk (`computers.disks` is empty
+  there), and a computer moves onto one only at a sleep (FIN-851).
+- **Why:** disks went to preview first (FIN-744): a computer moves onto
+  one only once its image can, and production keeps the path it has run
+  on until disks are turned on there.
+- **Risk:** every fix to keeping a computer's files is two fixes, and
+  three in the fortnight to 2026-12-08 went to the save path alone
+  (#1563, #1773, #1797). A wake restores the whole disk before its agent
+  answers.
+- **Delete when:** production puts computers on disks, every computer of
+  production and preview is on one (one that has not woken since is woken
+  and put to sleep, which moves it: the operators' `POST
+  /api/admin/computers/wake`, then `POST
+  /api/admin/computers/sleep-running`), and a month has passed with no
+  way back to saves. Then a sleep's save, a wake's restore and its gate,
+  and room to restore go, and "A wake from a snapshot waits for its guest
+  to be heard (#362)" with them. An export's save stays.
+- **Retire by:** 2027-03-31: disks on in production by 2027-01-31, every
+  computer moved by 2027-02-28.
 
 ## A SimpleX door's object is JavaScript in the cell's Worker
 
@@ -864,9 +1013,10 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   posted as the agent into its `<label>-simplex` chat), and the
   connector's (templates/simplex on the platform's door, cell/door.mjs:
   no key, records the platform checks through `job.door`). Settings
-  makes the connector for every seat (D3) but where an always-on
-  computer that does SimpleX keeps an agent's own: its links there, and
-  a chat moved from finite.computer to keep (FIN-463).
+  makes the connector for every new link, on every seat (D3, FIN-947);
+  an always-on computer that does SimpleX keeps only the links made there
+  before, and a chat moved from finite.computer, staged there to keep
+  (FIN-463), until each moves.
 - **Risk:** two paths to keep proven for one messenger. Files too: the
   door's runner shares the bridge's file rules (its bounds, notes and
   kinds, `simplex::run`) but keeps its own receiving and sending state
@@ -875,6 +1025,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   simplex-move`, which moves each, its staged chats too), and the bridge's
   SimpleX module, its door key, its handover and the signed-record route
   are deleted (D5), 30 days after the last move.
+- **Retire by:** 2027-01-31 (FIN-947): new links only on doors first,
+  then the moves, then D5.
 
 ## SimpleX retains the computer's root trust and rewindable state
 
@@ -892,6 +1044,10 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   browser test of linking. **Delete when:** core resource limits,
   searchable voice text without double transcription, and browser
   coverage of linking and attribution close those gaps.
+- **Retire by:** after "Two SimpleX doors: the computer's, and the
+  connector's": no computer runs SimpleX then. Its core's upgrade and
+  rollback, and voice text for search, are the door's too: filed again
+  for it then.
 
 ## An app reads another as its viewer only for its owner, alone
 
@@ -933,6 +1089,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   takes as its claim unanswered, and its turn would never run.
 - **Risk:** none but one arm of code that nothing new calls.
 - **Delete when:** every computer runs an image from FIN-615 PR 8 on.
+- **Retire by:** 2027-01-15 (the images count, as for "An older CLI
+  renames by its fragment.json").
 
 ## A card's answer resumes nothing
 
@@ -974,6 +1132,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** the ledger's monthly allowance replaces plans' rules:
   the `plan` command goes, operators comp or end seats instead, and the
   e2e makes guests through seats.
+- **Retire by:** 2027-03-31, with the billing rebuild (FIN-1090).
 
 ## A fragment's git repository is not metered, and storage is sampled daily
 
@@ -1160,6 +1319,27 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   asking public DNS (a draft upstream issue awaits Paul); then the fleet
   var, `computer_internet` and the lane's drop go.
 
+## A computer pins the platform's names in its hosts file
+
+- **Shortcut:** on Cloudflare, a container's DNS asks the public
+  resolvers first even for a name the platform intercepts, and answers
+  it only once they reply: from a location where they did not, every
+  lookup of `model.fragment.internal` and `backups.sandbox.internal`
+  failed for most of an hour (2026-12-04, FIN-1065). So each start names
+  the runtime's address for those names (`FRAGMENT_INTERNAL_PIN`), and
+  the image's first program writes them into `/etc/hosts` before anything
+  looks one up (images/bridge/src/hosts.rs, #1730; docs/computers.md,
+  "The platform's names"). A self-hosted box names none.
+- **Risk:** it leans on the runtime's intercepts matching a request's
+  name at any address, which we measured (preview, 2026-12-04) and
+  Cloudflare does not document; its background check (`check`) pins the
+  resolvers' answer when it differs, and says so. An agent with root can
+  rewrite the file, and then waits on public DNS until its next start.
+- **Delete when:** the same upstream fix as "The e2e's computers have no
+  internet": the runtime answers an intercepted name without asking
+  public DNS. Then `FRAGMENT_INTERNAL_PIN`, hosts.rs and the image's call
+  of it go.
+
 ## The hosted lane runs part of the suite, and not from CI
 
 - **Shortcut:** local workerd has no CPU, memory or subrequest limits
@@ -1196,15 +1376,18 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** an outbox carries it (the person's list, retrying on
   its alarm), or a fragment reconciles a person's agents as it is read.
 
-## Invites from before their yes are met by a sign-in
+## The Registry keeps `invite_claims`, which nothing reads
 
-- **Shortcut:** invites mailed before decision 63 (role NULL) are met
-  at sign-in (cell/src/registry/invites.rs `meet_invites`).
-- **Risk:** such an invitee joins without being asked.
-- **Delete when:** `INVITE_TTL_S` has passed since the release that
-  carries decision 63; then `meet_invites`, the kept claims, the alarm's
-  claims and the `role IS NULL` clauses go, and `invite_claims` with
-  them (a step that drops it).
+- **Shortcut:** invites mailed before decision 63 (role NULL) ran out by
+  2026-11-22 (`INVITE_TTL_S` after that release reached production), so
+  a sign-in meets none now and the Registry's alarm retries no claim of
+  one (FIN-1176). Their kept claims' table, `invite_claims`, stays: the
+  release before this one reads and writes it at every sign-in and alarm,
+  and a step that drops it is forward only.
+- **Risk:** none: a table nothing reads.
+- **Delete when:** production runs a release without `meet_invites` (no
+  rollback wanted past it), by 2026-12-31: a Registry step drops
+  `invite_claims` and its index.
 
 ## The finite.computer move (FIN-463)
 
@@ -1277,6 +1460,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   2026-10-19 (preview.finite.build, finite.chat) has been woken by
   `fragment operator wake`, each answering ready; `adopt` and the wake
   route then go together.
+- **Retire by:** 2027-01-31: one wake pass on each deployment, an
+  operator's to run.
 
 ## An app facet's operation ledger has no schema version
 
@@ -1516,6 +1701,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   each self-hosted box's) reads `choices`, and by 2027-01-31; then the
   view drops the five fields, `TierRoutes`, `TierRoute` and
   `VIEW_ROUTES`'s use in `ids_by_name`.
+- **Retire by:** 2027-01-31 (FIN-1185), self-hosted boxes too.
 
 ## Model configs of the four-slot shape are read through a converter
 
@@ -1528,6 +1714,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Delete when:** fragment-deploy's `preview.jsonc` and
   `production.jsonc`, deploy/example.jsonc, docs/self-host.md and the
   e2e's configs name routes; then `legacy` goes and its tests read lists.
+- **Retire by:** 2027-01-15.
 
 ## An older bridge reads the state's snapshot, not its log
 
@@ -1547,6 +1734,8 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   the snapshot is in the format it wrote.
 - **Delete when:** no computer can be pinned to an image whose bridge
   predates the log.
+- **Retire by:** 2027-01-15 (the images count, as for "An older CLI
+  renames by its fragment.json").
 
 ## A Telegram setup in a tab of its own offers no Vault bot
 
@@ -1637,3 +1826,52 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   agents' image built natively for each, pushed to a public registry by
   digest with its provenance attested, and the install steps download it
   from there.
+
+## Wake subscriptions that name a computer
+
+- **Shortcut:** a wake subscription made before wakes went to agents
+  names the computer it wakes (`computer:<id>`), not its agent's
+  fragment (`agent:<name>`). The outbox's drain wakes that computer
+  itself (cell/src/deliveries.rs `Waking::Computer`), and a record its
+  agent posts wakes it not, as for an `agent:` row
+  (cell/src/subscriptions.rs `outbox_record`). Its
+  listing shows it as no wake, with no `url`, so its agent's bridge
+  makes it again as it next follows the channel (images/bridge/src/driver.rs
+  `ensure_wake`), and that subscribe turns the old row into the new
+  one, its id kept (cell/src/runs_on.rs `subscribe`, `COMPUTER_WAKE_PREFIX`).
+- **Why:** the row names a computer, and a computer runs several agents:
+  only the registry can say which agent fragment it was made for, so no
+  schema step can rewrite it, and the bridge makes a wake subscription
+  only where its listing shows none.
+- **Risk:** until its agent's computer next starts, a record wakes the
+  computer the row names, as it did before; one its agent left since is
+  woken for nothing, as before.
+- **Delete when:** by 2027-01-31. A Fragment step deletes the `computer:`
+  rows left (`DELETE FROM subs WHERE url LIKE 'computer:%'`): their
+  agents' computers have not started since this release, and their
+  bridges make them again when they next do, the first record before
+  that waking none (its owner's shell pre-wakes the computer as they open
+  the chat). `COMPUTER_WAKE_PREFIX`, `Waking::Computer`, that clause, the
+  listing's check, `subscribe`'s update and delete, and the test fleet's
+  `legacy-wake` lever go with it.
+
+## An agent's long job keeps its computer awake
+
+- **Shortcut:** an agent's job that outlives its turn (a crawl, a long
+  build) runs on its computer, which an awake hold keeps awake up to 8
+  hours an ask (FIN-1198; docs/computers.md, "Awake holds";
+  crates/core/src/computer/lifecycle/awake_hold.rs). The lifecycle keeps
+  it beside the bridge's 2 hours for work left running.
+- **Why:** an agent is state that runs where it is needed, and a computer
+  should be awake only while a turn needs it. Until a job can run
+  elsewhere and report back, a computer awake is the only place it can
+  run. The hold is bounded, asked from a turn alone, and told to its
+  owner with Stop throughout. The alternative, always on, is unbounded
+  and unseen.
+- **Risk:** a computer an agent keeps awake costs its owner while it
+  holds, to its end, even if the job finished early and the agent never
+  ended it. A crash or a restart loses the job, as it always did.
+- **Delete when:** an agent's long job runs off its computer (a job its
+  fragment's platform runs, that reports back), and always on is gone
+  with it. Then `fragment awake`, its route and the lifecycle's holds go
+  together.

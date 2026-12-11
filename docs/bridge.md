@@ -40,14 +40,18 @@ Their shapes are docs/api.md's; `api.rs` has one method per route. Each
 acts as one of the computer's agents (`x-fragment-agent`), but the
 computer's own:
 
-- the computer's: `GET /api/computer` (`?simplex=1` from an image that
+- the computer's: `GET /api/computer`, read at its start, at each
+  `computer` notice (its notices socket opens with one:
+  docs/computers.md), when its reach has news, and again on a backoff
+  when a read fails or comes short (an `agent.json` unread, a view
+  `partial`) (`?simplex=1` from an image that
   names a SimpleX core; on a disk, what its mount did, until a read has
   said it: `disk.rs`), `POST /api/computer/door`, and the WebSockets
-  `GET /api/computer/keepalive` and `GET /api/computer/relay`;
+  `GET /api/computer/keepalive`, `GET /api/computer/notices` and
+  `GET /api/computer/relay`;
 - what an agent follows: `GET /api/fragments`, and on each fragment
   `GET …/channels`, `…/channels/{c}`, `…/members` and `…/subscriptions`
-  (`POST` one when it has none), `GET /f/{f}/__people`, and the
-  `/f/{f}/__live` socket;
+  (`POST` one when it has none), and `GET /f/{f}/__people`;
 - what it writes: `POST …/channels/chat`, `…/channels/work` and its own
   `…/channels/tasks` (an ask's answer), `PUT …/channels/chat/draft`,
   `PUT` and `GET …/blobs/{sha256}` (an upload refused, as a viewer's in
@@ -61,6 +65,31 @@ The script runtime also calls its own fragment's `…/schedules?for=`, and
 a connector's `…/door?for=` (the lanes' refused bind). `hermes-boot`
 calls its own fragment's `…/files`, `…/file` and `POST …/files`, and its
 owner's skills' `…/files?for=` and `…/file?for=`.
+
+## What it follows
+
+Each agent follows its own `tasks` and the `chat` of every other
+fragment it is in and may post in: a wake subscription made at first
+sight (`LOOKS_AT_ONCE` such looks at a time, apart from reads), and the
+channel read from the engine's cursor. The notices socket
+(docs/computers.md) says which chat has news for which agent, and the
+bridge reads that chat; each time the socket opens (a start, or again
+after a deploy cut it), it reads every chat once, each agent's `tasks`
+first, then the latest, `SWEEP_READS_AT_ONCE` at a time. A wake's notice
+comes as it opens (the platform held it), so the chat that woke the
+computer is read at once, not at its turn in that read; the log's
+`notices.first` says how soon a socket's first notice came. A `joined` on
+`tasks` names the chat to follow, and makes every view of that chat
+stale before its next record. An agent's fragments are listed at a start
+and every `DISCOVER_EVERY_MS`, one listing at a time: a chat never seen
+is read, and one no longer listed is looked at again, where the bridge
+finds its agent gone (a public chat still reads, but refuses a
+non-member's subscription) and lets its turns there go. A fragment with no
+chat the agent may post in is looked at again at each listing. Nothing
+caps the chats followed but the listing's own answer: one idle costs a
+subscription and a task that waits. A platform that refuses the socket
+has every chat read every `NOTICES_REFUSED_SWEEP_MS` instead
+(docs/technical-debt-ledger.md).
 
 ## Settings
 
@@ -78,13 +107,19 @@ with its default. What an image sets:
   (our Hermes image's) leaves it unset.
 - `BRIDGE_HOLD`, `BRIDGE_HELD`, and `BRIDGE_SAVING`, the platform's hold
   and save markers (docs/computers.md, "The hold"). The bridge claims no
-  turn while the hold exists, and answers it only while no claim is in
+  turn while the hold stands, and answers it only while no claim is in
   flight, so a save never misses a claim that lands after it.
-  `BRIDGE_SAVING` stays up past the hold while `/data/work` and the
-  post-save disk read run, so the load watcher ignores the backup's own
-  CPU and network while new turns still claim normally (ignored once its
-  mtime exceeds `SAVING_MARKER_MAX_AGE_MS`, 15 minutes, so a failed
-  cleanup or cell rollback never strands it).
+  `BRIDGE_SAVING` stays past the hold while `/data/work` and the disk
+  read after it run: the load watcher alone reads it, while new turns
+  claim as ever (below, "Work left running"). Each marker holds how long
+  it lasts, and is believed that long from its last write (its mtime),
+  on the guest's own clock, its one expiry (`marker.rs`): one the
+  platform failed to remove holds and says nothing past it (FIN-1176),
+  and one touched again lasts that long from the touch. One whose end is
+  further ahead than `MARKER_AHEAD_MAX_MS` (30 minutes) is no hold's. A
+  marker with no lifetime, from a platform before it was written, is
+  read as before: the hold while it exists, the save's for 15 minutes
+  from its mtime (the debt ledger).
   `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out. An image with
   more to quiet names another file and answers the platform itself.
 - `BRIDGE_RUNTIME`: `relay` (with `BRIDGE_RELAY_SECRET_FILE`, the secret
@@ -496,10 +531,17 @@ own work. An idle server, an idle runtime and its desktop never do
   the computer is working while one of its last `LOAD_SLICES` (2
   minutes) was, counting only slices that began after its agents' work
   stopped holding it: a turn's own work (its last tool, the runtime's
-  reply) never holds the computer on. A slice the platform's hold
-  overlapped says nothing: the save's own work would hold the computer it
-  saves, and its end save it again; a hold stays as it was through a
-  save, so a long one never ends it while work runs. Disk writes are no measure: idle
+  reply) never holds the computer on. A slice a platform save overlapped
+  says nothing: the save's own work would hold the computer it saves, and
+  its end save it again (FIN-1134). One did when the hold was up at any
+  moment of it, or the save's marker (`BRIDGE_SAVING`) was believed at
+  its start or its end: the marker is written with the hold and stands
+  until the save is over, and the guest is held before a save's first
+  work, so one look at each slice's ends sees it (the marker, then the
+  counters, then the hold), each believed its lifetime (above). A hold
+  stays as it was through a save, so a long one never ends it while
+  work runs.
+  Disk writes are no measure: idle
   write-back alone passes any useful floor. The measurements behind the
   floors are beside them.
 - **The bound is this life's**, never saved: a new life (a restart, a
@@ -583,9 +625,14 @@ never reaches another agent's core.
 
 - **Only where the image names the core** (`BRIDGE_SIMPLEX_BIN`). The
   bridge's reads of its computer say so (`?simplex=1`), so its owner's
-  Settings offer SimpleX. And **only while the computer is always on**
+  Settings show its links. And **only while the computer is always on**
   (its view's `alwaysOn`: docs/billing.md): a computer that sleeps would
   hear nothing, so it runs no core.
+- **No new link is made here** (FIN-947): a new SimpleX link is a door
+  (templates/simplex, on every seat). Settings open this link page only
+  for an agent with a link made here before, as its SimpleX chat in their
+  list says (below), until it moves to a door: whom it is linked to,
+  Unlink, and Link again to reconnect.
 - **SimpleX is a chat of its own**: the agent's chat with its owner,
   labelled `<label>-simplex` and titled SimpleX (docs/api.md, "An
   agent's home"). Its name is chosen once and written to `link.json`

@@ -18,6 +18,7 @@ own index and log.
       index.md      the wiki's map: every durable page, a line each
       log.md        what changed, appended, never rewritten
       raw/          sources as captured, never edited after
+      raw/<source>/ automated captures from chutes (e.g. email, slack, linear)
       raw/assets/   the bytes of sources that are not markdown
       wiki/         synthesized pages: the knowledge itself
       inventory/    open questions, source candidates, tasks, watch items
@@ -101,6 +102,55 @@ update a page rather than duplicate it.
    changed), put follow-ups in inventory/, publish the change (fragment
    write, or fragment sync if you edited a local folder), and search for
    what you added to see that it is found.
+
+## Automated ingest (Chutes and Gardener)
+
+External sources (email, Slack, Linear, Google Drive) feed a brain through
+private chute apps granted access to the brain's batched ingest operation:
+
+    fragment grant add <chute> <brain> ingest
+
+Each ingest call accepts up to 16 normalized items and writes all new
+snapshots into <wiki>/raw/<source>/ in one git commit, never overwriting an
+existing file and never writing to log.md. Identical captures are
+deduplicated automatically; when a mutable item changes (an edited Linear
+issue or Drive doc), ingest writes a new dated snapshot beside the old one
+and indexes only the latest snapshot in search while keeping older snapshots
+in git for citations.
+
+A single designated Gardener routine (by default off on empty brains,
+auto-enabled daily when the first chute is granted, quiet unless a digest
+chat is chosen, and skipped at $0 when pending is 0) sweeps new raw
+captures into wiki/, index.md and log.md:
+
+    fragment gardener status <brain>
+    fragment gardener set <brain> --cadence daily --agent <agent> [--digest-chat <chat> | --quiet]
+    fragment gardener run <brain> [--force]
+
+1. List unsynthesized captures (optionally narrowed by wiki or source):
+
+    fragment call <brain> pending_captures --input '{}'
+    fragment call <brain> pending_captures --input '{"wiki": "eng", "limit": 50}'
+
+   Each entry names its id, path, source, externalId, title, commit,
+   capturedAt, whether it is the latest snapshot (latest: true), and
+   supersededBy if a newer snapshot has already arrived.
+
+2. Read each new raw file (fragment read <brain> <path> or your synced
+   folder), synthesize durable facts into <wiki>/wiki/, update
+   <wiki>/index.md, and append one summary entry to <wiki>/log.md. If a
+   capture has supersededBy set, prefer reading the latest snapshot.
+
+3. Mark the swept captures synthesized so the next routine starts after
+   them, passing a concise one-line summary (pass "synthesized": false
+   to re-queue a capture if needed):
+
+    fragment call <brain> ack_captures --input '{"ids": [1, 2, 3], "summary": "Synthesized 3 notes into eng/wiki"}'
+    fragment call <brain> ack_captures --input '{"upToId": 42, "wiki": "eng"}'
+
+4. If the routine runs in quiet mode (no digest chat configured), reply
+   with exactly [SILENT] unless an error blocked gardening. If a digest
+   chat is configured, post a brief summary of what changed there.
 
 ## Search
 

@@ -179,7 +179,12 @@ during a start.
 - **Capacity:** the engine admits a VM by its instance's memory, up to its
   `memory_mib_max`; a computer is 2 vCPU and 6 GiB (decision 13), so this
   box's 32 GiB admits five awake at once, and a start past it is refused
-  (429) and tried again by the cell. The whole e2e keeps more awake than
+  (429) and tried again by the cell; after three tries, its owner is told
+  there's no room for another computer right now. The node never counts
+  the computers: it draws its own memory lines in its share of the box
+  (`CELLD_MEMORY_MB`: the box's memory less the budget and 2 GiB for the
+  system, `fragment-box`'s `Split`), so busy computers never close the
+  box to chats and pages (FIN-1237). The whole e2e keeps more awake than
   that, so its later computer sections on celld meet refusals; each runs
   alone within it. A box sizes the budget for the computers it keeps awake
   (a stub guest uses about 250 MB of its 6 GiB).
@@ -485,14 +490,17 @@ Rolling back).
   setting is refused by `box pack` and by `fragment-box`, never run open.
 - **Handlers:** celld cuts a JavaScript handler at 300 s by default,
   which would cut a computer's save or a start from a save mid-way. The
-  box gives each 5,460 s (`CELLD_HANDLER_BUDGET_S`, crates/box
-  `HANDLER_BUDGET_S`): the longest any of the cell's handlers runs, a
-  request that wakes a computer, its start and each fallback past a save
-  that would not restore (`STARTS_OWED_MAX`), each within one Durable
-  Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
-  Cloudflare's 15 minutes), and a minute. celld's queue leases grow with
-  it, and end only when they expire: a message in flight as celld stops
-  comes back up to 91 minutes later.
+  box gives each 960 s (`CELLD_HANDLER_BUDGET_S`, crates/box
+  `HANDLER_BUDGET_S`): the longest any of the cell's handlers runs, one
+  Durable Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
+  Cloudflare's 15 minutes), and a minute. A request runs one drive within
+  that wall, as an alarm does: a request that wakes a computer makes its
+  start, and each fallback past a save that would not restore is made by
+  the computer's alarm, one an alarm, while the wake answers `starting`.
+  celld's queue leases grow with the budget (a lease is its admission
+  wait, the budget and its settlement's, about 16 minutes in all), and end
+  only when they expire: a message in flight as celld stops comes back up
+  to about 16 minutes later.
 - **A stop leaves the computers running.** The unit's stop is its
   SIGINT to Fragment's processes. celld keeps its containers
   (`CELLD_KEEP_CONTAINERS`, seam 2's Cleanup), so each agent's computer

@@ -28,6 +28,10 @@ computer = []
 # The disks' cleaner Worker (src/cleaner.rs): another `fetch` and no object
 # class exported, into build/cleaner, deployed from cell/wrangler.cleaner.jsonc.
 cleaner = []
+# The platform's runtime objects' own Wasm module in the cell's Worker
+# (src/finite_agent.rs), into build/finite-agent, which cell/entry.mjs
+# imports at its first object: the only build with the runtime's crate.
+finite_agent = ["dep:finite-agent"]
 
 [dependencies]
 # 0.8.5, not 0.8.6: 0.8.6 is younger than the two-week dependency cooldown.
@@ -51,6 +55,15 @@ fragment-proto = { path = "../crates/proto" }
 fragment-nip98 = { path = "../crates/nip98", features = ["signer"] }
 fragment-core = { path = "../crates/core" }
 fragment-templates = { path = "../crates/templates" }
+# the platform's own runtime (crates/finite-agent), in its module's build alone
+finite-agent = { path = "../crates/finite-agent", optional = true }
+
+# oi-kit-provider-types 0.1.0-alpha.16 turns on reqwest's `stream` on
+# wasm32, whose wasm-streams 0.5 collides with worker 0.8.5's 0.6. This
+# revision gates it off wasm32 and changes nothing else (aaif-goose/goose
+# #14037). Goes once a published release carries it.
+[patch.crates-io]
+oi-kit-provider-types = { git = "https://github.com/futurepaul/goose", rev = "66ac079be33b685fe998ff3716ff027b5df4a9c1" }
 
 [profile.release]
 lto = true

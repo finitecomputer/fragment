@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
 use worker::{console_error, Delay, SqlStorageValue};
 
-use super::{wiped_computer, ComputerCell, MetaKey, AFTER_SNAPSHOT_MS, MARK_EXEC_MS, SNAPSHOT_MIN_MS, WIPE_PAGES_PER_CALL};
+use super::{wiped_computer, ComputerCell, MetaKey, AFTER_SNAPSHOT_MS, DISK_READ_MS, MARK_EXEC_MS, SNAPSHOT_MIN_MS, WIPE_PAGES_PER_CALL};
 use crate::error::{CellError, CellResult};
 use crate::js;
 
@@ -236,6 +236,18 @@ impl ComputerCell {
                 // nothing switched: no try spent, its state gone
                 Said::Waits(why) => {
                     self.move_gives_way(generation, id, &format!("its {} waits", step.word()), &why, now - began);
+                    return Moved::No;
+                }
+                // too little room on its container's disk (FIN-1204): its
+                // disk read as a start reads it, so its owner is told it is
+                // filling (a move needs less than where that is told) and
+                // the glance counts it; never a wait no one sees
+                Said::NoRoom(why) => {
+                    self.move_gives_way(generation, id, &format!("its {} waits for room", step.word()), &why, now - began);
+                    // within this pass's time (or a later sleep's wait reads it)
+                    if self.now() + DISK_READ_MS <= pass_until {
+                        self.read_disk(generation, false).await;
+                    }
                     return Moved::No;
                 }
                 Said::Failed(why) => {

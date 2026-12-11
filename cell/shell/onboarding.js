@@ -1,7 +1,7 @@
 import { seatOffer } from "./billing.js";
 import { PHASE } from "./computer.js";
 
-export function createOnboarding({ api, ui, account, fragments, computer, navigation, reads, load, skillsFragment, rosterChanged }) {
+export function createOnboarding({ api, ui, account, fragments, computer, navigation, reads, load, skillsFragment, rosterChanged, platformHosted = () => {} }) {
   const { $, el, notice } = ui;
   const { person, isGuest, setGuest, told } = account;
   const { allFragments, chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg } = fragments;
@@ -483,25 +483,36 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     if (!setup.quiet && !hasFrame(chatName)) openChat(chatName);
 
     // These can run together once the chat is on screen. The computer is
-    // assigned before it wakes, with the agent's configuration deployed.
-    const prepared = await Promise.allSettled([skillsFragment(), computerOf()]);
+    // assigned before it wakes, with the agent's configuration deployed. An
+    // agent on the platform's own runtime (`finite`, an operator's:
+    // docs/cloudflare-v1.md, decision 15) has none: the platform takes it.
+    const onPlatform = setup.runtime === "finite";
+    const prepared = await Promise.allSettled([skillsFragment(), onPlatform ? null : computerOf()]);
     // Finish both before offering Retry: no previous create is left in flight.
     for (const result of prepared) if (result.status === "rejected") throw result.reason;
     const computer = prepared[1].value;
     const agent = await agentWritten();
-    const assigned = await api("PUT", `/api/computers/${seg(computer.computer)}/agents/${seg(agent)}`, {});
-    const id = assigned.agents.find((a) => a.fragment === agent)?.identity;
-    if (!id) throw new Error("its computer did not take it");
+    let id;
+    if (onPlatform) {
+      id = (await api("PUT", `/api/platform/agents/${seg(agent)}`, {})).identity;
+      if (!id) throw new Error("the platform did not take it");
+      platformHosted(agent, id);
+    } else {
+      const assigned = await api("PUT", `/api/computers/${seg(computer.computer)}/agents/${seg(agent)}`, {});
+      id = assigned.agents.find((a) => a.fragment === agent)?.identity;
+      if (!id) throw new Error("its computer did not take it");
+    }
     await api("POST", `/api/f/${agent}/deploy`, {});
     setupChanged({ made: true });
     // its joining is what lets the chat's page send (and wakes its computer)
     await api("PUT", `/api/f/${chatName}/members/${seg(id)}`, { role: "editor" });
     setupChanged({ joined: true });
-    // a move's agent's hello waits for its Yes (`moveHello`)
-    if (!setup.from) await hello(agent, chatName);
-    api("POST", `/api/computers/${seg(computer.computer)}/wake`, {}).then(computerIs).catch(() => {});
+    // a move's agent's hello waits for its Yes (`moveHello`); one on the
+    // platform runs no routine (its hello's), and speaks when spoken to
+    if (!setup.from && !onPlatform) await hello(agent, chatName);
+    if (computer) api("POST", `/api/computers/${seg(computer.computer)}/wake`, {}).then(computerIs).catch(() => {});
     await load();
-    return { chat: chatName, id, computer: computer.computer, agent };
+    return { chat: chatName, id, computer: computer?.computer ?? null, agent };
   }
   // Its agent fragment's name: made unless a try made it (`setup.agent`, else
   // found by its label), with its job, tier and role written once (an agent
@@ -520,12 +531,14 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     const read = await api("GET", `/api/f/${seg(agent)}/file?path=agent.json`).then((json) => ({ json }), (e) => { if (e.status === 404) return null; throw e; });
     if (read) {
       if (read.json?.from && !setup.from) setupChanged({ from: read.json.from });
+      // one made for the platform (an Add gone on with after a reload) is so still
+      if (read.json?.runtime === "finite") setupChanged({ runtime: "finite" });
     } else {
       const owner = person().email || "your person";
       // what it runs on, as the bridge reads it (docs/bridge.md): Claude
       // Code named, else Hermes (none named) on the deployment's default
-      // route (none named)
-      const runs = setup.runtime === "claude" ? { runtime: "claude" } : {};
+      // route (none named); or the platform's own runtime, named
+      const runs = setup.runtime === "claude" || setup.runtime === "finite" ? { runtime: setup.runtime } : {};
       if (setup.from) runs.from = setup.from;
       const files = [{ path: "SOUL.md", text: job(owner) }, { path: "agent.json", text: JSON.stringify(runs, null, 2) + "\n" }];
       // its role, beside its name in its face, before its job (whose file
@@ -539,15 +552,19 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   // Ready: its computer awake, and the agent following its chat (its wake
   // subscription, which its guest makes as it follows: the chat's owner sees
   // it). The computer as it answered is shown at once (its phase, in the chat).
+  // An agent on the platform has no computer: following its chat is ready
+  // (the platform makes its subscription as it joins).
   async function agentReady({ chat, id, computer }) {
     const [c, subs] = await Promise.all([
-      api("GET", "/api/computers").then((v) => v.computers?.find((x) => x.computer === computer)),
+      computer ? api("GET", "/api/computers").then((v) => v.computers?.find((x) => x.computer === computer)) : null,
       api("GET", `/api/f/${chat}/subscriptions`),
     ]);
+    const follows = (subs.subscriptions ?? []).some((x) => x.wake && x.principal === id && x.channel === "chat");
+    if (!computer) return follows;
     computerIs(c);
     // a wake refused (its owner's credit) is said, not waited out
     if (c?.why && c.phase !== "awake") throw Object.assign(new Error(c.why), { refused: true });
-    return c?.phase === "awake" && (subs.subscriptions ?? []).some((x) => x.wake && x.principal === id && x.channel === "chat");
+    return c?.phase === "awake" && follows;
   }
   // `seat` (`{session?}`): a seat comes first (`seatFirst`), then the agent.
   // At home, the middle column says what is being made until its chat is;

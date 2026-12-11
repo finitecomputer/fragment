@@ -668,7 +668,7 @@ pub(super) fn lever_with(api: &Api, id: &str, mut body: Value) -> Result<crate::
 /// alarm fires for it at once. A check whose subject is a deadline drives
 /// it so, never waiting it out (the engineering style's clock gate). Its
 /// clock after the move: `{now, offset, alarm}`.
-fn clock_on(api: &Api, id: &str, ms: i64) -> Result<Value> {
+pub(super) fn clock_on(api: &Api, id: &str, ms: i64) -> Result<Value> {
     anyhow::ensure!(ms > 0, "a clock moves on, not {ms} ms");
     let r = lever_with(api, id, json!({ "op": "clock", "ms": ms }))?;
     anyhow::ensure!(r.status == 200 && r.body["offset"].as_i64().is_some_and(|o| o >= ms), "computer {id}'s clock moved on {ms} ms: {r}");
@@ -702,7 +702,7 @@ const STOP_ENDS_WITHIN: i64 = 30_000;
 
 /// A save, once asked for, is taken within this: its hold, its backups, its
 /// let-go (each bounded by the cell well within it).
-const SAVE_TAKEN: Duration = Duration::from_secs(30);
+pub(super) const SAVE_TAKEN: Duration = Duration::from_secs(30);
 
 /// A stop's steps behind a container a snapshot holds (its exit's wait and
 /// its destroy's, cell/src/computer.rs `EXIT_WAIT_MS`, `DESTROY_MS`), on
@@ -1020,6 +1020,44 @@ fn first_call_answered(s: &mut Suite, id: &str) -> Result<()> {
     Ok(())
 }
 
+const BY_NOTICE: &str = "its bridge opened the computer's notices socket once and was never refused it: that message was read at its notice, not by a sweep";
+
+/// The guest's bridge follows its chats by notice (docs/bridge.md, "What
+/// it follows"): it opened `GET /api/computer/notices` once (each opening
+/// reads every chat it follows), and the platform never refused it (it
+/// would read every chat every 30 s instead), so the message just answered
+/// was read as the platform told it of it. Its container's log, from
+/// Docker: only a local run's computers are Docker's.
+fn read_by_notice(s: &mut Suite, id: &str) -> Result<()> {
+    if s.hosted() || s.on_celld() {
+        s.skip(BY_NOTICE, "it reads the guest's own log, which only a local run's Docker keeps");
+        return Ok(());
+    }
+    let log = s.guest_log(id)?.unwrap_or_default();
+    let opened = log.matches(r#""event":"notices.open""#).count();
+    let refused = log.contains(r#""event":"notices.refused""#);
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains(r#""event":"notices."#)).take(8).collect();
+    s.ok(BY_NOTICE, opened == 1 && !refused, json!(lines));
+    Ok(())
+}
+
+const WAKE_HEARD: &str = "its wake's notice came as its new start's notices socket opened, before its turn: the platform held it while asleep, and the chat that woke it was read at once";
+
+/// A record that wakes it asleep is said on its notices socket as it opens
+/// (docs/computers.md, `Unheard`): the guest's log (its new container's)
+/// has its first notice before the turn it handed for that record.
+fn wake_heard(s: &mut Suite, id: &str) -> Result<()> {
+    if s.hosted() || s.on_celld() {
+        s.skip(WAKE_HEARD, "it reads the guest's own log, which only a local run's Docker keeps");
+        return Ok(());
+    }
+    let log = s.guest_log(id)?.unwrap_or_default();
+    let at = |event: &str| log.find(&format!(r#""event":"{event}""#));
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains(r#""event":"notices."#) || l.contains(r#""event":"turn.handed""#)).take(8).collect();
+    s.ok(WAKE_HEARD, matches!((at("notices.first"), at("turn.handed")), (Some(n), Some(t)) if n < t), json!(lines));
+    Ok(())
+}
+
 const HELD_AWAKE: &str = "its turn's end is saved awake, and its guest answered the hold (held)";
 
 /// The save checks (docs/computers.md, "Saves and what a wake restores"), each skipped off
@@ -1166,15 +1204,15 @@ const TOLD_FILLING: &str = "(told: Your computer is almost full: only 2.4 GB of 
 /// Its agent told to make room: a read that finds its disk filling (the
 /// `disk` lever, as a read after a save: a 20 GB disk with 9 GB free by
 /// `df` whose `/data` restores to 14.2 GB, 2.4 GB of room) reaches its
-/// guest at its next read of its view (the bridge's, a few seconds apart
-/// in the stub: the `saves` lever's `heard`), and its agent's next turn carries
+/// guest at its next read of its view (the bridge's, at the notice the
+/// read sends: the `saves` lever's `heard`), and its agent's next turn carries
 /// the line first in its note, which the stub's scripted runtime says back;
 /// the turn after carries none (once per read). A read with room again,
 /// once its guest read it, tells nothing. Starts and ends awake. Answers
 /// how many replies of its agent it added.
 fn told_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) -> Result<crate::api::Reply>) -> Result<usize> {
-    // its bridge reads its view every few seconds (the stub's
-    // BRIDGE_COMPUTER_EVERY_MS), well within this; an image's, a minute apart
+    // its bridge reads its view at the notice the disk's read sends, well
+    // within this
     let reread = Duration::from_secs(60 + 30);
     let heard = || lever(api, c.id, "saves").ok().and_then(|r| r.body["heard"].as_i64()).unwrap_or(0);
     let replies = || agent_replies(&records(api, c.owner, c.chat, "chat"), c.identity);
@@ -1320,7 +1358,7 @@ fn disk_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
 /// skipped off the stub and the fakes.
 const BOUND_CHECKS: [&str; 8] = [
     "a start that waits for its guest, as one from a snapshot does, is up once its guest reads its view",
-    "one whose guest never reads it came up dead: the same wake starts it again from its save (#362)",
+    "one whose guest never reads it came up dead: its wake answers starting, and its alarm starts it again from its save (#362)",
     "a sleep whose backups never answer (a sick container's) fails at their bound, and keeps its container, saying why",
     "its backups answering again, its owner's sleep saves it, and it sleeps",
     "a sleep whose snapshot takes 45 s (a big disk's first, which 30 s cut) waits for it and keeps it, its container gone",
@@ -1352,8 +1390,9 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
         asleep["phase"] == "asleep" && check.status == 200 && r.body["phase"] == "awake" && r.body["generation"].as_u64() == Some(g + 1) && r.body["restored"]["from"] == "backup" && r.body["restored"]["save"] == save["id"],
         format!("{check} / {r}"),
     );
-    // its guest frozen as it starts: never heard, the start is dead, and the
-    // same wake starts the image and the save again, nothing gone back
+    // its guest frozen as it starts: never heard, the start is dead, and its
+    // wake answers starting; its alarm starts the image and the save again
+    // (FIN-1176: a wake waits for its own start alone), nothing gone back
     std::thread::sleep(QUEUE_DRAIN);
     let slept = api.signed(c.owner, "POST", &path("/sleep"), Some(&json!({})))?;
     let save = newest_save(api, c.id);
@@ -1362,25 +1401,32 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     let t0 = std::time::Instant::now();
     let woke = api.signed(c.owner, "POST", &path("/wake"), Some(&json!({})))?;
     let took = t0.elapsed();
-    let restored = &woke.body["restored"];
+    let mut up = Value::Null;
+    let came = s.eventually(WAKE, || {
+        up = api.signed(c.owner, "GET", &path(""), None).map(|r| r.body).unwrap_or(Value::Null);
+        up["phase"] == "awake" || up["phase"] == "wont_wake"
+    });
+    let restored = &up["restored"];
     s.ok(
         BOUND_CHECKS[1],
         slept.body["phase"] == "asleep"
             && check.status == 200
-            && woke.body["phase"] == "awake"
-            && woke.body["generation"].as_u64() == Some(g + 3)
+            && woke.body["phase"] == "starting"
+            && came
+            && up["phase"] == "awake"
+            && up["generation"].as_u64() == Some(g + 3)
             && restored["generation"].as_u64() == Some(g + 3)
             && restored["from"] == "backup"
             && restored["save"] == save["id"]
             && restored["rollback"] == false
-            && notice(&woke.body, "wont_wake").is_null()
+            && notice(&up, "wont_wake").is_null()
             && took >= wait,
-        format!("woken in {took:.1?}; {woke}"),
+        format!("answered in {took:.1?}: {woke}; then {up}"),
     );
     // a sick container's backups: they never answer, and its owner's sleep
     // fails at their bound (the lever's), awake, its container kept
     std::thread::sleep(QUEUE_DRAIN);
-    let generation = woke.body["generation"].clone();
+    let generation = up["generation"].clone();
     let before = newest_save(api, c.id);
     let bound = Duration::from_secs(5);
     let hang = lever_with(api, c.id, json!({ "op": "hang-backups", "ms": bound.as_millis() as u64 }))?;
@@ -1576,12 +1622,13 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
 
 /// The checks of a wake into an idle sleep (docs/computers.md, Lifecycle),
 /// each skipped off the stub and the fakes.
-const CANCEL_CHECKS: [&str; 5] = [
+const CANCEL_CHECKS: [&str; 6] = [
     "with nothing holding it, it goes to sleep on its own, its sleep's save under way (held there by the lever's hold-saves)",
     "a message as its idle sleep saves cancels the sleep: awake on the same container, the save going on and its guest still held, the message not yet taken",
     "its save let go, it answers the message on that container with no start made, its sleep's save kept as its newest, no failure told",
     "its owner's sleep asked as a save's let-go is in flight (the lever's stall-unhold): that let-go lands before the sleep's hold, never after, so a message during the sleep's held save is not taken there, and is answered once it slept and woke",
-    "a failed final unmark after HomeSaved retries on the alarm without starting another save, then clears unmarkOwed and unmarkDue cleanly",
+    "an idle sleep cancelled past its home's backup (the lever's hold-work), its let-go before its disk's read failing (the lever's fail-unhold): the message, held till then, is answered, that read never made under the hold, its save's last let-go letting go (#1801's)",
+    "an idle sleep cancelled before its home's backup, its let-go past its home and the one before its disk's read both failing: the message, held till then, is answered, that read never made under the hold, its save's last let-go letting go (#1801's)",
 ];
 /// The lever's `stall-unhold` in the cancel checks: how long a save's
 /// let-go of its hold waits between its look and its command.
@@ -1684,7 +1731,7 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
         std::thread::sleep(left);
     }
     let before = replies().len();
-    let held_msg = say(42, "are you held?")?;
+    say(42, "are you held?")?;
     let quiet = !s.eventually(Duration::from_secs(10), || replies().len() > before);
     let let_go = lever_with(api, c.id, json!({ "op": "hold-saves", "on": false }))?;
     let answered = s.eventually(c.wake, || replies().len() > before);
@@ -1706,42 +1753,91 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
             && after["generation"].as_u64() > woke["generation"].as_u64(),
         json!({ "settling": settling, "sleeping": sleeping, "quiet": quiet, "after": after }),
     );
-    // Goal (FIN-1134): if final cleanup (`SAVE_UNMARK`) fails after `HomeSaved`,
-    // the lifecycle retries it on the alarm without starting a second save.
-    let save_before = newest_save(api, c.id);
-    let fail_unmark = lever_with(api, c.id, json!({ "op": "fail-unmark", "times": 1 }))?;
-    let (due_unmark, _) = drive_settle(s, api, c.id, held_msg.body["record"]["at"].as_i64().unwrap_or(i64::MAX))?;
-    let mut after_failed_unmark = Value::Null;
-    let saved_with_pending = due_unmark
-        && s.eventually(SAVE_TAKEN, || {
-            after_failed_unmark = saves_of(api, c.id);
-            after_failed_unmark["saving"].is_null()
-                && after_failed_unmark["saves"][0]["id"] != save_before["id"]
-                && after_failed_unmark["unmarkOwed"] == json!(true)
-                && after_failed_unmark["unmarkDue"].is_i64()
-        });
-    let saved_id = after_failed_unmark["saves"][0]["id"].clone();
-    let moved_retry = lever_with(api, c.id, json!({ "op": "clock", "ms": fragment_core::computer::UNMARK_RETRY_MS as u64 }))?;
-    let mut after_retry = Value::Null;
-    let cleared = s.eventually(Duration::from_secs(30), || {
-        after_retry = saves_of(api, c.id);
-        after_retry["unmarkOwed"] == json!(false) && after_retry["unmarkDue"].is_null()
-    });
-    s.ok(
-        CANCEL_CHECKS[4],
-        fail_unmark.status == 200
-            && saved_with_pending
-            && moved_retry.status == 200
-            && cleared
-            && after_retry["saving"].is_null()
-            && after_retry["saves"][0]["id"] == saved_id,
-        json!({ "afterFailedUnmark": after_failed_unmark, "afterRetry": after_retry }),
-    );
+    // a sleep's save cancelled by a message, its claim's let-go failing,
+    // never keeps that message behind its disk's read (#1801): cancelled
+    // past its home (its claim let go only before the read) and before it
+    // (let go past its home, and again before the read)
+    failed_release_check(s, api, c, say, FailedRelease { check: CANCEL_CHECKS[4], gate: "hold-work", fails: 1, n: 43, text: "are you back now?" })?;
+    failed_release_check(s, api, c, say, FailedRelease { check: CANCEL_CHECKS[5], gate: "hold-saves", fails: 2, n: 44, text: "and back again?" })?;
     // asleep, as the checks after it begin
     std::thread::sleep(QUEUE_DRAIN);
     let slept = api.signed(c.owner, "POST", &format!("/api/computers/{}/sleep", c.id), Some(&json!({})))?;
     anyhow::ensure!(slept.body["phase"] == "asleep", "asleep after the cancel checks: {slept}");
-    Ok(2)
+    Ok(4)
+}
+
+/// One of the failed-release cancel checks (#1801's): where its sleep's
+/// save is held (`gate`: `hold-work` past its home, `hold-saves` before
+/// it), and how many of its let-gos fail (`fail-unhold`), and its message.
+struct FailedRelease<'a> {
+    check: &'a str,
+    gate: &'a str,
+    fails: u32,
+    n: u32,
+    text: &'a str,
+}
+
+/// Asleep, then awake on always-on and asleep on its own, its sleep's save
+/// held at `gate`; a message cancels the sleep, its let-gos set to fail.
+/// The message is held until the gate opens, then answered, its disk not
+/// read since the gate (its sizes' time unchanged: the read after the save
+/// is made only once its claim is let go) and its save's last let-go done.
+/// Ends awake.
+fn failed_release_check(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) -> Result<crate::api::Reply>, f: FailedRelease) -> Result<()> {
+    let view = || api.signed(c.owner, "GET", &format!("/api/computers/{}", c.id), None).map(|r| r.body).unwrap_or(Value::Null);
+    let replies = || agent_replies(&records(api, c.owner, c.chat, "chat"), c.identity);
+    // when its disk was last read after a save (none: never), as its owner's view says
+    let read_at = || api.signed(c.owner, "GET", &format!("/api/computers/{}", c.id), None).ok().filter(|r| r.status == 200).map(|r| r.body["sizes"]["at"].clone());
+    std::thread::sleep(QUEUE_DRAIN);
+    let slept = api.signed(c.owner, "POST", &format!("/api/computers/{}/sleep", c.id), Some(&json!({})))?;
+    anyhow::ensure!(slept.body["phase"] == "asleep", "asleep before a failed release's check: {slept}");
+    let on = lever_with(api, c.id, json!({ "op": "always-on", "on": true }))?;
+    let up = s.eventually(c.wake, || view()["phase"] == "awake");
+    let gated = lever_with(api, c.id, json!({ "op": f.gate, "on": true }))?;
+    let off = lever_with(api, c.id, json!({ "op": "always-on", "on": false }))?;
+    // its sleep's save under way, its guest held, at the gate
+    let mut at_gate = Value::Null;
+    let held = s.eventually(Duration::from_secs(60), || {
+        at_gate = saves_of(api, c.id);
+        at_gate["phase"]["phase"] == "sleeping" && at_gate["saving"]["step"] == "save" && at_gate["saving"]["held"] == true && (f.gate != "hold-work" || at_gate["holdWork"] == "waiting")
+    });
+    let read_before = read_at();
+    let fail = lever_with(api, c.id, json!({ "op": "fail-unhold", "times": f.fails }))?;
+    let before = replies().len();
+    say(f.n, f.text)?;
+    let cancelled = s.eventually(Duration::from_secs(15), || saves_of(api, c.id)["phase"]["phase"] == "awake");
+    // its save holds its guest to the gate: the message not taken yet
+    std::thread::sleep(QUEUE_DRAIN);
+    let waiting = replies().len() == before;
+    let opened = lever_with(api, c.id, json!({ "op": f.gate, "on": false }))?;
+    let answered = s.eventually(c.wake, || replies().len() > before);
+    // read at once: its turn's own save comes `SAVE_SETTLE_MS` after it
+    let read_after = read_at();
+    let mut after = Value::Null;
+    let cleared = s.eventually(Duration::from_secs(30), || {
+        after = saves_of(api, c.id);
+        after["saving"].is_null()
+    });
+    s.ok(
+        f.check,
+        on.status == 200
+            && up
+            && gated.status == 200
+            && off.status == 200
+            && held
+            && fail.status == 200
+            && cancelled
+            && waiting
+            && opened.status == 200
+            && answered
+            && replies().last().is_some_and(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains(f.text)))
+            && read_before.is_some()
+            && read_after == read_before
+            && after["failUnhold"] == 0
+            && cleared,
+        json!({ "atGate": at_gate, "after": after, "waiting": waiting, "readBefore": read_before, "readAfter": read_after }),
+    );
+    Ok(())
 }
 
 /// The crash checks, each skipped off the stub and the fakes. The ones
@@ -3183,7 +3279,7 @@ pub(super) fn now_ms() -> i64 {
 
 /// What the `saves` lever says of computer `id` (its phase, its failures,
 /// whether a container runs), or null.
-fn saves_of(api: &Api, id: &str) -> Value {
+pub(super) fn saves_of(api: &Api, id: &str) -> Value {
     lever(api, id, "saves").map(|r| r.body).unwrap_or(Value::Null)
 }
 
@@ -3591,6 +3687,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         answered && replies.first().is_some_and(|r| if scripted { echoed(r, "hello there") } else { said_something(r) }),
         json!(replies),
     );
+    read_by_notice(s, &id)?;
     // its end is posted just after its reply
     let started_and_ended = |work: &[Value]| ["turn.start", "turn.end"].iter().all(|k| work.iter().any(|r| r["body"]["kind"] == *k && r["principal"] == identity.as_str()));
     s.eventually(Duration::from_secs(10), || started_and_ended(&records(api, &owner, &chat_name, "work")));
@@ -3879,7 +3976,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };
-    // its wake goes from the chat's outbox to the computer itself, never
+    // its wake goes from the chat's outbox to its agent's fragment, never
     // through the delivery queue: with every queue send of the chat's
     // failing, the record wakes it all the same
     let fail_queue = |times: u32| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": chat_name, "op": "fail-deliveries", "times": times })));
@@ -3896,6 +3993,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         woke && replies.last().is_some_and(|r| if scripted { echoed(r, "are you there") } else { said_something(r) }),
         json!(replies),
     );
+    wake_heard(s, &id)?;
     fail_queue(0)?;
     let r = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None)?;
     s.ok("awake again", r.body["phase"] == "awake", &r);
@@ -3911,6 +4009,47 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         "its restored /data knew what it had run: nothing runs twice",
         replies.len() == replies_so_far && again == ran,
         format!("runs {ran:?} -> {again:?}; {}", json!(replies)),
+    );
+
+    // a wake subscription from before wakes went to agents names the
+    // computer it wakes (docs/technical-debt-ledger.md, "Wake subscriptions
+    // that name a computer"): listed as none, it wakes it all the same, and
+    // its guest makes it again, as its agent's, in its place, as it follows
+    let agent_wakes = |api: &Api| -> Vec<Value> {
+        let r = api.signed(&owner, "GET", &format!("/api/f/{chat_name}/subscriptions"), None);
+        let subs = r.map(|r| r.body["subscriptions"].as_array().cloned().unwrap_or_default()).unwrap_or_default();
+        subs.into_iter().filter(|x| x["principal"] == identity.as_str() && x["channel"] == "chat").collect()
+    };
+    let before = agent_wakes(api);
+    std::thread::sleep(QUEUE_DRAIN);
+    let mut last = Value::Null;
+    let slept = s.eventually(Duration::from_secs(90), || {
+        let r = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})));
+        last = r.as_ref().map(|r| r.body.clone()).unwrap_or(Value::Null);
+        last["phase"] == "asleep"
+    });
+    let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": chat_name, "op": "legacy-wake", "principal": identity, "computer": id })))?;
+    let listed = agent_wakes(api);
+    s.ok(
+        "asleep, its agent's wake subscription made one from before wakes went to agents (the test fleet's lever), naming its computer: listed as none, with no URL",
+        slept && r.status == 200 && r.body["subs"] == 1 && listed.len() == 1 && listed[0]["wake"] == false && listed[0]["url"].is_null(),
+        json!([last, r.body, listed]),
+    );
+    let said = api.signed(&owner, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": "legacy-wake", "body": { "text": "still there" } })))?;
+    replies_so_far += 1;
+    let woke = s.eventually(wake, || agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).len() == replies_so_far);
+    let replies = agent_replies(&records(api, &owner, &chat_name, "chat"), &identity);
+    s.ok(
+        "a record wakes it by that subscription, and it answers",
+        said.status == 200 && woke && replies.last().is_some_and(|r| if scripted { echoed(r, "still there") } else { said_something(r) }),
+        json!(replies),
+    );
+    let remade = s.eventually(wake, || agent_wakes(api).first().is_some_and(|x| x["wake"] == true));
+    let listed = agent_wakes(api);
+    s.ok(
+        "and its guest, following the chat, made it again as its agent's, in its place (its id kept)",
+        remade && listed.len() == 1 && listed[0]["url"].is_null() && listed[0]["id"] == before.first().map_or(Value::Null, |b| b["id"].clone()),
+        json!({ "before": before, "now": listed }),
     );
 
     // its saves, awake and at sleep; then a crash wakes it from its last
@@ -4584,7 +4723,14 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         let named = |s: &Suite| s.engine_containers().ok().and_then(|l| l.into_iter().find(|c| c["name"] == name.as_str())).unwrap_or(Value::Null);
         // kept through the start: a node that reaped it would leave nothing
         let stale = named(s);
+        // its view once up: a start the stale container held up is made
+        // again by its alarm, the wake answering starting (FIN-1176)
         let woke = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})))?;
+        let mut up = woke.body.clone();
+        s.eventually(WAKE, || {
+            up = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+            up["phase"] == "awake"
+        });
         let read = said(s, &api, 2, "read notes/newest.txt")?;
         let now = named(s);
         s.ok(
@@ -4593,14 +4739,15 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
                 && slept
                 && started.is_ok()
                 && stale["labels"]["fragment-e2e"] == "stale"
-                && woke.body["phase"] == "awake"
-                && woke.body["restored"]["after"] == "sleep"
-                && woke.body["restored"]["save"] == saved
+                && woke.status == 200
+                && up["phase"] == "awake"
+                && up["restored"]["after"] == "sleep"
+                && up["restored"]["save"] == saved
                 && now["startedAtMs"].is_number()
                 && now["startedAtMs"] != stale["startedAtMs"]
                 && now["labels"]["fragment-e2e"].is_null()
                 && read == "read notes/newest.txt: the newest",
-            json!({ "wrote": wrote, "saved": saved, "started": started.as_ref().map_err(|e| format!("{e:#}")).err(), "stale": stale, "woke": woke.body, "now": now, "read": read }),
+            json!({ "wrote": wrote, "saved": saved, "started": started.as_ref().map_err(|e| format!("{e:#}")).err(), "stale": stale, "woke": woke.body, "up": up, "now": now, "read": read }),
         );
         api
     };
@@ -4655,11 +4802,13 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
-const ROOM_CHECKS: [&str; 4] = [
+const ROOM_CHECKS: [&str; 6] = [
     "a start whose newest save no longer fits its disk (the lever's fail-restore) sets that save aside and comes up from the one before, at once, no strike",
     "its owner is told plainly that its newest save didn't fit, where it went back to, and that the newer files can still be exported",
     "the save set aside is kept through the saves after it, its view says so, and its owner's export copies it beside the newest save, each record as stored",
     "with no save before it, a save that does not fit is a strike as before: it won't wake, nothing set aside, never started with nothing",
+    "its owner's wake makes that one start and answers starting: the start from the save before is its alarm's, never the wake's to wait for",
+    "the node crashed as its wake's start fails on the newest save, its isolate gone before it set that save aside (the lever's stall-failing-start): the node back, its alarms alone carry it on: that start made again, the save set aside as it fails again, and the start from the save before comes up",
 ];
 
 /// A save that no longer fits its computer's disk (Paul, 2026-11-20:
@@ -4671,6 +4820,11 @@ const ROOM_CHECKS: [&str; 4] = [
 /// save set aside is kept and exported. With no save before it, a strike
 /// as before: it ends `wont_wake`, never started with nothing. Before
 /// this, each such start was a strike, and it ended `wont_wake`.
+/// The wake that finds the bad save makes that one start and answers
+/// `starting`: the start from the save before is its alarm's (FIN-1176),
+/// so a request waits for one start at most; and a crash of the node as
+/// that start fails, before it set the save aside, is its alarms' to carry
+/// to the save before once the node is back, no request driving it.
 pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("computer-room", &[crate::Need::Computers, crate::Need::Levers]) {
         return Ok(());
@@ -4683,7 +4837,9 @@ pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
     let life = newest["generation"].clone();
     let failing = lever_with(api, &id, json!({ "op": "fail-restore", "save": 2 }))?;
     let view = || api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
-    let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    // patient: a wake that waited for the start after its own (before
+    // FIN-1176) is read whole, and says so
+    let woke = api.patient(WAKE + WAKE).signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})))?;
     let mut v = Value::Null;
     let up = s.eventually(WAKE + WAKE, || {
         v = view();
@@ -4703,6 +4859,14 @@ pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
             && aside["tooBig"] == true
             && aside["setAsideMs"].is_i64(),
         json!({ "view": v, "saves": kept["saves"], "aside": kept["aside"], "failures": kept["failures"] }),
+    );
+    // its answer as its first start failed over: starting, a start past the
+    // life before (the one that failed, or the alarm's already under way)
+    let answered = woke.body["generation"].as_u64().unwrap_or(0);
+    s.ok(
+        ROOM_CHECKS[4],
+        woke.status == 200 && woke.body["phase"] == "starting" && answered > life.as_u64().unwrap_or(u64::MAX) && v["generation"].as_u64().is_some_and(|g| g >= answered),
+        json!({ "woke": woke.body, "up": v["generation"] }),
     );
     let told = notice(&v, "went_back");
     let words = api.signed(&owner, "GET", "/api/notices", None)?;
@@ -4745,6 +4909,56 @@ pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "view": gave_up, "saves": kept["saves"], "restored": kept["restored"] }),
     );
     let _ = lever_with(api, &lone, json!({ "op": "fail-restore", "save": 0 }));
+    // the node crashes as a wake's start fails on the newest save: stored
+    // as failing (`destroying`), and its isolate goes before it sets that
+    // save aside or says why (the lever's stall-failing-start holds it in
+    // that gap). The node back, no request drives it: its alarm (the
+    // lever's alarm-in) takes it over, that start failed (cell `adopt`);
+    // the start made again fails on that save, sets it aside, and the next
+    // alarm makes the start from the save before (generations g, g+1, g+2)
+    if s.hosted() {
+        s.skip(ROOM_CHECKS[5], "it crashes the node");
+        return Ok(());
+    }
+    let other = api.person()?;
+    let (cut, ok) = computer_saved(s, api, &other, 2)?;
+    let saves = lever(api, &cut, "saves")?.body["saves"].clone();
+    let failing = lever_with(api, &cut, json!({ "op": "fail-restore", "save": saves[0]["number"] }))?;
+    let stall = lever_with(api, &cut, json!({ "op": "stall-failing-start", "ms": 600_000 }))?;
+    // its wake waits on the stall: given up on here, as a page's would be
+    let _ = api.impatient(Duration::from_secs(20)).signed(&other, "POST", &format!("/api/computers/{cut}/wake"), Some(&json!({})));
+    let mut held = Value::Null;
+    let gap = s.eventually(Duration::from_secs(60), || {
+        held = saves_of(api, &cut);
+        held["phase"]["phase"] == "starting" && held["phase"]["destroying"] == true
+    });
+    let soon = lever_with(api, &cut, json!({ "op": "alarm-in", "ms": 5_000 }))?;
+    s.crash()?;
+    let fresh = s.start(false)?;
+    let mut v = Value::Null;
+    let up = s.eventually(WAKE + WAKE, || {
+        v = fresh.signed(&other, "GET", &format!("/api/computers/{cut}"), None).map(|r| r.body).unwrap_or(Value::Null);
+        v["phase"] == "awake" || v["phase"] == "wont_wake"
+    });
+    let kept = lever(&fresh, &cut, "saves")?.body;
+    s.ok(
+        ROOM_CHECKS[5],
+        ok && saves[0]["number"] == 2
+            && failing.status == 200
+            && stall.status == 200
+            && gap
+            && held["aside"].as_array().is_none_or(|a| a.is_empty())
+            && soon.status == 200
+            && up
+            && v["phase"] == "awake"
+            && v["restored"]["save"] == saves[1]["id"]
+            && v["restored"]["rollback"] == true
+            && held["phase"]["generation"].as_u64().is_some_and(|g| kept["restored"]["generation"] == g + 2)
+            && kept["aside"][0]["id"] == saves[0]["id"]
+            && kept["failures"] == 0,
+        json!({ "held": held, "view": v, "saves": kept["saves"], "aside": kept["aside"], "failures": kept["failures"] }),
+    );
+    let _ = lever_with(&fresh, &cut, json!({ "op": "fail-restore", "save": 0 }));
     Ok(())
 }
 

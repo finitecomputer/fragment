@@ -54,9 +54,13 @@ os.environ.update(HOME=home, HERMES_HOME=home)
 os.chdir(home)
 
 import hermes_cli.main  # noqa: E402
+import dashboard_lazy  # noqa: E402
+import hook_gate  # noqa: E402
 import relay_stop  # noqa: E402
 import tool_threads  # noqa: E402
 
+dashboard_lazy.install()
+hook_gate.install()
 relay_stop.install()
 tool_threads.install()
 # timing only: a start whose timing could not be set up starts all the same

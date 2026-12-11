@@ -492,9 +492,14 @@ pub(crate) enum MetaKey {
     /// Test fleets: a shorter time an ask holds its agent unclaimed here
     /// (asks.rs `ask_unclaimed_ms`, the `unclaimed` lever).
     TestUnclaimedMs,
-    /// The computer this agent fragment runs on (runs_on.rs).
-    Computer,
-    /// The agent identity its own key holds, once it ran on a computer.
+    /// Where this agent fragment's agent runs (`fragment_core::host`):
+    /// one of its owner's computers, or the platform (runs_on.rs).
+    Host,
+    /// The bytes the platform keeps for its agent while that is its host
+    /// (its runtime object's storage), as its last answer said: counted
+    /// with this fragment's own (meter.rs `sample_storage`).
+    HostBytes,
+    /// The agent identity its own key holds, once it ran on a host.
     AgentIdentity,
     /// What this agent may use of its owner's (`fragment_core::grants`):
     /// set by its owner in person, through their computer (runs_on.rs), or
@@ -635,7 +640,8 @@ impl MetaKey {
             MetaKey::TestLiveHeld => "test_live_held",
             MetaKey::TestRefuseTurns => "test_refuse_turns",
             MetaKey::TestUnclaimedMs => "test_unclaimed_ms",
-            MetaKey::Computer => "computer",
+            MetaKey::Host => "host",
+            MetaKey::HostBytes => "host_bytes",
             MetaKey::AgentIdentity => "agent_identity",
             MetaKey::Grants => "grants",
             MetaKey::Door => "door",
@@ -966,7 +972,7 @@ impl FragmentCell {
     /// acts and is named as the agent alone, as if it had signed without
     /// `for`, so an app is never told its owner with the agent's role.
     /// Anyone else who asked it is themselves here, never the agent (FIN-720).
-    fn as_whom(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
+    pub(crate) fn as_whom(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
         let Some(mut signed) = signed else { return Ok(None) };
         let Some(owner) = signed.acting_for.as_deref().filter(|_| signed.other_asker().is_none()) else { return Ok(Some(signed)) };
         #[derive(serde::Deserialize)]
@@ -1161,6 +1167,7 @@ impl FragmentCell {
             DoorActor::PATH => reply::<DoorActor>(self.door_actor(decode(body)?)),
             FaceOf::PATH => reply::<FaceOf>(self.face_of()),
             calls::LifeOf::PATH => reply::<calls::LifeOf>(self.life_of()),
+            calls::TargetCheck::PATH => reply::<calls::TargetCheck>(self.target_check(decode(body)?).await),
             calls::LendOf::PATH => reply::<calls::LendOf>(self.lend_here(&decode(body)?)),
             calls::AskFor::PATH => reply::<calls::AskFor>(self.ask_for(decode(body)?).await),
             calls::PostAsk::PATH => reply::<calls::PostAsk>(self.post_ask(decode(body)?).await),
@@ -1169,6 +1176,7 @@ impl FragmentCell {
             ReachOf::PATH => reply::<ReachOf>(self.reach_of()),
             AgentMade::PATH => reply::<AgentMade>(self.agent_with_person(decode(body)?).await),
             calls::AgentJoined::PATH => reply::<calls::AgentJoined>(self.agent_joined(decode(body)?).await),
+            calls::AgentWake::PATH => reply::<calls::AgentWake>(self.agent_wake(decode(body)?).await),
             InviteAnswer::PATH => {
                 let answer: InviteAnswer = decode(body)?;
                 reply::<InviteAnswer>(match answer.yes {
@@ -1225,6 +1233,11 @@ impl FragmentCell {
                 return Err(CellError::new(ErrorCode::NotFound, "the app at this address has ended"));
             }
         }
+        if let Some(expected_life) = req.headers().get(crate::jobs::EXPECTED_LIFE_HEADER)? {
+            if self.meta(MetaKey::Npub)?.as_deref() != Some(expected_life.as_str()) || self.meta(MetaKey::CreatedAt)?.is_none() {
+                return Err(CellError::new(ErrorCode::Forbidden, "this target fragment was recreated since the grant was made; re-grant access to it"));
+            }
+        }
         // a site session the router resolved for another life of the name
         // (one made again since) is nobody's here
         let signed = self.signed_here(signed)?;
@@ -1279,6 +1292,12 @@ impl FragmentCell {
                 self.ask_access(&caller, body).await
             }
             (Method::Get, ["api", "status"]) => self.status(&caller),
+            (Method::Get, ["api", "grants"]) => self.grants_api(&caller),
+            (Method::Put, ["api", "grants"]) => {
+                let body = body_json(&mut req).await?;
+                self.put_grant_api(&caller, body).await
+            }
+            (Method::Delete, ["api", "grants", target, op]) => self.delete_grant_api(&caller, target, op),
             (Method::Get, ["api", "address"]) => self.address(&caller).await,
             (Method::Put, ["api", "address"]) => {
                 let body = body_json(&mut req).await?;
@@ -1391,12 +1410,14 @@ impl FragmentCell {
             (Method::Post, ["api", "ops", op]) => {
                 let body = body_json(&mut req).await?;
                 let op = op.to_string();
-                self.api_op(&caller, &op, body, false).await
+                let hops = req.headers().get(crate::jobs::HOPS_HEADER)?.and_then(|h| h.parse::<u32>().ok()).unwrap_or(0);
+                let internal = req.headers().get(crate::jobs::EXPECTED_LIFE_HEADER)?.is_some();
+                self.api_op(&caller, &op, body, false, hops, internal).await
             }
             (Method::Post, ["api", "reads", op]) => {
                 let body = body_json(&mut req).await?;
                 let op = op.to_string();
-                self.api_op(&caller, &op, body, true).await
+                self.api_op(&caller, &op, body, true, 0, false).await
             }
             (Method::Put, ["api", "blobs", sha]) => {
                 let sha = sha.to_string();
@@ -1430,6 +1451,13 @@ impl FragmentCell {
                 let body = body_json(&mut req).await?;
                 let id = id.to_string();
                 self.set_schedule(&caller, &id, body).await
+            }
+            (Method::Post, ["api", "schedules", id, "fire"]) => {
+                let bytes = req.bytes().await?;
+                let body: fragment_proto::FireSchedule =
+                    if bytes.is_empty() { Default::default() } else { serde_json::from_slice(&bytes).map_err(|e| CellError::invalid(format!("body: {e}")))? };
+                let id = id.to_string();
+                self.fire_schedule(&caller, &id, body).await
             }
             (Method::Delete, ["api", "schedules", id]) => self.remove_schedule(&caller, id),
             // its app's database, for its owner (export.rs)

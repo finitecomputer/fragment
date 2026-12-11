@@ -224,8 +224,9 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
         (Method::Post, ["computer"]) => {
             /// `{computer, op, times?, on?, ms?, freeze?,
             /// generation?, agent?, row?, provider?, key?, month?, total?, free?, data?, save?}`: a lever on that computer (computer.rs, `lever`):
-            /// `times` is `fail-saves`', `fail-starts`' and
-            /// `fail-takeover-destroys`', `on` is `always-on`'s, `ms` is
+            /// `times` is `fail-saves`', `fail-starts`', `fail-unhold`'s and
+            /// `fail-takeover-destroys`', `on` is `always-on`'s, `hold-saves`'
+            /// and `hold-work`'s, `ms` is
             /// `hang-backups`', `alive-check`'s, `slow-tell`'s, `slow-start-tell`'s,
             /// `stall-failing-start`'s, `alarm-in`'s and `clock`'s, `freeze` is `alive-check`'s,
             /// `generation` is `exit`'s, `agent`
@@ -296,7 +297,7 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 // the runtime's own report that start `generation`'s
                 // container exited (`computer/exited`), sent as it sends it
                 let generation = t.generation.ok_or_else(|| CellError::invalid("exit names its generation"))?;
-                return crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &computer_calls::Exited { generation }).await?);
+                return crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &computer_calls::Exited { generation, why: None }).await?);
             }
             let lever = computer_calls::Lever { op: t.op, times: t.times, on: t.on, ms: t.ms, freeze: t.freeze, agent: t.agent, row: t.row, provider: t.provider, key: t.key, month: t.month, path: t.path, total: t.total, free: t.free, data: t.data, save: t.save, head: t.head, epoch: t.epoch, step: t.step };
             crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &lever).await?)

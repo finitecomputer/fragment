@@ -387,12 +387,13 @@ impl Upstream {
     /// (docs/ledger.md, OpenRouter's price): every input token, cached and
     /// written ones too (no endpoint's cache price is bounded by it), at
     /// `prompt`, and output at `completion`, each grossed up for
-    /// OpenRouter's fee (`price::openrouter`). Whatever model a slot runs
+    /// OpenRouter's fee against the book's credits fee, `credits_fee_bp`
+    /// (`price::openrouter`). Whatever model a slot runs
     /// there is priced so, by the config alone (Paul, 2026-10-22). None
     /// without a ceiling; refused, saying why: a slot on OpenRouter's own
     /// API (`OPENROUTER_HOST`) without one, and a ceiling that is not two
     /// numbers from 0 to `CEILING_MAX_USD`.
-    pub fn ceiling(&self) -> Result<Option<TokenPrices>, String> {
+    pub fn ceiling(&self, credits_fee_bp: u32) -> Result<Option<TokenPrices>, String> {
         let Upstream::Openai { base_url, body, .. } = self else { return Ok(None) };
         let Some(max) = body.as_ref().and_then(|b| b.get("provider")).and_then(|p| p.get("max_price")) else {
             if on_openrouter(base_url) {
@@ -402,7 +403,7 @@ impl Upstream {
         };
         let usd = |field: &str| match max.get(field).and_then(Value::as_f64).and_then(usd_a_million) {
             // never below the ceiling, with OpenRouter's fee
-            Some(micros) => Ok(crate::price::openrouter(micros)),
+            Some(micros) => Ok(crate::price::openrouter(micros, credits_fee_bp)),
             None => Err(format!("body.provider.max_price.{field} is the dollars a million tokens its calls are priced at, from 0 to {CEILING_MAX_USD}, not {}", max.get(field).map_or("nothing".into(), Value::to_string))),
         };
         let (prompt, completion) = (usd("prompt")?, usd("completion")?);
@@ -416,12 +417,12 @@ impl Upstream {
     /// bills each call its provider's price, up to the ceiling: the ceiling
     /// is the price), a `price` beside a ceiling, and a `price` that is not
     /// dollars from 0 to `CEILING_MAX_USD`.
-    pub fn own_price(&self) -> Result<Option<TokenPrices>, String> {
-        let Upstream::Openai { base_url, price: Some(p), .. } = self else { return self.ceiling() };
+    pub fn own_price(&self, credits_fee_bp: u32) -> Result<Option<TokenPrices>, String> {
+        let Upstream::Openai { base_url, price: Some(p), .. } = self else { return self.ceiling(credits_fee_bp) };
         if on_openrouter(base_url) {
             return Err("a model on OpenRouter is priced at its ceiling (body.provider.max_price), not a price of its own: OpenRouter bills each call its provider's price, up to the ceiling".into());
         }
-        if self.ceiling()?.is_some() {
+        if self.ceiling(credits_fee_bp)?.is_some() {
             return Err("name its price, or a ceiling (body.provider.max_price), not both".into());
         }
         if let Some(other) = p.keys().find(|k| !PRICE_FIELDS.contains(&k.as_str())) {
@@ -848,7 +849,7 @@ impl Models {
             if let Some(first) = models.slots[..i].iter().find(|f| f.upstream.model() == id && !same_place(&f.upstream, upstream)) {
                 return Err(format!("models.slots.{}: {id:?} is models.slots.{}'s model too, where it runs elsewhere: a call names a model by its id, so name it where models.slots.{} does, or name another", s.name, first.name, first.name));
             }
-            if let Some(first) = models.slots[..i].iter().find(|f| f.upstream.model() == id && f.upstream.own_price() != upstream.own_price()) {
+            if let Some(first) = models.slots[..i].iter().find(|f| f.upstream.model() == id && f.upstream.own_price(book.credits_fee_bp) != upstream.own_price(book.credits_fee_bp)) {
                 return Err(format!("models.slots.{}: {id:?} is models.slots.{}'s model too, at another price: a model is one row of the price book, so name the price (or max_price) models.slots.{} does", s.name, first.name, first.name));
             }
         }
@@ -896,7 +897,7 @@ impl Models {
     /// re-prices its calls with the deploy.
     pub fn priced(&self, mut book: PriceBook) -> PriceBook {
         for upstream in self.slots.iter().map(|s| &s.upstream).chain([&self.embeddings.upstream]) {
-            if let Some(price) = upstream.own_price().expect("a slot's price is checked as it is parsed") {
+            if let Some(price) = upstream.own_price(book.credits_fee_bp).expect("a slot's price is checked as it is parsed") {
                 book.models.retain(|m| m.model != upstream.model());
                 book.models.push(ModelPrice { model: upstream.model().to_string(), price });
             }
@@ -1274,7 +1275,7 @@ fn check(upstream: &Upstream, book: &PriceBook, loopback: bool) -> Result<(), St
         }
     }
     let model = upstream.model();
-    if upstream.own_price()?.is_none() && !book.models.iter().any(|m| m.model == model) {
+    if upstream.own_price(book.credits_fee_bp)?.is_none() && !book.models.iter().any(|m| m.model == model) {
         let priced: Vec<&str> = book.models.iter().map(|m| m.model.as_str()).collect();
         return Err(format!(
             "the model {model:?} is not in the price book, which prices {}: name its list price at its API (price: {{\"input\": <$>, \"cached_input\"?: <$>, \"output\": <$>}} a million tokens), or, on OpenRouter, the ceiling it is priced at (body.provider.max_price), or name one of those",
@@ -2311,6 +2312,30 @@ mod tests {
         assert_eq!(workers.cost_keys(), models.cost_keys(), "the row whatever the slots: a row queued before a slot moved is priced");
     }
 
+    /// Goal (FIN-1238): on a self-hosted box, whose book has no credits fee
+    /// and no margin (`Prices::List`), an OpenRouter slot's ceiling row
+    /// carries OpenRouter's whole 5.5%, so a quote, or a call whose answer
+    /// names no cost, is charged no less than OpenRouter could bill the
+    /// client; hosted, the row is the one it was. Method: a ceiling of $0.15
+    /// in and $0.50 out a million, and 10,000 tokens in and 100 out: 1,550
+    /// µ$ at the ceiling, 1,635.25 with OpenRouter's fee.
+    #[test]
+    fn a_boxs_openrouter_ceiling_carries_openrouters_whole_fee() {
+        use crate::price::Prices;
+        let defaults = PriceBook::defaults();
+        let model = "deepseek/deepseek-v4.1-flash";
+        let tier = json!({ "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "model": model, "body": { "provider": { "zdr": true, "max_price": { "prompt": 0.15, "completion": 0.5 } } } });
+        let models = old_parse(&json!({ "cheap": tier, "medium": tier }).to_string(), &defaults, false).unwrap();
+        let row = |book: &PriceBook| book.models.iter().find(|m| m.model == model).map(|m| m.price);
+        let call = Usage::Tokens { model: model.into(), input: 10_000, cached_input: 0, cache_write: 0, output: 100 };
+        let at_box = models.priced(Prices::List.book(defaults.clone()));
+        assert_eq!(row(&at_box), Some(TokenPrices { input: 158_250, cached_input: 158_250, cache_write: 158_250, output: 527_500 }), "the ceiling with OpenRouter's 5.5%");
+        assert_eq!(at_box.price(&call).unwrap().charge, 1_636);
+        let hosted = models.priced(defaults);
+        assert_eq!(row(&hosted), Some(TokenPrices { input: 150_715, cached_input: 150_715, cache_write: 150_715, output: 502_381 }), "hosted, the row it was");
+        assert_eq!(hosted.price(&call).unwrap().cost, 1_636, "a box charges what the hosted platform counts as its cost");
+    }
+
     #[test]
     fn an_openrouter_slot_is_priced_at_its_ceiling() {
         use crate::price::{Priced, BP, OPENROUTER_FEE_BP};
@@ -2348,11 +2373,11 @@ mod tests {
         assert_eq!(deepseek.models.len(), defaults.models.len() + 1);
         assert_eq!(deepseek.price(&tokens(OPENROUTER_FLASH, 26_000, 0, 0, 200)).unwrap(), glm.price(&tokens(OPENROUTER_FLASH, 26_000, 0, 0, 200)).unwrap());
         // a ceiling's cents, rounded up to a micro-dollar a million, never down
-        let odd = up(&at("deepseek/deepseek-v4.1-flash", json!({ "prompt": 0.1234567, "completion": 0 })).unwrap(), "cheap").ceiling().unwrap().unwrap();
-        assert_eq!((odd.input, odd.output), (crate::price::openrouter(123_457), 0));
+        let odd = up(&at("deepseek/deepseek-v4.1-flash", json!({ "prompt": 0.1234567, "completion": 0 })).unwrap(), "cheap").ceiling(crate::price::CREDITS_FEE_BP_DEFAULT).unwrap().unwrap();
+        assert_eq!((odd.input, odd.output), (crate::price::openrouter(123_457, crate::price::CREDITS_FEE_BP_DEFAULT), 0));
         // a ceiling over the book's own row of that id
         let opus = at("anthropic/claude-opus-5.5", json!({ "prompt": 5, "completion": 25 })).unwrap().priced(defaults.clone());
-        assert_eq!(row(&opus, "anthropic/claude-opus-5.5").map(|p| (p.input, p.cached_input, p.output)), Some((crate::price::openrouter(5_000_000), crate::price::openrouter(5_000_000), crate::price::openrouter(25_000_000))));
+        assert_eq!(row(&opus, "anthropic/claude-opus-5.5").map(|p| (p.input, p.cached_input, p.output)), Some((crate::price::openrouter(5_000_000, crate::price::CREDITS_FEE_BP_DEFAULT), crate::price::openrouter(5_000_000, crate::price::CREDITS_FEE_BP_DEFAULT), crate::price::openrouter(25_000_000, crate::price::CREDITS_FEE_BP_DEFAULT))));
         assert_eq!(opus.models.len(), defaults.models.len());
         // on another API (the e2e's fake), a ceiling prices it too; without one, the book must
         let fake = |body: Value| json!({ "medium": { "provider": "openai", "base_url": "http://127.0.0.1:4810/v1", "model": "deepseek/deepseek-v4.1-flash", "body": body } }).to_string();
@@ -3066,7 +3091,8 @@ mod tests {
         let priced = m.priced(book.clone());
         let row = |id: &str| priced.models.iter().find(|r| r.model == id).map(|r| r.price);
         assert_eq!(row(INKLING_SMALL), Some(TokenPrices { input: 300_000, cached_input: 100_000, cache_write: 300_000, output: 1_000_000 }), "the book's row: Workers AI's list");
-        let ceiling = Some(TokenPrices { input: crate::price::openrouter(300_000), cached_input: crate::price::openrouter(300_000), cache_write: crate::price::openrouter(300_000), output: crate::price::openrouter(1_000_000) });
+        let or = |list| crate::price::openrouter(list, crate::price::CREDITS_FEE_BP_DEFAULT);
+        let ceiling = Some(TokenPrices { input: or(300_000), cached_input: or(300_000), cache_write: or(300_000), output: or(1_000_000) });
         assert_eq!(row("thinkingmachines/inkling-2-small"), ceiling, "cached input at the ceiling's prompt price on a fallback");
         // the American route promises no privacy and reaches only its own models
         let reached: Vec<&str> = m.reached(american).into_iter().map(|(s, _)| s).collect();

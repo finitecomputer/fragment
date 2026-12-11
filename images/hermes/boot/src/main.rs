@@ -11,6 +11,8 @@
 //!                          SIGTERM, the agents followed as they change
 //!                          (agents.rs)
 //! hermes-boot readahead    warm the page cache with the gateway's files
+//! hermes-boot claude-warm  (main's, on a disk, for a Claude agent) read
+//!                          the person's Claude Code once
 //! hermes-boot screen-start <agent>
 //!                          (the bridge's, when a viewer finds an agent's
 //!                          screen down) that agent's desktop
@@ -90,6 +92,12 @@ const OLD_HOOK: &str = "hooks/fragment-bot-chat";
 const BRIDGE_RESTARTS_MAX: u32 = 10;
 /// Readahead reads at most this many files.
 const READAHEAD_FILES_MAX: usize = 5_000;
+/// `claude-warm` reads at most this much of Claude Code's program (one
+/// version: about 230–300 MB), in this many parts at once: each a
+/// sequential read the disk's daemon follows on its own, as many as it
+/// fetches ahead at once (FPAC v0.1.4's AHEAD_WINDOWS_MAX).
+const CLAUDE_WARM_BYTES_MAX: u64 = 1 << 30;
+const CLAUDE_WARM_PARTS: u64 = 4;
 /// The computer's agents are read again this often while awake: one
 /// assigned meanwhile has its profile, and is run, within about this
 /// (docs/computers.md). One `GET /api/computer`, answered by the Computer
@@ -114,6 +122,12 @@ fn home() -> PathBuf {
     PathBuf::from(env("HERMES_HOME").unwrap_or_else(|| "/data/hermes".into()))
 }
 
+/// Claude Code's link in Hermes' home, naming the version it runs
+/// (docs/computers.md, "Claude Code in our Hermes image").
+fn claude_bin() -> PathBuf {
+    home().join(".local/bin/claude")
+}
+
 fn fail(why: &str) -> ! {
     ev!("boot.failed", { "why": why });
     std::process::exit(1);
@@ -125,6 +139,7 @@ fn main() {
         Some("pre-init") => pre_init(),
         Some("main") => tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a runtime").block_on(boot_main()),
         Some("readahead") => readahead(),
+        Some("claude-warm") => claude_warm(),
         Some("screen-start") => screen_start(args.get(2).map(String::as_str)),
         Some("build-info") => build_info(),
         Some("copy") => copy(&args[2..]),
@@ -132,7 +147,7 @@ fn main() {
         Some("quick-check") => quick_check(&args[2..]),
         Some("sqlite-report") => sqlite_report(&args[2..]),
         Some("move") => move_step(&args[2..]),
-        _ => fail("hermes-boot pre-init | main | readahead | screen-start | build-info | copy | check-restore | quick-check | sqlite-report | move"),
+        _ => fail("hermes-boot pre-init | main | readahead | claude-warm | screen-start | build-info | copy | check-restore | quick-check | sqlite-report | move"),
     }
 }
 
@@ -319,7 +334,9 @@ async fn answer_holds(quiet: std::sync::Arc<Quiet>, ids: Option<(u32, u32)>) {
     // bounded by the boot's life: one look per HOLD_POLL_MS
     loop {
         tokio::time::sleep(Duration::from_millis(HOLD_POLL_MS)).await;
-        if !Path::new(held::HOLD).exists() {
+        // to its end, as the bridge reads it: one whose removal was lost
+        // holds no longer
+        if !fragment_bridge::marker::held(Path::new(held::HOLD)) {
             if since.take().is_some() {
                 quiet.paused.store(false, std::sync::atomic::Ordering::SeqCst);
                 failed_at = None;
@@ -566,6 +583,94 @@ fn readahead() -> ! {
         }
     }
     std::process::exit(0);
+}
+
+/// Claude Code's program, the version its link names, read once as the
+/// bridge starts (`boot_main`, on a disk, for a Claude agent), as Hermes'
+/// user. Its first start after a wake otherwise reads it off the disk a
+/// miss at a time (4–8 s on preview). Read in order, in parts at once, the
+/// disk's daemon fetches it ahead on many connections into its cache, on
+/// this container's own disk, and the agent's first turn waits only for
+/// what has not come yet. It starts with the bridge, which runs a Claude
+/// agent beside Hermes' own steps (`boot_main`), and no sooner: the reads
+/// the bridge waits on would wait on it. Nothing installed, nothing read; a
+/// version it updates to while awake was written here, so it is local too.
+fn claude_warm() -> ! {
+    match warm(&claude_bin(), CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS) {
+        Ok(None) => {}
+        Ok(Some(w)) => ev!("claude.warmed", { "version": w.version, "bytes": w.bytes, "ms": w.ms }),
+        Err(e) => ev!("claude.warm_failed", { "error": e }),
+    }
+    std::process::exit(0);
+}
+
+/// What `warm` read: the version its link names (its file's name), how
+/// much, and how long it took.
+#[derive(Debug)]
+struct Warmed {
+    version: Option<String>,
+    bytes: u64,
+    ms: u64,
+}
+
+/// Reads the regular file `link` names, at most its first `max` bytes, in
+/// `parts` (at least one) contiguous parts at once, and keeps none of it.
+/// None when there is no such file.
+fn warm(link: &Path, max: u64, parts: u64) -> Result<Option<Warmed>, String> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let t = Instant::now();
+    let said = |e: std::io::Error| format!("{}: {e}", link.display());
+    // opened without waiting (a pipe's open would wait for a writer), then
+    // looked at: what is read is what was looked at, whatever the link
+    // names by then
+    let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(link) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        r => r.map_err(said)?,
+    };
+    let m = f.metadata().map_err(said)?;
+    if !m.is_file() {
+        return Err(format!("{}: not a file", link.display()));
+    }
+    let version = std::fs::read_link(link).ok().and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
+    let len = m.len().min(max);
+    let each = len.div_ceil(parts.max(1)).max(1);
+    let read = std::thread::scope(|s| {
+        let readers: Vec<_> = (0..len)
+            .step_by(each as usize)
+            .map(|from| {
+                let f = &f;
+                s.spawn(move || -> std::io::Result<u64> {
+                    let (mut at, to) = (from, (from + each).min(len));
+                    let mut buf = vec![0u8; 1 << 20];
+                    // bounded by `to`
+                    while at < to {
+                        let want = ((to - at) as usize).min(buf.len());
+                        match f.read_at(&mut buf[..want], at) {
+                            Ok(0) => break,
+                            Ok(n) => at += n as u64,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(at - from)
+                })
+            })
+            .collect();
+        readers.into_iter().map(|r| r.join().unwrap_or_else(|_| Err(std::io::Error::other("a reader panicked")))).sum::<std::io::Result<u64>>()
+    });
+    let bytes = read.map_err(said)?;
+    Ok(Some(Warmed { version, bytes, ms: t.elapsed().as_millis() as u64 }))
+}
+
+/// Starts `claude-warm` as Hermes' user, waited for off the boot's path.
+fn spawn_claude_warm() {
+    let warm = tokio::process::Command::new("/command/s6-setuidgid").args(["hermes", &format!("{OPT}/bin/hermes-boot"), "claude-warm"]).spawn();
+    match warm {
+        Ok(mut child) => {
+            tokio::spawn(async move { child.wait().await });
+        }
+        Err(e) => ev!("claude.warm_failed", { "error": e.to_string() }),
+    }
 }
 
 /// An agent's desktop, as a viewer that finds its screen down asks for it
@@ -1152,7 +1257,7 @@ fn spawn_bridge(card_timeout_s: u64) -> Option<Child> {
         // agent's desktop, whose home is Hermes' (its gateway's), so it lands
         // in /data, on the image's PATH; run as Hermes' user, signed in as
         // the person signed in there. Until they install it, a turn says how.
-        .env("BRIDGE_CLAUDE_BIN", home().join(".local/bin/claude"))
+        .env("BRIDGE_CLAUDE_BIN", claude_bin())
         .env("BRIDGE_CLAUDE_HOME", home())
         // The restore already happened: the bridge reads /data at once.
         .env_remove("RESTORE_PENDING");
@@ -1191,6 +1296,11 @@ fn ready_needs_publish(agents: &[Agent], restored: &agents::Restored, failed_con
 /// retried on the next poll even when nothing else changed.
 fn write_ready_in(run_dir: &Path, agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>, home: &Path) -> Option<String> {
     write_whole(&run_dir.join(SCREENS_FILE), &desktop::screens_file(&agents::hermes(agents), home), None);
+    publish_ready(run_dir, agents, restored, failed_connections)
+}
+
+/// The bridge's ready file alone, written whole: its text when it was.
+fn publish_ready(run_dir: &Path, agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>) -> Option<String> {
     let ready = ready_file_for(agents, restored, failed_connections);
     match write_whole_checked(&ready_path_in(run_dir), &ready, None) {
         Ok(()) => Some(ready),
@@ -1815,6 +1925,85 @@ async fn boot_main() {
     let card_timeout_s = hermes::card_timeout_s(env("HERMES_BOOT_CARD_TIMEOUT_S").as_deref());
     // HERMES_BOOT_SCREEN_IDLE_MS: a test's shorter idle bound for desktops
     let (screen_idle_ms, screen_idle_every_ms) = desktop::idle_bounds(env("HERMES_BOOT_SCREEN_IDLE_MS").as_deref());
+    // what a hold waits for, for its whole life (answered from the
+    // gateway's start, below): the restores are rounds of it
+    let quiet = std::sync::Arc::new(Quiet::default());
+    let restoring = Restoring::default();
+    // A stop asked for while the boot's steps still run, the bridge maybe
+    // running its agents (below), stops at once, never held by a step: the
+    // bridge told first, as `stop` tells it, then the disk's final flush,
+    // which ends whatever else runs (the steps' Hermes Python, each its own
+    // process) before its daemon's signal. Once the steps are done, the
+    // loop's (`booted`).
+    let booting = std::sync::Arc::new(std::sync::Mutex::new(Booting::default()));
+    let (booted, boot_done) = tokio::sync::oneshot::channel::<()>();
+    let stop_booting = {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
+        let booting = booting.clone();
+        tokio::spawn(async move {
+            let signalled = tokio::select! {
+                biased;
+                _ = term.recv() => true,
+                _ = boot_done => false,
+            };
+            if !signalled {
+                return term;
+            }
+            let bridge = {
+                let mut b = booting.lock().expect("the boot's state is never poisoned");
+                b.stopping = true;
+                b.bridge
+            };
+            let t = Instant::now();
+            if let Some(pid) = bridge {
+                signal(pid, libc::SIGTERM);
+            }
+            // bounded by STOP_MS_MAX
+            while bridge.is_some_and(alive) && t.elapsed() < Duration::from_millis(STOP_MS_MAX) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            ev!("boot.stopped", { "ms": t.elapsed().as_millis() as u64, "booting": true, "bridgeLeft": bridge.is_some_and(alive) });
+            flush_and_exit().await
+        })
+    };
+    // The other runtimes' agents wait for none of Hermes' steps below (its
+    // profiles, its databases' leases and cut turns, its stored prompts):
+    // once their own files are back, the bridge starts and runs them beside
+    // those steps. Its ready file names every agent from the first, Hermes'
+    // ready for no runtime yet, so their turns wait (the bridge's
+    // `unready`), never dropped as an agent's that left, and their SimpleX
+    // links are read at its start; no screen is named before its profile.
+    let early_bridge = {
+        let others = agents.iter().any(|a| !agents::of_hermes(a));
+        let (api, agents, home, quiet, restoring, booting) = (api.clone(), agents.clone(), home.clone(), quiet.clone(), restoring.clone(), booting.clone());
+        tokio::spawn(async move {
+            if !others {
+                return None;
+            }
+            futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
+            let done = restoring.lock().expect("the restores are never poisoned").done.clone();
+            // its ready file unwritten, none starts here: one would read the
+            // last life's file, or none, and drop the turns of an agent it
+            // does not name; it starts below, as at any start
+            publish_ready(Path::new(RUN), &agents, &done, &BTreeSet::new())?;
+            // none once stopping (above), which tells the one started
+            let bridge = {
+                let mut b = booting.lock().expect("the boot's state is never poisoned");
+                if b.stopping {
+                    return None;
+                }
+                let bridge = spawn_bridge(card_timeout_s);
+                b.bridge = bridge.as_ref().map(Child::id);
+                bridge
+            };
+            // On a disk, Claude Code's program comes off it as the bridge
+            // starts, for a Claude agent's first turn (`claude_warm`)
+            if fragment_bridge::disk::wanted() && agents::any_of_claude(&agents) {
+                spawn_claude_warm();
+            }
+            Some(bridge)
+        })
+    };
     // each agent's route, in the gateway's config (bots.rs, `profile_routes`),
     // and every agent as its teammates' (whatever runs it), read together
     let (routed, (_, mut team)) = tokio::join!(route_chats(&api, &hermes_agents), team_of(&api, &agents, &home));
@@ -1867,11 +2056,24 @@ async fn boot_main() {
     // the other runtimes' agents' own files, as each Hermes agent's came
     // with its profile: back before the ready file names them
     let own = move |p: &Path| chown(p, ids);
-    // what a hold waits for, for its whole life (answered from the
-    // gateway's start, below): the restores are rounds of it
-    let quiet = std::sync::Arc::new(Quiet::default());
-    let restoring = Restoring::default();
-    futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
+    // the bridge started above, if it was, its restores done (one that
+    // failed is tried again with the agents' next read, below); or, that
+    // task lost, the restores here, as at any start
+    let early_bridge = match early_bridge.await {
+        Ok(bridge) => bridge,
+        Err(e) => {
+            ev!("boot.bridge_failed", { "error": e.to_string() });
+            futures_util::future::join_all(restore(&api, &agents, &home, ids, &quiet, &restoring)).await;
+            None
+        }
+    };
+    // the loop's stop from here on; or, one taken already, this waits for
+    // its exit
+    let _ = booted.send(());
+    let mut term = stop_booting.await.unwrap_or_else(|e| {
+        ev!("boot.stop_lost", { "error": e.to_string() });
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler")
+    });
     // each Hermes agent's profile is written before the gateway starts,
     // which serves every profile it finds then
     let mut published = {
@@ -1880,13 +2082,12 @@ async fn boot_main() {
         r.done.clone()
     };
     let mut ready_now = write_ready(&agents, &published, &failed_connections, &home);
-    let mut bridge = spawn_bridge(card_timeout_s);
+    let mut bridge = early_bridge.unwrap_or_else(|| spawn_bridge(card_timeout_s));
     let Some(gateway) = start_gateway(&home) else { fail("no gateway") };
     tokio::spawn(answer_holds(quiet.clone(), ids));
     ev!("boot.ready", { "ms": t0.elapsed().as_millis() as u64 });
 
     let mut restarts = 0u32;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a SIGTERM handler");
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_sync = Instant::now();
@@ -2069,9 +2270,21 @@ async fn boot_main() {
     }
     ev!("boot.signal");
     stop(gateway, bridge.as_mut()).await;
-    // its disk's final flush, before the exit: whatever else runs (a
-    // browser in its own session, a terminal's job) ended first, so its
-    // daemon unmounts /data (FIN-1175)
+    flush_and_exit().await
+}
+
+/// A stop's own state while the boot's steps run (`boot_main`): asked for,
+/// and the bridge started meanwhile, if one was.
+#[derive(Default)]
+struct Booting {
+    stopping: bool,
+    bridge: Option<u32>,
+}
+
+/// Its disk's final flush, then the exit: whatever else runs (a browser in
+/// its own session, a terminal's job) ended first, so its daemon unmounts
+/// /data (FIN-1175).
+async fn flush_and_exit() -> ! {
     if let Some(f) = tokio::task::spawn_blocking(fragment_bridge::disk::flush).await.ok().flatten() {
         ev!("boot.disk_flushed", { "flushed": f.flushed, "unmounted": f.unmounted, "ms": f.ms, "termed": f.ended.termed, "killed": f.ended.killed, "left": f.ended.left });
     }
@@ -2385,6 +2598,57 @@ mod tests {
         assert!(!ready_needs_publish(std::slice::from_ref(&a2), &restored, &failed, ready_now.as_deref()));
         let restored_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ready_path).expect("restored")).expect("json");
         assert_eq!(restored_json["runtimes"][&a2.fragment], "hermes");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Goal: Claude Code's program, as its link names it, is read whole once
+    /// (`claude-warm`). Valid: the version the link names, every byte once
+    /// whatever the parts; a file in place of the link is read too.
+    /// Invalid: no install reads nothing; a link to what is no file is
+    /// refused. Bound: no more than `max` is read.
+    #[test]
+    fn claude_warm_reads_the_version_its_link_names() {
+        let root = std::env::temp_dir().join(format!("hermes-boot-claude-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let versions = root.join(".local/share/claude/versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        std::fs::create_dir_all(root.join(".local/bin")).unwrap();
+        let link = root.join(".local/bin/claude");
+        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap().is_none(), "nothing installed, nothing read");
+
+        std::fs::write(versions.join("2.1.316"), vec![7u8; (3 << 20) + 1]).unwrap();
+        std::fs::write(versions.join("2.1.317"), vec![7u8; 5]).unwrap();
+        std::os::unix::fs::symlink(versions.join("2.1.316"), &link).unwrap();
+        let w = warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap().unwrap();
+        assert_eq!((w.version.as_deref(), w.bytes), (Some("2.1.316"), (3 << 20) + 1), "every byte once, in parts");
+        for parts in [0, 1, 3, 64] {
+            assert_eq!(warm(&link, CLAUDE_WARM_BYTES_MAX, parts).unwrap().unwrap().bytes, (3 << 20) + 1, "in {parts} parts");
+        }
+        assert_eq!(warm(&link, 1 << 20, CLAUDE_WARM_PARTS).unwrap().unwrap().bytes, 1 << 20, "at most max");
+
+        // updated while awake: the next start reads the version it names now
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(versions.join("2.1.317"), &link).unwrap();
+        let w = warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap().unwrap();
+        assert_eq!((w.version.as_deref(), w.bytes), (Some("2.1.317"), 5));
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&versions, &link).unwrap();
+        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap_err().ends_with("not a file"));
+        // a pipe no one writes: refused at once, never waited on
+        let pipe = versions.join("pipe");
+        let c = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid C string, for this call alone.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        assert!(warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap_err().ends_with("not a file"));
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"#!/bin/sh\n").unwrap();
+        let w = warm(&link, CLAUDE_WARM_BYTES_MAX, CLAUDE_WARM_PARTS).unwrap().unwrap();
+        assert_eq!((w.version, w.bytes), (None, 10));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -52,7 +52,7 @@ const COMPACT_FILES: usize = 24;
 /// lever's `ms`), a wake asked meanwhile.
 const COMPACT_HOLD_MS: u32 = 15_000;
 
-const DISK_CHECKS: [&str; 16] = [
+const DISK_CHECKS: [&str; 17] = [
     "a computer made while its image goes on disks is on one: a new disk of 20,000 MiB, no head yet",
     "its first start mounts the new disk: the start line's path is disk, saying how long its mount took",
     "a sleep is a signal and a wait: its daemon's final flush posts that life's head, clean, its sleep line saying so, and no save is taken",
@@ -69,6 +69,7 @@ const DISK_CHECKS: [&str; 16] = [
     "a computer on a disk restores no save, so a restore's retry never touches it: damage armed for its next restores (the lever `damage-restores`) stays unspent through a blank first life's fall back to a new disk, and through a wake after an export took a save, no save found unusable and its writes read there",
     "a sleep whose disk's storage is unreachable at its final flush (the lever `fpac-refuse-at-stop`, past the old 150 s wait) keeps its container until that flush lands: a write made at its stop, which only that flush ships, is there after the next wake, its sleep clean",
     "a sleep whose storage refuses only the map pages its final checkpoint loads (the lever `fpac-refuse-pages-at-stop`, far past FPAC v0.1.0's six quick tries; the pages of a file its owner deleted from Storage, which that life never loaded) asks for them again until they answer: its stop lasts the outage, its head clean, and its life's write is there after the next wake",
+    "a sleep whose guest posts its clean head but stays up (the stub's `linger-at-stop`, past the unsaved bound) has its container destroyed once its exit wait passes, not at that bound: its sleep line says it never exited and slept clean, and a write made at its stop is there after the next wake (FIN-1194)",
 ];
 
 pub fn disks(s: &mut Suite, api: &Api) -> Result<()> {
@@ -353,6 +354,35 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "atStop": at_stop, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again }),
     );
 
+    // FIN-1194: a guest that posts its clean head and stays up (the stub's
+    // `linger-at-stop`, past its node's unsaved bound): its stop destroys
+    // its container once its exit wait passes, not at that bound
+    let lingers = talk.said(s, &format!("linger-at-stop {LINGER_S}"))?;
+    let at_stop = talk.said(s, "at-stop disk/lingered.txt said before it lingered")?;
+    let life = view()["restored"]["generation"].as_u64().unwrap_or(0);
+    let t0 = Instant::now();
+    let asleep = || {
+        let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})));
+        phase(api, &owner, &id) == "asleep"
+    };
+    let slept = s.eventually(LINGER_SLEEP, asleep);
+    let took_ms = t0.elapsed().as_millis() as u64;
+    // one held to the bound (before FIN-1194) is still left asleep, as
+    // every check leaves it, the lane going on past it
+    let _ = slept || s.eventually(Duration::from_millis(crate::DISKS_UNSAVED_MAX_MS) + WAKE, asleep);
+    let after = row();
+    let clean = head_of(&after["head"]).is_some_and(|(e, c)| e == life && c);
+    let last_sleep = lines(s).1.into_iter().rev().find(|l| l["sleep"]["generation"] == life).map(|l| l["sleep"].clone());
+    let read = talk.said(s, "read disk/lingered.txt")?;
+    let (slept_again, _) = put_to_sleep(s, api, &owner, &id);
+    let exit_wait = fragment_core::computer::DISK_EXIT_WAIT_MS as u64;
+    let line_says = |l: &Value| l["exited"] == false && l["clean"] == true && l["stopMs"].as_u64().is_some_and(|ms| (exit_wait..LINGER_STOP_MS).contains(&ms));
+    s.ok(
+        DISK_CHECKS[16],
+        lingers == format!("linger at stop: {LINGER_S} s") && at_stop == "at stop: disk/lingered.txt" && slept && took_ms >= exit_wait && clean && first_line(&read) == "read disk/lingered.txt: said before it lingered" && (!local || last_sleep.as_ref().is_some_and(line_says)) && slept_again,
+        json!({ "lingers": lingers, "atStop": at_stop, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again }),
+    );
+
     // a sleep whose storage refuses the map pages its final checkpoint
     // loads, on a disk of its own (`pages_refused`)
     pages_refused(s, api)?;
@@ -523,7 +553,7 @@ const STALE_PACK_FILL_MIB: u32 = 1280;
 /// How long its daemon has to take that checkpoint and land everything.
 const STALE_PACK_SETTLE: Duration = Duration::from_secs(300);
 
-const MOVE_CHECKS: [&str; 11] = [
+const MOVE_CHECKS: [&str; 12] = [
     "a computer with saves (made as one before its deployment put computers on disks) moves onto a disk at a sleep whose save worked: one switch, a disk of 20,000 MiB, its head that life's and clean, came up, its move's state gone, its saves set aside and kept",
     "its next wake mounts the disk and finds the file it wrote on its saves; its sleep after is a disk's (that life's clean head, no save taken)",
     "an operator's start from a save it had before its move takes it back off its disk: its next wake restores that save, the file there, and its sleeps never move it again; on its disk, a start from any other save is refused",
@@ -535,6 +565,7 @@ const MOVE_CHECKS: [&str; 11] = [
     "a move after failed tries deletes what they left under its disk's prefix first, then moves it: its next wake is a disk's, the file there",
     "its owner's Restart of a computer with saves moves it, after a move that gave way: the start after is a disk's, the file there",
     "a wake asked as it moves ends that sleep's move, no try spent, its stop looked at once (not at its next minute): it wakes on its saves, the file there, what the move put kept for the next try to delete",
+    "a computer with saves whose container's disk has too little room for a move's (crowded, as a big restored /data leaves it) waits at its sleep, no try spent, its line saying it waits for room, and its owner is told its computer is almost full; a later sleep with room moves it (FIN-1204)",
 ];
 
 /// A computer with saves on a node whose new computers go on disks: made,
@@ -614,7 +645,8 @@ fn failed_move(s: &Suite, api: &Api, owner: &crate::Keys, id: &str, talker: &Tal
 /// a Restart's; with `FRAGMENT_E2E_MOVE_FILL_MIB`, a big one. Invalid:
 /// each step failed (the copy killed, the flush refused, the check
 /// refused, a hash changed), each leaving it on its saves; its tries
-/// spent; a wake as it moves, which it gives way to. Restart: its isolate
+/// spent; a wake as it moves, which it gives way to; too little room, which
+/// it waits for, its owner told. Restart: its isolate
 /// gone as it moves, gone on with at its stop's next look. Replay: a move
 /// after failed tries, their leftovers deleted first. The way back: an
 /// operator's start from an old save.
@@ -749,8 +781,36 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "restart": r.status, "view": view["restored"], "row": row, "read": read }),
     );
     let _ = moving_sleep(s, api, &owner, &id);
+
+    // too little room on its container's disk (FIN-1204): its move waits,
+    // its owner told, until a sleep with room moves it (its agent takes
+    // the crowd back: a start from its container's snapshot still has it)
+    let (owner, id, talker) = saves_computer(s, api)?;
+    let crowded = talker.said(s, api, &owner, &format!("crowd {CROWD_FREE_MIB}"))?;
+    let slept = moving_sleep(s, api, &owner, &id);
+    let row = moved_state(api, &id);
+    let notices = api.signed(&owner, "GET", "/api/notices", None)?.body["notices"].clone();
+    let told = notices.as_array().is_some_and(|n| n.iter().any(|v| v["kind"] == "disk_filling"));
+    let waited = lines(s, &id).into_iter().any(|l| l["move"] == "not now" && l["why"] == "its copy waits for room");
+    let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    let roomy = talker.said(s, api, &owner, &format!("crowd {UNCROWD_MIB}"))?;
+    let moved = moving_sleep(s, api, &owner, &id);
+    let after = moved_state(api, &id);
+    s.ok(
+        MOVE_CHECKS[11],
+        first_line(&crowded).starts_with("crowded ") && slept && row["disk"] == false && row["move"]["tries"] == 0 && row["move"]["life"].is_null() && told && (!local || waited) && read == "read disk/moved.txt: one" && restored["from"] != "disk" && first_line(&roomy).starts_with("crowded ") && moved && after["disk"] == true,
+        json!({ "crowded": crowded, "row": row, "notices": notices, "lineSaysWaits": waited, "read": read, "restored": restored, "roomy": roomy, "after": after }),
+    );
+    let _ = moving_sleep(s, api, &owner, &id);
     big_move(s, api)
 }
+
+/// What `crowd` leaves free on a container's disk: under the 3 GiB a
+/// move's copy needs (images/bridge/src/moving.rs, `COPY_ROOM_BYTES`), at
+/// most the room its owner is told at, and room enough for its sleep's save.
+const CROWD_FREE_MIB: u32 = 2048;
+/// More than any container's disk has free: `crowd` takes nothing.
+const UNCROWD_MIB: u32 = 1 << 20;
 
 /// A big move, asked for by `FRAGMENT_E2E_MOVE_FILL_MIB` (MiB of `/data`,
 /// written 256 MiB a message): too slow for every run, and on a node
@@ -819,6 +879,21 @@ const PAGES_REFUSE_MS: u64 = 30_000;
 const REFUSE_MS: u64 = 180_000;
 // kept within its node's unsaved bound, past its stop's exit wait and a look
 const _: () = assert!(REFUSE_MS + fragment_core::computer::DISK_EXIT_WAIT_MS as u64 + fragment_core::computer::STOP_LOOK_MS as u64 <= crate::DISKS_UNSAVED_MAX_MS, "the lane's outage ends within its node's unsaved bound");
+
+/// How long the stub's guest stays up past its final flush
+/// (`linger-at-stop`, in seconds; the stub's own bound is an hour): past
+/// its node's unsaved bound and the look after it, and past a deployment's
+/// default bound (30 minutes), so a stop held to that bound is seen held.
+const LINGER_S: u64 = 2_400;
+const _: () = assert!(LINGER_S * 1_000 > crate::DISKS_UNSAVED_MAX_MS + fragment_core::computer::STOP_LOOK_MS as u64 + fragment_core::computer::DISK_EXIT_WAIT_MS as u64 && LINGER_S <= 3_600);
+/// Its sleep's stop, from its signal, at most: its exit wait and a look
+/// (a look a moment early finds its exit wait not yet passed), well under
+/// its node's unsaved bound, which a stop held to it reaches.
+const LINGER_STOP_MS: u64 = fragment_core::computer::DISK_EXIT_WAIT_MS as u64 + 2 * fragment_core::computer::STOP_LOOK_MS as u64;
+/// Its sleep, from its ask: its hold and drain before its stop, that stop,
+/// and a look's lag.
+const LINGER_SLEEP: Duration = Duration::from_millis(LINGER_STOP_MS + 120_000);
+const _: () = assert!(LINGER_STOP_MS + 120_000 < crate::DISKS_UNSAVED_MAX_MS, "a stop held to its node's unsaved bound fails the check");
 
 /// Restores the checks arm to come damaged (the lever `damage-restores`'s
 /// `times`): a disk's start spends none.

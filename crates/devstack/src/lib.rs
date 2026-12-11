@@ -572,6 +572,11 @@ pub struct Fleet {
     pub mail_from: Option<String>,
     /// A new person's plan (`FRAGMENT_DEFAULT_PLAN`; `None`: the cell's, guest).
     pub default_plan: Option<String>,
+    /// What it charges over list (`FRAGMENT_PRICES`,
+    /// `fragment_core::price::Prices`): `Marked`, the hosted platform's fee
+    /// and margin (dev's and the e2e's); `List`, neither (a self-hosted
+    /// box's, whose client pays its providers directly).
+    pub prices: fragment_core::price::Prices,
     /// The wait before a delivery is retried, every time (`None`: the
     /// cell's, 10 s growing with the delivery's age to an hour).
     pub delivery_retry_s: Option<u32>,
@@ -856,6 +861,9 @@ impl Fleet {
         if let Some(p) = &self.default_plan {
             vars.push(("FRAGMENT_DEFAULT_PLAN", p.as_str()));
         }
+        if let Some(p) = self.prices.var() {
+            vars.push(("FRAGMENT_PRICES", p));
+        }
         let retry = self.delivery_retry_s.map(|r| r.to_string());
         if let Some(r) = &retry {
             vars.push(("FRAGMENT_DELIVERY_RETRY_S", r.as_str()));
@@ -881,6 +889,8 @@ impl Fleet {
         if let Some(o) = &self.operators {
             vars.push(("FRAGMENT_OPERATORS", o.as_str()));
         }
+        // its operators may run an agent on the platform (cell/src/finite_agent.rs)
+        vars.push(("FRAGMENT_PLATFORM_AGENTS", "on"));
         if let Some((mover, cutoff_ms)) = &self.migrations {
             vars.push(("FRAGMENT_MIGRATIONS_MOVER", mover.as_str()));
             vars.push(("FRAGMENT_MIGRATIONS_CUTOFF_MS", cutoff_ms.as_str()));

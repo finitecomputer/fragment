@@ -46,7 +46,8 @@ an image may rely on this:
   anything a page's presence says, typing included: a page sets its
   own), its own guest's traffic, a page loading, a tab shown again, a
   socket reconnecting, or a timer.
-- **It stays awake** while the guest holds its keepalive socket, and
+- **It stays awake** while the guest holds its keepalive socket (its
+  notices socket holds nothing: "The guest's contract"), and
   `IDLE_MS` (20 minutes) after what last held it: a keepalive's close, a
   wake, or a port tab's opening, close or use (a message from its page).
   A port tab merely open holds nothing (Paul, 2026-11-18: "an open tab,
@@ -54,11 +55,13 @@ an image may rely on this:
   indefinitely"). An always-on seat's computer never sleeps (decision 25;
   docs/billing.md). A move's import reading its stage holds it awake, as
   a port tab's use does, a minute apart at most (docs/migrations.md,
-  "Kept awake while it imports").
+  "Kept awake while it imports"). One of its agents may keep it awake to
+  a time, for a job its turn leaves running (below, "Awake holds").
 - **It is saved** when its work ends (its last keepalive or its last
   port tab closes, and 30 s pass with no keepalive opened again), every
-  15 minutes while a keepalive stays open or a port tab is in use
-  (counted from its first use since the last save), and at every sleep
+  15 minutes while a keepalive stays open, an awake hold keeps it or a
+  port tab is in use (counted from its first use since the last save),
+  as a hold ends, and at every sleep
   (below, "Saves and what a wake restores").
 - **A sleep** is, in order: the hold, the save, a container snapshot
   (only after a save that worked), SIGTERM, up to 5 s for the guest to
@@ -117,7 +120,7 @@ an image may rely on this:
   sleep's snapshot the runtime still takes holds its container past the
   sleep's destroy (it takes no signal), so the next start can find that
   container still running. That start started nothing: it is made again
-  at once, told as `starting`, no strike, until the container has had a
+  at once by its alarm, told as `starting`, no strike, until the container has had a
   stop's deadline (`SLEEP_DEADLINE_MS`, 6 minutes) since the first such
   try; after that each try is a strike, so one that never goes gives up
   as failing starts do. Nothing it would have started from is forgotten.
@@ -133,12 +136,13 @@ an image may rely on this:
   deadline; one that does not fit is set aside, not waited for.
 - **A start owed after its container goes** (a sleep's end with a
   restart asked or a wake it did not cancel, a crash while wanted, a
-  start that fell back past a bad save) is due at once, told as `starting`: the request that saw it go
-  (a restart's aside) makes it, and each
-  one after it as a start falls back (`STARTS_OWED_MAX` at most), or, in
-  an alarm, the alarm it asks for, never the rest of the alarm that ran
-  the sleep (see Bounds). Its owner's sleep before it is made lets it go,
-  unless the computer is always on.
+  start that fell back past a bad save) is due at once, told as `starting`,
+  and made by the alarm it asks for, one start an alarm
+  (`STARTS_OWED_MAX` in a row at most), never in the rest of the request
+  or the alarm that saw it go (see Bounds): a wake whose start falls back
+  answers `starting`, and its owner's page follows the phase from there.
+  Its owner's sleep before it is made lets it go, unless the computer is
+  always on.
 - **Won't wake**: after `STARTS_FAILED_MAX` failed starts in a row it
   starts no container until its owner asks.
 - **Trying again**: "won't wake" is never for good, since what failed may
@@ -282,8 +286,9 @@ steps; its "no reply yet" waits until it is up):
 - `disk_filling`: its room (below, "Room to restore": what a restore of
   its save would leave, never what `df` says), read in each start that
   restores a save or a snapshot, before its guest is let go (`df`, a step
-  of the start, within its deadline), and after each awake save (`df` and
-  `du` of `/data`), is at most `ROOM_TOLD_MAX` (3 GB): the room left,
+  of the start, within its deadline), after each awake save (`df` and
+  `du` of `/data`), and at a sleep whose move waits for room (below, "A
+  move onto a disk"), is at most `ROOM_TOLD_MAX` (3 GB): the room left,
   told until a read finds at least `ROOM_CLEAR_MIN` (4 GB), so a disk at
   the edge never shows and clears it in turn. At no room it says its
   computer may not start again until there is room. Each read logs a
@@ -305,6 +310,15 @@ steps; its "no reply yet" waits until it is up):
   `unchanged`), it says where it went back to and no loss. When its
   newest save didn't fit its disk (`tooBig`), it says so, where it went
   back to, and that the newer files are kept and can still be exported.
+  Otherwise, once it is back (not `pending`), it also says that an agent
+  answering then may carry on by itself, and to send the message again if
+  a minute later there is no reply and no work on one: a cut turn is
+  taken up again by itself when its bridge can, and a message sent again
+  meanwhile would run after it, but a turn cut with its computer is not
+  always taken up.
+- `awake`: one of its agents keeps it awake (below, "Awake holds"): its
+  agent, in that agent's chat, the agent's own words, the time it can sleep
+  again, and Stop (`POST /api/computers/{id}/awake/stop {agent, since}`, that hold's).
 - `update`: it is awake, with no keepalive open, on another version than
   its next start runs, until its owner puts that version off. While its
   save may not restore beside the new image, it says to make room first,
@@ -449,10 +463,10 @@ before the container starts, at once, so the guest's first request never
 races them (`cell/intercepts.mjs`): the platform's hosts and the catalog's
 providers', asking nothing. Its agents' Vault secrets' hosts are asked of
 its owner's Vault: beside the container's start when the start holds its
-guest until it lets it go (a restore's gate; a snapshot's hold, when its
-save was held), and caught before that; before the start when its guest
-runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
-no guest runs with one uncaught. A container takes 128 intercept
+guest until it lets it go (a restore's gate), and caught before that;
+before the start when its guest may run at once (a fresh start, a disk,
+or a snapshot, whose sleep's hold lasts its lifetime from its write: "The
+hold"), so no guest runs with one uncaught. A container takes 128 intercept
 entries, and one past them fails its start: a host costs 2 on each scheme
 it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
 catalog and Vault host on HTTPS alone. An intercept is never taken back
@@ -545,8 +559,8 @@ only to itself.
 - As it starts, the image reads its own view (`GET /api/computer`),
   retrying at least every 30 s until it answers: that read is how the DO
   knows a start from a snapshot came up alive (#362). One unheard within
-  `ALIVE_MS` is destroyed, and the same wake starts the image and its
-  save.
+  `ALIVE_MS` is destroyed, and the start after it, its alarm's, starts
+  the image and its save.
 - A snapshot keeps the files, not the processes: a start from one runs
   the entrypoint again.
 - SIGTERM means stop now: flush and exit within 5 s. `/data` was saved
@@ -566,25 +580,49 @@ only to itself.
 ### The hold
 
 A handshake before every save. The DO removes `/run/computer/held`,
-touches `/run/computer/hold` and `/run/computer/saving`, and waits up to
-`HOLD_WAIT_MS` (20 s) for the guest to touch `/run/computer/held`: its
+writes `/run/computer/hold` and `/run/computer/saving` (their end in
+each: "The markers' end", below), and waits up
+to `HOLD_WAIT_MS` (20 s) for the guest to touch `/run/computer/held`: its
 answer that it claims nothing now (no claim in flight, none new while the
 hold exists) and has copied what a hot copy would tear. Then the DO
 saves. An awake save lets go of the hold (it removes `hold`, `held`, and
 `unheld`) once its home's record is taken, the rest of `/data` with the
 copies in it, and takes its work's while its guest works: the hold never
 made the work whole (what the guest already claimed writes to it during
-any save, and nothing in it is copied under the hold). `/run/computer/saving`
-stays in place until `/data/work` and the post-save disk read finish, so
-the guest's load watcher ignores the backup's own CPU and network without
-blocking new claims; the DO removes it when the save ends or fails, and
-retries via the lifecycle alarm if that cleanup fails transiently or an
-isolate restarts mid-cleanup (never touching a newer save's marker), while
-the bridge also ignores a marker older than 15 minutes (`SAVING_MARKER_MAX_AGE_MS`). A
-sleep keeps both until its container is gone. A guest that never answers
-is saved anyway, the save recorded as not `held`. What the guest already
-claimed may run on. A fresh container never has the files: the DO removes
-them from one started from a snapshot.
+any save, and nothing in it is copied under the hold). A sleep keeps the
+hold until its container is gone. A guest that never answers is saved
+anyway, the save recorded as not `held`. What the guest already claimed
+may run on. A fresh container never has the files: the DO removes them
+from one started from a snapshot. An awake save's disk read after it
+runs only once a let-go just before it landed, so a turn waiting on the
+hold never waits behind it.
+
+- **The save's marker.** `/run/computer/saving` stays past the hold,
+  until `/data/work` and the disk read after the save are done: until
+  then the guest's load watcher takes the computer's CPU and network for
+  the save's own, never its agents' work, while new turns are claimed as
+  ever.
+
+- **The markers' end.** `hold` and `saving` each hold how long they
+  last: one decimal line, `MARKED_MS` in milliseconds (the longest the
+  lifecycle holds a guest: a sleep's hold, save and stop, each to its
+  deadline, 20.5 minutes), written at the hold's touch
+  (`fragment_core::computer::hold_mark`). A guest believes each that long
+  from the file's mtime, on its own clock alone (so no skew between the
+  DO's clock and the guest's reaches it), or until the DO removes it; one
+  whose end is more than 30 minutes ahead (dated ahead, its clock set
+  back) it believes not at all. A touch keeps a marker up that long
+  again: a move onto a disk touches them at each look at its job
+  (`HOLD_KEEP`), since it can outlast them and its image keeps the
+  copies it staged for the save only while it is held. The DO removes
+  them when the save ends, fails or is cancelled, each let-go in one try
+  that is never retried (FIN-1176): one that is lost ends with its
+  lifetime, so no lost removal keeps a guest from its turns. A newer hold
+  writes its own over them. A start from a snapshot lets go
+  in one try too, its guest perhaps already running (its markers' time
+  passed), so a failed let-go fails no start. A guest reads a marker with
+  no lifetime (from a release before it was written) as before: `hold`
+  while it exists, `saving` 15 minutes from its mtime.
 
 - **What the save leaves out.** `held` may name, one per line, what the
   save of `/data` leaves out: gitignore patterns relative to `/data`, the
@@ -627,7 +665,7 @@ them from one started from a snapshot.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.3 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.4 our
 images pin by its SHA-256), whose bytes are objects in the platform's
 bucket under `disks/<its id's hex>/`. A computer with saves moves onto
 one at a sleep (below, "A move onto a disk"). Its pin refuses an image
@@ -692,15 +730,20 @@ the deployment does not put on disks.
   process left holding `/data` made FPAC freeze it instead, and that
   process's next write waited beyond any signal, so its container never
   exited (FIN-1175). The DO waits for the container to exit
-  (`DISK_EXIT_WAIT_MS`), destroys it, and logs its sleep's line. A final
-  flush that cannot land (its store unreachable: FPAC tries again) keeps
-  the container (FIN-783): signalled once (its runtime's idle stop moved
-  past its guest's wait first, so that safety net doesn't cut it short),
-  each wait for its exit never past what it keeps, its stop looked at
-  every minute, until the flush lands and it exits, or what it keeps
-  passes from that signal: the unsaved bound its start told its guest
-  (`fpac::flush_kept_ms`: never under its exit wait, at most five
-  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), and its
+  (`DISK_EXIT_WAIT_MS`, 150 s from its signal), destroys it, and logs its
+  sleep's line. Past that wait, only a final flush that has not landed
+  keeps the container: once that life's head is posted clean (FPAC marks
+  it only after its last flush shipped everything), nothing is left to
+  ship, and a guest still up is destroyed (FIN-1194:
+  `fpac::flush_keeps_ms`). A final flush that cannot land (its store
+  unreachable: FPAC tries again) keeps the container (FIN-783): signalled
+  once (its runtime's idle stop moved past its guest's wait first, so
+  that safety net doesn't cut it short), each wait for its exit never
+  past what it keeps, its stop looked at every minute, until it exits,
+  or the flush lands (its head clean: a guest still up is destroyed at
+  that look), or what it keeps passes from that signal: the unsaved
+  bound its start told its guest (`fpac::flush_kept_ms`: never under its
+  exit wait, at most five hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), and its
   daemon asks its storage again until it answers (FPAC v0.1.1: its final
   checkpoint's map page loads too), so the platform's destroy, not the
   guest, ends one that never lands; a destroy
@@ -822,15 +865,22 @@ authority; after it, its disk is, as a computer made on one.
   switch is at once); its start follows. A wake between passes asks for
   its stop's look at once. A kill not seen to end its job leaves the stop
   no snapshot.
-- **Room.** Each step's daemon gets a cache sized to what the container's
-  disk has free once FPAC's unshipped budget (4 GiB), its headroom (2
+- **Room.** Each step's daemon is held to FPAC's least unshipped budget,
+  one cut (`--unshipped-max`, 256 MiB; its default, 4 GiB, kept a `/data`
+  over about 10 GB from ever moving, FIN-1204), and gets a cache sized to
+  what the container's disk has free once that budget, FPAC's headroom (2
   GiB) and 512 MiB more are left: at most 2 GiB, at least 256 MiB
-  (`--cache-max`, so FPAC's own floor of three budgets free, 14 GiB, is
-  not asked); the copy leaves its 512 MiB for what it writes beside its
-  disk, which its check, after it, may use. With less, either step waits
-  for a later sleep, no try spent.
-  On a container of about 17.4 GB free under Hermes' image, a `/data` up
-  to about 10 GB moves.
+  (`--cache-max`, so FPAC's own floor of three budgets free is not
+  asked); the copy leaves its 512 MiB for what it writes beside its disk,
+  which its check, after it, may use. So a copy needs 3 GiB free
+  (`moving::COPY_ROOM_BYTES`): on a container of about 17.4 GB free under
+  Hermes' image, a restored `/data` up to about 14 GB moves. With less,
+  either step waits for a later sleep, no try spent, its line saying it
+  waits for room; the cell reads its disk then (within that pass's time,
+  else at a later sleep's wait), so its owner is told it is filling (`disk_filling`, above: a copy needs less than the room
+  where that is told, which the bridge asserts at build) and the glance
+  counts it. Room its agent makes (`fragment offload`) moves it at a
+  later sleep.
 - **The copy** (`computer-move copy`, `fragment_bridge::moving`): its
   route armed for a new disk under its own prefix (that life's epoch, no
   head), a second FPAC daemon mounts it beside `/data` with its own state
@@ -955,8 +1005,9 @@ authority; after it, its disk is, as a computer made on one.
   save}`): a wake uses it only when `save` is the current save and
   `image` the pinned image's reference (or, while its update waits for
   room, the image it ran: below, "An image's share of the disk"), and one
-  that fails or comes up dead is forgotten as the same wake starts the
-  image and the save. So a snapshot makes a wake faster, never different.
+  that fails or comes up dead is forgotten as the start after it (its
+  alarm's) starts the image and the save. So a snapshot makes a wake
+  faster, never different.
 - **What a wake restored.** Each start that comes up records which save
   it restored and how the life before it ended (the view's `restored`). A
   start that went back in time is a rollback, counted in `rollbacks`: the
@@ -1148,8 +1199,8 @@ by its id alone, and is at most 512 bytes:
 It is written once, as the start ends: `failed`; `replaced` (a later start
 began before its end was heard); or `ready`, once its guest opens its first
 keepalive (a turn), `TURN_WAIT_MS` (a minute) passes after it came up (it
-is written at the next event or view read: the guest reads its view each
-minute), or its life ends, whichever is first.
+is written at the next event or view read after), or its life ends,
+whichever is first.
 
 - `failed`: `start` (its own steps), `snapshot` (the snapshot would not
   start), `dead` (its guest never read its view within its wait: a
@@ -1209,7 +1260,9 @@ ends, at most 512 bytes:
 read them (left out when unread); `drainMs` the wait, `stopMs` the
 signal to the container gone; `exited`, its guest exited within
 `DISK_EXIT_WAIT_MS`; `clean`, its head after it is that life's and marks
-a clean sleep (the next mount replays nothing).
+a clean sleep (the next mount replays nothing). Unexited and clean is a
+guest that stayed up past a flush that landed, destroyed once its exit
+wait passed.
 
 ### Bounds
 
@@ -1235,12 +1288,51 @@ owner's sleep, which answers within its steps. The stop's deadline is six
 minutes, but every minute (`STOP_LOOK_MS`) its alarm looks whether its
 container is gone, so one whose end its isolate lost is found as soon as
 before. A start takes an alarm of its
-own: the one start an alarm makes (a retry's, or one owed after a sleep),
-its disk's read among its steps, with the alarm's other events, fits
-15 minutes (`RESTORE_MS` leaves them their 65 seconds). So an owner's
-sleep answers within 14 minutes.
+own: the one start an alarm makes (a retry's, one owed after a sleep, or
+a fallback past a bad save), its disk's read among its steps, with the
+alarm's other events, fits 15 minutes (`RESTORE_MS` leaves them their 65
+seconds). A request makes one start at most (a wake's), never one its
+events leave due, so it ends within the same 15 minutes, and a
+self-hosted box gives each handler that and a minute (docs/self-host.md).
+So an owner's sleep answers within 14 minutes.
 
-### The fragment API
+### Awake holds
+
+An agent's job may need longer than its turn holds the computer, or the
+bridge's 2 hours for work left running (a crawl overnight, a long build).
+From a turn, it asks (`fragment awake "<reason>" --for 6h`: `POST
+/api/computer/awake`), and the computer stays awake to then
+(FIN-1198, approved on 2026-12-09). It is the one bounded way a job
+outlives its turn on a computer, visible to its owner throughout, and
+the debt ledger's ("Awake holds") until long jobs run elsewhere.
+
+- **Asked from a turn alone.** The computer is awake with a keepalive open
+  (a turn's, its runtime's work), or the ask is refused (409): a script a
+  turn left running can't keep it awake by itself.
+- **Bounded.** A reason, one line of at most 120 characters, which its
+  owner reads; 1 minute to 8 hours from the ask. One hold an agent: asked
+  again, it moves its end later, never earlier. An always-on computer
+  keeps none (it stays awake anyway) and says so (`alwaysOn`).
+- **Kept by the Computer DO**, in its lifecycle beside its phase, for the
+  start that asked. It ends at its time, at its agent's `fragment awake
+  --end`, at its owner's Stop, when its agent leaves the computer, or
+  with its start: a sleep, a restart or a crash ends it, and nothing
+  starts the computer again for it. A container stopped unasked under
+  one is a crash, never a quiet sleep. Its end lets the computer sleep as
+  it would have with none, at once if nothing else holds it.
+- **Saved as a turn is** while it holds, every 15 minutes, and once its
+  job settles after its end.
+- **Its agent is reminded**, once, 30 minutes before its end (approved
+  on 2026-12-09): a routine on its own `tasks`, as its owner's ask, in
+  their home (docs/chat-records.md, `tasks`), saying how to ask again or
+  end. Its words are the platform's alone, never the hold's reason: that
+  is its agent's, which a turn of another's may have put there, and the
+  routine is asked as its owner. A hold asked with no more than that left
+  gets none (its turn knows), and a later end asked again gets its own.
+  One whose hold ended, or moved, before it is posted is not.
+- **Its owner is told** (`awake`, above): one notice a hold, docked in
+  its agent's chat, with Stop.
+
 
 - `http://api.fragment.internal/<path>` is the platform's API
   (docs/api.md), and `…/f/<fragment>/<path>` a fragment's own routes
@@ -1274,6 +1366,39 @@ sleep answers within 14 minutes.
     platform then counts it closed, so a guest still busy sends
     `{"type":"ping"}` (answered `{"type":"pong"}`) and opens it again
     when it goes silent.
+  - `GET /api/computer/notices` (a WebSocket): told which chat has news.
+    Each record that wakes the computer (below, "A wake subscription")
+    is said on it as `{"type":"posted", agent, fragment, channel, seq}`,
+    `agent` the subscriber's identity (an npub), before the computer's
+    own bookkeeping of the wake, and only for an agent the computer runs.
+    It keeps nothing awake and the lifecycle never counts it, so a guest
+    holds it all the time it runs. Only the running start's socket is
+    told, and one at a time: opening another closes those before it. One
+    a browser opens (naming an `Origin`) is refused 403: a page in the
+    guest's browser is not the guest. One sent while no socket of the
+    running start is open (a wake of it asleep) is held, the newest
+    `UNHEARD_MAX` and one per chat, and said as the next opens, after its
+    `computer`, for an agent it still runs: the chat that woke it is read
+    first (`fragment_core::computer::Unheard`). A notice is not a delivery:
+    one held in an isolate that ended, or lost with a socket, is never
+    sent again, so a guest reads every channel it follows once each time
+    it opens the socket, and pings it as it pings the keepalive. A platform before it answers
+    the route 401 (it names no agent).
+    It also says `{"type":"computer"}` as it opens (a deploy cuts it, and
+    its configuration may have changed), and when what the guest reads of
+    its view (`GET /api/computer`) changed: an agent assigned or
+    unassigned, an agent's grants or accounts, its seat (always on), a
+    SimpleX move, a read of its disk, its owner's connections as their
+    page, a sign-in or a swap finds them; and, told by where they are
+    kept (`ViewChanged`), an agent's `agent.json` and its owner's Vault.
+    The guest reads its view at its start, at each `computer`, and when it
+    has its reach to say (docs/bridge.md), at no other time, unless what
+    it read was short: an `agent.json` that did not read, or a view that
+    says `partial` (its owner's Vault or connections did not answer the
+    platform) is read again on a backoff.
+  - `POST /api/computer/awake {reason, forMs}`, as the agent its
+    `x-fragment-agent` names (`fragment awake`; below, "Awake holds"):
+    keep it awake for `forMs`. `DELETE` ends that agent's hold.
   - `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
     redeemed with its door's public key (docs/api.md, "An agent's
     doors").
@@ -1294,19 +1419,26 @@ sleep answers within 14 minutes.
     platform's names"). Its owner is told (its `unreached` notice). The
     route logs one line of it naming no computer (`"guest": "reach"`).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
-  sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
-  computer on each new record from anyone but that computer's own agents.
+  sent as an agent to `POST /f/<fragment>/api/subscriptions`, sends each
+  new record but that agent's own words (it was awake to post them) to the
+  agent's own fragment, which wakes the computer it runs on (decision 39):
+  another agent's of the same computer wakes it too (an ask the CLI posts
+  as one agent is another's to answer), and so does the agent's own record
+  on its own fragment's `tasks` (an ask's answer, which its bridge posts
+  there as it) or one its door relays (its owner's words).
   Only a computer's egress can ask for one, as a member who may read the
-  channel; it goes with the membership. Nothing is pushed into the guest:
-  waking, it reads each channel after its last sequence number and
-  follows it live. A record's `(fragment, channel, seq)` is the id of
-  whatever it starts, so a catch-up never starts something twice (lesson
-  2). Each agent subscribes once per channel, after listing its own
-  (`GET …/subscriptions`).
+  channel; it goes with the membership. No record is pushed into the
+  guest: each wake tells its notices socket which chat has news
+  (above), and the guest reads that channel after its last sequence
+  number; waking, it reads each channel it follows. A record's
+  `(fragment, channel, seq)` is the id of whatever it starts, so a
+  catch-up never starts something twice (lesson 2). Each agent
+  subscribes once per channel, after listing its own (`GET
+  …/subscriptions`).
 - **An agent added to a fragment wakes its computer** (Paul, 2026-10-03:
   to hide a wake's latency): the agent fragment posts `{kind: "joined",
-  fragment}` on its `tasks` once for that membership, and the computer
-  wakes, so the guest follows the new chat before anyone speaks there.
+  fragment}` on its `tasks` once for that membership, and wakes the
+  computer, so the guest follows the new chat before anyone speaks there.
 - What a guest follows, and the records' shapes, are docs/chat-records.md's.
   A record from before the agent's membership's `addedAt` is not for it.
 
@@ -1918,6 +2050,11 @@ gates it.
   `BRIDGE_CLAUDE_HOME`: docs/bridge.md), as Hermes' user, with the
   person's sign-in, settings and auto memory, each agent in its own work
   directory.
+- **On a disk, its program comes off the disk as the bridge starts**: a
+  start with a Claude agent reads the version its link names once, in
+  parts at once and as Hermes' user (`hermes-boot claude-warm`). The
+  disk's daemon fetches it ahead into its cache on the container's own
+  disk, so the agent's first turn doesn't read it a miss at a time.
 - **Its updates are Anthropic's**: Claude Code updates itself in the
   background, keeping the two newest versions, so a save carries one or
   two (about 270 MB each).
@@ -1941,6 +2078,11 @@ gates it.
   `rescan-profiles`: a turn relayed before is refused, and lost), and the
   bridge holds the turns of an agent not ready for the runtime it names,
   never dropping them.
+- **A start runs its Claude agents once their own files are back**, beside
+  Hermes' own steps (its profiles, its databases' leases and cut turns,
+  its stored prompts), which none of them waits for: the bridge starts
+  then, its ready file naming every agent, Hermes' ready once those are
+  done (their turns wait until then).
 
 ## Billing
 

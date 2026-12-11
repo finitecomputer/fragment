@@ -64,6 +64,13 @@ nothing starts it again: never rely on crontab or `hermes cron`. One
 still working (a build, a download) keeps your computer awake up to 2
 hours after your turn; an idle server does not.
 
+A longer job (a crawl overnight) asks from the turn that starts it:
+`fragment awake "<why, for your owner>" --for 6h` keeps your computer
+awake to then, 8 hours at most an ask. Your owner sees why, and can stop
+it. Asking again moves the end later; you are reminded 30 minutes before
+it (if you asked for more). Run `fragment awake --end` once done. A
+restart ends the hold with the job.
+
 ```
 fragment schedule add --routine "Tell me if the shelf is in stock" --cron "0 * * * *"
 fragment schedule list
@@ -154,12 +161,17 @@ within seconds. `PERPLEXITY_API_KEY`, `XAI_API_KEY` and the other keys
 go as each provider's SDK sends them.
 
 When offered, native `web_search` and `web_extract` use Firecrawl, native
-`image_generate` uses FAL, and `text_to_speech` uses ElevenLabs. With
+`image_generate` uses FAL, and `text_to_speech` uses ElevenLabs. Never send
+private, internal, or secret-token URLs (`?token=`) to `web_extract` or
+`web_search` (Firecrawl is non-ZDR); warn your owner via `clarify` first. With
 only Perplexity offered, native search uses Perplexity. With
 `XAI_API_KEY`, native `x_search` searches X posts. Check which variables
 are set first: deployments may offer a subset.
 For exact X API post data and profiles, load `x-api-finite`, whose helper
 uses the separate `X_API_BEARER_TOKEN` operator placeholder at `api.x.com`.
+For whole-site research, structured page extraction, or untrusted links that
+need prompt-injection checks, load `deep-web-research-finite`, whose helper
+uses `FIRECRAWL_API_KEY` at `api.firecrawl.dev`.
 
 Use native `image_generate` for an image you need now in chat; an app's
 repeatable images are a job's `job.ai.image` step (no FAL key needed).
@@ -175,7 +187,9 @@ Cloud sessions spend credit; use the local desktop for signed-in browsing.
 ## Documents
 
 Load Hermes' `pdf`, `docx`, `powerpoint` or `xlsx` skill for that file type.
-Their helpers and Python libraries are installed. For a quick PDF report,
+Their helpers and Python libraries are installed. For scanned/image-only PDFs,
+load `pdf-ocr-finite` (fast 100% local Tesseract OCR; never upload local PDFs externally).
+For a quick PDF report,
 write a JSON spec for the `pdf` skill's `scripts/pdf_create.py`; for a
 designed report, write HTML/CSS and print it with
 `/opt/fragment/bin/chromium --headless --no-pdf-header-footer --print-to-pdf=<absolute-path> file://<absolute-html-path>`.

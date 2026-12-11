@@ -172,9 +172,11 @@ fn on_signal(stop: tokio::sync::watch::Sender<bool>, disk: bool) {
         ev!("bridge.forced_exit");
         // no SimpleX core outlives the bridge, even now
         fragment_bridge::simplex::run::kill_cores();
-        // nor is its disk's final flush cut short (`flush_disk`)
+        // nor is its disk's final flush cut short (`flush_disk`), nor the
+        // stub's script's `linger-at-stop` past it
         if disk {
             flush_disk().await;
+            fragment_bridge::runtime::script::linger().await;
         }
         std::process::exit(0);
     });
@@ -271,8 +273,8 @@ async fn main() {
                     0 => fail("BRIDGE_KEEPALIVE_PING_MS is more than 0"),
                     ms => ms,
                 }),
-                computer_every: Duration::from_millis(match parse_ms("BRIDGE_COMPUTER_EVERY_MS", limits::COMPUTER_EVERY_MS) {
-                    0 => fail("BRIDGE_COMPUTER_EVERY_MS is more than 0"),
+                list_every: Duration::from_millis(match parse_ms("BRIDGE_LIST_EVERY_MS", limits::DISCOVER_EVERY_MS) {
+                    0 => fail("BRIDGE_LIST_EVERY_MS is more than 0"),
                     ms => ms,
                 }),
                 simplex: simplex_config(),
@@ -286,6 +288,9 @@ async fn main() {
                 // flush ships (none on any other runtime)
                 fragment_bridge::runtime::script::write_at_stop().await;
                 flush_disk().await;
+                // and its `linger-at-stop`, a guest that stays up past its
+                // flush (FIN-1194's lane)
+                fragment_bridge::runtime::script::linger().await;
             }
             match ran {
                 Ok(()) => std::process::exit(0),

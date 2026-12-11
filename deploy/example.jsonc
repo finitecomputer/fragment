@@ -248,6 +248,11 @@
   // or a mailto address, linked from the shell's notice. Without it, the
   // shell shows them what to tell whoever runs the deployment.
   // "support_url": "mailto:help@example.dev",
+  // The deployment's public changelog fragment, opened inside the shell
+  // from update notices and the notifications inbox ("What's new"): either a
+  // fragment name on this deployment (`changelog--xxxx`) or a full https://
+  // URL (so a preview can point at production's changelog).
+  // "changelog_fragment": "changelog--xxxx",
   // One file a person may send, at most, in bytes: the zone's request body
   // limit on its Cloudflare plan. Without it, a Free or Pro zone's 100 MB.
   // "upload_max_bytes": 200000000,
@@ -267,6 +272,9 @@
   // with an operator key no person holds (`fragment operator key <file>`
   // makes one and prints the npub to list here).
   "operators": [],
+  // Agents on the platform's own runtime (docs/cloudflare-v1.md, decision
+  // 15): operators may put an agent of their own there. Off unless true.
+  // "platform_agents": true,
   // The finite.computer move (docs/migrations.md), while it runs: the
   // mover's npub (its NIP-98 key signs the mover's routes; the mover holds
   // the key), and phase 2's cutoff in ms since the epoch, once set.
