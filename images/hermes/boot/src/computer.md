@@ -187,7 +187,9 @@ Cloud sessions spend credit; use the local desktop for signed-in browsing.
 ## Documents
 
 Load Hermes' `pdf`, `docx`, `powerpoint` or `xlsx` skill for that file type.
-Their helpers and Python libraries are installed. For a quick PDF report,
+Their helpers and Python libraries are installed. For scanned/image-only PDFs,
+load `pdf-ocr-finite` (fast 100% local Tesseract OCR; never upload local PDFs externally).
+For a quick PDF report,
 write a JSON spec for the `pdf` skill's `scripts/pdf_create.py`; for a
 designed report, write HTML/CSS and print it with
 `/opt/fragment/bin/chromium --headless --no-pdf-header-footer --print-to-pdf=<absolute-path> file://<absolute-html-path>`.

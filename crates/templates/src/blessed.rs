@@ -426,13 +426,18 @@ mod tests {
                 }
             }
         }
-        for rewritten in ["apps-finite", "git-finite", "brain-finite", "google-workspace-finite", "image-generation-finite", "model-council-finite", "chat-attachments-finite", "cocod-finite", "nostr-agent-interface-cli-finite", "x-api-finite", "official-records-finite", "people-and-companies-finite", "deep-web-research-finite", "music-generation-finite", "trading-agent-finite", "polymarket-finite", "design-finite", "slides-finite"] {
+        for rewritten in ["apps-finite", "git-finite", "brain-finite", "google-workspace-finite", "image-generation-finite", "model-council-finite", "chat-attachments-finite", "cocod-finite", "nostr-agent-interface-cli-finite", "x-api-finite", "official-records-finite", "people-and-companies-finite", "deep-web-research-finite", "pdf-ocr-finite", "music-generation-finite", "trading-agent-finite", "polymarket-finite", "design-finite", "slides-finite"] {
             assert!(names.contains(rewritten), "{rewritten}");
         }
         // Hermes clips indexed skill descriptions at 60 chars (skill_utils.py SKILL_PROMPT_DESC_LIMIT);
-        // keep the Firecrawl research skills unclipped and their canonical Alexandria helper in lockstep.
-        for short_desc_skill in ["official-records-finite", "people-and-companies-finite", "deep-web-research-finite"] {
-            let f = data_file("skills", &format!("skills/research/{short_desc_skill}/SKILL.md")).expect(short_desc_skill);
+        // keep the Firecrawl research and local OCR skills unclipped and their canonical Alexandria helper in lockstep.
+        for short_desc_path in [
+            "skills/research/official-records-finite/SKILL.md",
+            "skills/research/people-and-companies-finite/SKILL.md",
+            "skills/research/deep-web-research-finite/SKILL.md",
+            "skills/productivity/pdf-ocr-finite/SKILL.md",
+        ] {
+            let f = data_file("skills", short_desc_path).expect(short_desc_path);
             let text = String::from_utf8(bytes_of(skills, f)).expect("UTF-8");
             let desc = text
                 .strip_prefix("---\n")
@@ -440,7 +445,7 @@ mod tests {
                 .and_then(|(fm, _)| fm.lines().find_map(|l| l.strip_prefix("description:")))
                 .map(|s| s.trim().trim_matches('"').trim_matches('\''))
                 .expect("description line");
-            assert!(desc.chars().count() <= 60, "{short_desc_skill} description exceeds 60 chars ({}): {desc}", desc.chars().count());
+            assert!(desc.chars().count() <= 60, "{short_desc_path} description exceeds 60 chars ({}): {desc}", desc.chars().count());
         }
         let records_helper = bytes_of(skills, data_file("skills", "skills/research/official-records-finite/alexandria_tools.py").unwrap());
         let people_helper = bytes_of(skills, data_file("skills", "skills/research/people-and-companies-finite/alexandria_tools.py").unwrap());
