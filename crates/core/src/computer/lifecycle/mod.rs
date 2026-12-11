@@ -4,7 +4,7 @@
 use fragment_proto::computer::LifeEnd;
 use serde::{Deserialize, Serialize};
 
-use crate::computer::limits::{ALARM_LATE_MS, FAILED_WHY_MAX_BYTES, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, SAVES_KEPT, SAVE_EVERY_MS, SAVE_SETTLE_MS, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, WONT_WAKE_RETRY_MS};
+use crate::computer::limits::{ALARM_LATE_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, SAVES_KEPT, SAVE_EVERY_MS, SAVE_SETTLE_MS, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, WONT_WAKE_RETRY_MS};
 
 mod awake_hold;
 mod event;
@@ -20,7 +20,7 @@ mod simulation;
 mod tests;
 
 pub use awake_hold::{awake_ask_refused, awake_reminder, AwakeHold};
-pub use event::{Action, Ended, Event, Rules, SaveNote, Socket, Step, Wake};
+pub use event::{refused_for_room, Action, Ended, Event, Rules, SaveNote, Socket, Step, Wake, NO_ROOM};
 pub use saving::Saving;
 pub use starts::{alive, unplanned_start, Alive};
 pub use unsaved::{Failing, Unsaved};
@@ -799,7 +799,7 @@ impl Lifecycle {
                 self.end_life(LifeEnd::Sleep, now_ms, &mut step);
                 self.gone(now_ms, &mut step);
             }
-            (Phase::Starting { generation, .. }, Event::Exited { generation: g, why }) if g == generation => {
+            (Phase::Starting { generation, .. }, Event::Exited { generation: g, no_room }) if g == generation => {
                 // it died before it was ready: a start that failed, one strike
                 // and its pause, as the start's own report is. The two race
                 // (a start that fails destroys what it started, and that
@@ -814,9 +814,10 @@ impl Lifecycle {
                 }
                 self.keepalives = 0;
                 self.tabs = 0;
-                // the runtime's own word on it kept, for its owner's notice
-                // (a box with no room for it: FIN-1237)
-                let said = why.map(|w| format!(": {}", crate::search::cut(&w, FAILED_WHY_MAX_BYTES))).unwrap_or_default();
+                // a start the runtime refused for want of room says so, in
+                // our words (its own go to the logs): its owner's notice
+                // tells them (`said::wont_start`, FIN-1237)
+                let said = if no_room { format!(": {NO_ROOM}") } else { String::new() };
                 self.failed(format!("its container kept stopping: start {generation} stopped before it was ready{said}"), now_ms);
             }
             // stopped unasked while idle, all it did kept: a sleep

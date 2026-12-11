@@ -106,7 +106,7 @@ fn simulated_interleavings_keep_the_invariants() {
                     3 => Event::Opened { socket: if rng(&mut seed).is_multiple_of(2) { Socket::Tab } else { Socket::Keepalive } },
                     4 => Event::Closed { socket: if rng(&mut seed).is_multiple_of(2) { Socket::Tab } else { Socket::Keepalive } },
                     5 => Event::Asleep { generation: g },
-                    6 => Event::Exited { generation: g, why: None },
+                    6 => Event::Exited { generation: g, no_room: false },
                     7 => Event::AlwaysOn { on: rng(&mut seed).is_multiple_of(4) },
                     8 if rng(&mut seed).is_multiple_of(3) => Event::Sleep,
                     9 => Event::SnapshotFailed { generation: g, why: "sim".into() },
@@ -359,7 +359,7 @@ fn simulated_interleavings_keep_the_invariants() {
                         // a report of its own, may come before it or after
                         pending.push(Event::Asleep { generation: *g });
                         if rng(&mut seed).is_multiple_of(2) {
-                            pending.push(Event::Exited { generation: *g, why: None });
+                            pending.push(Event::Exited { generation: *g, no_room: false });
                         }
                     }
                     Action::Look { generation: g } => {

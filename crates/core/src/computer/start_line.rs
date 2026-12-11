@@ -699,7 +699,7 @@ mod tests {
         // so its line is written once the wait passed, and not before
         d.saved_awake("b1a");
         d.apply(Event::Opened { socket: Socket::Keepalive });
-        let s = d.apply(Event::Exited { generation: g2, why: None });
+        let s = d.apply(Event::Exited { generation: g2, no_room: false });
         let s = d.owed(&s);
         let (g3, _) = d.start(&s, Outcome::Ready);
         d.c.now += TURN_WAIT_MS - 2_000;
@@ -726,7 +726,7 @@ mod tests {
         // no snapshot taken); then a start that fails, and its retry: a
         // line each, the retry's times from the wake that asked for both
         d.saved_awake("b2");
-        let s = d.apply(Event::Exited { generation: g3, why: None });
+        let s = d.apply(Event::Exited { generation: g3, no_room: false });
         assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && s.ended.is_some_and(|e| e.by == LifeEnd::Sleep && e.saved), "a host's stop of it idle and saved: {s:?}");
         let s = d.wake(Wake::Owner);
         let (g4, s) = d.start(&s, Outcome::Fails(Failed::Start));
@@ -920,7 +920,7 @@ mod tests {
         // an hour on, its container stops under a turn: a start of its own
         d.c.now += 3_600_000;
         d.apply(Event::Opened { socket: Socket::Keepalive });
-        let s = d.apply(Event::Exited { generation: g1, why: None });
+        let s = d.apply(Event::Exited { generation: g1, no_room: false });
         let s = d.owed(&s);
         let (g2, _) = d.start(&s, Outcome::Ready);
         d.turn();
@@ -948,7 +948,7 @@ mod tests {
         assert!(matches!(d.c.life.phase, Phase::Awake { .. }) && d.starts.asked.is_none(), "{:?}", d.starts.asked);
         d.wake(Wake::Owner);
         d.apply(Event::Opened { socket: Socket::Keepalive });
-        let s = d.apply(Event::Exited { generation: g3, why: None });
+        let s = d.apply(Event::Exited { generation: g3, no_room: false });
         let s = d.owed(&s);
         let (g4, _) = d.start(&s, Outcome::Ready);
         d.turn();

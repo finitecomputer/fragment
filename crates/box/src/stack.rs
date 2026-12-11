@@ -445,8 +445,10 @@ pub fn celld_tools(config: &Config, release: &Release, node_mib: Option<u64>) ->
 
 /// What the box sets for its node's celld: its egress (`egress_settings`),
 /// its handlers' budget (`HANDLER_BUDGET_S`), that its computers outlive
-/// the node's process (`KEEP_VAR`), and the memory it may use, its share
-/// of the machine (`Split`), when the split is sound.
+/// the node's process (`KEEP_VAR`), and the memory it may use
+/// (`MEMORY_VAR`): its share of the machine (`Split`), or all of it while
+/// the split is unsound, never what the box's own environment holds (none
+/// only when the machine's memory can't be read).
 pub fn celld_settings(config: &Config, node_mib: Option<u64>) -> Result<Vec<(String, String)>> {
     let mut settings = egress_settings(config)?;
     settings.push((HANDLER_BUDGET_VAR.into(), HANDLER_BUDGET_S.to_string()));
@@ -504,12 +506,17 @@ impl Split {
     }
 }
 
-/// The machine's memory (`meminfo`'s `MemTotal`) and the engine's budget
-/// for computers (its config's `memory_mib_max`), split (`Split::of`).
-pub fn memory_split(engine_config: &Path, meminfo: &Path) -> Result<Split> {
+/// The machine's memory, MiB (`meminfo`'s `MemTotal`).
+pub fn machine_mib(meminfo: &Path) -> Result<u64> {
     let read = fs::read_to_string(meminfo).with_context(|| format!("read {}", meminfo.display()))?;
     let kib = read.lines().find_map(|l| l.strip_prefix("MemTotal:")).and_then(|r| r.trim().strip_suffix("kB")).and_then(|n| n.trim().parse::<u64>().ok());
-    let machine_mib = kib.with_context(|| format!("{} names no MemTotal in kB", meminfo.display()))? / 1024;
+    Ok(kib.with_context(|| format!("{} names no MemTotal in kB", meminfo.display()))? / 1024)
+}
+
+/// The machine's memory (`machine_mib`) and the engine's budget for
+/// computers (its config's `memory_mib_max`), split (`Split::of`).
+pub fn memory_split(engine_config: &Path, meminfo: &Path) -> Result<Split> {
+    let machine_mib = machine_mib(meminfo)?;
     let engine: serde_json::Value = serde_json::from_slice(&fs::read(engine_config).with_context(|| format!("read {}", engine_config.display()))?).with_context(|| format!("{} is not JSON", engine_config.display()))?;
     let computers_mib = engine.get("memory_mib_max").and_then(|v| v.as_u64()).with_context(|| {
         format!("{} names no \"memory_mib_max\": how much memory its computers may take isn't known, so the box can't keep the rest for chats and pages. Set it (install.md Step 4) and restart the engine", engine_config.display())
@@ -646,11 +653,18 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     until_answers(ENGINE_WAIT, || engine.check())?;
     // a split that overfills the machine is `check`'s to refuse: a start
     // says so and goes on, its node drawing its lines in the whole machine
-    // as before, rather than leave the box down after an upgrade
+    // as before, rather than leave the box down after an upgrade. Either
+    // way the box tells celld its share, so a `MEMORY_VAR` the box's own
+    // environment holds never reaches it; only a machine whose memory it
+    // can't read leaves celld to find its own, as celld does
     let split = memory_split(Path::new(ENGINE_CONFIG), Path::new(MEMINFO))
         .inspect_err(|e| println!("fragment-box: warning: {e:#}. Until then chats and pages take their lines from the whole machine, and may be refused while computers are busy"))
         .ok();
-    let tools = celld_tools(config, release, split.map(|s| s.node_mib))?;
+    let node_mib = match split {
+        Some(split) => Some(split.node_mib),
+        None => machine_mib(Path::new(MEMINFO)).inspect_err(|e| println!("fragment-box: warning: {e:#}: its node finds its memory itself")).ok(),
+    };
+    let tools = celld_tools(config, release, node_mib)?;
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
     }
@@ -1162,7 +1176,7 @@ mod tests {
     fn the_node_gives_handlers_one_alarms_wall() {
         let root = scratch();
         let config = config(&root);
-        let settings = celld_settings(&config, None).unwrap();
+        let settings = celld_settings(&config, Some(5_771)).unwrap();
         let budget: u64 = settings.iter().find(|(k, _)| k == HANDLER_BUDGET_VAR).map(|(_, v)| v.parse().unwrap()).expect("the budget is set");
         assert_eq!(budget, 960, "one drive of 15 minutes, and a minute");
         assert!(budget * 1_000 > ALARM_WALL_MS as u64 && budget > 300);
@@ -1202,7 +1216,9 @@ mod tests {
         assert!(format!("{:#}", memory_split(&engine, &meminfo).unwrap_err()).contains("MemTotal"));
         let config = config(&root);
         assert!(celld_settings(&config, Some(5_771)).unwrap().contains(&(MEMORY_VAR.to_string(), "5771".to_string())));
-        assert!(!celld_settings(&config, None).unwrap().iter().any(|(k, _)| k == MEMORY_VAR), "no share, none told: celld takes the machine");
+        assert!(!celld_settings(&config, None).unwrap().iter().any(|(k, _)| k == MEMORY_VAR), "a machine whose memory can't be read: celld finds its own");
+        fs::write(&meminfo, "MemTotal:       14298344 kB\n").unwrap();
+        assert_eq!(machine_mib(&meminfo).unwrap(), 13_963, "an unsound split's node is told the whole machine");
         fs::remove_dir_all(&root).unwrap();
     }
 

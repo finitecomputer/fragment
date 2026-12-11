@@ -596,7 +596,7 @@ mod tests {
         assert_eq!(s.actions, vec![Action::Stop { generation: g, saved: true }], "its stop, again");
         // its container exits as it is signalled: the stop reports that
         // itself, and its end is the sleep's, saved
-        assert!(l.apply(Event::Exited { generation: g, why: None }, at + 5_000 + SLEEP_DEADLINE_MS).actions.is_empty());
+        assert!(l.apply(Event::Exited { generation: g, no_room: false }, at + 5_000 + SLEEP_DEADLINE_MS).actions.is_empty());
         let s = l.apply(Event::Asleep { generation: g }, at + 5_100 + SLEEP_DEADLINE_MS);
         assert_eq!(s.ended, Some(Ended { generation: g, by: LifeEnd::Sleep, saved: true, at_ms: at + 5_100 + SLEEP_DEADLINE_MS, restart: false, quiet: true, unchanged: true }));
         // a lifecycle stored mid-sleep before saves were its own reads as in

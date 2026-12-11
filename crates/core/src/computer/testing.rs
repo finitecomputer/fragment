@@ -150,7 +150,7 @@ impl Computer {
     /// Its container stops on its own: the start that follows (its
     /// owner's wake, when nothing wanted it).
     pub(super) fn crash(&mut self) -> u64 {
-        let mut s = self.apply(Event::Exited { generation: self.life.generation(), why: None });
+        let mut s = self.apply(Event::Exited { generation: self.life.generation(), no_room: false });
         if matches!(self.life.phase, Phase::Asleep { .. }) {
             s = self.apply(Event::Wake { why: Wake::Owner });
         }

@@ -643,9 +643,17 @@ Chats, pages and apps then have no room once computers are busy, and the
 box answers them "the server is busy right now".
 
 **Fix:** set `memory_mib_max` in `/etc/sandcastle/engine.json` to at most
-the number `check` gives, and restart the engine
-([Step 4](install.md#step-4-the-sandcastle-engine)). Or give the box more
-memory, as above.
+the number `check` gives ([Step 4](install.md#step-4-the-sandcastle-engine)).
+Then stop Fragment, restart the engine, and start Fragment again, so chats
+and pages get their share:
+
+```sh
+sudo systemctl stop fragment-box
+sudo systemctl restart sandcastle-engine
+sudo systemctl start fragment-box
+```
+
+Or give the box more memory, as above.
 
 ### An agent's computer won't start: "There's no room on its server for another computer right now"
 
