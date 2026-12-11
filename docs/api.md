@@ -23,6 +23,10 @@ Any route may answer:
   `Retry-After: 3` and `no-store`, reloading itself after three seconds.
 - 500 `schema_refused`: a platform object refuses its code's schema
   (docs/MODEL.md, Schemas); the message names the object and why.
+- 503 `node_full`, "the server is busy right now; try again shortly": the
+  runtime would not run one of the platform's objects the request needed
+  (Cloudflare's overloaded Durable Object, a self-hosted box with no room
+  left for it). Nothing ran in it; ask again shortly.
 
 ## Configuration
 
@@ -1022,7 +1026,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`, `calendar`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex`, `slack` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
+| `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`, `calendar`, `google-calendar`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex`, `slack` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
 | `GET /api/fragments` | any signer | → `FragmentList` (docs/wire, `fragments.list`): a `ListedFragment` row for each fragment they hold a role on. `limits` (`UploadLimits`), what a message of theirs may carry. An agent's `?for=<id>` lists that identity's, as the agent acts with them, with the agent's own `limits` |
 | `GET /api/fragments/watch` | any signer; the shell's session with the platform's exact `Origin` | a WebSocket of `ListWatchFrame`s (docs/wire, `fragments.watch`). A fragment's page is refused like no one (401). At most `LIST_WATCHERS_MAX` a list (429). Not for `for` |
 | `PUT /api/fragments/{name}/archived` | any signer with a role on it | `SetArchived` → `Archived` (docs/wire): their own view, in their list's row only. It goes when they leave, or the fragment is made again. No role, none, or a bare label 404; a bad body 400. Not for `for` |
@@ -1066,7 +1070,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `GET /api/f/{name}/events?since=` or `?tail=` | viewer | → `{events: [{id, at, kind, summary, data}]}`, oldest first: after `since`, or the newest `tail` (1 to `EVENTS_PAGE`; else, or with `since`, 400). `AUDIT_KEPT` kept |
 | `POST /api/f/{name}/ops/{op}` | the operation's role | `{id, input}` → `{result, replayed}`; a job's `result` is `{run, status}`. An `input` with an object whose first key, keys sorted, is `$serde_json::private::RawValue` is 400: serde_json keeps that key for itself, and will not keep such JSON as raw JSON (`fragment_proto::kept_raw`); so are a record's body (a post, an app's or a job's publish) and a scheduled record |
 | `GET /api/f/{name}/runs?status=&op=&limit=` | viewer | → `{runs: [{id, op, via, trigger, principal, status, attempt, depth, createdAt, finishedAt, error}], counts, paused}`, newest first (30, at most 200); `counts`: how many runs of each status, of every row, `op`'s alone when it names one |
-| `GET /api/f/{name}/runs/{id}` | viewer | → one run with `input` and `output`. A channel's run whose channel the asker may not read (or no longer declared) withholds `input` and `error` (`withheld: true`). `output` is the app's own answer, shown to viewers whatever it copied |
+| `GET /api/f/{name}/runs/{id}` | viewer | → one run with `input` and `output`. A channel's run whose channel the asker may not read (or no longer declared) withholds `input` and `error` (`withheld: true`). `output` is the app's own answer, shown to viewers whatever it copied — except on an `ephemeral: true` job. Its input and error are private to the initiator. Success discards the input and makes the output available to the initiator for 60 seconds |
 | `POST /api/f/{name}/replay` | editor | `{run}` → `{ok, run, attempt}`: a `held` or `blocked` run again |
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
@@ -1422,10 +1426,17 @@ does not ship is never answered from its repo (Serving).
   and tabs, no other control character) says what the operation does and
   answers. Anything else is refused at deploy, naming the operation. A
   described operation is a `fragment mcp` tool.
-- `ephemeral: true` (a mutation only; refused at deploy elsewhere): its
-  calls leave no ledger row, pending row or `ops` record, so an id runs
-  again with any input, and it may not publish, push or write files (422).
-  For a latest-value write sent often.
+- `ephemeral: true` (mutations and jobs; refused on queries at deploy):
+  on a mutation, its calls leave no ledger row, pending row or `ops`
+  record, so an id runs again with any input, and it may not publish, push
+  or write files (422) — for a latest-value write sent often. On a job,
+  success discards the input, retaining the call ID and hash for retries.
+  Only the initiating caller (including a direct asker) can read the output
+  during the 60 seconds after success. The alarm clears it on expiry.
+  Failed runs retain input for replay under normal retention. Input and
+  error details stay private to the initiator, as does retrying the run
+  (the owner can retry the app’s own triggers). Changing the manifest
+  cannot make an earlier private run public.
 - `channels` declares the app's channels and their `read` role (default
   `viewer`); `events`, `ops` and `inbox` are built in (viewers read them).
   At most `CHANNELS_MAX`. A channel may also say:
@@ -2143,7 +2154,9 @@ steps:
   principal, its id `job:<run>:<step>`. Calling a job starts it (`{run,
   status}`), one hop deeper.
 - `job.fetch(url, {method, headers, body, blob?, keep?})` → `{status, ok, headers,
-  text(), json(), blob}`, the app's one way out. `{{NAME}}` in a header value,
+  text(), json(), blob, connectionScopes?}`, the app's one way out. A fetch
+  using a lent connection also reports its granted scopes (empty when
+  unknown), so apps can account for read-only access. `{{NAME}}` in a header value,
   or in the URL's path or query, is the secret `NAME`, filled at the
   egress toward its hosts only (Control API); a fetch elsewhere fails the
   step, naming both. A URL's is percent-encoded as it goes in, a value
@@ -2207,7 +2220,7 @@ steps:
   one git commit on `main`, checking every entry's optional `expect` before
   committing, and resolves to `{ commit }`.
 
-`job.principal`, `job.agent`, `job.role`, `job.run`, `job.attempt`, `job.via` (`call`,
+`job.principal`, `job.agent`, `job.role`, `job.run`, `job.runKey` (globally unique across the fleet and across a deleted fragment's reincarnations), `job.attempt`, `job.via` (`call`,
 `job`, `cron`, `channel`, `files`, `installed`, `woke`) and `job.fragment` say who and which
 (`job.principal` and `job.agent` as `call.principal` and `call.agent`: an
 agent's run on someone else's ask is theirs, beside that agent);
@@ -2573,7 +2586,10 @@ authorization is browser-bound (docs/pipes-browser-binding.md).
 | `PUT /api/connections/{provider}/accounts/{account}` | a person | `{nickname?: "<text>" \| null, default?: true \| false}` → `{provider, account, ok: true}`: sets or clears an optional nickname (up to 40 printable non-control characters) and/or marks or clears this account as the provider's default (making one default clears any previous default for that provider). Provider not offered 404; single-account provider 400; account not theirs 404; empty body or invalid nickname 400. Updates their computer |
 | `POST /api/connections/{provider}/authorize` | the shell's session (a signed key 403) | a connection's `{access: "read" \| "write"}`, the access the person picked of those its row offers (none, or `read` where it offers `write` alone, 400: never assumed), and beside it, on a row of several accounts, `{add: true}` (400 at `accounts_max`) or `{account: "<id>"}` (not theirs 404); an own key's `{}` → `{provider, url}` and a host-only state cookie. A connection's state, its session binding and S256 verifier are kept ten minutes; an own key's sign-in uses their Vault, `fragment_own_key` and PKCE. No `connection_oauth`: `not_connected`, no vendor call. Not offered 404; a provider with no sign-in 400 |
 | `GET /api/connections/{provider}/callback?code=&state=` | the browser that began it, on the platform host, with its state cookie and the **same live session** | → HTML with no credentials: the code exchanged once and the grant imported into the person's Pipes account with exactly the scopes it holds (an own key's sealed in their Vault); of several accounts, a grant of one already connected (its ID token's `sub`) reauthorizes it. A failure is 303 to `?refused=<word>`: `elsewhere`, `signed-out`, `declined`, `not-under-way`, `code-refused`, `no-scopes`, `one-account`, `account-limit`, `finishing`, `no-key`. Another host 404 |
-| `DELETE /api/connections/{provider}[?account=<id>]` | a person | → `{provider, account?, state, revoked}`: a connection disconnected (of several, the one named; none named with several 400; `account` on a row of one 400; an id not theirs 404). The account is fenced first, so no connect begun before lands after (while one is importing: 429, asked again); its grant revoked at the row's `revoke` endpoint (RFC 7009) when it names one, then deleted at Pipes; the computer told. `revoked`: the provider answered 200. Another kind 400 |
+| `DELETE /api/connections/{provider}[?account=<id>]` | a person | → `{provider, account?, state, revoked}`: a connection disconnected (of several, the one named; none named with several 400; `account` on a row of one 400; an id not theirs 404). The account is fenced first, so no connect begun before lands after (while one is importing: 429, asked again); its grant revoked at the row's `revoke` endpoint (RFC 7009) when it names one, then deleted at Pipes; any app lends targeting that account revoked in the person's Vault; the computer told. `revoked`: the provider answered 200. Another kind 400 |
+| `GET /api/connections/lends[?app=<name>&provider=<p>]` | a person | → `ConnectionLendList {lends: [{app, key, provider, account?, accountLabel?, grantedAt}]}` (FIN-1101): every connected-account lend granted to their own apps (never a token) |
+| `PUT /api/connections/{provider}/apps/{app}` | a person | `LendConnection {key, account?, life?, approval?}` → `ConnectionLend`: lends one of the person's connected accounts at `provider` (`account` required when the provider supports several accounts) to their own private (`only_you`, no `OthersWrote`, no `Unmade`) app `app`, bound to its current life (`npub`, 409 if a supplied `life` does not match), under placeholder `{{KEY}}`. Pass the selected account’s `approval` from `GET /api/connections` to refuse a changed account or permissions (409). A changed grant or replacing a single account requires a fresh lend. Refuses conflict with an existing Vault secret lend (409), non-owned or shared apps (403), or disconnected/fenced accounts (404/409) |
+| `DELETE /api/connections/{provider}/apps/{app}/{key}` | a person | → `ConnectionLendRemoved {provider, app, key, removed}`: revokes the lend immediately so new job fetches through it fail |
 | `PUT /api/connections/{provider}/key` | a person | `{key}` (1 to 4096 printable characters, no space) → `{provider, state: "set"}`: an own key, sealed in their Vault; another kind 400 |
 | `DELETE /api/connections/{provider}/key` | a person | → `{provider, state: "not_set"}` |
 

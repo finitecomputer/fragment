@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use super::jobs::jobs_fragment;
+use super::jobs::{jobs_fragment, settle, started};
 use crate::api::Api;
 use crate::Suite;
 
@@ -107,7 +107,11 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     s.commit(&custom_made, &[("fragment.json", Some(CUSTOM_CAL_MANIFEST)), ("app.mjs", Some(CUSTOM_CAL_APP))]);
     s.deploy(&custom_made);
 
-    let session = api.sign_in(&crate::cli_email(&fragment_core::npub::encode(keys.pubkey_hex()))?)?;
+    // FIN-1102: a live `google-calendar` connector fragment lent the owner's Google account
+    let email = crate::cli_email(&fragment_core::npub::encode(keys.pubkey_hex()))?;
+    let session = api.sign_in(&email)?;
+    s.workos.connect(&email, crate::SWAP_CONNECTION, true);
+    s.workos.grant(&email, crate::SWAP_CONNECTION, &["https://www.googleapis.com/auth/calendar", "openid"]);
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = b.open(&format!("{}/settings", api.base))?;
     b.viewport(&page, 1280, 900, false)?;
@@ -115,23 +119,53 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let order = b.eval(&page, "[...document.querySelectorAll('#history-link, #apps-link, #schedules-link, #settings')].map((e) => e.id)")?;
     s.ok("the sidebar's Schedules is below Apps and above Settings", order == json!(["history-link", "apps-link", "schedules-link", "settings"]), &order);
     b.click(&page, "#schedules-link")?;
+    // Start with the person's existing connection. Only the Allow press
+    // creates a private fragment and grants it use of that account.
+    anyhow::ensure!(b.until(&page, "!!document.querySelector('.schedules-rail-add')", wait), "missing Add calendar");
+    b.click(&page, ".schedules-rail-add")?;
+    anyhow::ensure!(b.until(&page, "!!document.querySelector('.calendar-setup [data-provider=google]')", wait), "missing Google setup");
+    b.click(&page, ".calendar-setup [data-provider=google]")?;
+    let grants = "/api/connections/lends?provider=google";
+    let before = api.signed(&keys, "GET", grants, None)?;
+    s.ok("choosing a calendar provider alone never grants access", before.body["lends"] == json!([]), &before);
+    let setup_shots = std::env::var_os("FRAGMENT_FIN1102_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(|| s.dir("calendar-setup"));
+    std::fs::create_dir_all(&setup_shots)?;
+    for (width, height, mobile) in [(390, 844, true), (1280, 900, false)] {
+        b.viewport(&page, width, height, mobile)?;
+        for scheme in ["dark", "light"] {
+            b.color_scheme(&page, scheme)?;
+            b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")?;
+            let fits = b.eval(&page, "(() => { const d = document.querySelector('.calendar-setup'); return d.open && d.scrollWidth <= d.clientWidth && !!d.querySelector('button.primary') && !d.querySelector('input'); })()")?;
+            s.ok("calendar consent fits and needs no technical key", fits == json!(true), &fits);
+            b.screenshot(&page, &setup_shots.join(format!("google-{width}-{scheme}.png")))?;
+        }
+    }
+    b.click(&page, ".calendar-setup button.primary")?;
+    let approved = b.until(&page, "!document.querySelector('.calendar-setup[open]') || !!document.querySelector('.calendar-setup .form-error')?.textContent", wait);
+    let lent = api.signed(&keys, "GET", grants, None)?;
+    s.ok(
+        "Google setup grants the private connector the selected account",
+        approved && lent.body["lends"].as_array().is_some_and(|l| l.len() == 1) && lent.body["lends"][0]["key"] == "GOOGLE_TOKEN",
+        b.eval(&page, "document.querySelector('.calendar-setup .form-error')?.textContent || 'closed'")?,
+    );
+    let gcal = lent.body["lends"][0]["app"].as_str().context("Google calendar was not connected")?.to_string();
 
-    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds Calendar Source events
+    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds native & live Google Calendar events
     let cal_ready = b.until(
         &page,
-        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && document.querySelectorAll('.schedules-ev-block').length >= 1 && document.querySelectorAll('.schedules-allday-bar').length >= 1",
+        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Design review')) && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Google Sync Review')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('v1.4 Launch')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('Google Offsite'))",
         wait,
     );
     s.ok(
-        "Schedules opens on Calendar with Repeating Band, native calendar event block, and custom read-only all-day bar",
+        "Schedules opens on Calendar with Repeating Band, native calendar, custom read-only source, and live Google Calendar events",
         cal_ready,
-        b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length, evs: document.querySelectorAll('.schedules-ev-block').length, allDay: document.querySelectorAll('.schedules-allday-bar').length })")?,
+        b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length, evs: [...document.querySelectorAll('.schedules-ev-block')].map((e) => e.textContent), allDay: [...document.querySelectorAll('.schedules-allday-bar')].map((e) => e.textContent) })")?,
     );
-    let rail_has_both = b.eval(
+    let rail_has_all = b.eval(
         &page,
-        "(() => { const t = document.querySelector('.schedules-rail')?.textContent || ''; return t.includes('Personal') && t.includes('Ship dates') && t.includes('Read-only'); })()",
+        "(() => { const t = document.querySelector('.schedules-rail')?.textContent || ''; return t.includes('Personal') && t.includes('Ship dates') && t.includes('Work') && t.includes('Holidays') && t.includes('Read-only'); })()",
     )?;
-    s.ok("Schedules rail shows both the native calendar and custom read-only calendar source", rail_has_both == json!(true), b.eval(&page, "document.querySelector('.schedules-rail')?.textContent")?);
+    s.ok("Schedules rail shows native, custom read-only, and live Google Calendar sources", rail_has_all == json!(true), b.eval(&page, "document.querySelector('.schedules-rail')?.textContent")?);
     // Daily pins are looked for in next week, all of it ahead: a week starts
     // Monday and its past shows only runs that happened, so late on a Sunday
     // this week holds none (and this lane records no runs).
@@ -151,15 +185,29 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.click(&page, "#schedules-page .schedules-today")?;
     b.until(&page, "!!document.querySelector('.schedules-day-head.today')", wait);
     // Capture real Calendar screenshots at 1280 and 390, light and dark
+    let extra_shots = std::env::var("FRAGMENT_FIN1102_SHOTS").ok().map(std::path::PathBuf::from);
+    if let Some(dir) = &extra_shots {
+        std::fs::create_dir_all(dir)?;
+    }
     for (scheme, name) in [("light", "calendar-1280-light.png"), ("dark", "calendar-1280-dark.png")] {
         b.color_scheme(&page, scheme)?;
-        b.screenshot(&page, &shots.join(name))?;
+        let _ = b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+        let p = shots.join(name);
+        b.screenshot(&page, &p)?;
+        if let Some(dir) = &extra_shots {
+            std::fs::copy(&p, dir.join(name))?;
+        }
     }
     b.viewport(&page, 390, 844, true)?;
     let cal_fits = b.until(&page, "document.documentElement.scrollWidth <= innerWidth", wait);
     for (scheme, name) in [("light", "calendar-390-light.png"), ("dark", "calendar-390-dark.png")] {
         b.color_scheme(&page, scheme)?;
-        b.screenshot(&page, &shots.join(name))?;
+        let _ = b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+        let p = shots.join(name);
+        b.screenshot(&page, &p)?;
+        if let Some(dir) = &extra_shots {
+            std::fs::copy(&p, dir.join(name))?;
+        }
     }
     s.ok("Calendar fits cleanly at 390px phone width", cal_fits, b.eval(&page, "({ sw: document.documentElement.scrollWidth, iw: innerWidth })")?);
     b.color_scheme(&page, "light")?;
@@ -189,7 +237,9 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let editor_open = b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
     b.eval(
         &page,
-        "(() => { const i = document.querySelector('.schedules-ev-form input[type=\"text\"]'); i.value = 'Coffee chat'; i.dispatchEvent(new Event('input', { bubbles: true })); })()",
+        &format!(
+            "(() => {{ const sel = document.querySelector('.schedules-ev-form select'); sel.value = 'cal:{native_cal}:personal'; sel.dispatchEvent(new Event('change', {{ bubbles: true }})); const i = document.querySelector('.schedules-ev-form input[aria-label=\"Event title\"]'); i.value = 'Coffee chat'; i.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()"
+        ),
     )?;
     b.click(&page, ".schedules-ev-form button[type='submit']")?;
     let created_visible = b.until(
@@ -198,6 +248,103 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
         wait,
     );
     s.ok("creating an event from Schedules saves it to the native calendar and renders it on the grid", editor_open && created_visible, b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].map((e) => e.textContent)")?);
+
+    // FIN-1102: Create an event in Google Calendar with an invited attendee right from Schedules UI
+    b.click(&page, ".schedules-new-ev-btn")?;
+    b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
+    b.eval(
+        &page,
+        &format!(
+            "(() => {{ const sel = document.querySelector('.schedules-ev-form select'); sel.value = 'cal:{gcal}:primary'; sel.dispatchEvent(new Event('change', {{ bubbles: true }})); const t = document.querySelector('.schedules-ev-form input[aria-label=\"Event title\"]'); t.value = 'Q4 Launch Review'; t.dispatchEvent(new Event('input', {{ bubbles: true }})); const a = document.querySelector('.schedules-ev-form input[aria-label=\"Attendees\"]'); a.value = 'alex@example.com'; a.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()"
+        ),
+    )?;
+    b.click(&page, ".schedules-ev-form button[type='submit']")?;
+    let gcal_created_visible = b.until(
+        &page,
+        "document.querySelector('.schedules-popover').hidden && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Q4 Launch Review'))",
+        wait,
+    );
+    let gcal_events_now = s.google_calendar.events("primary");
+    let created_in_google = gcal_events_now.iter().any(|e| {
+        e["summary"] == "Q4 Launch Review"
+            && e["attendees"].as_array().is_some_and(|a| a.iter().any(|x| x["email"] == "alex@example.com"))
+    });
+    s.ok(
+        "creating a Google Calendar event from Schedules with an attendee lands live in Google with sendUpdates=all",
+        gcal_created_visible && created_in_google && s.google_calendar.last_send_updates().as_deref() == Some("all"),
+        json!({ "visible": gcal_created_visible, "sendUpdates": s.google_calendar.last_send_updates(), "googleEvents": gcal_events_now }),
+    );
+
+    // Edit and delete that Google Calendar event from Schedules -> updates land live in Google
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('Q4 Launch Review'))?.click()")?;
+    b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'Q4 Launch Review'", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-popover button')].find((x) => x.textContent === 'Edit')?.click()")?;
+    b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
+    b.eval(&page, "(() => { const t = document.querySelector('.schedules-ev-form input[aria-label=\"Event title\"]'); t.value = 'Q4 Launch Final'; t.dispatchEvent(new Event('input', { bubbles: true })); })()")?;
+    b.click(&page, ".schedules-ev-form button[type='submit']")?;
+    let gcal_edited = b.until(&page, "document.querySelector('.schedules-popover').hidden && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Q4 Launch Final'))", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('Q4 Launch Final'))?.click()")?;
+    b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'Q4 Launch Final'", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-popover button')].find((x) => x.textContent === 'Delete')?.click()")?;
+    b.until(&page, "document.querySelector('.schedules-popover')?.textContent.includes('Delete this event?')", wait);
+    b.eval(&page, "document.querySelector('.schedules-popover button.danger')?.click()")?;
+    let gcal_deleted = b.until(&page, "document.querySelector('.schedules-popover').hidden && ![...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Q4 Launch Final'))", wait);
+    let gone_in_google = !s.google_calendar.events("primary").iter().any(|e| e["summary"] == "Q4 Launch Final" || e["summary"] == "Q4 Launch Review");
+    s.ok(
+        "editing and deleting a Google Calendar event from Schedules updates Google Calendar live",
+        gcal_edited && gcal_deleted && gone_in_google,
+        json!({ "edited": gcal_edited, "deleted": gcal_deleted, "goneInGoogle": gone_in_google }),
+    );
+
+    // FIN-1102: Read-only Google scope refusal + revoking the lend cuts off Google Calendar access immediately
+    s.google_calendar.set_read_only(true);
+    let ro_start = api.op(
+        &keys,
+        &gcal,
+        "add",
+        "gcal-ro-check",
+        json!({ "title": "Blocked write", "start": day_ms + 13 * 3_600_000, "end": day_ms + 14 * 3_600_000 }),
+    )?;
+    let ro_run = settle(api, &keys, &gcal, started(&ro_start), &["succeeded", "held"], wait);
+    s.google_calendar.set_read_only(false);
+    s.ok(
+        "Google read-only scope refusal (403 insufficientPermissions) surfaces clear reconnect guidance",
+        ro_run["status"] == "held"
+            && ro_run["error"].as_str().is_some_and(|e| e.contains("read-only") && e.contains("Read and write")),
+        &ro_run,
+    );
+
+    // The provider still reports owner/editor rights. A read-only OAuth
+    // grant overrides that ACL, even when the same person owns the calendar.
+    s.workos.grant(&email, crate::SWAP_CONNECTION, &["https://www.googleapis.com/auth/calendar.readonly", "openid"]);
+    let relend = api.signed(&keys, "PUT", &format!("/api/connections/{}/apps/{gcal}", crate::SWAP_CONNECTION), Some(&json!({ "key": "GOOGLE_TOKEN" })))?;
+    let listing = api.op(&keys, &gcal, "calendars", "readonly-list", json!({}))?;
+    let readonly = settle(api, &keys, &gcal, started(&listing), &["succeeded", "held"], wait);
+    let output = &readonly["output"];
+    s.ok("a read-only connection offers no editing even on the owner's calendar",
+        relend.status == 200 && readonly["status"] == "succeeded"
+            && output["calendars"].as_array().is_some_and(|cs| !cs.is_empty() && cs.iter().all(|c| c["writable"] == false))
+            && ["create", "update", "delete"].iter().all(|op| output["capabilities"][*op] == false),
+        &readonly);
+
+    let unlend = api.signed(&keys, "DELETE", &format!("/api/connections/{}/apps/{gcal}/GOOGLE_TOKEN", crate::SWAP_CONNECTION), None)?;
+    let calls_before_revoked = s.google_calendar.calls();
+    let revoked_start = api.op(
+        &keys,
+        &gcal,
+        "events",
+        "gcal-revoked-check",
+        json!({ "from": day_ms, "to": day_ms + 86_400_000 }),
+    )?;
+    let revoked_run = settle(api, &keys, &gcal, started(&revoked_start), &["succeeded", "held"], wait);
+    s.ok(
+        "revoking the Google connection lend immediately stops the connector without reaching Google",
+        unlend.status == 200
+            && unlend.body["removed"] == true
+            && revoked_run["status"] == "held"
+            && s.google_calendar.calls() == calls_before_revoked,
+        json!({ "unlend": unlend.body, "run": revoked_run, "callsBefore": calls_before_revoked, "callsAfter": s.google_calendar.calls() }),
+    );
 
     // Click Repeating Band bar -> popover opens with Pause control and no Delete button
     b.click(&page, ".schedules-repeat-bar")?;

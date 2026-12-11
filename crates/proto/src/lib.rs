@@ -719,8 +719,11 @@ pub enum ErrorCode {
     /// 507: the app's database is at its cap (`limits::APP_DB_MAX_BYTES`);
     /// the mutation was rolled back.
     StorageFull,
-    /// 503: the app is answering as many calls at once as the runtime lets
-    /// it (a dynamic worker's concurrency limit); try again shortly.
+    /// 503: the runtime takes on no more work just now: the app is
+    /// answering as many calls at once as the runtime lets it (a dynamic
+    /// worker's concurrency limit), or the server has no room to run one
+    /// of the platform's objects (an overloaded Durable Object, a
+    /// self-hosted box out of memory). Nothing ran; try again shortly.
     NodeFull,
     /// 503: the computer won't wake (its starts kept failing); its owner
     /// can wake it to try again.
@@ -2236,8 +2239,10 @@ pub struct OpDecl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub input: Option<Value>,
-    /// A mutation whose calls leave no ledger row (`"ephemeral": true`):
-    /// no replay (the same id runs again) and no effects (docs/api.md, Apps).
+    /// Ephemeral operation (`"ephemeral": true`, docs/api.md, Apps):
+    /// on a mutation, leaves no ledger row (no replay, no effects);
+    /// on a job, restricts `runs.output` to the initiating caller for a short
+    /// delivery window (60s) and scrubs `output` to NULL at rest on expiry.
     #[serde(default, skip_serializing_if = "is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub ephemeral: bool,

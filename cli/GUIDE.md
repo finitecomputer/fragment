@@ -236,6 +236,10 @@ lists their templates:
 - `calendar`: a personal or shared calendar implementing the Calendar
   Source v1 contract (`docs/calendar-source.md`); overlays into Schedules
   automatically.
+- `google-calendar`: live Google Calendar connector implementing Calendar
+  Source v1 (`docs/calendar-source.md`) using a lent Google connection
+  (`GOOGLE_TOKEN`); reads and writes Google Calendar live without
+  mirroring events.
 - `board`: an agent's designs side by side on one live canvas: pages at
   desktop, tablet and phone widths, and screenshots; a frame you change
   redraws on every open board. Its README.md, "Making frames (for
@@ -247,7 +251,7 @@ lists their templates:
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
-`inbox`, `calories`, `doc`, `calendar` is copied in as its first commit (`board`,
+`inbox`, `calories`, `doc`, `calendar`, `google-calendar` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
@@ -1374,6 +1378,9 @@ fragment create <name> [--visibility V] [--template T [--title T]] [--show-token
 fragment inbox <name> --payload JSON [--source S]   # the token from $FRAGMENT_INBOX_TOKEN, else stdin
 fragment connection accounts <connection>   # list connected accounts this agent may use (multi-account providers)
 fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR] [--account SELECTOR]   # a connected service's API, as an agent
+fragment connection lends [--app <name>] [--provider <provider>]   # connected accounts lent to your private apps
+fragment connection lend <provider> <app> <key> [--account <id>]   # lend a connected account to an owned private app as {{<key>}}
+fragment connection unlend <provider> <app> <key>                  # revoke a connected-account lend from an app
 fragment list                            fragment rotate <name> [--inbox] [--view]
 fragment status <name>                   fragment visibility <name> [V]
 fragment open <name>                     fragment members list|rm|leave ...

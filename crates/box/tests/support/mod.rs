@@ -84,6 +84,7 @@ pub fn release(root: &Path) -> Release {
         &celld,
         "#!/bin/sh\n\
          case \"$CELLD_KEEP_CONTAINERS\" in \"\"|0|1) ;; *) echo \"CELLD_KEEP_CONTAINERS must be 0 or 1\" >&2; exit 1;; esac\n\
+         case \"$CELLD_MEMORY_MB\" in \"\") ;; *[!0-9]*) echo \"CELLD_MEMORY_MB: bad\" >&2; exit 1;; esac\n\
          case \"$CELLD_EGRESS_SERVICES\" in *:*) echo celld;; \"\") echo celld;; *) echo \"CELLD_EGRESS_SERVICES: bad\" >&2; exit 1;; esac\n",
     )
     .unwrap();

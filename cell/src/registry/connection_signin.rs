@@ -208,6 +208,17 @@ impl RegistryCell {
         if let Some(t) = &turn {
             t.uncertain.set(Some(now + accounts::UNCERTAIN_HOLD_MS));
         }
+        // A single slot can change without a DELETE, even when no
+        // stable account ID is supplied. Retire prior lends and any
+        // approved while the new credential was being imported.
+        let retire_slot = || -> CellResult<()> {
+            if several.is_none() {
+                self.exec(connection_signin::DISCONNECTING, vec![pending.issuer.as_str().into(), pending.subject.as_str().into(),
+                    b.provider.as_str().into(), "".into(), SqlStorageValue::Integer(js::now_ms())])?;
+            }
+            Ok(())
+        };
+        retire_slot()?;
         let imported = match crate::custody::in_vaults(self.cfg)? {
             // kept in the person's Vault: the import as Pipes would land it
             // (`held_connections::land`), the first account its
@@ -218,6 +229,7 @@ impl RegistryCell {
             }
             false => keys::pipes_import(&self.env, api, &b.provider, &pending.subject, tokens.keeping(metadata), label.as_deref(), import.as_ref().map(|i: &Import| (i, identifier.as_deref()))).await,
         };
+        retire_slot()?;
         match &imported {
             Ok(i) if *i != Imported::Failed => self.exec(connection_signin::IMPORT_KNOWN, vec![sent.into()])?,
             _ => self.exec(connection_signin::IMPORT_UNKNOWN, vec![(js::now_ms() + accounts::UNCERTAIN_HOLD_MS).into(), sent.into()])?,
@@ -304,9 +316,12 @@ impl RegistryCell {
         // of several, the account it takes, whatever stays fenced: asked
         // again once Pipes deleted it, it is the person's own; clear its
         // nickname and default preference too
+        // An empty ID denotes the provider's single slot. Real account IDs
+        // are nonempty. Its disconnect must outlive a successful reconnect.
+        let slot = b.account.as_deref().unwrap_or_default();
+        self.exec(connection_signin::DISCONNECTING, [row(), vec![slot.into(), SqlStorageValue::Integer(js::now_ms())]].concat())?;
+        self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
         if let Some(id) = &b.account {
-            self.exec(connection_signin::DISCONNECTING, [row(), vec![id.as_str().into(), SqlStorageValue::Integer(js::now_ms())]].concat())?;
-            self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
             self.exec(connection_signin::DELETE_ACCOUNT_NICKNAME, [row(), vec![id.as_str().into()]].concat())?;
             self.exec(connection_signin::DELETE_ACCOUNT_DEFAULT, [row(), vec![id.as_str().into()]].concat())?;
         } else if matches!(b.lasting, Lasting::Provider) {
@@ -316,11 +331,25 @@ impl RegistryCell {
         Ok(answer)
     }
 
-    /// Whether a person disconnected that account of theirs (`calls::Disconnected`).
+    /// Whether a person disconnected that account of theirs (`calls::Disconnected`),
+    /// plus `disconnected_at` (the account's latest disconnect timestamp, or the
+    /// oldest kept disconnect timestamp when `DISCONNECTS_MAX` rows are held so
+    /// an evicted disconnect still invalidates earlier lends; Council A33/S15).
     pub(super) fn disconnected(&self, b: Disconnected) -> CellResult<WasDisconnected> {
-        let Some(subject) = self.subject_of(SubjectOf { identity: b.identity, issuer: b.issuer.clone() })?.subject else { return Ok(WasDisconnected { disconnected: false }) };
-        let n = self.count(connection_signin::DISCONNECTED, vec![b.issuer.into(), subject.into(), b.provider.into(), b.account.into()])?;
-        Ok(WasDisconnected { disconnected: n > 0 })
+        let Some(subject) = self.subject_of(SubjectOf { identity: b.identity, issuer: b.issuer.clone() })?.subject else {
+            return Ok(WasDisconnected { disconnected: false, disconnected_at: None });
+        };
+        #[derive(Deserialize)]
+        struct Row {
+            account_at: Option<i64>,
+            trimmed_before: Option<i64>,
+        }
+        let row = self
+            .rows::<Row>(connection_signin::DISCONNECTED_AT, vec![b.issuer.into(), subject.into(), b.provider.into(), b.account.into()])?
+            .into_iter()
+            .next();
+        let (account_at, trimmed_before) = row.map_or((None, None), |r| (r.account_at, r.trimmed_before));
+        Ok(WasDisconnected { disconnected: account_at.is_some(), disconnected_at: account_at.or(trimmed_before) })
     }
 
     /// Sets or clears an owner's nickname and/or default account preference.
