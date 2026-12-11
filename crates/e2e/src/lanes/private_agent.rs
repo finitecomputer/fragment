@@ -2,20 +2,28 @@
 //! 1): the deployment lists the suite's operator's private home
 //! (`FRAGMENT_PRIVATE_HOMES`), whose door here is the real passkey door
 //! (crates/identity-door), trusting the key the admin asks it with
-//! (`PRIVATE_HOME_KEY`). Valid: the operator's own view names their home
-//! and anyone else's nothing; the shell's page may frame it; asked, the
-//! door is asked for the operator's own email, never the request's, and
-//! its invite is where they go; Settings offers it and the sidebar frames
-//! the home, at 1280 and 390. Replay: asked again, another invite (each
+//! (`PRIVATE_HOME_KEY`). The home's own page is a stand-in on the door's
+//! origin (a home's shell is a cell of its own, which this run doesn't
+//! start): it lets the pages `framed_by` names frame it, as a home's
+//! shell does once its `FRAGMENT_EMBEDDED_BY` names the platform, and
+//! every other path is the door's. Valid: the operator's own view names
+//! their home and anyone else's nothing; the shell's page may frame it;
+//! asked, the door is asked for the operator's own email, never the
+//! request's, and its invite is where they go; Settings offers it and the
+//! sidebar shows the home's page in a frame, at 1280 and 390, once the
+//! home lets the platform frame it (a home that doesn't shows nothing
+//! there: the browser blocks it). Replay: asked again, another invite (each
 //! ask signed afresh, so the door's replay check refuses none of ours).
 //! Invalid: anyone else is refused, the door never asked. Each answered
 //! ask is in the operators' log. Local alone: a hosted run's deployment
 //! lists no home of the suite's.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use fragment_fakes::http::{Request, Response, Server};
 use fragment_identity_door::passkeys::PasskeysConfig;
 use fragment_identity_door::{Client, Config, Door};
 use fragment_nip98::Keys;
@@ -29,12 +37,20 @@ use crate::{Need, Suite};
 const DOOR_SECRET: &[u8] = b"the e2e private home's door's own secret, 32 bytes or more";
 const WAIT: Duration = Duration::from_secs(20);
 
-/// The operator's private home, for the run: its door (the real one),
-/// where it keeps its state, and the key it trusts to ask it for invites.
+/// What the home's own page says, in a frame that shows it.
+const HOME_SAYS: &str = "a private home";
+
+/// The operator's private home, for the run: its origin (the stand-in
+/// page's, the door's), where the door keeps its state, the key it trusts
+/// to ask it for invites, and whom its page lets frame it.
 pub struct PrivateHome {
     pub url: String,
     pub state: PathBuf,
     pub inviter: Keys,
+    /// The page's `frame-ancestors`: `'none'`, a shell's own, until the
+    /// lane names the node's origin.
+    pub framed_by: Arc<Mutex<String>>,
+    _front: Server,
     _door: Door,
 }
 
@@ -42,7 +58,21 @@ impl PrivateHome {
     /// A door on a port of its own under `scratch`, trusting a new key.
     pub fn start(scratch: &Path) -> Result<PrivateHome> {
         let port = devstack::free_port()?;
-        let url = format!("http://localhost:{port}");
+        let framed_by = Arc::new(Mutex::new("'none'".to_string()));
+        let (by, door_at) = (framed_by.clone(), format!("http://127.0.0.1:{port}"));
+        let client = reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(WAIT).build()?;
+        let front = Server::start(
+            0,
+            Arc::new(move |r: &Request| {
+                if r.method == "GET" && r.path == "/" {
+                    let ancestors = by.lock().expect("the home's lock is never poisoned").clone();
+                    let page = format!("<!doctype html><title>A private home</title><p id=\"home\">{HOME_SAYS}</p>");
+                    return Response::bytes(200, "text/html; charset=utf-8", page.into_bytes()).with_header("content-security-policy", &format!("frame-ancestors {ancestors}"));
+                }
+                to_door(&client, &door_at, r)
+            }),
+        )?;
+        let url = format!("http://localhost:{}", front.port);
         let state = scratch.join("private-home-door");
         std::fs::create_dir_all(&state)?;
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
@@ -58,7 +88,7 @@ impl PrivateHome {
         // client: this run starts no such cell, so its callback goes unused
         let client = Client::with_secret(crate::DOOR_CLIENT, crate::DOOR_KEY, &[format!("{url}/auth/callback").as_str()])?;
         let door = Door::start(Config::with_passkeys(([127, 0, 0, 1], port).into(), &url, DOOR_SECRET.to_vec(), passkeys, vec![client])?)?;
-        Ok(PrivateHome { url, state, inviter, _door: door })
+        Ok(PrivateHome { url, state, inviter, framed_by, _front: front, _door: door })
     }
 
     /// The node's `FRAGMENT_PRIVATE_HOMES` and key: this home, `operator`'s.
@@ -67,6 +97,30 @@ impl PrivateHome {
         devstack::PrivateHomesVars { homes, key: self.inviter.secret_hex() }
     }
 
+}
+
+/// `r`, sent on to the door at `door_at` as it came (its method, path,
+/// query, body and the headers the door reads), and the door's answer.
+fn to_door(client: &reqwest::blocking::Client, door_at: &str, r: &Request) -> Response {
+    let method = reqwest::Method::from_bytes(r.method.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut ask = client.request(method, format!("{door_at}{}", r.target)).body(r.body.clone());
+    for h in ["authorization", "content-type", "cookie", "origin", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site"] {
+        if let Some(v) = r.header(h) {
+            ask = ask.header(h, v);
+        }
+    }
+    let Ok(answer) = ask.send() else {
+        return Response::bytes(502, "text/plain", b"the home's door did not answer".to_vec());
+    };
+    let status = answer.status().as_u16();
+    let headers: Vec<(String, String)> = answer
+        .headers()
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "content-length" | "transfer-encoding" | "connection"))
+        .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
+        .collect();
+    let body = answer.bytes().map(|b| b.to_vec()).unwrap_or_default();
+    Response { status, headers, body, ..Response::bytes(status, "", vec![]) }
 }
 
 /// The emails the door keeping its state in `state` holds an invite for,
@@ -84,7 +138,7 @@ pub fn private_agent(s: &mut Suite, api: &Api) -> Result<()> {
         s.ok("the run's node lists the operator's private home", false, "no home started");
         return Ok(());
     };
-    let (door, state) = (home.url.clone(), home.state.clone());
+    let (door, state, framed_by) = (home.url.clone(), home.state.clone(), home.framed_by.clone());
     let invited = || invited_at(&state);
     let email = "operator@e2e.test";
     let session = api.sign_in(email)?;
@@ -124,12 +178,12 @@ pub fn private_agent(s: &mut Suite, api: &Api) -> Result<()> {
     let noted = log.body["entries"].as_array().into_iter().flatten().filter(|e| e["action"] == "private-agent" && e["target"] == me.body["id"]).count();
     s.ok("each answered ask is in the operators' log, naming the operator", noted == 2, format!("{noted} entries"));
 
-    shell_offers(s, api, &session, &door)
+    shell_offers(s, api, &session, &door, &framed_by)
 }
 
 /// The operator's shell: Settings offers Add a private agent, and the
 /// sidebar frames their home; anyone else's offers neither.
-fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str) -> Result<()> {
+fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: &Mutex<String>) -> Result<()> {
     let Some(mut b) = s.browser()? else {
         s.ok("Chrome is installed for the operator's shell (set CHROME_BIN)", false, "no Chrome found");
         return Ok(());
@@ -149,19 +203,41 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str) -> Result<(
     let _ = b.screenshot(&page, &shots.join("offer-390.png"));
     s.ok("the operator's Settings offer Add a private agent, whole at 1280 and at 390, and the sidebar a row for their home", shown && fits, b.eval(&page, "document.getElementById('settings-page')?.innerText ?? ''")?);
 
-    // the sidebar's row frames the home, its passkeys let in
+    // the sidebar's row frames the home, its passkeys let in; a home that
+    // lets no page frame it (a shell's own answer) shows nothing there
     b.viewport(&page, 1280, 800, false)?;
     b.eval(&page, &format!("{row}.click(), true"))?;
     let framed = format!("[...document.querySelectorAll('iframe')].find(f => f.src === {:?})", format!("{door}/"));
     let open = b.until(&page, &format!("!!{framed} && {framed}.checkVisibility()"), WAIT);
     let allow = b.eval(&page, &format!("{framed}?.allow ?? ''"))?;
+    let says = |b: &mut crate::browser::Lease| b.eval_in_frame(&page, &format!("{door}/"), "document.getElementById('home')?.textContent ?? ''").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let refusing = Instant::now();
+    let mut seen_refusing = String::new();
+    while refusing.elapsed() < Duration::from_secs(5) && seen_refusing.is_empty() {
+        seen_refusing = says(&mut b);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    s.ok(
+        "its row opens the home's origin in a frame, its passkeys let in; while the home lets no page frame it, the frame shows nothing of it (the browser blocks it)",
+        open && allow.as_str().is_some_and(|a| a.contains(&format!("publickey-credentials-get {door}"))) && seen_refusing.is_empty(),
+        json!({ "allow": allow, "the frame said, in 5 s": seen_refusing }),
+    );
+    let node = reqwest::Url::parse(&api.base)?.origin().ascii_serialization();
+    *framed_by.lock().expect("the home's lock is never poisoned") = node.clone();
+    b.eval(&page, &format!("{framed}.src = {framed}.src, true"))?;
+    let shown = Instant::now();
+    let mut seen = String::new();
+    while shown.elapsed() < WAIT && seen != HOME_SAYS {
+        seen = says(&mut b);
+        std::thread::sleep(Duration::from_millis(250));
+    }
     let _ = b.screenshot(&page, &shots.join("framed-1280.png"));
     b.viewport(&page, 390, 844, true)?;
     let _ = b.screenshot(&page, &shots.join("framed-390.png"));
     s.ok(
-        "its row opens the home's own page in a frame, straight to its origin, its passkeys let in",
-        open && allow.as_str().is_some_and(|a| a.contains(&format!("publickey-credentials-get {door}"))),
-        &allow,
+        "once the home lets the platform frame it (frame-ancestors naming this page's origin, as a home's FRAGMENT_EMBEDDED_BY makes it say), the frame shows the home's own page",
+        seen == HOME_SAYS,
+        json!({ "frame-ancestors": node, "the frame says": seen }),
     );
 
     // pressed, the browser goes to the home's door, the invite's page

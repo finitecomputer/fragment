@@ -29,13 +29,16 @@ const TOKEN_HEX: usize = 64;
 /// dev and the e2e), a host, no credentials, query or fragment, no
 /// trailing slash (its paths are put after it), and written as a URL
 /// writes itself (a lower-case host, no default port), since the door's
-/// own links are compared with it as text.
+/// own links are compared with it as text. Its origin goes into every
+/// shell's `frame-src`, so it is one a CSP source names exactly
+/// (`frames::is_origin`: no wildcard host).
 pub fn door_ok(door: &str) -> bool {
     let Ok(u) = Url::parse(door) else { return false };
     let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     let scheme = u.scheme() == "https" || (u.scheme() == "http" && loopback);
     let canonical = u.as_str() == door || (u.path() == "/" && u.as_str() == format!("{door}/"));
-    scheme && canonical && u.host_str().is_some() && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none() && !door.ends_with('/') && door.len() <= DOOR_BYTES_MAX
+    let named = crate::frames::is_origin(&u.origin().ascii_serialization());
+    scheme && canonical && named && u.host_str().is_some() && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none() && !door.ends_with('/') && door.len() <= DOOR_BYTES_MAX
 }
 
 /// A person's private home: whose (`key`, the 64 hex of the npub listed:
@@ -193,13 +196,14 @@ mod tests {
     }
 
     // Goal: a door is https (http on loopback alone), with no credentials,
-    // query, fragment or trailing slash.
+    // query, fragment or trailing slash, and its origin one a CSP source
+    // names exactly (no wildcard host).
     #[test]
     fn doors_are_checked() {
         for ok in [DOOR, "https://home.example.com", "http://127.0.0.1:8803", "http://localhost:9000/__door"] {
             assert!(door_ok(ok), "{ok}");
         }
-        for bad in ["", "home.example.com", "http://home.example.com/__door", "https://home.example.com/__door/", "https://u:p@home.example.com", "https://home.example.com/?x=1", "https://home.example.com/#f", "ftp://home.example.com", "https://Home.Example.com/__door", "https://home.example.com:443/__door"] {
+        for bad in ["", "home.example.com", "http://home.example.com/__door", "https://home.example.com/__door/", "https://u:p@home.example.com", "https://home.example.com/?x=1", "https://home.example.com/#f", "ftp://home.example.com", "https://Home.Example.com/__door", "https://home.example.com:443/__door", "https://*.example.com/__door", "https://*.example.com", "https://home_x.example.com"] {
             assert!(!door_ok(bad), "{bad}");
         }
         assert_eq!(ask_url(DOOR), "https://home.example.com/__door/passkeys/invites");
