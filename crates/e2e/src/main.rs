@@ -584,6 +584,9 @@ pub struct Suite {
     /// OpenRouter: an own key's sign-in (the browser's and the cell's
     /// own calls), and its models (a guest's, through `upstream`).
     pub openrouter: Fake<fragment_fakes::openrouter::OpenRouter>,
+    /// Fake Linear GraphQL API (`POST /graphql` on `api.linear.app`, through
+    /// `upstream`) for the FIN-1122 Linear Board Chute lane.
+    pub linear: Fake<fragment_fakes::linear::Linear>,
     /// The fleet's operator (`FRAGMENT_OPERATORS`): a key a person approves
     /// when a lane needs it.
     pub operator: Keys,
@@ -1207,13 +1210,14 @@ impl Suite {
                 rows.as_array_mut().expect("catalog").push(json!({ "name": ORG_CONNECTION, "kind": "connection", "hosts": [ORG_CONNECTION_HOST], "account_host": { "metadata": "instance_url", "under": fragment_fakes::workos::ACCOUNT_HOSTS_UNDER }, "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [ORG_CONNECTION_ENV], "connection_oauth": self.workos.node().connection_oauth() }));
                 rows.as_array_mut().expect("catalog").push(json!({ "name": BASIC_CONNECTION, "kind": "connection", "hosts": [BASIC_CONNECTION_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [BASIC_CONNECTION_ENV], "client_auth": "basic", "connection_oauth": self.workos.node().basic_connection_oauth() }));
                 rows.as_array_mut().expect("catalog").push(json!({ "name": SLACK_SHAPED, "kind": "connection", "hosts": [SLACK_SHAPED_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [SLACK_SHAPED_ENV], "connection_oauth": self.workos.node().slack_connection_oauth() }));
+                rows.as_array_mut().expect("catalog").push(json!({ "name": "linear", "kind": "connection", "title": "Linear", "hosts": ["api.linear.app", "uploads.linear.app"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["LINEAR_OAUTH_ACCESS_TOKEN"], "scope_names": { "read": "Read issues and projects", "write": "Create and change issues" }, "connection_oauth": self.workos.node().linear_connection_oauth() }));
                 if self.shape == Shape::OneKeyMore {
                     rows.as_array_mut().expect("catalog").push(added_key_row());
                 }
                 rows.to_string()
             }),
             operator_key_values: SWAP_KEYS.iter().chain((self.shape == Shape::OneKeyMore).then_some(&ADDED_KEY)).map(|(name, value, _)| (name.to_string(), value.to_string())).collect(),
-            connection_secret_values: vec![("e2e-oauth".into(), "mock-connection-secret".into()), (SEVERAL.into(), "mock-connection-secret".into()), (ORG_CONNECTION.into(), "mock-connection-secret".into()), (BASIC_CONNECTION.into(), fragment_fakes::workos::BASIC_CLIENT.1.into()), (SLACK_SHAPED.into(), fragment_fakes::workos::SLACK_CLIENT.1.into())],
+            connection_secret_values: vec![("e2e-oauth".into(), "mock-connection-secret".into()), (SEVERAL.into(), "mock-connection-secret".into()), (ORG_CONNECTION.into(), "mock-connection-secret".into()), (BASIC_CONNECTION.into(), fragment_fakes::workos::BASIC_CLIENT.1.into()), (SLACK_SHAPED.into(), fragment_fakes::workos::SLACK_CLIENT.1.into()), ("linear".into(), "mock-connection-secret".into())],
             // a self-hosted box keeps its people's tokens in their Vaults
             // (FIN-883), with no Pipes behind its door
             connection_tokens: (self.shape == Shape::Door).then(|| "vault".into()),
@@ -2011,6 +2015,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     let node_computers = computers || celld.is_some();
     let hidden = rehearse.is_some();
     let openrouter = fragment_fakes::openrouter::OpenRouter::start()?;
+    let linear = fragment_fakes::linear::Linear::new();
     let listener = devstack::hold_port(0)?;
     let mut s = Suite {
         only,
@@ -2055,8 +2060,16 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         host_secret: devstack::random_hex(32),
         test_secret,
         workos: Fake::of(hidden, "WorkOS", fragment_fakes::workos::WorkOs::start(WORKOS_CLIENT, WORKOS_KEY)?),
-        upstream: Fake::of(hidden, "upstream", fragment_fakes::upstream::Upstream::start_with(vec![(SWAP_ROUTER_HOST.into(), openrouter.handler())])?),
+        upstream: Fake::of(
+            hidden,
+            "upstream",
+            fragment_fakes::upstream::Upstream::start_with(vec![
+                (SWAP_ROUTER_HOST.into(), openrouter.handler()),
+                ("api.linear.app".into(), linear.handler()),
+            ])?,
+        ),
         openrouter: Fake::of(hidden, "OpenRouter", openrouter),
+        linear: Fake::of(hidden, "Linear", linear),
         operator: Keys::generate(),
         mover: Keys::generate(),
         wiper: Some(Keys::generate()),

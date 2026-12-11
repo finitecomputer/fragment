@@ -1,0 +1,177 @@
+{
+  "name": "linear-chute",
+  "operations": {
+    "status": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Read the Linear chute's current funnel configuration, revision, sync cursors, cached Linear team/project choices, sync telemetry, and read-only posture.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    "configure": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Configure the chute's Linear scope (one team or project), content toggles (includeIssues, includeDocs), target Brain fragment and wiki folder, and cron auto-sync flag.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scopeType", "scopeId", "brain", "wiki"],
+        "properties": {
+          "scopeType": { "type": "string", "enum": ["team", "project"] },
+          "scopeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "scopeLabel": { "type": "string", "maxLength": 160 },
+          "includeIssues": { "type": "boolean" },
+          "includeDocs": { "type": "boolean" },
+          "brain": { "type": "string", "minLength": 5, "maxLength": 80 },
+          "wiki": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "enabled": { "type": "boolean" },
+          "resetCursor": { "type": "boolean" }
+        }
+      }
+    },
+    "clear_config": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Clear the chute's configured Linear target, Brain destination, and sync cursors.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    "reset_cursors": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Reset saved Linear updatedAt and pagination cursors so the next sync performs a fresh backfill into the Brain.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    "discover": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Run a read-only Linear GraphQL query through lent LINEAR_TOKEN to list accessible teams and projects for selection (ephemeral output).",
+      "input": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    "sync": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Incrementally poll the selected Linear team or project via read-only GraphQL queries, normalize issues and documents, and deliver bounded batches to the target Brain's ingest operation (ephemeral output).",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "force": { "type": "boolean" }
+        }
+      }
+    },
+    "save_targets": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by discover to cache Linear team and project picker labels (no issue or document bodies).",
+      "input": { "type": "object" }
+    },
+    "record_discover_error": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by discover to surface a Linear connection or query error in status.",
+      "input": {
+        "type": "object",
+        "required": ["error"],
+        "properties": { "error": { "type": "string", "maxLength": 512 } }
+      }
+    },
+    "begin_sync": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to acquire an exclusive sync lease and snapshot the current config revision and stream cursors.",
+      "input": {
+        "type": "object",
+        "required": ["runId"],
+        "properties": {
+          "runId": { "type": "integer", "minimum": 0 },
+          "force": { "type": "boolean" }
+        }
+      }
+    },
+    "checkpoint_stream": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to persist a stream's pagination cursor and updatedAt watermark after Brain ingest confirms delivery (refuses stale revisions/leases).",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId", "stream", "state"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 },
+          "stream": { "type": "string", "enum": ["issues", "docs"] },
+          "state": { "type": "object" },
+          "created": { "type": "integer" },
+          "duplicates": { "type": "integer" },
+          "commit": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "reset_stream_cursor": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to clear an expired Linear pagination cursor while preserving the updatedAt watermark (refuses stale revisions/leases).",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId", "stream"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 },
+          "stream": { "type": "string", "enum": ["issues", "docs"] }
+        }
+      }
+    },
+    "finish_sync": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to release the sync lease, record completion telemetry, and publish live status.",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 },
+          "hasMore": { "type": "boolean" },
+          "commit": { "type": ["string", "null"] },
+          "nextStream": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "record_error": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Internal step used by sync to release the sync lease and record a sanitized error without advancing any cursor.",
+      "input": {
+        "type": "object",
+        "required": ["revision", "runId", "error"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "runId": { "type": "integer", "minimum": 0 },
+          "error": { "type": "string", "maxLength": 512 }
+        }
+      }
+    }
+  },
+  "channels": {
+    "state": { "read": "viewer" }
+  },
+  "triggers": [
+    { "cron": "*/15 * * * *", "run": "sync" }
+  ],
+  "meta": {
+    "title": "Linear Chute",
+    "description": "Private read-only Linear team or project chute into a Brain's raw/linear/ archive."
+  }
+}
