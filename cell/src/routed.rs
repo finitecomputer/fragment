@@ -25,7 +25,7 @@
 
 use std::ops::Deref;
 
-use fragment_core::{npub, release};
+use fragment_core::{npub, public_error, release};
 use fragment_proto::{routed, valid_fragment_name, ErrorBody, ErrorCode, Identity, IdentityKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -362,7 +362,20 @@ fn namespace(env: &Env, binding: &str) -> CellResult<worker::ObjectNamespace> {
 /// `sent`, to the object `stub` is (`name` says which, in a refusal's words).
 async fn sent_to(env: &Env, binding: &str, name: &str, stub: worker::Stub, req: Request) -> CellResult<Sent> {
     stamp(&req, env)?;
-    let mut resp = stub.fetch_with_request(req).await?;
+    // a runtime that would not run the object now (Cloudflare's overload, a
+    // self-hosted box with no room left for it) ran nothing: its caller
+    // hears a busy server, to try again shortly, never a failure of ours
+    // (FIN-1237)
+    let mut resp = stub.fetch_with_request(req).await.map_err(|e| {
+        let thrown = e.to_string();
+        match public_error::thrown(&thrown) {
+            ErrorCode::NodeFull => {
+                console_log!("{}", serde_json::json!({ "event": "object.overloaded", "binding": binding, "thrown": thrown }));
+                CellError::new(ErrorCode::NodeFull, public_error::BUSY)
+            }
+            _ => CellError::host(thrown),
+        }
+    })?;
     // an app's answer passed through with the mark would only be its own
     // request's refusal, as `serve::REFUSAL`'s would
     let Some(theirs) = resp.headers().get(release::REFUSED)?.filter(|_| resp.status_code() == 503) else {

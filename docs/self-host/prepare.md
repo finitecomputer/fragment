@@ -383,7 +383,9 @@ and its transcription slot is:
 ```
 
 Prices are in US dollars: per million tokens for text, per minute or per
-request for transcription. For Finite Private, Finite gives you the base
+request for transcription. A model call spends a person's credit at
+its model's price, with nothing added, so give each model the price your
+provider charges you. For Finite Private, Finite gives you the base
 URL and model ids. If your hosted provider has no embeddings model, run
 one on Studio B (for example Hugging Face's text-embeddings-inference with
 `BAAI/bge-m3`) and keep the rest hosted.

@@ -215,7 +215,9 @@ computers) returns once this product works.
     family.
 24. **Every per-person cost is metered** in integer micro-dollars into the
     payer's ledger, at Cloudflare's cost plus the operator's margin
-    (`price::MARGIN_BP_DEFAULT`). No global object sits on a hot path.
+    (`price::MARGIN_BP_DEFAULT`); a self-hosted box's at its providers'
+    list prices, with no fee or margin (FIN-1238). No global object sits
+    on a hot path.
 25. **Plans.** A guest is free, uses what is shared, has no agents and
     creates nothing. `seat` ($100) includes $50 of credit a month and a
     computer that sleeps; `seat_always_on` ($200) includes $100, an

@@ -748,6 +748,34 @@ compresses the box's memory to survive, and everything in it slows down.
 Lower `memory_mib_max` in `/etc/sandcastle/engine.json` to match
 ([Step 4](install.md#step-4-the-sandcastle-engine)).
 
+### `check` says `memory_mib_max` leaves chats and pages too little
+
+**Cause:** the computers' budget takes nearly all of the box's memory.
+Chats, pages and apps then have no room once computers are busy, and the
+box answers them "the server is busy right now".
+
+**Fix:** set `memory_mib_max` in `/etc/sandcastle/engine.json` to at most
+the number `check` gives ([Step 4](install.md#step-4-the-sandcastle-engine)).
+Then stop Fragment, restart the engine, and start Fragment again, so chats
+and pages get their share:
+
+```sh
+sudo systemctl stop fragment-box
+sudo systemctl restart sandcastle-engine
+sudo systemctl start fragment-box
+```
+
+Or give the box more memory, as above.
+
+### An agent's computer won't start: "There's no room on its server for another computer right now"
+
+**Cause:** the computers that are awake fill the computers' budget
+(`memory_mib_max`). The engine refuses another until one goes to sleep.
+
+**Fix:** wait for an agent to finish and its computer to sleep, then press
+Restart on the notice. If this happens often, give the box more memory and
+raise the budget to match.
+
 ### The Mac's memory use only grows while the box runs
 
 **Cause:** macOS doesn't take memory back from a running VM. This is

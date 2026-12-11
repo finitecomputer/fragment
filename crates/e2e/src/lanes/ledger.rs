@@ -43,13 +43,13 @@ const TRIGGERS_JSON: &[u8] = br#"{
 }"#;
 /// DeepSeek V4.1 Flash: the cheap tier's model and the route's vision model
 /// (fragment_core::models::CHEAP_MODEL, VISION_MODEL_DEFAULT).
-const CHEAP: &str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
+pub(super) const CHEAP: &str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
 const VISION: &str = CHEAP;
 /// The route's fallback, Inkling 2 Small
 /// (fragment_core::models::FALLBACK_MODEL_DEFAULT).
 const FALLBACK: &str = "@cf/thinkingmachines/inkling-2-small";
 /// The model route, as an agent calls it (its computer's model intercept).
-const MODEL_ROUTE: &str = "/api/models/v1/chat/completions";
+pub(super) const MODEL_ROUTE: &str = "/api/models/v1/chat/completions";
 /// The ids the model route takes (`fragment_core::models::Models::listed`).
 const MODELS_ROUTE: &str = "/api/models/v1/models";
 /// Its transcriptions (decision 9).

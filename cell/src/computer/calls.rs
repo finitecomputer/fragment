@@ -542,10 +542,13 @@ impl Call for DiskHead {
 }
 
 /// The runtime's own report that start `generation`'s container exited
-/// (entry.mjs, which adds why; a test fleet's lever sends it as it does).
+/// (entry.mjs; a test fleet's lever sends it as it does), and `why` when
+/// the runtime said (its `monitor()`'s rejection: a start it refused).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Exited {
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 impl Call for Exited {
