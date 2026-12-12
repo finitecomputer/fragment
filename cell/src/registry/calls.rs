@@ -1111,6 +1111,16 @@ pub(crate) struct Redeemed {
     /// The site session's token.
     pub token: String,
     pub return_to: String,
+    /// The session's resolved identity, so a direct-served frame needs no
+    /// second registry lookup.
+    #[serde(default)]
+    pub identity: Option<Identity>,
+    /// Frame embedder origin, when framed.
+    #[serde(default)]
+    pub embedder: Option<String>,
+    /// Bound life (npub) of the newly created site session.
+    #[serde(default)]
+    pub life: Option<String>,
 }
 
 impl Call for Redeem {

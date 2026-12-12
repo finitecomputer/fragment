@@ -639,13 +639,40 @@ export function createLauncher(shell) {
       shell.dropFrame(name);
     };
     let name = null;
+    let postTask = null;
     try {
       const same = pendingLaunch && pendingLaunch.text === text && pendingLaunch.identity === searchIdentity && pendingLaunch.files.length === files.length && pendingLaunch.files.every((f, i) => f === files[i]);
       if (!same) pendingLaunch = { text, files, identity: searchIdentity, id: crypto.randomUUID(), chat: null };
-      pendingLaunch.chat ||= await newChat(searchIdentity, { quiet: true, launching: ours });
+      // Snapshot the launch id so a slow upload can never read a later retry's id.
+      const launchId = pendingLaunch.id;
+      // Start uploading attachments and posting as soon as creation succeeds,
+      // overlapping with the shell's list read and the new frame's sign-in.
+      const sendFirst = (chat) => {
+        if (postTask) return postTask;
+        const p = (async () => {
+          // bounded: at most the platform's filesPerMessage (checked above), uploaded together
+          const attachments = await Promise.all(files.map((f) => upload(chat, f)));
+          await api("POST", `/api/f/${seg(chat)}/channels/chat`, { id: launchId, body: { text, ...(attachments.length ? { attachments } : {}) } });
+        })();
+        // Prevent unhandled rejection if `newChat`'s list read throws first.
+        p.catch(() => {});
+        postTask = p;
+        return p;
+      };
+      let listError = null;
+      if (!pendingLaunch.chat) {
+        try {
+          pendingLaunch.chat = await newChat(searchIdentity, { quiet: true, launching: ours, onMade: (made) => { pendingLaunch.chat = made; name = made; sendFirst(made); } });
+        } catch (e) {
+          // If creation succeeded and the post already started, wait for the
+          // post to settle before deciding whether the message was sent.
+          if (!postTask) throw e;
+          listError = e;
+        }
+      }
       if (!pendingLaunch.chat) throw new Error("Another new chat is being made; try again in a moment.");
       name = pendingLaunch.chat;
-      if (ours()) {
+      if (!listError && ours()) {
         // a blank chat found again loads again so, its start never showing
         // (one holding a draft stays as it is)
         if (!shell.preparing(name)) unload(name);
@@ -654,12 +681,16 @@ export function createLauncher(shell) {
         leaveSidebar();
         view = shell.views();
       }
-      // bounded: at most the platform's filesPerMessage (checked above), uploaded together
-      const attachments = await Promise.all(files.map((f) => upload(name, f)));
-      await api("POST", `/api/f/${seg(name)}/channels/chat`, { id: pendingLaunch.id, body: { text, ...(attachments.length ? { attachments } : {}) } });
+      await sendFirst(name);
       pendingLaunch = null;
       clearFiles();
+      if (listError) {
+        const unreached = listError instanceof TypeError && /fetch|load failed|network/i.test(listError.message);
+        notice("Your message was sent, but the chat list didn't refresh", unreached ? "Finite couldn't be reached: check your connection and try again." : listError.message);
+      }
     } catch (e) {
+      // Ensure any started upload/post has settled before clearing `launching`.
+      if (postTask) await postTask.catch(() => {});
       // the chat stays, its start shown again (unless it holds a draft, or
       // the person opened it since), for the same message tried again
       const stayed = ours();

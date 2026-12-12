@@ -777,15 +777,26 @@ fn kept_bytes(size: u64) -> bool {
 
 impl FragmentCell {
     /// A member's first pages, read with the same permissions as
-    /// __members and __channel. No await between admission and the reads.
+    /// __members, __channel and __live. No await between admission and the reads.
     fn first_pages(&self, facts: &Facts, caller: &Caller, spec: &blessed::FirstPage) -> CellResult<Option<String>> {
-        use fragment_proto::{limits, ChannelPage, Member};
+        use fragment_proto::{limits, ChannelPage, Member, UploadLimits};
         let role = self.admit(facts, caller, false, Role::Public)?;
+        let Some(principal) = caller.principal() else {
+            return Ok(None);
+        };
         if role < Role::Viewer {
             return Ok(None);
         }
         #[derive(serde::Serialize)]
-        struct Pages {
+        struct BootstrapMe<'a> {
+            principal: &'a str,
+            role: Role,
+            platform: String,
+            limits: UploadLimits,
+        }
+        #[derive(serde::Serialize)]
+        struct Pages<'a> {
+            me: BootstrapMe<'a>,
             members: Vec<Member>,
             channels: std::collections::BTreeMap<&'static str, ChannelPage>,
         }
@@ -802,7 +813,11 @@ impl FragmentCell {
             }
             channels.insert(channel, page);
         }
-        let pages = Pages { members: self.member_list()?.members, channels };
+        let pages = Pages {
+            me: BootstrapMe { principal, role, platform: self.cfg.platform(), limits: self.cfg.uploads },
+            members: self.member_list()?.members,
+            channels,
+        };
         let json = serde_json::to_string(&pages).map_err(|e| CellError::host(e.to_string()))?;
         // Script data is raw text, even for JSON. A post must never end the tag.
         let safe = json.replace('<', "\\u003c");
