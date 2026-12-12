@@ -71,6 +71,7 @@ pub mod org;
 pub mod permit;
 pub mod phone;
 pub mod price;
+pub mod private_home;
 pub mod public_error;
 pub mod ratelimit;
 pub mod retention;

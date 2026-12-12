@@ -990,6 +990,10 @@ async fn identities(mut req: Request, env: &Env, ctx: &Context, url: &Url, rest:
             if *id == "me" && cfg.platform_agents && orgs::is_operator(cfg, &view)? {
                 view.platform_agents = Some(true);
             }
+            // and their private home, where the deployment lists one (docs/api.md, "A private agent")
+            if *id == "me" {
+                view.private_home = orgs::private_home(cfg, &view).map(|h| fragment_proto::PrivateHome { origin: h.origin() });
+            }
             json_answer(&view)
         }
         (Method::Post, [id, "keys"]) => {

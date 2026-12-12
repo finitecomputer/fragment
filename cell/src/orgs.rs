@@ -234,9 +234,25 @@ pub(crate) async fn session_operator(env: &Env, cfg: &Config, token: String) -> 
 /// operators (decision 59): an identity it lists, or one who holds a key it
 /// lists, however they asked (signed, or through the shell's session).
 pub(crate) fn is_operator(cfg: &Config, view: &fragment_proto::IdentityView) -> CellResult<bool> {
-    // bounded: an identity holds at most KEYS_PER_IDENTITY_MAX keys
-    let keys: Vec<String> = view.keys.iter().filter(|k| k.revoked_at.is_none()).filter_map(|k| fragment_core::npub::parse(&k.npub)).collect();
+    let keys = live_keys(view);
     Ok(view.kind == fragment_proto::IdentityKind::Person && permit::operator(cfg.operators()?, Some(&view.id), keys.iter().map(String::as_str)))
+}
+
+/// A person's private home, as the deployment lists it
+/// (`private_home::home_for`: listed by their identity or a key they
+/// hold, as an operator is), or none.
+pub(crate) fn private_home<'a>(cfg: &'a Config, view: &fragment_proto::IdentityView) -> Option<&'a fragment_core::private_home::Home> {
+    if view.kind != fragment_proto::IdentityKind::Person {
+        return None;
+    }
+    let keys = live_keys(view);
+    fragment_core::private_home::home_for(&cfg.private_homes, Some(&view.id), keys.iter().map(String::as_str))
+}
+
+/// The keys an identity holds and has not revoked, 64 hex: bounded, as an
+/// identity holds at most KEYS_PER_IDENTITY_MAX keys.
+fn live_keys(view: &fragment_proto::IdentityView) -> Vec<String> {
+    view.keys.iter().filter(|k| k.revoked_at.is_none()).filter_map(|k| fragment_core::npub::parse(&k.npub)).collect()
 }
 
 /// A log page's `before`, a log entry's number when named.

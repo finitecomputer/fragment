@@ -85,6 +85,10 @@ struct Deployment {
     /// glance shows the registry's numbers and says the logs' are not
     /// configured.
     observability_read: Option<String>,
+    /// Its people's private homes (docs/api.md, "A private agent";
+    /// FIN-622): whose home is where, and the key its operators' admin asks
+    /// their doors with. Without it, no one has one.
+    private_homes: Option<PrivateHomes>,
     /// Whether the Workers keep Cloudflare's own record of each request
     /// (its invocation log: the URL, the headers, a container's id) beside
     /// our own lines. Off unless asked: a preview asks, to debug its hosted
@@ -428,6 +432,7 @@ fn bound_for(d: &Deployment, branch: Option<&str>) -> Result<devstack::store::Bo
         connection_secrets,
         model_keys,
         observability_read: d.observability_read.clone(),
+        private_home_key: d.private_homes.as_ref().map(|h| h.key.clone()),
     })
 }
 
@@ -450,6 +455,9 @@ fn named_secrets(b: &devstack::store::Bound) -> Vec<(String, &str)> {
     }
     if let Some(name) = &b.observability_read {
         named.push(("observability_read".into(), name.as_str()));
+    }
+    if let Some(name) = &b.private_home_key {
+        named.push(("private_homes.key".into(), name.as_str()));
     }
     // a secret two slots name is one line, naming both
     let first_model_key = named.len();
@@ -581,6 +589,18 @@ fn stage_lifecycle() -> Value {
         expire("p2-after-100-days", "p2/", 100),
         { "id": "unfinished-uploads-after-a-day", "enabled": true, "conditions": { "prefix": "" }, "abortMultipartUploadsTransition": { "condition": { "type": "Age", "maxAge": DAY_S } } },
     ] })
+}
+
+/// Its people's private homes (`private_homes`): the name in the
+/// account's Secrets Store of the nostr key (64 hex) the operators' admin
+/// signs its asks to their doors with, whose npub each home's door trusts
+/// (`passkeys.inviter`); and whose home is where, each `{npub, door}`
+/// (`FRAGMENT_PRIVATE_HOMES`; `fragment_core::private_home::parse_homes`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateHomes {
+    key: String,
+    homes: Vec<Value>,
 }
 
 /// The finite.computer move's settings (docs/migrations.md): the mover's
@@ -1858,6 +1878,11 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     if let Some(c) = &d.connectors {
         v.insert("FRAGMENT_CONNECTORS".into(), json!(serde_json::to_string(c)?));
     }
+    if let Some(h) = &d.private_homes {
+        let listed = serde_json::to_string(&h.homes)?;
+        fragment_core::private_home::parse_homes(&listed).map_err(|e| anyhow::anyhow!("private_homes.homes: {e}"))?;
+        v.insert("FRAGMENT_PRIVATE_HOMES".into(), json!(listed));
+    }
     vars_fit(&v)?;
     Ok(v)
 }
@@ -2262,6 +2287,7 @@ mod tests {
             workos: WorkOs { client_id: "fragment-workos-client-id".into(), api_key: "fragment-workos-api-key".into() },
             stripe: None,
             observability_read: None,
+            private_homes: None,
             request_logs: false,
             operators: vec![],
             migrations: None,
@@ -2505,6 +2531,18 @@ mod tests {
         assert_eq!(admin["secrets_store_secrets"], json!([{ "binding": "OBSERVABILITY_READ", "store_id": "0f0e0d0c", "secret_name": "fragment-observability-read" }]));
         assert!(!cell["secrets_store_secrets"].as_array().unwrap().iter().any(|b| b["binding"] == "OBSERVABILITY_READ"), "no fragment's isolate holds it");
         assert_eq!((&admin["vars"]["FRAGMENT_ACCOUNT_ID"], &admin["vars"]["FRAGMENT_WORKER_NAME"]), (&json!("acct"), &json!("fragment-p5")), "the account it reads, and the cell's lines alone");
+        // the private homes' key: the admin Worker's alone; whose home is where, a var of both
+        let mut h = deployment(None, None);
+        let ada = fragment_core::npub::encode(&"a".repeat(64));
+        h.private_homes = Some(PrivateHomes { key: "fragment-private-home-key".into(), homes: vec![json!({ "npub": ada, "door": "https://h1.example.com/__door" })] });
+        let cell = worker_config(&h, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
+        let admin = admin_config(&h, &cell, &n, "0f0e0d0c", &devstack::repo_root()).unwrap();
+        assert_eq!(admin["secrets_store_secrets"], json!([{ "binding": "PRIVATE_HOME_KEY", "store_id": "0f0e0d0c", "secret_name": "fragment-private-home-key" }]));
+        assert!(!cell["secrets_store_secrets"].as_array().unwrap().iter().any(|b| b["binding"] == "PRIVATE_HOME_KEY"), "no fragment's isolate holds it");
+        let listed = json!(json!([{ "npub": ada, "door": "https://h1.example.com/__door" }]).to_string());
+        assert_eq!((&cell["vars"]["FRAGMENT_PRIVATE_HOMES"], &admin["vars"]["FRAGMENT_PRIVATE_HOMES"]), (&listed, &listed));
+        h.private_homes = Some(PrivateHomes { key: "k".into(), homes: vec![json!({ "npub": ada, "door": "http://h1.example.com/__door/" })] });
+        assert!(worker_config(&h, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).is_err(), "a door on https, no trailing slash");
         // the move's stages, when the deployment makes them: staff read a move there
         d.migrations = Some(Migrations { mover: fragment_core::npub::encode(&"a".repeat(64)), cutoff_ms: None });
         let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();

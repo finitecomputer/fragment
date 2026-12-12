@@ -98,6 +98,16 @@
   // to debug its hosted runs. Our own lines are kept either way; traces
   // never are (a fetch's URL may carry a filled secret).
   // "request_logs": true,
+  // Its people's private homes (docs/api.md, "A private agent"): the name
+  // in the store of the nostr key (64 hex) the admin signs its asks with,
+  // bound to the admin Worker alone, whose npub each home's door trusts
+  // (its `passkeys.inviter`); and whose home is where, each a person's npub
+  // and their home's identity door's public URL. Leave it out and no one
+  // has one.
+  // "private_homes": {
+  //   "key": "fragment-private-home-key",
+  //   "homes": [{ "npub": "npub1…", "door": "https://h-3k9x.homes.example.com/__door" }]
+  // },
   // The AI Gateway the model route and image steps call through: one of
   // your own, named (never "default", which makes one that logs), with
   // Unified Billing, zero data retention on and its logs off. Without it,
