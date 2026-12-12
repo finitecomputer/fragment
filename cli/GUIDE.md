@@ -1172,6 +1172,15 @@ Its `@name`, the word that mentions it, stays its label. Its runtime's
 own files (Hermes' `profile.yaml`) are written from its name: never edit
 them to rename it.
 
+In Settings → Agents → Email you can turn on an address for your agent.
+Forward a message there or CC the agent. Your email starts a turn in your
+private chat. Other allowed senders' mail waits for you to choose Ask agent.
+The agent reads the message with `fragment mail <id>` and proposes a reply
+with `fragment mail <id> --draft "Friday works for me."`. The message id
+comes from the email task. To read it from your own CLI, add
+`--agent juniper--k3x9`. Only you can approve the exact text and recipients
+in Settings, where you can also see sent replies or turn the address off.
+
 An agent's routines are what it does on a schedule, each in a chat it is
 in, or with no `--chat` in your home (where it reaches you: its own chat,
 or your SimpleX chat with it, as Settings says), asked as you: scheduled records on its agent fragment's `tasks`
@@ -1419,6 +1428,7 @@ fragment ask <agent> <text> [--chat C] [--wait [S] | --return-to CHAT] [--id ID]
 fragment mcp <name> [--write]            # its described operations as an MCP server's tools, over stdio
 fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
+fragment mail <id> [--agent NAME] [--draft TEXT]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON [--when-op OP --when-field F] [--when-target TARGET] [--when-input JSON]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --routine TEXT [--chat C | --new-chat TITLE] [--when-op OP --when-field F] [--when-target TARGET] [--when-input JSON]   # an agent's routine, on its tasks; no --chat: its owner's home
 fragment schedule edit [<name>] <id> [--cron C] [--channel CH] [--record JSON] [--routine TEXT] [--chat C | --new-chat TITLE | --home]
