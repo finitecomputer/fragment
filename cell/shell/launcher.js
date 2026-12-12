@@ -642,13 +642,13 @@ export function createLauncher(shell) {
     try {
       const same = pendingLaunch && pendingLaunch.text === text && pendingLaunch.identity === searchIdentity && pendingLaunch.files.length === files.length && pendingLaunch.files.every((f, i) => f === files[i]);
       if (!same) pendingLaunch = { text, files, identity: searchIdentity, id: crypto.randomUUID(), chat: null };
-      pendingLaunch.chat ||= await newChat(searchIdentity, { quiet: true, open: false });
+      pendingLaunch.chat ||= await newChat(searchIdentity, { quiet: true, launching: ours });
       if (!pendingLaunch.chat) throw new Error("Another new chat is being made; try again in a moment.");
       name = pendingLaunch.chat;
       if (ours()) {
         // a blank chat found again loads again so, its start never showing
         // (one holding a draft stays as it is)
-        unload(name);
+        if (!shell.preparing(name)) unload(name);
         chatFrame(name, "/?sent=1");
         openChat(name);
         leaveSidebar();

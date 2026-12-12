@@ -3269,7 +3269,11 @@ export function mount(root) {
   // came lately, off after a send or TYPING_MS of quiet
   // with whether the chat is on screen (`looking`), which keeps the
   // chat's code from pushing its replies to this page's person (app.mjs)
-  const onScreen = () => document.visibilityState === "visible";
+  // A hidden frame shares its tab's visibility. It can load before the
+  // shell has the chat's row. Only a displayed chat is being read, and
+  // only then can the shell answer its roster and notification requests.
+  let displayed = !framed;
+  const onScreen = () => displayed && document.visibilityState === "visible";
   const shared = { typing: false, looking: onScreen() };
   let typingTimer = 0;
   function setTyping(on) {
@@ -3279,10 +3283,19 @@ export function mount(root) {
     shared.typing = on;
     fragment.presence.set({ ...shared });
   }
-  document.addEventListener("visibilitychange", () => {
+  function looking() {
     if (onScreen() === shared.looking) return;
     shared.looking = onScreen();
     fragment.presence.set({ ...shared });
+  }
+  document.addEventListener("visibilitychange", looking);
+  const shown = new Promise((resolve) => {
+    if (!framed) return resolve();
+    new IntersectionObserver((entries) => {
+      displayed = entries.at(-1).isIntersecting;
+      looking();
+      if (displayed) resolve();
+    }).observe(document.documentElement);
   });
   input.addEventListener("input", () => {
     grow();
@@ -3675,7 +3688,7 @@ export function mount(root) {
     else fromShell(event);
   });
   // asks once: a shell that is its owner's answers (and again on a change)
-  if (framed) window.parent.postMessage({ fragment: KIND.agentsAsk }, "*");
+  if (framed) shown.then(() => window.parent.postMessage({ fragment: KIND.agentsAsk }, "*"));
   addEventListener("keydown", event => {
     if (!framed || event.isComposing || event.repeat || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.code !== "KeyK") return;
     event.preventDefault();
@@ -3763,7 +3776,7 @@ export function mount(root) {
     $("attach").disabled = !canAttach();
     $("record").hidden = !recordable();
     $("record").disabled = !canAttach();
-    readNotify();
+    shown.then(readNotify);
     arrive();
     composer.dataset.ready = "1";
     render(!!first);

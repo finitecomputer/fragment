@@ -661,6 +661,7 @@ button:focus-visible, .rename-agent input:focus-visible { outline: 2px solid var
 iframe[data-blocked] { display: none; }
 .frame-note { flex: 1; overflow: auto; background: var(--bg-window); color: var(--text-primary); }
 .frames > .frame-note { position: absolute; inset: 0; }
+.frames > .frame-note:has(+ iframe[hidden]) { display: none; }
 .frame-note .notice span { display: block; }
 .page-title { font-weight: 700; margin: 0 auto; }
 /* first run (sign in, the welcome, a seat's step): the platform pages'
