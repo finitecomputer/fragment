@@ -395,10 +395,16 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             };
             if cfg.levers_scoped {
                 let Some(recipient) = crate::inbound_email::recipient(cfg, &asked.to) else {
-                    return Err(CellError::new(ErrorCode::Forbidden, "on a preview, inbound-email lever reaches e2e- brains alone"));
+                    return Err(CellError::new(ErrorCode::Forbidden, "on a preview, inbound-email reaches test fragments alone"));
                 };
                 if !levers::is_e2e_fragment(&recipient.fragment) {
-                    return Err(CellError::new(ErrorCode::Forbidden, format!("on a preview, inbound-email lever reaches e2e- brains ({}…) alone", levers::E2E_LABEL_PREFIX)));
+                    return Err(CellError::new(ErrorCode::Forbidden, format!("on a preview, inbound-email reaches test fragments ({}…) alone", levers::E2E_LABEL_PREFIX)));
+                }
+                // Test input supplies its own authentication headers. A real
+                // owner's agent must never be reachable by name alone.
+                let whose = crate::fragment::call(env, &recipient.fragment, &Whose { principal: String::new() }).await?;
+                if !person_is_e2e(env, &whose.owner).await? {
+                    return Err(CellError::new(ErrorCode::Forbidden, "inbound-email needs a test owner"));
                 }
             }
             let reply = crate::inbound_email::deliver(env, cfg, &asked.from, &asked.to, &raw_bytes).await?;

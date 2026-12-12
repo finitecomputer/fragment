@@ -7,6 +7,10 @@
 # fact gone on purpose is retired in wire.retired.
 
 bound AddSchedule.when default null
+bound AgentMail.receivedAt range i64
+bound AgentMail.sentAt range i64
+bound AgentMailSettings.chat default null
+bound AgentMailbox.before range i64
 bound AnswerAsk.allow default false
 bound AnswerAsk.replace default false
 bound AnswerAsk.value default null
@@ -233,6 +237,7 @@ bound Urls.platform default ""
 bound channels.read.query.after range i64
 bound channels.read.query.before range i64
 bound channels.read.query.limit range u64
+bound fragments.agentMailbox.query.before range i64
 bound migrations.copy.query.bytes range u64
 bound migrations.copy.query.offset range u64
 bound migrations.part.path.n range u32
@@ -247,6 +252,30 @@ field AddSchedule.channel required string
 field AddSchedule.cron required string
 field AddSchedule.record required any
 field AddSchedule.when optional ScheduleWhen|null
+field AgentMail.address required string
+field AgentMail.attachments required array<string>
+field AgentMail.cc required array<string>
+field AgentMail.draft required string|null
+field AgentMail.id required string
+field AgentMail.receivedAt required integer
+field AgentMail.sender required string
+field AgentMail.sentAt required integer|null
+field AgentMail.state required AgentMailState
+field AgentMail.subject required string
+field AgentMail.text required string
+field AgentMailAction.ask.action required "ask"
+field AgentMailAction.discard.action required "discard"
+field AgentMailAction.draft.action required "draft"
+field AgentMailAction.draft.text required string
+field AgentMailAction.send.action required "send"
+field AgentMailAction.send.text required string
+field AgentMailSettings.allowedSenders required array<string>
+field AgentMailSettings.chat optional string|null
+field AgentMailSettings.enabled required boolean
+field AgentMailbox.address required string|null
+field AgentMailbox.before required integer|null
+field AgentMailbox.message required AgentMail|null
+field AgentMailbox.settings required AgentMailSettings
 field AnswerAsk.allow optional boolean
 field AnswerAsk.held required string
 field AnswerAsk.replace optional boolean
@@ -731,6 +760,13 @@ field channels.read.path.name required string
 field channels.read.query.after optional integer
 field channels.read.query.before optional integer
 field channels.read.query.limit optional integer
+field fragments.agentMail.path.id required string
+field fragments.agentMail.path.name required string
+field fragments.agentMailAction.path.id required string
+field fragments.agentMailAction.path.name required string
+field fragments.agentMailSettings.path.name required string
+field fragments.agentMailbox.path.name required string
+field fragments.agentMailbox.query.before optional integer
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
 field fragments.email.path.name required string
@@ -821,6 +857,32 @@ route channels.read accepts session
 route channels.read path channels.read.path
 route channels.read query channels.read.query
 route channels.read response ChannelPage
+route fragments.agentMail GET /api/f/{name}/mailbox/{id}
+route fragments.agentMail accepts nip98
+route fragments.agentMail accepts session
+route fragments.agentMail path fragments.agentMail.path
+route fragments.agentMail query fragments.agentMail.query
+route fragments.agentMail response AgentMail
+route fragments.agentMailAction POST /api/f/{name}/mailbox/{id}
+route fragments.agentMailAction accepts nip98
+route fragments.agentMailAction accepts session
+route fragments.agentMailAction path fragments.agentMailAction.path
+route fragments.agentMailAction query fragments.agentMailAction.query
+route fragments.agentMailAction request AgentMailAction
+route fragments.agentMailAction response AgentMail
+route fragments.agentMailSettings PUT /api/f/{name}/mailbox
+route fragments.agentMailSettings accepts nip98
+route fragments.agentMailSettings accepts session
+route fragments.agentMailSettings path fragments.agentMailSettings.path
+route fragments.agentMailSettings query fragments.agentMailSettings.query
+route fragments.agentMailSettings request AgentMailSettings
+route fragments.agentMailSettings response AgentMailbox
+route fragments.agentMailbox GET /api/f/{name}/mailbox
+route fragments.agentMailbox accepts nip98
+route fragments.agentMailbox accepts session
+route fragments.agentMailbox path fragments.agentMailbox.path
+route fragments.agentMailbox query fragments.agentMailbox.query
+route fragments.agentMailbox response AgentMailbox
 route fragments.archive PUT /api/fragments/{name}/archived
 route fragments.archive accepts nip98
 route fragments.archive accepts session
@@ -1150,6 +1212,15 @@ route vault.remove path vault.remove.path
 route vault.remove query vault.remove.query
 route vault.remove response SecretRemoved
 type AddSchedule in object closed
+type AgentMail out object
+type AgentMailAction in union(action)
+type AgentMailAction.ask in object closed
+type AgentMailAction.discard in object closed
+type AgentMailAction.draft in object closed
+type AgentMailAction.send in object closed
+type AgentMailSettings both object
+type AgentMailState out enum
+type AgentMailbox out object
 type AnswerAsk in object closed
 type AppUse both object closed
 type Archived out object
@@ -1329,6 +1400,14 @@ type channels.post.path in object
 type channels.post.query in object
 type channels.read.path in object
 type channels.read.query in object
+type fragments.agentMail.path in object
+type fragments.agentMail.query in object
+type fragments.agentMailAction.path in object
+type fragments.agentMailAction.query in object
+type fragments.agentMailSettings.path in object
+type fragments.agentMailSettings.query in object
+type fragments.agentMailbox.path in object
+type fragments.agentMailbox.query in object
 type fragments.archive.path in object
 type fragments.archive.query in object
 type fragments.dock.path in object
@@ -1433,6 +1512,16 @@ type vault.put.path in object
 type vault.put.query in object
 type vault.remove.path in object
 type vault.remove.query in object
+value AgentMailAction ask
+value AgentMailAction discard
+value AgentMailAction draft
+value AgentMailAction send
+value AgentMailState discarded
+value AgentMailState draft
+value AgentMailState received
+value AgentMailState review
+value AgentMailState sent
+value AgentMailState uncertain
 value AskState declined
 value AskState expired
 value AskState saved

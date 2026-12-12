@@ -267,7 +267,8 @@
   // domain onboarded to Cloudflare Email Sending (`wrangler email sending
   // enable <domain>`). Without it, the deployment sends no mail.
   // "mail_from": "Finite.Computer <mail@finite.place>",
-  // Inbound email domain for Brain Email Chutes (FIN-1123): apex catch-all
+  // For agent replies, onboard this domain for Email Sending too, even
+  // if mail_from uses another domain. Brain and agent mail share one catch-all
   // configured in Cloudflare Email Routing to invoke this Worker's `email()`
   // handler (`finite.place` for production, `finite.build` for preview).
   // Optional `inbound_email_prefix` namespaces preview branches on a shared
