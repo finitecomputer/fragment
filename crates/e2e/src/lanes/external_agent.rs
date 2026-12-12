@@ -54,6 +54,8 @@ fn run(s: &mut Suite, api: &Api, hermes: bool) -> Result<()> {
     let assigned = api.signed(&owner, "PUT", &host, None)?;
     let id = assigned.body["identity"].as_str().context("agent identity")?;
     ensure!(api.signed(&owner, "DELETE", &host, None)?.status == 200, "detach platform host");
+    let files = json!({"key":"external", "message":"Run externally", "files":[{"path":"agent.json","text":json!({"runtime":"external"}).to_string()}]});
+    ensure!(api.signed(&owner, "POST", &format!("/api/f/{name}/files"), Some(&files))?.status == 200, "mark the detached agent");
     let avatar = faces::blue();
     let (pictured, _) = faces::set_face(api, &owner, name, None, Some(Some(&avatar)), None)?;
     ensure!(pictured.status == 200, "set agent picture");
@@ -148,10 +150,49 @@ fn run(s: &mut Suite, api: &Api, hermes: bool) -> Result<()> {
             "one complete turn per question"
         );
     }
-    let revoke = format!("{keys}/{}", fragment_core::npub::encode(key.pubkey_hex()));
-    let removed = api.signed(&owner, "DELETE", &revoke, None)?;
+    let settings = b.open(&format!("{}/settings", api.base))?;
+    let card = format!("#settings-page .agent-setting[data-agent='{name}']");
+    let panel = format!("document.querySelector({})", serde_json::to_string(&card)?);
+    let authorized = format!("{panel}?.innerText.includes('Authorized') && !!{panel}.querySelector('[data-disconnect]')");
+    ensure!(b.until(&settings, &authorized, WAIT), "external signing key in native Settings");
+    b.reload(&settings)?;
+    ensure!(b.until(&settings, &authorized, WAIT), "external agent survives a page reload");
+    let native =
+        b.eval(&settings, &format!("{panel}.innerText.includes('Grok') && !{panel}.querySelector('[data-offer], [data-edit-agent], [data-diagnose], [data-remove-agent]')"))?;
+    s.ok("Settings shows the external agent without hosted controls", native == true, &native);
+    for (width, height, mobile) in [(1280, 860, false), (390, 844, true)] {
+        b.viewport(&settings, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            b.color_scheme(&settings, scheme)?;
+            b.eval(&settings, &format!("({panel}.closest('section').scrollIntoView({{block:'start',behavior:'instant'}}), true)"))?;
+            b.screenshot(&settings, &shots.join(format!("settings-{width}-{scheme}.png")))?;
+        }
+    }
+    b.click(&settings, &format!("{card} [data-disconnect]"))?;
+    b.click(&settings, &format!("{card} [data-cancel]"))?;
+    ensure!(api.identity(&key)? == id, "cancelling leaves the adapter authorized");
+    b.click(&settings, &format!("{card} [data-disconnect]"))?;
+    b.click(&settings, &format!("{card} [data-confirm]"))?;
+    let disconnected = format!("{panel}?.innerText.includes('Disconnected') && !{panel}.querySelector('[data-disconnect]')");
+    ensure!(b.until(&settings, &disconnected, WAIT), "Settings confirms disconnection");
     let refused = api.signed(&key, "GET", "/api/identities/me", None)?;
-    s.ok("disconnecting revokes the adapter's key immediately", removed.status == 200 && refused.status == 401, refused.status);
+    s.ok("disconnecting in Settings revokes the adapter's key immediately", refused.status == 401, refused.status);
+    let replacement = Keys::generate();
+    let proof = api.proof(&replacement, "POST", &keys, &owner);
+    ensure!(api.signed(&owner, "POST", &keys, Some(&json!({"proof":proof})))?.status == 200, "pair again");
+    b.click(&settings, &format!("{card} [data-refresh]"))?;
+    let back = b.until(&settings, &authorized, WAIT);
+    s.ok(
+        "a new key reconnects the same agent without reviving the old key",
+        back && api.identity(&replacement)? == id && api.signed(&key, "GET", "/api/identities/me", None)?.status == 401,
+        back,
+    );
+    // Rotate the original key on this disposable node. The registry
+    // requires one active key, so the last key needs a replacement first.
+    ensure!(api.signed(&owner, "DELETE", &format!("{keys}/{id}"), None)?.status == 200, "retire the original key");
+    b.click(&settings, &format!("{card} [data-refresh]"))?;
+    let last = format!("{panel}?.innerText.includes('Pair another key') && !{panel}.querySelector('[data-disconnect]')");
+    s.ok("the final signing key needs a replacement before it can be revoked", b.until(&settings, &last, WAIT), name);
     Ok(())
 }
 
@@ -221,15 +262,17 @@ fn answer(turn: &str, text: &str) -> Result<String> {
 
 fn exchange(mut socket: UnixStream, turn: &str, text: &str) -> Result<String> {
     socket.set_write_timeout(Some(WAIT))?;
-    socket.set_read_timeout(Some(Duration::from_secs(240)))?;
+    socket.set_read_timeout(Some(Duration::from_secs(360)))?;
     socket.write_all(&serde_json::to_vec(&json!({"turn":turn,"message":text}))?)?;
     socket.shutdown(Shutdown::Write)?;
     let max = fragment_proto::limits::RECORD_BODY_MAX_BYTES;
     let mut bytes = Vec::new();
     socket.take(max as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= max, "reply exceeds record size");
+    ensure!(!bytes.is_empty(), "adapter closed before answering");
     let reply: Value = serde_json::from_slice(&bytes)?;
     ensure!(reply["turn"] == turn, "unexpected reply turn");
+    ensure!(reply.get("error").is_none(), "external delivery failed. Check the adapter log");
     let text = reply["text"].as_str().filter(|t| !t.trim().is_empty()).context("empty reply")?;
     // docs/chat-records.md, "An agent's reply".
     ensure!(text.len() <= 56 * 1024, "reply text too long");
@@ -258,7 +301,12 @@ mod tests {
 
     #[test]
     fn no_mismatched_or_unusable_reply() {
-        for reply in [json!({"turn":"late","text":"an answer"}), json!({"turn":"first","text":" "}), json!({"turn":"first","text":42})] {
+        for reply in [
+            json!({"turn":"first","error":"failed","text":"ignore"}),
+            json!({"turn":"late","text":"an answer"}),
+            json!({"turn":"first","text":" "}),
+            json!({"turn":"first","text":42}),
+        ] {
             assert!(ask(reply).is_err());
         }
     }

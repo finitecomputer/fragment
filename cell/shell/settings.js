@@ -365,21 +365,121 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     returnSaid(back);
     renderSettingsPage(page, [account, ...billing, computer, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
     renderAgentFaces();
+    externalCards(agents);
     // a home read that answered while these were built shown now they are in
     paintHomes();
     settle();
     tell();
   }
+  // This operator experiment is scoped to Settings. A detached agent
+  // must not become the default for new chats or acquire computer controls.
+  // agent.json opts in. Only the fragment and registry can name its keys.
+  let externalRead = 0;
+  function candidates() {
+    if (!person()?.platformAgents) return [];
+    const hosted = new Set([...getAgents().values()].map((a) => a.fragment));
+    return allFragments().filter((f) => own(f) && f.kind === "agent" && !hosted.has(f.name));
+  }
+  async function externalCards(section) {
+    const read = ++externalRead;
+    await Promise.all(candidates().map(async ({ name }) => {
+      const current = () => read === externalRead && section.isConnected && isOpen() && candidates().some((f) => f.name === name);
+      const path = "/api/f/" + encodeURIComponent(name);
+      let spec;
+      try {
+        spec = await api("GET", path + "/file?path=agent.json");
+      } catch (e) {
+        // A detached fragment need not have an agent.json.
+        if (e.status !== 404 && current()) section.append(el("p", "muted", "Couldn’t check for external agents. Reload to try again."));
+        return;
+      }
+      if (spec?.runtime !== "external" || !current()) return;
+      try {
+        const status = await api("GET", path + "/status");
+        if (!current() || status.kind !== "agent" || status.owner !== person().id || !status.npub) return;
+        const a = { fragment: name, identity: status.npub };
+        const [card, said] = cardOf(a, [], true);
+        section.querySelector("[data-no-agents]")?.remove();
+        section.insertBefore(card, section.querySelector(".agent-add-open"));
+        card.after(said);
+        renderAgentFaces();
+      } catch {
+        if (current()) section.append(el("p", "muted", "Couldn’t load the external agent. Reload to try again."));
+      }
+    }));
+  }
+
+  function externalCard(a, row) {
+    const box = el("div", "agent-setting");
+    box.dataset.agent = a.fragment;
+    const keys = el("div");
+    keys.setAttribute("aria-live", "polite");
+    const path = "/api/identities/" + encodeURIComponent(a.identity);
+    const button = (label, action, click) => {
+      const b = el("button", "quiet", label);
+      b.type = "button";
+      b.dataset[action] = "";
+      b.onclick = click;
+      return b;
+    };
+    // The fragment's own key is never a disconnect target. Show each
+    // additional key separately so a disconnect only revokes that key.
+    function show(view) {
+      if (view.kind !== "agent" || view.id !== a.identity || view.owner !== person().id) throw new Error();
+      const live = view.keys.filter((k) => k.revokedAt == null);
+      const active = live.filter((k) => k.npub !== a.identity);
+      keys.replaceChildren(line("External agent · Experimental", active.length ? "Authorized" : "Disconnected · Pair a new key from the relay.", button("Refresh", "refresh", () => refresh())));
+      for (const { npub } of active) {
+        const label = "Key …" + npub.slice(-8);
+        if (live.length === 1) {
+          keys.append(line(label, "Pair another key before revoking the last one."));
+          continue;
+        }
+        const entry = line("Runs on another computer", label, button("Disconnect", "disconnect", () => {
+          const cancel = button("Cancel", "cancel", () => show(view));
+          const confirm = button("Revoke key", "confirm", () => refresh(npub));
+          entry.replaceWith(actionLine("Revoke key …" + npub.slice(-8) + "? Existing chats stay here.", cancel, confirm));
+        }));
+        keys.append(entry);
+      }
+    }
+    async function refresh(revoke) {
+      keys.replaceChildren(el("p", "muted", "Checking authorization…"));
+      try {
+        const view = revoke
+          ? await api("DELETE", path + "/keys/" + encodeURIComponent(revoke))
+          : await api("GET", path);
+        show(view);
+      } catch {
+        keys.replaceChildren(line("External agent · Experimental", "Couldn’t verify access.", button("Try again", "refresh", () => refresh())));
+      }
+    }
+    box.append(row, keys);
+    refresh();
+    return box;
+  }
+
   // Settings' Agents, as drawn (`agentsDrawn`): its section, the connections
   // its model picks offer, the roster it drew and each agent's card, so a
   // roster that changes while settings are shown is drawn again in place
   // (`agentsChanged`)
   let drawnAgents = null;
-  const rosterOf = () => [...getAgents().values()].map((a) => a.fragment).join(" ");
+  const rosterOf = () => [...getAgents().values()].map((a) => a.fragment).join(" ") + "|" + candidates().map((f) => f.name).join(" ");
   // An agent's card in Settings' Agents (its summary a box of one size:
   // agent-settings.js `SETTINGS_READ_MS`), and the line its picture and
   // name say what came of a change on: [card, said].
-  function cardOf(a, modeled) {
+  function cardOf(a, modeled, external = false) {
+    const name = el("span", "settings-agent-name");
+    name.dataset.agentFace = a.fragment;
+    const [actions, said, renameIt, pictures, picture] = faceControls(a);
+    // its picture's pencil over its picture, and its pencil and Remove
+    // picture beside its name, all outside the name: renderAgentFaces
+    // redraws it (its picture and its title)
+    const face = el("span", "agent-face-edit");
+    face.append(name, picture);
+    const title = el("span", "settings-agent-title");
+    title.append(face, renameIt, pictures);
+    if (external) return [externalCard(a, actionLine(title)), said];
     // its profile, where its runtime offers one (agent-runtimes.js)
     const row = markOffer(el("button", "row", "Open"), a.fragment, "profile");
     row.type = "button";
@@ -391,16 +491,6 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     skills.type = "button";
     skills.dataset.skillsFor = a.fragment;
     skills.onclick = () => openFiles(a.fragment, "skills/");
-    const name = el("span", "settings-agent-name");
-    name.dataset.agentFace = a.fragment;
-    const [actions, said, renameIt, pictures, picture] = faceControls(a);
-    // its picture's pencil over its picture, and its pencil and Remove
-    // picture beside its name, all outside the name: renderAgentFaces
-    // redraws it (its picture and its title)
-    const face = el("span", "agent-face-edit");
-    face.append(name, picture);
-    const title = el("span", "settings-agent-title");
-    title.append(face, renameIt, pictures);
     return [agentSettings(a, actionLine(title, actions, skills, row), modeled), said];
   }
   // What Settings' Agents holds under its heading (`out`): each agent's
@@ -413,7 +503,12 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const cards = cardsFor(mine, kept, (a) => cardOf(a, modeled));
     const out = [];
     if (mine.length && modeled.length) out.push(say("Each agent runs on the platform's own model, included in your credit, unless you pick one of a provider you connected, which your account there pays for."));
-    out.push(...(mine.length ? mine.flatMap((a) => cards.get(a.fragment)) : [el("p", "muted", "None yet.")]), ...(mine.length ? addAgentForm() : []));
+    if (mine.length) out.push(...mine.flatMap((a) => cards.get(a.fragment)), ...addAgentForm());
+    else {
+      const empty = el("p", "muted", "None yet.");
+      empty.dataset.noAgents = "";
+      out.push(empty);
+    }
     return { out, cards };
   }
   // The roster changed (shell.js `load`): settings shown draw their Agents
@@ -434,6 +529,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     for (const [agent, [card]] of d.cards) if (!drawn.cards.has(agent)) card.retire();
     Object.assign(d, { roster, cards: drawn.cards });
     d.section.replaceChildren(d.section.querySelector(":scope > h2"), ...drawn.out);
+    externalCards(d.section);
     renderAgentFaces();
     paintHomes();
   }
