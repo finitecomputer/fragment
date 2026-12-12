@@ -30,6 +30,23 @@ bound Command.stage default null
 bound Counts.events range u64
 bound Counts.files range u64
 bound Counts.members range u64
+bound EmailChuteStats.lastError default null
+bound EmailChuteStats.lastFrom default null
+bound EmailChuteStats.lastReceivedAt default null
+bound EmailChuteStats.lastReceivedAt range i64
+bound EmailChuteStats.received range u64
+bound EmailChuteStats.rejected range u64
+bound EmailChuteView.address default null
+bound EmailChuteView.allowedSenders default []
+bound EmailChuteView.domain default null
+bound EmailChuteView.effectiveWiki default null
+bound EmailChuteView.forwardingAddress default null
+bound EmailChuteView.forwardingAlias default null
+bound EmailChuteView.forwardingRotatedAt default null
+bound EmailChuteView.forwardingRotatedAt range i64
+bound EmailChuteView.gmailConfirmation default null
+bound EmailChuteView.wiki default null
+bound EmailChuteView.wikis default []
 bound ErrorBody.reason default null
 bound ErrorBody.retry_after_ms default null
 bound ErrorBody.retry_after_ms range u64
@@ -43,6 +60,10 @@ bound FragmentStatus.linkShut default null
 bound FragmentStatus.page default null
 bound FragmentStatus.reach default false
 bound FragmentStatus.title default null
+bound GmailConfirmation.confirmationCode default null
+bound GmailConfirmation.confirmationUrl default null
+bound GmailConfirmation.expiresAt range i64
+bound GmailConfirmation.receivedAt range i64
 bound LeftBehind.bytes range u64
 bound ListedFragment.agentRole default null
 bound ListedFragment.agents default []
@@ -161,6 +182,7 @@ bound RosterAgent.picture_url default null
 bound RosterAgent.sites default []
 bound RosterTaken.bound range u32
 bound RosterTaken.withdrawn range u32
+bound RotateEmailForwarding.forwardingAlias default null
 bound Schedule.createdAt range i64
 bound Schedule.id range i64
 bound Schedule.lastAt default null
@@ -197,6 +219,11 @@ bound StageDone.why default null
 bound StagePart.bytes range u64
 bound StagePart.n range u32
 bound Until.at range i64
+bound UpdateEmailChute.allowedSenders default null
+bound UpdateEmailChute.enabled default null
+bound UpdateEmailChute.forwardingAlias default null
+bound UpdateEmailChute.forwardingEnabled default null
+bound UpdateEmailChute.wiki default null
 bound UploadLimits.filesPerMessage range u32
 bound UploadLimits.storePartBytes default null
 bound UploadLimits.storePartBytes range u64
@@ -275,6 +302,25 @@ field DismissNotice.id required string
 field Docked.dock required boolean
 field Docked.name required string
 field Done.ok required boolean
+field EmailChuteStats.lastError optional string|null
+field EmailChuteStats.lastFrom optional string|null
+field EmailChuteStats.lastReceivedAt optional integer|null
+field EmailChuteStats.received required integer
+field EmailChuteStats.rejected required integer
+field EmailChuteView.address optional string|null
+field EmailChuteView.allowedSenders required array<string>
+field EmailChuteView.configured required boolean
+field EmailChuteView.domain optional string|null
+field EmailChuteView.effectiveWiki optional string|null
+field EmailChuteView.enabled required boolean
+field EmailChuteView.forwardingAddress optional string|null
+field EmailChuteView.forwardingAlias optional string|null
+field EmailChuteView.forwardingEnabled required boolean
+field EmailChuteView.forwardingRotatedAt optional integer|null
+field EmailChuteView.gmailConfirmation optional GmailConfirmation|null
+field EmailChuteView.stats required EmailChuteStats
+field EmailChuteView.wiki optional string|null
+field EmailChuteView.wikis required array<string>
 field ErrorBody.error required ErrorCode
 field ErrorBody.message required string
 field ErrorBody.reason optional Reason|null
@@ -301,6 +347,13 @@ field FragmentStatus.title optional string|null
 field FragmentStatus.urls required Urls
 field FragmentStatus.viewToken required string|null
 field FragmentStatus.visibility required Visibility
+field GmailConfirmation.bodyExcerpt required string
+field GmailConfirmation.confirmationCode optional string|null
+field GmailConfirmation.confirmationUrl optional string|null
+field GmailConfirmation.expiresAt required integer
+field GmailConfirmation.from required string
+field GmailConfirmation.receivedAt required integer
+field GmailConfirmation.subject required string
 field HandedOff.handed required array<SecretKind>
 field Handoff.command required string
 field Handoff.items required array<HandoffItem>
@@ -576,6 +629,7 @@ field RosterPerson.workos_id required string
 field RosterTaken.bound required integer
 field RosterTaken.replay required boolean
 field RosterTaken.withdrawn required integer
+field RotateEmailForwarding.forwardingAlias optional string|null
 field Schedule.channel required string
 field Schedule.createdAt required integer
 field Schedule.createdBy required string
@@ -653,6 +707,11 @@ field StagePart.sha256 required string
 field StageParts.parts required array<StagePart>
 field Until.at required integer
 field Until.said required string
+field UpdateEmailChute.allowedSenders optional array<string>|null
+field UpdateEmailChute.enabled optional boolean|null
+field UpdateEmailChute.forwardingAlias optional string|null
+field UpdateEmailChute.forwardingEnabled optional boolean|null
+field UpdateEmailChute.wiki optional string|null
 field UploadLimits.filesPerMessage required integer
 field UploadLimits.storePartBytes optional integer|null
 field UploadLimits.uploadMaxBytes required integer
@@ -674,6 +733,11 @@ field channels.read.query.before optional integer
 field channels.read.query.limit optional integer
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
+field fragments.email.path.name required string
+field fragments.emailClearConfirmation.path.name required string
+field fragments.emailDisableForwarding.path.name required string
+field fragments.emailRotate.path.name required string
+field fragments.emailUpdate.path.name required string
 field fragments.grant.path.name required string
 field fragments.grants.path.name required string
 field fragments.list.query.for optional string
@@ -771,6 +835,38 @@ route fragments.dock path fragments.dock.path
 route fragments.dock query fragments.dock.query
 route fragments.dock request SetDock
 route fragments.dock response Docked
+route fragments.email GET /api/f/{name}/email
+route fragments.email accepts nip98
+route fragments.email accepts session
+route fragments.email path fragments.email.path
+route fragments.email query fragments.email.query
+route fragments.email response EmailChuteView
+route fragments.emailClearConfirmation DELETE /api/f/{name}/email/confirmation
+route fragments.emailClearConfirmation accepts nip98
+route fragments.emailClearConfirmation accepts session
+route fragments.emailClearConfirmation path fragments.emailClearConfirmation.path
+route fragments.emailClearConfirmation query fragments.emailClearConfirmation.query
+route fragments.emailClearConfirmation response EmailChuteView
+route fragments.emailDisableForwarding DELETE /api/f/{name}/email/forwarding
+route fragments.emailDisableForwarding accepts nip98
+route fragments.emailDisableForwarding accepts session
+route fragments.emailDisableForwarding path fragments.emailDisableForwarding.path
+route fragments.emailDisableForwarding query fragments.emailDisableForwarding.query
+route fragments.emailDisableForwarding response EmailChuteView
+route fragments.emailRotate POST /api/f/{name}/email/rotate
+route fragments.emailRotate accepts nip98
+route fragments.emailRotate accepts session
+route fragments.emailRotate path fragments.emailRotate.path
+route fragments.emailRotate query fragments.emailRotate.query
+route fragments.emailRotate request RotateEmailForwarding
+route fragments.emailRotate response EmailChuteView
+route fragments.emailUpdate PUT /api/f/{name}/email
+route fragments.emailUpdate accepts nip98
+route fragments.emailUpdate accepts session
+route fragments.emailUpdate path fragments.emailUpdate.path
+route fragments.emailUpdate query fragments.emailUpdate.query
+route fragments.emailUpdate request UpdateEmailChute
+route fragments.emailUpdate response EmailChuteView
 route fragments.grant PUT /api/f/{name}/grants
 route fragments.grant accepts nip98
 route fragments.grant accepts session
@@ -1073,12 +1169,15 @@ type Counts out object
 type DismissNotice in object closed
 type Docked out object
 type Done out object
+type EmailChuteStats out object
+type EmailChuteView out object
 type ErrorBody out object
 type ErrorCode out enum open
 type FireSchedule in object closed
 type FragmentKind out enum open
 type FragmentList out object
 type FragmentStatus out object
+type GmailConfirmation out object
 type HandedOff out object
 type Handoff in object closed
 type HandoffItem in object closed
@@ -1188,6 +1287,7 @@ type Roster in object
 type RosterAgent in object
 type RosterPerson in object
 type RosterTaken out object
+type RotateEmailForwarding in object closed
 type Schedule out object
 type ScheduleAdded out object
 type ScheduleFired out object
@@ -1215,6 +1315,7 @@ type StageOpened out object
 type StagePart out object
 type StageParts out object
 type Until out object
+type UpdateEmailChute in object closed
 type UploadLimits out object
 type Urls out object
 type Visibility out enum
@@ -1232,6 +1333,16 @@ type fragments.archive.path in object
 type fragments.archive.query in object
 type fragments.dock.path in object
 type fragments.dock.query in object
+type fragments.email.path in object
+type fragments.email.query in object
+type fragments.emailClearConfirmation.path in object
+type fragments.emailClearConfirmation.query in object
+type fragments.emailDisableForwarding.path in object
+type fragments.emailDisableForwarding.query in object
+type fragments.emailRotate.path in object
+type fragments.emailRotate.query in object
+type fragments.emailUpdate.path in object
+type fragments.emailUpdate.query in object
 type fragments.grant.path in object
 type fragments.grant.query in object
 type fragments.grants.path in object

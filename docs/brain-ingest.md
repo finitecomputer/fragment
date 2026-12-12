@@ -269,3 +269,111 @@ export class App extends DurableObject {
   }
 }
 ```
+
+## 5. Brain Email Chute (FIN-1123)
+
+Any brain can also accept inbound email directly through Cloudflare Email
+Routing (Worker `email(message, env, ctx)` handler) without deploying a
+separate chute app.
+
+### Where delivery ends and capture begins
+
+The Cloudflare entrypoint and the local test lever pass the SMTP envelope
+and raw message to `cell/src/inbound_email.rs`. The envelope recipient
+selects the fragment even when the visible To or Cc names someone else.
+Only brains accept mail today. Agent and app addresses reject it before
+parsing or writing anything.
+
+`fragment_core::inbound_email` checks the forwarding credential or
+authenticates the sender, parses attachments and thread headers, and
+computes a stable fingerprint for retries. A provider must supply trusted
+authentication results at the top of the message. Forwarding proves only
+possession of the address. It grants no authority to act for the owner.
+Forwarding confirmations go to private settings. For ordinary forwarded
+mail, delivery removes the token from text and filenames before handing
+the message to the consumer.
+
+The brain decides which senders it accepts, chooses the wiki and checks
+for duplicates within that wiki. It alone renders Markdown, stores assets
+and calls `ingest`. Another recipient can apply its own permission rules
+and retry scope without inheriting the brain's membership or storage model.
+
+### Domains and address modes
+
+Inbound email domains are configured per deployment via
+`inbound_email_domain` (`FRAGMENT_INBOUND_EMAIL_DOMAIN`, e.g. `finite.place`
+in production, `finite.build` in preview) and optional `inbound_email_prefix`
+(`FRAGMENT_INBOUND_EMAIL_PREFIX`, for branch-scoped routing).
+
+Each enabled brain exposes two address modes:
+
+1. **Clean team address:** `<brain>@<domain>` (or `<prefix>.<brain>@<domain>`
+   when a prefix is configured).
+   - Brain members (`owner`, `editor`, `viewer`) are automatically authorized
+     by matching the authenticated sender email against the Registry's live
+     verified-email lookup and the brain's live `members` table.
+   - The brain owner can optionally configure extra allowed emails or domains
+     (`alice@org.example`, `@partner.org`).
+   - Sender authenticity fails closed: only the topmost
+     `Authentication-Results` header (added by our receiving edge MTA) is
+     trusted, requiring positive aligned `dmarc=pass`, aligned `dkim=pass
+     header.d=<domain>`, or `spf=pass` with matching envelope and `From:`
+     address. Spoofed or unauthenticated senders are rejected cleanly before
+     writing anything to `raw/`.
+2. **Rotatable forwarding address:** `<brain>+<token>@<domain>` (20-char
+   base32 token = 100 bits of entropy; local-part must fit within the 64-byte
+   RFC 5321 limit).
+   - Off by default; enabled/rotated by the brain owner in person via
+     `POST /api/f/{brain}/email/rotate`.
+   - Allows arbitrary external senders forwarded through org inbox rules
+     (e.g. `comms@org.example` → `<brain>+<token>@finite.place`), recording
+     an optional `forwardingAlias` note in the captured email metadata and
+     redacting the secret forwarding token from all captured markdown.
+   - Rotating immediately revokes the previous token; disabling
+     (`DELETE /api/f/{brain}/email/forwarding`) revokes it immediately.
+   - The forwarding token is sealed in the brain's `meta` (`email_chute`) and
+     verified in constant time. It is returned only to the brain's owner in
+     person (`GET /api/f/{brain}/email`) and never written to `events` or
+     exposed to agents or other members.
+
+### Gmail forwarding confirmation handling
+
+When Google (`forwarding-noreply@google.com` or matching Google forwarding
+confirmation) mails `<brain>+<token>@<domain>`:
+
+- The message is **not** written into `raw/email/` and never enters
+  `pending_captures` or `events`.
+- Its confirmation URL and/or code are captured privately in `email_chute`
+  state (visible only to the brain owner in person via `GET /api/f/{brain}/email`
+  and the Brains Settings UI), auto-expire after 7 days, clear automatically
+  on token rotation or disable, and can be dismissed via
+  `DELETE /api/f/{brain}/email/confirmation`.
+
+### Content, attachments, and deduplication
+
+- Bounded RFC 5322 + MIME parsing (up to `INBOUND_EMAIL_MAX_BYTES` = 12 MiB):
+  decodes RFC 2047 headers, converts RFC 2822 `Date` to ISO-8601 UTC, prefers
+  `text/plain` with a clean HTML-to-Markdown fallback.
+- **Inline text attachments** (`.txt`, `.md`, `.vtt` transcripts) are appended
+  directly into the captured markdown within `EMAIL_INLINE_TEXT_MAX_BYTES` so
+  meeting transcripts and notes are immediately searchable and readable by the
+  Gardener.
+- **Safe binary attachments** (PDF, PNG, JPEG, WebP, GIF — verified by magic
+  bytes; executables, scripts, archives, HTML, and SVG are skipped cleanly) are
+  saved to `<wiki>/raw/assets/<YYYY-MM-DD>-<slug>-<sha12>.<ext>` (inline in git
+  below `BLOB_MIN_BYTES`, or R2 blob + git-LFS pointer at or above 1 MiB) and
+  linked from the email note.
+- Delivery reuses the brain's `ingest` operation (`source: "email"`), writing
+  `<wiki>/raw/email/<YYYY-MM-DD>-<slug>-<hash12>.md`, deduplicating by
+  `Message-ID` (or canonical content hash), triggering search indexing, and
+  never overwriting `raw/` or touching `log.md`.
+
+### Control routes & CLI
+
+- `GET /api/f/{name}/email` (member; owner in person sees `allowedSenders`,
+  `forwardingAddress`, and `gmailConfirmation`)
+- `PUT /api/f/{name}/email` (owner in person) `{ enabled?, wiki?, allowedSenders?, forwardingEnabled?, forwardingAlias? }`
+- `POST /api/f/{name}/email/rotate` (owner in person) `{ forwardingAlias? }`
+- `DELETE /api/f/{name}/email/forwarding` (owner in person)
+- `DELETE /api/f/{name}/email/confirmation` (owner in person)
+- CLI: `fragment email status|enable|disable|set|forwarding|confirmation <brain>`

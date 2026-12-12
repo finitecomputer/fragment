@@ -98,7 +98,8 @@ struct SignedIn {
 /// the request carried.
 pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> CellResult<Response> {
     assert!(cfg.test_hooks, "the router sends a lever only on a fleet with a test secret");
-    let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
+    let max_body = if rest == ["inbound-email"] { 4 * 1024 * 1024 } else { limits::BODY_MAX_BYTES };
+    let body = read_body(&mut req, max_body).await?;
     match (req.method(), rest) {
         (Method::Post, ["signin"]) => {
             let asked: SignIn = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
@@ -369,6 +370,39 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             let asked: TestMail = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
             let mail = crate::mail::Mail { to: asked.to, subject: asked.subject, text: asked.text };
             json_answer(&serde_json::json!({ "messageId": crate::mail::send(env, cfg, &mail).await? }))
+        }
+        (Method::Post, ["inbound-email"]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields, rename_all = "camelCase")]
+            struct TestInboundEmail {
+                from: String,
+                to: String,
+                #[serde(default)]
+                raw: Option<String>,
+                #[serde(default)]
+                raw_base64: Option<String>,
+            }
+            let asked: TestInboundEmail = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            let raw_bytes = match (asked.raw, asked.raw_base64) {
+                (Some(text), None) => text.into_bytes(),
+                (None, Some(b64)) => {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64.as_bytes())
+                        .map_err(|e| CellError::invalid(format!("rawBase64: {e}")))?
+                }
+                _ => return Err(CellError::invalid("provide exactly one of `raw` or `rawBase64`")),
+            };
+            if cfg.levers_scoped {
+                let Some(recipient) = crate::inbound_email::recipient(cfg, &asked.to) else {
+                    return Err(CellError::new(ErrorCode::Forbidden, "on a preview, inbound-email lever reaches e2e- brains alone"));
+                };
+                if !levers::is_e2e_fragment(&recipient.fragment) {
+                    return Err(CellError::new(ErrorCode::Forbidden, format!("on a preview, inbound-email lever reaches e2e- brains ({}…) alone", levers::E2E_LABEL_PREFIX)));
+                }
+            }
+            let reply = crate::inbound_email::deliver(env, cfg, &asked.from, &asked.to, &raw_bytes).await?;
+            json_answer(&reply)
         }
         (m, _) => Err(CellError::new(fragment_proto::ErrorCode::NotFound, format!("no lever {} /api/test/{}", m.as_ref(), rest.join("/")))),
     }

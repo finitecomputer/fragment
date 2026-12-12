@@ -1392,6 +1392,11 @@ fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
 fragment grant add <name> <target> <op>  # grant an owned private app `job.invoke` access to `<target>/<op>` (owner in person); auto-enables default daily Gardener on first brain ingest chute
 fragment grant list <name>               fragment grant rm <name> <target> <op>
+fragment email status <brain>            # brain inbound email address, wiki, forwarding & stats
+fragment email enable|disable <brain> [--wiki W]   # turn inbound email capture on/off (owner in person)
+fragment email set <brain> [--wiki W | --default-wiki] [--allow EMAIL|@DOMAIN]... [--clear-allowed] [--alias ADDR | --clear-alias]
+fragment email forwarding enable|rotate|disable <brain> [--alias ADDR]   # rotatable `<brain>+<token>@<domain>` forwarding address
+fragment email confirmation <brain> [--clear]      # inspect or dismiss private pending Gmail forwarding confirmation
 fragment gardener status <brain>         # show brain Gardener cadence, agent, digest chat, FIN-720 health, last gardened, pending count
 fragment gardener set <brain> [--cadence off|hourly|daily|weekly] [--agent A] [--digest-chat C | --quiet]
 fragment gardener run <brain> [--force]  # trigger the brain's Gardener immediately ("Garden now")

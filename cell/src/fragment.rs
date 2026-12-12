@@ -576,6 +576,9 @@ pub(crate) enum MetaKey {
     /// no longer its owner's alone, so it reads none of their other apps
     /// (`job.read`, FIN-615 PR 16b), even once no one else is in it.
     OthersWrote,
+    /// Brain Email Chute configuration, sealed forwarding token, private
+    /// pending Gmail forwarding confirmation, and delivery counters (FIN-1123).
+    EmailChute,
 }
 
 impl MetaKey {
@@ -667,6 +670,7 @@ impl MetaKey {
             MetaKey::Icon => "icon",
             MetaKey::IconMakings => "icon_makings",
             MetaKey::OthersWrote => "others_wrote",
+            MetaKey::EmailChute => "email_chute",
         }
     }
 
@@ -1168,6 +1172,7 @@ impl FragmentCell {
             FaceOf::PATH => reply::<FaceOf>(self.face_of()),
             calls::LifeOf::PATH => reply::<calls::LifeOf>(self.life_of()),
             calls::TargetCheck::PATH => reply::<calls::TargetCheck>(self.target_check(decode(body)?).await),
+            calls::InboundEmailCall::PATH => reply::<calls::InboundEmailCall>(self.receive_inbound_email(decode(body)?).await),
             calls::LendOf::PATH => reply::<calls::LendOf>(self.lend_here(&decode(body)?)),
             calls::AskFor::PATH => reply::<calls::AskFor>(self.ask_for(decode(body)?).await),
             calls::PostAsk::PATH => reply::<calls::PostAsk>(self.post_ask(decode(body)?).await),
@@ -1298,6 +1303,22 @@ impl FragmentCell {
                 self.put_grant_api(&caller, body).await
             }
             (Method::Delete, ["api", "grants", target, op]) => self.delete_grant_api(&caller, target, op),
+            (Method::Get, ["api", "email"]) => self.email_chute_get(&caller).await,
+            (Method::Put, ["api", "email"]) => {
+                let body = body_json(&mut req).await?;
+                self.email_chute_put(&caller, body).await
+            }
+            (Method::Post, ["api", "email", "rotate"]) => {
+                let bytes = req.bytes().await?;
+                let body = if bytes.is_empty() {
+                    fragment_proto::RotateEmailForwarding::default()
+                } else {
+                    crate::json_body(&bytes)?
+                };
+                self.email_chute_rotate(&caller, body).await
+            }
+            (Method::Delete, ["api", "email", "forwarding"]) => self.email_chute_disable_forwarding(&caller).await,
+            (Method::Delete, ["api", "email", "confirmation"]) => self.email_chute_clear_confirmation(&caller).await,
             (Method::Get, ["api", "address"]) => self.address(&caller).await,
             (Method::Put, ["api", "address"]) => {
                 let body = body_json(&mut req).await?;

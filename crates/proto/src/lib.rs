@@ -77,6 +77,22 @@ pub mod limits {
     pub const SECRETS_MAX: usize = 100;
     /// Per-target cross-fragment call grants (`job.invoke`) per fragment.
     pub const CALL_GRANTS_MAX: usize = 32;
+    /// Maximum raw inbound email bytes accepted by the email handler (FIN-1123).
+    pub const INBOUND_EMAIL_MAX_BYTES: usize = 12 * 1024 * 1024;
+    /// Maximum extra allowed sender emails/domains configured on a brain's email chute.
+    pub const EMAIL_ALLOWED_SENDERS_MAX: usize = 64;
+    /// Maximum safe binary attachments saved into `raw/assets/` per inbound email.
+    pub const EMAIL_ATTACHMENTS_MAX: usize = 8;
+    /// Maximum size of a single binary attachment saved from an inbound email.
+    pub const EMAIL_ATTACHMENT_MAX_BYTES: usize = 5 * 1024 * 1024;
+    /// Maximum total bytes of binary attachments saved from one inbound email.
+    pub const EMAIL_ATTACHMENTS_TOTAL_MAX_BYTES: usize = 10 * 1024 * 1024;
+    /// Maximum bytes inlined per `.txt`, `.md`, or `.vtt` attachment.
+    pub const EMAIL_INLINE_TEXT_MAX_BYTES: usize = 64 * 1024;
+    /// Maximum markdown body bytes passed to brain `ingest` per inbound email.
+    pub const EMAIL_MARKDOWN_MAX_BYTES: usize = 180 * 1024;
+    /// How long a captured Gmail forwarding confirmation is kept before expiring.
+    pub const EMAIL_GMAIL_CONFIRMATION_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
     /// Hosts one secret may go to (`fragment_core::secrets::may_fill`).
     pub const SECRET_HOSTS_MAX: usize = 8;
     /// A host a secret names: a DNS name's most.
@@ -2129,6 +2145,122 @@ pub struct CallGrantRemoved {
     pub ok: bool,
     pub target: String,
     pub op: String,
+}
+
+/// Pending Gmail forwarding confirmation captured privately on a brain's
+/// rotatable forwarding address (never written to `raw/`). Visible only to the
+/// brain owner in person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct GmailConfirmation {
+    pub from: String,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub confirmation_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub confirmation_code: Option<String>,
+    pub body_excerpt: String,
+    pub received_at: i64,
+    pub expires_at: i64,
+}
+
+/// Inbound email chute observability counters and last delivery summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EmailChuteStats {
+    pub received: u64,
+    pub rejected: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub last_received_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub last_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub last_error: Option<String>,
+}
+
+/// `GET /api/f/<name>/email` (viewer; secret forwarding token, extra allowlist,
+/// and pending Gmail confirmation are returned to the brain owner in person alone).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EmailChuteView {
+    pub configured: bool,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub wiki: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub effective_wiki: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub wikis: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub allowed_senders: Vec<String>,
+    pub forwarding_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub forwarding_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub forwarding_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub forwarding_rotated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub gmail_confirmation: Option<GmailConfirmation>,
+    pub stats: EmailChuteStats,
+}
+
+/// `PUT /api/f/<name>/email` (owner, in person): update brain email chute
+/// settings. Omitted fields remain unchanged; empty string `""` for `wiki` or
+/// `forwardingAlias` clears that optional field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateEmailChute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub wiki: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub allowed_senders: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub forwarding_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub forwarding_alias: Option<String>,
+}
+
+/// `POST /api/f/<name>/email/rotate` (owner, in person): generate or rotate the
+/// rotatable forwarding address token, immediately invalidating any previous
+/// token and clearing any pending Gmail confirmation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RotateEmailForwarding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub forwarding_alias: Option<String>,
 }
 
 /// `PUT /api/f/<name>/visibility` (owner)
