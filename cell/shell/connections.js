@@ -545,7 +545,9 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     }
     return s;
   }
-  function providerCard(p, offered, agents, uses, month) {
+  // `providers`, every provider listed; named so as not to hide `offered(p)`,
+  // one provider's accesses
+  function providerCard(p, providers, agents, uses, month) {
     const name = providerLabel(p);
     const card = el("article", "provider");
     card.dataset.provider = p.provider;
@@ -553,7 +555,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     card.dataset.state = p.state;
     const several = Array.isArray(p.accounts);
     // an own key signed in to is the person's account there
-    const kind = p.kind === "operator" ? "Included with your seat" : p.signIn || p.kind === "connection" ? "Your account" : "Your key";
+    const kind = p.kind === "operator" ? "Included with your seat" : p.signIn || p.kind === "connection" ? (several ? "Your accounts" : "Your account") : "Your key";
     const stateName =
       p.kind === "operator" ? "On for your agents" : p.signIn ? (p.state === "set" ? "Connected" : "Not connected") : PROVIDER_STATE[p.state] ?? p.state;
     const price = p.kind === "operator" ? perCall(p.charged) : null;
@@ -676,7 +678,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     const theirs = several ? p.accounts.filter((a) => !a.disconnecting) : [];
     if (several && theirs.length && theirs.length < (p.accountsMax ?? 1)) {
       if (p.install) details.push(install());
-      actions.append(...accessButtons(p, `Add another ${name} account`, said, { add: true }, "add-account"));
+      actions.append(...accessButtons(p, offered(p).length > 1 ? "Add" : "Add account", said, { add: true }, "add-account"));
       details.push(said);
     }
     // what the person left unticked when they connected it: a reconnect
@@ -792,7 +794,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
           if (!lock.take()) return;
           const visit = asks.now("settings");
           openSheet = { provider: p.provider, visit };
-          const all = offered.map((x) => x.provider);
+          const all = providers.map((x) => x.provider);
           const now = a.connections ?? all;
           const next = allowed ? now.filter((x) => x !== p.provider) : [...new Set([...now, p.provider])];
           const list = all.every((x) => next.includes(x)) ? null : next;

@@ -1413,6 +1413,107 @@ async fn a_claude_agent_waits_for_its_files() {
     assert!(failed(&c, "juniper"), "its first syncs for Claude failed");
 }
 
+/// Goal: a Claude agent's first turn after a start waits for none of
+/// Hermes' steps (its agents' profiles, its databases' leases and cut
+/// turns, its stored prompts): the bridge runs it once its own files are
+/// back, and Hermes' agents join the ready file when theirs are done.
+/// Method: a Hermes agent's files are listed slowly (held), so its profile
+/// can't be written; the Claude agent's waiting message still gets its
+/// turn (Claude Code's install card, none being installed here) while the
+/// Hermes agent is not ready yet. It is named from the first, ready for no
+/// runtime, and its screen not named: a message waiting for it waits, never
+/// dropped as an agent's that left (Codex on #1850). Let go, it is ready for
+/// Hermes and answers. Before, the turn came only once the boot's listing
+/// gave up (`HTTP_TIMEOUT_MS`), the Hermes agent ready with it.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_claude_agents_turn_waits_for_none_of_hermes_steps() {
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let fake = Fake::start("0.0.0.0:0", &["juniper"]).await;
+    let workshop = fake.chat("workshop", &["rowan"]);
+    fake.add_agent_with("rowan", r#"{"tier":"cheap","runtime":"claude"}"#);
+    fake.with(|w| w.fragments.get_mut("rowan--k3x9").unwrap().files.insert("SOUL.md".into(), bytes::Bytes::from_static(b"You are Rowan.\n")));
+    let asked = fake.say(&workshop, &person("paul"), json!({ "text": "hello rowan" }));
+    let turn = fragment_bridge::records::turn_id("rowan--k3x9", &workshop, "chat", asked["seq"].as_u64().unwrap());
+    let talk = fake.chat("talk", &["juniper"]);
+    let asked = fake.say(&talk, &person("paul"), json!({ "text": "hello juniper" }));
+    let juniper_turn = fragment_bridge::records::turn_id("juniper--k3x9", &talk, "chat", asked["seq"].as_u64().unwrap());
+    fake.with(|w| w.hold_files_of.insert("juniper--k3x9".into()));
+    let model = Model::start("0.0.0.0:0").await;
+    let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[]);
+    let ready = |c: &Container| c.exec_out(&["cat", "/var/lib/fragment-run/agents.json"]);
+
+    let t = Instant::now();
+    while !fake.with(|w| w.bodies(&workshop, "work", "turn.prompt").iter().any(|p| p["turn"] == turn && p["prompt"] == "install")) {
+        assert!(t.elapsed() < Duration::from_secs(120), "rowan's Claude turn never came: {}", ready(&c));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let named = ready(&c);
+    assert!(named.contains(r#""rowan--k3x9":"claude""#) && !named.contains(r#""juniper--k3x9":"#), "rowan's turn came before juniper's profile was written: {named}");
+    assert!(named.contains(r#""juniper--k3x9""#), "juniper named from the first, its turns waiting: {named}");
+    assert!(!c.exec_out(&["cat", "/var/lib/fragment-run/screens.json"]).contains("juniper--k3x9"), "no screen before its profile");
+    // on a loaded runner the turn may come before the boot asks for
+    // juniper's files: the hold taken before it is let go
+    fake.until(60_000, "Hermes' steps held at juniper's files", |w| w.files_held > 0).await;
+
+    fake.with(|w| w.hold_files_of.remove("juniper--k3x9"));
+    let t = Instant::now();
+    while !ready(&c).contains(r#""juniper--k3x9":"hermes""#) {
+        assert!(t.elapsed() < Duration::from_secs(120), "juniper never named ready for Hermes: {}", ready(&c));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(c.exec(&["test", "-d", "/data/hermes/profiles/juniper--k3x9"]), "juniper's profile written");
+    fake.until(180_000, "juniper's waiting turn answered", |w| w.bodies(&talk, "work", "turn.end").iter().any(|e| e["turn"] == juniper_turn)).await;
+    assert!(!c.logs().contains("\"turn.dropped\""), "no turn dropped");
+}
+
+/// Goal: a stop while Hermes' steps still run, a Claude agent's turn begun
+/// beside them, is the ordered one at once: the bridge told, the disk's
+/// final flush, the exit. Invalid before: the boot took SIGTERM only once
+/// its steps were done, so a step still waiting (juniper's files, held)
+/// held the stop past its bound, the bridge running on.
+#[tokio::test]
+#[ignore = "needs Docker (privileged: FUSE, loop devices): cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_stop_while_hermes_steps_run_flushes_at_once() {
+    if support::platform() != "linux/amd64" {
+        eprintln!("disk: skipped on {}: the image's FPAC has no arm64 build (images/hermes/Dockerfile)", support::platform());
+        return;
+    }
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let fake = Fake::start("0.0.0.0:0", &["juniper"]).await;
+    let workshop = fake.chat("workshop", &["rowan"]);
+    fake.add_agent_with("rowan", r#"{"tier":"cheap","runtime":"claude"}"#);
+    let asked = fake.say(&workshop, &person("paul"), json!({ "text": "hello rowan" }));
+    let turn = fragment_bridge::records::turn_id("rowan--k3x9", &workshop, "chat", asked["seq"].as_u64().unwrap());
+    fake.with(|w| w.hold_files_of.insert("juniper--k3x9".into()));
+    let model = Model::start("0.0.0.0:0").await;
+    let remote = support::fpac::Remote::start(&PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fpac-remote")).await;
+    let forwarder = support::fpac::Forwarder::start(&docker(), &hermes_tag(), &remote);
+    let route = format!("fpac.fragment.internal:{}", forwarder.ip);
+    let c = Container::run_with(Runtime::Hosted, &hermes_tag(), fake.addr.port(), model.addr.port(), &[("FRAGMENT_DISK", "fpac")], &["--privileged", "--add-host", &route]);
+
+    fake.until(180_000, "rowan's Claude turn", |w| w.bodies(&workshop, "work", "turn.prompt").iter().any(|p| p["turn"] == turn && p["prompt"] == "install")).await;
+    // on a disk the Claude turn may come before the boot asks for juniper's files
+    fake.until(60_000, "Hermes' steps held at juniper's files", |w| w.files_held > 0).await;
+    let Some((took, code)) = stopped_within(&c, Duration::from_secs(60)).await else {
+        let stuck = still_running(&c);
+        let _ = Command::new(docker()).args(["kill", &c.id]).output();
+        panic!("no exit within 60 s of its signal; still running:\n{stuck}\nthe container said:\n{}", c.logs());
+    };
+    let events = events_since(&c.logs(), 0);
+    let flushed = events.iter().find(|e| e["event"] == "boot.disk_flushed").unwrap_or_else(|| panic!("no disk_flushed; the container said:\n{}", c.logs()));
+    eprintln!("disk: exited {code} {:.1} s after its signal; {flushed}", took.as_secs_f64());
+    assert_eq!(code, 0, "{}", c.logs());
+    // within its signal's bound (5 s, docs/computers.md), with a runner's
+    // slack: before, it waited for the held request to give up (15 s,
+    // `HTTP_TIMEOUT_MS`)
+    assert!(took < Duration::from_secs(10), "at once, not after Hermes' steps: {took:?}");
+    assert_eq!((&flushed["flushed"], &flushed["unmounted"], &flushed["left"]), (&json!(true), &json!(true), &json!([])), "unmounted, nothing left: {flushed}");
+    let stopped = events.iter().find(|e| e["event"] == "boot.stopped").unwrap_or_else(|| panic!("no boot.stopped; the container said:\n{}", c.logs()));
+    assert_eq!((&stopped["booting"], &stopped["bridgeLeft"]), (&json!(true), &json!(false)), "stopped during the boot, the bridge told and gone first: {stopped}");
+    assert!(!events.iter().any(|e| e["event"] == "boot.ready"), "the boot never finished");
+}
+
 /// Goal (FIN-258): an agent whose `agent.json` names another runtime
 /// (Claude) gets no Hermes profile and no desktop, and the bridge's ready
 /// file names it at once: its turns go to the runtime it names, Claude
@@ -1479,10 +1580,23 @@ async fn an_agent_of_another_runtime_gets_no_hermes_profile() {
     // the restart, its start's first read of every agent.json failed
     let unread_before = c.logs().matches("\"boot.runtimes_unread\"").count();
     c.sigterm();
-    fake.with(|w| w.fail_agent_json = 3);
+    // Hermes' steps held at maple's files (its profile, then the
+    // retirements): the bridge's first ready file names every agent
+    // before them, maple with no runtime yet (the last life's file named
+    // it Hermes')
+    fake.with(|w| {
+        w.fail_agent_json = 3;
+        w.hold_files_of.insert("maple--k3x9".into());
+    });
     c.start();
     let t = Instant::now();
-    while !(ready(&c).contains("juniper--k3x9") && ready(&c).contains("rowan--k3x9") && ready(&c).contains("maple--k3x9")) {
+    while !(ready(&c).contains(r#""juniper--k3x9":"claude""#) && ready(&c).contains(r#""rowan--k3x9":"claude""#) && ready(&c).contains("maple--k3x9") && !ready(&c).contains(r#""maple--k3x9":"#)) {
+        assert!(t.elapsed() < Duration::from_secs(120), "the bridge's first ready file after the restart: {}", ready(&c));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // maple ready for Hermes once its steps are done, the retirements among them
+    fake.with(|w| w.hold_files_of.remove("maple--k3x9"));
+    while !ready(&c).contains(r#""maple--k3x9":"hermes""#) {
         assert!(t.elapsed() < Duration::from_secs(120), "the ready file after the restart: {}", ready(&c));
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -1906,6 +2020,23 @@ async fn hermes_hooks_tell_sessions_apart() {
     // and the gateway's preload installs it before Hermes runs
     let preload = c.exec_out(&["cat", "/opt/fragment/preload.py"]);
     assert!(preload.lines().any(|l| l == "hook_gate.install()"), "the gateway's preload installs hook_gate: {preload}");
+}
+
+/// Hermes' dashboard waits for a request (FIN-1203): pinned Hermes mounts
+/// it as its gateway is READY, as a wake's first turn begins, and its
+/// import held Python's lock beside that turn; a computer serves no one
+/// its routes are for. With the image's `dashboard_lazy.py` the READY
+/// warm-up starts nothing, and the mount waits for a first request.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn hermes_dashboard_waits_for_a_request() {
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let c = Container::idle(&hermes_tag());
+    let (code, report) = c.exec_code(&["/opt/hermes/.venv/bin/python", "-c", include_str!("dashboard_lazy.py")]);
+    assert_eq!(code, 0, "{report}");
+    // and the gateway's preload installs it before Hermes runs
+    let preload = c.exec_out(&["cat", "/opt/fragment/preload.py"]);
+    assert!(preload.lines().any(|l| l == "dashboard_lazy.install()"), "the gateway's preload installs dashboard_lazy: {preload}");
 }
 
 /// Goal (Paul, 2026-10-09: a time-based fallback "only if time-based

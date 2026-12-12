@@ -20,6 +20,7 @@ mod author;
 mod billing;
 mod checkout;
 mod box_connections;
+mod box_prices;
 mod computers;
 mod disks;
 pub(crate) mod dns;
@@ -33,6 +34,7 @@ mod deliver;
 mod doc;
 mod doc_for;
 mod door;
+mod passkeys;
 mod finite_private;
 mod search;
 mod search_across;
@@ -110,6 +112,7 @@ const LANES: &[Lane] = &[
     identities::identities,
     signin::signin,
     door::door,
+    passkeys::passkeys,
     native::native,
     connections::connections,
     vault::vault,
@@ -177,6 +180,7 @@ const LANES: &[Lane] = &[
     deliver::ai,
     ledger::ledger_lane,
     ledger::transcribe_lane,
+    box_prices::box_prices,
     finite_private::finite_private,
     orgs::orgs,
     seat_history::seat_history,
@@ -254,13 +258,13 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
-        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "trials",
+        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
-        "public-inbox", "platform-agents",
+        "public-inbox", "platform-agents", "box-prices",
     ],
 ];
 

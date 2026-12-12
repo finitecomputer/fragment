@@ -23,6 +23,10 @@ Any route may answer:
   `Retry-After: 3` and `no-store`, reloading itself after three seconds.
 - 500 `schema_refused`: a platform object refuses its code's schema
   (docs/MODEL.md, Schemas); the message names the object and why.
+- 503 `node_full`, "the server is busy right now; try again shortly": the
+  runtime would not run one of the platform's objects the request needed
+  (Cloudflare's overloaded Durable Object, a self-hosted box with no room
+  left for it). Nothing ran in it; ask again shortly.
 
 ## Configuration
 
@@ -815,10 +819,16 @@ names no life yet (docs/technical-debt-ledger.md).
 
 A top-level GET or HEAD navigation whose `Accept` names `text/html`, that
 no session admits (401), goes to `<platform>/auth/fragment?name=&return=`
-(`302`, `no-store`). Any other platform refusal a browser navigates to on a
-fragment's origin is a small page with the refusal's status ("You need to
-sign in", "You don't have access to X" with Request access: Asking for
-access, "This link has changed"); an API
+(`302`, `no-store`). So does one the fragment refuses (403) to the person
+its session there names while an invite to it waits on their emails and
+the fragment does not know them (FIN-1092): that page shows the invite
+first, whatever they opened before. Only their own invites are looked
+for; anyone else is refused as below. Any other platform refusal a
+browser navigates to on a fragment's origin is a small page with the
+refusal's status ("You need to sign in", "You don't have access to X"
+with Request access: Asking for access, "This link has changed"),
+severing a window that opened it as the platform's pages do
+(`Cross-Origin-Opener-Policy: same-origin`); an API
 call, fetch, operation, socket, or a request not asking for HTML keeps the
 JSON error. An app's own answers pass as they are (the fragment marks its
 refusals with `x-fragment-refusal`, dropped before any answer leaves).
@@ -1064,7 +1074,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `GET /api/f/{name}/storage-token?access=read` | a member, viewer and up | → the same with `write: false`: `git:read` alone. A token reads the repo's whole history, not only main's files, so membership decides either (`permit::decide`, `Action::Repo`): no visibility floor, share link or agent of theirs in lends one, and an agent acting for someone holds the lower of their membership and its cap (R17). A host before it named no `write` (its tokens all wrote), and a client that sends no `access` is refused as a viewer was before (403): an older CLI never holds a token it cannot push with. Another `access` 400 |
 | `POST /api/f/{name}/refresh` | editor | `{ref?: "main" \| "live"}`, the ref the writer moved (none, or no body: both; another ref 400) → `{ok, refs: {main: {pin, moved} \| {absent}, live: …}}`, the refs it read, once a moved live is installed. A writer to the repo asks this after its push; the platform follows its own moves, and a busy fragment's poll is the backstop (`FRAGMENT_POLL_INTERVAL_S`) |
 | `POST /api/f/{name}/files` | editor | `{files: [{path, text \| base64} \| {path, delete: true}], message?, key?}` → `{commit}`: one commit to main (at most `FILE_WRITES_MAX` files, 400; `API_FILES_WRITE_MAX_BYTES` decoded in a body of `BODY_MAX_BYTES`, 413; relative paths, no `.` or `..`). The same `key` from the same person answers the first commit again; a write of what main holds commits nothing. Main moves at once; live does not |
-| `POST /api/f/{name}/deploy` | editor | `{note?}` → `{live, canonical}`: live to main's tip, guarded against a live that moved meanwhile; the app installs at once |
+| `POST /api/f/{name}/deploy` | editor | `{note?}` → `{live, changed, canonical}`: live to main's tip, guarded against a live that moved meanwhile; the app installs at once. `changed`: whether live moved during the call (by this deploy, by the first deploy of a template's seed it set off, or by another writer meanwhile); false when main's files were live already (live at main's tip, or, after a rollback, a restore of it that would change nothing): no commit, and live where it was. A cell before it leaves `changed` out |
 | `GET /api/f/{name}/files` | viewer | → `{ref, files: [{path, size, mode, lastCommitSha, machinery, blob?, sha256?, release?}]}` at main; a pointer's `sha256` is its blob. A blessed template's data from the release is listed beneath (`release: true`) |
 | `GET /api/f/{name}/file?path=` | viewer | → the bytes at main (`x-fragment-ref`); with none of its own there, a blessed template's data file |
 | `PUT /api/f/{name}/blobs/{sha256}` | editor; on a hosted door, also its bound agent acting as itself (its replies' files: An agent's doors; `fragment_core::permit` rule 5) | the bytes (`content-length` required, at most the deployment's `limits.uploadMaxBytes` from a person and `BLOB_MAX_BYTES` from an agent; past it 413, unread), hashed on the way → `{ok, sha, size, stored}`; other bytes 400. Its `content-type` is what `__blob` serves when it is passive media (Blobs) |
@@ -2558,8 +2568,9 @@ self-hosted box names the release it was packed with
 ### Operations as MCP tools (`fragment mcp`)
 
 `fragment mcp <fragment> [--write]` serves a fragment's described
-operations as MCP tools over stdio (cli/src/mcp.rs, which states the
-mapping; cli/GUIDE.md, "Your operations as tools"). The platform serves
+operations as MCP tools over stdio (cli/src/mcp.rs; `fragment_core::tools`
+states the mapping, which the platform's agent offers from too;
+cli/GUIDE.md, "Your operations as tools"). The platform serves
 nothing new for it: it reads `GET status` and calls `POST ops/{op}`, and
 its `fragment-search` and `fragment-quote` tools `POST /api/search` and
 `POST /api/ledger/quote`, signed as every CLI request is.
@@ -2845,7 +2856,13 @@ it, else one that mentions its name or label, else, naming no agent, it
 when it is the chat's first agent (`fragment_core::heard`, as the bridge
 reads them). Its records are the chat-records contract's
 (docs/chat-records.md): `turn.start`, its draft, its reply and `turn.end`,
-each signed by its agent fragment as a computer's guest's are.
+each signed by its agent fragment as a computer's guest's are. Its tools
+only read (`fragment_core::tools::agent`): the fragments it may, one's
+status and the queries it may call there, a query, a file, a search
+across fragments and a quote, each a call of this API through its
+egress, whom it is for decided as a computer's agent's calls are
+(`mandate::signs`: its owner, as an editor at most, or the asker whose
+turn is open).
 
 | method & path | who | body → answer |
 | --- | --- | --- |

@@ -2746,6 +2746,9 @@ mod tests {
             let (catalog, _) = catalog_of(&d).unwrap();
             let p = catalog.get(&name).unwrap();
             let o = p.connection_oauth.as_ref().unwrap_or_else(|| panic!("{said}: a connection, connected through the browser"));
+            if o.access.read.is_some() && o.access.write.is_some() {
+                assert!(!o.authorize.split_once('?').is_some_and(|(_, q)| q.split('&').any(|pair| pair == "include_granted_scopes=true")), "{said}: a row offering read only and read and write must not set include_granted_scopes=true (FIN-1236)");
+            }
             assert!(p.kind == fragment_core::catalog::Kind::Connection && p.title.is_some(), "{said}: a connection, with what people call it (title)");
             assert!(bound(&d).unwrap().cell().iter().any(|(_, named)| *named == secret), "{said}: its client secret is bound from the store");
             let asked: Vec<&String> = o.access.grants().flat_map(|g| &g.scopes).collect();

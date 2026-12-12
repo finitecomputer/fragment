@@ -108,6 +108,9 @@ enum Shape {
     /// (`PUBLIC_INBOX_ORIGIN`: `FRAGMENT_INBOX_URL`), so on celld its
     /// connectors keep Slack (`devstack::celld::connectors`).
     PublicInbox,
+    /// As `Plain`, priced as a self-hosted box (`FRAGMENT_PRICES=list`,
+    /// FIN-1238): its book has no credits fee and no margin.
+    AtList,
 }
 
 /// The public inbox's origin a node shaped `Shape::PublicInbox` names: the
@@ -1045,6 +1048,15 @@ impl Suite {
         started
     }
 
+    /// Starts the node priced as a self-hosted box, at list
+    /// (`Shape::AtList`).
+    pub fn start_at_list(&mut self) -> Result<Api> {
+        self.shape = Shape::AtList;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
     /// Starts the node with one operator key more in its catalog
     /// (`Shape::OneKeyMore`).
     pub fn start_with_a_key_more(&mut self) -> Result<Api> {
@@ -1094,7 +1106,7 @@ impl Suite {
             models: match self.shape {
                 Shape::PrivateTier => Some(private_tier_models(&self.ai.node().url).to_string()),
                 Shape::PrivateTierOpenEars => Some(private_tier_open_ears_models(&self.ai.node().url).to_string()),
-                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox => Some(plain_models().to_string()),
+                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => Some(plain_models().to_string()),
                 Shape::EmbeddingsRepinned => Some(repinned_models().to_string()),
             },
             model_keys: {
@@ -1123,6 +1135,9 @@ impl Suite {
             inbound_email_domain: Some("fragment.localhost".into()),
             inbound_email_prefix: None,
             default_plan: Some(DEFAULT_PLAN.into()),
+            // the hosted platform's fee and margin, as a deployment charges,
+            // or none, as a self-hosted box charges
+            prices: if self.shape == Shape::AtList { fragment_core::price::Prices::List } else { fragment_core::price::Prices::Marked },
             delivery_retry_s: Some(1),
             workos: Some(match self.shape {
                 Shape::Door => devstack::WorkOsVars {
@@ -1147,7 +1162,7 @@ impl Suite {
             }),
             platform_url: match self.shape {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
-                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox => format!("http://127.0.0.1:{}", self.port),
+                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => format!("http://127.0.0.1:{}", self.port),
             },
             inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
             // the cell's `dev`: the levers' stand-in releases are ordered
@@ -1239,7 +1254,7 @@ impl Suite {
     fn suffix(&self) -> &'static str {
         match self.shape {
             Shape::TwoSites => BOATS,
-            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox => SUFFIX,
+            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => SUFFIX,
         }
     }
 

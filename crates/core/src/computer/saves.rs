@@ -1237,7 +1237,7 @@ mod tests {
         assert!(r.age_ms.is_some_and(|a| a > 0));
         // a crash: it comes back from the save before it, a rollback
         let g = c.life.generation();
-        let s = c.apply(Event::Exited { generation: g });
+        let s = c.apply(Event::Exited { generation: g, no_room: false });
         let s = c.owed(&s);
         let Some(Action::Start { generation }) = s.actions.iter().find(|a| matches!(a, Action::Start { .. })).cloned() else { panic!("{s:?}") };
         let r = c.come_up(generation);
@@ -1248,7 +1248,7 @@ mod tests {
         assert_eq!((r.save.as_deref(), r.after, r.rollback, c.saves.rollbacks()), (Some("b1"), Some(LifeEnd::Sleep), true, 2), "{r:?}");
         // a crash, then a start that fails, then one that comes up: counted once
         let g = c.life.generation();
-        c.apply(Event::Exited { generation: g });
+        c.apply(Event::Exited { generation: g, no_room: false });
         c.apply(Event::StartFailed { generation: g + 1, why: "pull".into() });
         let s = c.apply(Event::Wake { why: Wake::Owner });
         let Some(Action::Start { generation }) = s.actions.first().cloned() else { panic!("{s:?}") };

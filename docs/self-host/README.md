@@ -101,19 +101,25 @@ transcribed by the transcription model you name
 ## How it fits together
 
 ```
-Mac Studio A: serves Fragment                Mac Studio B: the spare
+Mac Studio A: serves Fragment                Mac Studio B: more agents' computers
 macOS                                        macOS
 ├─ Tailscale (tailscaled, at boot)           ├─ Tailscale
-├─ pf: tailnet :443 → :8791, nothing else    ├─ model servers, if you run your own
-└─ a Linux VM, "box" (Lima, Debian 13)       ├─ the backups' first copy
-   ├─ nginx: TLS for your names              └─ a stopped copy of A's install
-   ├─ the stack (one systemd service)
+├─ pf: tailnet :443 → :8791,                 ├─ pf: tailnet :7300 → :7300, nothing else
+│      tailnet :7301 → :7301, nothing else   ├─ a Linux VM, "computers"
+└─ a Linux VM, "box" (Lima, Debian 13)       │  ├─ the sandcastle engine
+   ├─ nginx: TLS for your names              │  └─ its node: offers the engine
+   ├─ the stack (one systemd service)        │     to Studio A's placer, :7300
    │  ├─ celld: Fragment's runtime and all its data
    │  ├─ the identity door            :8804, VM only
    │  └─ OpenBao (secrets)            :8802, VM only
    ├─ macrofiche: every app's source, :8792, VM only
+   ├─ the placer: starts each agent's computer on the Mac with room
    ├─ the sandcastle engine: one microVM per agent's computer
    └─ tsidp: sign-in, as its own tailnet device "idp"
+                                             and, if you choose:
+                                             ├─ model servers, if you run your own
+                                             ├─ the backups' first copy
+                                             └─ a stopped copy of A's install
 ```
 
 Words these guides use:
@@ -127,7 +133,9 @@ Words these guides use:
 - **macrofiche:** the code store. It keeps every app's source and
   history as git, in the box, as a service of its own.
 - **A computer:** an agent's own Linux machine, a microVM started by the
-  sandcastle engine.
+  sandcastle engine, on Studio A or a Mac you added.
+- **The placer:** chooses the Mac each computer starts on, and keeps the
+  record of where each one runs.
 - **The door:** the identity door. It signs people in through tsidp,
   Tailscale's OpenID Connect provider.
 - **The platform:** the site people use, at `https://chat.<your domain>`.

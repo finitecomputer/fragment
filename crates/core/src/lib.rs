@@ -100,6 +100,7 @@ pub mod subscription;
 pub mod wipe;
 pub mod wipe_connections;
 pub mod swap;
+pub mod tools;
 pub mod transcribe;
 pub mod tree;
 pub mod vault;

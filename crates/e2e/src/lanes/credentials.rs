@@ -98,7 +98,7 @@ fn charge_of(key: &str) -> i64 {
 /// What `units` of a charge's unit (`<vendor>:<unit>`, the price book's
 /// charges for its vendor: fragment_core::price DEFAULT_CHARGES) are
 /// charged, its margin with them.
-fn charge_for(key: &str, units: i64) -> i64 {
+pub(super) fn charge_for(key: &str, units: i64) -> i64 {
     let (vendor, unit) = key.split_once(':').expect("a charge's unit is <vendor>:<unit>");
     let charge = fragment_core::catalog::default_charges(vendor).into_iter().find(|c| c.unit == unit).expect("each unit has a charge");
     let (micros, per) = (charge.price.micros, charge.price.per);

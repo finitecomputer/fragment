@@ -380,7 +380,8 @@ pub(crate) async fn registry_round_trip(env: &Env, path: &str, body: String) -> 
     // refusal of this release alone is asked again: that one acted on nothing.
     let mut resp = match routed::send_again(env, "REGISTRY", registry::NAME, make).await {
         Ok(resp) => resp,
-        Err(e) if e.code == ErrorCode::Deploying => return Err(e),
+        // a deploy under way, or a server too busy to run it: said as they are
+        Err(e) if matches!(e.code, ErrorCode::Deploying | ErrorCode::NodeFull) => return Err(e),
         Err(e) => return Err(registry_unavailable(e.message)),
     };
     let status = resp.status_code();
@@ -1188,7 +1189,9 @@ async fn served(req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, re
     let fetched = fetched(&req)?;
     let page = shows_page(&req, fetched)?;
     match site(req, env, cfg, url, name, rest, fetched, page, identity).await {
-        Err(e) if page && auth::is_refusal(e.code) => auth::refused(cfg, url, name, rest, fetched.framed, &e),
+        // the router's own refusals; the fragment's are answered in `site`,
+        // which looks for an invite waiting (`auth::refused_by_fragment`)
+        Err(e) if page && auth::is_refusal(e.code) => auth::refused(cfg, url, name, rest, fetched.framed, false, &e),
         answered => answered,
     }
 }
@@ -1281,7 +1284,7 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
         resp = match page {
             true => {
                 let e: ErrorBody = resp.read_json().await?;
-                auth::refused(cfg, url, name, rest, fetched.framed, &CellError::new(e.error, e.message))?
+                auth::refused_by_fragment(&req, env, cfg, url, name, rest, fetched.framed, &CellError::new(e.error, e.message)).await?
             }
             false => unmarked(resp)?,
         };

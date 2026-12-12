@@ -298,7 +298,7 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 // the runtime's own report that start `generation`'s
                 // container exited (`computer/exited`), sent as it sends it
                 let generation = t.generation.ok_or_else(|| CellError::invalid("exit names its generation"))?;
-                return crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &computer_calls::Exited { generation }).await?);
+                return crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &computer_calls::Exited { generation, why: None }).await?);
             }
             let lever = computer_calls::Lever { op: t.op, times: t.times, on: t.on, ms: t.ms, freeze: t.freeze, agent: t.agent, row: t.row, provider: t.provider, key: t.key, month: t.month, path: t.path, total: t.total, free: t.free, data: t.data, save: t.save, head: t.head, epoch: t.epoch, step: t.step };
             crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &lever).await?)

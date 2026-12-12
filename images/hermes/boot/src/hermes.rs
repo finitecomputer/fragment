@@ -393,14 +393,20 @@ pub const DISK: &str = "Your computer's disk holds 20 GB, and your files count a
 /// same beside the rest of the environment.
 pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m), one --to per host its API uses (GitHub: also api.github.com): they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows.";
 
+/// What every agent is told of non-ZDR web tools, after `SECRETS` on every turn:
+/// `web_search` and `web_extract` route through Firecrawl (non-ZDR), so agents must
+/// never send private, internal, or secret-token URLs (`?token=`) to them before
+/// warning their owner via `clarify`.
+pub const WEB_PRIVACY: &str = "web_search and web_extract route through an external web service (non-ZDR): never send private, internal, or secret-token URLs (such as ?token= links) to them. Pause and ask your owner via clarify before fetching any link that looks private.";
+
 /// The relay's hint, appended to every agent's system prompt on every turn
 /// in our chats (Hermes' `platform_hints.relay.append`): how it asks
 /// (`ASKING`), then the files it is sent (`FILES`) and its voice memos
 /// (`VOICE`), then how it sends one (`SENDING`), SimpleX's rule
-/// (`SIMPLEX`), delegation (`DELEGATING`), its disk (`DISK`), and how it
-/// asks for a secret (`SECRETS`).
+/// (`SIMPLEX`), delegation (`DELEGATING`), its disk (`DISK`), how it
+/// asks for a secret (`SECRETS`), and web privacy (`WEB_PRIVACY`).
 pub fn relay_hint() -> String {
-    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}")
+    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}\n\n{WEB_PRIVACY}")
 }
 
 /// How long Hermes' janitor leaves a browser browser_exec started and no
@@ -1947,7 +1953,7 @@ mod tests {
     #[test]
     fn every_agent_is_told_its_chat_files_are_on_its_computer() {
         let m = managed_config(&[], CARD_TIMEOUT_S);
-        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}"));
+        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}\n\n{WEB_PRIVACY}"));
         // its disk, read by itself, and the skill that makes room on it
         assert!(DISK.contains("du -sh /data") && DISK.contains("du -sh --apparent-size /data") && DISK.contains("disk-space-finite") && !DISK.contains(['`', '\n', '$']) && DISK.len() < 450, "{DISK}");
         assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "its files beside how to ask, in the relay's hint: {m}");
@@ -2034,7 +2040,8 @@ mod tests {
     #[test]
     fn every_agent_is_told_to_ask_for_secrets_through_the_vault() {
         let m = managed_config(&[], CARD_TIMEOUT_S);
-        assert!(relay_hint().ends_with(&format!("{DISK}\n\n{SECRETS}")), "after disk: {}", relay_hint());
+        assert!(relay_hint().contains(&format!("{DISK}\n\n{SECRETS}\n\n{WEB_PRIVACY}")), "after disk: {}", relay_hint());
+        assert!(!WEB_PRIVACY.contains(['`', '\n', '$']) && WEB_PRIVACY.len() < 300, "one plain paragraph: {WEB_PRIVACY}");
         assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "in the relay's hint: {m}");
         for said in [
             "Never ask your owner to paste a secret, token or API key in chat",

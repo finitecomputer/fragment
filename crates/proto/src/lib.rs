@@ -735,8 +735,11 @@ pub enum ErrorCode {
     /// 507: the app's database is at its cap (`limits::APP_DB_MAX_BYTES`);
     /// the mutation was rolled back.
     StorageFull,
-    /// 503: the app is answering as many calls at once as the runtime lets
-    /// it (a dynamic worker's concurrency limit); try again shortly.
+    /// 503: the runtime takes on no more work just now: the app is
+    /// answering as many calls at once as the runtime lets it (a dynamic
+    /// worker's concurrency limit), or the server has no room to run one
+    /// of the platform's objects (an overloaded Durable Object, a
+    /// self-hosted box out of memory). Nothing ran; try again shortly.
     NodeFull,
     /// 503: the computer won't wake (its starts kept failing); its owner
     /// can wake it to try again.

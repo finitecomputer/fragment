@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use fragment_core::catalog::{self, AccountHost, Kind, Takes};
 use fragment_core::computer::{
-    alive, awake_ask_refused, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALARM_WALL_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, MARKED_MS, SAVE_DEADLINE_MS,
+    alive, awake_ask_refused, awake_batch, disk_of_df, disk_of_sizes, sizes_read, refused_for_room, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALARM_WALL_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, MARKED_MS, SAVE_DEADLINE_MS,
     SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STORED_CLEAN_MS, STORED_COMPACT_MS, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
 };
 use fragment_core::computer::fpac;
@@ -1807,7 +1807,7 @@ impl ComputerCell {
         if self.call("adopt", std::slice::from_ref(&g)).await?.as_bool() != Some(true) {
             return Ok(Some(match life.saving() {
                 Some(Saving::Stop { .. }) => self.stopped(generation),
-                _ => Event::Exited { generation },
+                _ => Event::Exited { generation, no_room: false },
             }));
         }
         let id = self.must(MetaKey::Id)?;
@@ -3030,8 +3030,14 @@ impl ComputerCell {
     /// report (`StartFailed`, `RestoreFailed`, `SnapshotFailed`), so its wake
     /// goes on in one place: nothing here. One from the snapshot that
     /// stopped on its own before it came up is the start's own failure (the
-    /// snapshot is forgotten), never a strike.
-    fn exit_of(&self, generation: u64) -> CellResult<Option<Event>> {
+    /// snapshot is forgotten), never a strike. `why`: the runtime's own
+    /// word on it, when it said one: logged, and read only for whether it
+    /// refused the start for want of room (`refused_for_room`); its owner
+    /// never reads it (docs/security/error-responses.md).
+    fn exit_of(&self, generation: u64, why: Option<String>) -> CellResult<Option<Event>> {
+        if let Some(why) = &why {
+            console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "exited": generation, "why": why }));
+        }
         // a failing start's own destroy is the lifecycle's to tell from a
         // crash (`Phase::Starting`'s `destroying`): reported as it is
         let starting = matches!(self.lifecycle()?.phase, Phase::Starting { generation: g, destroying: false, .. } if g == generation);
@@ -3040,7 +3046,8 @@ impl ComputerCell {
             console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "snapshot": "stopped", "generation": generation, "forgot": forgot }));
             return Ok(Some(Event::SnapshotFailed { generation, why: "its container stopped as it started from the snapshot".into() }));
         }
-        Ok(Some(Event::Exited { generation }))
+        let no_room = why.as_deref().is_some_and(refused_for_room);
+        Ok(Some(Event::Exited { generation, no_room }))
     }
 
     /// Its start `generation` failed and destroys what it started next:
@@ -4631,7 +4638,7 @@ impl ComputerCell {
             }
             calls::Exited::PATH => {
                 let b: calls::Exited = decode(&body)?;
-                if let Some(event) = self.exit_of(b.generation)? {
+                if let Some(event) = self.exit_of(b.generation, b.why)? {
                     self.drive(event).await?;
                 }
                 reply::<calls::Exited>(Ok(calls::Noted { ok: true }))
