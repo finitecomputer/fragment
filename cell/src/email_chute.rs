@@ -1,28 +1,22 @@
-//! Brain Email Chute (FIN-1123): Cloudflare Email Routing entrypoint,
-//! per-brain email chute configuration routes (`/api/f/<name>/email*`),
-//! sender authorization, private Gmail forwarding confirmation capture,
-//! safe binary asset storage into `<wiki>/raw/assets/`, and delivery via the
-//! FIN-1121 brain `ingest` operation.
+//! Brain email policy, owner settings, and capture through the brain's
+//! ingest operation. The inbound_email module owns transport and parsing.
 
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
 use fragment_core::blob;
-use fragment_core::email_chute::{
-    self, authenticated_sender, clean_address_fits, derive_external_id, detect_gmail_confirmation, encode_forwarding_token, format_addresses, forwarding_address_fits, normalize_allowed_senders,
-    parse_recipient, render_email_markdown, sender_matches_allowlist, valid_wiki, DeliveryMeta, SavedAsset, FORWARDING_ALIAS_MAX_BYTES, SMTP_LOCAL_PART_MAX_BYTES,
+use fragment_core::email_chute::{self, external_id, render_email_markdown, valid_wiki, SavedAsset};
+use fragment_core::inbound_email::{
+    clean_address_fits, encode_forwarding_token, format_addresses, forwarding_address_fits, normalize_allowed_senders,
+    sender_matches_allowlist, Delivery, ReceivedEmail, Source, FORWARDING_ALIAS_MAX_BYTES, SMTP_LOCAL_PART_MAX_BYTES,
 };
-use fragment_core::mime;
 use fragment_core::npub;
 use fragment_proto::{
-    limits, EmailChuteStats, EmailChuteView, ErrorCode, FragmentKind, GmailConfirmation, IdentityKind, RepoPath, Role, RotateEmailForwarding, UpdateEmailChute, Via,
+    EmailChuteStats, EmailChuteView, ErrorCode, FragmentKind, GmailConfirmation, IdentityKind, RepoPath, Role, RotateEmailForwarding, UpdateEmailChute, Via,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use worker::wasm_bindgen::{self, prelude::*};
 use worker::*;
 
-use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::files::{FileWrite, Wrote};
 use crate::fragment::calls::{InboundEmailCall, InboundEmailReply};
@@ -70,69 +64,6 @@ struct StoredEmailChute {
     /// (`held`/`blocked`) remain recoverable on retry.
     #[serde(default)]
     recent_deliveries: Vec<RecentDelivery>,
-}
-
-/// Entrypoint called by `cell/entry.mjs`'s Cloudflare Email Routing `email()` handler.
-#[cfg(feature = "cell")]
-#[wasm_bindgen(wasm_bindgen = worker::wasm_bindgen)]
-pub struct InboundEmail;
-
-#[cfg(feature = "cell")]
-#[wasm_bindgen]
-impl InboundEmail {
-    /// Maximum raw inbound email bytes `entry.mjs` will buffer before rejecting.
-    pub fn max_bytes() -> usize {
-        limits::INBOUND_EMAIL_MAX_BYTES
-    }
-
-    /// Processes an incoming Cloudflare Email Routing message. Returns a JS
-    /// object `{ status, reject?, fragment?, wiki?, run? }`; when `reject` is
-    /// set, `entry.mjs` calls `message.setReject(res.reject)`.
-    pub async fn receive(env: Env, from: String, to: String, raw: Vec<u8>) -> Result<JsValue> {
-        let cfg = Config::from_env(&env);
-        let reply = match deliver(&env, cfg, &from, &to, &raw).await {
-            Ok(r) => r,
-            Err(e) => {
-                // Transient host/upstream failures should propagate as errors so
-                // SMTP retries rather than bouncing permanently.
-                if matches!(e.code, ErrorCode::HostFailed | ErrorCode::UpstreamFailed | ErrorCode::RegistryUnavailable | ErrorCode::Deploying) {
-                    return Err(Error::RustError(e.message));
-                }
-                InboundEmailReply::rejected(e.message)
-            }
-        };
-        Ok(js::to_js(&reply))
-    }
-}
-
-/// Routes a raw inbound email from either Cloudflare Email Routing or the
-/// `/api/test/inbound-email` lever to its destination brain fragment DO.
-pub(crate) async fn deliver(env: &Env, cfg: &Config, envelope_from: &str, envelope_to: &str, raw: &[u8]) -> CellResult<InboundEmailReply> {
-    if raw.is_empty() {
-        return Ok(InboundEmailReply::rejected("empty email message"));
-    }
-    if raw.len() > limits::INBOUND_EMAIL_MAX_BYTES {
-        return Ok(InboundEmailReply::rejected(format!("email exceeds {} byte limit", limits::INBOUND_EMAIL_MAX_BYTES)));
-    }
-    let Some(domain) = cfg.inbound_email_domain.as_deref() else {
-        return Ok(InboundEmailReply::rejected("inbound email is not configured on this deployment"));
-    };
-    let branch_suffix = (!cfg.host_label_suffix().is_empty()).then(|| cfg.host_label_suffix());
-    let Some(recipient) = parse_recipient(envelope_to, domain, cfg.inbound_email_prefix.as_deref(), branch_suffix) else {
-        return Ok(InboundEmailReply::rejected("unknown recipient address"));
-    };
-    let raw_base64 = base64::engine::general_purpose::STANDARD.encode(raw);
-    let call = InboundEmailCall {
-        envelope_from: envelope_from.to_string(),
-        envelope_to: envelope_to.to_string(),
-        token: recipient.token,
-        raw_base64,
-    };
-    match crate::fragment::call(env, &recipient.fragment, &call).await {
-        Ok(reply) => Ok(reply),
-        Err(e) if e.code == ErrorCode::NotFound => Ok(InboundEmailReply::rejected("unknown brain address")),
-        Err(e) => Err(e),
-    }
 }
 
 fn utc_date_from_ms(ms: i64) -> String {
@@ -477,108 +408,81 @@ impl FragmentCell {
         json_response(&view)
     }
 
-    /// Internal call `/call/email/inbound`: authorizes, parses, stores safe
-    /// binary attachments into `<wiki>/raw/assets/`, and queues brain `ingest`.
-    pub(crate) async fn receive_inbound_email(&self, req: InboundEmailCall) -> CellResult<InboundEmailReply> {
-        let name = self.name()?;
-        if self.kind()? != FragmentKind::Brain {
-            return Ok(InboundEmailReply::rejected("recipient is not a brain"));
-        }
+    pub(crate) async fn receive_brain_email(&self, req: InboundEmailCall) -> CellResult<InboundEmailReply> {
+        let life = self.life()?;
         // Ensure the blessed brain template (`ingest`) is installed and current.
         if let Err(e) = self.blessed_current().await {
             self.event("blessed.install-failed", &e.message, json!({ "code": e.code }));
         }
+        self.same_life(life, "preparing brain email")?;
         let snapshot = self.load_email_chute()?;
         if !snapshot.enabled {
             self.record_rejection(&req.envelope_from, "email ingest is disabled for this brain");
             return Ok(InboundEmailReply::rejected("email ingest is disabled for this brain"));
         }
 
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(req.raw_base64.as_bytes())
-            .map_err(|_| CellError::invalid("invalid base64 email payload"))?;
-        if raw.len() > limits::INBOUND_EMAIL_MAX_BYTES {
-            self.record_rejection(&req.envelope_from, "email exceeds maximum allowed size");
-            return Ok(InboundEmailReply::rejected("email exceeds maximum allowed size"));
-        }
-
-        let via_forwarding = req.token.is_some();
-        let matched_sealed_token: Option<String> = if let Some(given_token) = req.token.as_deref() {
-            let valid_sealed = match (snapshot.forwarding_enabled, snapshot.forwarding_token_sealed.as_deref()) {
-                (true, Some(sealed)) => {
-                    let opened = crate::keys::open(&self.env, &self.scope(), sealed).await?;
-                    let matched = String::from_utf8(opened.plaintext).is_ok_and(|expected| crate::serve::eq_ct(given_token, &expected));
-                    matched.then(|| sealed.to_string())
-                }
-                _ => None,
-            };
-            if valid_sealed.is_none() {
-                self.record_rejection(&req.envelope_from, "invalid or revoked forwarding address");
-                return Ok(InboundEmailReply::rejected("invalid or revoked forwarding address"));
-            }
-            valid_sealed
-        } else {
-            None
-        };
-
-        let parsed = match mime::parse_email(&raw) {
-            Ok(p) => p,
-            Err(why) => {
-                self.record_rejection(&req.envelope_from, why);
-                return Ok(InboundEmailReply::rejected(why));
-            }
-        };
-
         let now = js::now_ms();
-        if via_forwarding {
-            // Capture authenticated Gmail forwarding confirmation privately for
-            // the owner; never write it into `raw/` or leak its URL/code in
-            // `events` or in the reply body.
-            if let Some(conf) = detect_gmail_confirmation(&req.envelope_from, &parsed, now) {
-                let mut still_valid = false;
-                self.mutate_email_chute(|fresh| {
-                    if fresh.enabled && fresh.forwarding_enabled && fresh.forwarding_token_sealed == matched_sealed_token {
-                        still_valid = true;
-                        fresh.gmail_confirmation = Some(conf.clone());
-                        fresh.stats.last_received_at = Some(now);
-                        fresh.stats.last_from = Some(conf.from.clone());
-                        fresh.stats.last_error = None;
-                    }
-                })?;
-                if !still_valid {
-                    self.record_rejection(&req.envelope_from, "invalid or revoked forwarding address");
-                    return Ok(InboundEmailReply::rejected("invalid or revoked forwarding address"));
-                }
-                self.event(
-                    "email.gmail_confirmation",
-                    "Gmail forwarding confirmation received; owner can confirm in Brain settings",
-                    json!({ "from": conf.from, "receivedAt": conf.received_at }),
-                );
-                return Ok(InboundEmailReply {
-                    status: "gmail_confirmation".into(),
-                    reject: None,
-                    fragment: Some(name),
-                    wiki: None,
-                    run: None,
-                    external_id: None,
-                    attachments: Vec::new(),
-                    skipped_attachments: Vec::new(),
-                    gmail_confirmation: true,
-                });
+        let sealed = snapshot.forwarding_token_sealed.as_deref().filter(|_| snapshot.forwarding_enabled);
+        let result = self.open_inbound_email(&req, sealed, now).await;
+        self.same_life(life, "opening inbound email")?;
+        let delivery = match result {
+            Ok(delivery) => delivery,
+            Err(e) if e.code == ErrorCode::InvalidRequest => {
+                self.record_rejection(&req.envelope_from, &e.message);
+                return Ok(InboundEmailReply::rejected(e.message));
             }
-        } else {
-            // Clean team address: verify sender authenticity (fail-closed) and
-            // check brain membership OR owner-configured extra allowlist.
-            let verified_sender = match authenticated_sender(&req.envelope_from, parsed.from_address.as_deref(), &parsed.authentication_results) {
-                Ok(addr) => addr,
-                Err(why) => {
-                    self.record_rejection(&req.envelope_from, why);
-                    return Ok(InboundEmailReply::rejected(why));
-                }
-            };
-            let mut allowed = sender_matches_allowlist(&verified_sender, &snapshot.allowed_senders);
+            Err(e) => return Err(e),
+        };
+        drop(req);
+        match delivery {
+            Delivery::Confirmation(conf) => self.store_forwarding_confirmation(conf, sealed),
+            Delivery::Message(mail) => self.ingest_brain_email(*mail, snapshot, now).await,
+        }
+    }
+
+    fn store_forwarding_confirmation(&self, conf: GmailConfirmation, sealed: Option<&str>) -> CellResult<InboundEmailReply> {
+        let name = self.name()?;
+        let mut still_valid = false;
+        self.mutate_email_chute(|fresh| {
+            if fresh.enabled && fresh.forwarding_enabled && fresh.forwarding_token_sealed.as_deref() == sealed {
+                still_valid = true;
+                fresh.gmail_confirmation = Some(conf.clone());
+                fresh.stats.last_received_at = Some(conf.received_at);
+                fresh.stats.last_from = Some(conf.from.clone());
+                fresh.stats.last_error = None;
+            }
+        })?;
+        if !still_valid {
+            self.record_rejection(&conf.from, "invalid or revoked forwarding address");
+            return Ok(InboundEmailReply::rejected("invalid or revoked forwarding address"));
+        }
+        self.event(
+            "email.gmail_confirmation",
+            "Gmail forwarding confirmation received; owner can confirm in Brain settings",
+            json!({ "from": conf.from, "receivedAt": conf.received_at }),
+        );
+        Ok(InboundEmailReply {
+            status: "gmail_confirmation".into(),
+            reject: None,
+            fragment: Some(name),
+            wiki: None,
+            run: None,
+            external_id: None,
+            attachments: Vec::new(),
+            skipped_attachments: Vec::new(),
+            gmail_confirmation: true,
+        })
+    }
+
+    async fn ingest_brain_email(&self, mail: ReceivedEmail, snapshot: StoredEmailChute, now: i64) -> CellResult<InboundEmailReply> {
+        let name = self.name()?;
+        let life = self.life()?;
+        let parsed = &mail.parsed;
+        let via_forwarding = mail.source == Source::Forwarded;
+        let matched_sealed_token = snapshot.forwarding_token_sealed;
+        if let Source::Direct { sender: verified_sender } = &mail.source {
+            let mut allowed = sender_matches_allowlist(verified_sender, &snapshot.allowed_senders);
             if !allowed {
-                let life = self.life()?;
                 match crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: verified_sender.clone() }).await {
                     Ok(identity) => {
                         self.same_life(life, "checking inbound email sender")?;
@@ -592,37 +496,39 @@ impl FragmentCell {
             }
             if !allowed {
                 let why = format!("sender {verified_sender} is not a brain member or on the allowlist");
-                self.record_rejection(&verified_sender, &why);
+                self.record_rejection(verified_sender, &why);
                 return Ok(InboundEmailReply::rejected("sender is not authorized to email this brain"));
             }
         }
 
         // Check owner's billing/overdraft standing before writing files or queueing jobs.
         if let Err(e) = self.writable().await {
-            self.record_rejection(&req.envelope_from, &e.message);
+            self.record_rejection(&mail.envelope_from, &e.message);
             return Ok(InboundEmailReply::rejected(e.message));
         }
 
         // Re-read fresh config synchronously after awaits to respect concurrent
         // disable/rotate/wiki edits by the owner.
+        self.same_life(life, "authorizing brain email")?;
         let fresh_cfg = self.load_email_chute()?;
         if !fresh_cfg.enabled {
-            self.record_rejection(&req.envelope_from, "email ingest is disabled for this brain");
+            self.record_rejection(&mail.envelope_from, "email ingest is disabled for this brain");
             return Ok(InboundEmailReply::rejected("email ingest is disabled for this brain"));
         }
         if via_forwarding && (!fresh_cfg.forwarding_enabled || fresh_cfg.forwarding_token_sealed != matched_sealed_token) {
-            self.record_rejection(&req.envelope_from, "invalid or revoked forwarding address");
+            self.record_rejection(&mail.envelope_from, "invalid or revoked forwarding address");
             return Ok(InboundEmailReply::rejected("invalid or revoked forwarding address"));
         }
 
         let wikis = self.brain_wikis()?;
         let wiki = fresh_cfg.wiki.clone().or_else(|| wikis.first().cloned()).unwrap_or_else(|| "brain".into());
         if !valid_wiki(&wiki) {
-            self.record_rejection(&req.envelope_from, "configured target wiki is invalid");
+            self.record_rejection(&mail.envelope_from, "configured target wiki is invalid");
             return Ok(InboundEmailReply::rejected("configured target wiki is invalid"));
         }
 
-        let (external_id, dedup_hash) = derive_external_id(&parsed, &req.envelope_from);
+        let external_id = external_id(&mail);
+        let dedup_hash = &mail.fingerprint;
         let seen_key = format!("{wiki}:{dedup_hash}");
         // Check recent deliveries against live `runs` status: active or
         // succeeded runs deduplicate cleanly; failed (`held`/`blocked`) runs
@@ -732,9 +638,10 @@ impl FragmentCell {
 
         if !writes.is_empty() {
             // Re-verify config wasn't concurrently disabled/rotated before committing assets.
+            self.same_life(life, "saving email attachments")?;
             let pre_commit = self.load_email_chute()?;
             if !pre_commit.enabled || (via_forwarding && (!pre_commit.forwarding_enabled || pre_commit.forwarding_token_sealed != matched_sealed_token)) {
-                self.record_rejection(&req.envelope_from, "email chute was disabled or rotated during delivery");
+                self.record_rejection(&mail.envelope_from, "email chute was disabled or rotated during delivery");
                 return Ok(InboundEmailReply::rejected("email chute was disabled or rotated during delivery"));
             }
             let commit_key = format!("email-assets:{wiki}:{}", &dedup_hash[..24]);
@@ -759,16 +666,9 @@ impl FragmentCell {
             }
         }
 
-        let meta = DeliveryMeta {
-            envelope_from: &req.envelope_from,
-            envelope_to: &req.envelope_to,
-            via_forwarding,
-            forwarding_alias: fresh_cfg.forwarding_alias.as_deref(),
-            redact_token: req.token.as_deref(),
-        };
-        let markdown = render_email_markdown(&parsed, &meta, &saved_assets);
+        let markdown = render_email_markdown(&mail, fresh_cfg.forwarding_alias.as_deref(), &saved_assets);
         let title = if parsed.subject.is_empty() {
-            format!("Email from {}", parsed.from_address.as_deref().unwrap_or(&req.envelope_from))
+            format!("Email from {}", parsed.from_address.as_deref().unwrap_or(&mail.envelope_from))
         } else {
             parsed.subject.chars().take(256).collect()
         };
@@ -778,6 +678,7 @@ impl FragmentCell {
             (false, _) => "email-chute".to_string(),
         };
 
+        self.same_life(life, "ingesting brain email")?;
         let decl = self.declared("ingest")?;
         let input = json!({
             "items": [{
@@ -809,12 +710,13 @@ impl FragmentCell {
             trigger: Some("email".into()),
         };
         let answered = self.invoke(inv).await?;
+        self.same_life(life, "recording brain email")?;
         self.later();
 
         let result_val: Value = crate::json_text(answered.result.get()).unwrap_or(Value::Null);
         let run_id = result_val["run"].as_i64();
 
-        let last_from = parsed.from_address.clone().unwrap_or_else(|| req.envelope_from.clone());
+        let last_from = parsed.from_address.clone().unwrap_or_else(|| mail.envelope_from.clone());
         self.mutate_email_chute(|fresh| {
             if let Some(rid) = run_id {
                 fresh.recent_deliveries.retain(|d| d.key != seen_key);

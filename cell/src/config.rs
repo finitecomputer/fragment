@@ -735,14 +735,14 @@ impl Config {
                 .or_else(|| var(env, "INBOUND_EMAIL_DOMAIN"))
                 .map(|d| {
                     let d = d.trim_start_matches('.').to_ascii_lowercase();
-                    assert!(fragment_core::email_chute::valid_domain(&d), "FRAGMENT_INBOUND_EMAIL_DOMAIN is a valid DNS domain, not {d:?}");
+                    assert!(fragment_core::inbound_email::valid_domain(&d), "FRAGMENT_INBOUND_EMAIL_DOMAIN is a valid DNS domain, not {d:?}");
                     d
                 }),
             inbound_email_prefix: var(env, "FRAGMENT_INBOUND_EMAIL_PREFIX")
                 .or_else(|| var(env, "INBOUND_EMAIL_PREFIX"))
                 .map(|p| {
                     let p = p.to_ascii_lowercase();
-                    assert!(fragment_core::email_chute::valid_prefix(&p), "FRAGMENT_INBOUND_EMAIL_PREFIX is 1 to 32 of a-z, 0-9, -, . and _, not {p:?}");
+                    assert!(fragment_core::inbound_email::valid_prefix(&p), "FRAGMENT_INBOUND_EMAIL_PREFIX is 1 to 32 of a-z, 0-9, -, . and _, not {p:?}");
                     p
                 }),
             operators: var(env, "FRAGMENT_OPERATORS").map(|l| fragment_core::npub::parse_list(&l)),

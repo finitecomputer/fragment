@@ -276,6 +276,28 @@ Any brain can also accept inbound email directly through Cloudflare Email
 Routing (Worker `email(message, env, ctx)` handler) without deploying a
 separate chute app.
 
+### Where delivery ends and capture begins
+
+The Cloudflare entrypoint and the local test lever pass the SMTP envelope
+and raw message to `cell/src/inbound_email.rs`. The envelope recipient
+selects the fragment even when the visible To or Cc names someone else.
+Only brains accept mail today. Agent and app addresses reject it before
+parsing or writing anything.
+
+`fragment_core::inbound_email` checks the forwarding credential or
+authenticates the sender, parses attachments and thread headers, and
+computes a stable fingerprint for retries. A provider must supply trusted
+authentication results at the top of the message. Forwarding proves only
+possession of the address. It grants no authority to act for the owner.
+Forwarding confirmations go to private settings. For ordinary forwarded
+mail, delivery removes the token from text and filenames before handing
+the message to the consumer.
+
+The brain decides which senders it accepts, chooses the wiki and checks
+for duplicates within that wiki. It alone renders Markdown, stores assets
+and calls `ingest`. Another recipient can apply its own permission rules
+and retry scope without inheriting the brain's membership or storage model.
+
 ### Domains and address modes
 
 Inbound email domains are configured per deployment via

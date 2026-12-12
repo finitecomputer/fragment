@@ -1,5 +1,5 @@
 //! Pure, zero-dependency RFC 5322 + MIME parser and HTML-to-Markdown converter
-//! for inbound Brain Email Chute messages (FIN-1123).
+//! for inbound fragment mail.
 //!
 //! Bounded in recursion depth, part count, header size, and attachment sizes so
 //! untrusted email bytes can never exhaust Wasm memory or CPU.

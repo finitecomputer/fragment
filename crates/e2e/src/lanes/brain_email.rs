@@ -159,6 +159,24 @@ pub(super) fn run(s: &mut Suite, api: &Api, _parent_owner: &Keys) -> Result<()> 
          Content-Type: text/plain; charset=utf-8\r\n\r\n\
          Met with the archival team in Prague about cobaltmicrofilm preservation.\r\n"
     );
+    // A real agent fragment is addressable by name but has no mail handler.
+    // The visible To still points at the enabled brain. Only the envelope routes.
+    let agent_name = s.named(api, &owner, "email-agent")?;
+    let made = api.create_with(&owner, json!({ "name": agent_name, "template": "agent", "title": "Juniper" }))?;
+    ensure!(made.status == 200, "create agent for inbound routing: {made}");
+    let agent_addr = format!("{agent_name}@fragment.localhost");
+    let unsupported = deliver_email(api, &member_email, &agent_addr, &member_raw)?;
+    let settings = api.signed(&owner, "PUT", &format!("/api/f/{agent_name}/email"), Some(&json!({ "enabled": true })))?;
+    s.ok(
+        "the envelope routes mail, and brain email settings cannot turn on an agent inbox",
+        unsupported.status == 200
+            && unsupported.body["status"] == "rejected"
+            && unsupported.body["reject"] == "recipient does not accept email"
+            && settings.status == 400
+            && pending_captures(api, &owner, &brain)?.is_empty(),
+        json!({ "delivery": unsupported.body, "settings": settings.status }),
+    );
+
     let delivered = deliver_email(api, &member_email, &team_addr, &member_raw)?;
     let run = settle_email_run(api, &owner, &brain, &delivered)?;
     let caps = pending_captures(api, &owner, &brain)?;
@@ -299,7 +317,7 @@ pub(super) fn run(s: &mut Suite, api: &Api, _parent_owner: &Keys) -> Result<()> 
         "journalist@outside.org",
         &fwd_addr1,
         &format!(
-            "From: journalist@outside.org\r\nTo: comms@hrf.org, {fwd_addr1}\r\nSubject: Press inquiry\r\nMessage-ID: <press-1@outside.org>\r\n\r\nFollowing up on the summit (sent to {fwd_addr1})."
+            "From: journalist@outside.org\r\nTo: comms@hrf.org, {fwd_addr1}\r\nSubject: {token1} press inquiry\r\nMessage-ID: <press-1@outside.org>\r\n\r\nFollowing up on the summit (sent to {fwd_addr1})."
         ),
     )?;
     let ext_run = settle_email_run(api, &owner, &brain, &ext_fwd)?;
@@ -336,11 +354,13 @@ pub(super) fn run(s: &mut Suite, api: &Api, _parent_owner: &Keys) -> Result<()> 
             && ext_run["status"] == "succeeded"
             && fwd_md.contains("forwarding address (alias: comms@hrf.org)")
             && !fwd_md.contains(&token1)
+            && !fwd_path.contains(&token1)
+            && !caps_after_fwd.iter().any(|capture| capture.to_string().contains(&token1))
             && fwd_md.contains("[redacted]")
             && old_fwd_rej.body["status"] == "rejected"
             && new_fwd_ok.body["status"] == "ingested"
             && new_fwd_run["status"] == "succeeded",
-        json!({ "fwd1": fwd_addr1, "fwd2": fwd_addr2, "oldRej": old_fwd_rej.body, "newOk": new_fwd_ok.body }),
+        json!({ "rotated": fwd_addr1 != fwd_addr2, "oldRej": old_fwd_rej.body["status"], "newOk": new_fwd_ok.body["status"] }),
     );
 
     // 8. Gmail forwarding confirmation: requires Google authentication, captured privately, never in raw/ or events, owner in person only, clearable & auto-cleared on rotate.

@@ -49,6 +49,7 @@ pub mod glance;
 pub mod glob;
 pub mod governance;
 pub mod icon;
+pub mod inbound_email;
 pub mod inbox;
 pub mod ledger;
 pub mod levers;

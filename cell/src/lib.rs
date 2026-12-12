@@ -66,6 +66,7 @@ mod finite_agent;
 mod fragment;
 mod glance;
 mod icon;
+mod inbound_email;
 mod jobs;
 mod json_response;
 mod js;
@@ -127,7 +128,7 @@ use routed::{Credential, Routed, Signed};
 pub use computer::ComputerCell;
 pub use computer::ComputerEgress;
 #[cfg(feature = "cell")]
-pub use email_chute::InboundEmail;
+pub use inbound_email::InboundEmail;
 #[cfg(feature = "finite_agent")]
 pub use finite_agent::FiniteAgentCell;
 pub use finite_agent::PlatformEgress;

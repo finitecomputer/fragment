@@ -831,7 +831,7 @@ fn checked(d: Deployment) -> Result<Deployment> {
     }
     if let Some(dom) = &d.inbound_email_domain {
         let dom = dom.trim().trim_start_matches('.').to_ascii_lowercase();
-        anyhow::ensure!(fragment_core::email_chute::valid_domain(&dom), "inbound_email_domain: {dom:?} is not a valid DNS domain");
+        anyhow::ensure!(fragment_core::inbound_email::valid_domain(&dom), "inbound_email_domain: {dom:?} is not a valid DNS domain");
     }
     if let Some(prefix) = &d.inbound_email_prefix {
         let prefix = prefix.trim().to_ascii_lowercase();
@@ -839,7 +839,7 @@ fn checked(d: Deployment) -> Result<Deployment> {
             d.inbound_email_domain.is_some(),
             "inbound_email_prefix requires inbound_email_domain to be set"
         );
-        anyhow::ensure!(fragment_core::email_chute::valid_prefix(&prefix), "inbound_email_prefix: {prefix:?} must be 1 to 32 of a-z, 0-9, -, . and _");
+        anyhow::ensure!(fragment_core::inbound_email::valid_prefix(&prefix), "inbound_email_prefix: {prefix:?} must be 1 to 32 of a-z, 0-9, -, . and _");
     }
     if let Some(c) = &d.connectors {
         fragment_core::connectors::Policy::new(c.clone()).map_err(|e| anyhow::anyhow!("connectors: {e}"))?;

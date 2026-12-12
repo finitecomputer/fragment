@@ -394,16 +394,14 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 _ => return Err(CellError::invalid("provide exactly one of `raw` or `rawBase64`")),
             };
             if cfg.levers_scoped {
-                let domain = cfg.inbound_email_domain.as_deref().unwrap_or_default();
-                let branch_suffix = (!cfg.host_label_suffix().is_empty()).then(|| cfg.host_label_suffix());
-                let Some(recipient) = fragment_core::email_chute::parse_recipient(&asked.to, domain, cfg.inbound_email_prefix.as_deref(), branch_suffix) else {
+                let Some(recipient) = crate::inbound_email::recipient(cfg, &asked.to) else {
                     return Err(CellError::new(ErrorCode::Forbidden, "on a preview, inbound-email lever reaches e2e- brains alone"));
                 };
                 if !levers::is_e2e_fragment(&recipient.fragment) {
                     return Err(CellError::new(ErrorCode::Forbidden, format!("on a preview, inbound-email lever reaches e2e- brains ({}…) alone", levers::E2E_LABEL_PREFIX)));
                 }
             }
-            let reply = crate::email_chute::deliver(env, cfg, &asked.from, &asked.to, &raw_bytes).await?;
+            let reply = crate::inbound_email::deliver(env, cfg, &asked.from, &asked.to, &raw_bytes).await?;
             json_answer(&reply)
         }
         (m, _) => Err(CellError::new(fragment_proto::ErrorCode::NotFound, format!("no lever {} /api/test/{}", m.as_ref(), rest.join("/")))),

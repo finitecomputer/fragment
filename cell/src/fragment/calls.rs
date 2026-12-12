@@ -664,7 +664,7 @@ impl Call for SearchStatus {
 pub(crate) const CAPABILITIES: [&str; 7] =
     [FilesRead::PATH, FilesList::PATH, FilesStat::PATH, search::Upsert::PATH, search::Delete::PATH, search::Query::PATH, SearchStatus::PATH];
 
-/// An inbound email routed to a brain fragment (FIN-1123; email_chute.rs).
+/// Raw transport data routed by its envelope to one fragment (inbound_email.rs).
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InboundEmailCall {
@@ -674,7 +674,7 @@ pub(crate) struct InboundEmailCall {
     pub raw_base64: String,
 }
 
-/// Outcome of delivering an inbound email to a brain fragment.
+/// Outcome of delivery. A brain includes its wiki and ingest run.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InboundEmailReply {
