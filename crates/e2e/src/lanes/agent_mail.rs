@@ -44,7 +44,7 @@ pub fn agent_mail(s: &mut Suite, api: &Api) -> Result<()> {
     let denied = api.signed(&sibling, "PUT", &format!("{path}?for={owner_id}"), Some(&settings(true)))?;
     let other_id = api.identity(&other)?;
     let member = format!("/api/f/{chat}/members/{other_id}");
-    let shared = api.signed(&owner, "PUT", &member, Some(&json!({"role":"viewer"})))?;
+    let shared = api.share(chat, &other_id, "viewer")?;
     let blocked = configure(true)?;
     let removed = api.signed(&owner, "DELETE", &member, None)?;
     s.ok(
