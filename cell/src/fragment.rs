@@ -579,6 +579,8 @@ pub(crate) enum MetaKey {
     /// Brain Email Chute configuration, sealed forwarding token, private
     /// pending Gmail forwarding confirmation, and delivery counters (FIN-1123).
     EmailChute,
+    /// An agent’s owner-controlled address and permitted senders.
+    AgentMail,
 }
 
 impl MetaKey {
@@ -671,6 +673,7 @@ impl MetaKey {
             MetaKey::IconMakings => "icon_makings",
             MetaKey::OthersWrote => "others_wrote",
             MetaKey::EmailChute => "email_chute",
+            MetaKey::AgentMail => "agent_mail",
         }
     }
 
@@ -1303,6 +1306,10 @@ impl FragmentCell {
                 self.put_grant_api(&caller, body).await
             }
             (Method::Delete, ["api", "grants", target, op]) => self.delete_grant_api(&caller, target, op),
+            (Method::Get, ["api", "mailbox"]) => self.agent_mailbox(&caller, query("before")),
+            (Method::Put, ["api", "mailbox"]) => self.set_agent_mailbox(&caller, body_json(&mut req).await?).await,
+            (Method::Get, ["api", "mailbox", id]) => self.read_agent_mail(&caller, id),
+            (Method::Post, ["api", "mailbox", id]) => self.act_on_agent_mail(&caller, id, body_json(&mut req).await?).await,
             (Method::Get, ["api", "email"]) => self.email_chute_get(&caller).await,
             (Method::Put, ["api", "email"]) => {
                 let body = body_json(&mut req).await?;

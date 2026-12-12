@@ -26,6 +26,7 @@ step Fragment 19 call_grants 5b7fc33bf052d70d
 step Fragment 20 schedule_when e383620e09a5729d
 step Fragment 21 agent_wakes_forward_only 2cc3f0053fe69468
 step Fragment 22 agent_host_forward_only 862e8b39bb0ddb5f
+step Fragment 23 agent_mail c0955bc056052541
 step Registry 1 baseline fd5a79e5c834a15d
 step Registry 2 connection_signins e9d1f862c2e3e4ed
 step Registry 3 trial_hold_attempts 07e123e05a049abe
@@ -83,6 +84,7 @@ step Migrations 6 withdrawn_why 4d666c2bbef4f282
 step Migrations 7 waiting_forward_only 18ed5cf065932299
 step FiniteAgent 1 baseline 60fc0c1442e28da8
 
+Fragment table agent_mail: CREATE TABLE agent_mail ( seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, delivery TEXT NOT NULL UNIQUE, message TEXT NOT NULL, queued INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'received', draft TEXT, sent_at INTEGER )
 Fragment table asks: CREATE TABLE asks ( agent TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, asker TEXT NOT NULL, proven INTEGER NOT NULL, at INTEGER NOT NULL, turn TEXT, until INTEGER, carried TEXT, PRIMARY KEY (agent, channel, seq))
 Fragment index asks_turn: CREATE INDEX asks_turn ON asks (agent, turn) WHERE turn IS NOT NULL
 Fragment table asks_told: CREATE TABLE asks_told ( agent TEXT PRIMARY KEY, fragment TEXT, handed INTEGER NOT NULL, version INTEGER NOT NULL, gate INTEGER NOT NULL, told INTEGER NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)

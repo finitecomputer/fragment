@@ -39,9 +39,13 @@ pub async fn send(env: &Env, cfg: &Config, mail: &Mail) -> CellResult<String> {
         return Ok(format!("e2e-unsent-{}", js::random_hex::<8>()));
     }
     let from = cfg.mail_from.as_ref().ok_or_else(|| CellError::host("this deployment sends no mail: set its mail_from (FRAGMENT_MAIL_FROM)"))?;
-    let message = mail::message(from, mail);
+    deliver(env, cfg, &mail::message(from, mail)).await
+}
+
+/// One provider boundary for platform mail and approved agent replies.
+pub(crate) async fn deliver(env: &Env, cfg: &Config, message: &serde_json::Value) -> CellResult<String> {
     let Some(url) = &cfg.mail_url else {
-        return js::email_send(env.as_ref(), &message).await.map_err(|(code, why)| refused(&code, &why));
+        return js::email_send(env.as_ref(), message).await.map_err(|(code, why)| refused(&code, &why));
     };
     // the lower rung: the binding's input, to a fake at the vendor boundary
     let h = Headers::new();
