@@ -32,7 +32,7 @@
 //! (`fragment_suffix`), each a zone's own name, so its routes are in two
 //! zones (or one, named twice), each in its host's.
 
-pub(crate) mod scenario;
+pub(crate) mod preview;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -732,6 +732,10 @@ fn read_test_secret(file: &Path) -> Result<String> {
 }
 
 fn load(config: &Path) -> Result<Deployment> {
+    load_at(config, &devstack::repo_root())
+}
+
+fn load_at(config: &Path, root: &Path) -> Result<Deployment> {
     let mut v = read_json(config)?;
     for (field, now) in FIELDS_GONE {
         if v.get(field).is_some() {
@@ -742,7 +746,7 @@ fn load(config: &Path) -> Result<Deployment> {
     // this checkout: the release's own, never a deployment's copy
     // (devstack::rows)
     if let Some(named) = v.get("providers").and_then(Value::as_array) {
-        let rows = devstack::rows::resolved(named, &devstack::repo_root()).with_context(|| format!("check {}", config.display()))?;
+        let rows = devstack::rows::resolved(named, root).with_context(|| format!("check {}", config.display()))?;
         v["providers"] = Value::Array(rows);
     }
     let d: Deployment = serde_json::from_value(v).with_context(|| format!("parse {}", config.display()))?;

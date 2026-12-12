@@ -2,7 +2,8 @@
 //! Publish a replacement only after provisioning it. Journal every unfinished
 //! run before touching the network so a later invocation can finish cleanup.
 mod resources;
-use super::{devstack, load, names, pinned_images, pinned_only, Deployment};
+pub(crate) mod scenario;
+use super::{devstack, load_at, names, pinned_images, pinned_only, Deployment};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,93 +14,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const USAGE: &str = "cargo xtask scenario
-  up calendar [--on preview] [--config <dev.jsonc>] [--attach <branch> --release <commit>]
-  status | paths | open [--capture <png>]
-  reset --run <id> | sync --run <id> | down --run <id>
-  run calendar (--capture <png> | --exec <trusted-program>) [--dir <skill-directory>] [same deployment options as up]
-  run calendar --on local|box --exec <trusted-program>  (replay the built release in cell/build)
-  run calendar --team --exec <trusted-program> [preview deployment options]
-  skill --run <id> --dir <skill-directory>
-  clean
-  teardown --branch <managed-name> [--dry-run]    after down, irreversible
-  --checkout <path> targets another trusted Fragment worktree. A deployment
-  runs its code with the dev account token.
-up reuses this worktree's run. reset replaces its person. down removes only
-that run. clean retries interrupted run cleanup. An attached branch is never
-deployed to or torn down. Set CHROME_BIN to an isolated launcher for open/run.";
-
 #[derive(Default)]
-struct Args {
-    action: String,
+struct Options {
     config: Option<PathBuf>,
     attach: Option<String>,
     release: Option<String>,
-    run: Option<String>,
-    capture: Option<PathBuf>,
-    program: Option<PathBuf>,
-    skill: Option<PathBuf>,
     checkout: Option<PathBuf>,
     branch: Option<String>,
     dry: bool,
-    target: Option<String>,
-    team: bool,
-}
-
-fn parse(args: &[String]) -> Result<Args> {
-    let mut it = args.iter();
-    let action = it.next().context(USAGE)?.clone();
-    let start = matches!(action.as_str(), "up" | "run");
-    let change = matches!(action.as_str(), "reset" | "sync" | "down" | "skill");
-    ensure!(start || change || matches!(action.as_str(), "open" | "status" | "paths" | "clean" | "teardown"), "{USAGE}");
-    if start {
-        ensure!(it.next().map(String::as_str) == Some("calendar"), "{USAGE}");
-    }
-    let mut out = Args { action, ..Default::default() };
-    while let Some(flag) = it.next() {
-        if flag == "--team" && out.action == "run" && !out.team {
-            out.team = true;
-            continue;
-        }
-        if flag == "--dry-run" && out.action == "teardown" && !out.dry {
-            out.dry = true;
-            continue;
-        }
-        let value = it.next().filter(|v| !v.starts_with("--")).context(USAGE)?;
-        match flag.as_str() {
-            "--branch" if out.action == "teardown" && out.branch.is_none() => out.branch = Some(value.clone()),
-            "--checkout" if out.checkout.is_none() => out.checkout = Some(value.into()),
-            "--dir" if matches!(out.action.as_str(), "skill" | "run") && out.skill.is_none() => out.skill = Some(value.into()),
-            "--on" if start && out.target.is_none() && matches!(value.as_str(), "box" | "local" | "preview") => out.target = Some(value.clone()),
-            "--config" if start && out.config.is_none() => out.config = Some(value.into()),
-            "--attach" if start && out.attach.is_none() && devstack::valid_branch(value) && !matches!(value.as_str(), "preview" | "production") => out.attach = Some(value.clone()),
-            "--release" if start && out.release.is_none() && fragment_core::release::valid(value) => out.release = Some(value.clone()),
-            "--run" if change && out.run.is_none() => out.run = Some(value.clone()),
-            "--exec" if out.action == "run" && out.program.is_none() => out.program = Some(value.into()),
-            "--capture" if matches!(out.action.as_str(), "open" | "run") && out.capture.is_none() => out.capture = Some(value.into()),
-            _ => bail!("{USAGE}"),
-        }
-    }
-    if matches!(out.target.as_deref(), Some("box" | "local")) {
-        ensure!(
-            out.program.is_some() && out.checkout.is_none() && out.config.is_none() && out.attach.is_none() && out.skill.is_none() && !out.team,
-            "use run calendar --on box|local --exec <program>"
-        );
-    }
-    ensure!(!out.team || (out.program.is_some() && out.skill.is_none()), "use --team with --exec");
-    ensure!((out.action == "teardown") == out.branch.is_some(), "{USAGE}");
-    ensure!(out.action != "skill" || out.skill.is_some(), "{USAGE}");
-    ensure!(
-        out.attach.is_some() == out.release.is_some() && change == out.run.is_some() && (out.action != "run" || out.capture.is_some() != out.program.is_some()),
-        "{USAGE}"
-    );
-    Ok(out)
 }
 
 fn private(dir: &Path) -> Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let meta = fs::symlink_metadata(dir)?;
-    ensure!(meta.is_dir() && meta.permissions().mode() & 0o077 == 0, "expected a private directory at {}", dir.display());
+    ensure!(
+        meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
+        "expected a private directory at {}",
+        dir.display()
+    );
     Ok(())
 }
 
@@ -114,13 +46,13 @@ fn write(file: &Path, data: &[u8]) -> Result<()> {
 
 fn lock(path: &Path) -> Result<File> {
     let f = File::options().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?;
-    f.try_lock().context("a scenario command is already using this environment")?;
+    f.try_lock().context("another command is using this branch preview")?;
     Ok(f)
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git").current_dir(root).args(args).output()?;
-    ensure!(out.status.success(), "could not identify scenario source with git {}", args[0]);
+    ensure!(out.status.success(), "could not identify preview source with git {}", args[0]);
     Ok(out.stdout)
 }
 
@@ -240,17 +172,16 @@ impl State {
         );
         ensure!(
             dry || (self.active.is_none() && self.pending.is_empty()),
-            "first use down --run <id> or clean to retire the test data"
+            "first use scenario down --run <id> or scenario clean to retire the test data"
         );
         Ok(())
     }
 
     fn accepts_retry(&self, release: &str) -> bool {
         self.release == release
-            || self
-                .deploying
-                .as_ref()
-                .is_some_and(|expected| expected == release || (expected.ends_with("-dirty-") && release.strip_prefix(expected).is_some_and(|s| s.parse::<u64>().is_ok())))
+            || self.deploying.as_ref().is_some_and(|expected| {
+                expected == release || (expected.ends_with("-dirty-") && release.strip_prefix(expected).is_some_and(|s| s.parse::<u64>().is_ok()))
+            })
     }
 
     fn require_run(&self, expected: &str) -> Result<()> {
@@ -268,23 +199,35 @@ impl State {
     fn validate(&self, root: &Path) -> Result<()> {
         ensure!(
             self.root == root && devstack::valid_branch(&self.branch) && !matches!(self.branch.as_str(), "preview" | "production"),
-            "wrong scenario owner or branch"
+            "wrong preview owner or branch"
         );
-        ensure!(self.attached || (self.branch.starts_with("sc-") && self.branch.len() == 15), "invalid managed branch");
+        ensure!(
+            self.attached || (self.branch.starts_with("sc-") && self.branch.len() == 15),
+            "invalid managed branch"
+        );
         for id in self.pending.iter().chain(&self.active) {
             ensure!(id.len() == 10 && id.bytes().all(|b| b.is_ascii_hexdigit()), "invalid run id");
         }
-        ensure!(self.active.as_ref().is_none_or(|id| !self.pending.contains(id)), "an active run cannot be swept");
+        ensure!(
+            self.active.as_ref().is_none_or(|id| !self.pending.contains(id)),
+            "an active run cannot be swept"
+        );
         Ok(())
     }
 }
 
 // The existing image command writes the deploy config entry in its summary.
 fn image_reference(report: &str, account: &str) -> Result<String> {
-    let entry = report.lines().find(|line| line.starts_with("\"hermes\":")).context("no Hermes image in build report")?;
+    let entry = report
+        .lines()
+        .find(|line| line.starts_with("\"hermes\":"))
+        .context("no Hermes image in build report")?;
     let parsed: Value = serde_json::from_str(&format!("{{{}}}", entry.trim_end_matches(',')))?;
     let pin = parsed["hermes"]["image"].as_str().context("no digest in image report")?;
-    ensure!(super::pinned_ok(pin, account) && pin.contains("/fragment-scenario-hermes@"), "invalid scenario image");
+    ensure!(
+        super::pinned_ok(pin, account) && pin.contains("/fragment-scenario-hermes@"),
+        "invalid scenario image"
+    );
     Ok(pin.to_owned())
 }
 
@@ -307,7 +250,10 @@ impl Environment {
     }
 
     fn verify(&self) -> Result<()> {
-        ensure!(live(&self.host()?)? == self.state.release, "the deployment changed. Refusing to reuse another release");
+        ensure!(
+            live(&self.host()?)? == self.state.release,
+            "the deployment changed. Refusing to reuse another release"
+        );
         Ok(())
     }
 
@@ -334,7 +280,16 @@ impl Environment {
                 .current_dir(&self.state.root)
                 .env("CARGO_MANIFEST_DIR", self.state.root.join("xtask"))
                 .env("CLOUDFLARE_ACCOUNT_ID", account)
-                .args(["image", "push", "hermes", "--repository", "fragment-scenario-hermes", "--tag", &key, "--summary"])
+                .args([
+                    "image",
+                    "push",
+                    "hermes",
+                    "--repository",
+                    "fragment-scenario-hermes",
+                    "--tag",
+                    &key,
+                    "--summary",
+                ])
                 .arg(&summary)
                 .stdin(self.guard.try_clone()?)
                 .stdout(Stdio::from(std::io::stderr()))
@@ -343,7 +298,10 @@ impl Environment {
             let report = fs::read_to_string(&summary)?;
             fs::remove_file(summary)?;
             let reference = image_reference(&report, account)?;
-            ensure!(changed(&self.state.root, base, inputs)?.as_ref() == Some(&key), "Hermes inputs changed during the build");
+            ensure!(
+                changed(&self.state.root, base, inputs)?.as_ref() == Some(&key),
+                "Hermes inputs changed during the build"
+            );
             write(&file, reference.as_bytes())?;
             reference
         };
@@ -358,6 +316,8 @@ impl Environment {
     fn sync(&mut self) -> Result<()> {
         ensure!(!self.state.attached, "an attached deployment is read-only. Sync a managed deployment instead");
         let root = &self.state.root;
+        // Resolve provider rows in the target tree before any cloud change.
+        let _ = settings(root, &self.state.config, &self.state.branch)?;
         let fingerprint = source(root)?;
         let initial = self.state.release.is_empty();
         let retry = self.state.deploying.is_some();
@@ -380,7 +340,11 @@ impl Environment {
         self.save()?;
         let (config, pin) = self.deploy_config()?;
         let head = super::short_commit(root, "HEAD")?;
-        self.state.deploying = Some(if fingerprint.starts_with("sha256:") { format!("{head}-dirty-") } else { head.clone() });
+        self.state.deploying = Some(if fingerprint.starts_with("sha256:") {
+            format!("{head}-dirty-")
+        } else {
+            head.clone()
+        });
         self.save()?;
         // A different checkout may predate scenario. Compile its own deployer,
         // including its own static assets, without exposing credentials to Cargo.
@@ -400,7 +364,12 @@ impl Environment {
         };
         cmd.current_dir(root).env_remove("CARGO_MANIFEST_DIR");
         cmd.stdin(self.guard.try_clone()?);
-        cmd.arg("deploy").arg("--config").arg(&config).arg("--branch").arg(&self.state.branch).arg("--pinned-only");
+        cmd.arg("deploy")
+            .arg("--config")
+            .arg(&config)
+            .arg("--branch")
+            .arg(&self.state.branch)
+            .arg("--pinned-only");
         if !fingerprint.starts_with("sha256:") && devstack::built::release_from(&root.join("cell/build"), &fingerprint).is_ok() {
             cmd.arg("--no-build");
         }
@@ -422,122 +391,12 @@ impl Environment {
                 },
             "source or release changed during deployment"
         );
-        self.deployment = settings(&config, &self.state.branch)?;
+        self.deployment = settings(root, &config, &self.state.branch)?;
         self.state.hermes_pin = pin;
         self.state.deploying = None;
         self.state.source = fingerprint;
         self.state.release = release;
         self.save()
-    }
-
-    fn invoke(&self, action: &str, id: &str) -> Result<()> {
-        self.invoke_with_skill(action, id, None)
-    }
-
-    fn invoke_with_skill(&self, action: &str, id: &str, skill: Option<&Path>) -> Result<()> {
-        let binaries = devstack::repo_root().join("target/scenario-tools");
-        let mut command = Command::new(binaries.join("fragment-e2e"));
-        if let Some(path) = skill {
-            command.env("FRAGMENT_SCENARIO_SKILL", path.canonicalize()?);
-        } else {
-            command.env_remove("FRAGMENT_SCENARIO_SKILL");
-        }
-        command
-            .arg("scenario")
-            .arg(action)
-            .arg(self.dir.join(id))
-            .arg(id)
-            .arg(&self.state.release)
-            .arg("--hosted")
-            .arg("--zone")
-            .arg(self.deployment.zone.as_deref().context("missing zone")?)
-            .arg("--branch")
-            .arg(&self.state.branch)
-            .arg("--max-paid-calls")
-            .arg("0")
-            .arg("--secret-file")
-            .arg(super::expand(self.deployment.test_secret_file.as_deref().context("missing test secret")?))
-            .env("FRAGMENT_BIN", binaries.join("fragment"))
-            .env_remove("CLOUDFLARE_API_TOKEN")
-            .stdout(Stdio::from(std::io::stderr()));
-        if action != "open" {
-            command.stdin(self.guard.try_clone()?);
-        }
-        ensure!(command.status()?.success(), "scenario {action} failed for run {id}");
-        Ok(())
-    }
-
-    fn manifest(&self, id: &str) -> Result<Value> {
-        let mut facts: Value = serde_json::from_slice(&fs::read(self.dir.join(id).join("facts.json"))?)?;
-        ensure!(facts["run"] == id && facts["platform"] == format!("https://{}", self.host()?), "wrong run directory");
-        facts["version"] = json!(1);
-        facts["scenario"] = json!("calendar");
-        facts["target"] = json!("preview");
-        facts["branch"] = json!(self.state.branch);
-        facts["release"] = json!(self.state.release);
-        facts["source"] = json!(self.state.source);
-        facts["attached"] = json!(self.state.attached);
-        facts["images"] = json!(pinned_images(&self.deployment).iter().filter_map(|p| p.split_once('@').map(|(_, d)| d)).collect::<Vec<_>>());
-        facts["providers"] = json!({"sign_in":"test","calendar":"native","paid_calls":0});
-        Ok(facts)
-    }
-
-    fn paths(&self, id: &str) -> Value {
-        let dir = self.dir.join(id);
-        let mut paths = json!({"run":id,"cli_home":dir.join("cli"),"storage_state":dir.join("storage.json")});
-        if dir.join("viewer.json").is_file() {
-            paths["viewer"] = json!({"cli_home":dir.join("viewer"),"storage_state":dir.join("viewer.json")});
-        }
-        paths
-    }
-
-    // Keep the lock and the pending run until the consumer has finished.
-    // Only trusted local programs should receive a disposable person's credentials.
-    fn consume(&self, id: &str, manifest: &Value, program: &Path) -> Result<()> {
-        let dir = self.dir.join(id);
-        let public = dir.join("scenario.json");
-        let private = dir.join("paths.json");
-        write(&public, &serde_json::to_vec(manifest)?)?;
-        write(&private, &serde_json::to_vec(&self.paths(id))?)?;
-        let status = Command::new(program.canonicalize().context("cannot resolve scenario program")?)
-            .env("FRAGMENT_SCENARIO", public)
-            .env("FRAGMENT_SCENARIO_PATHS", private)
-            .env_remove("CLOUDFLARE_API_TOKEN")
-            .stdin(self.guard.try_clone()?)
-            .stdout(Stdio::from(std::io::stderr()))
-            .status()?;
-        ensure!(status.success(), "scenario program exited with {status}");
-        self.verify()
-    }
-
-    fn clean(&mut self) -> Result<()> {
-        while let Some(id) = self.state.pending.last().cloned() {
-            let dir = self.dir.join(&id);
-            if dir.try_exists()? {
-                self.invoke("sweep", &id).context("run is still recorded. Retry with scenario clean")?;
-                fs::remove_dir_all(dir)?;
-            }
-            self.state.pending.pop();
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    fn seed(&mut self) -> Result<String> {
-        let id = devstack::random_hex(5);
-        let dir = self.dir.join(&id);
-        fs::DirBuilder::new().mode(0o700).create(dir)?;
-        self.state.pending.push(id.clone());
-        self.save()?;
-        self.invoke("seed", &id)?;
-        Ok(id)
-    }
-
-    fn capture(&self, id: &str, path: &Path) -> Result<()> {
-        self.invoke("capture", id)?;
-        let mut out = File::options().write(true).create_new(true).mode(0o600).open(path)?;
-        std::io::copy(&mut File::open(self.dir.join(id).join("calendar.png"))?, &mut out)?;
-        Ok(())
     }
 }
 
@@ -545,8 +404,11 @@ fn config_hash(config: &Path) -> Result<String> {
     Ok(fragment_core::blob::sha256_hex(&fs::read(config)?))
 }
 
-fn settings(config: &Path, branch: &str) -> Result<Deployment> {
-    let d = load(config)?;
+fn settings(root: &Path, config: &Path, branch: &str) -> Result<Deployment> {
+    branch_settings(load_at(config, root)?, branch)
+}
+
+fn branch_settings(d: Deployment, branch: &str) -> Result<Deployment> {
     names(&d, Some(branch))?;
     pinned_only(&d)?;
     ensure!(
@@ -564,10 +426,10 @@ fn settings(config: &Path, branch: &str) -> Result<Deployment> {
     Ok(d)
 }
 
-fn start(root: &Path, dir: &Path, args: &Args, guard: File) -> Result<Environment> {
+fn start(root: &Path, dir: &Path, args: &Options, guard: File) -> Result<Environment> {
     let config = args.config.as_ref().context("first use needs --config <dev.jsonc>")?.canonicalize()?;
     let branch = args.attach.clone().unwrap_or_else(|| format!("sc-{}", devstack::random_hex(6)));
-    let mut deployment = settings(&config, &branch)?;
+    let mut deployment = settings(root, &config, &branch)?;
     let (config, release, source) = if let Some(release) = &args.release {
         ensure!(
             release.len() >= 12 && release.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -578,20 +440,16 @@ fn start(root: &Path, dir: &Path, args: &Args, guard: File) -> Result<Environmen
         super::read_test_secret(deployment.test_secret_file.as_deref().context("attach requires test_secret_file")?)?;
         (config, id, commit.trim().to_owned())
     } else {
-        ensure!(
-            root.join("templates/calendar").is_dir(),
-            "this checkout lacks Calendar. Use a worktree containing the template or attach its deployed release"
-        );
         let api = crate::cloudflare::Api::from_env(&deployment.account_id)?;
         let names = names(&deployment, Some(&branch))?;
-        ensure!(resources::inventory(&api, &names, false)?.is_empty(), "scenario name already in use");
+        ensure!(resources::inventory(&api, &names, false)?.is_empty(), "branch name already in use");
         let mut value = super::read_json(&config)?;
         let secret = dir.join("test.secret");
         write(&secret, devstack::random_hex(32).as_bytes())?;
         value["test_secret_file"] = json!(secret);
         let copy = dir.join("dev.json");
         write(&copy, &serde_json::to_vec(&value)?)?;
-        deployment = settings(&copy, &branch)?;
+        deployment = settings(root, &copy, &branch)?;
         (copy, String::new(), String::new())
     };
     // The dev pin is the baseline. Include committed branch edits and
@@ -626,7 +484,7 @@ fn start(root: &Path, dir: &Path, args: &Args, guard: File) -> Result<Environmen
     })
 }
 
-fn resume(root: &Path, dir: &Path, args: &Args, bytes: &[u8], guard: File) -> Result<Environment> {
+fn resume(root: &Path, dir: &Path, args: &Options, bytes: &[u8], guard: File) -> Result<Environment> {
     let state: State = serde_json::from_slice(bytes)?;
     state.validate(root)?;
     ensure!(config_hash(&state.config)? == state.config_hash, "the saved dev config changed");
@@ -646,10 +504,9 @@ fn resume(root: &Path, dir: &Path, args: &Args, bytes: &[u8], guard: File) -> Re
             "another deployment is attached"
         );
     }
-    if let Some(id) = &args.run {
-        state.require_run(id)?;
-    }
-    let mut deployment = settings(&state.config, &state.branch)?;
+    // The byte-checked config owns the deployment identity. A provider row
+    // in the worktree may be mid-edit while we open or retire this release.
+    let mut deployment = branch_settings(serde_json::from_value(super::read_json(&state.config)?)?, &state.branch)?;
     if let Some(pin) = &state.hermes_pin {
         ensure!(!state.attached && super::pinned_ok(pin, &deployment.account_id), "invalid scenario pin");
         let images = &mut deployment.computers.as_mut().context("missing computer config")?.images;
@@ -663,229 +520,26 @@ fn resume(root: &Path, dir: &Path, args: &Args, bytes: &[u8], guard: File) -> Re
     })
 }
 
-// Freeze the tool pair for a warm run. Invoking Cargo here on every retake
-// waits for even unrelated builds holding the checkout's target lock.
-fn tools(root: &Path, refresh: bool) -> Result<()> {
-    let dir = root.join("target/scenario-tools");
-    fs::create_dir_all(&dir)?;
-    let guard = File::options()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(dir.join("build.lock"))?;
-    guard.lock()?;
-    let bins = ["fragment", "fragment-e2e"];
-    let stamp = dir.join("runner");
-    // Cargo replaces xtask during unrelated test builds. Refresh the
-    // protocol when its implementation changes, never on a binary mtime.
-    let version = fragment_core::blob::sha256_hex(&[fs::read(root.join("crates/e2e/src/hosted/scenario.rs"))?, fs::read(root.join("crates/e2e/src/main.rs"))?].concat());
-    if !refresh && fs::read_to_string(&stamp).ok().as_ref() == Some(&version) && bins.iter().all(|name| dir.join(name).is_file()) {
-        return Ok(());
+fn retire(env: &mut Environment, branch: &str, dry: bool) -> Result<Value> {
+    env.state.can_retire(branch, dry)?;
+    let api = crate::cloudflare::Api::from_env(&env.deployment.account_id)?;
+    let names = names(&env.deployment, Some(branch))?;
+    if !dry {
+        env.state.retiring = true;
+        env.save()?;
     }
-    crate::run(devstack::outside_cargo("cargo").current_dir(root).env_remove("CLOUDFLARE_API_TOKEN").args([
-        "build",
-        "--quiet",
-        "--locked",
-        "--target-dir",
-        "target",
-        "-p",
-        "fragment-e2e",
-        "-p",
-        "fragment-cli",
-    ]))?;
-    for bin in bins {
-        let tmp = dir.join(devstack::random_hex(8));
-        fs::hard_link(root.join("target/debug").join(bin), &tmp)?;
-        fs::rename(&tmp, dir.join(bin))?;
-        if tmp.try_exists()? {
-            fs::remove_file(tmp)?;
-        }
-    }
-    write(&stamp, version.as_bytes())?;
-    Ok(())
-}
-
-fn execute(env: &mut Environment, args: &Args) -> Result<Value> {
-    let active = env.state.active.clone();
-    let current = || active.as_deref().context("no active run. Use scenario up calendar");
-    match args.action.as_str() {
-        "status" => {
-            return Ok(json!({"version":1,"branch":env.state.branch,"release":env.state.release,"attached":env.state.attached,
-            "active":active,"pending":env.state.pending}))
-        }
-        "paths" => {
-            return Ok(env.paths(current()?));
-        }
-        _ => (),
-    }
-    if let Some(branch) = &args.branch {
-        env.state.can_retire(branch, args.dry)?;
-        let api = crate::cloudflare::Api::from_env(&env.deployment.account_id)?;
-        let names = names(&env.deployment, Some(branch))?;
-        if !args.dry {
-            env.state.retiring = true;
-            env.save()?;
-        }
-        let count = resources::teardown(
-            &api,
-            &names,
-            env.state.owned.as_ref().context("missing resource record")?,
-            args.dry,
-            env.deployment.computers.is_some() || env.deployment.doors.is_some(),
-        )?;
-        return Ok(json!({"branch":branch,"resources":count,"destroyed":!args.dry,"verified":true}));
-    }
-    ensure!(!env.state.retiring, "teardown in progress. Retry teardown --branch {}", env.state.branch);
-    if let Some(path) = &args.capture {
-        ensure!(!path.try_exists()?, "capture already exists: {}", path.display());
-    }
-    let cleaning = matches!(args.action.as_str(), "clean" | "down");
-    if args.action == "clean" && env.state.pending.is_empty() {
-        return Ok(json!({"pending":[]}));
-    }
-    let before = env.state.source.clone();
-    if args.action == "sync" || (!env.state.attached && env.state.active.is_none() && matches!(args.action.as_str(), "up" | "run")) {
-        env.sync()?;
-    } else if !cleaning {
-        env.verify()?;
-        if !env.state.attached && matches!(args.action.as_str(), "up" | "run" | "reset") {
-            ensure!(
-                env.state.deploying.is_none() && env.state.source == source(&env.state.root)?,
-                "local code changed. Use scenario sync --run {}",
-                current()?
-            );
-        }
-    }
-    tools(
-        &devstack::repo_root(),
-        before != env.state.source && env.state.root == devstack::repo_root().canonicalize()?,
+    let count = resources::teardown(
+        &api,
+        &names,
+        env.state.owned.as_ref().context("missing resource record")?,
+        dry,
+        env.deployment.computers.is_some() || env.deployment.doors.is_some(),
     )?;
-    env.clean()?;
-    match args.action.as_str() {
-        "clean" => return Ok(json!({"pending":env.state.pending})),
-        "down" => {
-            env.state.pending.push(current()?.to_owned());
-            env.state.active = None;
-            env.save()?;
-            env.clean()?;
-            return Ok(json!({"removed":current()?,"branch":env.state.branch,"deployment":"retained"}));
-        }
-        "run" => {
-            let result = (|| {
-                let id = env.seed()?;
-                if args.skill.is_some() {
-                    env.invoke_with_skill("skill", &id, args.skill.as_deref())?;
-                }
-                if args.team {
-                    env.invoke("team", &id)?;
-                }
-                let mut evidence = env.manifest(&id)?;
-                if args.team {
-                    ensure!(evidence["people"]["viewer"]["id"].is_string(), "missing viewer");
-                    evidence["providers"]["google_calendar"] = json!("simulated_events_list");
-                    evidence["checks"] = json!({"hidden_before_share":true,"viewer_read":true,"viewer_write_denied":true,"imported_all_day":true});
-                }
-                if let Some(program) = &args.program {
-                    evidence["disposable"] = json!(true);
-                    env.consume(&id, &evidence, program)?;
-                } else {
-                    env.capture(&id, args.capture.as_deref().context(USAGE)?)?;
-                    evidence["capture"] = json!(args.capture);
-                }
-                evidence["cleaned"] = json!(true);
-                Ok(evidence)
-            })();
-            env.clean()?;
-            return result;
-        }
-        "reset" | "up" if args.action == "reset" || active.is_none() => {
-            let id = env.seed()?;
-            let manifest = env.manifest(&id)?;
-            env.state.publish(id);
-            env.save()?;
-            env.clean()?;
-            return Ok(manifest);
-        }
-        "skill" => env.invoke_with_skill("skill", current()?, args.skill.as_deref())?,
-        "open" => match &args.capture {
-            Some(path) => env.capture(current()?, path)?,
-            None => env.invoke("open", current()?)?,
-        },
-        "up" | "sync" => {
-            env.invoke("check", current()?)?;
-        }
-        _ => bail!("{USAGE}"),
-    }
-    env.manifest(current()?)
+    Ok(json!({"branch":branch,"resources":count,"destroyed":!dry,"verified":true}))
 }
 
-// Local and self-hosted runs never acquire the preview lease or read its
-// config. Remove only the unique directory we created, including on error.
-fn disposable(root: &Path, target: &str, program: &Path) -> Result<()> {
-    let program = program.canonicalize()?;
-    let bin = root.join("target/scenario-tools");
-    let source = devstack::built::release(&root.join("cell/build"))?
-        .made_from
-        .context("use a commit-pinned release for a disposable node")?;
-    ensure!(source.len() == 40 && source.bytes().all(|b| b.is_ascii_hexdigit()), "invalid release commit");
-    eprintln!("Replaying cell/build from {source}. Unbuilt worktree edits are excluded.");
-    tools(root, false)?;
-    let e2e = bin.join("fragment-e2e");
-    let configure = |command: &mut Command| {
-        command
-            .env("FRAGMENT_BIN", bin.join("fragment"))
-            .env("FRAGMENT_SCENARIO_SOURCE", &source)
-            .env_remove("FRAGMENT_E2E_RUNTIME")
-            .env_remove("CLOUDFLARE_API_TOKEN")
-            .env_remove("FRAGMENT_E2E_CODESTORE");
-    };
-    if target == "box" {
-        use std::os::unix::process::CommandExt;
-        let adapter = std::env::var_os("FRAGMENT_BOX_LAB").context("set FRAGMENT_BOX_LAB to the disposable guest launcher")?;
-        let mut lab = Command::new(fs::canonicalize(adapter)?);
-        configure(&mut lab);
-        // Let the VM supervisor own the whole lifetime including signals.
-        return Err(lab.arg(e2e).arg(program).exec().into());
-    }
-    let dir = root.join("target").join(format!("scenario-{}", devstack::random_hex(12)));
-    let scratch = dir.clone();
-    devstack::signals::on_termination(move |_| {
-        let _ = fs::remove_dir_all(scratch);
-    })?;
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let result = (|| -> Result<Value> {
-        let mut command = Command::new(e2e);
-        configure(&mut command);
-        let status = command
-            .arg("scenario-once")
-            .arg(target)
-            .arg(&dir)
-            .arg(program)
-            .stdout(Stdio::from(std::io::stderr()))
-            .status()?;
-        ensure!(status.success(), "disposable {target} run failed with {status}");
-        let mut m: Value = serde_json::from_slice(&fs::read(dir.join("scenario.json"))?)?;
-        ensure!(m["target"] == target && m["disposable"] == true, "wrong node receipt");
-        m["cleaned"] = json!(true);
-        Ok(m)
-    })();
-    fs::remove_dir_all(&dir)?;
-    println!("{}", serde_json::to_string_pretty(&result?)?);
-    Ok(())
-}
-
-pub(crate) fn run(args: &[String]) -> Result<()> {
-    if args.first().is_some_and(|a| a == "--help") {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    let args = parse(args)?;
+fn checkout(args: &Options) -> Result<PathBuf> {
     let here = devstack::repo_root().canonicalize()?;
-    if let Some(target @ ("box" | "local")) = args.target.as_deref() {
-        return disposable(&here, target, args.program.as_deref().context(USAGE)?);
-    }
     let root = args.checkout.as_deref().unwrap_or(&here).canonicalize()?;
     if root != here {
         let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -894,6 +548,17 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             "expected another worktree of this Fragment repository"
         );
     }
+    Ok(root)
+}
+
+// Both commands use one lock, deployment record, and ownership check per worktree.
+fn with_environment(
+    args: &Options,
+    create: bool,
+    check_source: impl FnOnce(&Path) -> Result<()>,
+    execute: impl FnOnce(&mut Environment) -> Result<Value>,
+) -> Result<Value> {
+    let root = checkout(args)?;
     let base = PathBuf::from(std::env::var_os("HOME").context("missing HOME")?).join(".local/state/fragment/scenarios");
     private(&base)?;
     let key = fragment_core::blob::sha256_hex(root.as_os_str().as_encoded_bytes());
@@ -903,10 +568,17 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let file = dir.join("state.json");
     let existing = file.try_exists()?;
     let mut env = if existing {
-        resume(&root, &dir, &args, &fs::read(&file)?, worktree)?
+        let env = resume(&root, &dir, args, &fs::read(&file)?, worktree)?;
+        if create && !env.state.attached {
+            check_source(&root)?;
+        }
+        env
     } else {
-        ensure!(matches!(args.action.as_str(), "up" | "run"), "no scenario in this checkout");
-        start(&root, &dir, &args, worktree)?
+        ensure!(create, "no branch preview in this checkout. Use cargo xtask preview up --config <dev.jsonc>");
+        if args.attach.is_none() {
+            check_source(&root)?;
+        }
+        start(&root, &dir, args, worktree)?
     };
     let host = env.host()?;
     let claim = base.join(format!("{host}.owner"));
@@ -917,9 +589,15 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     if !existing {
         env.save()?;
     }
-    write(&claim, key.as_bytes())?;
-    let result = execute(&mut env, &args);
-    if args.action == "teardown" && !args.dry && result.is_ok() {
+    if !claim.try_exists()? {
+        write(&claim, key.as_bytes())?;
+    }
+    let result = if let Some(branch) = &args.branch {
+        retire(&mut env, branch, args.dry)
+    } else {
+        execute(&mut env)
+    };
+    if args.branch.is_some() && !args.dry && result.is_ok() {
         fs::remove_file(&claim)?;
         fs::remove_file(file)?;
         for private_file in ["dev.json", "test.secret", "image.json"] {
@@ -932,17 +610,154 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         fs::remove_file(&claim)?;
         fs::remove_file(file)?;
     }
-    println!("{}", serde_json::to_string_pretty(&result?)?);
+    result
+}
+
+const USAGE: &str = "cargo xtask preview
+  plan --config <dev.jsonc>       inspect configured integrations offline
+  up [--config <dev.jsonc>]      deploy this worktree or reuse its preview
+  status                         show saved state and local changes offline
+  sync                           publish edits to the managed branch
+  open                           open the verified site with CHROME_BIN
+  down --branch <name> [--dry-run]   delete owned Cloudflare resources (irreversible)
+Use --checkout <path> to target another trusted Fragment worktree. The first
+up needs a dedicated dev config. It runs that checkout's deployer with the
+dev account token. Attached previews are read-only. No scenario is required.";
+
+fn parse(args: &[String]) -> Result<(&str, Options)> {
+    let mut it = args.iter();
+    let action = it.next().context(USAGE)?.as_str();
+    ensure!(matches!(action, "plan" | "up" | "status" | "sync" | "open" | "down"), "{USAGE}");
+    let mut out = Options::default();
+    while let Some(flag) = it.next() {
+        if flag == "--dry-run" && action == "down" && !out.dry {
+            out.dry = true;
+            continue;
+        }
+        let value = it.next().filter(|s| !s.is_empty() && !s.starts_with("--")).context(USAGE)?;
+        match flag.as_str() {
+            "--config" if matches!(action, "plan" | "up") && out.config.is_none() => out.config = Some(value.into()),
+            "--checkout" if out.checkout.is_none() => out.checkout = Some(value.into()),
+            "--branch" if action == "down" && out.branch.is_none() => out.branch = Some(value.clone()),
+            _ => bail!("{USAGE}"),
+        }
+    }
+    ensure!(action != "plan" || out.config.is_some(), "{USAGE}");
+    ensure!(action != "down" || out.branch.is_some(), "{USAGE}");
+    Ok((action, out))
+}
+
+// Only report capabilities named by the config. A listed connection still
+// needs its provider's callback and a person's consent on the new host.
+fn configured(d: &Deployment, platform: Option<&str>) -> Result<Value> {
+    let (catalog, _) = super::catalog_of(d)?;
+    let defaults = fragment_core::connectors::Policy::default();
+    let connectors = d.connectors.as_deref().unwrap_or_else(|| defaults.entries());
+    let mut connections = Vec::new();
+    let mut without_oauth = Vec::new();
+    let mut own_signins = Vec::new();
+    for p in catalog.providers() {
+        if p.connection_oauth.is_some() {
+            connections.push(&p.name);
+        } else if p.kind == fragment_core::catalog::Kind::Connection {
+            without_oauth.push(&p.name);
+        } else if p.oauth.is_some() {
+            own_signins.push(&p.name);
+        }
+    }
+    let callbacks = platform.map(|url| {
+        let providers: Vec<_> = connections
+            .iter()
+            .chain(&own_signins)
+            .map(|name| format!("{url}/api/connections/{name}/callback"))
+            .collect();
+        json!({"workos":format!("{url}/auth/callback"), "providers":providers})
+    });
+    Ok(json!({
+        "callbacks":callbacks,
+        "computers":d.computers.is_some(), "doors":d.doors.is_some(),
+        "models":d.ai_gateway.is_some(), "platform_agents":d.platform_agents,
+        "outgoing_mail":d.mail_from.is_some(), "connections":connections,
+        "connections_without_oauth":without_oauth, "own_key_signins":own_signins,
+        "connectors":connectors.iter().map(|c| &c.id).collect::<Vec<_>>(),
+    }))
+}
+
+fn describe(env: &Environment, verified: bool) -> Result<Value> {
+    let s = &env.state;
+    let matches = if s.attached || s.deploying.is_some() || s.retiring {
+        None
+    } else {
+        Some(s.source == source(&s.root)?)
+    };
+    let url = format!("https://{}", env.host()?);
+    // Never present a pending edit's provider list as the live release's.
+    let capabilities = if matches == Some(true) || s.attached {
+        match settings(&s.root, &s.config, &s.branch) {
+            Ok(d) => Some(configured(&d, verified.then_some(url.as_str()))?),
+            Err(_) => {
+                eprintln!("Cannot resolve the checkout's provider configuration. Check it with preview plan.");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok(json!({
+        "url":url, "branch":s.branch, "release":s.release,
+        "attached":s.attached, "verified":verified, "matches_checkout":matches,
+        "deploying":s.deploying.is_some(), "retiring":s.retiring,
+        "active_scenario":s.active, "pending_cleanup":s.pending,
+        "configured":capabilities,
+    }))
+}
+
+fn execute(env: &mut Environment, action: &str) -> Result<Value> {
+    if action == "status" {
+        return describe(env, false);
+    }
+    ensure!(!env.state.retiring, "teardown in progress. Retry preview down --branch {}", env.state.branch);
+    match action {
+        "up" if env.state.attached => {
+            eprintln!("Attached preview is read-only. Local changes were not published.");
+            env.verify()?;
+        }
+        "up" | "sync" => env.sync()?,
+        "open" => env.verify()?,
+        _ => bail!("{USAGE}"),
+    }
+    describe(env, true)
+}
+
+pub(crate) fn run(args: &[String]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if args.first().is_some_and(|a| a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let (action, options) = parse(args)?;
+    let result = if action == "plan" {
+        let d = settings(&checkout(&options)?, options.config.as_deref().context(USAGE)?, "plan")?;
+        json!({"configured":configured(&d, None)?, "verified":false})
+    } else {
+        with_environment(&options, action == "up", |_| Ok(()), |env| execute(env, action))?
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    if action == "open" {
+        // Release both locks before launching. The browser may stay up while we sync.
+        let launcher = std::env::var_os("CHROME_BIN").context("set CHROME_BIN to an isolated browser launcher")?;
+        let err = Command::new(launcher)
+            .env_remove("CLOUDFLARE_API_TOKEN")
+            .arg(result["url"].as_str().context("missing preview URL")?)
+            .exec();
+        return Err(err).context("launch preview browser");
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn args(line: &str) -> Result<Args> {
-        parse(&line.split_ascii_whitespace().map(String::from).collect::<Vec<_>>())
-    }
 
     fn state() -> State {
         State {
@@ -961,6 +776,83 @@ mod tests {
             active: Some("0123456789".into()),
             pending: vec![],
         }
+    }
+
+    #[test]
+    fn preview_commands_do_not_select_or_mutate_a_scenario() {
+        for line in [
+            "plan --config dev.jsonc",
+            "up",
+            "up --config dev --checkout ../topic",
+            "status",
+            "sync",
+            "open",
+            "down --branch sc-123456789abc --dry-run",
+        ] {
+            let args = line.split_ascii_whitespace().map(String::from).collect::<Vec<_>>();
+            let (_, opts) = parse(&args).unwrap();
+            assert!(opts.attach.is_none() && opts.release.is_none());
+        }
+        for line in [
+            "up calendar",
+            "plan",
+            "up --config --checkout tree",
+            "up --attach production",
+            "up --branch preview",
+            "sync --run 123",
+            "open --config dev",
+            "down",
+            "down --dry-run",
+            "status --branch x",
+            "up --config a --config b",
+        ] {
+            let args = line.split_ascii_whitespace().map(String::from).collect::<Vec<_>>();
+            assert!(parse(&args).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn offline_status_preserves_a_run_and_refuses_to_publish_or_retire_an_attachment() -> Result<()> {
+        let dir = std::env::temp_dir().join(devstack::random_hex(12));
+        private(&dir)?;
+        let config = dir.join("dev.json");
+        write(
+            &config,
+            &serde_json::to_vec(&json!({
+                "account_id":"acct", "zone":"dev.example", "host_secret":"host",
+                "workos":{"client_id":"client","api_key":"key"}, "codestorage":{"org":"org","private_key":"key"}
+            }))?,
+        )?;
+        let mut saved = State {
+            attached: true,
+            config_hash: config_hash(&config)?,
+            config,
+            ..state()
+        };
+        saved.pending.push("abcdefabcd".into());
+        let bytes = serde_json::to_vec(&saved)?;
+        let mut env = resume(&saved.root, &dir, &Options::default(), &bytes, lock(&dir.join("lock"))?)?;
+        let report = execute(&mut env, "status")?;
+        assert_eq!(report["url"], "https://sc-123456789abc.dev.example");
+        assert_eq!(report["active_scenario"], "0123456789");
+        assert_eq!(report["pending_cleanup"], json!(["abcdefabcd"]));
+        assert!(report["matches_checkout"].is_null());
+        assert_eq!(report["verified"], false);
+        let live = describe(&env, true)?;
+        assert_eq!(live["configured"]["callbacks"]["workos"], "https://sc-123456789abc.dev.example/auth/callback");
+        assert!(execute(&mut env, "sync").unwrap_err().to_string().contains("read-only"));
+        assert!(retire(&mut env, &saved.branch, true).is_err());
+        assert_eq!(serde_json::to_vec(&env.state)?, bytes);
+        let mut config = super::super::read_json(&saved.config)?;
+        config["providers"] = json!([{"row":"missing-row"}]);
+        write(&saved.config, &serde_json::to_vec(&config)?)?;
+        saved.config_hash = config_hash(&saved.config)?;
+        drop(env);
+        let mut env = resume(&saved.root, &dir, &Options::default(), &serde_json::to_vec(&saved)?, lock(&dir.join("lock"))?)?;
+        assert!(execute(&mut env, "status")?["configured"].is_null());
+        assert!(settings(&saved.root, &saved.config, &saved.branch).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -997,59 +889,6 @@ mod tests {
         assert!(!s.accepts_retry("aabbccddeeff-dirty-bad"));
         assert!(!s.accepts_retry("666666666666-dirty-123"));
         assert!(!s.accepts_retry("aabbccddeeff"));
-    }
-
-    #[test]
-    fn explicit_target_and_mutation_scope() {
-        for ok in [
-            "up calendar --on preview",
-            "run calendar --on box --exec ./film",
-            "run calendar --on local --exec ./film",
-            "run calendar --team --exec ./check",
-            "up calendar --config dev --attach cal-test --release 123456789abc",
-            "run calendar --capture clip.png",
-            "run calendar --exec ./film",
-            "open",
-            "open --capture shot.png",
-            "skill --run 1234567890 --dir my-skill",
-            "up calendar --checkout /my/branch",
-            "teardown --branch sc-123456789abc --dry-run",
-            "reset --run 1234567890",
-            "sync --run 1234567890",
-            "down --run 1234567890",
-        ] {
-            args(ok).unwrap();
-        }
-        for bad in [
-            "run calendar --exec ./film --capture clip.png",
-            "up calendar --exec ./film",
-            "run calendar --exec ./film --exec ./film",
-            "",
-            "up",
-            "up calendar --on production",
-            "up calendar --on box",
-            "run calendar --on box --exec ./film --config preview",
-            "run calendar --on local --capture a.png",
-            "run calendar --on box --on preview --exec ./film",
-            "run calendar --team --capture a.png",
-            "up calendar --attach preview --release abc",
-            "up calendar --attach production --release abc",
-            "up calendar --attach foo",
-            "up calendar --release abc",
-            "up calendar --attach ../x --release abc",
-            "reset",
-            "down",
-            "down --run x --run y",
-            "run calendar",
-            "open --config other",
-            "clean --sweep-all",
-            "teardown",
-            "up calendar --branch preview",
-            "skill --dir some-skill",
-            "skill --run 1234567890",
-        ] {
-            assert!(args(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]
@@ -1118,7 +957,16 @@ mod tests {
         git(&root, &["add", "file", ".gitignore"])?;
         git(
             &root,
-            &["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qm", "sample"],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                "sample",
+            ],
         )?;
         let clean = source(&root)?;
         let inputs = crate::image::by_name("hermes").unwrap().inputs;
