@@ -87,7 +87,9 @@ fn run(s: &mut Suite, api: &Api, hermes: bool) -> Result<()> {
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = b.open(&api.site_url(chat, "__signin?return=/"))?;
     b.viewport(&page, 1280, 860, false)?;
-    ensure!(b.until(&page, "!!document.querySelector('#text:not(:disabled)')", WAIT), "composer");
+    // The textbox is enabled before the first read of the chat's members.
+    let ready = "document.querySelector('#say')?.dataset.ready === '1' && document.querySelector('#text').placeholder === 'Message Grok'";
+    ensure!(b.until(&page, ready, WAIT), "Grok's profile in the composer");
     b.click(&page, "#text")?;
     b.type_text(&page, "@gro")?;
     ensure!(b.until(&page, "!document.querySelector('#mentions').hidden && document.querySelector('#mentions').innerText.includes('Grok')", WAIT), "Grok in mention picker");
