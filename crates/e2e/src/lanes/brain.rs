@@ -528,6 +528,9 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
     };
     chrome.set_cookie(&format!("{}/", api.base), "fragment_session", &viewer_session)?;
     let tab = chrome.open(&api.site_url(&name, "__signin?return=/"))?;
+    // A background browser can open without a window size. Give the files
+    // view the same desktop viewport as the email settings check.
+    chrome.viewport(&tab, 1280, 900, false)?;
     let wait = Duration::from_secs(20);
     // its page is the files view, on its graph: the brain's tree, its pages, titled by it
     let node = |p: &str| format!("!!document.querySelector('#graph .node[data-path=\"{p}\"]')");
