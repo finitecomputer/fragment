@@ -237,12 +237,20 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str) -> Result<(
         came && says == HOME_SAYS && top && stayed[0] == "/settings" && stayed[1] == false,
         json!({ "opened": opened.is_some(), "the tab says": says, "top-level, no opener": top, "the shell": stayed }),
     );
-    // the row at 390, in the sidebar a narrow shell slides out
+    // the row at 390, in the sidebar a narrow shell slides out: opened once
+    // the page has had the resize (the shell closes its sidebar on one, and
+    // a viewport's change returns before the page sees it)
+    b.eval(&page, "window.__resized = false, addEventListener('resize', () => { window.__resized = true }), true")?;
     b.viewport(&page, 390, 844, true)?;
+    b.until(&page, "window.__resized && innerWidth === 390", WAIT);
+    // whole in the viewport, and what is drawn at its middle (not under a pane)
+    let on_top = format!("(() => {{ const r = {row}.getBoundingClientRect(); if (!(r.width > 0 && r.left >= 0 && r.right <= innerWidth)) return false; const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!at && {row}.contains(at); }})()");
     b.eval(&page, "document.getElementById('toggle-left')?.click(), true")?;
-    let row_fits = b.until(&page, &format!("(() => {{ const r = {row}.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= innerWidth; }})()"), WAIT);
+    b.until(&page, &on_top, WAIT);
     let _ = b.screenshot(&page, &shots.join("row-390.png"));
-    s.ok("at 390 the row is whole in the sidebar a narrow shell slides out", row_fits, b.eval(&page, &format!("JSON.stringify({row}.getBoundingClientRect())"))?);
+    // and still so once shot
+    let row_fits = b.until(&page, &on_top, WAIT);
+    s.ok("at 390 the row is whole in the sidebar a narrow shell slides out, on top of what is under it", row_fits, b.eval(&page, &format!("JSON.stringify({row}.getBoundingClientRect())"))?);
     b.eval(&page, "document.getElementById('scrim')?.click(), true")?;
 
     // the person behind this page changes (another tab signed in as someone
