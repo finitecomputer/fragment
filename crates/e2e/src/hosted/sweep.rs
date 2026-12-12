@@ -257,7 +257,7 @@ fn count(n: usize, noun: &str) -> String {
 
 /// A call as the shell makes it, with a platform session (the sweep's
 /// people have no key).
-fn shell(api: &Api, session: &str, method: &str, path: &str) -> Result<Reply> {
+pub(super) fn shell(api: &Api, session: &str, method: &str, path: &str) -> Result<Reply> {
     api.call(Call {
         method,
         url: format!("{}{path}", api.base),

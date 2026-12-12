@@ -32,6 +32,8 @@
 //! (`fragment_suffix`), each a zone's own name, so its routes are in two
 //! zones (or one, named twice), each in its host's.
 
+pub(crate) mod scenario;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};

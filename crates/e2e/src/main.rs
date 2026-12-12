@@ -1078,6 +1078,10 @@ impl Suite {
 
     /// Starts the node, fragments on their own hosts.
     pub fn start(&mut self, clean: bool) -> Result<Api> {
+        self.start_release(clean, None)
+    }
+
+    fn start_release(&mut self, clean: bool, deploy_id: Option<String>) -> Result<Api> {
         anyhow::ensure!(self.preview.is_none(), "a hosted run starts no node: a section that does declares Need::Node");
         assert!(self.node.is_none(), "one node at a time");
         let tools = self.tools.as_ref().context("a local run locates its tools")?;
@@ -1165,7 +1169,7 @@ impl Suite {
             inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
             // the cell's `dev`: the levers' stand-in releases are ordered
             // against it (fragment_core::release)
-            deploy_id: None,
+            deploy_id,
             // a CLI release, as production names its own: the install's
             // `/cli/` sends each machine to it (author.rs, `cli`)
             cli_version: Some(CLI_VERSION.into()),
@@ -1829,6 +1833,14 @@ fn approve_login(api: &Api, pending: &Value) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "scenario") {
+        return hosted::scenario::run(&args[1..]);
+    }
+    if let [op, target, dir, driver] = args.as_slice() {
+        if op == "scenario-once" && matches!(target.as_str(), "box" | "local") {
+            return local(Some(vec![]), vec![], LocalRun { rehearse: None, shard: None, scenario: Some((target, dir, driver)) });
+        }
+    }
     let args = hosted::parse(&args)?;
     match args.hosted {
         // a wrangler node's (xtask builds no image for a run on celld)
@@ -1841,7 +1853,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        None => local(args.only, args.except, LocalRun { rehearse: args.rehearse, shard: args.shard }),
+        None => local(args.only, args.except, LocalRun { rehearse: args.rehearse, shard: args.shard, scenario: None }),
         Some(hosted) => hosted::run(args.only, args.except, hosted),
     }
 }
@@ -1889,7 +1901,8 @@ fn secrets_of(celld: bool, var: Option<&str>) -> Result<(devstack::Secrets, bool
 }
 
 /// A local run's settings beside its sections (hosted.rs `Args`).
-struct LocalRun {
+struct LocalRun<'a> {
+    scenario: Option<(&'a str, &'a str, &'a str)>,
     /// A rehearsal of the hosted lane, lending at most this many paid calls.
     rehearse: Option<u64>,
     shard: Option<u32>,
@@ -1902,14 +1915,14 @@ struct LocalRun {
 /// API, the fakes hidden from the lanes, and each section run or skipped by
 /// what it needs, as on a preview; it ends with the sweep. A shard runs the
 /// sections the table gives it, in the lanes' order.
-fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> Result<()> {
-    let LocalRun { rehearse, shard } = settings;
+fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun<'_>) -> Result<()> {
+    let LocalRun { rehearse, shard, scenario } = settings;
     let root = devstack::repo_root();
     let cli = cli_binary()?;
     let tools = devstack::Tools::locate()?;
     let org_key = fake::generate_org_key_pem();
     let run = run_name();
-    let scratch = root.join("target/e2e").join(&run);
+    let scratch = scenario.map_or_else(|| root.join("target/e2e"), |(_, dir, _)| PathBuf::from(dir)).join(&run);
     make_scratch(&scratch)?;
     // the node's git: the fake in this process, or macrofiche started for
     // the run on its scratch (docs/self-host.md, seam 5)
@@ -1939,7 +1952,11 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     // (devstack::shm): on the home disk, another job's writes stalled every
     // SQLite call of the node until it fenced itself (FIN-728). The run's
     // logs stay in its scratch, on disk.
+    if let Some((target, _, _)) = scenario {
+        anyhow::ensure!((target == "box") == celld.is_some(), "scenario runtime mismatch");
+    }
     let ram = match &celld {
+        Some(_) if scenario.is_some() => None, // the disposable guest owns its own disk
         Some(_) => Some(devstack::shm::RunDir::claim(&devstack::shm::root(), &run, devstack::shm::ROOM_BYTES, RAM_RUNS)?),
         None => None,
     };
@@ -2071,6 +2088,17 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         node_computers,
         node_doors,
     };
+    if let Some((target, dir, driver)) = scenario {
+        let mark = devstack::built::release(&s.project.join("build"))?;
+        let source = mark.made_from.context("use a commit-pinned release for a disposable node")?;
+        anyhow::ensure!(source.len() == 40 && source.bytes().all(|b| b.is_ascii_hexdigit()) && std::env::var("FRAGMENT_SCENARIO_SOURCE")? == source, "the selected build changed");
+        let release = &source[..12];
+        let api = s.start_release(true, Some(release.into()))?;
+        let result = hosted::scenario::once(&s, &api, target, Path::new(dir), Path::new(driver), &source);
+        s.stop()?;
+        s.remove_containers()?;
+        return result;
+    }
     // the suite holds OpenBao now, and keeps its logs as it ends
     let mut logs = logs;
     logs.armed = false;
