@@ -1185,6 +1185,12 @@ function openChat(name, push = true, path = null) {
   hideNotice();
   const made = !state.frames.has(name);
   chatFrame(name, path ?? undefined);
+  const arriving = state.frames.get(name);
+  if (preparing.delete(arriving)) {
+    arriving.setAttribute("aria-label", titleOf(name));
+    // A microphone already granted applies from navigation, never later.
+    if (arriving.allow !== allowOf(name)) go(arriving, arriving.dataset.src);
+  }
   // a frame shown before goes to the page asked in place of the one it
   // showed, so Back goes to the view before (History), not to that page
   if (path && !made) go(state.frames.get(name), framed(name, path), true);
@@ -1217,20 +1223,27 @@ function pickChat(name) {
 function dropFrame(name) {
   const frame = state.frames.get(name);
   if (!frame) return;
+  blockedNote(frame)?.remove();
+  preparing.delete(frame);
   standins.drop(frame);
   state.frames.delete(name);
   docks.delete(name);
 }
-// A chat's frame, made once and kept.
-function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
+// A successful create can start the normal sign-in while the shell reads
+// the list. Only openChat, with the real row, can show the frame.
+const preparing = new WeakSet();
+function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/", prepare = false) {
   if (state.frames.has(name)) return;
-  // a chat the launcher just made may come before its row (`newChat`):
-  // only a row that says it is no chat (an app at `/?chat=`, a Session
-  // Archive) withholds the microphone
   const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true });
+  if (prepare) {
+    frame.hidden = true;
+    preparing.add(frame);
+  }
   $("frames").append(frame);
   state.frames.set(name, frame);
   standins.add(frame);
+  standins.sync(frame);
+  return frame;
 }
 
 // ---- apps: every other fragment, each a window in the viewer ----
@@ -2110,9 +2123,10 @@ function restoreView({ page, current }) {
 // A name drawn that someone holds already is drawn again, as the platform
 // draws a label's (cell/src/lib.rs NAME_DRAWS)
 const NAME_DRAWS = 3;
-// `open: false` makes it (or finds the blank one) without opening it: the
-// launcher opens it itself, as it posts its first message.
-async function newChat(identity, { quiet = false, open = true } = {}) {
+// The launcher opens the chat itself as it posts the first message.
+// It knows whether the person has picked another view in the meantime.
+async function newChat(identity, { quiet = false, launching = null } = {}) {
+  const open = !launching;
   const agent = state.agents.get(identity);
   // one at a time: a second press while one is made starts nothing
   const start = agent ? asks.hold("start") : null;
@@ -2149,9 +2163,18 @@ async function newChat(identity, { quiet = false, open = true } = {}) {
       const listed = !!byName(name);
       if (open && stepMaking({ type: "answered", by: start, outcome: "made", listed })) leaveSidebar();
       if (!listed) {
-        // If the list fails, the room waits for Try again (`load`: `listed`).
-        if (open) await load().catch(() => {});
-        else await load();
+        const wanted = open ? () => ours() && making.holdsView(state.making) : launching;
+        const frame = wanted() && chatFrame(name, open ? "/" : "/?sent=1", true);
+        try {
+          await load();
+        } catch (e) {
+          // A blank room waits for Try again. The launcher keeps its words.
+          if (!open) throw e;
+        } finally {
+          // Another list read may already have opened this chat. It owns
+          // its drafts and files from then on, even if now out of sight.
+          if (preparing.has(frame) && (!byName(name) || !wanted())) dropFrame(name);
+        }
       }
     } else if (open) {
       openChat(name);
@@ -2366,6 +2389,7 @@ const launcher = createLauncher({
   openChat, openApp, chatFrame, composeIn, newChat, leaveSidebar, closeMenu, notice, prewake: () => prewake(), originOf, offers,
   views: () => asks.now("view").n,
   busy: (name) => refresh.isBusy(state.frames.get(name)),
+  preparing: (name) => preparing.has(state.frames.get(name)),
   setupChat: () => onboarding.setupChat(),
   dropFrame,
   // the agent an imported conversation was with, as its archive's index names it

@@ -7835,6 +7835,43 @@ fn making_states(
     archive(b, &mine)?;
     archive(b, &other)?;
 
+    // The reverse order: hold every list read (the live one too). The new
+    // frame can sign in but stays hidden until the shell gets its row.
+    b.eval(page, r#"(() => {
+        const real = window.fetch;
+        const gate = Promise.withResolvers();
+        window.__releaseList = () => {
+            window.fetch = real;
+            gate.resolve();
+        };
+        window.fetch = async (url, o) => {
+            if (new URL(url, location.href).pathname === "/api/fragments") {
+                if (o?.method === "POST") window.__makingName = JSON.parse(o.body).name;
+                else if (window.__makingName) await gate.promise;
+            }
+            return real(url, o);
+        };
+        return true;
+    })()"#)?;
+    let picked = new_chat(b, reader_hero)?;
+    anyhow::ensure!(b.until(page, "!!window.__makingName", wait), "New chat posted");
+    let made = b.eval(page, "window.__makingName")?.as_str().unwrap_or_default().to_owned();
+    let ready = s.eventually(wait, || {
+        b.eval_in_frame(page, &made, "document.getElementById('say')?.dataset.ready === '1'").ok() == Some(json!(true))
+    });
+    let hidden = b.eval(page, &format!("{making_shown} && {shown} === null"))?;
+    b.eval(page, "(window.__releaseList(), true)")?;
+    let opened = b.until(page, &format!("{shown} === {}", js(&made)), wait);
+    let want = json!([{ "agent": reader_id, "outside": false }, { "agent": first_id, "outside": true }]);
+    let roster = mentions_until(s, b, page, &made, "@", &want, wait);
+    mention_list(b, page, &made, "");
+    s.ok(
+        "made before its list arrives: the frame signs in out of sight, then opens with the owner's other agent in @",
+        picked && ready && hidden == json!(true) && opened && roster == want,
+        json!({ "ready": ready, "hidden": hidden, "opened": opened, "roster": roster }),
+    );
+    archive(b, &made)?;
+
     // ---- made, but the list's reads refused (a deploy going out): its room
     // waits, never a blank page; the list answering, the chat opens there.
     // The reads are refused from the create's ask on, counted once it has
