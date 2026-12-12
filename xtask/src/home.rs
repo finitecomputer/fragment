@@ -26,11 +26,14 @@
 //! makes and keeps (sandcastle's docs/nitro-issuer.md). Nothing here
 //! changes the cell.
 //!
-//! `--secrets` holds the home's inputs, owner-only. Made when missing:
-//! `host-secret`, `codestorage-key.pem`, `door-client-secret` (the cell's
-//! `WORKOS_KEY` at the door), `door/secret` (the door's own). Given by the
-//! operator: `model-key`, and `aws/access-key-id` and
-//! `aws/secret-access-key` (the fleet bucket's).
+//! `--secrets` holds what is given to the home from outside, owner-only:
+//! `model-key`, `aws/access-key-id` and `aws/secret-access-key` (the fleet
+//! bucket's), and `bucket-counter.json` (its counter's place and its own
+//! IAM user's keys, celld#30). Every secret of the home's own is made in
+//! the home, never here (sandcastle's src/made.rs): the host secret, the
+//! code store's key, the cell's secret at the door, the door's own, and
+//! the bucket's seal key. A `--secrets` holding one an earlier render made
+//! is refused: a home is made again, not carried over.
 //!
 //! Out: `<out>/release/` (the image's, no secret in it) and
 //! `<out>/sealed-files/` (owner-only: what the bundle seals, by the names
@@ -47,11 +50,24 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Digest as _;
 
+/// What renders before the home made its own secrets made here: a home
+/// whose inputs hold one is an old home, made again rather than carried
+/// over (its host secret and seal key are the home's own now).
+const MADE_HERE_BEFORE: [&str; 5] = ["host-secret", "codestorage-key.pem", "door-client-secret", "door/secret", "bucket-seal.json"];
+/// The store's secrets the home makes itself (sandcastle's src/made.rs
+/// writes them by these names): bound in the cell's config, never in the
+/// bundle.
+const MADE_IN_HOME: [&str; 3] = ["fragment-host-secret", "fragment-codestorage-private-key", "fragment-workos-api-key"];
+/// The code store's public key, which the home makes beside the private
+/// one (made.rs `CODESTORE_PUBLIC`): macrofiche reads it from this file.
+const CODESTORE_PUBLIC_IN_HOME: &str = "/run/fragment-home/secrets/codestorage.pub.pem";
+
 /// The client the cell is bound as at the door (`WORKOS_CLIENT`).
 const DOOR_CLIENT: &str = "client_fragment_home";
-/// The sealed fleet bucket's file in `--secrets` and in the bundle (celld's
-/// `CELLD_BUCKET_SEAL`, celld#30): optional.
-const BUCKET_SEAL: &str = "bucket-seal.json";
+/// The fleet bucket's counter, its place and its IAM user's keys, in
+/// `--secrets` and in the bundle: the home makes celld's
+/// `CELLD_BUCKET_SEAL` of it and its own seal key (celld#30).
+const BUCKET_COUNTER: &str = "bucket-counter.json";
 /// The door's path on the platform's host, which Caddy hands it: its
 /// pages run their passkey ceremonies on the platform's own origin.
 const DOOR_PATH: &str = "/__door";
@@ -167,17 +183,30 @@ fn read_secret(dir: &Path, name: &str) -> Result<String> {
     Ok(fs::read_to_string(&path)?.trim_end_matches('\n').to_string())
 }
 
-/// `name` in `--secrets`, made by `make` when missing (owner-only).
-fn made_secret(dir: &Path, name: &str, make: impl FnOnce() -> String) -> Result<String> {
-    let path = dir.join(name);
-    if !path.exists() {
-        if let Some(d) = path.parent() {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
-        }
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-        std::io::Write::write_all(&mut f, make().as_bytes())?;
+/// What `--secrets` must hold, checked: owner-only, every input given,
+/// the counter's file whole, and none of what renders before the home made
+/// its own secrets made here.
+fn checked_inputs(secrets: &Path) -> Result<()> {
+    let meta = fs::metadata(secrets).with_context(|| format!("{} (--secrets)", secrets.display()))?;
+    anyhow::ensure!(meta.is_dir() && meta.mode() & 0o077 == 0, "{}: the home's inputs are its owner's alone (0700)", secrets.display());
+    for name in MADE_HERE_BEFORE {
+        anyhow::ensure!(
+            fs::symlink_metadata(secrets.join(name)).is_err(),
+            "{}: made by a render before the home made its own secrets; such a home is made again, not rendered (its secrets are the home's own now)",
+            secrets.join(name).display()
+        );
     }
-    read_secret(dir, name)
+    for name in ["model-key", "aws/access-key-id", "aws/secret-access-key"] {
+        read_secret(secrets, name)?;
+    }
+    let counter: Value = serde_json::from_str(&read_secret(secrets, BUCKET_COUNTER)?).with_context(|| format!("{BUCKET_COUNTER} is JSON"))?;
+    let fields = ["bucket", "name", "region", "access_key_id", "secret_access_key"];
+    anyhow::ensure!(
+        counter.as_object().is_some_and(|o| o.len() == fields.len() && fields.iter().all(|f| o.get(*f).and_then(Value::as_str).is_some_and(|v| !v.is_empty())))
+            && counter["bucket"].as_str().is_some_and(|b| b.starts_with("s3://")),
+        "{BUCKET_COUNTER}: {{bucket: s3://…, name, region, access_key_id, secret_access_key}}, each given, nothing else"
+    );
+    Ok(())
 }
 
 /// Writes `text` to `path`, owner-only when `private`.
@@ -200,14 +229,6 @@ fn dev_vars(text: &str) -> Result<serde_json::Map<String, Value>> {
         anyhow::ensure!(vars.insert(k.to_string(), json!(v.replace("\\n", "\n"))).is_none(), "{k} twice in .dev.vars");
     }
     Ok(vars)
-}
-
-/// An SPKI PEM of a PKCS#8 P-256 private key: the org's public key,
-/// which macrofiche checks the cell's tokens with.
-fn public_pem(private_pem: &str) -> Result<String> {
-    use p256::pkcs8::{DecodePrivateKey as _, EncodePublicKey as _, LineEnding};
-    let key = p256::ecdsa::SigningKey::from_pkcs8_pem(private_pem).context("the code store's key is a PKCS#8 P-256 PEM")?;
-    key.verifying_key().to_public_key_pem(LineEnding::LF).context("its public key")
 }
 
 /// What every file under `dir` hashes to, by its path: the release's id.
@@ -244,16 +265,15 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
             c.fragment_suffix
         );
     }
-    let meta = fs::metadata(secrets).with_context(|| format!("{} (--secrets)", secrets.display()))?;
-    anyhow::ensure!(meta.is_dir() && meta.mode() & 0o077 == 0, "{}: the home's inputs are its owner's alone (0700)", secrets.display());
-    let host_secret = made_secret(secrets, "host-secret", || devstack::random_hex(32))?;
-    let codestore_key = made_secret(secrets, "codestorage-key.pem", fragment_fakes::codestorage::generate_org_key_pem)?;
+    checked_inputs(secrets)?;
     let model_key = read_secret(secrets, "model-key")?;
-    for name in ["aws/access-key-id", "aws/secret-access-key"] {
-        read_secret(secrets, name)?;
-    }
-    let door_client_secret = made_secret(secrets, "door-client-secret", || format!("sk_home_{}", devstack::random_hex(24)))?;
-    made_secret(secrets, "door/secret", || devstack::random_hex(32))?;
+    // the names the cell binds for what the home makes, as made.rs makes them
+    let bound = devstack::store::Bound::conventional(true, false, &[], &[]);
+    let workos_key = bound.workos.as_ref().map(|(_, key)| key.as_str());
+    anyhow::ensure!(
+        [Some(bound.host_secret.as_str()), Some(bound.codestorage_key.as_str()), workos_key] == MADE_IN_HOME.map(Some),
+        "the cell binds the home's own secrets by the names the home makes them under ({MADE_IN_HOME:?})"
+    );
     // the models, checked as a deploy checks them; their slots on an
     // OpenAI-compatible API call with the one key
     let models_text = fs::read_to_string(&c.models_file).with_context(|| format!("read {}", c.models_file.display()))?;
@@ -281,10 +301,12 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
         }
         None => None,
     };
+    // the home makes these three (MADE_IN_HOME): their bindings are
+    // rendered, their values are not, and none reaches the bundle
     let fleet = devstack::Fleet {
-        host_secret,
+        host_secret: String::new(),
         codestorage_org: CODESTORE_ORG.into(),
-        codestorage_key_pem: codestore_key.clone(),
+        codestorage_key_pem: String::new(),
         codestorage_url: format!("https://{}{GIT_PATH}", c.platform_host),
         host_suffix: c.fragment_suffix.clone(),
         host_label_suffix: None,
@@ -304,7 +326,7 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
         mail_from: None,
         default_plan: c.default_plan.clone(),
         delivery_retry_s: None,
-        workos: Some(devstack::WorkOsVars { client_id: DOOR_CLIENT.into(), api_key: door_client_secret.clone(), api_url: Some(door_url.clone()) }),
+        workos: Some(devstack::WorkOsVars { client_id: DOOR_CLIENT.into(), api_key: String::new(), api_url: Some(door_url.clone()) }),
         stripe: None,
         observability: None,
         platform_url: platform_url.clone(),
@@ -377,22 +399,18 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
     let store: Value = serde_json::from_str(&fs::read_to_string(devstack::celld::secrets_file(&cell))?)?;
     let sealed = out.join("sealed-files");
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&sealed)?;
-    for (name, value) in store["values"].as_object().context("the vars backend's values")? {
+    let values = store["values"].as_object().context("the vars backend's values")?;
+    for name in MADE_IN_HOME {
+        anyhow::ensure!(values.get(name).and_then(Value::as_str) == Some(""), "{name}: bound, its value the home's to make");
+    }
+    for (name, value) in values.iter().filter(|(name, _)| !MADE_IN_HOME.contains(&name.as_str())) {
         write(&sealed.join("store").join(name), value.as_str().context("a secret is text")?, true)?;
     }
     for f in [".dev.vars", ".celld.secrets.json", "wrangler.local.jsonc", "wrangler.celld.jsonc", "wrangler.admin.local.jsonc", "wrangler.admin.celld.jsonc", "wrangler.cleaner.local.jsonc", "wrangler.cleaner.celld.jsonc"] {
         let _ = fs::remove_file(cell.join(f));
     }
-    for name in ["door/secret", "aws/access-key-id", "aws/secret-access-key"] {
+    for name in ["aws/access-key-id", "aws/secret-access-key", BUCKET_COUNTER] {
         write(&sealed.join(name), &read_secret(secrets, name)?, true)?;
-    }
-    // the sealed fleet bucket (celld's CELLD_BUCKET_SEAL: its key, and its
-    // counter's bucket and credentials), when the home has one
-    if secrets.join(BUCKET_SEAL).exists() {
-        let seal = read_secret(secrets, BUCKET_SEAL)?;
-        let v: Value = serde_json::from_str(&seal).with_context(|| format!("{BUCKET_SEAL} is JSON"))?;
-        anyhow::ensure!(v["key"].is_string() && v["counter"]["bucket"].as_str().is_some_and(|b| b.starts_with("s3://")) && v["counter"]["name"].is_string(), "{BUCKET_SEAL}: {{key, counter: {{bucket: s3://…, name, region, access_key_id, secret_access_key}}}}");
-        write(&sealed.join(BUCKET_SEAL), &seal, true)?;
     }
 
     // what runs beside celld in the home, configured
@@ -408,13 +426,15 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
         "public_url": door_url,
         "secret_file": format!("{SECRETS_IN_HOME}/door/secret"),
         "passkeys": passkeys,
-        "clients": [{ "client_id": DOOR_CLIENT, "client_secret_sha256": format!("{:x}", sha2::Sha256::digest(door_client_secret.as_bytes())), "redirect_uris": [format!("{platform_url}/auth/callback")] }],
+        // its secret's SHA-256 is the home's to add, at each boot, for the
+        // secret it makes then (sandcastle's entry.sh)
+        "clients": [{ "client_id": DOOR_CLIENT, "redirect_uris": [format!("{platform_url}/auth/callback")] }],
     });
     write(&release.join("door.json"), &serde_json::to_string_pretty(&door)?, false)?;
     let macrofiche = json!({
         "listen": format!("127.0.0.1:{MACROFICHE_PORT}"),
         "state_dir": format!("{STATE_IN_HOME}/macrofiche"),
-        "orgs": [{ "name": CODESTORE_ORG, "keys": [{ "pem": public_pem(&codestore_key)?, "kid": "k1" }] }],
+        "orgs": [{ "name": CODESTORE_ORG, "keys": [{ "pem_file": CODESTORE_PUBLIC_IN_HOME, "kid": "k1" }] }],
         "git_prefix": GIT_PREFIX_IN_HOME,
         "jail": "enforce",
     });
@@ -637,15 +657,44 @@ mod tests {
         assert!(dev_vars("no equals\n").is_err());
     }
 
-    // Goal: the code store's private key gives the SPKI public key
-    // macrofiche takes, the same every time.
+    // Goal: the home's inputs are what is given from outside, each checked;
+    // invalid: a secret an earlier render made here (the home's own now),
+    // the counter's file short a field or with one more, an input others
+    // may read, the directory others may read.
     #[test]
-    fn the_org_key_gives_its_public_key() {
-        let pem = fragment_fakes::codestorage::generate_org_key_pem();
-        let a = public_pem(&pem).unwrap();
-        assert!(a.starts_with("-----BEGIN PUBLIC KEY-----") && !a.contains("PRIVATE"));
-        assert_eq!(public_pem(&pem).unwrap(), a);
-        assert!(public_pem("not a key").is_err());
+    fn the_inputs_are_what_is_given_from_outside() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("home-inputs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let put = |name: &str, text: &str| write(&d.join(name), text, true).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        let counter = json!({"bucket": "s3://c", "name": "homes/h/bucket", "region": "us-east-2", "access_key_id": "AKIA", "secret_access_key": "s"});
+        put("model-key", "k");
+        put("aws/access-key-id", "AKIA");
+        put("aws/secret-access-key", "s");
+        put(BUCKET_COUNTER, &counter.to_string());
+        checked_inputs(&d).unwrap();
+        for name in MADE_HERE_BEFORE {
+            put(name, "x");
+            let e = checked_inputs(&d).unwrap_err().to_string();
+            assert!(e.contains(name) && e.contains("made again"), "{name}: {e}");
+            fs::remove_file(d.join(name)).unwrap();
+        }
+        for bad in [json!({"bucket": "s3://c", "name": "n", "region": "r", "access_key_id": "a"}), json!({"bucket": "c", "name": "n", "region": "r", "access_key_id": "a", "secret_access_key": "s"}), {
+            let mut c = counter.clone();
+            c["key"] = json!("a seal key made outside");
+            c
+        }] {
+            put(BUCKET_COUNTER, &bad.to_string());
+            assert!(checked_inputs(&d).unwrap_err().to_string().contains(BUCKET_COUNTER), "{bad}");
+        }
+        put(BUCKET_COUNTER, &counter.to_string());
+        fs::set_permissions(d.join("model-key"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(checked_inputs(&d).is_err());
+        fs::set_permissions(d.join("model-key"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(checked_inputs(&d).is_err());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     // Goal: the front door ends TLS with certificates it gets itself by
