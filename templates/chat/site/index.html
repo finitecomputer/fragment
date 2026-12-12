@@ -34,6 +34,12 @@ ws.addEventListener("message",keep);ws.addEventListener("close",drop);window.__f
        imports preloaded, here, in the page the release serves -->
 </head>
 <body>
+  <!-- Start the room's type and agent mask alongside the modules, without
+       waiting for the stylesheets and the first draw to discover them. -->
+  <link rel="preload" as="font" href="./__fonts/funnel-sans-400.ttf" crossorigin>
+  <link rel="preload" as="font" href="./__fonts/funnel-sans-600.ttf" crossorigin>
+  <link rel="preload" as="font" href="./__fonts/funnel-sans-700.ttf" crossorigin>
+  <link rel="preload" as="image" href="./agent.png">
   <!-- said only if the page has not drawn itself after a while (its script,
        or one it imports, never came: the page would be blank, with nothing
        to press), with a reload of this same page, in its own frame:

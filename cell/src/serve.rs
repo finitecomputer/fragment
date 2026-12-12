@@ -673,7 +673,7 @@ impl FragmentCell {
             let (t, release) = installed.split_once('@').unwrap_or((installed.as_str(), ""));
             for candidate in site::site_candidates(path) {
                 if let Some(file) = blessed::site_file(t, &candidate) {
-                    return self.blessed_page(req, caller, facts, file, release, public).await.and_then(app_owned);
+                    return self.blessed_page(req, caller, facts, file, t, release).await.and_then(app_owned);
                 }
             }
         }
@@ -776,14 +776,48 @@ fn kept_bytes(size: u64) -> bool {
 }
 
 impl FragmentCell {
+    /// A member's first pages, read with the same permissions as
+    /// __members and __channel. No await between admission and the reads.
+    fn first_pages(&self, facts: &Facts, caller: &Caller, spec: &blessed::FirstPage) -> CellResult<Option<String>> {
+        use fragment_proto::{limits, ChannelPage, Member};
+        let role = self.admit(facts, caller, false, Role::Public)?;
+        if role < Role::Viewer {
+            return Ok(None);
+        }
+        #[derive(serde::Serialize)]
+        struct Pages {
+            members: Vec<Member>,
+            channels: std::collections::BTreeMap<&'static str, ChannelPage>,
+        }
+        let mut channels = std::collections::BTreeMap::new();
+        for &(channel, count) in spec.channels {
+            if role < self.channel_read_role(channel)? {
+                return Ok(None);
+            }
+            // A window cut short by bytes can split a turn. Leave it to
+            // the live subscription, which pages through to the end.
+            let page = self.channel_page_with_budget(channel, 0, Some(i64::MAX), count, limits::CHANNEL_PAGE_MAX_BYTES)?;
+            if page.more && page.records.len() < count {
+                return Ok(None);
+            }
+            channels.insert(channel, page);
+        }
+        let pages = Pages { members: self.member_list()?.members, channels };
+        let json = serde_json::to_string(&pages).map_err(|e| CellError::host(e.to_string()))?;
+        // Script data is raw text, even for JSON. A post must never end the tag.
+        let safe = json.replace('<', "\\u003c");
+        Ok(Some(format!(r#"<script type="application/json" id="{}">{safe}</script>"#, spec.id)))
+    }
+
     /// A file of a blessed template's site, from the release: a page gets
     /// the fragment's own Open Graph tags, as a site's page does. A 304 and
     /// a HEAD are answered from the release's index, before any read.
-    async fn blessed_page(&self, req: &Request, caller: &Caller, facts: &Facts, file: &'static File, release: &str, public: bool) -> CellResult<Response> {
+    async fn blessed_page(&self, req: &Request, caller: &Caller, facts: &Facts, file: &'static File, template: &str, release: &str) -> CellResult<Response> {
         let path = file.path;
         let mime = site::mime_for_path(path);
         // the release's own files: kept for good by the platform's hash alone
-        let cache = site::cache_control(site::hashed(path), public);
+        let cache = site::cache_control(site::hashed(path), facts.visibility == Visibility::Public);
+        let spec = blessed::first_page(template, path).filter(|_| facts.visibility == Visibility::Members);
         let page = mime.starts_with("text/html");
         let og = if page { self.og()? } else { None };
         let live = facts.pin_live.as_deref().unwrap_or("");
@@ -791,23 +825,37 @@ impl FragmentCell {
             Some(meta) => format!("\"b-{release}-{}-{}\"", &live[..live.len().min(12)], site::og_tag(meta.title.as_deref())),
             None => format!("\"b-{release}\""),
         };
-        if let Some(resp) = not_modified(req, &etag, cache)? {
-            return Ok(resp);
-        }
         let h = Headers::new();
         h.set("content-type", mime)?;
-        h.set("cache-control", cache)?;
-        h.set("etag", &etag)?;
         h.set("x-fragment-ref", live)?;
+        if spec.is_some() {
+            h.set("cache-control", "no-store")?;
+        } else {
+            if let Some(resp) = not_modified(req, &etag, cache)? {
+                return Ok(resp);
+            }
+            h.set("cache-control", cache)?;
+            h.set("etag", &etag)?;
+            if req.method() == Method::Head {
+                h.set("content-length", &file.size.to_string())?;
+            }
+        }
         if req.method() == Method::Head {
-            h.set("content-length", &file.size.to_string())?;
             return Ok(Response::empty()?.with_headers(h));
         }
-        if let Some(meta) = og {
+        let first = if let Some(spec) = spec { self.first_pages(facts, caller, &spec)? } else { None };
+        if og.is_some() || first.is_some() {
             let bytes = assets::read(&self.env, file).await?;
-            let html = String::from_utf8_lossy(&bytes);
-            let image = format!("{}__preview.svg", self.cfg.canonical(&caller.url, &facts.name));
-            return Ok(Response::from_html(site::inject_og(&html, &facts.name, &meta, &image))?.with_headers(h));
+            let mut html = String::from_utf8_lossy(&bytes).into_owned();
+            if let Some(meta) = og {
+                let image = format!("{}__preview.svg", self.cfg.canonical(&caller.url, &facts.name));
+                html = site::inject_og(&html, &facts.name, &meta, &image);
+            }
+            if let Some(script) = first {
+                let at = html.find("</head>").expect("the release page has a head");
+                html.insert_str(at, &script);
+            }
+            return Ok(Response::from_html(html)?.with_headers(h));
         }
         assets::body(&self.env, file, h).await
     }

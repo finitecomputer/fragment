@@ -148,6 +148,17 @@ fn a_built_page_names_its_hashed_files() {
     }
 }
 
+/// The document and a subscription without it start with the same windows.
+#[test]
+fn chat_initial_pages_match_its_subscriptions() {
+    let first = fragment_templates::blessed::first_page("chat", "site/index.html").unwrap();
+    let source = std::fs::read_to_string("../../templates/chat/site/chat.js").unwrap();
+    assert!(source.contains(&format!(r#"getElementById("{}")"#, first.id)));
+    for (channel, count) in first.channels {
+        assert!(source.contains(&format!("const {}_LAST = {count};", channel.to_uppercase())));
+    }
+}
+
 /// Goal: the chat page's early socket, unclaimed, gives up when the
 /// client's own first dial would (`OPEN_WAIT_MS` and its first backoff,
 /// cell/client.mjs), never sooner. Method: the inline script's `WAIT`, and
