@@ -42,7 +42,7 @@ pub const RUST_WORKSPACES: [&str; 6] = [".", "cell", "crates/finite-agent", "ima
 
 /// Each directory with a package-lock.json. A test holds this to the locks
 /// git tracks.
-pub const NPM_LOCKS: [&str; 2] = [".", "templates/slides"];
+pub const NPM_LOCKS: [&str; 3] = [".", "adapters/1password", "templates/slides"];
 
 /// An npm advisory a lock may hold for now: its GitHub advisory id, and why.
 pub struct Ignored {

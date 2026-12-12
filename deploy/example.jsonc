@@ -348,6 +348,10 @@
   // Name them only once a release that knows the field is deployed. An
   // operator row's `calls_an_hour` holds each computer to that many calls
   // on its key an hour (Google Places: 120 unless it names its own).
+  // Optional password manager adapters. The deployment creates each
+  // private Worker before the cell and installs its service binding.
+  // "vault_sources": ["1password"],
+
   "providers": [
     { "name": "x", "kind": "operator", "hosts": ["api.x.com", "api.twitter.com"],
       "placements": [{ "header": "authorization", "format": "Bearer {}" }],

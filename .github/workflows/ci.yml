@@ -187,6 +187,7 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'push' && github.event.before || github.base_ref || 'master' }}
       - run: cargo xtask check
+      - run: cargo xtask build --vault-adapter
       # Also exercise image-input resolution on PRs, without secrets or
       # registry writes. The real image job is master-only.
       - run: cargo xtask image preview --dry-run --output "$RUNNER_TEMP/preview-image-plan.json"

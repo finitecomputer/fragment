@@ -342,6 +342,31 @@ they give.
   The agent's CLI then reads its computer's view, which arms the egress
   for the new hosts, and prints the stand-in (`fck_<name>_<tag>`).
 
+### Password manager sources
+
+A Vault secret may resolve from a connected external password manager
+(`from: {source, ref, label}`) instead of a locally sealed value. Its
+row stores an empty seal (`""`), and it obeys the exact same Vault
+permission model as local secrets (hosts, agents, apps, lives, 8-host
+cap, optimistic `revision`/`held` writes and deletes, and agent `Allow`
+cards).
+
+Each password manager's SDK runs in its own private Worker (for example
+`adapters/1password/`, enabled via `"vault_sources": ["1password"]` in a
+deployment config). A person connects a single-vault read-only Service
+Account token in **Settings → Secrets**; the authorization is sealed
+under the `VaultLink` scope in the Vault's key-value storage
+(`link:<source>`, no schema step, so rollbacks keep serving every Vault,
+and wipes clear it beside asks). Valid resolved values are cached in
+Durable Object memory for up to 5 minutes (invalidated immediately on
+any Vault write, lend, delete, connect, disconnect, or wipe) with a
+60-second auth/rate-limit cooldown.
+
+For a real local connection, run `cargo xtask dev --real-vault` and open
+`http://vault.localhost:8791/settings` (isolated under
+`target/devstack/real-vault/`). In regular `cargo xtask dev`, the
+adapter is faked (`fake-single-vault`).
+
 ## The Secrets Store
 
 The deployment's config names each secret by its store name. `cargo

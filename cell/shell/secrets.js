@@ -44,6 +44,24 @@ function formatDate(ms) {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
+function safeHttps(raw) {
+  try {
+    const url = new URL(String(raw ?? ""));
+    return url.protocol === "https:" ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function slugifySecretName(raw) {
+  return String(raw ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/, "");
+}
+
 export function createSecrets({ api, el, section, named, computer, asks, isOpen, reopenSettings }) {
   // Keep the open detail sheet across reloads in the same settings visit
   // (leaving Settings closes it: connections.js closes every provider-sheet).
@@ -103,15 +121,15 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     return entry;
   }
 
-  // The section as last drawn, the Vault it was drawn from, and the
-  // identities it drew the computer's agents as (`livesOf`)
+  // The section as last drawn, the Vault and password manager sources it was
+  // drawn from, and the identities it drew the computer's agents as (`livesOf`)
   let drawn = null;
   const livesOf = () => (computer()?.agents ?? []).map((a) => `${a.fragment} ${a.identity}`).join(" ");
 
-  function secretsSection(vault) {
+  function secretsSection(vault, vaultSources = null) {
     const s = section("Secrets");
     s.id = "settings-secrets";
-    drawn = { section: s, vault, lives: livesOf() };
+    drawn = { section: s, vault, vaultSources, lives: livesOf() };
     lines = el("div", "secret-lines");
     if (!vault) {
       s.append(el("p", "muted", "Your secrets could not be read."), lines);
@@ -120,26 +138,46 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     }
     s.append(el("p", "muted", "Secrets your agents can send to specific hosts without ever seeing the values."));
     const list = vault.secrets ?? [];
+    const sourcesList = vaultSources?.sources ?? [];
+    const disabledLinks = vaultSources?.disabled ?? [];
+    const sourceMap = new Map(sourcesList.map((entry) => [entry.info.source, entry]));
+    const connectedSources = sourcesList.filter((entry) => entry.link);
     s.append(lines);
     const agents = computer()?.agents ?? [];
     if (list.length) {
       const grid = el("div", "provider-grid");
-      grid.append(...list.map((sec) => secretCard(sec, agents)));
+      grid.append(...list.map((sec) => secretCard(sec, agents, sourceMap)));
       s.append(grid);
     } else {
       s.append(el("p", "muted", "No secrets saved yet. Add one here, or let an agent ask when it needs one."));
     }
-    const add = addSecretControl(agents, new Set(list.map((sec) => sec.name)));
+    const add = addSecretControl(agents, new Set(list.map((sec) => sec.name)), connectedSources);
     s.append(add.button, add.dialog);
+    if (sourcesList.length || disabledLinks.length) {
+      const block = el("div", "vault-sources-block");
+      block.dataset.vaultSources = "1";
+      block.append(el("h4", null, "Password managers"));
+      const grid = el("div", "provider-grid");
+      for (const entry of sourcesList) {
+        grid.append(sourceCard(entry, (sourceId) => add.openWithSource(sourceId)));
+      }
+      for (const entry of disabledLinks) {
+        grid.append(disabledSourceCard(entry));
+      }
+      block.append(grid);
+      s.append(block);
+    }
     tell();
     return s;
   }
 
-  function secretCard(sec, agents) {
+  function secretCard(sec, agents, sourceMap = new Map()) {
     const card = el("article", "provider secret-card");
     card.dataset.secret = sec.name;
     const active = (sec.hosts?.length ?? 0) > 0;
     const place = placeLabel(sec.place);
+    const fromSource = sec.from ? sourceMap.get(sec.from.source) : null;
+    const sourceTitle = sec.from ? (fromSource?.info?.title || sec.from.source) : null;
     const tile = (big) => {
       const t = el("span", `provider-tile${big ? " big" : ""}`);
       t.append(icon("lock"));
@@ -158,6 +196,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     const whoParts = [];
     if (count || !appCount) whoParts.push(`${count} ${count === 1 ? "agent" : "agents"}`);
     if (appCount) whoParts.push(`${appCount} ${appCount === 1 ? "app" : "apps"}`);
+    if (sourceTitle) whoParts.push(sourceTitle);
     const whoText = whoParts.join(" · ");
     const footText = place === "Authorization: Bearer" ? whoText : `${whoText} · ${place}`;
     const foot = el("span", "provider-foot", footText);
@@ -179,7 +218,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     };
     const top = el("div", "provider-sheet-head");
     const titled = el("div");
-    titled.append(el("h3", null, sec.name), el("p", "provider-kind", `Vault secret · ${place}`));
+    titled.append(el("h3", null, sec.name), el("p", "provider-kind", `${sourceTitle || "Vault secret"} · ${place}`));
     const close = el("button", "icon-button provider-close");
     close.type = "button";
     close.setAttribute("aria-label", "Close");
@@ -225,8 +264,15 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     const status = el("div", "provider-status");
     const words = el("span", "provider-status-text");
     words.append(el("span", "provider-state-name", active ? "Active" : "Parked"));
-    const when = formatDate(sec.setAt);
-    if (when) words.append(el("span", "provider-account", `Value set ${when}`));
+    if (sec.from) {
+      words.append(el("span", "provider-account", `From ${sourceTitle}: ${sec.from.label || sec.from.ref}`));
+      if (!fromSource?.link) {
+        words.append(el("span", "provider-account", `Reconnect ${sourceTitle} to use this secret`));
+      }
+    } else {
+      const when = formatDate(sec.setAt);
+      if (when) words.append(el("span", "provider-account", `Value set ${when}`));
+    }
     const actions = el("div", "settings-actions");
     function renderRemove(confirming) {
       actions.replaceChildren();
@@ -361,7 +407,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
 
     // Replace value (masked; never shows existing value)
     const replaceBlock = el("div", "provider-block");
-    replaceBlock.append(el("h4", null, "Replace value"));
+    replaceBlock.append(el("h4", null, sec.from ? "Replace with a local value" : "Replace value"));
     const replaceForm = el("form", "provider-key secret-replace-form");
     const valueInput = el("input");
     valueInput.type = "password";
@@ -424,10 +470,274 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     return card;
   }
 
+  function sourceCard(entry, onAddFrom) {
+    const { info, link } = entry;
+    const card = el("article", "provider vault-source-card");
+    card.dataset.vaultSource = info.source;
+    const connected = Boolean(link);
+    const tile = (big) => {
+      const t = el("span", `provider-tile${big ? " big" : ""}`);
+      t.append(icon("lock"));
+      return t;
+    };
+    const light = () => {
+      const st = el("span", "provider-state");
+      st.append(el("span", `provider-light${connected ? " on" : ""}`));
+      return st;
+    };
+    const body = el("span", "provider-body");
+    body.append(
+      el("span", "provider-name", info.title),
+      el("span", "provider-sub", connected ? link.label : "Not connected"),
+    );
+    const foot = el("span", "provider-foot", connected ? "Connected" : "Password manager");
+    const open = el("button", "provider-open");
+    open.type = "button";
+    open.dataset.action = "open";
+    open.setAttribute("aria-haspopup", "dialog");
+    open.setAttribute("aria-label", `${info.title}: ${connected ? link.label : "Not connected"}`);
+
+    const sheet = el("dialog", "provider-sheet secret-sheet");
+    sheet.dataset.vaultSourceSheet = info.source;
+    sheet.setAttribute("aria-label", info.title);
+    sheet.tabIndex = -1;
+    const top = el("div", "provider-sheet-head");
+    const titled = el("div");
+    titled.append(el("h3", null, info.title), el("p", "provider-kind", "Password manager source"));
+    const close = el("button", "icon-button provider-close");
+    close.type = "button";
+    close.setAttribute("aria-label", "Close");
+    close.append(icon("x"));
+    close.onclick = () => sheet.close();
+    top.append(tile(true), titled, close);
+
+    const inner = el("div", "provider-sheet-body");
+    const said = el("p", "form-error secret-said");
+    said.hidden = true;
+    const status = el("div", "provider-status");
+    const words = el("span", "provider-status-text");
+    words.append(el("span", "provider-state-name", connected ? "Connected" : "Not connected"));
+    if (connected) {
+      const when = formatDate(link.at);
+      words.append(el("span", "provider-account", when ? `${link.label} · Connected ${when}` : link.label));
+    }
+    const actions = el("div", "settings-actions");
+    if (connected) {
+      const addFrom = el("button", "primary", `Add secret from ${info.title}`);
+      addFrom.type = "button";
+      addFrom.dataset.action = "add-from-source";
+      addFrom.onclick = () => {
+        sheet.close();
+        onAddFrom(info.source);
+      };
+      const renderDisconnect = (confirming) => {
+        actions.replaceChildren(addFrom);
+        if (!confirming) {
+          const disc = el("button", "quiet", "Disconnect");
+          disc.type = "button";
+          disc.dataset.action = "disconnect-source";
+          disc.onclick = () => renderDisconnect(true);
+          actions.append(disc);
+          return;
+        }
+        const yes = el("button", "quiet", `Disconnect ${info.title}?`);
+        yes.type = "button";
+        yes.dataset.action = "confirm-disconnect-source";
+        const cancel = el("button", "quiet", "Cancel");
+        cancel.type = "button";
+        cancel.onclick = () => renderDisconnect(false);
+        yes.onclick = async () => {
+          const visit = asks.now("settings");
+          yes.disabled = true;
+          cancel.disabled = true;
+          said.hidden = true;
+          try {
+            const q = link.revision ? `?held=${encodeURIComponent(link.revision)}` : "";
+            await api("DELETE", `/api/vault/links/${encodeURIComponent(info.source)}${q}`);
+            sheet.close();
+            await reopenSettings();
+          } catch (e) {
+            yes.disabled = false;
+            cancel.disabled = false;
+            if (e?.status === 409 && asks.current(visit)) {
+              sheet.close();
+              say(`source:${info.source}`, e.message || `${info.title} changed since you read it: look at it again`, visit);
+              await reopenSettings();
+              return;
+            }
+            said.textContent = e?.message || `Could not disconnect ${info.title}`;
+            said.hidden = false;
+          }
+        };
+        actions.append(yes, cancel);
+      };
+      renderDisconnect(false);
+    }
+    status.append(light(), words, actions);
+    inner.append(status, said);
+
+    if (connected && info.disconnect_note) {
+      inner.append(el("p", "muted provider-detail", info.disconnect_note));
+    }
+
+    const setup = el("div", "provider-block");
+    setup.append(el("h4", null, connected ? `Rotate ${info.title} token` : `Connect ${info.title}`));
+    if (!connected && Array.isArray(info.setup_steps) && info.setup_steps.length) {
+      const steps = el("ol", "vault-source-steps");
+      for (const step of info.setup_steps) steps.append(el("li", null, step));
+      setup.append(steps);
+    }
+    const safeUrl = safeHttps(info.setup_url);
+    if (safeUrl) {
+      const linkEl = el("a", "provider-manage", `Open ${info.title} setup`);
+      linkEl.href = safeUrl;
+      linkEl.target = "_blank";
+      linkEl.rel = "noopener noreferrer";
+      setup.append(linkEl);
+    }
+    const connectForm = el("form", "provider-key");
+    const tokenInput = el("input");
+    tokenInput.type = "password";
+    tokenInput.autocomplete = "off";
+    tokenInput.spellcheck = false;
+    tokenInput.dataset.lpignore = "true";
+    tokenInput.dataset.field = "token";
+    tokenInput.placeholder = info.token_label || "Service account token";
+    tokenInput.setAttribute("aria-label", info.token_label || `${info.title} token`);
+    const submitBtn = el("button", connected ? "quiet" : "primary", connected ? "Save token" : `Connect ${info.title}`);
+    submitBtn.type = "submit";
+    connectForm.append(tokenInput, submitBtn);
+    connectForm.onsubmit = async (e) => {
+      e.preventDefault();
+      said.hidden = true;
+      const token = tokenInput.value.trim();
+      if (!token) {
+        said.textContent = `Paste your ${info.token_label || "token"} first.`;
+        said.hidden = false;
+        tokenInput.focus();
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        await api("PUT", `/api/vault/links/${encodeURIComponent(info.source)}`, { token });
+        tokenInput.value = "";
+        sheet.close();
+        await reopenSettings();
+      } catch (err) {
+        submitBtn.disabled = false;
+        said.textContent = err?.message || `Could not connect ${info.title}`;
+        said.hidden = false;
+      }
+    };
+    setup.append(connectForm);
+    inner.append(setup);
+
+    sheet.append(top, inner);
+    closeOnOutsidePress(sheet);
+    sheet.onclose = () => {
+      tokenInput.value = "";
+      said.hidden = true;
+    };
+    open.onclick = () => {
+      sheet.showModal();
+      sheet.focus();
+    };
+    card.append(tile(false), body, light(), foot, open, sheet);
+    return card;
+  }
+
+  function disabledSourceCard(entry) {
+    const card = el("article", "provider vault-source-card");
+    card.dataset.vaultSourceDisabled = entry.source;
+    const tile = (big) => {
+      const t = el("span", `provider-tile${big ? " big" : ""}`);
+      t.append(icon("lock"));
+      return t;
+    };
+    const body = el("span", "provider-body");
+    body.append(
+      el("span", "provider-name", entry.source),
+      el("span", "provider-sub", `${entry.label} · Unavailable on this deployment`),
+    );
+    const foot = el("span", "provider-foot", "Disabled");
+    const open = el("button", "provider-open");
+    open.type = "button";
+    open.dataset.action = "open";
+    open.setAttribute("aria-haspopup", "dialog");
+    open.setAttribute("aria-label", `${entry.source}: Disabled`);
+
+    const sheet = el("dialog", "provider-sheet secret-sheet");
+    sheet.dataset.vaultSourceSheet = entry.source;
+    sheet.setAttribute("aria-label", entry.source);
+    sheet.tabIndex = -1;
+    const top = el("div", "provider-sheet-head");
+    const titled = el("div");
+    titled.append(el("h3", null, entry.source), el("p", "provider-kind", "Retained connection (source disabled)"));
+    const close = el("button", "icon-button provider-close");
+    close.type = "button";
+    close.setAttribute("aria-label", "Close");
+    close.append(icon("x"));
+    close.onclick = () => sheet.close();
+    top.append(tile(true), titled, close);
+
+    const inner = el("div", "provider-sheet-body");
+    const said = el("p", "form-error secret-said");
+    said.hidden = true;
+    const status = el("div", "provider-status");
+    const words = el("span", "provider-status-text");
+    words.append(el("span", "provider-state-name", "Disabled"), el("span", "provider-account", entry.label));
+    const actions = el("div", "settings-actions");
+    const renderDisconnect = (confirming) => {
+      actions.replaceChildren();
+      if (!confirming) {
+        const disc = el("button", "quiet", "Disconnect");
+        disc.type = "button";
+        disc.dataset.action = "disconnect-source";
+        disc.onclick = () => renderDisconnect(true);
+        actions.append(disc);
+        return;
+      }
+      const yes = el("button", "quiet", `Disconnect ${entry.source}?`);
+      yes.type = "button";
+      yes.dataset.action = "confirm-disconnect-source";
+      const cancel = el("button", "quiet", "Cancel");
+      cancel.type = "button";
+      cancel.onclick = () => renderDisconnect(false);
+      yes.onclick = async () => {
+        yes.disabled = true;
+        cancel.disabled = true;
+        said.hidden = true;
+        try {
+          const q = entry.revision ? `?held=${encodeURIComponent(entry.revision)}` : "";
+          await api("DELETE", `/api/vault/links/${encodeURIComponent(entry.source)}${q}`);
+          sheet.close();
+          await reopenSettings();
+        } catch (e) {
+          yes.disabled = false;
+          cancel.disabled = false;
+          said.textContent = e?.message || `Could not disconnect ${entry.source}`;
+          said.hidden = false;
+        }
+      };
+      actions.append(yes, cancel);
+    };
+    renderDisconnect(false);
+    status.append(words, actions);
+    inner.append(status, said, el("p", "muted provider-detail", "This deployment no longer offers this source. Disconnect to remove the retained token from your Vault."));
+    sheet.append(top, inner);
+    closeOnOutsidePress(sheet);
+    open.onclick = () => {
+      sheet.showModal();
+      sheet.focus();
+    };
+    card.append(tile(false), body, foot, open, sheet);
+    return card;
+  }
+
   // `kept`: the names already saved; a PUT sets a secret whole, so Add never
   // takes one of them (its own sheet changes it), nor one saved since
   // (`held: "none"`, which the Vault refuses for a name it keeps)
-  function addSecretControl(agents, kept) {
+  function addSecretControl(agents, kept, connectedSources = []) {
     const button = el("button", "quiet agent-add-open");
     button.type = "button";
     button.dataset.action = "add-secret";
@@ -470,6 +780,46 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     const valueLabel = el("label", "secret-field-label");
     valueLabel.append(el("span", null, "Value"), valueInput);
 
+    // Optional external source picker when at least one password manager is connected.
+    let sourceSelect = null;
+    let pickerBlock = null;
+    let itemSelect = null;
+    let fieldSelect = null;
+    let pickerStatus = null;
+    let loadedItems = [];
+    let loadedFields = [];
+    let pickerGen = 0;
+    let lastAutoName = "";
+    if (connectedSources.length) {
+      sourceSelect = el("select");
+      sourceSelect.dataset.field = "source";
+      const localOpt = el("option", null, "Paste a value");
+      localOpt.value = "";
+      sourceSelect.append(localOpt);
+      for (const entry of connectedSources) {
+        const opt = el("option", null, `${entry.info.title} (${entry.link.label})`);
+        opt.value = entry.info.source;
+        sourceSelect.append(opt);
+      }
+      const sourceLabel = el("label", "secret-field-label");
+      sourceLabel.append(el("span", null, "Source"), sourceSelect);
+
+      pickerBlock = el("div", "vault-source-picker");
+      pickerBlock.hidden = true;
+      itemSelect = el("select");
+      itemSelect.dataset.field = "item";
+      const itemLabel = el("label", "secret-field-label");
+      itemLabel.append(el("span", null, "Item"), itemSelect);
+      fieldSelect = el("select");
+      fieldSelect.dataset.field = "field";
+      const fieldLabel = el("label", "secret-field-label");
+      fieldLabel.append(el("span", null, "Field"), fieldSelect);
+      pickerStatus = el("p", "muted provider-detail");
+      pickerStatus.hidden = true;
+      pickerBlock.append(itemLabel, fieldLabel, pickerStatus);
+      form.append(sourceLabel);
+    }
+
     const hostsInput = el("input");
     hostsInput.type = "text";
     hostsInput.autocomplete = "off";
@@ -478,6 +828,100 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     hostsInput.dataset.field = "hosts";
     const hostsLabel = el("label", "secret-field-label");
     hostsLabel.append(el("span", null, "Allowed hosts"), hostsInput);
+
+    async function loadItems(sourceId) {
+      const gen = ++pickerGen;
+      loadedItems = [];
+      loadedFields = [];
+      itemSelect.replaceChildren();
+      fieldSelect.replaceChildren();
+      pickerStatus.textContent = "Loading items…";
+      pickerStatus.hidden = false;
+      try {
+        const res = await api("GET", `/api/vault/links/${encodeURIComponent(sourceId)}/items`);
+        if (gen !== pickerGen) return;
+        loadedItems = res?.items ?? [];
+        const blank = el("option", null, loadedItems.length ? "Choose an item…" : "No items found");
+        blank.value = "";
+        itemSelect.append(blank);
+        for (const it of loadedItems) {
+          const opt = el("option", null, it.title || it.item);
+          opt.value = it.item;
+          itemSelect.append(opt);
+        }
+        pickerStatus.hidden = true;
+      } catch (err) {
+        if (gen !== pickerGen) return;
+        pickerStatus.textContent = err?.message || "Could not load items";
+        pickerStatus.hidden = false;
+      }
+    }
+
+    async function loadFields(sourceId, itemId) {
+      const gen = ++pickerGen;
+      loadedFields = [];
+      fieldSelect.replaceChildren();
+      if (!itemId) {
+        pickerStatus.hidden = true;
+        return;
+      }
+      pickerStatus.textContent = "Loading fields…";
+      pickerStatus.hidden = false;
+      try {
+        const res = await api("GET", `/api/vault/links/${encodeURIComponent(sourceId)}/items/${encodeURIComponent(itemId)}/fields`);
+        if (gen !== pickerGen) return;
+        loadedFields = res?.fields ?? [];
+        const blank = el("option", null, loadedFields.length ? "Choose a field…" : "No bindable fields on this item");
+        blank.value = "";
+        fieldSelect.append(blank);
+        for (const f of loadedFields) {
+          const opt = el("option", null, f.label);
+          opt.value = f.ref;
+          fieldSelect.append(opt);
+        }
+        const hints = res?.hosts ?? [];
+        if (hints.length && !hostsInput.value.trim()) {
+          hostsInput.value = hints.join(", ");
+        }
+        pickerStatus.hidden = true;
+      } catch (err) {
+        if (gen !== pickerGen) return;
+        pickerStatus.textContent = err?.message || "Could not load fields";
+        pickerStatus.hidden = false;
+      }
+    }
+
+    function applySourceChoice() {
+      if (!sourceSelect) return;
+      const src = sourceSelect.value;
+      const external = Boolean(src);
+      valueLabel.hidden = external;
+      pickerBlock.hidden = !external;
+      if (external) {
+        valueInput.value = "";
+        loadItems(src);
+      } else {
+        pickerGen++;
+      }
+    }
+
+    if (sourceSelect) {
+      sourceSelect.onchange = () => applySourceChoice();
+      itemSelect.onchange = () => loadFields(sourceSelect.value, itemSelect.value);
+      fieldSelect.onchange = () => {
+        const chosenItem = loadedItems.find((it) => it.item === itemSelect.value);
+        const chosenField = loadedFields.find((f) => f.ref === fieldSelect.value);
+        if (!chosenField) return;
+        const current = nameInput.value.trim();
+        if (!current || current === lastAutoName) {
+          const suggested = slugifySecretName(chosenItem?.title || chosenField.label);
+          if (suggested) {
+            nameInput.value = suggested;
+            lastAutoName = suggested;
+          }
+        }
+      };
+    }
 
     // Agent switches (default: first agent on when available)
     const selected = new Set(agents.length ? [agents[0].fragment] : []);
@@ -518,13 +962,13 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     cancel.onclick = () => dialog.close();
     footer.append(save, cancel);
 
-    form.append(nameLabel, valueLabel, hostsLabel, agentsBlock, said, footer);
+    form.append(nameLabel, ...(pickerBlock ? [pickerBlock] : []), valueLabel, hostsLabel, agentsBlock, said, footer);
     form.onsubmit = async (e) => {
       e.preventDefault();
       dismiss();
       const name = nameInput.value.trim().toLowerCase();
-      const value = valueInput.value.trim();
       const chosen = [...selected];
+      const src = sourceSelect?.value || "";
       if (!name) {
         said.textContent = "Enter a name for the secret.";
         said.hidden = false;
@@ -537,11 +981,36 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
         nameInput.focus();
         return;
       }
-      if (!value) {
-        said.textContent = "Paste the secret value.";
-        said.hidden = false;
-        valueInput.focus();
-        return;
+      let payload;
+      if (src) {
+        const chosenItem = loadedItems.find((it) => it.item === itemSelect.value);
+        const chosenField = loadedFields.find((f) => f.ref === fieldSelect.value);
+        if (!chosenField) {
+          said.textContent = "Choose an item and field first.";
+          said.hidden = false;
+          return;
+        }
+        const label = chosenItem?.title ? `${chosenItem.title} / ${chosenField.label}` : chosenField.label;
+        payload = {
+          from: { source: src, ref: chosenField.ref, label },
+          hosts: parseHosts(hostsInput.value),
+          agents: chosen,
+          held: "none",
+        };
+      } else {
+        const value = valueInput.value.trim();
+        if (!value) {
+          said.textContent = "Paste the secret value.";
+          said.hidden = false;
+          valueInput.focus();
+          return;
+        }
+        payload = {
+          value,
+          hosts: parseHosts(hostsInput.value),
+          agents: chosen,
+          held: "none",
+        };
       }
       if (!chosen.length) {
         said.textContent = "Choose at least one agent.";
@@ -551,15 +1020,11 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
       const visit = asks.now("settings");
       save.disabled = true;
       try {
-        await api("PUT", `/api/vault/${encodeURIComponent(name)}`, {
-          value,
-          hosts: parseHosts(hostsInput.value),
-          agents: chosen,
-          held: "none",
-        });
+        await api("PUT", `/api/vault/${encodeURIComponent(name)}`, payload);
         valueInput.value = "";
         nameInput.value = "";
         hostsInput.value = "";
+        lastAutoName = "";
         dialog.close();
         await reopenSettings();
       } catch (err) {
@@ -572,14 +1037,28 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     closeOnOutsidePress(dialog);
     dialog.onclose = () => {
       valueInput.value = "";
+      pickerGen++;
       dismiss();
     };
     button.onclick = () => {
+      if (sourceSelect) {
+        sourceSelect.value = "";
+        applySourceChoice();
+      }
       dialog.showModal();
       nameInput.focus();
       tell();
     };
-    return { button, dialog };
+    function openWithSource(sourceId) {
+      if (sourceSelect) {
+        sourceSelect.value = sourceId;
+        applySourceChoice();
+      }
+      dialog.showModal();
+      (itemSelect || nameInput).focus();
+      tell();
+    }
+    return { button, dialog, openWithSource };
   }
 
   // The computer's agents read again while Settings are shown (settings.js
@@ -590,7 +1069,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
   function secretsChanged() {
     const d = drawn;
     if (!d?.section.isConnected || !isOpen() || livesOf() === d.lives) return;
-    d.section.replaceWith(secretsSection(d.vault));
+    d.section.replaceWith(secretsSection(d.vault, d.vaultSources));
   }
 
   return { secretsSection, secretsChanged };

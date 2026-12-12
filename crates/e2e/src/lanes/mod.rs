@@ -85,6 +85,7 @@ mod telegram_settings;
 mod templates;
 mod trials;
 mod vault;
+mod vault_adapter;
 mod wipe;
 
 use std::panic::{self, AssertUnwindSafe};
@@ -116,6 +117,8 @@ const LANES: &[Lane] = &[
     native::native,
     connections::connections,
     vault::vault,
+    vault_adapter::adapter,
+    vault_adapter::egress,
     levers::levers,
     members::secrets,
     members::secrets_page,
@@ -249,7 +252,7 @@ const LANES: &[Lane] = &[
 /// fragment's deploy (after `effects`) up to it, so its first cron minute
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
-    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
+    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns", "vault-adapter-egress"],
     &["shell-ui", "export", "computer-room", "computer-damage", "computer-awake", "faces", "disks", "box-connections"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
@@ -262,7 +265,7 @@ pub const SHARDS: [&[&str]; 5] = [
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
-        "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
+        "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault", "vault-adapter",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
         "public-inbox", "platform-agents", "box-prices",
     ],

@@ -29,6 +29,7 @@ mod framing;
 mod front;
 pub mod models;
 pub mod node;
+pub mod vault;
 mod node_release;
 pub mod openbao;
 mod openbao_release;
@@ -143,7 +144,7 @@ pub fn read_config(project: &Path) -> Result<serde_json::Value> {
 }
 
 /// A JSONC file, parsed.
-fn read_jsonc(path: &Path) -> Result<serde_json::Value> {
+pub fn read_jsonc(path: &Path) -> Result<serde_json::Value> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_str(&strip_comments(&text)).with_context(|| format!("parse {}", path.display()))
 }
@@ -178,8 +179,8 @@ pub fn read_cleaner_config(project: &Path) -> Result<serde_json::Value> {
 /// shape is refused, never guessed at.
 fn bind_service(cell: &mut serde_json::Value, binding: &str, name: &str) -> Result<()> {
     let services = cell["services"].as_array_mut().context("the cell's config binds the Workers beside it (`services`)")?;
-    let bound: Vec<&str> = services.iter().map(|s| s["binding"].as_str().unwrap_or_default()).collect();
-    anyhow::ensure!(bound == SERVICES, "the cell's config binds the Workers {SERVICES:?}, and no other service, not {bound:?}");
+    let bound: Vec<&str> = services.iter().map(|s| s["binding"].as_str().unwrap_or_default()).filter(|name| !name.starts_with("VAULT_SOURCE_")).collect();
+    anyhow::ensure!(bound == SERVICES, "the cell's config binds the Workers {SERVICES:?}, and no other service beside vault adapters, not {bound:?}");
     let service = services.iter_mut().find(|s| s["binding"] == binding).context("a binding the cell's config holds")?;
     service["service"] = serde_json::json!(name);
     Ok(())
@@ -559,6 +560,8 @@ pub struct Fleet {
     /// the AI binding, through `ai_gateway`).
     pub ai_url: Option<String>,
     pub ai_gateway: Option<String>,
+    pub vault_sources: Vec<fragment_proto::vault::SourceInfo>,
+    pub vault_adapter_url: Option<String>,
     /// Where the model route's names run (`FRAGMENT_MODELS`:
     /// `fragment_core::models::Models`' JSON, each slot an upstream; `None`:
     /// every route on Workers AI, and no transcription), and the key of each that runs on an
@@ -849,6 +852,13 @@ impl Fleet {
         if let Some(f) = &self.mail_from {
             vars.push(("FRAGMENT_MAIL_FROM", f.as_str()));
         }
+        let vault_sources = serde_json::to_string(&self.vault_sources)?;
+        if !self.vault_sources.is_empty() {
+            vars.push(("FRAGMENT_VAULT_SOURCES", &vault_sources));
+        }
+        if let Some(url) = &self.vault_adapter_url {
+            vars.push(("FRAGMENT_VAULT_ADAPTER_URL", url));
+        }
         if let Some(u) = &self.ai_url {
             vars.push(("FRAGMENT_AI_URL", u.as_str()));
         }
@@ -989,9 +999,10 @@ pub fn random_hex(bytes: usize) -> String {
 /// A dev-only secret kept in `target/devstack/<name>` (mode 600), made on
 /// first use: restarts of `xtask dev` keep cells and repos readable.
 pub fn dev_secret(name: &str, make: impl FnOnce() -> String) -> Result<String> {
-    let dir = repo_root().join("target/devstack");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(name);
+    let path = repo_root().join("target/devstack").join(name);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     if let Ok(s) = fs::read_to_string(&path) {
         return Ok(s);
     }
@@ -1271,6 +1282,10 @@ fn spawn_node(mut cmd: Command, opts: &NodeOptions, out: Arc<Mutex<fs::File>>, h
 
 impl Node {
     pub fn start(tools: &Tools, opts: &NodeOptions) -> Result<(Node, Duration)> {
+        Self::start_with_services(tools, opts, &[])
+    }
+
+    pub fn start_with_services(tools: &Tools, opts: &NodeOptions, services: &[PathBuf]) -> Result<(Node, Duration)> {
         let config = local_config(&opts.project);
         if !config.is_file() {
             bail!("{} is not there: configure the fleet first (Fleet::configure)", config.display());
@@ -1283,10 +1298,12 @@ impl Node {
         let heard = Arc::new(front::Heard::default());
         let front = front::Front::serve(opts.listener.try_clone()?, heard.clone(), out.clone())?;
         let mut cmd = tools.wrangler()?;
-        // the cell first, the Worker its port serves; the admin and the
-        // cleaner Workers beside it, in the same runtime, reached by the
-        // cell's bindings
+        // the cell first, the Worker its port serves; the admin, cleaner,
+        // and any vault adapter Workers beside it, in the same runtime
         cmd.arg("dev").arg("-c").arg(&config).arg("-c").arg(admin_local_config(&opts.project)).arg("-c").arg(cleaner_local_config(&opts.project));
+        for service in services {
+            cmd.arg("-c").arg(service);
+        }
         // its own port (its proxy's, which nothing here dials: the front
         // door goes to the runtime) and its inspector's, each of its own
         // picking (`0`): one picked for it and let go before it bound could

@@ -9,6 +9,8 @@
 //! only they say where its value goes: with a value, or keeping the one it
 //! holds where that value means the same (`kept`).
 
+pub mod cache;
+
 use std::collections::BTreeMap;
 
 use fragment_proto::notice::{Notice, NoticeAction, NoticeField, NoticeLevel, Until};
@@ -100,6 +102,7 @@ pub enum VaultError {
     Place(String),
     Agents(String),
     Apps(String),
+    Source(String),
     /// An agent's ask, or its person's answer to one.
     Ask(String),
 }
@@ -113,6 +116,7 @@ impl std::fmt::Display for VaultError {
             VaultError::Place(why) => write!(f, "where a secret goes: {why}"),
             VaultError::Agents(why) => write!(f, "a secret's agents: {why}"),
             VaultError::Apps(why) => write!(f, "a secret's apps: {why}"),
+            VaultError::Source(why) => write!(f, "a secret's source: {why}"),
             VaultError::Ask(why) => write!(f, "an ask: {why}"),
         }
     }
@@ -260,10 +264,16 @@ fn ordinal(n: usize) -> String {
 pub fn check(name: &str, put: &PutSecret, held: Option<&Place>, catalog: &Catalog, local: bool) -> Result<Checked, VaultError> {
     name_ok(name, catalog)?;
     let (placing, place) = placing(&put.place)?;
-    match (&placing, put.value.as_deref().map(trimmed)) {
-        (_, None) => kept(name, held, &placing)?,
-        (Placing::Fill(placement), Some(value)) => fill_value(value, placement)?,
-        (Placing::Nip98, Some(value)) => {
+    match (&placing, put.value.as_deref().map(trimmed), &put.from) {
+        (_, Some(_), Some(_)) => return Err(VaultError::Source("give either value or from".into())),
+        (_, None, Some(from)) => {
+            if !catalog::valid_name(&from.source) || !reference_ok(&from.reference) || !label_ok(&from.label) {
+                return Err(VaultError::Source("invalid source, reference or label".into()));
+            }
+        }
+        (_, None, None) => kept(name, held, &placing)?,
+        (Placing::Fill(placement), Some(value), None) => fill_value(value, placement)?,
+        (Placing::Nip98, Some(value), None) => {
             // a key on the curve too: the cell's to check, where its signer is
             if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
                 return Err(VaultError::Value(NOSTR_KEY.into()));
@@ -426,6 +436,19 @@ impl Checked {
     }
 }
 
+/// The swap's value grammar, for local puts and resolved external values alike.
+pub fn value_ok(value: &str) -> bool {
+    crate::own_signin::key_ok(value)
+}
+
+pub fn reference_ok(reference: &str) -> bool {
+    (1..=512).contains(&reference.len()) && reference.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+}
+
+pub fn label_ok(label: &str) -> bool {
+    (1..=512).contains(&label.len()) && !label.chars().any(char::is_control)
+}
+
 /// The secret of `held` (each a secret's name and its apps) that binds
 /// `app`'s `key`, other than `name`'s: an app's key is filled by one secret
 /// of its person's, so a put that would bind a second is refused.
@@ -554,7 +577,7 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             }
             let value = answer.value.as_deref().map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| VaultError::Ask("paste the secret first".into()))?;
             let hosts = ask_hosts(ask, None);
-            Ok(PutSecret { value: Some(value.to_string()), hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], held: None, renew: vec![] })
+            Ok(PutSecret { value: Some(value.to_string()), from: None, hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], held: None, renew: vec![] })
         }
         Some(h) => {
             let value = match (answer.allow, answer.replace, answer.value.as_deref()) {
@@ -573,7 +596,7 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             if agents.len() > AGENTS_MAX {
                 return Err(VaultError::Agents(format!("at most {AGENTS_MAX}, not {}", agents.len())));
             }
-            Ok(PutSecret { value, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), held: None, renew: vec![] })
+            Ok(PutSecret { value, from: None, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), held: None, renew: vec![] })
         }
     }
 }
@@ -801,7 +824,7 @@ mod tests {
     }
 
     fn put(value: &str, hosts: &[&str], place: Place, agents: &[&str]) -> PutSecret {
-        PutSecret { value: Some(value.into()), hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![], held: None, renew: vec![] }
+        PutSecret { value: Some(value.into()), from: None, hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![], held: None, renew: vec![] }
     }
 
     const AGENT: &str = "ada--k3x9";
@@ -1307,7 +1330,7 @@ mod tests {
         h.lives.agents.insert("old-agent".into(), Some("npub-old-agent-life".into()));
         h.lives.apps.insert("bot--1".into(), Some("npub-first-bot-life".into()));
         // an Allow: the asker added beside what the secret grants
-        let put = PutSecret { value: None, hosts: vec![], place: Place::default(), agents: vec!["old-agent".into(), "legacy-agent".into(), "asker".into()], apps: vec![app("bot--1")], held: None, renew: vec![] };
+        let put = PutSecret { value: None, from: None, hosts: vec![], place: Place::default(), agents: vec!["old-agent".into(), "legacy-agent".into(), "asker".into()], apps: vec![app("bot--1")], held: None, renew: vec![] };
         let lives = answer_lives(Some(&h), &put, "asker", "npub-asker-life");
         assert_eq!(lives.agents.get("asker"), Some(&Some("npub-asker-life".into())));
         assert_eq!(lives.agents.get("old-agent"), Some(&Some("npub-old-agent-life".into())), "kept, whatever holds the name now");
@@ -1318,7 +1341,7 @@ mod tests {
         h.agents.push("asker".into());
         assert_eq!(answer_lives(Some(&h), &put, "asker", "npub-asker-life").agents.get("asker"), Some(&Some("npub-asker-life".into())));
         // a new secret: the asker alone
-        let save = PutSecret { value: Some("v".into()), hosts: vec![], place: Place::default(), agents: vec!["asker".into()], apps: vec![], held: None, renew: vec![] };
+        let save = PutSecret { value: Some("v".into()), from: None, hosts: vec![], place: Place::default(), agents: vec!["asker".into()], apps: vec![], held: None, renew: vec![] };
         let lives = answer_lives(None, &save, "asker", "npub-asker-life");
         assert_eq!((lives.agents.len(), lives.apps.len()), (1, 0));
         // kept_lives names nothing a secret does not grant
@@ -1374,8 +1397,26 @@ mod tests {
             apps: vec![],
             lives: Default::default(),
             set_at: 1,
+            from: None,
             revision: None,
         }
+    }
+
+    #[test]
+    fn external_sources_follow_the_same_vault_rules() {
+        use fragment_proto::vault::SecretSource;
+        let src = SecretSource { source: "1password".into(), reference: "op://vault-1/item-1/field-1".into(), label: "API / key".into() };
+        let base = PutSecret { value: None, from: Some(src.clone()), hosts: vec!["api.example.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![AppUse { app: APP.into(), key: "API_KEY".into() }], held: None, renew: vec![] };
+        let checked = check("api", &base, None, &catalog(), false).expect("external secret with agent + app");
+        assert_eq!(checked.apps.len(), 1);
+        assert!(check("api", &PutSecret { value: Some("val".into()), ..base.clone() }, None, &catalog(), false).is_err(), "value and from together refused");
+        let bad_ref = SecretSource { reference: "op://vault 1/item".into(), ..src.clone() };
+        assert!(matches!(check("api", &PutSecret { from: Some(bad_ref), ..base.clone() }, None, &catalog(), false), Err(VaultError::Source(_))));
+        let bad_label = SecretSource { label: "bad\nlabel".into(), ..src };
+        assert!(matches!(check("api", &PutSecret { from: Some(bad_label), ..base }, None, &catalog(), false), Err(VaultError::Source(_))));
+        assert!(value_ok("valid-printable-token"));
+        assert!(!value_ok("with space"));
+        assert!(!value_ok(&"x".repeat(VALUE_MAX_BYTES + 1)));
     }
 
     #[test]
@@ -1398,7 +1439,7 @@ mod tests {
     fn an_answer_makes_a_new_secret_or_allows_an_existing_one_without_overwriting() {
         let new_ans = AnswerAsk { held: "none".into(), value: Some(" ghp_abc \n".into()), allow: false, replace: false };
         let new = answered(&ask("github", "push", &["uploads.github.com", "api.github.com"]), AGENT, None, &new_ans).expect("answered");
-        assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], held: None, renew: vec![] }, "trimmed as a paste ends");
+        assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), from: None, hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], held: None, renew: vec![] }, "trimmed as a paste ends");
         assert!(check("github", &new, None, &catalog(), false).is_ok());
 
         for blank in [None, Some(String::new()), Some("  \n".into())] {
@@ -1419,6 +1460,7 @@ mod tests {
         let shared = answered(&ask("github", "upload", &["uploads.github.com"]), "bea--k3x9", Some(&existing), &allow_ans).expect("allowed");
         assert_eq!(shared, PutSecret {
             value: None,
+            from: None,
             hosts: vec!["api.github.com".into(), "uploads.github.com".into()],
             place: custom_place.clone(),
             agents: vec![AGENT.into(), "bea--k3x9".into()],
@@ -1579,6 +1621,7 @@ mod tests {
             put,
             PutSecret {
                 value: Some(" cf_new token\n".into()),
+                from: None,
                 hosts: vec!["api.cloudflare.com".into(), "dash.cloudflare.com".into()],
                 place: place.clone(),
                 agents: vec![AGENT.into(), "bea--k3x9".into()],

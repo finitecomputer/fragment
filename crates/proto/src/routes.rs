@@ -18,13 +18,13 @@ use serde_json::Value;
 use crate::live::{LiveIn, LiveOut};
 use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageCopied, StageDone, StageOpened, StagePart, StageParts};
 use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
-use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
+use crate::vault::{AnswerAsk, AskSecret, Connect, Fields, Items, LendSecret, Link, LinkRemoved, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved, Sources};
 use crate::{
     AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
     Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
     SetDock, SetMicrophone, SetPinned,
 };
-use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
+use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotConnected, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated, UpstreamFailed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -198,6 +198,8 @@ const SECRET: Param = Param { name: "secret", at: ParamAt::Path, required: true,
 const ASK: Param = Param { name: "ask", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The ask's id: 32 lower-case hex." };
 const CHANNEL: Param = Param { name: "channel", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The channel's name." };
 const APP: Param = Param { name: "app", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The app's fragment name, in full." };
+const VAULT_SOURCE: Param = Param { name: "source", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "An adapter source offered by the deployment." };
+const VAULT_ITEM: Param = Param { name: "item", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "An item ID returned by the adapter." };
 
 pub const ROUTES: &[Route] = &[
     Route {
@@ -741,15 +743,79 @@ pub const ROUTES: &[Route] = &[
         errors: &[Unauthenticated, Forbidden],
     },
     Route {
+        operation: "vault.sources",
+        method: Method::Get,
+        path: "/api/vault/sources",
+        summary: "Lists the deployment's password managers and the person's connection to each.",
+        auth: SIGNED,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<Sources>()),
+        errors: &[Unauthenticated, Forbidden],
+    },
+    Route {
+        operation: "vault.connect",
+        method: Method::Put,
+        path: "/api/vault/links/{source}",
+        summary: "Connects a token to the person's vault source.",
+        auth: SIGNED,
+        params: &[VAULT_SOURCE],
+        request: Some(Body::Json(ty::<Connect>())),
+        answer: Answer::Json(ty::<Link>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, NotConnected, RateLimited, UpstreamFailed],
+    },
+    Route {
+        operation: "vault.disconnect",
+        method: Method::Delete,
+        path: "/api/vault/links/{source}",
+        summary: "Disconnects a vault source. The person's external secret bindings remain.",
+        auth: SIGNED,
+        params: &[
+            VAULT_SOURCE,
+            Param {
+                name: "held",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "The link as its disconnector last read it (`Link::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.",
+            },
+        ],
+        request: None,
+        answer: Answer::Json(ty::<LinkRemoved>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, Conflict],
+    },
+    Route {
+        operation: "vault.items",
+        method: Method::Get,
+        path: "/api/vault/links/{source}/items",
+        summary: "Lists items from the connected vault.",
+        auth: SIGNED,
+        params: &[VAULT_SOURCE],
+        request: None,
+        answer: Answer::Json(ty::<Items>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, NotConnected, RateLimited, UpstreamFailed],
+    },
+    Route {
+        operation: "vault.fields",
+        method: Method::Get,
+        path: "/api/vault/links/{source}/items/{item}/fields",
+        summary: "Lists bindable fields and website host hints for one item.",
+        auth: SIGNED,
+        params: &[VAULT_SOURCE, VAULT_ITEM],
+        request: None,
+        answer: Answer::Json(ty::<Fields>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, NotConnected, RateLimited, UpstreamFailed],
+    },
+    Route {
         operation: "vault.put",
         method: Method::Put,
         path: "/api/vault/{secret}",
-        summary: "Sets a secret, whole: its value (sealed, never answered), the hosts it may go to, where it goes on a request, and the agents that may use it.",
+        summary: "Sets a secret, whole: its value (sealed, never answered) or external source reference, the hosts it may go to, where it goes on a request, and the agents and apps that may use it.",
         auth: SIGNED,
         params: &[SECRET],
         request: Some(Body::Json(ty::<PutSecret>())),
         answer: Answer::Json(ty::<Secret>()),
-        errors: &[Unauthenticated, Forbidden, InvalidRequest, Conflict],
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, Conflict, NotConnected],
     },
     Route {
         operation: "vault.lend",

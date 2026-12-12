@@ -30,6 +30,7 @@ bound Command.stage default null
 bound Counts.events range u64
 bound Counts.files range u64
 bound Counts.members range u64
+bound DisabledLink.at range i64
 bound ErrorBody.reason default null
 bound ErrorBody.retry_after_ms default null
 bound ErrorBody.retry_after_ms range u64
@@ -44,6 +45,7 @@ bound FragmentStatus.page default null
 bound FragmentStatus.reach default false
 bound FragmentStatus.title default null
 bound LeftBehind.bytes range u64
+bound Link.at range i64
 bound ListedFragment.agentRole default null
 bound ListedFragment.agents default []
 bound ListedFragment.archived default false
@@ -137,6 +139,7 @@ bound Place.query default null
 bound Place.sign default null
 bound PutDraft.text default null
 bound PutSecret.apps default []
+bound PutSecret.from default null
 bound PutSecret.held default null
 bound PutSecret.place default {}
 bound PutSecret.renew default []
@@ -174,6 +177,7 @@ bound ScheduleRemoved.removed range i64
 bound ScheduleWhen.fragment default null
 bound ScheduleWhen.input default null
 bound Secret.apps default []
+bound Secret.from default null
 bound Secret.lives default {}
 bound Secret.revision default null
 bound Secret.setAt range i64
@@ -189,6 +193,8 @@ bound Sizes.history range u64
 bound Sizes.move range u64
 bound Sizes.total range u64
 bound Sizes.work range u64
+bound Source.link default null
+bound Sources.disabled default []
 bound StageCompleted.zip_bytes range u64
 bound StageCopied.bytes range u64
 bound StageCopied.crc32 range u32
@@ -268,9 +274,14 @@ field Command.old required string
 field Command.phase optional Phase|null
 field Command.secrets optional array<SecretKind>
 field Command.stage optional string|null
+field Connect.token required string
 field Counts.events required integer
 field Counts.files required integer
 field Counts.members required integer
+field DisabledLink.at required integer
+field DisabledLink.label required string
+field DisabledLink.revision required string
+field DisabledLink.source required string
 field DismissNotice.id required string
 field Docked.dock required boolean
 field Docked.name required string
@@ -279,6 +290,10 @@ field ErrorBody.error required ErrorCode
 field ErrorBody.message required string
 field ErrorBody.reason optional Reason|null
 field ErrorBody.retry_after_ms optional integer|null
+field Field.label required string
+field Field.ref required string
+field Fields.fields required array<Field>
+field Fields.hosts required array<string>
 field FireSchedule.force optional boolean
 field FragmentList.fragments required array<ListedFragment>
 field FragmentList.limits optional UploadLimits|null
@@ -309,12 +324,19 @@ field HandoffItem.value required string
 field Has.nostr required boolean
 field Has.openrouter required boolean
 field Has.telegram required boolean
+field Item.item required string
+field Item.title required string
+field Items.items required array<Item>
 field LeftBehind.bytes required integer
 field LeftBehind.path required string
 field LeftBehind.why required string
 field Lend.accounts required boolean
 field Lend.spend required boolean
 field LendSecret.key required string
+field Link.at required integer
+field Link.label required string
+field Link.revision required string
+field LinkRemoved.removed required boolean
 field ListWatchFrame.changed.type required "changed"
 field ListWatchFrame.hello.type required "hello"
 field ListWatchFrame.invited.type required "invited"
@@ -536,6 +558,7 @@ field PutDraft.text optional string|null
 field PutDraft.turn required string
 field PutSecret.agents required array<string>
 field PutSecret.apps optional array<AppUse>
+field PutSecret.from optional SecretSource|null
 field PutSecret.held optional string|null
 field PutSecret.hosts required array<string>
 field PutSecret.place optional Place
@@ -605,6 +628,7 @@ field SearchAnswer.fragments required array<ListedFragment>
 field SearchAnswer.messages required array<MessageHit>
 field Secret.agents required array<string>
 field Secret.apps optional array<AppUse>
+field Secret.from optional SecretSource|null
 field Secret.hosts required array<string>
 field Secret.lives required Lives
 field Secret.name required string
@@ -619,6 +643,9 @@ field SecretAsk.url required string
 field SecretList.secrets required array<Secret>
 field SecretRemoved.name required string
 field SecretRemoved.removed required boolean
+field SecretSource.label required string
+field SecretSource.ref required string
+field SecretSource.source required string
 field Seen.name required string
 field Seen.unread required integer
 field SetArchived.archived required boolean
@@ -635,6 +662,16 @@ field Sizes.history required integer
 field Sizes.move required integer
 field Sizes.total required integer
 field Sizes.work required integer
+field Source.info required SourceInfo
+field Source.link optional Link|null
+field SourceInfo.disconnect_note required string
+field SourceInfo.setup_steps required array<string>
+field SourceInfo.setup_url required string
+field SourceInfo.source required string
+field SourceInfo.title required string
+field SourceInfo.token_label required string
+field Sources.disabled optional array<DisabledLink>
+field Sources.sources required array<Source>
 field StageComplete.manifest required Manifest
 field StageCompleted.manifest_sha256 required string
 field StageCompleted.zip_bytes required integer
@@ -716,7 +753,13 @@ field schedules.remove.path.name required string
 field search.find.query.q required string
 field vault.answer.path.ask required string
 field vault.asked.path.ask required string
+field vault.connect.path.source required string
 field vault.decline.path.ask required string
+field vault.disconnect.path.source required string
+field vault.disconnect.query.held optional string
+field vault.fields.path.item required string
+field vault.fields.path.source required string
+field vault.items.path.source required string
 field vault.lend.path.app required string
 field vault.lend.path.secret required string
 field vault.put.path.secret required string
@@ -1021,12 +1064,37 @@ route vault.asked accepts session
 route vault.asked path vault.asked.path
 route vault.asked query vault.asked.query
 route vault.asked response SecretAsk
+route vault.connect PUT /api/vault/links/{source}
+route vault.connect accepts nip98
+route vault.connect accepts session
+route vault.connect path vault.connect.path
+route vault.connect query vault.connect.query
+route vault.connect request Connect
+route vault.connect response Link
 route vault.decline POST /api/vault/asks/{ask}/decline
 route vault.decline accepts nip98
 route vault.decline accepts session
 route vault.decline path vault.decline.path
 route vault.decline query vault.decline.query
 route vault.decline response SecretAsk
+route vault.disconnect DELETE /api/vault/links/{source}
+route vault.disconnect accepts nip98
+route vault.disconnect accepts session
+route vault.disconnect path vault.disconnect.path
+route vault.disconnect query vault.disconnect.query
+route vault.disconnect response LinkRemoved
+route vault.fields GET /api/vault/links/{source}/items/{item}/fields
+route vault.fields accepts nip98
+route vault.fields accepts session
+route vault.fields path vault.fields.path
+route vault.fields query vault.fields.query
+route vault.fields response Fields
+route vault.items GET /api/vault/links/{source}/items
+route vault.items accepts nip98
+route vault.items accepts session
+route vault.items path vault.items.path
+route vault.items query vault.items.query
+route vault.items response Items
 route vault.lend PUT /api/vault/{secret}/apps/{app}
 route vault.lend accepts nip98
 route vault.lend accepts session
@@ -1053,6 +1121,12 @@ route vault.remove accepts session
 route vault.remove path vault.remove.path
 route vault.remove query vault.remove.query
 route vault.remove response SecretRemoved
+route vault.sources GET /api/vault/sources
+route vault.sources accepts nip98
+route vault.sources accepts session
+route vault.sources path vault.sources.path
+route vault.sources query vault.sources.query
+route vault.sources response Sources
 type AddSchedule in object closed
 type AnswerAsk in object closed
 type AppUse both object closed
@@ -1069,12 +1143,16 @@ type ChannelRecord out object
 type CodeStatus out object
 type Command out object
 type CommandKind out enum open
+type Connect in object closed
 type Counts out object
+type DisabledLink out object
 type DismissNotice in object closed
 type Docked out object
 type Done out object
 type ErrorBody out object
 type ErrorCode out enum open
+type Field out object
+type Fields out object
 type FireSchedule in object closed
 type FragmentKind out enum open
 type FragmentList out object
@@ -1084,9 +1162,13 @@ type Handoff in object closed
 type HandoffItem in object closed
 type Has in object
 type IdentityKind out enum
+type Item out object
+type Items out object
 type LeftBehind both object
 type Lend both object closed
 type LendSecret in object closed
+type Link out object
+type LinkRemoved out object
 type LinkShut out enum
 type ListWatchFrame out union(type) open
 type ListWatchFrame.changed out object
@@ -1200,6 +1282,7 @@ type SecretAsk out object
 type SecretKind both enum
 type SecretList out object
 type SecretRemoved out object
+type SecretSource both object closed
 type Seen out object
 type SetArchived in object
 type SetDock in object
@@ -1207,6 +1290,9 @@ type SetMicrophone in object
 type SetPinned in object
 type Sharing out object
 type Sizes in object
+type Source out object
+type SourceInfo out object
+type Sources out object
 type StageComplete in object
 type StageCompleted out object
 type StageCopied out object
@@ -1312,8 +1398,16 @@ type vault.ask.path in object
 type vault.ask.query in object
 type vault.asked.path in object
 type vault.asked.query in object
+type vault.connect.path in object
+type vault.connect.query in object
 type vault.decline.path in object
 type vault.decline.query in object
+type vault.disconnect.path in object
+type vault.disconnect.query in object
+type vault.fields.path in object
+type vault.fields.query in object
+type vault.items.path in object
+type vault.items.query in object
 type vault.lend.path in object
 type vault.lend.query in object
 type vault.list.path in object
@@ -1322,6 +1416,8 @@ type vault.put.path in object
 type vault.put.query in object
 type vault.remove.path in object
 type vault.remove.query in object
+type vault.sources.path in object
+type vault.sources.query in object
 value AskState declined
 value AskState expired
 value AskState saved

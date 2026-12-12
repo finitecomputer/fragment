@@ -517,6 +517,20 @@
         "x-fragment-direction": "out",
         "x-fragment-open": true
       },
+      "Connect": {
+        "additionalProperties": false,
+        "description": "Connect a source using its setup token. Its derived Debug contains the token for the wire checker. Never log one.",
+        "properties": {
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "Counts": {
         "properties": {
           "events": {
@@ -542,6 +556,32 @@
           "files",
           "events",
           "members"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "DisabledLink": {
+        "description": "A retained connection for a source this deployment no longer offers.",
+        "properties": {
+          "at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "label": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "label",
+          "at",
+          "revision"
         ],
         "type": "object",
         "x-fragment-direction": "out"
@@ -744,6 +784,46 @@
         ],
         "x-fragment-direction": "out",
         "x-fragment-open": true
+      },
+      "Field": {
+        "description": "A field label and the opaque reference used to bind it.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "label"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "Fields": {
+        "description": "Bindable fields and optional website host hints for one item.",
+        "properties": {
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/Field"
+            },
+            "type": "array"
+          },
+          "hosts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "fields",
+          "hosts"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
       },
       "FireSchedule": {
         "additionalProperties": false,
@@ -1028,6 +1108,39 @@
         "type": "string",
         "x-fragment-direction": "out"
       },
+      "Item": {
+        "description": "An item title and the opaque ID used to browse its fields.",
+        "properties": {
+          "item": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item",
+          "title"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "Items": {
+        "description": "The available items from the connected vault.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "LeftBehind": {
         "properties": {
           "bytes": {
@@ -1085,6 +1198,41 @@
         ],
         "type": "object",
         "x-fragment-direction": "in"
+      },
+      "Link": {
+        "description": "The safe part of a connection, as seen by its person.",
+        "properties": {
+          "at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "label": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "at",
+          "revision"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "LinkRemoved": {
+        "description": "Whether a connection was removed.",
+        "properties": {
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
       },
       "LinkShut": {
         "description": "Why a fragment's link and public stay shut (FIN-615 PR 18): the one\nreason, decided in its own cell (`FragmentCell::link_shut`), that its\nvisibility refuses them with, its status says and its share sheet shows.",
@@ -3055,6 +3203,18 @@
             },
             "type": "array"
           },
+          "from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretSource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "An external field held in a connected password manager, instead of a\nlocal `value` (choose at most one; neither keeps whatever is held)."
+          },
           "held": {
             "default": null,
             "description": "The secret as its writer last read it (`Secret::revision`), or\n`none` for a name not kept: one that changed since is refused (409)\nand nothing is written. None, it is set whatever is held.",
@@ -3672,6 +3832,18 @@
             },
             "type": "array"
           },
+          "from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretSource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "When set, the secret resolves from a connected external password\nmanager instead of a locally sealed value."
+          },
           "hosts": {
             "items": {
               "type": "string"
@@ -3801,6 +3973,28 @@
         ],
         "type": "object",
         "x-fragment-direction": "out"
+      },
+      "SecretSource": {
+        "additionalProperties": false,
+        "description": "The external field a secret resolves from when its agent or app uses it.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "ref",
+          "label"
+        ],
+        "type": "object",
+        "x-fragment-direction": "both"
       },
       "Seen": {
         "description": "`PUT /api/fragments/{name}/seen`'s answer: the signer has seen the\nfragment's messages their search holds, so its row counts none unread.",
@@ -3952,6 +4146,89 @@
         ],
         "type": "object",
         "x-fragment-direction": "in"
+      },
+      "Source": {
+        "description": "A configured source, with connection metadata when linked.",
+        "properties": {
+          "info": {
+            "$ref": "#/components/schemas/SourceInfo"
+          },
+          "link": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Link"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "info"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SourceInfo": {
+        "description": "Setup instructions installed by the deployment for one source.",
+        "properties": {
+          "disconnect_note": {
+            "type": "string"
+          },
+          "setup_steps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "setup_url": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "token_label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "title",
+          "setup_url",
+          "setup_steps",
+          "token_label",
+          "disconnect_note"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "Sources": {
+        "description": "The password managers available in the person's Settings.",
+        "properties": {
+          "disabled": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/DisabledLink"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/Source"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
       },
       "StageComplete": {
         "description": "`POST …/complete`: the stage's manifest, for its zip made whole from\nthe parts taken (their bytes in all its `zip_bytes`; R2 refuses a part\nbut the last under `PART_MIN_BYTES`), the manifest written last. The\nsame complete again answers the same; one cut off between the zip and\nits manifest is not made again (its attempt stalls, and the next stages\nafresh).",
@@ -10115,6 +10392,679 @@
         ]
       }
     },
+    "/api/vault/links/{source}": {
+      "delete": {
+        "operationId": "vault.disconnect",
+        "parameters": [
+          {
+            "description": "An adapter source offered by the deployment.",
+            "in": "path",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The link as its disconnector last read it (`Link::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.",
+            "in": "query",
+            "name": "held",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkRemoved"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Disconnects a vault source. The person's external secret bindings remain.",
+        "tags": [
+          "vault"
+        ]
+      },
+      "put": {
+        "operationId": "vault.connect",
+        "parameters": [
+          {
+            "description": "An adapter source offered by the deployment.",
+            "in": "path",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Connect"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Link"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`, `not_connected`",
+            "x-fragment-codes": [
+              "forbidden",
+              "not_connected"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Connects a token to the person's vault source.",
+        "tags": [
+          "vault"
+        ]
+      }
+    },
+    "/api/vault/links/{source}/items": {
+      "get": {
+        "operationId": "vault.items",
+        "parameters": [
+          {
+            "description": "An adapter source offered by the deployment.",
+            "in": "path",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Items"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`, `not_connected`",
+            "x-fragment-codes": [
+              "forbidden",
+              "not_connected"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lists items from the connected vault.",
+        "tags": [
+          "vault"
+        ]
+      }
+    },
+    "/api/vault/links/{source}/items/{item}/fields": {
+      "get": {
+        "operationId": "vault.fields",
+        "parameters": [
+          {
+            "description": "An adapter source offered by the deployment.",
+            "in": "path",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An item ID returned by the adapter.",
+            "in": "path",
+            "name": "item",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Fields"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`, `not_connected`",
+            "x-fragment-codes": [
+              "forbidden",
+              "not_connected"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lists bindable fields and website host hints for one item.",
+        "tags": [
+          "vault"
+        ]
+      }
+    },
+    "/api/vault/sources": {
+      "get": {
+        "operationId": "vault.sources",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sources"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lists the deployment's password managers and the person's connection to each.",
+        "tags": [
+          "vault"
+        ]
+      }
+    },
     "/api/vault/{secret}": {
       "delete": {
         "operationId": "vault.remove",
@@ -10296,9 +11246,10 @@
                 }
               }
             },
-            "description": "`forbidden`",
+            "description": "`forbidden`, `not_connected`",
             "x-fragment-codes": [
-              "forbidden"
+              "forbidden",
+              "not_connected"
             ]
           },
           "409": {
@@ -10349,7 +11300,7 @@
             "session": []
           }
         ],
-        "summary": "Sets a secret, whole: its value (sealed, never answered), the hosts it may go to, where it goes on a request, and the agents that may use it.",
+        "summary": "Sets a secret, whole: its value (sealed, never answered) or external source reference, the hosts it may go to, where it goes on a request, and the agents and apps that may use it.",
         "tags": [
           "vault"
         ]

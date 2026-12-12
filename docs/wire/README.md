@@ -453,6 +453,15 @@ A person's secrets, which their agents use without holding: set and listed by th
 - Answer: [`SecretAsk`](#secretask)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
+#### `vault.connect`
+
+`PUT /api/vault/links/{source}`: Connects a token to the person's vault source.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`Connect`](#connect)
+- Answer: [`Link`](#link)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`, `not_connected`; 404 `not_found`; 409 `conflict`; 429 `rate_limited`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`
+
 #### `vault.decline`
 
 `POST /api/vault/asks/{ask}/decline`: The person's Decline of an ask; again, it answers as the ask stands.
@@ -460,6 +469,31 @@ A person's secrets, which their agents use without holding: set and listed by th
 - Credentials: NIP-98, the shell's session
 - Answer: [`SecretAsk`](#secretask)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `vault.disconnect`
+
+`DELETE /api/vault/links/{source}`: Disconnects a vault source. The person's external secret bindings remain.
+
+- Credentials: NIP-98, the shell's session
+- Query `held` (`string`, optional): The link as its disconnector last read it (`Link::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.
+- Answer: [`LinkRemoved`](#linkremoved)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
+
+#### `vault.fields`
+
+`GET /api/vault/links/{source}/items/{item}/fields`: Lists bindable fields and website host hints for one item.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`Fields`](#fields)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`, `not_connected`; 404 `not_found`; 429 `rate_limited`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`
+
+#### `vault.items`
+
+`GET /api/vault/links/{source}/items`: Lists items from the connected vault.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`Items`](#items)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`, `not_connected`; 404 `not_found`; 429 `rate_limited`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`
 
 #### `vault.lend`
 
@@ -480,12 +514,12 @@ A person's secrets, which their agents use without holding: set and listed by th
 
 #### `vault.put`
 
-`PUT /api/vault/{secret}`: Sets a secret, whole: its value (sealed, never answered), the hosts it may go to, where it goes on a request, and the agents that may use it.
+`PUT /api/vault/{secret}`: Sets a secret, whole: its value (sealed, never answered) or external source reference, the hosts it may go to, where it goes on a request, and the agents and apps that may use it.
 
 - Credentials: NIP-98, the shell's session
 - Body: [`PutSecret`](#putsecret)
 - Answer: [`Secret`](#secret)
-- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`, `not_connected`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
 
 #### `vault.remove`
 
@@ -495,6 +529,14 @@ A person's secrets, which their agents use without holding: set and listed by th
 - Query `held` (`string`, optional): The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.
 - Answer: [`SecretRemoved`](#secretremoved)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
+
+#### `vault.sources`
+
+`GET /api/vault/sources`: Lists the deployment's password managers and the person's connection to each.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`Sources`](#sources)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
 ## Shapes
 
@@ -663,6 +705,14 @@ out, open. What a command asks. Open (`x-fragment-open`, docs/wire): the mover l
 
 Values: `stop_and_stage`, `retire`, `restart`.
 
+### `Connect`
+
+in, closed. Connect a source using its setup token. Its derived Debug contains the token for the wire checker. Never log one.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `token` | `string` | required |  |
+
 ### `Counts`
 
 out. 
@@ -672,6 +722,17 @@ out.
 | `events` | `integer` | required | Records of its `events` channel. |
 | `files` | `integer` | required | Files at main. |
 | `members` | `integer` | required | Its members. |
+
+### `DisabledLink`
+
+out. A retained connection for a source this deployment no longer offers.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `at` | `integer` | required |  |
+| `label` | `string` | required |  |
+| `revision` | `string` | required |  |
+| `source` | `string` | required |  |
 
 ### `DismissNotice`
 
@@ -714,6 +775,24 @@ out.
 out, open. Every refusal the platform answers with, as `{"error": code, "message"}`. Open (`x-fragment-open`, docs/wire): a code this reader does not know is read by its HTTP status (the CLI's `Resp::refusal`), so one is added without breaking a shipped client.
 
 Values: `invalid_request`, `unauthenticated`, `forbidden`, `not_found`, `unknown_operation`, `no_code`, `already_exists`, `conflicting_body`, `conflict`, `too_large`, `app_failed`, `rate_limited`, `host_failed`, `upstream_failed`, `registry_unavailable`, `budget_used_up`, `storage_full`, `node_full`, `wont_wake`, `not_connected`, `schema_refused`, `deploying`.
+
+### `Field`
+
+out. A field label and the opaque reference used to bind it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `label` | `string` | required |  |
+| `ref` | `string` | required |  |
+
+### `Fields`
+
+out. Bindable fields and optional website host hints for one item.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `fields` | `array` of [`Field`](#field) | required |  |
+| `hosts` | `array` of `string` | required |  |
 
 ### `FireSchedule`
 
@@ -806,6 +885,23 @@ out. What an identity is (docs/cloudflare-v1.md, R15). A fragment's own key stay
 
 Values: `person`, `agent`.
 
+### `Item`
+
+out. An item title and the opaque ID used to browse its fields.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `item` | `string` | required |  |
+| `title` | `string` | required |  |
+
+### `Items`
+
+out. The available items from the connected vault.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `items` | `array` of [`Item`](#item) | required |  |
+
 ### `LeftBehind`
 
 both. 
@@ -832,6 +928,24 @@ in, closed. `PUT /api/vault/{secret}/apps/{app}`: the secret lent to `app` under
 | field | type | | |
 | --- | --- | --- | --- |
 | `key` | `string` | required | The secret's name in the app's code (`^[A-Z][A-Z0-9_]{0,63}$`). |
+
+### `Link`
+
+out. The safe part of a connection, as seen by its person.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `at` | `integer` | required |  |
+| `label` | `string` | required |  |
+| `revision` | `string` | required |  |
+
+### `LinkRemoved`
+
+out. Whether a connection was removed.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `removed` | `boolean` | required |  |
 
 ### `LinkShut`
 
@@ -1368,6 +1482,7 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 | --- | --- | --- | --- |
 | `agents` | `array` of `string` | required | The agents that may use it, each by its fragment's name (Paul, 2026-11-09: per agent). With `apps`, at least one between them. |
 | `apps` | `array` of [`AppUse`](#appuse) | optional | The apps that may use it, each under the name its code fills (FIN-615, PR 12: per app, as per agent). |
+| `from` | [`SecretSource`](#secretsource) or `null` | optional | An external field held in a connected password manager, instead of a local `value` (choose at most one; neither keeps whatever is held). |
 | `held` | `string` or `null` | optional | The secret as its writer last read it (`Secret::revision`), or `none` for a name not kept: one that changed since is refused (409) and nothing is written. None, it is set whatever is held. |
 | `hosts` | `array` of `string` | required | The only hosts it is ever sent to (exact DNS names); none, it is parked and fills nothing. |
 | `place` | [`Place`](#place) | optional | Where it goes on a request; none, `Authorization: Bearer {}`. |
@@ -1561,6 +1676,7 @@ out. A secret as its person reads it: everything but its value.
 | --- | --- | --- | --- |
 | `agents` | `array` of `string` | required |  |
 | `apps` | `array` of [`AppUse`](#appuse) | optional |  |
+| `from` | [`SecretSource`](#secretsource) or `null` | optional | When set, the secret resolves from a connected external password manager instead of a locally sealed value. |
 | `hosts` | `array` of `string` | required |  |
 | `lives` | [`Lives`](#lives) | required | The life each agent and app it names was granted in (FIN-678); none in a secret kept before lives were. |
 | `name` | `string` | required |  |
@@ -1602,6 +1718,16 @@ out. `DELETE /api/vault/{secret}`: whether there was one to remove.
 | --- | --- | --- | --- |
 | `name` | `string` | required |  |
 | `removed` | `boolean` | required |  |
+
+### `SecretSource`
+
+both, closed. The external field a secret resolves from when its agent or app uses it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `label` | `string` | required |  |
+| `ref` | `string` | required |  |
+| `source` | `string` | required |  |
 
 ### `Seen`
 
@@ -1667,6 +1793,37 @@ in. An old agent's bytes by class, as the one classifier counts them (the staged
 | `move` | `integer` | required | What is staged: history, work, owned brains and sites. |
 | `total` | `integer` | required |  |
 | `work` | `integer` | required |  |
+
+### `Source`
+
+out. A configured source, with connection metadata when linked.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `info` | [`SourceInfo`](#sourceinfo) | required |  |
+| `link` | [`Link`](#link) or `null` | optional |  |
+
+### `SourceInfo`
+
+out. Setup instructions installed by the deployment for one source.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `disconnect_note` | `string` | required |  |
+| `setup_steps` | `array` of `string` | required |  |
+| `setup_url` | `string` | required |  |
+| `source` | `string` | required |  |
+| `title` | `string` | required |  |
+| `token_label` | `string` | required |  |
+
+### `Sources`
+
+out. The password managers available in the person's Settings.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `disabled` | `array` of [`DisabledLink`](#disabledlink) | optional |  |
+| `sources` | `array` of [`Source`](#source) | required |  |
 
 ### `StageComplete`
 
