@@ -54,8 +54,12 @@ fn run(s: &mut Suite, api: &Api, hermes: bool) -> Result<()> {
     let assigned = api.signed(&owner, "PUT", &host, None)?;
     let id = assigned.body["identity"].as_str().context("agent identity")?;
     ensure!(api.signed(&owner, "DELETE", &host, None)?.status == 200, "detach platform host");
-    let files = json!({"key":"external", "message":"Run externally", "files":[{"path":"agent.json","text":json!({"runtime":"external"}).to_string()}]});
-    ensure!(api.signed(&owner, "POST", &format!("/api/f/{name}/files"), Some(&files))?.status == 200, "mark the detached agent");
+    let runtime = |agent: &str, value: &str| -> Result<()> {
+        let files = json!({"key":"runtime", "message":"Set runtime", "files":[{"path":"agent.json","text":json!({"runtime":value}).to_string()}]});
+        ensure!(api.signed(&owner, "POST", &format!("/api/f/{agent}/files"), Some(&files))?.status == 200, "set {value} runtime");
+        Ok(())
+    };
+    runtime(name, "external")?;
     let avatar = faces::blue();
     let (pictured, _) = faces::set_face(api, &owner, name, None, Some(Some(&avatar)), None)?;
     ensure!(pictured.status == 200, "set agent picture");
@@ -81,6 +85,7 @@ fn run(s: &mut Suite, api: &Api, hermes: bool) -> Result<()> {
         let peer = api.create_with(&owner, json!({"label":"finite","template":"agent","title":"Finite"}))?;
         let fragment = peer.body["name"].as_str().context("Finite agent")?;
         let hosted = api.signed(&owner, "PUT", &format!("/api/platform/agents/{fragment}"), None)?;
+        runtime(fragment, "finite")?;
         hosted.body["identity"].as_str().context("Finite agent identity")?.to_owned()
     };
     let relay = Relay { api, key: &key, id, name, chat, owner: &owner_id, peer: &peer, life: fragment_devstack::random_hex(16) };
@@ -157,6 +162,12 @@ fn run(s: &mut Suite, api: &Api, hermes: bool) -> Result<()> {
     ensure!(b.until(&settings, &authorized, WAIT), "external signing key in native Settings");
     b.reload(&settings)?;
     ensure!(b.until(&settings, &authorized, WAIT), "external agent survives a page reload");
+    let peers = "document.querySelectorAll('#settings-page .agent-setting').length === 2";
+    ensure!(b.until(&settings, peers, WAIT), "the peer appears beside the external agent");
+    if !hermes {
+        let hidden = "![...document.querySelectorAll('#settings-page .agent-setting [data-offer]')].some((el) => !el.hidden)";
+        ensure!(b.until(&settings, hidden, WAIT), "the platform agent offers no computer controls");
+    }
     let native =
         b.eval(&settings, &format!("{panel}.innerText.includes('Grok') && !{panel}.querySelector('[data-offer], [data-edit-agent], [data-diagnose], [data-remove-agent]')"))?;
     s.ok("Settings shows the external agent without hosted controls", native == true, &native);
@@ -165,6 +176,8 @@ fn run(s: &mut Suite, api: &Api, hermes: bool) -> Result<()> {
         for scheme in ["light", "dark"] {
             b.color_scheme(&settings, scheme)?;
             b.eval(&settings, &format!("({panel}.closest('section').scrollIntoView({{block:'start',behavior:'instant'}}), true)"))?;
+            let settled = "document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)";
+            ensure!(b.until(&settings, settled, WAIT), "Settings finished changing theme");
             b.screenshot(&settings, &shots.join(format!("settings-{width}-{scheme}.png")))?;
         }
     }
