@@ -545,7 +545,9 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     }
     return s;
   }
-  function providerCard(p, offered, agents, uses, month) {
+  // `providers`, every provider listed; named so as not to hide `offered(p)`,
+  // one provider's accesses
+  function providerCard(p, providers, agents, uses, month) {
     const name = providerLabel(p);
     const card = el("article", "provider");
     card.dataset.provider = p.provider;
@@ -792,7 +794,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
           if (!lock.take()) return;
           const visit = asks.now("settings");
           openSheet = { provider: p.provider, visit };
-          const all = offered.map((x) => x.provider);
+          const all = providers.map((x) => x.provider);
           const now = a.connections ?? all;
           const next = allowed ? now.filter((x) => x !== p.provider) : [...new Set([...now, p.provider])];
           const list = all.every((x) => next.includes(x)) ? null : next;

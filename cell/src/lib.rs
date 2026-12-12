@@ -377,7 +377,8 @@ pub(crate) async fn registry_round_trip(env: &Env, path: &str, body: String) -> 
     // refusal of this release alone is asked again: that one acted on nothing.
     let mut resp = match routed::send_again(env, "REGISTRY", registry::NAME, make).await {
         Ok(resp) => resp,
-        Err(e) if e.code == ErrorCode::Deploying => return Err(e),
+        // a deploy under way, or a server too busy to run it: said as they are
+        Err(e) if matches!(e.code, ErrorCode::Deploying | ErrorCode::NodeFull) => return Err(e),
         Err(e) => return Err(registry_unavailable(e.message)),
     };
     let status = resp.status_code();

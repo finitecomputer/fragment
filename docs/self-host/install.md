@@ -1,7 +1,9 @@
 # Install
 
-This guide installs Fragment on Studio A, step by step. Each step ends
-with a check. Don't go on until the check passes; if it fails, look in
+This guide installs Fragment on Studio A, step by step, then says how
+to add a Mac for agents' computers
+([Another Mac for agents' computers](#another-mac-for-agents-computers)).
+Each step ends with a check. Don't go on until the check passes; if it fails, look in
 [troubleshoot.md](troubleshoot.md).
 
 Have everything in [prepare.md](prepare.md) ready first.
@@ -27,6 +29,7 @@ on the Mac is shared into the box.
 | `apps.example.net` | Your apps' domain (each app is `<name>.apps.example.net`) |
 | `models.example.net` | Your own model servers' name, if you run any (Step 10) |
 | `TAILNET_IP` | Studio A's tailnet address, 100.x.y.z (Step 1) |
+| `STUDIO_B_IP` | The tailnet address of a Mac you add for agents' computers ([Another Mac](#another-mac-for-agents-computers)) |
 | `<tailnet>` | Your tailnet's DNS name, such as `tail1234.ts.net` (admin console, DNS) |
 
 ## Step 0. macOS (each Mac)
@@ -129,10 +132,12 @@ Every later `limactl` command on the Mac relies on that line.
 
 Write `~/fragment-box/box.yaml`. Size `cpus`,
 `memory` and `disk` from [prepare.md](prepare.md#hardware). The image is
-pinned by its digest. Nothing on the Mac is shared in, and only the front
-door's port, 8791, leaves the VM, and only to the Mac's own loopback
-address. pf sends the tailnet's port 443 there
-([Step 8](#step-8-the-front-door)), so the VM never waits for Tailscale:
+pinned by its digest. Nothing on the Mac is shared in, and only two
+ports leave the VM, and only to the Mac's own loopback address: the
+front door's, 8791, and 7301, where Macs you add hand their agents'
+computers' requests back to Fragment. pf sends the tailnet's ports 443
+and 7301 there ([Step 8](#step-8-the-front-door)), so the VM never waits
+for Tailscale:
 
 ```yaml
 minimumLimaVersion: "2.0.0"
@@ -153,6 +158,9 @@ portForwards:
   - guestPort: 8791
     hostIP: "127.0.0.1"
     hostPort: 8791
+  - guestPort: 7301
+    hostIP: "127.0.0.1"
+    hostPort: 7301
   - guestPortRange: [1, 65535]
     guestIP: "0.0.0.0"
     ignore: true
@@ -222,11 +230,13 @@ sandcastle's `docs/mac.md` (github.com/finitecomputer/sandcastle, branch
 
 - build sandcastle from `main` at the commit your Fragment release's
   notes name ([Step 6](#step-6-fragment)), and
-  libkrun and libkrunfw at its pins;
+  libkrun and libkrunfw at its pins. Its step 5 builds the engine and
+  the placer (`sandcastle-placer`, below);
 - install them owned by root under `/opt/sandcastle`;
 - run the engine as the `sandcastle-engine` systemd service.
 
-Skip its step 7. Fragment talks to the engine's socket directly.
+Skip its step 7: Fragment reaches this engine through the placer
+(below), and computers on other Macs come to it through their nodes.
 
 Set these in `/etc/sandcastle/engine.json`. Keep the file owned by root
 and readable by everyone (`0644`, as `docs/mac.md` writes it): it holds
@@ -235,7 +245,10 @@ no secrets, and `fragment-box check` reads it as `fragment`.
 - `client_uid` and `client_gid`: the `fragment` user's ids in the box
   (`id -u`, `id -g`; Lima gives it the Mac user's, such as 501).
 - `memory_mib_max`: the computers' budget, the box's memory less 8 GB, in
-  MiB ([prepare.md](prepare.md#hardware)).
+  MiB ([prepare.md](prepare.md#hardware)). The rest is for chats, pages
+  and apps, and 2 GiB of it for the system. `fragment-box check` shows
+  this split, and refuses a budget that leaves chats and pages less than
+  2 GiB.
 - `front_door`: sends the box's own names on port 443 to nginx in the
   box, on a port nginx keeps for agents' computers (8443, Step 8), so
   agents can open your platform and apps:
@@ -281,6 +294,66 @@ sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
 - `sudo grep -c page_reporting /etc/sandcastle/engine.json` prints `0`;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
+
+**The placer.** Fragment reaches the engine through sandcastle's placer.
+It starts each agent's computer on the Mac with the most room for it,
+and keeps the record of where each one runs. Until you add a Mac
+([Another Mac for agents' computers](#another-mac-for-agents-computers)),
+that is always this one. In the box, write its settings:
+
+```sh
+sudo install -d -m 0755 /etc/sandcastle-placer
+sudo tee /etc/sandcastle-placer/placer.json >/dev/null <<'EOF'
+{
+  "listen": "/run/sandcastle-placer",
+  "state_dir": "/var/lib/sandcastle-placer",
+  "egress_listen": "127.0.0.1:7301",
+  "engines": [
+    { "id": "studio-a", "socket": "/var/lib/sandcastle/engine.sock" }
+  ]
+}
+EOF
+```
+
+The file holds no secrets: keep it root's, readable by everyone.
+`egress_listen` is where Macs you add hand their computers' requests
+back to Fragment, through the VM's port 7301 (Step 2).
+
+The placer runs as `fragment`, the engine's client. Write
+`/etc/systemd/system/sandcastle-placer.service`, with the user and group
+`id -un; id -gn` print:
+
+```ini
+[Unit]
+Description=sandcastle placer
+After=network-online.target sandcastle-engine.service
+Wants=network-online.target sandcastle-engine.service
+
+[Service]
+User=fragment
+Group=fragment
+ExecStart=/opt/sandcastle/bin/sandcastle-placer serve --config /etc/sandcastle-placer/placer.json
+RuntimeDirectory=sandcastle-placer
+StateDirectory=sandcastle-placer
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl enable --now sandcastle-placer
+```
+
+**Check** the placer too:
+
+- `journalctl -u sandcastle-placer -n 5` says `serving
+  /run/sandcastle-placer`, then `studio-a` and `intercepts on
+  127.0.0.1:7301`;
+- `curl -s --unix-socket /run/sandcastle-placer/engine.sock
+  http://placer/v1/health | jq -c '.placer.engines[] | [.id, .reach]'`
+  prints `["studio-a","up"]`.
 
 ## Step 5. celld
 
@@ -700,15 +773,21 @@ sudo nginx -t && sudo systemctl restart nginx
 ```
 
 **pf, on the Mac.** pf sends the tailnet's port 443 to the VM's port
-8791 on the Mac's loopback, and lets nothing else reach 8791. Write
+8791 on the Mac's loopback, and the tailnet's port 7301 to the VM's 7301
+(Step 2), and lets nothing else reach either. Write
 `/etc/pf.anchors/fragment-box`, with `TAILNET_IP` replaced:
 
 ```
 rdr inet proto tcp from any to TAILNET_IP port 443 -> 127.0.0.1 port 8791
-pass in quick on lo0 proto tcp from any to any port 8791
-pass in quick proto tcp from 100.64.0.0/10 to 127.0.0.1 port 8791
-block drop in quick proto tcp from any to any port 8791
+rdr inet proto tcp from any to TAILNET_IP port 7301 -> 127.0.0.1 port 7301
+pass in quick on lo0 proto tcp from any to any port { 8791, 7301 }
+pass in quick proto tcp from 100.64.0.0/10 to 127.0.0.1 port { 8791, 7301 }
+block drop in quick proto tcp from any to any port { 8791, 7301 }
 ```
+
+Your tailnet's rules let only the Macs you add reach port 7301
+([prepare.md](prepare.md#tailscale)), and the placer believes only what
+each one signs.
 
 A LaunchDaemon loads it at every boot. Write
 `/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist`:
@@ -739,14 +818,14 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 
 **Check:**
 
-- on the Mac, `sudo pfctl -a com.apple/fragment-box -s nat` shows the
-  `rdr` line;
+- on the Mac, `sudo pfctl -a com.apple/fragment-box -s nat` shows both
+  `rdr` lines;
 - from a tailnet device, `curl -sS -o /dev/null -w '%{http_code}\n'
   https://chat.example.net/` prints `502` (nginx answers with a valid
   certificate; the stack isn't running yet). It prints `200` after
   Step 11;
 - from another machine on your office network, Studio A's LAN address
-  refuses ports 443 and 8791;
+  refuses ports 443, 8791 and 7301;
 - in the box, `sudo systemctl start fragment-box-cert` logs "nginx
   serves: serial=…": Step 7's certificate, and the renewal sees it.
 
@@ -912,8 +991,8 @@ in each file's path:
     },
     "vouched_domains": ["example.com"]
   },
-  // the engine's socket (Step 4)
-  "engine": "/var/lib/sandcastle/engine.sock",
+  // the placer's socket, in front of the engine (Step 4)
+  "engine": "/run/sandcastle-placer/engine.sock",
   // the code store (Step 6)
   "codestore": {
     "url": "https://code.example.net",
@@ -951,8 +1030,8 @@ Write `/etc/systemd/system/fragment-box.service`, with the user and group
 ```ini
 [Unit]
 Description=Fragment
-After=network-online.target sandcastle-engine.service macrofiche.service nginx.service tsidp.service
-Wants=network-online.target sandcastle-engine.service macrofiche.service
+After=network-online.target sandcastle-engine.service sandcastle-placer.service macrofiche.service nginx.service tsidp.service
+Wants=network-online.target sandcastle-engine.service sandcastle-placer.service macrofiche.service
 
 [Service]
 User=fragment
@@ -1149,8 +1228,8 @@ rm ~/chat.finite.fragment-box-vm.plist
   `box` as `Running`;
 - on the Mac, `grep fragment-box-vm: ~/fragment-box/vm.log | tail -1`
   says `watching the VM's process` and a number;
-- in the box, `systemctl is-active sandcastle-engine macrofiche nginx
-  tsidp fragment-box` prints `active` five times;
+- in the box, `systemctl is-active sandcastle-engine sandcastle-placer
+  macrofiche nginx tsidp fragment-box` prints `active` six times;
 - in the box, `journalctl -u fragment-box | grep -c SELF-FENCE` prints
   `0`;
 - `https://chat.example.net/` answers `200` from a tailnet device;
@@ -1540,3 +1619,277 @@ doesn't come back, see
   schedule.
 - Tell your people what works differently on your own Macs
   ([README.md](README.md#what-works-differently-on-your-own-macs)).
+
+## Another Mac for agents' computers
+
+Each Mac you add runs more agents' computers, so more agents can be
+awake at once ([prepare.md](prepare.md#what-each-mac-does)). Add one at
+any time after the install. Here it is Studio B. Give each further Mac
+its own name in place of `studio-b`, and its own tailnet address in
+place of `STUDIO_B_IP`. Add its rules to your tailnet policy first
+([prepare.md](prepare.md#tailscale)).
+
+Studio A's box must take port 7301 from the tailnet: Studio B's
+computers save their work, and reach Fragment, through it. A box
+installed before it had a placer adds port 7301 at a planned VM restart
+([operate.md](operate.md#upgrades)). On Studio A, check that `sudo pfctl
+-a com.apple/fragment-box -s nat` shows an `rdr` line for port 7301, and
+that `lsof -nP -iTCP:7301 -sTCP:LISTEN` shows `127.0.0.1:7301`.
+
+### On Studio B: macOS, Tailscale and a VM
+
+Steps 0 and 1, as for Studio A. Then Step 2, with these changes:
+
+- the VM is called `computers`: write `~/fragment-box/computers.yaml`,
+  and start it with `limactl start --name=computers --tty=false
+  ./computers.yaml`;
+- its `memory` is the Mac's less 16 GB, and its `disk` is `"200GiB"`;
+- only port 7300 leaves it, where Studio A reaches its computers:
+
+  ```yaml
+  portForwards:
+    - guestPort: 7300
+      hostIP: "127.0.0.1"
+      hostPort: 7300
+    - guestPortRange: [1, 65535]
+      guestIP: "0.0.0.0"
+      ignore: true
+    - guestPortRange: [1, 65535]
+      guestIP: "127.0.0.1"
+      ignore: true
+  ```
+
+In the VM (`limactl shell computers`), Step 3, as written.
+
+**Check:** as Step 2's, with `computers` in place of `box`.
+
+### In Studio B's VM: the engine and the node
+
+**The engine:** Step 4's, up to the placer, with these settings in
+`/etc/sandcastle/engine.json`:
+
+- `client_uid` and `client_gid`: this VM's user's ids (`id -u`, `id -g`);
+- `memory_mib_max`: the VM's memory less 4 GB, in MiB;
+- `front_door`: the same names as Studio A's, sent to Studio A over the
+  tailnet, so these agents reach your platform and apps as Studio A's do:
+
+  ```json
+  "front_door": { "hosts": ["chat.example.net", "door.example.net", "code.example.net", "*.apps.example.net"],
+                  "ports": { "443": "TAILNET_IP:443" } }
+  ```
+
+- `trusted_images`: as on Studio A. You copy Studio A's list here below.
+
+Leave out `kernel_args`, as on Studio A. Skip Step 4's placer: Studio
+A's places computers here.
+
+**The node** offers this VM's engine to Studio A on port 7300, and
+believes only calls signed with a secret the two Macs share. Make the
+secret, without showing it:
+
+```sh
+sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /etc/sandcastle-node
+(umask 077; openssl rand -hex 32 > /etc/sandcastle-node/node.secret)
+```
+
+Write its settings, with Studio A's `TAILNET_IP`:
+
+```sh
+sudo tee /etc/sandcastle-node/node.json >/dev/null <<'EOF'
+{
+  "listen": "127.0.0.1:7300",
+  "engine": "/var/lib/sandcastle/engine.sock",
+  "ports": "/var/lib/sandcastle/ports.sock",
+  "egress": "/run/sandcastle-node/egress.sock",
+  "secret_file": "/etc/sandcastle-node/node.secret",
+  "platform": "http://TAILNET_IP:7301",
+  "labels": { "node": "studio-b" }
+}
+EOF
+```
+
+The node runs as the engine's client, as the placer does on Studio A.
+Write `/etc/systemd/system/sandcastle-node.service`, with the user and
+group `id -un; id -gn` print:
+
+```ini
+[Unit]
+Description=sandcastle node
+After=network-online.target sandcastle-engine.service
+Wants=network-online.target sandcastle-engine.service
+
+[Service]
+User=fragment
+Group=fragment
+ExecStart=/opt/sandcastle/bin/sandcastle-node serve --config /etc/sandcastle-node/node.json
+RuntimeDirectory=sandcastle-node
+NoNewPrivileges=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl enable --now sandcastle-node
+```
+
+**Check:**
+
+- `journalctl -u sandcastle-engine -n 5` says `serving on
+  /var/lib/sandcastle/engine.sock`, then `front door:` with your names
+  and `443 to TAILNET_IP:443`;
+- `journalctl -u sandcastle-node -n 5` says `serving on 127.0.0.1:7300`
+  and `to http://TAILNET_IP:7301`;
+- `curl -s -o /dev/null -w '%{http_code}\n' http://TAILNET_IP:7301/`
+  prints `404`: Studio A's placer answers, where this VM's computers'
+  saves go.
+
+### On Studio B: pf, and the VM at boot
+
+pf sends the tailnet's port 7300 to the VM's, and lets nothing else
+reach it. Write `/etc/pf.anchors/fragment-computers`, with
+`STUDIO_B_IP` replaced:
+
+```
+rdr inet proto tcp from any to STUDIO_B_IP port 7300 -> 127.0.0.1 port 7300
+pass in quick on lo0 proto tcp from any to any port 7300
+pass in quick proto tcp from 100.64.0.0/10 to 127.0.0.1 port 7300
+block drop in quick proto tcp from any to any port 7300
+```
+
+Then a LaunchDaemon that loads it at every boot,
+`/Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>chat.finite.fragment-computers-pf</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>sleep 20; /sbin/pfctl -a com.apple/fragment-computers -f /etc/pf.anchors/fragment-computers; /sbin/pfctl -E</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+```
+
+```sh
+sudo chown root:wheel /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
+sudo chmod 0644 /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
+```
+
+The VM starts at boot as Studio A's does (Step 11): the same script,
+`~/fragment-box/fragment-box-vm`, and a LaunchDaemon written as Step 11's,
+with `computers` in place of `box` in its label and its last argument:
+`chat.finite.fragment-computers-vm`. Then:
+
+```sh
+limactl stop computers
+sudo install -o root -g wheel -m 0644 ~/chat.finite.fragment-computers-vm.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-computers-vm.plist
+rm ~/chat.finite.fragment-computers-vm.plist
+```
+
+**Check:**
+
+- `sudo pfctl -a com.apple/fragment-computers -s nat` shows the `rdr`
+  line;
+- `limactl list` shows `computers` as `Running`;
+- from Studio A's box, `curl -s -o /dev/null -w '%{http_code}\n'
+  http://STUDIO_B_IP:7300/v1/health` prints `401`: the node answers, and
+  refuses a call that isn't signed;
+- from another machine on your office network, Studio B's LAN address
+  refuses port 7300.
+
+### The agents' system image list
+
+Studio B's engine trusts the same agents' system image as Studio A's.
+From a computer of yours that reaches both Macs by SSH, copy Studio A's
+list into Studio B's VM, with your Macs' MagicDNS names:
+
+```sh
+ssh fragment@<Studio A> '. ~/.zprofile; limactl shell box -- cat /etc/sandcastle/release-images.json' \
+  | ssh fragment@<Studio B> '. ~/.zprofile; limactl shell computers -- sh -c "sudo tee /etc/sandcastle/release-images.json.new >/dev/null && sudo jq -e .images /etc/sandcastle/release-images.json.new >/dev/null && sudo mv /etc/sandcastle/release-images.json.new /etc/sandcastle/release-images.json && echo copied"'
+```
+
+It prints `copied`. If it doesn't, Studio B keeps the list it had: run
+it again. Do this again at each upgrade, after `activate` and before
+Fragment starts on the new release ([operate.md](operate.md#upgrades)).
+
+**Check:** `sha256sum /etc/sandcastle/release-images.json` prints the
+same in Studio B's VM as in Studio A's box.
+
+### On Studio A: add Studio B to the placer
+
+Copy the node's secret into the box, the same way, without showing it:
+
+```sh
+ssh fragment@<Studio B> '. ~/.zprofile; limactl shell computers -- cat /etc/sandcastle-node/node.secret' \
+  | ssh fragment@<Studio A> '. ~/.zprofile; limactl shell box -- sh -c "umask 077; cat > ~/fragment-box/secrets/studio-b.secret"'
+```
+
+In the box, `wc -c < ~/fragment-box/secrets/studio-b.secret` prints
+`65`. Then add Studio B to `engines` in
+`/etc/sandcastle-placer/placer.json` (`sudo nano` it), with the box's
+home folder in the path, as in Step 11:
+
+```json
+  "engines": [
+    { "id": "studio-a", "socket": "/var/lib/sandcastle/engine.sock" },
+    { "id": "studio-b", "node": "http://STUDIO_B_IP:7300",
+      "secret_file": "/home/fragment.guest/fragment-box/secrets/studio-b.secret" }
+  ]
+```
+
+The placer reads its settings only when it starts, and Fragment must not
+be running while it restarts. In a quiet hour, since awake agents pause
+for a minute, in the box:
+
+```sh
+sudo jq -e . /etc/sandcastle-placer/placer.json >/dev/null \
+  && sudo systemctl stop fragment-box \
+  && sudo systemctl restart sandcastle-placer \
+  && sleep 10 \
+  && /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
+  && sudo systemctl start fragment-box
+```
+
+Agents' computers keep running while Fragment is stopped, and each agent
+takes its own back when Fragment starts.
+
+**Check:**
+
+- `check` prints a line for each Mac: `machine studio-a (this Mac): up`,
+  and `machine studio-b (over the tailnet): up`, each with its room for
+  computers;
+- within 10 minutes, Studio A copies the agents' system image to Studio
+  B. From then on, each computer starts on the Mac with the most room.
+  Wake a few agents (open their chats), then run `check` again: it
+  counts the computers placed on each Mac.
+
+### Taking a Mac out
+
+In the box on Studio A, in a quiet hour: remove the Mac's line from
+`engines` in `/etc/sandcastle-placer/placer.json`, then run the same
+`jq … && systemctl stop … && systemctl restart sandcastle-placer …`
+commands as above. Its computers start again on the Macs that remain,
+each from its last save, the next time its agent is used. Delete its
+secret from `~/fragment-box/secrets/`.
+
+Then, on that Mac, stop its VM and keep it from starting again:
+
+```sh
+sudo launchctl bootout system/chat.finite.fragment-computers-vm
+sudo launchctl bootout system/chat.finite.fragment-computers-pf
+sudo rm /Library/LaunchDaemons/chat.finite.fragment-computers-vm.plist /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
+```
+
+Remove its rules from your tailnet policy.
+
+**Check:** `check` no longer names it.
