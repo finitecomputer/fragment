@@ -1124,6 +1124,12 @@ impl FragmentCell {
     /// a page holds no more than one batch past its bound in memory.
     /// `more` says whether records remain past it in the direction read.
     pub(crate) fn channel_page(&self, channel: &str, after: i64, before: Option<i64>, limit: usize) -> CellResult<ChannelPage> {
+        self.channel_page_with_budget(channel, after, before, limit, limits::CHANNEL_HTTP_PAGE_MAX_BYTES)
+    }
+
+    /// A document carries smaller pages than a standalone channel read.
+    /// Both advance past at least one record and report an unfinished page.
+    pub(crate) fn channel_page_with_budget(&self, channel: &str, after: i64, before: Option<i64>, limit: usize, budget: usize) -> CellResult<ChannelPage> {
         let limit = limit.clamp(1, limits::CHANNEL_PAGE);
         let (mut records, mut bytes, mut more) = (Vec::<ChannelRecord>::new(), 0usize, false);
         let mut cursor = before.unwrap_or(after);
@@ -1134,7 +1140,7 @@ impl FragmentCell {
             let end = batch.len() < want;
             for r in batch {
                 let size = r.body.get().len();
-                if !records.is_empty() && bytes + size > limits::CHANNEL_HTTP_PAGE_MAX_BYTES {
+                if !records.is_empty() && bytes + size > budget {
                     more = true;
                     break 'page;
                 }

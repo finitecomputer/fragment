@@ -579,7 +579,10 @@ fn bound(resp: Response, ancestors: Option<&str>) -> CellResult<Response> {
     h.append("vary", "sec-fetch-dest")?;
     if let Some(ancestors) = ancestors {
         h.append("content-security-policy", &format!("frame-ancestors {ancestors}"))?;
-        h.set("cache-control", "private, no-cache")?;
+        // A private page may already forbid storage (the chat's first page).
+        if h.get("cache-control")?.as_deref() != Some("no-store") {
+            h.set("cache-control", "private, no-cache")?;
+        }
     }
     Ok(resp.with_headers(h))
 }

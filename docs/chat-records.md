@@ -600,9 +600,15 @@ above, it relies on:
 
 - **The window it reads**: the last `CHAT_LAST` records of `chat` and,
   for a viewer, the last `WORK_LAST` of `work` (the reason a menu is
-  posted again each life).
+  posted again each life). The release's members-only chat can include
+  both windows and the member list in the HTML, with the same read checks
+  as the live channels and no storage by the browser. After the live
+  hello, the page subscribes past each window's newest sequence. Without
+  those windows (including when either exceeds its byte budget), the
+  subscriptions bring them as usual.
 - **The helpers working** (`turn.helpers`): each agent's newest set,
-  read once as it opens (`fragment.newest("work")`, past any window), then
+  read as it opens (with `fragment.newest("work")` when the HTML lacks
+  the whole of `work`), then
   each set `work` brings live; shown while its `until` is ahead.
 - **The launcher's chat**: `?sent=1` shows no new chat's start, only the
   message just sent and its waiting line.

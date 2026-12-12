@@ -2135,18 +2135,20 @@ async function newChat(identity, { quiet = false, open = true } = {}) {
           if (ours()) stepMaking({ type: "renamed", by: start, name });
         }
       }
-      // made: a list read that fails says so itself (`load`: the band's
-      // Try again), and its room waits for the next (`load`: `listed`)
-      if (open) await load().catch(() => {});
-      else await load();
-    }
-    if (!open) return name;
-    // a blank chat taken again, or this one's room given up since: it
-    // opens as any chat does (an earlier room ends there: `left`)
-    if (!ours()) {
+      // Open as soon as both the create and the list have answered, in
+      // either order. The frame needs its row's permissions, but it need
+      // not wait for the rest of a refresh (or a second read of that row).
+      const listed = !!byName(name);
+      if (open && stepMaking({ type: "answered", by: start, outcome: "made", listed })) leaveSidebar();
+      if (!listed) {
+        // If the list fails, the room waits for Try again (`load`: `listed`).
+        if (open) await load().catch(() => {});
+        else await load();
+      }
+    } else if (open) {
       openChat(name);
       leaveSidebar();
-    } else if (stepMaking({ type: "answered", by: start, outcome: "made", listed: !!byName(name) })) leaveSidebar();
+    }
     return name;
   } catch (e) {
     // refused: nothing of it is left shown, and the view it was started
