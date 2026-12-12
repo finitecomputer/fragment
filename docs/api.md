@@ -515,8 +515,8 @@ same routes.
 | `GET /api/admin/log?before=` | the same | → `AdminLog {entries: [{n, at, operator, action, target, detail}], next}`, newest first: every comp, trial code, pin and ledger command; the newest 10,000 kept |
 | `POST /api/admin/objects/{class}/wake` | the same | `{id}` → `{class, id, ready: true}`: starts the platform object `id` (as Cloudflare lists it) of `class` (Registry, Principal, Ledger, Fragment, Computer) as a call would, its schema made current, and answers as a deploy's probe; refused, its `schema_refused`. An id of another class 400. Not logged: it changes nothing a call would not |
 | `POST /api/admin/trials/{id}/send` | the same | `{email}` → `{sent, to}`: mails the code and `/welcome?trial=<code>`; an ended code 400 |
-
 | `POST /api/admin/private-agent` | the same, a person signed in with an email | no body read → `PrivateAgent {url, invited}`: where their browser goes, at their own private home (below). Logged (`private-agent`). No home listed for them 404; no email 400; the home refusing or not answering 502 `upstream_failed`, its words passed on |
+
 Comps, orgs and trial codes are under Seats and orgs.
 
 ### A private agent
@@ -531,9 +531,11 @@ identity's, as an operator is (`fragment_core::private_home::home_for`).
 While homes are new, a deployment lists its operators' alone. A listed
 person's own `GET /api/identities/me` names their home's origin
 (`privateHome: {origin}`, the door's); the shell's Settings shows Add a
-private agent, and its sidebar a row that frames the home's own page,
-straight from its origin (the shell's `frame-src` names each listed home).
-Home names are random, so the list names no one.
+private agent, and its sidebar a row that opens the home's own origin in a
+tab of its own. The shell never frames a home: a page around it could
+cover it or steer its clicks, so a home is only ever its own top-level
+page, where its address shows. Home names are random, so the list names
+no one.
 
 Asked (`POST /api/admin/private-agent`), the admin asks the person's home's
 door (`POST <door>/passkeys/invites`, NIP-98 signed with that key, the body

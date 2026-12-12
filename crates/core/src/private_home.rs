@@ -29,9 +29,9 @@ const TOKEN_HEX: usize = 64;
 /// dev and the e2e), a host, no credentials, query or fragment, no
 /// trailing slash (its paths are put after it), and written as a URL
 /// writes itself (a lower-case host, no default port), since the door's
-/// own links are compared with it as text. Its origin goes into every
-/// shell's `frame-src`, so it is one a CSP source names exactly
-/// (`frames::is_origin`: no wildcard host).
+/// own links are compared with it as text. Its origin is where a
+/// person's browser goes, a page of its own, so it names one origin
+/// exactly (`frames::is_origin`: no wildcard host).
 pub fn door_ok(door: &str) -> bool {
     let Ok(u) = Url::parse(door) else { return false };
     let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
@@ -51,8 +51,8 @@ pub struct Home {
 }
 
 impl Home {
-    /// The home's own origin, its door's: where its shell is, and what a
-    /// page that frames it names (`frame-src`).
+    /// The home's own origin, its door's: where its shell is, opened in
+    /// a tab of its own (never a frame).
     pub fn origin(&self) -> String {
         Url::parse(&self.door).expect("a home's door is checked as it is read").origin().ascii_serialization()
     }
