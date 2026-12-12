@@ -612,6 +612,8 @@ out. One incoming message, the reply-all audience and its current reply.
 
 in. A send must name exactly the draft the owner saw. No caller sets recipients, sender or thread headers.
 
+`action: "ask"`. Let the agent handle this external message in its private chat.
+
 `action: "draft"`. Save a proposed reply without sending.
 
 | field | type | | |
@@ -633,13 +635,14 @@ both. The owner's opt-in. The owner's own email is always admitted when on.
 | field | type | | |
 | --- | --- | --- | --- |
 | `allowedSenders` | `array` of `string` | required |  |
+| `chat` | `string` or `null` | optional | The owner's private chat with this agent. |
 | `enabled` | `boolean` | required |  |
 
 ### `AgentMailState`
 
 out. Delivery status of one agent email.
 
-Values: `received`, `draft`, `discarded`, `sending`, `uncertain`, `sent`.
+Values: `received`, `draft`, `discarded`, `review`, `uncertain`, `sent`.
 
 ### `AgentMailbox`
 

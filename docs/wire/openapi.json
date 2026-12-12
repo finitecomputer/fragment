@@ -105,6 +105,20 @@
         "oneOf": [
           {
             "additionalProperties": false,
+            "description": "Let the agent handle this external message in its private chat.",
+            "properties": {
+              "action": {
+                "const": "ask",
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Save a proposed reply without sending.",
             "properties": {
               "action": {
@@ -165,6 +179,14 @@
             },
             "type": "array"
           },
+          "chat": {
+            "default": null,
+            "description": "The owner's private chat with this agent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "enabled": {
             "type": "boolean"
           }
@@ -182,7 +204,7 @@
           "received",
           "draft",
           "discarded",
-          "sending",
+          "review",
           "uncertain",
           "sent"
         ],

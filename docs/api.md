@@ -82,7 +82,7 @@ person's fragment so labelled.
 | `POST /api/test/door` | `{door, op, agent?, key?, text?, n?, message?, files?, bytes?, type?, sha?}`: a SimpleX door's (cell/door.mjs; `door` a connector's door id, `fragment_core::door::door_id`, or a fragment's name for a door the lever starts): `start`, `state`, `link`, `unlink`, `reply` (`files` as its connector names them), `deliveries`, `deliver` (`message` as its runner delivers one, on to its connector's inbox), `file` (`bytes`, base64, typed `type`, held as its runner gives a file → `{sha256, size}`; or `sha`: what it holds under that name, hashed again → `{sha256, size, type}`), `stop`, `kill`, `rollback`, `corrupt`, `lose`, `files` (its files' keys in the bucket, ended or not); an ended door answers all but `start` and `files` 410; on a preview, `e2e-` doors alone |
 | `POST /api/test/export` | `{identity, op, steps?}` |
 | `POST /api/test/mail` | `{to, subject, text}` → `{messageId}` |
-| `POST /api/test/inbound-email` | `{from, to, raw? \| rawBase64?}` → `{status, fragment?, wiki?, externalId?, run?, attachments?, skippedAttachments?, gmailConfirmation?, reject?}`: calls `inbound_email::deliver` with a test request of up to 4 MiB; on a preview branch, `e2e-` brains alone |
+| `POST /api/test/inbound-email` | `{from, to, raw? \| rawBase64?}` → `{status, fragment?, wiki?, externalId?, run?, attachments?, skippedAttachments?, gmailConfirmation?, reject?}`: calls `inbound_email::deliver` with a test request of up to 4 MiB; on a preview branch, `e2e-` fragments of test owners alone |
 | `POST /api/test/registry` | `{…}` |
 | `POST /api/test/migrations` | `{op, …}`: the move's object (docs/migrations.md), a local fleet's alone like the registry's: `clock {offsetMs}` moves its time, `alarm` runs its supervisor now, `answer {old, answer, agent?}` answers as the old agent's person (`later`, `never`, `ask_again`, `yes` with an agent of theirs) until their routes land, `move {old}` reads a move with its queued sweeps and routines |
 
@@ -125,6 +125,50 @@ captures via the brain's `ingest` operation (`docs/brain-ingest.md`, §5).
 | `POST /api/f/{name}/email/rotate` | owner in person | `RotateEmailForwarding {forwardingAlias?}` → `EmailChuteView`: enables forwarding if off, rotates the secret token (immediately revoking the previous address), and clears any pending `gmailConfirmation` |
 | `DELETE /api/f/{name}/email/forwarding` | owner in person | `EmailChuteView`: disables forwarding, revokes the token, and clears any pending `gmailConfirmation` |
 | `DELETE /api/f/{name}/email/confirmation` | owner in person | `EmailChuteView`: dismisses the pending private Gmail forwarding confirmation |
+
+### Agent email (FIN-1253)
+
+Settings → Agents → Email shows the address, incoming messages and replies.
+A computer-backed agent uses the same SMTP envelope router, address format
+and sender authentication as a brain's clean address. It takes no forwarding
+token. To forward a message, send a normal forward from your own address.
+
+| Route | Who | Body / Answer |
+|---|---|---|
+| `GET /api/f/{name}/mailbox?before=…` | owner in person | `AgentMailbox` with the newest message before the optional cursor and a cursor for the next older message |
+| `PUT /api/f/{name}/mailbox` | owner in person | `{enabled, chat, allowedSenders}` → `AgentMailbox`. Off by default. Turning it off discards pending work and keeps history |
+| `GET /api/f/{name}/mailbox/{id}` | owner or this agent | `AgentMail`. The agent can only read an open message while enabled |
+| `POST /api/f/{name}/mailbox/{id}` | owner or this agent | `{action:"draft",text}` → `AgentMail`. Only the owner in person can choose `ask`, `discard` or `send` (with the exact text reviewed) |
+
+The registry identifies the owner by their authenticated sender address.
+Their mail starts a routine in the named private chat. Other allowed
+addresses or domains can deliver mail for review. Only **Ask agent** starts
+their routine. A delivery repeats by sender and message fingerprint. The
+routine names an opaque message id and contains no email content. The chat
+checks its owner, membership, sharing and doors on setup, before queuing
+and when the agent asks to read. As with forwarding a document to the
+agent, review the source before asking it to work on untrusted material.
+The routine uses the agent's normal tools and credit.
+
+`fragment mail <id>` reads a message. `fragment mail <id> --draft <text>`
+proposes a reply. Outside its computer, name the agent with `--agent <name>`.
+Existing computer images can use the same signed HTTP requests. The inbox
+shows attachment names only. The agent gets plain text or the converted
+HTML body, up to the email Markdown limit.
+
+The reply goes to the authenticated sender, with other visible To and Cc
+addresses copied once, excluding the agent. Reply-To, Bcc and quoted
+recipients are ignored. The provider takes up to 50 recipients. Replies
+carry In-Reply-To and References when a usable Message-ID exists. The
+owner sees the exact audience and text. A repeated approval returns the
+sent message. A definite validation or rate refusal allows another attempt.
+A lost provider answer leaves delivery unconfirmed, so retry cannot send
+twice. Turning off the address cannot cancel a send already handed over.
+
+The deployment needs both `mail_from` and `inbound_email_domain`. Configure
+the inbound domain for both Email Routing and Email Sending, including
+when transactional mail uses another domain. Dev uses the mail fake.
+Self-hosted delivery still needs an inbound provider.
 
 ## Principals and access
 

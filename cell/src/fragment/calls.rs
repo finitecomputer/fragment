@@ -674,11 +674,23 @@ pub(crate) struct InboundEmailCall {
     pub raw_base64: String,
 }
 
+/// Permission to handle mail in a chat, checked by the chat itself.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct MailChat {
+    pub owner: String,
+    pub agent: String,
+}
+
+impl Call for MailChat {
+    const PATH: &'static str = "/call/mail-chat";
+    type Answer = bool;
+}
+
 /// Outcome of delivery. A brain includes its wiki and ingest run.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InboundEmailReply {
-    /// `"ingested"`, `"duplicate"`, `"gmail_confirmation"`, or `"rejected"`.
+    /// `"received"`, `"ingested"`, `"duplicate"`, `"gmail_confirmation"`, or `"rejected"`.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject: Option<String>,

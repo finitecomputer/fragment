@@ -97,7 +97,7 @@ export function editTenancy(current) {
   };
 }
 
-export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, primaryAgent, chats, own, me }) {
+export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, primaryAgent, chats, agentsOwnChat, own, me }) {
   // ---- an agent's name and picture (docs/api.md, "An agent's name and
   // picture"): its face's title (`retitle`) and its avatar.png, a commit to
   // main, which shows it with no deploy. Every page and the platform show
@@ -639,11 +639,11 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
           input.placeholder = "pat@example.org, @example.org";
           input.value = settings.allowedSenders.join(", ");
           label.append(input);
-          const save = async (enabled) => draw(await api("PUT", url, { enabled, allowedSenders: enabled ? input.value.split(/[,\s]+/).filter(Boolean) : settings.allowedSenders }));
+          const save = async (enabled) => draw(await api("PUT", url, { enabled, chat: agentsOwnChat(a.fragment)?.name ?? null, allowedSenders: enabled ? input.value.split(/[,\s]+/).filter(Boolean) : settings.allowedSenders }));
           const controls = el("div", "mail-line");
           if (address) controls.append(button(settings.enabled ? "Save senders" : "Turn on email", "enable", () => save(true), true));
           if (settings.enabled) controls.append(button("Turn off email", "disable", () => save(false)));
-          setup.append(el("p", null, "You can forward mail or CC this address. Each allowed message starts a turn in your agent’s home chat and can use credit. You approve every reply."), label, controls);
+          setup.append(el("p", null, "You can forward mail or CC this address. Mail from you starts a turn in your private chat and can use credit. For other senders, you choose which messages the agent handles. You approve every reply."), label, controls);
           if (settings.enabled) setup.append(el("p", "muted", "Turning off email discards pending replies. Sent mail stays here."));
           body.append(setup);
         }
@@ -661,7 +661,7 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
         const message = el("section");
         message.append(el("div", "muted", new Date(m.receivedAt).toLocaleString()), el("h3", null, m.subject), el("div", null, `From ${m.sender}`), el("div", "mail-text", m.text));
         if (m.attachments.length) message.append(el("p", null, `Attachments omitted · ${m.attachments.join(", ")}`));
-        const captions = { received: "Waiting for a draft", draft: "Review reply", discarded: "Discarded", sending: "Sending · awaiting confirmation", uncertain: "Delivery unconfirmed · check with the recipient", sent: "Sent" };
+        const captions = { received: "Waiting for a draft", draft: "Review reply", discarded: "Discarded", review: "Choose whether to share this email with your agent", uncertain: "Delivery unconfirmed · check with the recipient", sent: "Sent" };
         const reply = el("section");
         reply.dataset.state = m.state;
         reply.append(el("strong", null, m.sentAt ? `Sent ${new Date(m.sentAt).toLocaleString()}` : captions[m.state]));
@@ -671,7 +671,8 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
           reply.append(el("div", "mail-text", m.draft));
         }
         const actions = el("div", "mail-line");
-        if (m.state === "received" || m.state === "draft") actions.append(button("Discard", "discard", () => act({ action: "discard" })));
+        if (["received", "review", "draft"].includes(m.state)) actions.append(button("Discard", "discard", () => act({ action: "discard" })));
+        if (m.state === "review" && settings.enabled) actions.append(button("Ask agent", "ask", () => act({ action: "ask" }), true));
         if (m.state === "draft" && settings.enabled && m.address === address) {
           actions.append(button(m.cc.length ? "Send reply to all" : "Send reply", "send", () => act({ action: "send", text: m.draft }), true));
         }

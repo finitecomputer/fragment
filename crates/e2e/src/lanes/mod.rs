@@ -3,6 +3,7 @@
 mod admin;
 mod agent_app;
 mod agent_ask;
+mod agent_mail;
 mod agent_restart;
 mod agent_sharing;
 mod agent_smoke;
@@ -204,6 +205,7 @@ const LANES: &[Lane] = &[
     search_across::search_across,
     search_bench::search_bench,
     import_release::import_release,
+    agent_mail::agent_mail,
     chat::chat,
     chat::chat_history,
     shell::shell_ui,
@@ -254,7 +256,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
         "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
-        "home",
+        "home", "agent-mail",
     ],
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",

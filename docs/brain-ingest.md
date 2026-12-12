@@ -281,8 +281,9 @@ separate chute app.
 The Cloudflare entrypoint and the local test lever pass the SMTP envelope
 and raw message to `cell/src/inbound_email.rs`. The envelope recipient
 selects the fragment even when the visible To or Cc names someone else.
-Only brains accept mail today. Agent and app addresses reject it before
-parsing or writing anything.
+Enabled brains and agents accept mail. Agents use their own private
+mailbox and approval rules (docs/api.md, Agent email). Other fragments
+reject it before parsing or writing anything.
 
 `fragment_core::inbound_email` checks the forwarding credential or
 authenticates the sender, parses attachments and thread headers, and

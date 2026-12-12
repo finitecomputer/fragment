@@ -1181,6 +1181,7 @@ impl FragmentCell {
             calls::PostAsk::PATH => reply::<calls::PostAsk>(self.post_ask(decode(body)?).await),
             calls::LendAnswer::PATH => reply::<calls::LendAnswer>(self.lend_answer(&decode(body)?).await),
             calls::TurnsIn::PATH => reply::<calls::TurnsIn>(self.turns_in(decode(body)?)),
+            calls::MailChat::PATH => reply::<calls::MailChat>(self.mail_chat(decode(body)?)),
             ReachOf::PATH => reply::<ReachOf>(self.reach_of()),
             AgentMade::PATH => reply::<AgentMade>(self.agent_with_person(decode(body)?).await),
             calls::AgentJoined::PATH => reply::<calls::AgentJoined>(self.agent_joined(decode(body)?).await),
@@ -1308,7 +1309,7 @@ impl FragmentCell {
             (Method::Delete, ["api", "grants", target, op]) => self.delete_grant_api(&caller, target, op),
             (Method::Get, ["api", "mailbox"]) => self.agent_mailbox(&caller, query("before")),
             (Method::Put, ["api", "mailbox"]) => self.set_agent_mailbox(&caller, body_json(&mut req).await?).await,
-            (Method::Get, ["api", "mailbox", id]) => self.read_agent_mail(&caller, id),
+            (Method::Get, ["api", "mailbox", id]) => self.read_agent_mail(&caller, id).await,
             (Method::Post, ["api", "mailbox", id]) => self.act_on_agent_mail(&caller, id, body_json(&mut req).await?).await,
             (Method::Get, ["api", "email"]) => self.email_chute_get(&caller).await,
             (Method::Put, ["api", "email"]) => {

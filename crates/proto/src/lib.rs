@@ -2172,6 +2172,10 @@ pub struct GmailConfirmation {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AgentMailSettings {
+    /// The owner's private chat with this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub chat: Option<String>,
     pub enabled: bool,
     pub allowed_senders: Vec<String>,
 }
@@ -2213,7 +2217,7 @@ pub enum AgentMailState {
     Received,
     Draft,
     Discarded,
-    Sending,
+    Review,
     Uncertain,
     Sent,
 }
@@ -2224,6 +2228,8 @@ pub enum AgentMailState {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 pub enum AgentMailAction {
+    /// Let the agent handle this external message in its private chat.
+    Ask,
     /// Save a proposed reply without sending.
     Draft { text: String },
     /// Approve exactly this proposed reply.
