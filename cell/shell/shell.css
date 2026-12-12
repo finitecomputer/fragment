@@ -1133,6 +1133,7 @@ label.settings-line { cursor: pointer; }
 /* a dialog's fields: one column, each its label above it */
 .agent-dialog .agent-fields { grid-template-columns: 1fr; gap: 16px; margin-top: 20px; }
 .agent-dialog .quiet { font: var(--type-control); min-height: 36px; padding: 0 15px; background: var(--bg-active); }
+.agent-dialog .pair-copy { margin-top: 8px; }
 .agent-dialog .quiet:hover { background: var(--bg-hover); }
 /* a picture's chooser is a label (its file input inside): a button like the
    dialog's others, not `.rename-agent label`'s field label, beside its avatar */

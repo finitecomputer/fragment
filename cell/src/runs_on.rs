@@ -402,11 +402,15 @@ impl FragmentCell {
     pub(crate) async fn runs_on(&self, route: &str, body: &[u8]) -> CellResult<Value> {
         self.created()?;
         match route {
-            "assign" => {
+            "assign" | "provision" => {
+                let detached = route == "provision";
                 let b: Assign = crate::json_body(body)?;
                 let host = Host::parse(&b.host).ok_or_else(|| CellError::invalid("a host is a computer's id or the platform"))?;
                 if self.must(MetaKey::Owner)? != b.owner {
                     return Err(CellError::new(ErrorCode::Forbidden, "only the agent fragment's owner chooses where it runs"));
+                }
+                if detached && (self.kind()? != fragment_proto::FragmentKind::Agent || self.meta(MetaKey::Host)?.is_some()) {
+                    return Err(CellError::new(ErrorCode::Conflict, "choose an agent that has no host"));
                 }
                 // the platform keeps what its agent has read (its runtime
                 // object's memory): an agent leaves one host before it
@@ -433,14 +437,18 @@ impl FragmentCell {
                         agent.id
                     }
                 };
-                self.set_meta(MetaKey::Host, host.text())?;
+                if !detached {
+                    self.set_meta(MetaKey::Host, host.text())?;
+                }
                 // the agent keeps its own state here (its SOUL.md, memories,
                 // skills, routines): it is an editor of its own fragment
                 if self.member_role(&identity)?.is_none() {
                     let as_owner = self.as_owner()?;
                     self.set_member(&as_owner, &identity, fragment_proto::SetRole { role: Role::Editor }).await?;
                 }
-                self.event("host.assigned", &format!("runs on {}", host.text()), json!({ "host": host.text(), "identity": identity }));
+                if !detached {
+                    self.event("host.assigned", &format!("runs on {}", host.text()), json!({ "host": host.text(), "identity": identity }));
+                }
                 Ok(json!({ "identity": identity }))
             }
             "unassign" => {

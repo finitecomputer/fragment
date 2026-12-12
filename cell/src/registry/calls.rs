@@ -1124,6 +1124,9 @@ impl Call for Redeem {
 /// begins this minute, 429.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CliBegin {
+    /// An agent device code only works for this identity, never a login.
+    #[serde(default)]
+    pub agent: Option<String>,
     pub key: String,
     /// The address it came from (`CF-Connecting-IP`), its begins counted
     /// by: at most `FROM_MAX_BYTES`.
@@ -1155,6 +1158,20 @@ impl Call for CliBegin {
             Err(CellError::host("the registry made a code no one could type"))
         }
     }
+}
+
+/// Check a code from a relay, then spend it only for the key shown.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PairAgent {
+    pub token: String,
+    pub agent: String,
+    pub code: String,
+    pub confirm: Option<String>,
+}
+
+impl Call for PairAgent {
+    const PATH: &'static str = "/cli/agent";
+    type Answer = String;
 }
 
 /// `POST /cli/code`: the key a code a signed-in person typed names, to

@@ -898,6 +898,7 @@ impl RegistryCell {
             Logout::PATH => reply::<Logout>(self.logout(body(&bytes)?)),
             Mint::PATH => reply::<Mint>(self.mint(body(&bytes)?).await),
             Redeem::PATH => reply::<Redeem>(self.redeem(body(&bytes)?)),
+            calls::PairAgent::PATH => reply::<calls::PairAgent>(self.pair_agent(body(&bytes)?).await),
             CliBegin::PATH => reply::<CliBegin>(self.cli_begin(body(&bytes)?).await),
             CliCodeOf::PATH => reply::<CliCodeOf>(self.cli_code_of(body(&bytes)?).await),
             ApproveKey::PATH => reply::<ApproveKey>(self.add_by_code(body(&bytes)?).await),
