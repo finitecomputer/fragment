@@ -3696,68 +3696,32 @@ export function mount(root) {
   });
 
   // ---- who this page is, then the channels it may read, and who is here ----
-  // The member's page can carry the same newest pages we would get over
-  // live. A backwards page's `next` points to its oldest record. Subscribe
-  // after the newest one so posts made while the document loaded come too.
+  // The member's page can carry the same identity, members and newest pages
+  // we would get over live. A backwards page's `next` points to its oldest
+  // record. Subscribe after the newest one so posts made while the document
+  // loaded come too.
   const initial = document.getElementById("chat-bootstrap");
   const first = initial && JSON.parse(initial.textContent);
   const { chat, work } = first?.channels ?? {};
   const from = (page, last) => page ? { after: page.records.at(-1)?.seq ?? 0 } : { last };
-  fragment.subscribe("chat", onChat, { ...from(chat, CHAT_LAST), onDraft, onReady: () => {
-    // the chat's first record shown: nothing older to read (a trimmed
-    // chat's oldest kept is found by one read that comes back with none)
-    if (!caughtUp && (history.first.chat === null || history.first.chat <= 1)) history.done = true;
-    caughtUp = true;
-    // connected again (a reconnect after a blip): older messages that failed
-    // are read again as the sentinel is next seen, or from the button; work
-    // that failed is read again now (its Try again said until it is in)
-    history.failed = false;
-    history.laterFailed = false;
-    if (history.workFailed && history.workReady) readWork();
-    historyStatus();
-    windowStatus();
-    history.watch = true;
-    arrive();
-    schedule();
-  } });
-  if (!first) readMembers();
-  fragment.presence.set({ ...shared });
-  fragment.presence.on((list) => {
-    state.here = list;
-    schedule();
-  });
-  fragment.me().then((hello) => {
+  let workSubscribed = false;
+  const subscribeWork = () => {
+    if (workSubscribed) return;
+    workSubscribed = true;
+    fragment.subscribe("work", onWork, { ...from(work, WORK_LAST), onReady: async () => {
+      history.workReady = true;
+      schedule();
+      await readWork();
+    } });
+    // the helpers working, however long ago each agent last said so: its
+    // newest set (the live stream brings the next; a failure, until then)
+    if (!work || work.more) fragment.newest("work").then((page) => {
+      for (const record of page.records) if (record.body?.kind === "turn.helpers") onHelpers(record, record.body);
+    }, (err) => console.error("chat: helpers working", err));
+  };
+  const applyMe = (hello) => {
     state.me = hello;
-    // The live hello still supplies identity, upload limits and role. Apply
-    // the two pages together, before the first draw of anyone's turns.
-    if (first) {
-      membersAt = Date.now();
-      state.members = first.members;
-      for (const member of state.members) want(member.principal);
-      for (const record of chat.records) onChat(record);
-      history.done = !chat.more;
-      // Only the subscription knows when posts since the page have
-      // arrived. Leave caughtUp and workReady to their onReady callbacks.
-    } else {
-      // Without a first page we may already have drawn messages as a guest.
-      nodes.clear();
-    }
-    if (atLeast(hello.role, "viewer")) {
-      if (work) {
-        for (const record of work.records) onWork(record);
-        history.workDone = !work.more;
-      }
-      fragment.subscribe("work", onWork, { ...from(work, WORK_LAST), onReady: async () => {
-        history.workReady = true;
-        schedule();
-        await readWork();
-      } });
-      // the helpers working, however long ago each agent last said so: its
-      // newest set (the live stream brings the next; a failure, until then)
-      if (!work || work.more) fragment.newest("work").then((page) => {
-        for (const record of page.records) if (record.body?.kind === "turn.helpers") onHelpers(record, record.body);
-      }, (err) => console.error("chat: helpers working", err));
-    }
+    if (atLeast(hello.role, "viewer")) subscribeWork();
     // what they had typed here before the page last went (any reload), theirs alone; anyone else's goes
     restoreDraft(hello.principal);
     const note = $("note");
@@ -3779,6 +3743,65 @@ export function mount(root) {
     shown.then(readNotify);
     arrive();
     composer.dataset.ready = "1";
+  };
+  fragment.subscribe("chat", onChat, { ...from(chat, CHAT_LAST), onDraft, onReady: () => {
+    // the chat's first record shown: nothing older to read (a trimmed
+    // chat's oldest kept is found by one read that comes back with none)
+    if (!caughtUp && (history.first.chat === null || history.first.chat <= 1)) history.done = true;
+    caughtUp = true;
+    // connected again (a reconnect after a blip): older messages that failed
+    // are read again as the sentinel is next seen, or from the button; work
+    // that failed is read again now (its Try again said until it is in)
+    history.failed = false;
+    history.laterFailed = false;
+    if (history.workFailed && history.workReady) readWork();
+    historyStatus();
+    windowStatus();
+    history.watch = true;
+    arrive();
+    schedule();
+  } });
+  if (first?.me) {
+    membersAt = Date.now();
+    state.members = first.members;
+    for (const member of state.members) want(member.principal);
+    for (const record of chat.records) onChat(record);
+    history.done = !chat.more;
+    if (work) {
+      for (const record of work.records) onWork(record);
+      history.workDone = !work.more;
+    }
+    applyMe(first.me);
+  } else if (!first) {
+    readMembers();
+  }
+  fragment.presence.set({ ...shared });
+  fragment.presence.on((list) => {
+    state.here = list;
+    schedule();
+  });
+  fragment.me().then((hello) => {
+    // When the page already bootstrapped with the same identity and role,
+    // adopt the live hello without clearing rendered messages.
+    if (first?.me && state.me?.principal === hello.principal && state.me?.role === hello.role) {
+      state.me = hello;
+      return;
+    }
+    if (first && !first.me) {
+      membersAt = Date.now();
+      state.members = first.members;
+      for (const member of state.members) want(member.principal);
+      for (const record of chat.records) onChat(record);
+      history.done = !chat.more;
+      if (work) {
+        for (const record of work.records) onWork(record);
+        history.workDone = !work.more;
+      }
+    } else {
+      // Without a first page (or if identity/role changed), clear any prior nodes.
+      nodes.clear();
+    }
+    applyMe(hello);
     render(!!first);
     grow();
   });
@@ -3791,5 +3814,6 @@ export function mount(root) {
     hideMicCard();
     $("record").disabled = true;
   });
-  render();
+  render(!!first?.me);
+  if (first?.me) grow();
 }

@@ -114,7 +114,7 @@ fn a_built_page_names_its_hashed_files() {
         let open = format!("\"{link}");
         let named: Vec<&str> = page.match_indices(&open).map(|(i, _)| &page[i + open.len()..]).map(|r| &r[..r.find('"').unwrap()]).collect();
         let mut own: Vec<&str> = Vec::new();
-        for n in named.iter().copied().filter(|n| !n.starts_with("__") && (n.ends_with(".js") || n.ends_with(".css"))) {
+        for n in named.iter().copied().filter(|n| !n.starts_with("__") && (n.ends_with(".js") || n.ends_with(".css") || (at != "shell" && n.ends_with(".png")))) {
             if !own.contains(&n) {
                 own.push(n);
             }
@@ -142,6 +142,14 @@ fn a_built_page_names_its_hashed_files() {
         let mut written = page.lines().filter(|l| !l.starts_with(&preload)).map(|l| format!("{l}\n")).collect::<String>();
         for name in &own {
             written = written.replace(&format!("{open}{name}\""), &format!("{open}{}\"", unhashed(name)));
+        }
+        // Strip `?v=<20-hex>` added to `./__fonts/<font>` links for immutable caching.
+        for font in named.iter().copied().filter(|n| n.starts_with("__fonts/") && n.contains("?v=")) {
+            let (base, ver) = font.split_once("?v=").unwrap();
+            let font_name = base.strip_prefix("__fonts/").unwrap();
+            let expected = &fragment_templates::shell(font_name).unwrap_or_else(|| panic!("{at}: unknown font {font_name}")).sha256[..20];
+            assert_eq!(ver, expected, "{at}: {font} version matches release");
+            written = written.replace(&format!("{open}{font}\""), &format!("{open}{base}\""));
         }
         let source = std::fs::read_to_string(root.join(&dir).join("index.html")).unwrap();
         assert_eq!(written, source, "{at}: its built page is its page, but for its hashes and preloads");
