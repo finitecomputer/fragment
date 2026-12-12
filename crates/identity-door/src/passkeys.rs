@@ -23,11 +23,13 @@
 //!   (`asked_invite`). The first account made withdraws every other open
 //!   invite, so nothing the inviter asked for makes a second. From then on
 //!   the owner alone invites: an ask for the owner's email gets "sign in",
-//!   and one for any other email is refused, account or not, so the
-//!   inviter learns nothing of who else is here. So the inviter can start
-//!   a home's owner and get into no account. An ask is answered once,
-//!   within `ASK_WINDOW_S` of its signing: its id is kept on the state's
-//!   disk (store.rs `asked`), so a replay is refused across restarts.
+//!   and one for any other email is refused, account or not, so the ask
+//!   tells the inviter nothing of who else is here (a sign-in's first
+//!   step, anyone's, answers whether an email has an account here). So
+//!   the inviter can start a home's owner and get into no account. An ask
+//!   is answered once, within `ASK_WINDOW_S` of its signing: its id is
+//!   kept on the state's disk (store.rs `asked`), so a replay is refused
+//!   across restarts.
 //! - *A sign-in* names the account's email, and only that account's
 //!   passkeys can answer its challenge (user verification required).
 //! - *Another passkey* (a person's next device) is approved by one of the
@@ -364,11 +366,13 @@ impl Passkeys {
         let email = email_ok(&ask.email).ok_or(PasskeyError::Refused("that is not an email"))?;
         // once the home has its owner, the owner alone invites: the
         // owner's own email signs in, and every other gets one answer,
-        // account or not
-        if let Some(owner) = owner(&self.store.read()?) {
-            return if owner.email == email { Ok(Invited::HasAccount) } else { Err(OWNERS) };
-        }
-        Ok(Invited::New(self.invite(&email, INVITE_ASKED_TTL_S, now_s)?))
+        // account or not. Checked in the change that makes the invite, so
+        // none is made after the owner's account withdrew the others.
+        self.store.change(|st| match owner(st) {
+            Some(owner) if owner.email == email => Ok(Invited::HasAccount),
+            Some(_) => Err(OWNERS),
+            None => invited(st, &email, INVITE_ASKED_TTL_S, now_s).map(Invited::New),
+        })
     }
 
     /// The email an open invite is for.
@@ -807,7 +811,9 @@ mod tests {
         assert!(owner_invite(&p, &owner, "own@example.com", "bo@example.com", now).is_err(), "no invite into an account");
 
         // no one else invites: another account, by its own passkey or the owner's email
-        assert!(matches!(owner_invite(&p, &bos, "bo@example.com", "cy@example.com", now), Err(PasskeyError::Refused(_))), "an account not the owner's");
+        let (flow, options) = p.owner_invite_begin("bo@example.com", "cy@example.com", now).expect("the begin says nothing of who owns the home: any account is asked for its passkey");
+        let refused = p.owner_invite_finish(&flow, &bos.get(&options), now).unwrap_err();
+        assert_eq!(refused.to_string(), "only this home's owner invites people to it: ask them", "an account not the owner's, refused once its passkey answered");
         assert!(owner_invite(&p, &bos, "own@example.com", "cy@example.com", now).is_err(), "the owner's email, another's passkey");
         assert!(owner_invite(&p, &owner, "nobody@example.com", "cy@example.com", now).is_err(), "no account");
         assert!(!p.store.read().unwrap().invites.iter().any(|i| i.email == "cy@example.com"), "none of those made one");

@@ -119,10 +119,13 @@ fn account_in(state: &Path, email: &str) -> Value {
     file["accounts"].as_array().and_then(|a| a.iter().find(|a| a["email"] == email).cloned()).unwrap_or(Value::Null)
 }
 
-/// Whether the door's state holds an open invite for `email`.
-fn invited_in(state: &Path, email: &str) -> bool {
-    let file: Value = std::fs::read(state.join("accounts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    file["invites"].as_array().is_some_and(|i| i.iter().any(|i| i["email"] == email))
+/// Whether the door's state holds an open invite for `email`: a state
+/// file that can't be read, or holds no list of invites, is an error,
+/// never "none".
+fn invited_in(state: &Path, email: &str) -> Result<bool> {
+    let file: Value = serde_json::from_slice(&std::fs::read(state.join("accounts.json"))?)?;
+    let invites = file["invites"].as_array().ok_or_else(|| anyhow::anyhow!("the door's state holds no list of invites"))?;
+    Ok(invites.iter().any(|i| i["email"] == email))
 }
 
 /// The person recovers `email`'s account at the door's recovery page with
@@ -299,7 +302,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     let (other, _, _) = ask(port, inviter, bo, "after")?;
     s.ok(
         "once the home has its owner, the inviter's ask for anyone else is refused (400): it makes no invite",
-        other.status == 400 && other.body["invite"].is_null() && !invited_in(state, bo),
+        other.status == 400 && other.body["invite"].is_null() && !invited_in(state, bo)?,
         &other,
     );
 
@@ -318,7 +321,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     let for_whom = b.eval(&page, "document.querySelector('main p')?.textContent")?;
     s.ok(
         "the home's owner invites someone from the door's passkey page, approved by their passkey: the link it shows opens that email's invite",
-        !made_refused && link_before == Value::Bool(false) && link_shown == Value::Bool(true) && link.starts_with(&format!("{door_url}/invite/")) && for_whom == json!(format!("For {bo}.")) && invited_in(state, bo),
+        !made_refused && link_before == Value::Bool(false) && link_shown == Value::Bool(true) && link.starts_with(&format!("{door_url}/invite/")) && for_whom == json!(format!("For {bo}.")) && invited_in(state, bo)?,
         json!({ "said": made, "the link shown": link_shown, "its page": for_whom }),
     );
 
