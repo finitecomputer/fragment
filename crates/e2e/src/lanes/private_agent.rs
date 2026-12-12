@@ -245,6 +245,25 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str) -> Result<(
     s.ok("at 390 the row is whole in the sidebar a narrow shell slides out", row_fits, b.eval(&page, &format!("JSON.stringify({row}.getBoundingClientRect())"))?);
     b.eval(&page, "document.getElementById('scrim')?.click(), true")?;
 
+    // the person behind this page changes (another tab signed in as someone
+    // else), then this page's own view of them is read again, as a new
+    // picture makes it: the row follows that view, gone when it lists no home
+    b.viewport(&page, 1280, 800, false)?;
+    let other = api.sign_in(&format!("private-agent-stranger-{}@e2e.test", crate::api::now_s()))?;
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", &other)?;
+    let picture = shots.join("picture.png");
+    std::fs::write(&picture, super::faces::orange())?;
+    b.choose_files(&page, ".profile-picture input[type=file]", &[&picture])?;
+    let followed = b.until(&page, &format!("{row}.hidden && !{row}.hasAttribute('href')"), WAIT);
+    s.ok(
+        "when this page reads its person again and it is someone no home lists (another tab switched accounts), the row goes with no link left",
+        followed,
+        b.eval(&page, &format!("({{ hidden: {row}.hidden, href: {row}.getAttribute('href') }})"))?,
+    );
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    b.reload(&page)?;
+    b.until(&page, &format!("location.pathname === '/settings' && !{row}.hidden"), WAIT);
+
     // pressed, the browser goes to the home's door, the invite's page
     b.viewport(&page, 1280, 800, false)?;
     b.eval(&page, "history.pushState(null, '', '/settings'); dispatchEvent(new PopStateEvent('popstate')); true")?;
@@ -256,7 +275,6 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str) -> Result<(
     b.close(page)?;
 
     // anyone else: neither
-    let other = api.sign_in(&format!("private-agent-stranger-{}@e2e.test", crate::api::now_s()))?;
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &other)?;
     let theirs = b.open(&format!("{}/settings", api.base))?;
     b.viewport(&theirs, 1280, 800, false)?;

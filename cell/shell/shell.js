@@ -2736,7 +2736,7 @@ function leaveMove() {
 
 const settings = createSettings({
   api, $, asks,
-  account: { person: () => state.me, setPerson: (p) => { state.me = p; }, isGuest: () => state.guest, setGuest,
+  account: { person: () => state.me, setPerson: (p) => { state.me = p; renderPrivateHome(); }, isGuest: () => state.guest, setGuest,
     setSeat: (seat) => { state.seat = seat; }, support: () => state.support, seatIs,
     switchForm: (...args) => switchForm(...args), noSeatSaid: () => noSeatSaid() },
   navigation: { at, path: SETTINGS, isOpen: () => state.page === "Settings",
