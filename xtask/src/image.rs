@@ -60,7 +60,7 @@ pub(crate) struct Image {
     /// new name would build each image again, cold. The door's is the one
     /// preview's config pinned it in by hand before master's job did.
     pub(crate) preview: &'static str,
-    inputs: &'static [&'static str],
+    pub(crate) inputs: &'static [&'static str],
     pub(crate) runs: Runs,
 }
 
