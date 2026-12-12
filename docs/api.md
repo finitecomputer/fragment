@@ -734,7 +734,8 @@ cookies do not count is served as a stranger's:
 | no Fetch Metadata (an old browser, or none) | count | no |
 
 Every navigation's answer carries `Vary: Sec-Fetch-Dest`. A frame's
-navigation is answered `Cache-Control: private, no-cache` and
+navigation is answered `Cache-Control: private, no-cache` (or `no-store`
+when the page forbids storage, as a members-only chat does) and
 `frame-ancestors`: signed in by a frame session, `'self' <platform>`;
 from the fragment's own page, `'self'`; any other frame (a stranger's
 answer), `'self' <platform>`. A signed request carries no cookies and is

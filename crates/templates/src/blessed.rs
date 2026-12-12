@@ -126,6 +126,21 @@ pub fn site_file(name: &str, path: &str) -> Option<&'static File> {
     template(name)?.file(path)
 }
 
+/// A release page that asks for the member list and the newest records
+/// of these channels in its HTML. The page's usual subscriptions take
+/// over from there, or bring the same windows when the page came without.
+pub struct FirstPage {
+    pub id: &'static str,
+    pub channels: &'static [(&'static str, usize)],
+}
+
+pub fn first_page(template: &str, path: &str) -> Option<FirstPage> {
+    match (template, path) {
+        ("chat", "site/index.html") => Some(FirstPage { id: "chat-bootstrap", channels: &[("chat", 100), ("work", 1000)] }),
+        _ => None,
+    }
+}
+
 /// Whether `path` is app code: what a fragment on a blessed template may
 /// not carry of its own (it forks to), and what the release serves it.
 pub fn is_code(path: &str) -> bool {
