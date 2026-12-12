@@ -647,9 +647,12 @@ fn parse(args: &[String]) -> Result<(&str, Options)> {
     Ok((action, out))
 }
 
-// Only report capabilities named by the config. A listed connection still
-// needs its provider's callback and a person's consent on the new host.
-fn configured(d: &Deployment, platform: Option<&str>) -> Result<Value> {
+pub(super) fn shared_callback(provider: &str) -> String {
+    format!("https://branch-connections.finite.build/api/connections/{provider}/callback")
+}
+
+// A configured provider still needs callback registration and consent.
+pub(super) fn configured(d: &Deployment, platform: Option<&str>) -> Result<Value> {
     let (catalog, _) = super::catalog_of(d)?;
     let defaults = fragment_core::connectors::Policy::default();
     let connectors = d.connectors.as_deref().unwrap_or_else(|| defaults.entries());
@@ -669,12 +672,19 @@ fn configured(d: &Deployment, platform: Option<&str>) -> Result<Value> {
         let providers: Vec<_> = connections
             .iter()
             .chain(&own_signins)
-            .map(|name| format!("{url}/api/connections/{name}/callback"))
+            .map(|name| {
+                if d.preview_oauth.contains(name) {
+                    shared_callback(name)
+                } else {
+                    format!("{url}/api/connections/{name}/callback")
+                }
+            })
             .collect();
         json!({"workos":format!("{url}/auth/callback"), "providers":providers})
     });
     Ok(json!({
         "callbacks":callbacks,
+        "shared_callbacks":d.preview_oauth.iter().map(|name| shared_callback(name)).collect::<Vec<_>>(),
         "computers":d.computers.is_some(), "doors":d.doors.is_some(),
         "models":d.ai_gateway.is_some(), "platform_agents":d.platform_agents,
         "outgoing_mail":d.mail_from.is_some(), "connections":connections,
@@ -737,7 +747,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     }
     let (action, options) = parse(args)?;
     let result = if action == "plan" {
-        let d = settings(&checkout(&options)?, options.config.as_deref().context(USAGE)?, "plan")?;
+        let d = settings(&checkout(&options)?, options.config.as_deref().context(USAGE)?, "sc-000000000000")?;
         json!({"configured":configured(&d, None)?, "verified":false})
     } else {
         with_environment(&options, action == "up", |_| Ok(()), |env| execute(env, action))?

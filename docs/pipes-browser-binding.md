@@ -41,6 +41,33 @@ back to WorkOS's own authorize URL. The routes are docs/api.md's
   unverified email dropped, and shown to its person, never used for
   access.
 
+## Branch Previews
+
+A provider that requires an exact redirect URI can use one address for
+all managed Branch Previews on `finite.build`. For Google, register
+`https://branch-connections.finite.build/api/connections/google/callback`
+once on the dev OAuth client used by the WorkOS Pipes integration. Keep
+the client's existing redirects. Deploy the shared Worker from
+`xtask/preview-oauth/wrangler.jsonc` in the dev account before enabling it.
+
+Set `"preview_oauth": ["google"]` in a private dev config before the
+first `preview up` in a fresh worktree containing the callback support.
+An existing preview pins its config. `cargo xtask preview plan --config
+<file>` lists the shared URLs without deploying anything. Omit the field
+to keep direct callbacks. WorkOS login, own-key sign-ins and unlisted
+connections continue to return directly to the branch.
+
+The branch registers the original state through a private service binding.
+The binding supplies its branch name. A Durable Object keeps that name,
+provider and state for ten minutes. The provider sees an opaque ticket
+as state and the same shared URI at authorization and exchange. On the
+way back the Worker restores the original state and redirects only to
+that branch's callback. It passes the code or a refusal through without
+storing either. A second visit can repeat the redirect until expiry.
+Only the initiating browser and live session can finish on the branch,
+where the registry consumes the attempt once. The verifier, client
+secret and tokens never go through the shared Worker.
+
 ## Install first
 
 Some providers authorize no one in an account their app is not
