@@ -437,6 +437,9 @@ struct Step {
     /// The backup key's part (passkeys/backup.rs `Offered`).
     #[serde(default)]
     backup: Option<serde_json::Value>,
+    /// Whom the home's owner invites.
+    #[serde(default)]
+    invitee: Option<String>,
 }
 
 fn refused(e: PasskeyError) -> Response<Full<Bytes>> {
@@ -491,7 +494,7 @@ async fn asked_invite(shared: &Shared, passkeys: &Passkeys, req: Request<Incomin
     match passkeys.asked_invite(authorization.as_deref(), &format!("{public}{INVITES_PATH}"), &body, now_s()) {
         Ok(Invited::New(token)) => {
             eprintln!("identity-door: an invite for a new account, asked by the inviter");
-            json(StatusCode::OK, json!({ "invite": format!("{public}/invite/{token}") }))
+            json(StatusCode::OK, json!({ "invite": invite_link(shared, &token) }))
         }
         Ok(Invited::HasAccount) => json(StatusCode::OK, json!({ "signIn": passkeys.config.origin.as_str() })),
         Err(PasskeyError::NotAsked(why)) => {
@@ -576,6 +579,14 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 passkeys.add_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 json!({ "ok": true })
             }
+            "/passkeys/invite/begin" => {
+                let (flow, options) = passkeys.owner_invite_begin(need(&step.email, "your email")?, need(&step.invitee, "whom to invite")?, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/invite/finish" => {
+                let token = passkeys.owner_invite_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
+                json!({ "invite": invite_link(shared, &token) })
+            }
             _ => return Err(PasskeyError::Refused("no such step")),
         })
     })();
@@ -583,6 +594,11 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
         Ok(v) => json(StatusCode::OK, v),
         Err(e) => refused(e),
     }
+}
+
+/// An invite's link: its page at the door.
+fn invite_link(shared: &Shared, token: &str) -> String {
+    format!("{}/invite/{token}", shared.config.public_url.as_str().trim_end_matches('/'))
 }
 
 /// The platform a person goes on to: its first client's origin.

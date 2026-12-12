@@ -1,6 +1,6 @@
 //! The passkey door's pages: sign in, enroll from an invite, add a
-//! passkey or save new backup words, and recover a lost passkey by the
-//! backup key. Each is one small HTML page and the door's own script
+//! passkey, save new backup words or (the home's owner) invite someone,
+//! and recover a lost passkey by the backup key. Each is one small HTML page and the door's own script
 //! (door.js, with BIP-39's list before it, backup.rs), from the door's own
 //! origin, nothing loaded from anywhere else; every value in them is
 //! escaped.
@@ -93,7 +93,12 @@ pub fn manage(base: &str) -> String {
 <button>Add a passkey (use one you have first)</button></form>\
 <h2>Backup words</h2><p>New words replace your old ones, which stop working.</p>\
 <form id=\"replace\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Email\" required>\
-<button>Make new backup words</button></form>{WORDS_SECTION}"
+<button>Make new backup words</button></form>{WORDS_SECTION}\
+<h2>Invite someone</h2><p>Only this home's owner invites people to it, with one of the owner's passkeys. \
+The link makes one account, for that email, and works for a day.</p>\
+<form id=\"invite\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Your email\" required>\
+<input name=\"invitee\" type=\"email\" autocomplete=\"off\" placeholder=\"Their email\" required>\
+<button>Make an invite link</button></form><input id=\"link\" readonly hidden aria-label=\"The invite link\">"
         ),
     )
 }
@@ -114,6 +119,8 @@ mod tests {
         assert!(e.contains("a&lt;b@example.com") && e.contains("data-invite=\"tok\""));
         assert!(!p.contains("http") && !e.contains("http") && !manage("/__door").contains("http") && !recover("/__door").contains("http"), "nothing loaded from elsewhere");
         assert!(p.contains("href=\"/__door/passkeys/recover\""), "the sign-in says where a lost passkey goes");
+        let m = manage("/__door");
+        assert!(m.contains("<form id=\"invite\">") && m.contains("name=\"invitee\"") && m.contains("id=\"link\" readonly hidden"), "the owner's invite, its link hidden until made");
         assert!(SCRIPT.starts_with("\"use strict\";\nconst WORDS = `\nabandon\n") && SCRIPT.contains("zoo\n`.trim()"), "the list, before the script");
     }
 }
