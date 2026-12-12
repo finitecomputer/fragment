@@ -1,16 +1,20 @@
 //! Passkeys at the identity door (crates/identity-door/src/passkeys.rs),
 //! the `passkeys` section, after `door`: a private home's door (TEE
 //! milestone 1) signs its people in by their passkeys alone. Its accounts
-//! are its own, each made from an invite that only the deployment's
-//! inviter asks for (NIP-98). The node is started again as a box bound to
-//! that door, as in `door`, and plain after.
+//! are its own, each made from an invite: the home's owner's (its first
+//! account's), or, before it has one, an invite the deployment's inviter
+//! asks for (NIP-98). The node is started again as a box bound to that
+//! door, as in `door`, and plain after.
 //!
 //! Goal: only the inviter's signed ask makes an invite, once; the invite
 //! has the person save their backup words, then makes their passkey on
-//! their device and sends them on to the platform; the person signs in to
-//! the platform with that passkey alone; their passkey adds another on
-//! their next device; with every device lost, their backup words make a
-//! new passkey from the sign-in's "Lost your passkey?", which replaces the
+//! their device and sends them on to the platform; the first account made
+//! is the home's owner, and withdraws every other open invite; the person
+//! signs in to the platform with that passkey alone; from then on the
+//! inviter's asks start no one else, and the owner invites from the door's
+//! passkey page with their passkey; their passkey adds another on their
+//! next device; with every device lost, their backup words make a new
+//! passkey from the sign-in's "Lost your passkey?", which replaces the
 //! others; new words, approved by a passkey, end the old ones; a door
 //! restarted keeps its accounts.
 //! Method: Chrome, its WebAuthn virtual authenticator as the person's
@@ -115,6 +119,12 @@ fn account_in(state: &Path, email: &str) -> Value {
     file["accounts"].as_array().and_then(|a| a.iter().find(|a| a["email"] == email).cloned()).unwrap_or(Value::Null)
 }
 
+/// Whether the door's state holds an open invite for `email`.
+fn invited_in(state: &Path, email: &str) -> bool {
+    let file: Value = std::fs::read(state.join("accounts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    file["invites"].as_array().is_some_and(|i| i.iter().any(|i| i["email"] == email))
+}
+
 /// The person recovers `email`'s account at the door's recovery page with
 /// `words`, on the browser's device: what the page said, and whether as a
 /// refusal.
@@ -207,6 +217,23 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     let page = b.open("about:blank")?;
     let phone = b.authenticator(&page)?;
 
+    // a browser whose WebCrypto has no Ed25519 (Chrome before 137) is told
+    // so before any words are shown: none are written down for nothing
+    let (asked, _, _) = ask(port, inviter, "old@home.e2e.test", "old")?;
+    let old = asked.body["invite"].as_str().unwrap_or("").to_string();
+    let no_ed25519 = "(() => { const imp = crypto.subtle.importKey.bind(crypto.subtle); crypto.subtle.importKey = (f, k, a, ...r) => (a?.name ?? a) === 'Ed25519' ? Promise.reject(new DOMException('Unrecognized name', 'NotSupportedError')) : imp(f, k, a, ...r); })()";
+    let older = b.open_with_script(&old, no_ed25519)?;
+    anyhow::ensure!(ready(&mut b, &older), "the old browser's invite page is ready");
+    b.until(&older, "document.getElementById('said').textContent !== ''", WAIT);
+    let (told, told_bad) = said(&mut b, &older);
+    let shown_old = b.eval(&older, &format!("[{}, {}]", shows("words"), shows("enroll")))?;
+    b.close(older)?;
+    s.ok(
+        "a browser without WebCrypto's Ed25519 is told to update before any backup words or passkey button are shown",
+        told_bad && told.contains("update it") && shown_old == json!([false, false]),
+        json!({ "said": told, "words and button shown": shown_old }),
+    );
+
     // the invite shows the backup words first; a person who types them
     // back wrong goes no further
     b.navigate(&page, &invite)?;
@@ -242,23 +269,12 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     );
     b.navigate(&page, &invite)?;
     let used = b.eval(&page, "document.title")?;
-    s.ok("the invite is used: its page is gone", used == "No such invite", &used);
-
-    // a browser whose WebCrypto has no Ed25519 (Chrome before 137) is told
-    // so before any words are shown: none are written down for nothing
-    let (asked, _, _) = ask(port, inviter, "old@home.e2e.test", "old")?;
-    let old = asked.body["invite"].as_str().unwrap_or("").to_string();
-    let no_ed25519 = "(() => { const imp = crypto.subtle.importKey.bind(crypto.subtle); crypto.subtle.importKey = (f, k, a, ...r) => (a?.name ?? a) === 'Ed25519' ? Promise.reject(new DOMException('Unrecognized name', 'NotSupportedError')) : imp(f, k, a, ...r); })()";
-    let older = b.open_with_script(&old, no_ed25519)?;
-    anyhow::ensure!(ready(&mut b, &older), "the old browser's invite page is ready");
-    b.until(&older, "document.getElementById('said').textContent !== ''", WAIT);
-    let (told, told_bad) = said(&mut b, &older);
-    let shown_old = b.eval(&older, &format!("[{}, {}]", shows("words"), shows("enroll")))?;
-    b.close(older)?;
+    b.navigate(&page, &old)?;
+    let withdrawn = b.eval(&page, "document.title")?;
     s.ok(
-        "a browser without WebCrypto's Ed25519 is told to update before any backup words or passkey button are shown",
-        told_bad && told.contains("update it") && shown_old == json!([false, false]),
-        json!({ "said": told, "words and button shown": shown_old }),
+        "the invite is used: its page is gone; and the first account made is the home's owner, so the other invite asked before it is withdrawn",
+        used == "No such invite" && withdrawn == "No such invite",
+        json!({ "the used invite": used, "the other": withdrawn }),
     );
 
     // the passkey alone signs the person in to the platform
@@ -275,9 +291,35 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     );
     let (has, _, _) = ask(port, inviter, ada, "second")?;
     s.ok(
-        "the inviter's ask for an email that has an account makes no invite: it points to the sign-in",
+        "the inviter's ask for the owner's email makes no invite: it points to the sign-in",
         has.status == 200 && has.body["invite"].is_null() && has.body["signIn"].as_str().is_some_and(|u| u.starts_with(&door_url)),
         &has,
+    );
+    let bo = "bo@home.e2e.test";
+    let (other, _, _) = ask(port, inviter, bo, "after")?;
+    s.ok(
+        "once the home has its owner, the inviter's ask for anyone else is refused (400): it makes no invite",
+        other.status == 400 && other.body["invite"].is_null() && !invited_in(state, bo),
+        &other,
+    );
+
+    // the owner invites from the door's passkey page, approved by their
+    // passkey: the link shown opens the invite for that email
+    b.navigate(&page, &format!("{door_url}/passkeys"))?;
+    anyhow::ensure!(ready(&mut b, &page), "the door's passkey page is ready");
+    let link_before = b.eval(&page, &shows("link"))?;
+    b.eval(&page, &format!("(() => {{ const f = document.getElementById('invite'); f.email.value = {}; f.invitee.value = {}; f.requestSubmit(); }})()", json!(ada), json!(bo)))?;
+    b.until(&page, "document.getElementById('said').textContent !== ''", WAIT);
+    let (made, made_refused) = said(&mut b, &page);
+    let link_shown = b.eval(&page, &shows("link"))?;
+    let link = b.eval(&page, "document.getElementById('link').value")?.as_str().unwrap_or("").to_string();
+    b.navigate(&page, &link)?;
+    anyhow::ensure!(ready(&mut b, &page), "the owner's invite's page is ready");
+    let for_whom = b.eval(&page, "document.querySelector('main p')?.textContent")?;
+    s.ok(
+        "the home's owner invites someone from the door's passkey page, approved by their passkey: the link it shows opens that email's invite",
+        !made_refused && link_before == Value::Bool(false) && link_shown == Value::Bool(true) && link.starts_with(&format!("{door_url}/invite/")) && for_whom == json!(format!("For {bo}.")) && invited_in(state, bo),
+        json!({ "said": made, "the link shown": link_shown, "its page": for_whom }),
     );
 
     // another passkey, approved by the person's own, on their next device;

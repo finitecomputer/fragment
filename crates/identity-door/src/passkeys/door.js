@@ -1,6 +1,6 @@
 // The passkey door's page (passkeys.rs): sign in, enroll from an invite,
-// add a passkey or save new backup words, or recover a lost passkey by the
-// backup key. Served by the door itself from its own origin; it loads
+// add a passkey, save new backup words or (the home's owner) invite
+// someone, or recover a lost passkey by the backup key. Served by the door itself from its own origin; it loads
 // nothing else. The browser's WebAuthn does the ceremony; the door checks
 // it. The backup key (backup.rs) is made here, by WebCrypto, from words
 // that never leave this page: the door gets its public key and its
@@ -219,6 +219,23 @@ add?.addEventListener("submit", (ev) => {
     const proved = await post("/passkeys/add/prove", { flow: begun.flow, credential: await get(begun.options) });
     await post("/passkeys/add/finish", { flow: proved.flow, credential: await create(proved.options) });
     say("The new passkey is added.");
+  });
+});
+
+// an invite, approved by one of the owner's passkeys (the door says no
+// to anyone else): its link shown, for the owner to send
+const invite = document.getElementById("invite");
+invite?.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const link = document.getElementById("link");
+  link.hidden = true;
+  run(invite, async () => {
+    const begun = await post("/passkeys/invite/begin", { email: invite.email.value, invitee: invite.invitee.value });
+    const made = await post("/passkeys/invite/finish", { flow: begun.flow, credential: await get(begun.options) });
+    link.value = made.invite;
+    link.hidden = false;
+    link.select();
+    say("Send them this link. It makes their account, once, within a day.");
   });
 });
 
