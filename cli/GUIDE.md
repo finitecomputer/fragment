@@ -1301,6 +1301,35 @@ later run `fragment vault wait <id>`. Declined or unanswered, it exits 1
 saying so: tell them, and go on without it. Name a secret in `a-z0-9-`, and
 name every host it must reach.
 
+### Password managers (1Password)
+
+Your person can connect a password manager (today, 1Password, via a
+read-only Service Account token scoped to one dedicated vault) in
+**Settings → Vault**, and bind Vault secrets to fields in it. It is
+owner-only and strictly read-only: Finite never creates, edits, or
+deletes items in 1Password, and agents can never list, connect, or
+disconnect it (it is a Vault source, not a WorkOS connector in
+`manage_connections`). Never run `fragment vault ask` for a 1Password
+Service Account token; if your person pastes an `ops_…` token in chat,
+tell them to revoke it in 1Password and connect a fresh one in
+**Settings → Vault**.
+
+A 1Password-backed secret behaves like any other Vault secret (same
+agent grants, app lending, and exact-host allowlists, sharing the
+Vault's 8-distinct-host cap across local and 1Password secrets), except
+signing keys (`--sign nip98`) stay local Vault secrets only. Resolved
+values are cached in memory for up to 5 minutes; disconnecting 1Password
+in **Settings → Vault** or editing the secret clears the cache at once
+while keeping the secret's name and agent/host grants intact so your
+person can reconnect or replace it with a local value. On an upstream
+401, re-ask with `fragment vault ask <name> --replace --why "…" --to
+<host>` (or have your person rotate the field in 1Password and re-save
+in **Settings → Vault**). If one 1Password secret fails (`not_found`)
+while others from the same vault still work, only that item or field
+changed — fix or re-pick it in **Settings → Vault** without
+disconnecting 1Password; if all fail (`not_connected`), reconnect the
+Service Account in **Settings → Vault**.
+
 ## Rules of the road
 
 1. **The event log is truth.** Read `fragment events` before and after
