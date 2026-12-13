@@ -638,7 +638,7 @@ struct Route {
 
 fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
     if !d.preview_oauth.is_empty() {
-        let managed = branch.and_then(|b| b.strip_prefix("sc-")).is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        let managed = branch.is_some_and(preview::managed_branch);
         anyhow::ensure!(managed && d.zone.as_deref() == Some("finite.build"), "preview_oauth requires a managed Branch Preview on finite.build");
     }
     match (branch, &d.platform_host, &d.fragment_suffix) {
@@ -891,6 +891,9 @@ fn args(rest: &[String]) -> Result<Args> {
 /// first, or (`--no-build`) the one built already, of this very commit.
 enum Shipped {
     Builds,
+    /// Only the managed preview child can build this. Even another valid
+    /// devstack build in the same checkout must not substitute its files.
+    PreviewDev(devstack::built::Mark),
     /// CI's: the release's build its e2e ran (ci.yml, `e2e-build`'s
     /// artifact), shipped as it was made. A build of another commit, or of
     /// a tree with changes, is refused (built.rs, `release_from`): its
@@ -927,6 +930,11 @@ impl Shipped {
     fn check(&self, root: &Path, build: &Path) -> Result<devstack::built::Mark> {
         Ok(match self {
             Shipped::Builds => devstack::built::release(build)?,
+            Shipped::PreviewDev(expected) => {
+                let mark = devstack::built::mark_of(build)?;
+                anyhow::ensure!(mark.profile == crate::build::Profile::Dev.name() && &mark == expected, "branch preview build changed before upload");
+                mark
+            }
             Shipped::Built { commit } => {
                 let now = crate::build::checkout_commit_at(root);
                 anyhow::ensure!(
@@ -944,7 +952,7 @@ impl Shipped {
     /// checkout's.
     fn release(&self, root: &Path, build: &Path) -> Result<Release> {
         match self {
-            Shipped::Builds => release_at(root),
+            Shipped::Builds | Shipped::PreviewDev(_) => release_at(root),
             Shipped::Built { commit } => {
                 self.check(root, build)?;
                 release_of(&short_commit(root, commit)?, false)
@@ -1455,11 +1463,21 @@ pub fn stripe(rest: &[String]) -> Result<()> {
 }
 
 pub fn deploy(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only: pinned, preview_images, no_build } = args(rest)?;
+    deploy_with(args(rest)?, None)
+}
+
+fn deploy_with(args: Args, preview: Option<preview::Publish>) -> Result<()> {
+    let Args { config, branch, pinned_only: pinned, preview_images, no_build } = args;
     let root = devstack::repo_root();
     let build = devstack::cell_dir().join("build");
-    let shipped = Shipped::of(no_build, &root, &build)?;
+    let mut shipped = Shipped::of(no_build, &root, &build)?;
     let mut d = load(&config)?;
+    if let Some(request) = &preview {
+        let branch = branch.as_deref().filter(|b| preview::managed_branch(b)).context("expected a managed preview branch")?;
+        anyhow::ensure!(pinned && preview_images.is_empty() && d.test_secret_file.is_some(), "expected a pinned branch preview with test levers");
+        d = preview::branch_settings(d, branch)?;
+        request.check(&root)?;
+    }
     for (name, digest) in &preview_images {
         preview_image(&mut d, name, digest)?;
     }
@@ -1492,10 +1510,17 @@ pub fn deploy(rest: &[String]) -> Result<()> {
             .context("deploy: refused before anything was built or changed; deploy again once the image is ready")?;
     }
     if let Shipped::Builds = shipped {
-        crate::build()?;
+        if preview.as_ref().is_some_and(|p| p.profile == crate::build::Profile::Dev) {
+            shipped = Shipped::PreviewDev(crate::build::cell_mark(crate::build::Profile::Dev)?);
+        } else {
+            crate::build()?;
+        }
     }
     // before the config is rendered and anything remote changes
     let mut release = shipped.release(&root, &build)?;
+    if let Some(request) = &preview {
+        release.id = request.check(&root)?;
+    }
     // CI released no CLI for these inputs: the one finite.chat ships now,
     // so this deployment's `/cli/` install still fetches an exact published
     // release (a production deploy whose release failed keeps the one
@@ -1528,7 +1553,12 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     let admin_config = dir.join("admin.json");
     fs::write(&admin_config, serde_json::to_string_pretty(&admin)?)?;
     let admin_made = script_exists(&api, &n.admin)?;
-    let cleaner = cleaner_config(&cell, &n, &devstack::repo_root())?;
+    let mut cleaner = cleaner_config(&cell, &n, &devstack::repo_root())?;
+    if preview.is_some() {
+        // No public route. A managed preview verifies this binding via the
+        // Worker settings API alongside the cell and admin health probes.
+        cleaner["vars"] = json!({"FRAGMENT_DEPLOY_ID": deploy_id});
+    }
     let cleaner_config = dir.join("cleaner.json");
     fs::write(&cleaner_config, serde_json::to_string_pretty(&cleaner)?)?;
     let platform_url = format!("https://{}", n.platform_host);
@@ -1557,6 +1587,9 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     // try has read it (devstack's built.rs)
     let reading = devstack::built::reading(&build)?;
     shipped.check(&root, &build)?;
+    if let Some(request) = &preview {
+        anyhow::ensure!(request.check(&root)? == *deploy_id, "branch preview changed before upload");
+    }
     // the disks' cleaner Worker first, whole, before anything the release
     // before can't undo (a branch's Stripe endpoint made anew, below): it
     // binds the bucket alone, and the cell binds it. An older cell calls it
@@ -3397,6 +3430,28 @@ mod tests {
         fs::write(build.join(devstack::built::WASM), b"\0asm release").unwrap();
         fs::write(build.join("assets/shell.3f9a2c1b4d5e.js"), b"shell").unwrap();
         devstack::built::building(build, devstack::built::RELEASE).unwrap().finish(made_from).unwrap();
+    }
+
+    #[test]
+    fn only_a_managed_dev_preview_can_upload_its_exact_dev_build() {
+        let (repo, build, commit) = scratch_checkout("preview-dev");
+        let dev = || devstack::built::building(&build, crate::build::Profile::Dev.name()).unwrap().finish(Some(&commit)).unwrap();
+        mark_build(&build, Some(&commit));
+        let preview = Shipped::PreviewDev(dev());
+        preview.check(&repo, &build).unwrap();
+        assert!(Shipped::of(false, &repo, &build).unwrap().check(&repo, &build).is_err());
+        assert!(Shipped::of(true, &repo, &build).is_err());
+        for flag in ["--dev", "--publish", "--profile", "--release"] {
+            assert!(args(&["--config".into(), "production.jsonc".into(), flag.into()]).is_err());
+        }
+        fs::write(build.join(devstack::built::WASM), b"changed").unwrap();
+        assert!(preview.check(&repo, &build).is_err());
+        dev();
+        assert!(preview.check(&repo, &build).is_err(), "another finished dev build");
+        mark_build(&build, Some(&commit));
+        assert!(preview.check(&repo, &build).is_err(), "a release replacing dev");
+        Shipped::of(true, &repo, &build).unwrap();
+        fs::remove_dir_all(repo.parent().unwrap()).unwrap();
     }
 
     /// Goal: CI's deploy (`--no-build`) ships the build its e2e ran, and

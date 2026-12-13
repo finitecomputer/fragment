@@ -10,3 +10,37 @@ pub(crate) fn key(root: &Path, paths: &[&str]) -> Result<String> {
     anyhow::ensure!(tree.status.success() && !tree.stdout.is_empty(), "git did not name the build inputs");
     Ok(fragment_core::blob::sha256_hex(&tree.stdout))
 }
+
+pub(crate) fn working_key(root: &Path, base: &str, paths: &[u8]) -> Result<String> {
+    use std::fs::{self, File};
+    use std::os::unix::fs::PermissionsExt;
+    use anyhow::ensure;
+    // Hash actual working bytes, including untracked inputs, mode changes,
+    // symlink targets and deletions. Never stage the user's working tree.
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(base);
+    digest.update(b"\n");
+    for path in paths.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let file = root.join(std::str::from_utf8(path)?);
+        digest.update((path.len() as u64).to_le_bytes());
+        digest.update(path);
+        let meta = match fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                digest.update([0]);
+                continue;
+            }
+            other => other?,
+        };
+        digest.update(meta.permissions().mode().to_le_bytes());
+        if meta.is_symlink() {
+            digest.update(fragment_core::blob::sha256_hex(fs::read_link(file)?.as_os_str().as_encoded_bytes()));
+        } else {
+            ensure!(meta.is_file(), "cannot fingerprint {}", file.display());
+            let mut sha = Sha256::new();
+            std::io::copy(&mut File::open(file)?, &mut sha)?;
+            digest.update(sha.finalize());
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}

@@ -4,6 +4,7 @@
 mod resources;
 pub(crate) mod scenario;
 use super::{devstack, load_at, names, pinned_images, pinned_only, Deployment};
+use crate::build::Profile;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +20,7 @@ struct Options {
     config: Option<PathBuf>,
     attach: Option<String>,
     release: Option<String>,
+    optimized: bool,
     checkout: Option<PathBuf>,
     branch: Option<String>,
     dry: bool,
@@ -68,12 +70,6 @@ fn source(root: &Path) -> Result<String> {
 }
 
 fn changed(root: &Path, base: &str, inputs: &[&str]) -> Result<Option<String>> {
-    // Hash actual working bytes, including untracked inputs, mode changes,
-    // symlink targets and deletions. Never stage the user's working tree.
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    digest.update(base);
-    digest.update(b"\n");
     let mut tracked = vec!["diff", "--no-renames", "--name-only", "-z", base, "--"];
     let mut others = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
     tracked.extend_from_slice(inputs);
@@ -83,28 +79,45 @@ fn changed(root: &Path, base: &str, inputs: &[&str]) -> Result<Option<String>> {
     if paths.is_empty() {
         return Ok(None);
     }
-    for path in paths.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        let file = root.join(std::str::from_utf8(path)?);
-        digest.update((path.len() as u64).to_le_bytes());
-        digest.update(path);
-        let meta = match fs::symlink_metadata(&file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                digest.update([0]);
-                continue;
-            }
-            other => other?,
-        };
-        digest.update(meta.permissions().mode().to_le_bytes());
-        if meta.is_symlink() {
-            digest.update(fragment_core::blob::sha256_hex(fs::read_link(file)?.as_os_str().as_encoded_bytes()));
-        } else {
-            ensure!(meta.is_file(), "cannot fingerprint {}", file.display());
-            let mut sha = Sha256::new();
-            std::io::copy(&mut File::open(file)?, &mut sha)?;
-            digest.update(sha.finalize());
-        }
+    Ok(Some(crate::inputs::working_key(root, base, &paths)?))
+}
+
+pub(super) fn managed_branch(branch: &str) -> bool {
+    branch.strip_prefix("sc-").is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+}
+
+// The target checkout compiles its own deployer with its own embedded assets.
+// Only this private preview command accepts a profile. A normal deploy has
+// no flag or environment setting that could select development Wasm.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Publish {
+    pub(super) profile: Profile,
+    source: String,
+}
+
+impl Publish {
+    pub(super) fn check(&self, root: &Path) -> Result<String> {
+        ensure!(source(root)? == self.source, "preview source changed during deployment");
+        let head = super::short_commit(root, "HEAD")?;
+        let id = self.id(&head);
+        ensure!(fragment_core::release::valid(&id), "invalid preview release");
+        Ok(id)
     }
-    Ok(Some(format!("{:x}", digest.finalize())))
+
+    // Different profiles must never admit each other's calls, even on a
+    // clean tree. Bind a dirty attempt to the exact bytes journaled before
+    // launch, instead of accepting any timestamp from this HEAD.
+    fn id(&self, head: &str) -> String {
+        let mut id = head.to_owned();
+        if self.profile == Profile::Dev {
+            id.push_str("-dev");
+        }
+        if let Some(hash) = self.source.strip_prefix("sha256:") {
+            id.push_str("-dirty-");
+            id.extend(hash.chars().take(16));
+        }
+        id
+    }
 }
 
 fn live(host: &str) -> Result<String> {
@@ -120,6 +133,8 @@ fn probe_releases(origin: &str, retry: Option<&State>) -> Result<String> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
+    let config = devstack::read_config(&devstack::cell_dir())?;
+    let bindings = config["durable_objects"]["bindings"].as_array().context("missing Durable Object bindings")?;
     let mut cell: Option<String> = None;
     for path in ["objects", "admin"] {
         let response = client.get(format!("{origin}/healthz/{path}")).send()?;
@@ -138,6 +153,7 @@ fn probe_releases(origin: &str, retry: Option<&State>) -> Result<String> {
                 && cell.as_ref().is_none_or(|prior| prior == &header)
                 && retry.is_none_or(|s| s.accepts_retry(&header))
                 && !objects.is_empty()
+                && bindings.iter().all(|b| b["class_name"].as_str().is_some_and(|name| objects.contains_key(name)))
                 && objects.values().all(|o| o.as_object().is_some_and(|v| v.len() == 1)),
             "inconsistent Worker releases at {origin}"
         );
@@ -169,6 +185,10 @@ struct State {
     attached: bool,
     release: String,
     source: String,
+    // Older records and attachments have no verified profile. Refresh a
+    // managed deployment once before reusing it.
+    #[serde(default)]
+    profile: Option<Profile>,
     // Saved before deploy can mutate Cloudflare. A retry may see either the
     // last verified release or this attempt. Never reuse an unverified build.
     #[serde(default)]
@@ -186,6 +206,10 @@ struct State {
 }
 
 impl State {
+    fn reusable(&self, request: &Publish) -> bool {
+        !self.release.is_empty() && self.deploying.is_none() && self.profile == Some(request.profile) && self.source == request.source
+    }
+
     fn can_retire(&self, branch: &str, dry: bool) -> Result<()> {
         ensure!(
             !self.attached && self.branch == branch && self.owned.is_some(),
@@ -223,7 +247,7 @@ impl State {
             "wrong preview owner or branch"
         );
         ensure!(
-            self.attached || (self.branch.starts_with("sc-") && self.branch.len() == 15),
+            self.attached || managed_branch(&self.branch),
             "invalid managed branch"
         );
         for id in self.pending.iter().chain(&self.active) {
@@ -334,12 +358,14 @@ impl Environment {
         Ok((path, Some(pin)))
     }
 
-    fn sync(&mut self) -> Result<()> {
+    fn sync(&mut self, profile: Profile) -> Result<()> {
         ensure!(!self.state.attached, "an attached deployment is read-only. Sync a managed deployment instead");
         let root = &self.state.root;
         // Resolve provider rows in the target tree before any cloud change.
         let _ = settings(root, &self.state.config, &self.state.branch)?;
-        let fingerprint = source(root)?;
+        let request = Publish { profile, source: source(root)? };
+        let api = crate::cloudflare::Api::from_env(&self.deployment.account_id)?;
+        let names = names(&self.deployment, Some(&self.state.branch))?;
         let initial = self.state.release.is_empty();
         let retry = self.state.deploying.is_some();
         if !initial {
@@ -348,27 +374,19 @@ impl Environment {
             } else {
                 self.verify()?;
             }
-            if !retry && self.state.source == fingerprint {
-                return Ok(());
+            if self.state.reusable(&request) {
+                return resources::verify_cleaner(&api, &names, &self.state.release);
             }
         }
-        let api = crate::cloudflare::Api::from_env(&self.deployment.account_id)?;
-        let names = names(&self.deployment, Some(&self.state.branch))?;
         let containers = self.deployment.computers.is_some() || self.deployment.doors.is_some();
         let before = resources::inventory(&api, &names, containers)?;
         resources::reconcile(self.state.owned.as_ref().context("missing resource record")?, &before, initial, retry)?;
         self.state.owned = Some(before);
         self.save()?;
         let (config, pin) = self.deploy_config()?;
-        let head = super::short_commit(root, "HEAD")?;
-        self.state.deploying = Some(if fingerprint.starts_with("sha256:") {
-            format!("{head}-dirty-")
-        } else {
-            head.clone()
-        });
+        let expected = request.check(root)?;
+        self.state.deploying = Some(expected.clone());
         self.save()?;
-        // A different checkout may predate scenario. Compile its own deployer,
-        // including its own static assets, without exposing credentials to Cargo.
         // Compile even when called via the shortcut: an already running
         // xtask can have yesterday's shell assets compiled into it.
         let mut cmd = {
@@ -385,16 +403,16 @@ impl Environment {
         };
         cmd.current_dir(root).env_remove("CARGO_MANIFEST_DIR");
         cmd.stdin(self.guard.try_clone()?);
-        cmd.arg("deploy")
+        cmd.args(["preview", "--publish", &serde_json::to_string(&request)?])
             .arg("--config")
             .arg(&config)
             .arg("--branch")
             .arg(&self.state.branch)
             .arg("--pinned-only");
-        if !fingerprint.starts_with("sha256:") && devstack::built::release_from(&root.join("cell/build"), &fingerprint).is_ok() {
+        if profile == Profile::Release && !request.source.starts_with("sha256:") && devstack::built::release_from(&root.join("cell/build"), &request.source).is_ok() {
             cmd.arg("--no-build");
         }
-        // Use the deployer's normal release build, checks, rollout and rollback.
+        // Both profiles go through the normal checks, rollout and rollback.
         // Keep stdout machine-readable even on the first (cold) invocation.
         let status = cmd.stdout(Stdio::from(std::io::stderr())).status()?;
         let inventory = resources::inventory(&api, &names, containers)?;
@@ -403,19 +421,13 @@ impl Environment {
         self.save()?;
         ensure!(status.success(), "branch deployment failed");
         let release = live(&self.host()?)?;
-        ensure!(
-            source(root)? == fingerprint
-                && if fingerprint.starts_with("sha256:") {
-                    release.starts_with(&format!("{head}-dirty-"))
-                } else {
-                    release == head
-                },
-            "source or release changed during deployment"
-        );
+        ensure!(request.check(root)? == expected && release == expected, "source or release changed during deployment");
+        resources::verify_cleaner(&api, &names, &expected)?;
         self.deployment = settings(root, &config, &self.state.branch)?;
         self.state.hermes_pin = pin;
         self.state.deploying = None;
-        self.state.source = fingerprint;
+        self.state.source = request.source;
+        self.state.profile = Some(profile);
         self.state.release = release;
         self.save()
     }
@@ -429,7 +441,7 @@ fn settings(root: &Path, config: &Path, branch: &str) -> Result<Deployment> {
     branch_settings(load_at(config, root)?, branch)
 }
 
-fn branch_settings(d: Deployment, branch: &str) -> Result<Deployment> {
+pub(super) fn branch_settings(d: Deployment, branch: &str) -> Result<Deployment> {
     names(&d, Some(branch))?;
     pinned_only(&d)?;
     ensure!(
@@ -492,6 +504,7 @@ fn start(root: &Path, dir: &Path, args: &Options, guard: File) -> Result<Environ
         retiring: false,
         owned: args.attach.is_none().then(resources::Inventory::new),
         source,
+        profile: None,
         release,
         deploying: None,
         active: None,
@@ -636,11 +649,13 @@ fn with_environment(
 
 const USAGE: &str = "cargo xtask preview
   plan --config <dev.jsonc>       inspect configured integrations offline
-  up [--config <dev.jsonc>]      deploy this worktree or reuse its preview
+  up [--config <dev.jsonc>] [--release]  deploy this worktree or reuse its preview
   status                         show saved state and local changes offline
-  sync                           publish edits to the managed branch
+  sync [--release]               publish edits to the managed branch
   open                           open the verified site with CHROME_BIN
   down --branch <name> [--dry-run]   delete owned Cloudflare resources (irreversible)
+up and sync build incremental dev Wasm by default. Use --release for optimized
+Wasm and release size budgets. Switching profile republishes the same source.
 Use --checkout <path> to target another trusted Fragment worktree. The first
 up needs a dedicated dev config. It runs that checkout's deployer with the
 dev account token. Attached previews are read-only. No scenario is required.";
@@ -651,6 +666,10 @@ fn parse(args: &[String]) -> Result<(&str, Options)> {
     ensure!(matches!(action, "plan" | "up" | "status" | "sync" | "open" | "down"), "{USAGE}");
     let mut out = Options::default();
     while let Some(flag) = it.next() {
+        if flag == "--release" && matches!(action, "up" | "sync") && !out.optimized {
+            out.optimized = true;
+            continue;
+        }
         if flag == "--dry-run" && action == "down" && !out.dry {
             out.dry = true;
             continue;
@@ -735,7 +754,7 @@ fn describe(env: &Environment, verified: bool) -> Result<Value> {
         None
     };
     Ok(json!({
-        "url":url, "branch":s.branch, "release":s.release,
+        "url":url, "branch":s.branch, "release":s.release, "profile":s.profile,
         "attached":s.attached, "verified":verified, "matches_checkout":matches,
         "deploying":s.deploying.is_some(), "retiring":s.retiring,
         "active_scenario":s.active, "pending_cleanup":s.pending,
@@ -743,7 +762,7 @@ fn describe(env: &Environment, verified: bool) -> Result<Value> {
     }))
 }
 
-fn execute(env: &mut Environment, action: &str) -> Result<Value> {
+fn execute(env: &mut Environment, action: &str, profile: Profile) -> Result<Value> {
     if action == "status" {
         return describe(env, false);
     }
@@ -753,7 +772,7 @@ fn execute(env: &mut Environment, action: &str) -> Result<Value> {
             eprintln!("Attached preview is read-only. Local changes were not published.");
             env.verify()?;
         }
-        "up" | "sync" => env.sync()?,
+        "up" | "sync" => env.sync(profile)?,
         "open" => env.verify()?,
         _ => bail!("{USAGE}"),
     }
@@ -766,12 +785,19 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    if args.first().is_some_and(|a| a == "--publish") {
+        let request: Publish = serde_json::from_str(args.get(1).context(USAGE)?)?;
+        let args = super::args(&args[2..])?;
+        ensure!(request.profile == Profile::Release || !args.no_build, "dev previews always build");
+        return super::deploy_with(args, Some(request));
+    }
     let (action, options) = parse(args)?;
+    let profile = if options.optimized { Profile::Release } else { Profile::Dev };
     let result = if action == "plan" {
         let d = settings(&checkout(&options)?, options.config.as_deref().context(USAGE)?, "sc-000000000000")?;
         json!({"configured":configured(&d, None)?, "verified":false})
     } else {
-        with_environment(&options, action == "up", |_| Ok(()), |env| execute(env, action))?
+        with_environment(&options, action == "up", |_| Ok(()), |env| execute(env, action, profile))?
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     if action == "open" {
@@ -803,10 +829,53 @@ mod tests {
             retiring: false,
             release: "123456789abc".into(),
             source: "test".into(),
+            profile: None,
             deploying: None,
             active: Some("0123456789".into()),
             pending: vec![],
         }
+    }
+
+    #[test]
+    fn preview_release_is_an_opt_in_for_up_and_sync_only() {
+        for action in ["up", "sync"] {
+            assert!(parse(&[action.into(), "--release".into()]).unwrap().1.optimized);
+            assert!(parse(&[action.into(), "--release".into(), "--release".into()]).is_err());
+        }
+        for action in ["plan", "status", "open", "down"] {
+            assert!(parse(&[action.into(), "--release".into()]).is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_verified_source_and_profile_can_be_reused() -> Result<()> {
+        let mut saved = state();
+        let dev = Publish { source: saved.source.clone(), profile: Profile::Dev };
+        let release = Publish { source: saved.source.clone(), profile: Profile::Release };
+        let mut old = serde_json::to_value(&saved)?;
+        old.as_object_mut().unwrap().remove("profile");
+        let legacy: State = serde_json::from_value(old)?;
+        assert!(!legacy.reusable(&dev) && !legacy.reusable(&release));
+        for (requested, other, name) in [(&dev, &release, "dev"), (&release, &dev, "release")] {
+            saved.profile = Some(requested.profile);
+            let record = serde_json::to_value(&saved)?;
+            assert_eq!(record["profile"], name);
+            let mut resumed: State = serde_json::from_value(record)?;
+            assert!(resumed.reusable(requested));
+            assert!(!resumed.reusable(other));
+            resumed.deploying = Some(other.id("123456789abc"));
+            assert!(!resumed.reusable(requested));
+            resumed.deploying = None;
+            resumed.source.push('x');
+            assert!(!resumed.reusable(requested));
+        }
+        assert_eq!(release.id("123456789abc"), "123456789abc");
+        assert_ne!(dev.id("123456789abc"), release.id("123456789abc"));
+        let dirty = Publish { source: format!("sha256:{}", "a".repeat(64)), profile: Profile::Dev };
+        saved.deploying = Some(dirty.id("123456789abc"));
+        assert!(saved.accepts_retry("123456789abc-dev-dirty-aaaaaaaaaaaaaaaa"));
+        assert!(!saved.accepts_retry("123456789abc-dev-dirty-bbbbbbbbbbbbbbbb"));
+        Ok(())
     }
 
     #[test]
@@ -822,6 +891,7 @@ mod tests {
         ] {
             let args = line.split_ascii_whitespace().map(String::from).collect::<Vec<_>>();
             let (_, opts) = parse(&args).unwrap();
+            assert!(!opts.optimized);
             assert!(opts.attach.is_none() && opts.release.is_none());
         }
         for line in [
@@ -863,24 +933,27 @@ mod tests {
         saved.pending.push("abcdefabcd".into());
         let bytes = serde_json::to_vec(&saved)?;
         let mut env = resume(&saved.root, &dir, &Options::default(), &bytes, lock(&dir.join("lock"))?)?;
-        let report = execute(&mut env, "status")?;
+        let report = execute(&mut env, "status", Profile::Dev)?;
         assert_eq!(report["url"], "https://sc-123456789abc.dev.example");
         assert_eq!(report["active_scenario"], "0123456789");
         assert_eq!(report["pending_cleanup"], json!(["abcdefabcd"]));
         assert!(report["matches_checkout"].is_null());
+        assert!(report["profile"].is_null());
         assert_eq!(report["verified"], false);
         let live = describe(&env, true)?;
         assert_eq!(live["configured"]["callbacks"]["workos"], "https://sc-123456789abc.dev.example/auth/callback");
-        assert!(execute(&mut env, "sync").unwrap_err().to_string().contains("read-only"));
+        assert!(execute(&mut env, "sync", Profile::Dev).unwrap_err().to_string().contains("read-only"));
         assert!(retire(&mut env, &saved.branch, true).is_err());
         assert_eq!(serde_json::to_vec(&env.state)?, bytes);
         let mut config = super::super::read_json(&saved.config)?;
         config["providers"] = json!([{"row":"missing-row"}]);
         write(&saved.config, &serde_json::to_vec(&config)?)?;
         saved.config_hash = config_hash(&saved.config)?;
+        // Parallel git tests may hold a forked copy until exec.
+        env.guard.unlock()?;
         drop(env);
         let mut env = resume(&saved.root, &dir, &Options::default(), &serde_json::to_vec(&saved)?, lock(&dir.join("lock"))?)?;
-        assert!(execute(&mut env, "status")?["configured"].is_null());
+        assert!(execute(&mut env, "status", Profile::Dev)?["configured"].is_null());
         assert!(settings(&saved.root, &saved.config, &saved.branch).is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
@@ -920,9 +993,21 @@ mod tests {
         let old = "123456789abc";
         let new = "aabbccddeeff-dirty-123";
         let other = "666666666666";
-        let forward = |cell: &'static str, header: &'static str, admin: &'static str, status, objects: Value| {
+        let all = |release: &str| {
+            let config = devstack::read_config(&devstack::cell_dir()).unwrap();
+            let mut objects = json!({});
+            for binding in config["durable_objects"]["bindings"].as_array().unwrap() {
+                objects[binding["class_name"].as_str().unwrap()] = json!({"release":release});
+            }
+            objects
+        };
+        let forward = |cell: &'static str, header: &'static str, admin: &'static str, status, changes: Value| {
+            let cell_objects = all(cell);
+            let mut objects = all(admin);
+            objects.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+            objects.as_object_mut().unwrap().retain(|_, v| !v.is_null());
             Server::start(0, std::sync::Arc::new(move |req| match req.path.as_str() {
-                "/healthz/objects" => Response::json(200, &json!({"release":cell,"objects":{"Registry":{"release":cell}}}))
+                "/healthz/objects" => Response::json(200, &json!({"release":cell,"objects":cell_objects}))
                     .with_header("x-fragment-deploy", cell),
                 "/healthz/admin" => Response::json(status, &json!({"release":admin,"objects":objects}))
                     .with_header("x-fragment-deploy", header),
@@ -937,6 +1022,8 @@ mod tests {
         assert!(probe_releases(&split.url, None).is_err());
         let healthy = serve(new, new, 200, json!({"Registry":{"release":new}}))?;
         assert_eq!(probe_releases(&healthy.url, None)?, new);
+        let incomplete = serve(new, new, 200, json!({"FiniteAgent":null}))?;
+        assert!(probe_releases(&incomplete.url, None).is_err());
         let mixed = serve(new, old, 503, json!({"Registry":{"refusedBy":new},"Computer":{"release":old}}))?;
         assert_eq!(probe_releases(&mixed.url, Some(&saved))?, new);
         let stale = serve(new, old, 200, json!({"Registry":{"release":old}}))?;

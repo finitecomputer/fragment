@@ -18,6 +18,14 @@ fn get(api: &Api, path: &str) -> Result<Option<Value>> {
     Ok(Some(body["result"].clone()))
 }
 
+// The cleaner has no HTTP route or object bindings. Ask Cloudflare for
+// the live Worker's release variable without exposing its settings.
+pub(super) fn verify_cleaner(api: &Api, n: &Names, expected: &str) -> Result<()> {
+    let settings = get(api, &format!("/workers/scripts/{}/settings", n.cleaner))?.context("missing cleaner Worker")?;
+    ensure!(super::super::variable(&serde_json::json!({"resources":settings}), "FRAGMENT_DEPLOY_ID").as_deref() == Some(expected), "unexpected cleaner release");
+    Ok(())
+}
+
 fn id(row: &Value, field: &str) -> Result<String> {
     let value = row[field].as_str().context("missing resource identifier")?;
     ensure!(!value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "unexpected Cloudflare identifier");
