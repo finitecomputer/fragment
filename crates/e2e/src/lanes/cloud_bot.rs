@@ -90,7 +90,7 @@ impl Challenge {
 }
 
 pub fn cloud_bot(s: &mut Suite, api: &Api) -> Result<()> {
-    if !s.section_by_name("cloud-bot", &[Need::Deployment, Need::Levers, Need::Fakes, Need::Chrome], "local webhook fixture") {
+    if !s.section_by_name("cloud-bot", &[Need::Deployment, Need::Levers, Need::Fakes, Need::Node, Need::Chrome], "local webhook fixture") {
         return Ok(());
     }
     let session = api.sign_in("cloud-owner@e2e.test")?;
@@ -173,12 +173,25 @@ pub fn cloud_bot(s: &mut Suite, api: &Api) -> Result<()> {
     let first = Challenge::receive(s, &socket, "first")?;
     ensure!(post("second", json!({"text":"second","to":[id]}))?.status == 200, "address it again");
     let second = Challenge::receive(s, &socket, "second")?;
+    // Both webhook requests are in flight when the worker disappears.
+    // A restart must preserve each proof and never re-send either request.
+    s.crash()?;
+    let restarted = s.start(false)?;
+    ensure!(restarted.base == api.base, "same callback address after restart");
     let crossed = Challenge { turn: first.turn.clone(), key: second.key.clone() };
     ensure!(crossed.reply(api, callback, "wrong")? == 403, "bound reply");
+    ensure!(second.reply(api, callback, TOKEN)? == 403, "a routine cannot publish its token");
     ensure!(second.reply(api, callback, "second response")? == 200 && first.reply(api, callback, "first response")? == 200, "out of order callbacks");
     ensure!(first.reply(api, callback, "duplicate")? == 403, "one answer per request");
     let received = s.eventually(WAIT, || answers().is_ok_and(|v| v.len() == 2 && v.iter().any(|s| s == "first response") && v.iter().any(|s| s == "second response")));
-    s.ok("with the tab closed, the right agent answers both turns once, including out of order", received, answers()?.len());
+    let messages = request(api, &session, "GET", &channel, None)?.body;
+    let records = messages["records"].as_array().context("messages after restart")?;
+    let paired = ["first", "second"].iter().all(|key| {
+        let seq = records.iter().find(|r| r["body"]["text"] == *key).and_then(|r| r["seq"].as_i64()).unwrap_or(-1);
+        let turn = super::computers::turn_of(agent, chat, "chat", seq);
+        records.iter().any(|r| r["principal"] == id && r["body"]["turn"] == turn && r["body"]["text"] == format!("{key} response"))
+    });
+    s.ok("with the tab closed and the worker restarted, both out-of-order answers land on their original turns once", received && paired, answers()?.len());
     // Only the test peer needs a signing key. All pairing and both owner
     // messages above used the same ordinary web session as Settings.
     let owner = fragment_nip98::Keys::generate();
@@ -212,7 +225,7 @@ pub fn cloud_bot(s: &mut Suite, api: &Api) -> Result<()> {
     let page = b.open(&settings)?;
     let card = ".agent-setting [data-cloud-disconnect]";
     ensure!(b.until(&page, &format!("!!document.querySelector('{}')", card), WAIT), "connected after reload");
-    s.ok("editing agent.json cannot hide Disconnect", true, agent);
+    s.ok("editing agent.json cannot hide Disconnect", status()?.body["state"] == "connected", agent);
     b.click(&page, card)?;
     b.click(&page, "[data-cloud-confirm]")?;
     ensure!(b.until(&page, "!!document.querySelector('[data-cloud-pair]')", WAIT), "disconnect in Settings");
