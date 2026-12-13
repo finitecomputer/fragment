@@ -96,31 +96,6 @@ pub async fn fragment_font_asset(req: &Request, env: &Env, name: &str) -> CellRe
     Ok(resp)
 }
 
-/// Content-hashed built assets of blessed templates (`chat.<hash>.js`,
-/// `chat.<hash>.css`, `agent.<hash>.png`, and source maps) served directly
-/// from the release's Static Assets, bypassing the Fragment and Registry DOs.
-/// Only content-hashed names (`site::hashed`) match, so a fragment's own
-/// unhashed paths are never shadowed and the answer is identical for every host.
-pub async fn blessed_hashed_asset(req: &Request, env: &Env, rest: &str) -> CellResult<Option<Response>> {
-    if rest.is_empty() || rest.contains('/') || !fragment_core::site::hashed(rest) {
-        return Ok(None);
-    }
-    let Some((tpl, site_path)) = fragment_templates::BUILT
-        .iter()
-        .copied()
-        .find(|(at, path)| *at != "shell" && path.strip_prefix("site/") == Some(rest))
-    else {
-        return Ok(None);
-    };
-    let Some(f) = fragment_templates::blessed::site_file(tpl, site_path) else {
-        return Ok(None);
-    };
-    let h = Headers::new();
-    h.set("content-type", fragment_core::site::mime_for_path(site_path))?;
-    h.set("x-content-type-options", "nosniff")?;
-    Ok(Some(revalidated(req, env, f, h, PINNED).await?))
-}
-
 /// Whether the request's `If-None-Match` names `tag`, by the weak
 /// comparison it uses (RFC 9110 13.1.2): Cloudflare weakens the tag of an
 /// answer it compresses (`W/"s-…"`), and the browser sends it back so.

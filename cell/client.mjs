@@ -176,7 +176,6 @@ let presenceData = null;
 let presenceSentAt = 0;
 let presenceTimer = null;
 let ended = null; // { code, reason } once the fragment closed the socket for good
-let checkedFrameCookie = false;
 let liveIds = 0;
 const helloWaiters = [];
 const closedHandlers = new Set();
@@ -302,21 +301,6 @@ function connect() {
     const unanswered = [...asked.values()];
     asked.clear();
     unanswered.forEach(viaHttp);
-    // If a framed page's first socket closed before hello ever arrived (for
-    // example, a browser that dropped the partitioned frame cookie on a
-    // direct-served sign-in), check once whether this origin still sees the
-    // session; 401 hands off to __signin?check=frame so the shell shows its
-    // normal blocked-cookies notice. Checked before FINAL_CLOSE_CODES so a
-    // 4003 refusal before hello triggers the same check.
-    if (!hello && !checkedFrameCookie && typeof window !== "undefined" && window.parent !== window) {
-      checkedFrameCookie = true;
-      fetch(new URL("__members", base), { credentials: "same-origin" }).then((resp) => {
-        if (resp.status === 401 && !hello) {
-          const ret = encodeURIComponent(location.pathname + location.search);
-          location.replace(new URL(`__signin?check=frame&return=${ret}`, base));
-        }
-      }, () => {});
-    }
     if (FINAL_CLOSE_CODES.includes(event.code)) {
       ended = { code: event.code, reason: event.reason };
       closedHandlers.forEach((h) => h(ended));

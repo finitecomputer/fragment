@@ -2,14 +2,8 @@
    UI handoff, 2026-10-02), tokens from finitecomputer-v2's dashboard. Dark
    unless the system asks for light; the shell that frames it may say which
    (`data-theme` on the root, chat.js). Fonts: Funnel Sans and JetBrains
-   Mono from its own origin (./__fonts/), system fonts until they load. */
-@font-face{font-family:"Funnel Sans";font-style:normal;font-weight:400;font-display:swap;src:url("./__fonts/funnel-sans-400.ttf") format("truetype")}
-@font-face{font-family:"Funnel Sans";font-style:normal;font-weight:500;font-display:swap;src:url("./__fonts/funnel-sans-500.ttf") format("truetype")}
-@font-face{font-family:"Funnel Sans";font-style:normal;font-weight:600;font-display:swap;src:url("./__fonts/funnel-sans-600.ttf") format("truetype")}
-@font-face{font-family:"Funnel Sans";font-style:normal;font-weight:700;font-display:swap;src:url("./__fonts/funnel-sans-700.ttf") format("truetype")}
-@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:400;font-display:swap;src:url("./__fonts/jetbrains-mono-400.woff2") format("woff2")}
-@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:500;font-display:swap;src:url("./__fonts/jetbrains-mono-500.woff2") format("woff2")}
-@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:600;font-display:swap;src:url("./__fonts/jetbrains-mono-600.woff2") format("woff2")}
+   Mono from its own origin (index.html, ./__fonts/fonts.css), system fonts
+   until they load. */
 :root {
   --icon-size: 16px;
   --chat-message-radius: 12px;
