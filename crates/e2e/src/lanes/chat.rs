@@ -376,19 +376,31 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
     let unlent_allow = json!(format!("clipboard-write {}", api.site_origin(chat)));
     // its origin is the shell page's to know (its `fragment-origin` meta):
     // the frame names it in its policy and navigates, no status read first
-    let asked: Vec<String> = chrome
+    let chat_origin = api.site_origin(chat);
+    let src = chrome.eval(&shell, &format!("document.querySelector({frame_of})?.src ?? null"))?;
+    let asked: Vec<(String, String)> = chrome
         .watched(&shell)?
         .events
         .iter()
         .filter(|e| e["method"] == "Network.requestWillBeSent")
-        .filter_map(|e| e["params"]["request"]["url"].as_str().map(str::to_string))
+        .filter_map(|e| {
+            let url = e["params"]["request"]["url"].as_str()?.to_string();
+            let kind = e["params"]["type"].as_str().unwrap_or("").to_string();
+            Some((url, kind))
+        })
         .collect();
-    let navigated = asked.iter().position(|u| u.contains(&format!("/auth/frame?name={chat}")));
-    let read_first = navigated.is_some_and(|i| asked[..i].iter().any(|u| u.contains(&format!("/api/f/{chat}/status"))));
+    let navigated = asked.iter().position(|(u, kind)| {
+        u.contains(&format!("/auth/frame?name={chat}")) || (kind == "Document" && u.starts_with(&format!("{chat_origin}/")))
+    });
+    let direct_nav = src.as_str().is_some_and(|u| u.starts_with(&format!("{chat_origin}/")));
+    let read_first = match navigated {
+        Some(i) => asked[..i].iter().any(|(u, _)| u.contains(&format!("/api/f/{chat}/status"))),
+        None => asked.iter().any(|(u, _)| u.contains(&format!("/api/f/{chat}/status"))),
+    };
     s.ok(
         "before its person's yes, the shell's frame of a chat names no microphone in its policy, and navigates at once: no read of the chat's status first",
-        allow == unlent_allow && lent(chat) == Some(false) && navigated.is_some() && !read_first,
-        json!({ "allow": allow, "navigated": navigated, "read_first": read_first }),
+        allow == unlent_allow && lent(chat) == Some(false) && (navigated.is_some() || direct_nav) && !read_first,
+        json!({ "allow": allow, "src": src, "navigated": navigated, "read_first": read_first }),
     );
     // what the shell answers its asks (for a failure's account)
     chrome.eval_in_frame(&shell, chat, "(addEventListener('message', (e) => { if (e.data?.fragment === 'microphone') document.body.dataset.micAnswer = JSON.stringify(e.data); }), true)")?;

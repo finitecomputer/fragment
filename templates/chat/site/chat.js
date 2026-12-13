@@ -3688,7 +3688,10 @@ export function mount(root) {
     else fromShell(event);
   });
   // asks once: a shell that is its owner's answers (and again on a change)
-  if (framed) shown.then(() => window.parent.postMessage({ fragment: KIND.agentsAsk }, "*"));
+  if (framed) shown.then(() => window.parent.postMessage(
+    { fragment: KIND.agentsAsk, ...(state.me?.principal ? { principal: state.me.principal } : {}) },
+    state.me?.platform || "*",
+  ));
   addEventListener("keydown", event => {
     if (!framed || event.isComposing || event.repeat || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.code !== "KeyK") return;
     event.preventDefault();

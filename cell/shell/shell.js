@@ -359,24 +359,35 @@ function allowOf(name, lends = true, preparingChat = false) {
 // if the cookie expired or was cleared.
 const WARM_FRAMES_MAX = 64;
 const directFrames = new WeakSet();
-const warmKey = () => (state.me?.id ? `shell.framed.v1:${state.me.id}` : null);
+// One browser-global record (`{ who, names }`): each fragment origin has a
+// single cookie jar per browser, so switching accounts invalidates the prior
+// account's warm-frame hints immediately.
+const WARM_FRAMES_KEY = "shell.framed.v1";
+function clearWarmFrames() {
+  try { localStorage.removeItem(WARM_FRAMES_KEY); } catch {}
+}
+function syncWarmFrames(who) {
+  const saved = store.get(WARM_FRAMES_KEY, null);
+  if (!who || !saved || saved.who !== who) clearWarmFrames();
+}
 function readWarmFrames() {
-  const k = warmKey();
-  const list = k ? store.get(k, []) : [];
-  return Array.isArray(list) ? list : [];
+  const who = state.me?.id;
+  if (!who) return [];
+  const saved = store.get(WARM_FRAMES_KEY, null);
+  return saved?.who === who && Array.isArray(saved.names) ? saved.names : [];
 }
 function markWarmFrame(name) {
-  const k = warmKey();
-  if (!k || !name) return;
+  const who = state.me?.id;
+  if (!who || !name) return;
   const next = [name, ...readWarmFrames().filter((n) => n !== name)].slice(0, WARM_FRAMES_MAX);
-  store.set(k, next);
+  store.set(WARM_FRAMES_KEY, { who, names: next });
 }
 function forgetWarmFrame(name) {
-  const k = warmKey();
-  if (!k || !name) return;
+  const who = state.me?.id;
+  if (!who || !name) return;
   const prev = readWarmFrames();
   const next = prev.filter((n) => n !== name);
-  if (next.length !== prev.length) store.set(k, next);
+  if (next.length !== prev.length) store.set(WARM_FRAMES_KEY, { who, names: next });
 }
 function canDirectChat(name, path) {
   if (!name || path.includes("setup=")) return false;
@@ -619,6 +630,7 @@ addEventListener("message", async (event) => {
     return;
   }
   if (d.fragment === KIND.agentsAsk) {
+    if (d.principal && state.me?.id && d.principal !== state.me.id) return;
     rosterTo.set(event.source, origin);
     event.source.postMessage(rosterFor(name), origin);
     // a prompt pressed before its chat's page was there (`composeApp`)
@@ -3118,7 +3130,7 @@ const refresh = createSessionRefresh({
   held: () => !menu.hidden || writing > 0 || composing.size > 0 || launcher.holds() || asks.held("start"),
   getFrames: () => state.frames.values(), personId: () => state.me?.id,
   viewerKeys: () => viewer.keys, validFragment: (name) => FRAGMENT_NAME.test(name), openApp, originOf,
-  endAlerts: () => { alertsEnded = true; }, dropAlerts,
+  endAlerts: () => { alertsEnded = true; }, dropAlerts, onSignOut: clearWarmFrames,
 });
 const { heard, navigated, reopenWindows, release, DEPLOYED } = refresh;
 const frameOfWindow = (win) => [...state.frames.values()].find((f) => f.contentWindow === win);
@@ -3142,6 +3154,12 @@ addEventListener("message", (event) => {
   const frame = frameOfWindow(event.source);
   if (!frame) return;
   if (d.fragment === KIND.agentsAsk) {
+    if (directFrames.has(frame) && d.principal && state.me?.id && d.principal !== state.me.id) {
+      directFrames.delete(frame);
+      if (frame.dataset.fragment) forgetWarmFrame(frame.dataset.fragment);
+      go(frame, frame.dataset.src, true);
+      return;
+    }
     directFrames.delete(frame);
     if (frame.dataset.fragment) markWarmFrame(frame.dataset.fragment);
     refresh.greet(frame);
@@ -3158,10 +3176,11 @@ async function start(open) {
   try {
     me = await api("GET", "/api/identities/me");
   } catch (e) {
-    if (e.status === 401) return signIn();
+    if (e.status === 401) { clearWarmFrames(); return signIn(); }
     throw e;
   }
   state.me = me;
+  syncWarmFrames(me.id);
   renderPrivateHome();
   const [, mine] = await Promise.all([load(), api("GET", "/api/seat").catch(() => null)]);
   // a deploy refused their list (`load` throws any other failure): what

@@ -838,7 +838,7 @@ fn dropped_chat_cookie(s: &mut Suite, api: &Api, chat: &str, session: &str) -> R
 /// A warm chat opened directly after its frame cookie expired or was cleared
 /// falls back once through `/auth/frame` and opens signed in (never throwing
 /// or staying blocked).
-fn warm_chat_fallback(s: &mut Suite, api: &Api, chat: &str, session: &str) -> Result<()> {
+fn warm_chat_fallback(s: &mut Suite, api: &Api, chat: &str, session: &str, other_session: &str) -> Result<()> {
     let wait = Duration::from_secs(20);
     let Some(mut fresh) = safari_like(s)? else {
         s.ok("Chrome is installed for the frames lane (set CHROME_BIN)", false, "no Chrome found");
@@ -852,7 +852,7 @@ fn warm_chat_fallback(s: &mut Suite, api: &Api, chat: &str, session: &str) -> Re
     });
     let warmed = chrome.until(
         &shell,
-        &format!("Object.keys(localStorage).some((k) => k.startsWith('shell.framed.v1:') && localStorage.getItem(k)?.includes({}))", serde_json::to_string(chat)?),
+        &format!("localStorage.getItem('shell.framed.v1')?.includes({})", serde_json::to_string(chat)?),
         wait,
     );
     let site = api.site_url(chat, "");
@@ -873,6 +873,27 @@ fn warm_chat_fallback(s: &mut Suite, api: &Api, chat: &str, session: &str) -> Re
         ready && warmed && cookie.is_some() && cleared && recovered && no_note == json!(true) && reissued,
         json!({ "ready": ready, "warmed": warmed, "cookie": cookie.is_some(), "cleared": cleared, "recovered": recovered, "noNote": no_note, "reissued": reissued }),
     );
+    // Switching accounts in the same browser clears the prior account's warm
+    // hints so a shared chat's cookie jar is never reused across accounts.
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", other_session)?;
+    let switched = chrome.open(&format!("{}/", api.base))?;
+    let cleared_on_switch = chrome.until(
+        &switched,
+        &format!("(() => {{ const v = localStorage.getItem('shell.framed.v1'); return !v || !v.includes({}); }})()", serde_json::to_string(chat)?),
+        wait,
+    );
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let back = chrome.open(&format!("{}/", api.base))?;
+    let back_ready = s.eventually(wait, || {
+        chrome.eval_in_frame(&back, chat, "document.getElementById('say')?.dataset.ready === '1'").ok() == Some(json!(true))
+    });
+    s.ok(
+        "switching accounts in the same browser clears warm-frame hints and reopens the owner's chat signed in",
+        cleared_on_switch && back_ready,
+        json!({ "clearedOnSwitch": cleared_on_switch, "backReady": back_ready }),
+    );
+    chrome.close(back)?;
+    chrome.close(switched)?;
     chrome.close(reloaded)?;
     chrome.close(shell)?;
     Ok(())
@@ -943,7 +964,7 @@ fn in_chrome(s: &mut Suite, api: &Api, n: &Names<'_>, (owner_id, owner_session, 
     // inline live-close check detects 401 and hands off to __signin?check=frame -> blocked notice
     dropped_chat_cookie(s, api, n.chat, owner_session)?;
     // warm chat direct open whose frame cookie is later cleared: falls back once to /auth/frame and opens
-    warm_chat_fallback(s, api, n.chat, owner_session)?;
+    warm_chat_fallback(s, api, n.chat, owner_session, guest_session)?;
 
     // ---- a stranger's members-only fragment: a tab must ask first
     frame(&mut chrome, &shell, &mint(n.theirs))?;
