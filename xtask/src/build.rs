@@ -183,6 +183,32 @@ impl Profile {
     }
 }
 
+// Include host build scripts as well as the Wasm target. cc and pkg-config
+// accept both target spellings and host/target overrides. Keep raw OS bytes
+// in the digest only, never in the receipt or build log.
+fn build_environment(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> String {
+    use sha2::{Digest, Sha256};
+    let settings: std::collections::BTreeMap<_, _> = vars.into_iter().filter(|(key, _)| {
+        let name = key.to_string_lossy();
+        [
+            "CARGO", "RUST", "CC", "AR", "CFLAGS", "CXX", "CPP", "LD", "RANLIB", "HOST_", "TARGET_",
+            "ZSTD_", "ICU4X_", "PKG_CONFIG", "CLANG", "LLVM", "WASM", "BINDGEN", "BINARYEN",
+            "LIBC_", "LIBSQLITE3_", "SQLITE_", "RING_", "RC_", "MACOSX_", "WORKER_",
+        ].iter().any(|prefix| name.starts_with(prefix))
+            || name.ends_with("_INCLUDE_PATH") || name.ends_with("_PKG_CONFIG")
+            || matches!(&*name, "PATH" | "HOME" | "CPATH" | "COMPILER_PATH" | "LIBRARY_PATH" | "CRATE_CC_NO_DEFAULTS"
+                | "DEVELOPER_DIR" | "SDKROOT" | "TOOLCHAINS" | "SOURCE_DATE_EPOCH" | "OPT_LEVEL" | "DEBUG" | "OUT_DIR")
+    }).collect();
+    let mut hash = Sha256::new();
+    for (key, value) in settings {
+        for part in [key, value] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_encoded_bytes());
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
 /// The cell and admin both read the shell index. Of the other four
 /// modules only FiniteAgent reads a generated asset, TOOLS_INDEX. Default
 /// to invalidation for *every* other path, including new and dirty inputs.
@@ -195,11 +221,7 @@ fn auxiliary_inputs(root: &Path, flags: &str, tools: &str) -> Result<String> {
     let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let version = Command::new(compiler).arg("-vV").current_dir(root.join("cell")).output()?;
     anyhow::ensure!(version.status.success(), "cannot identify the Wasm compiler");
-    let settings: std::collections::BTreeMap<_, _> = std::env::vars_os().filter(|(key, _)| {
-        let key = key.to_string_lossy();
-        key.starts_with("CARGO_PROFILE_") || key.starts_with("CARGO_TARGET_") || key.starts_with("RUSTC")
-            || matches!(&*key, "CARGO_INCREMENTAL" | "CC_wasm32_unknown_unknown" | "AR_wasm32_unknown_unknown")
-    }).collect();
+    let settings = build_environment(std::env::vars_os());
     let base = format!("{WORKER_BUILD_VERSION} {flags:?} {tools} {settings:?} {}", String::from_utf8(version.stdout)?);
     crate::inputs::working_key(root, &base, &paths.stdout)
 }
@@ -700,6 +722,19 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn module_identity_tracks_compiler_and_build_script_environment() {
+        for name in [
+            "CFLAGS_wasm32_unknown_unknown", "CC_wasm32-unknown-unknown", "TARGET_CFLAGS", "HOST_ARFLAGS",
+            "ZSTD_SYS_USE_PKG_CONFIG", "ICU4X_DATA_DIR", "CXXFLAGS", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+            "PKG_CONFIG_PATH", "C_INCLUDE_PATH", "CRATE_CC_NO_DEFAULTS", "SDKROOT", "SOURCE_DATE_EPOCH",
+        ] {
+            let key = |v: &str| super::build_environment([(name.into(), v.into())]);
+            assert_ne!(key("one"), key("two"), "{name}");
+            assert_ne!(key(""), super::build_environment([]), "{name}");
+        }
+    }
+
+    #[test]
     fn shell_edits_keep_only_verified_modules_with_the_same_rust_and_tools() -> anyhow::Result<()> {
         use fragment_devstack::built;
         use std::fs;
@@ -722,6 +757,19 @@ mod tests {
         assert_ne!(key("flags", "tools"), before);
         fs::remove_file(root.join("cell/new.rs"))?;
         assert_eq!(key("flags", "tools"), before);
+
+        // The target is in a tree otherwise excluded from module identity.
+        let link = root.join("cell/linked.rs");
+        std::os::unix::fs::symlink("shell/shell.js", &link)?;
+        let linked = key("flags", "tools");
+        fs::write(root.join("cell/shell/shell.js"), "changed")?;
+        assert_ne!(key("flags", "tools"), linked);
+        fs::remove_file(root.join("cell/shell/shell.js"))?;
+        assert!(super::auxiliary_inputs(&root, "flags", "tools").is_err());
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(fragment_devstack::repo_root().join("Cargo.toml"), &link)?;
+        assert!(super::auxiliary_inputs(&root, "flags", "tools").is_err());
+        fs::remove_file(link)?;
 
         let out = root.join("build");
         let receipt = root.join("receipt");

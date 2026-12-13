@@ -8,6 +8,7 @@ use crate::build::Profile;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -120,22 +121,90 @@ impl Publish {
     }
 }
 
-fn live(host: &str) -> Result<String> {
-    releases(host, None)
+// Select exactly one protocol from the target's sources before building or
+// publishing. A failed modern upload must never trigger a second deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Preview,
+    Legacy,
 }
 
-fn releases(host: &str, retry: Option<&State>) -> Result<String> {
-    probe_releases(&format!("https://{host}"), retry)
+impl Protocol {
+    fn at(root: &Path) -> Result<Self> {
+        let deploy = fs::read_to_string(root.join("xtask/src/deploy.rs"))?;
+        let preview = root.join("xtask/src/deploy/preview.rs");
+        if preview.try_exists()? && fs::read_to_string(preview)?.contains(r#""--publish""#) {
+            return Ok(Self::Preview);
+        }
+        ensure!(!deploy.contains("preview::Publish"), "inconsistent checkout preview protocol");
+        ensure!(deploy.contains(r#""--pinned-only""#), "checkout lacks pinned branch deployments");
+        Ok(Self::Legacy)
+    }
+
+    fn request(self, profile: Profile, source: String) -> Publish {
+        if self == Self::Legacy && profile == Profile::Dev {
+            eprintln!("This checkout predates incremental previews. Using the optimized release profile.");
+            return Publish { profile: Profile::Release, source };
+        }
+        Publish { profile, source }
+    }
+
+    fn expected(self, request: &Publish, root: &Path) -> Result<String> {
+        let id = request.check(root)?;
+        if self == Self::Legacy && request.source.starts_with("sha256:") {
+            return Ok(format!("{}-dirty-", super::short_commit(root, "HEAD")?));
+        }
+        Ok(id)
+    }
+
+    fn publish(self, cmd: &mut Command, request: &Publish, config: &Path, branch: &str, no_build: bool) -> Result<std::process::ExitStatus> {
+        match self {
+            Self::Preview => cmd.args(["preview", "--publish", &serde_json::to_string(request)?]),
+            Self::Legacy => cmd.arg("deploy"),
+        };
+        cmd.arg("--config").arg(config).arg("--branch").arg(branch).arg("--pinned-only");
+        if no_build {
+            cmd.arg("--no-build");
+        }
+        Ok(cmd.stdout(Stdio::from(std::io::stderr())).status()?)
+    }
+
+    fn cleaner(self, release: &str) -> Option<&str> {
+        (self == Self::Preview).then_some(release)
+    }
 }
 
-fn probe_releases(origin: &str, retry: Option<&State>) -> Result<String> {
+fn matches_release(expected: &str, release: &str) -> bool {
+    if expected.ends_with("-dirty-") {
+        return release.strip_prefix(expected).and_then(fragment_core::release::deployed).is_some();
+    }
+    expected == release
+}
+
+type Classes = BTreeSet<String>;
+
+fn classes(config: &Value) -> Result<Classes> {
+    let bindings = config["durable_objects"]["bindings"].as_array().context("missing Durable Object bindings")?;
+    ensure!(!bindings.is_empty(), "empty Durable Object bindings");
+    bindings.iter().map(|b| {
+        b["class_name"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).context("missing Durable Object class")
+    }).collect()
+}
+
+fn target_classes(root: &Path) -> Result<Classes> {
+    classes(&devstack::read_config(&root.join("cell"))?)
+}
+
+fn probe_releases(origin: &str, expected: &Classes, retry: Option<&State>) -> Result<(String, Classes)> {
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
-    let config = devstack::read_config(&devstack::cell_dir())?;
-    let bindings = config["durable_objects"]["bindings"].as_array().context("missing Durable Object bindings")?;
-    let mut cell: Option<String> = None;
+    let health = client.get(format!("{origin}/healthz")).send()?;
+    ensure!(health.status() == reqwest::StatusCode::OK, "cell health check failed at {origin}: {}", health.status());
+    let cell = health.headers().get("x-fragment-deploy").context("missing cell release")?.to_str()?.to_owned();
+    ensure!(fragment_core::release::valid(&cell) && retry.is_none_or(|s| !s.attached && s.owned.is_some() && s.accepts_retry(&cell)), "unexpected cell release at {origin}");
+    let mut seen = Classes::new();
     for path in ["objects", "admin"] {
         let response = client.get(format!("{origin}/healthz/{path}")).send()?;
         let split = path == "admin" && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE && retry.is_some();
@@ -148,12 +217,13 @@ fn probe_releases(origin: &str, retry: Option<&State>) -> Result<String> {
         let body: Value = response.json()?;
         let worker = body["release"].as_str().context("missing Worker release")?;
         let objects = body["objects"].as_object().context("missing object health")?;
+        let required = retry.map_or(expected, |s| s.classes_for(worker, expected));
+        let reported: Classes = objects.keys().cloned().collect();
         ensure!(
-            fragment_core::release::valid(&header)
-                && cell.as_ref().is_none_or(|prior| prior == &header)
-                && retry.is_none_or(|s| s.accepts_retry(&header))
-                && !objects.is_empty()
-                && bindings.iter().all(|b| b["class_name"].as_str().is_some_and(|name| objects.contains_key(name)))
+            cell == header
+                && !reported.is_empty()
+                && required.is_subset(&reported)
+                && (path == "objects" || split || seen == reported)
                 && objects.values().all(|o| o.as_object().is_some_and(|v| v.len() == 1)),
             "inconsistent Worker releases at {origin}"
         );
@@ -161,7 +231,7 @@ fn probe_releases(origin: &str, retry: Option<&State>) -> Result<String> {
             // The old admin's upload failed. Only a managed retry can accept
             // refusals from the attempted cell, never final verification.
             ensure!(
-                retry.is_some_and(|s| !s.attached && s.owned.is_some() && s.release == worker)
+                retry.is_some_and(|s| s.release == worker || s.observed.contains_key(worker))
                     && worker != header
                     && objects.values().any(|o| o["refusedBy"] == header)
                     && objects.values().all(|o| o["release"] == worker || o["refusedBy"] == header),
@@ -170,9 +240,11 @@ fn probe_releases(origin: &str, retry: Option<&State>) -> Result<String> {
         } else {
             ensure!(worker == header && objects.values().all(|o| o["release"] == worker), "inconsistent object releases at {origin}");
         }
-        cell.get_or_insert(header);
+        if path == "objects" {
+            seen = reported;
+        }
     }
-    cell.context("missing cell release")
+    Ok((cell, seen))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -189,8 +261,15 @@ struct State {
     // managed deployment once before reusing it.
     #[serde(default)]
     profile: Option<Profile>,
-    // Saved before deploy can mutate Cloudflare. A retry may see either the
-    // last verified release or this attempt. Never reuse an unverified build.
+    // Bind each probe to the Worker that answered, even across checkout
+    // edits and a split cell/admin rollout. Keep observed partial releases
+    // until a replacement passes every check.
+    #[serde(default)]
+    classes: Classes,
+    #[serde(default)]
+    observed: BTreeMap<String, Classes>,
+    #[serde(default)]
+    deploying_classes: Classes,
     #[serde(default)]
     deploying: Option<String>,
     active: Option<String>,
@@ -223,10 +302,60 @@ impl State {
     }
 
     fn accepts_retry(&self, release: &str) -> bool {
-        self.release == release
-            || self.deploying.as_ref().is_some_and(|expected| {
-                expected == release || (expected.ends_with("-dirty-") && release.strip_prefix(expected).is_some_and(|s| s.parse::<u64>().is_ok()))
-            })
+        self.release == release || self.observed.contains_key(release)
+            || self.deploying.as_ref().is_some_and(|expected| matches_release(expected, release))
+    }
+
+    fn classes_for<'a>(&'a self, worker: &str, verified: &'a Classes) -> &'a Classes {
+        if worker == self.release {
+            verified
+        } else {
+            self.observed.get(worker).unwrap_or(&self.deploying_classes)
+        }
+    }
+
+    fn verified_classes(&self) -> Result<Classes> {
+        if !self.classes.is_empty() {
+            return Ok(self.classes.clone());
+        }
+        // Old journals and attachments: recover the release's own config
+        // from Git. Dirty bytes may be gone, so require matching nonempty
+        // public class lists and check the target separately before reuse.
+        if !self.source.is_empty() && self.source.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let bytes = git(&self.root, &["show", &format!("{}:cell/wrangler.jsonc", self.source)])?;
+            return classes(&serde_json::from_str(&devstack::strip_comments(std::str::from_utf8(&bytes)?))?);
+        }
+        Ok(Classes::new())
+    }
+
+    fn check_live(&mut self, origin: &str, request: &Publish, target: &Classes) -> Result<bool> {
+        if self.release.is_empty() {
+            return Ok(false);
+        }
+        let retry = self.deploying.is_some();
+        let (cell, reported) = probe_releases(origin, &self.verified_classes()?, retry.then_some(self))?;
+        if cell != self.release {
+            ensure!(retry, "the deployment changed. Refusing to reuse another release");
+            self.observed.insert(cell, reported);
+        } else if self.reusable(request) {
+            ensure!(target.is_subset(&reported), "missing preview Durable Objects");
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn begin(&mut self, expected: String, classes: Classes) {
+        self.deploying = Some(expected);
+        self.deploying_classes = classes;
+    }
+
+    fn complete(&mut self, request: Publish, release: String) {
+        self.deploying = None;
+        self.observed.clear();
+        self.classes = std::mem::take(&mut self.deploying_classes);
+        self.source = request.source;
+        self.profile = Some(request.profile);
+        self.release = release;
     }
 
     fn require_run(&self, expected: &str) -> Result<()> {
@@ -296,7 +425,7 @@ impl Environment {
 
     fn verify(&self) -> Result<()> {
         ensure!(
-            live(&self.host()?)? == self.state.release,
+            probe_releases(&format!("https://{}", self.host()?), &self.state.verified_classes()?, None)?.0 == self.state.release,
             "the deployment changed. Refusing to reuse another release"
         );
         Ok(())
@@ -360,32 +489,36 @@ impl Environment {
 
     fn sync(&mut self, profile: Profile) -> Result<()> {
         ensure!(!self.state.attached, "an attached deployment is read-only. Sync a managed deployment instead");
-        let root = &self.state.root;
+        self.sync_at(profile, &format!("https://{}", self.host()?))
+    }
+
+    fn sync_at(&mut self, profile: Profile, origin: &str) -> Result<()> {
+        let checkout = self.state.root.clone();
+        let root = &checkout;
         // Resolve provider rows in the target tree before any cloud change.
         let _ = settings(root, &self.state.config, &self.state.branch)?;
-        let request = Publish { profile, source: source(root)? };
-        let api = crate::cloudflare::Api::from_env(&self.deployment.account_id)?;
+        let protocol = Protocol::at(root)?;
+        let request = protocol.request(profile, source(root)?);
+        let target = target_classes(root)?;
         let names = names(&self.deployment, Some(&self.state.branch))?;
+        if self.state.check_live(origin, &request, &target)? {
+            if std::env::var_os("CLOUDFLARE_API_TOKEN").is_some_and(|v| !v.is_empty()) {
+                let api = crate::cloudflare::Api::from_env(&self.deployment.account_id)?;
+                resources::verify_cleaner(&api, &names, protocol.cleaner(&self.state.release))?;
+            }
+            return Ok(());
+        }
+        let api = crate::cloudflare::Api::from_env(&self.deployment.account_id)?;
         let initial = self.state.release.is_empty();
         let retry = self.state.deploying.is_some();
-        if !initial {
-            if retry {
-                releases(&self.host()?, Some(&self.state))?;
-            } else {
-                self.verify()?;
-            }
-            if self.state.reusable(&request) {
-                return resources::verify_cleaner(&api, &names, &self.state.release);
-            }
-        }
         let containers = self.deployment.computers.is_some() || self.deployment.doors.is_some();
         let before = resources::inventory(&api, &names, containers)?;
         resources::reconcile(self.state.owned.as_ref().context("missing resource record")?, &before, initial, retry)?;
         self.state.owned = Some(before);
         self.save()?;
         let (config, pin) = self.deploy_config()?;
-        let expected = request.check(root)?;
-        self.state.deploying = Some(expected.clone());
+        let expected = protocol.expected(&request, root)?;
+        self.state.begin(expected.clone(), target);
         self.save()?;
         // Compile even when called via the shortcut: an already running
         // xtask can have yesterday's shell assets compiled into it.
@@ -403,32 +536,23 @@ impl Environment {
         };
         cmd.current_dir(root).env_remove("CARGO_MANIFEST_DIR");
         cmd.stdin(self.guard.try_clone()?);
-        cmd.args(["preview", "--publish", &serde_json::to_string(&request)?])
-            .arg("--config")
-            .arg(&config)
-            .arg("--branch")
-            .arg(&self.state.branch)
-            .arg("--pinned-only");
-        if profile == Profile::Release && !request.source.starts_with("sha256:") && devstack::built::release_from(&root.join("cell/build"), &request.source).is_ok() {
-            cmd.arg("--no-build");
-        }
+        ensure!(protocol.expected(&request, root)? == expected, "source changed while building xtask");
         // Both profiles go through the normal checks, rollout and rollback.
         // Keep stdout machine-readable even on the first (cold) invocation.
-        let status = cmd.stdout(Stdio::from(std::io::stderr())).status()?;
+        let no_build = request.profile == Profile::Release && !request.source.starts_with("sha256:")
+            && devstack::built::release_from(&root.join("cell/build"), &request.source).is_ok();
+        let status = protocol.publish(&mut cmd, &request, &config, &self.state.branch, no_build)?;
         let inventory = resources::inventory(&api, &names, containers)?;
         resources::reconcile(self.state.owned.as_ref().context("missing inventory")?, &inventory, initial, true)?;
         self.state.owned = Some(inventory);
         self.save()?;
         ensure!(status.success(), "branch deployment failed");
-        let release = live(&self.host()?)?;
-        ensure!(request.check(root)? == expected && release == expected, "source or release changed during deployment");
-        resources::verify_cleaner(&api, &names, &expected)?;
+        let (release, _) = probe_releases(origin, &self.state.deploying_classes, None)?;
+        ensure!(protocol.expected(&request, root)? == expected && matches_release(&expected, &release), "source or release changed during deployment");
+        resources::verify_cleaner(&api, &names, protocol.cleaner(&release))?;
         self.deployment = settings(root, &config, &self.state.branch)?;
         self.state.hermes_pin = pin;
-        self.state.deploying = None;
-        self.state.source = request.source;
-        self.state.profile = Some(profile);
-        self.state.release = release;
+        self.state.complete(request, release);
         self.save()
     }
 }
@@ -506,6 +630,9 @@ fn start(root: &Path, dir: &Path, args: &Options, guard: File) -> Result<Environ
         source,
         profile: None,
         release,
+        classes: Classes::new(),
+        observed: BTreeMap::new(),
+        deploying_classes: Classes::new(),
         deploying: None,
         active: None,
         pending: vec![],
@@ -655,7 +782,7 @@ const USAGE: &str = "cargo xtask preview
   open                           open the verified site with CHROME_BIN
   down --branch <name> [--dry-run]   delete owned Cloudflare resources (irreversible)
 up and sync build incremental dev Wasm by default. Use --release for optimized
-Wasm and release size budgets. Switching profile republishes the same source.
+Wasm and release size budgets. Older checkouts always use release builds.
 Use --checkout <path> to target another trusted Fragment worktree. The first
 up needs a dedicated dev config. It runs that checkout's deployer with the
 dev account token. Attached previews are read-only. No scenario is required.";
@@ -830,10 +957,148 @@ mod tests {
             release: "123456789abc".into(),
             source: "test".into(),
             profile: None,
+            classes: Classes::new(),
+            observed: BTreeMap::new(),
+            deploying_classes: Classes::new(),
             deploying: None,
             active: Some("0123456789".into()),
             pending: vec![],
         }
+    }
+
+    fn fixture() -> Result<PathBuf> {
+        let root = devstack::repo_root().join("target/xtask-tests").join(devstack::random_hex(8));
+        private(&root.join("cell"))?;
+        private(&root.join("xtask/src/deploy"))?;
+        git(&root, &["init", "-q"])?;
+        fs::write(root.join("cell/wrangler.jsonc"), r#"{"durable_objects":{"bindings":[{"class_name":"Registry"}]}}"#)?;
+        fs::write(root.join("xtask/src/deploy.rs"), r#""--pinned-only" => pinned_only = true,"#)?;
+        fs::write(root.join("xtask/src/deploy/preview.rs"), r#"if arg == "--publish" {}"#)?;
+        git(&root, &["add", "cell", "xtask"])?;
+        git(&root, &["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qm", "fixture"])?;
+        Ok(root)
+    }
+
+    fn healthy(release: &str, bindings: &Classes) -> Result<fragment_fakes::http::Server> {
+        use fragment_fakes::http::{Response, Server};
+        let mut objects = json!({});
+        for class in bindings {
+            objects[class] = json!({"release":release});
+        }
+        let release = release.to_owned();
+        Ok(Server::start(0, std::sync::Arc::new(move |req| match req.path.as_str() {
+            "/healthz" => Response::bytes(200, "text/plain", b"ok".to_vec()).with_header("x-fragment-deploy", &release),
+            "/healthz/objects" | "/healthz/admin" => Response::json(200, &json!({"release":release,"objects":objects}))
+                .with_header("x-fragment-deploy", &release),
+            _ => Response::json(404, &Value::Null),
+        }))?)
+    }
+
+    #[test]
+    fn checkout_protocol_is_selected_before_one_pinned_publish() -> Result<()> {
+        let root = fixture()?;
+        let modern = Protocol::at(&root)?;
+        assert_eq!(modern, Protocol::Preview);
+        let mut saved = state();
+        let request = modern.request(Profile::Dev, source(&root)?);
+        let mut child = Command::new("sh");
+        child.current_dir(&root).args(["-c", r#"echo "$@" >> calls; exit 1"#, "fake-xtask"]);
+        assert!(!modern.publish(&mut child, &request, &saved.config, &saved.branch, false)?.success());
+        let calls = fs::read_to_string(root.join("calls"))?;
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.starts_with("preview --publish ") && calls.ends_with("--pinned-only\n"));
+        assert_eq!(modern.cleaner("new"), Some("new"));
+
+        let preview = root.join("xtask/src/deploy/preview.rs");
+        fs::write(&preview, "previous preview without private publishing")?;
+        assert_eq!(Protocol::at(&root)?, Protocol::Legacy);
+        fs::remove_file(preview)?;
+        let legacy = Protocol::at(&root)?;
+        assert_eq!(legacy, Protocol::Legacy);
+        assert_eq!(legacy.cleaner("old"), None);
+        let request = legacy.request(Profile::Dev, source(&root)?);
+        let expected = legacy.expected(&request, &root)?;
+        let dirty = format!("{}-dirty-1760918400", super::super::short_commit(&root, "HEAD")?);
+        assert!(matches_release(&expected, &dirty));
+        assert!(!matches_release(&expected, &format!("{expected}bad")));
+        assert!(!matches_release(&expected, &expected));
+        let mut child = Command::new("sh");
+        child.current_dir(&root).args(["-c", r#"echo "$@" > calls"#, "fake-xtask"]);
+        assert!(legacy.publish(&mut child, &request, &saved.config, &saved.branch, false)?.success());
+        assert_eq!(fs::read_to_string(root.join("calls"))?, format!("deploy --config dev.json --branch {} --pinned-only\n", saved.branch));
+        saved.complete(request, dirty);
+        let resumed: State = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
+        assert_eq!(resumed.profile, Some(Profile::Release));
+        for requested in [Profile::Dev, Profile::Release] {
+            assert!(resumed.reusable(&legacy.request(requested, resumed.source.clone())));
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_preview_verifies_public_health_without_a_token() -> Result<()> {
+        // Remove the token only for this test, never from parallel tests.
+        if std::env::var_os("CLOUDFLARE_API_TOKEN").is_some() {
+            let status = Command::new(std::env::current_exe()?).env_remove("CLOUDFLARE_API_TOKEN")
+                .args(["--exact", "deploy::preview::tests::unchanged_preview_verifies_public_health_without_a_token"]).status()?;
+            ensure!(status.success(), "token-free reuse failed");
+            return Ok(());
+        }
+        let root = fixture()?;
+        let dir = root.join("state");
+        private(&dir)?;
+        let config = dir.join("dev.json");
+        write(&config, &serde_json::to_vec(&json!({
+            "account_id":"acct", "zone":"dev.example", "host_secret":"host",
+            "workos":{"client_id":"client","api_key":"key"}, "codestorage":{"org":"org","private_key":"key"}
+        }))?)?;
+        let guard = lock(&dir.join("lock"))?;
+        let saved = State {
+            root: root.clone(), source: source(&root)?, profile: Some(Profile::Dev),
+            release: "123456789abc-dev".into(), config, classes: target_classes(&root)?, ..state()
+        };
+        let deployment = settings(&root, &saved.config, &saved.branch)?;
+        let live = healthy(&saved.release, &saved.classes)?;
+        let wrong = healthy("abcdefabcdef", &saved.classes)?;
+        let missing = healthy(&saved.release, &Classes::from(["Other".into()]))?;
+        let mut env = Environment { dir, guard, deployment, state: saved };
+        env.sync_at(Profile::Dev, &live.url)?;
+        assert!(env.sync_at(Profile::Dev, &wrong.url).is_err());
+        assert!(env.sync_at(Profile::Dev, &missing.url).is_err());
+        assert!(env.sync_at(Profile::Release, &live.url).unwrap_err().to_string().contains("CLOUDFLARE_API_TOKEN"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn previous_and_target_bindings_follow_their_own_checkout_and_release() -> Result<()> {
+        let root = fixture()?;
+        let mut saved = State { root: root.clone(), source: source(&root)?, ..state() };
+        let old = target_classes(&root)?;
+        assert_ne!(old, target_classes(&devstack::repo_root())?);
+        let previous = healthy(&saved.release, &old)?;
+        fs::write(root.join("cell/wrangler.jsonc"),
+            r#"{"durable_objects":{"bindings":[{"class_name":"Registry"},{"class_name":"Added"}]}}"#)?;
+        let next = target_classes(&root)?;
+        let request = Publish { profile: Profile::Dev, source: source(&root)? };
+        // No saved classes yet. Use the old commit even with pending edits.
+        assert_eq!(saved.verified_classes()?, old);
+        assert!(!saved.check_live(&previous.url, &request, &next)?);
+        saved.classes = old;
+        saved.source = "sha256:old".into();
+        assert!(!saved.check_live(&previous.url, &request, &next)?);
+        let release = request.id("abcdefabcdef");
+        saved.begin(release.clone(), next.clone());
+        let incomplete = healthy(&release, &saved.classes)?;
+        assert!(probe_releases(&incomplete.url, &saved.deploying_classes, None).is_err());
+        let published = healthy(&release, &next)?;
+        let (live, _) = probe_releases(&published.url, &saved.deploying_classes, None)?;
+        saved.complete(request, live);
+        let resumed: State = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
+        assert_eq!(resumed.verified_classes()?, next);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -990,6 +1255,9 @@ mod tests {
             owned: Some(resources::Inventory::new()),
             ..state()
         };
+        let expected = target_classes(&devstack::repo_root())?;
+        saved.deploying_classes = expected.clone();
+        let probe = |origin: &str, retry: Option<&State>| probe_releases(origin, &expected, retry).map(|r| r.0);
         let old = "123456789abc";
         let new = "aabbccddeeff-dirty-123";
         let other = "666666666666";
@@ -1007,6 +1275,7 @@ mod tests {
             objects.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
             objects.as_object_mut().unwrap().retain(|_, v| !v.is_null());
             Server::start(0, std::sync::Arc::new(move |req| match req.path.as_str() {
+                "/healthz" => Response::bytes(200, "text/plain", b"ok".to_vec()).with_header("x-fragment-deploy", cell),
                 "/healthz/objects" => Response::json(200, &json!({"release":cell,"objects":cell_objects}))
                     .with_header("x-fragment-deploy", cell),
                 "/healthz/admin" => Response::json(status, &json!({"release":admin,"objects":objects}))
@@ -1017,17 +1286,17 @@ mod tests {
         let serve = |cell, admin, status, objects| forward(cell, cell, admin, status, objects);
         let refused = json!({"Registry":{"refusedBy":new},"Computer":{"refusedBy":new}});
         let split = serve(new, old, 503, refused.clone())?;
-        assert_eq!(probe_releases(&split.url, Some(&saved))?, new);
+        assert_eq!(probe(&split.url, Some(&saved))?, new);
         // The same response cannot confirm completion or ordinary reuse.
-        assert!(probe_releases(&split.url, None).is_err());
+        assert!(probe(&split.url, None).is_err());
         let healthy = serve(new, new, 200, json!({"Registry":{"release":new}}))?;
-        assert_eq!(probe_releases(&healthy.url, None)?, new);
+        assert_eq!(probe(&healthy.url, None)?, new);
         let incomplete = serve(new, new, 200, json!({"FiniteAgent":null}))?;
-        assert!(probe_releases(&incomplete.url, None).is_err());
+        assert!(probe(&incomplete.url, None).is_err());
         let mixed = serve(new, old, 503, json!({"Registry":{"refusedBy":new},"Computer":{"release":old}}))?;
-        assert_eq!(probe_releases(&mixed.url, Some(&saved))?, new);
+        assert_eq!(probe(&mixed.url, Some(&saved))?, new);
         let stale = serve(new, old, 200, json!({"Registry":{"release":old}}))?;
-        assert!(probe_releases(&stale.url, None).is_err());
+        assert!(probe(&stale.url, None).is_err());
         for invalid in [
             stale,
             forward(new, old, old, 503, refused.clone())?,
@@ -1043,13 +1312,60 @@ mod tests {
             serve(new, old, 503, json!({"Registry":{"refusedBy":new},"Computer":{"error":"offline"}}))?,
             serve(new, old, 503, json!({"Registry":{"release":old}}))?,
         ] {
-            assert!(probe_releases(&invalid.url, Some(&saved)).is_err());
+            assert!(probe(&invalid.url, Some(&saved)).is_err());
         }
         saved.attached = true;
-        assert!(probe_releases(&split.url, Some(&saved)).is_err());
+        assert!(probe(&split.url, Some(&saved)).is_err());
         saved.attached = false;
         saved.owned = None;
-        assert!(probe_releases(&split.url, Some(&saved)).is_err());
+        assert!(probe(&split.url, Some(&saved)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn observed_partial_cell_survives_another_failed_attempt_until_verified() -> Result<()> {
+        use fragment_fakes::http::{Response, Server};
+        let old = "123456789abc";
+        let partial = "bbbbbbbbbbbb-dev";
+        let split = Server::start(0, std::sync::Arc::new(move |req| {
+            let response = match req.path.as_str() {
+                "/healthz" => Response::bytes(200, "text/plain", b"ok".to_vec()),
+                "/healthz/objects" => Response::json(200, &json!({"release":partial,"objects":{
+                    "Registry":{"release":partial},"Added":{"release":partial}
+                }})),
+                "/healthz/admin" => Response::json(503, &json!({"release":old,"objects":{"Registry":{"refusedBy":partial}}})),
+                _ => Response::json(404, &Value::Null),
+            };
+            response.with_header("x-fragment-deploy", partial)
+        }))?;
+        let mut saved = State {
+            owned: Some(resources::Inventory::new()), profile: Some(Profile::Release),
+            classes: Classes::from(["Registry".into()]), ..state()
+        };
+        let b = Classes::from(["Registry".into(), "Added".into()]);
+        saved.begin(partial.into(), b.clone());
+        let c = Publish { source: "c".into(), profile: Profile::Release };
+        let target = Classes::from(["Registry".into(), "Different".into()]);
+        assert!(!saved.check_live(&split.url, &c, &target)?);
+        saved.begin(c.id("cccccccccccc"), target.clone());
+        // C fails before the cell upload. Restart with B still live.
+        let mut resumed: State = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
+        assert_eq!(resumed.observed.get(partial), Some(&b));
+        let d = Publish { source: "d".into(), profile: Profile::Dev };
+        assert!(!resumed.check_live(&split.url, &d, &target)?);
+        let foreign = healthy("eeeeeeeeeeee-dev", &target)?;
+        assert!(resumed.check_live(&foreign.url, &d, &target).is_err());
+        let incomplete = healthy(partial, &saved.classes)?;
+        assert!(resumed.check_live(&incomplete.url, &d, &target).is_err());
+        let release = d.id("dddddddddddd");
+        resumed.begin(release.clone(), target.clone());
+        let published = healthy(&release, &target)?;
+        let (verified, _) = probe_releases(&published.url, &resumed.deploying_classes, None)?;
+        assert_eq!(verified, release);
+        resumed.complete(d, verified);
+        assert!(resumed.observed.is_empty() && resumed.deploying.is_none());
+        assert_eq!(resumed.profile, Some(Profile::Dev));
+        assert!(!resumed.accepts_retry(partial) && !resumed.accepts_retry(old));
         Ok(())
     }
 
