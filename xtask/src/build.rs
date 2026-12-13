@@ -209,6 +209,66 @@ fn build_environment(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ff
     format!("{:x}", hash.finalize())
 }
 
+fn verify_resolved_packages(canonical_root: &Path, packages: &[serde_json::Value]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    anyhow::ensure!(!packages.is_empty(), "cargo metadata returned no packages");
+    let mut entries: Vec<(String, String, String)> = Vec::with_capacity(packages.len());
+    for pkg in packages {
+        let id = pkg["id"].as_str().context("package missing id")?.to_owned();
+        let manifest_str = pkg["manifest_path"].as_str().context("package missing manifest_path")?;
+        let source = match pkg.get("source") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Null) | None => {
+                let manifest = Path::new(manifest_str).canonicalize().with_context(|| format!("canonicalize {manifest_str}"))?;
+                anyhow::ensure!(
+                    manifest.starts_with(canonical_root),
+                    "external path dependency outside checkout: {}",
+                    manifest.display()
+                );
+                String::new()
+            }
+            Some(other) => bail!("unexpected package source {other}"),
+        };
+        entries.push((id, source, manifest_str.to_owned()));
+    }
+    entries.sort();
+    let mut hash = Sha256::new();
+    for (id, source, manifest) in entries {
+        for part in [id, source, manifest] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn resolved_dependencies(root: &Path) -> Result<String> {
+    let canonical_root = root.canonicalize().context("canonicalize repo root")?;
+    let manifest = canonical_root.join("cell/Cargo.toml");
+    anyhow::ensure!(manifest.is_file(), "missing cell manifest at {}", manifest.display());
+    let out = crate::devstack::outside_cargo("cargo")
+        .args([
+            "metadata",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .args([
+            "--locked",
+            "--offline",
+            "--all-features",
+            "--filter-platform",
+            "wasm32-unknown-unknown",
+            "--format-version",
+            "1",
+        ])
+        .current_dir(canonical_root.join("cell"))
+        .output()?;
+    anyhow::ensure!(out.status.success(), "cargo metadata failed for auxiliary module reuse");
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let packages = meta["packages"].as_array().context("cargo metadata missing packages")?;
+    verify_resolved_packages(&canonical_root, packages)
+}
+
 /// The cell and admin both read the shell index. Of the other four
 /// modules only FiniteAgent reads a generated asset, TOOLS_INDEX. Default
 /// to invalidation for *every* other path, including new and dirty inputs.
@@ -221,8 +281,9 @@ fn auxiliary_inputs(root: &Path, flags: &str, tools: &str) -> Result<String> {
     let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let version = Command::new(compiler).arg("-vV").current_dir(root.join("cell")).output()?;
     anyhow::ensure!(version.status.success(), "cannot identify the Wasm compiler");
+    let deps = resolved_dependencies(root)?;
     let settings = build_environment(std::env::vars_os());
-    let base = format!("{WORKER_BUILD_VERSION} {flags:?} {tools} {settings:?} {}", String::from_utf8(version.stdout)?);
+    let base = format!("{WORKER_BUILD_VERSION} {flags:?} {tools} {deps} {settings:?} {}", String::from_utf8(version.stdout)?);
     crate::inputs::working_key(root, &base, &paths.stdout)
 }
 
@@ -740,9 +801,13 @@ mod tests {
         use std::fs;
         let root = fragment_devstack::repo_root().join("target/xtask-tests").join(fragment_devstack::random_hex(8));
         fs::create_dir_all(root.join("cell/shell"))?;
+        fs::create_dir_all(root.join("cell/src"))?;
         fs::create_dir_all(root.join("templates/chat"))?;
         assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status()?.success());
-        fs::write(root.join("cell/Cargo.lock"), "one")?;
+        fs::write(root.join("cell/Cargo.toml"), "[workspace]\n[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?;
+        fs::write(root.join("cell/src/lib.rs"), "")?;
+        fs::write(root.join("cell/Cargo.lock"), "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n")?;
+        fs::write(root.join("cell/dep.txt"), "one")?;
         let key = |flags, tools| super::auxiliary_inputs(&root, flags, tools).unwrap();
         let before = key("flags", "tools");
         fs::write(root.join("cell/shell/shell.js"), "one")?;
@@ -750,9 +815,9 @@ mod tests {
         assert_eq!(key("flags", "tools"), before);
         assert_ne!(key("other", "tools"), before);
         assert_ne!(key("flags", "changed tools.json"), before);
-        fs::write(root.join("cell/Cargo.lock"), "two")?;
+        fs::write(root.join("cell/dep.txt"), "two")?;
         assert_ne!(key("flags", "tools"), before);
-        fs::write(root.join("cell/Cargo.lock"), "one")?;
+        fs::write(root.join("cell/dep.txt"), "one")?;
         fs::write(root.join("cell/new.rs"), "new")?;
         assert_ne!(key("flags", "tools"), before);
         fs::remove_file(root.join("cell/new.rs"))?;
@@ -1144,5 +1209,35 @@ mod tests {
             let copied_templates: BTreeSet<String> = paths.iter().filter(|p| p.starts_with("templates/")).map(|p| p.to_string()).collect();
             assert_eq!(copied_templates, templates, "{file}: and each template the CLI scaffolds: every one but the platform's own");
         }
+    }
+
+    #[test]
+    fn auxiliary_reuse_fails_closed_on_external_path_dependencies() -> anyhow::Result<()> {
+        let base = std::env::temp_dir().join(super::devstack::random_hex(12));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(repo.join("crates/local"))?;
+        std::fs::create_dir_all(&outside)?;
+        let local_manifest = repo.join("crates/local/Cargo.toml");
+        let outside_manifest = outside.join("Cargo.toml");
+        std::fs::write(&local_manifest, "[package]\nname=\"local\"\n")?;
+        std::fs::write(&outside_manifest, "[package]\nname=\"outside\"\n")?;
+        let canonical_repo = repo.canonicalize()?;
+
+        let ok = serde_json::json!([
+            { "id": "local", "source": null, "manifest_path": local_manifest },
+            { "id": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/cargo/serde/Cargo.toml" }
+        ]);
+        let key1 = super::verify_resolved_packages(&canonical_repo, ok.as_array().unwrap())?;
+        assert!(!key1.is_empty());
+
+        let external = serde_json::json!([
+            { "id": "local", "source": null, "manifest_path": local_manifest },
+            { "id": "patched", "source": null, "manifest_path": outside_manifest }
+        ]);
+        assert!(super::verify_resolved_packages(&canonical_repo, external.as_array().unwrap()).is_err());
+
+        std::fs::remove_dir_all(base)?;
+        Ok(())
     }
 }

@@ -137,7 +137,14 @@ impl Protocol {
             return Ok(Self::Preview);
         }
         ensure!(!deploy.contains("preview::Publish"), "inconsistent checkout preview protocol");
-        ensure!(deploy.contains(r#""--pinned-only""#), "checkout lacks pinned branch deployments");
+        ensure!(
+            deploy.contains(r#""--pinned-only""#)
+                && deploy.contains(r#""--no-build""#)
+                && deploy.contains("/healthz/objects")
+                && deploy.contains("/healthz/admin")
+                && deploy.contains("--cleaner"),
+            "checkout predates supported branch preview deployments"
+        );
         Ok(Self::Legacy)
     }
 
@@ -152,12 +159,19 @@ impl Protocol {
     fn expected(self, request: &Publish, root: &Path) -> Result<String> {
         let id = request.check(root)?;
         if self == Self::Legacy && request.source.starts_with("sha256:") {
-            return Ok(format!("{}-dirty-", super::short_commit(root, "HEAD")?));
+            return Ok(format!("{}-dirty-window-{}-", super::short_commit(root, "HEAD")?, now_secs()));
         }
         Ok(id)
     }
 
-    fn publish(self, cmd: &mut Command, request: &Publish, config: &Path, branch: &str, no_build: bool) -> Result<std::process::ExitStatus> {
+    fn publish(
+        self,
+        cmd: &mut Command,
+        request: &Publish,
+        config: &Path,
+        branch: &str,
+        no_build: bool,
+    ) -> Result<(std::process::ExitStatus, Option<String>)> {
         match self {
             Self::Preview => cmd.args(["preview", "--publish", &serde_json::to_string(request)?]),
             Self::Legacy => cmd.arg("deploy"),
@@ -166,7 +180,21 @@ impl Protocol {
         if no_build {
             cmd.arg("--no-build");
         }
-        Ok(cmd.stdout(Stdio::from(std::io::stderr())).status()?)
+        if self == Self::Preview {
+            return Ok((cmd.stdout(Stdio::from(std::io::stderr())).status()?, None));
+        }
+        use std::io::{BufRead, BufReader};
+        let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+        let stdout = child.stdout.take().context("missing deploy stdout")?;
+        let mut deployed = None;
+        for line in BufReader::new(stdout).lines() {
+            let line = line?;
+            eprintln!("{line}");
+            if let Some(id) = parse_deployed_line(&line) {
+                deployed = Some(id.to_owned());
+            }
+        }
+        Ok((child.wait()?, deployed))
     }
 
     fn cleaner(self, release: &str) -> Option<&str> {
@@ -174,9 +202,50 @@ impl Protocol {
     }
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn parse_deployed_line(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("deployed ")?;
+    let id = rest.strip_suffix(", every object class answering it:")?;
+    fragment_core::release::valid(id).then_some(id)
+}
+
+fn close_dirty_window(expected: &str, end: u64) -> Option<String> {
+    let (_, rest) = expected.split_once("-dirty-window-")?;
+    rest.ends_with('-').then(|| format!("{expected}{end}"))
+}
+
 fn matches_release(expected: &str, release: &str) -> bool {
-    if expected.ends_with("-dirty-") {
-        return release.strip_prefix(expected).and_then(fragment_core::release::deployed).is_some();
+    if let Some((head, window)) = expected.split_once("-dirty-window-") {
+        let Some((min_s, max_s)) = window.split_once('-') else {
+            return false;
+        };
+        let Ok(min) = min_s.parse::<u64>() else {
+            return false;
+        };
+        let max = if max_s.is_empty() {
+            None
+        } else {
+            let Ok(v) = max_s.parse::<u64>() else {
+                return false;
+            };
+            Some(v)
+        };
+        let Some(suffix) = release.strip_prefix(&format!("{head}-dirty-")) else {
+            return false;
+        };
+        if fragment_core::release::deployed(suffix).is_none() {
+            return false;
+        }
+        let Ok(ts) = suffix.parse::<u64>() else {
+            return false;
+        };
+        return ts >= min && max.is_none_or(|hi| ts <= hi);
     }
     expected == release
 }
@@ -536,19 +605,29 @@ impl Environment {
         };
         cmd.current_dir(root).env_remove("CARGO_MANIFEST_DIR");
         cmd.stdin(self.guard.try_clone()?);
-        ensure!(protocol.expected(&request, root)? == expected, "source changed while building xtask");
+        ensure!(request.check(root).is_ok() && source(root)? == request.source, "source changed while building xtask");
         // Both profiles go through the normal checks, rollout and rollback.
         // Keep stdout machine-readable even on the first (cold) invocation.
         let no_build = request.profile == Profile::Release && !request.source.starts_with("sha256:")
             && devstack::built::release_from(&root.join("cell/build"), &request.source).is_ok();
-        let status = protocol.publish(&mut cmd, &request, &config, &self.state.branch, no_build)?;
+        let (status, deployed_id) = protocol.publish(&mut cmd, &request, &config, &self.state.branch, no_build)?;
         let inventory = resources::inventory(&api, &names, containers)?;
         resources::reconcile(self.state.owned.as_ref().context("missing inventory")?, &inventory, initial, true)?;
         self.state.owned = Some(inventory);
+        if !status.success() {
+            if let Some(bounded) = close_dirty_window(&expected, now_secs()) {
+                self.state.deploying = Some(bounded);
+            }
+            self.save()?;
+            bail!("branch deployment failed");
+        }
         self.save()?;
-        ensure!(status.success(), "branch deployment failed");
         let (release, _) = probe_releases(origin, &self.state.deploying_classes, None)?;
-        ensure!(protocol.expected(&request, root)? == expected && matches_release(&expected, &release), "source or release changed during deployment");
+        ensure!(source(root)? == request.source && matches_release(&expected, &release), "source or release changed during deployment");
+        if protocol == Protocol::Legacy && request.source.starts_with("sha256:") {
+            let published = deployed_id.context("legacy deploy did not report its deployed release")?;
+            ensure!(published == release, "deployed release {published} did not match live release {release}");
+        }
         resources::verify_cleaner(&api, &names, protocol.cleaner(&release))?;
         self.deployment = settings(root, &config, &self.state.branch)?;
         self.state.hermes_pin = pin;
@@ -972,7 +1051,10 @@ mod tests {
         private(&root.join("xtask/src/deploy"))?;
         git(&root, &["init", "-q"])?;
         fs::write(root.join("cell/wrangler.jsonc"), r#"{"durable_objects":{"bindings":[{"class_name":"Registry"}]}}"#)?;
-        fs::write(root.join("xtask/src/deploy.rs"), r#""--pinned-only" => pinned_only = true,"#)?;
+        fs::write(
+            root.join("xtask/src/deploy.rs"),
+            r#""--pinned-only" => pinned_only = true, "--no-build", "/healthz/objects", "/healthz/admin", "--cleaner""#,
+        )?;
         fs::write(root.join("xtask/src/deploy/preview.rs"), r#"if arg == "--publish" {}"#)?;
         git(&root, &["add", "cell", "xtask"])?;
         git(&root, &["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qm", "fixture"])?;
@@ -1003,7 +1085,7 @@ mod tests {
         let request = modern.request(Profile::Dev, source(&root)?);
         let mut child = Command::new("sh");
         child.current_dir(&root).args(["-c", r#"echo "$@" >> calls; exit 1"#, "fake-xtask"]);
-        assert!(!modern.publish(&mut child, &request, &saved.config, &saved.branch, false)?.success());
+        assert!(!modern.publish(&mut child, &request, &saved.config, &saved.branch, false)?.0.success());
         let calls = fs::read_to_string(root.join("calls"))?;
         assert_eq!(calls.lines().count(), 1);
         assert!(calls.starts_with("preview --publish ") && calls.ends_with("--pinned-only\n"));
@@ -1018,13 +1100,21 @@ mod tests {
         assert_eq!(legacy.cleaner("old"), None);
         let request = legacy.request(Profile::Dev, source(&root)?);
         let expected = legacy.expected(&request, &root)?;
-        let dirty = format!("{}-dirty-1760918400", super::super::short_commit(&root, "HEAD")?);
+        let head = super::super::short_commit(&root, "HEAD")?;
+        let dirty = format!("{head}-dirty-{}", now_secs() + 1);
         assert!(matches_release(&expected, &dirty));
-        assert!(!matches_release(&expected, &format!("{expected}bad")));
+        assert!(!matches_release(&expected, &format!("{head}-dirty-1")));
+        assert!(!matches_release(&expected, &format!("{head}-dirty-bad")));
         assert!(!matches_release(&expected, &expected));
         let mut child = Command::new("sh");
-        child.current_dir(&root).args(["-c", r#"echo "$@" > calls"#, "fake-xtask"]);
-        assert!(legacy.publish(&mut child, &request, &saved.config, &saved.branch, false)?.success());
+        child.current_dir(&root).args([
+            "-c",
+            &format!(r#"echo "$@" > calls; echo "deployed {dirty}, every object class answering it:""#),
+            "fake-xtask",
+        ]);
+        let (status, deployed) = legacy.publish(&mut child, &request, &saved.config, &saved.branch, false)?;
+        assert!(status.success());
+        assert_eq!(deployed.as_deref(), Some(dirty.as_str()));
         assert_eq!(fs::read_to_string(root.join("calls"))?, format!("deploy --config dev.json --branch {} --pinned-only\n", saved.branch));
         saved.complete(request, dirty);
         let resumed: State = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
@@ -1251,7 +1341,7 @@ mod tests {
     fn retry_after_admin_upload_failed_requires_the_attempted_cell_and_old_admin() -> Result<()> {
         use fragment_fakes::http::{Response, Server};
         let mut saved = State {
-            deploying: Some("aabbccddeeff-dirty-".into()),
+            deploying: Some("aabbccddeeff-dirty-window-100-".into()),
             owned: Some(resources::Inventory::new()),
             ..state()
         };
@@ -1371,15 +1461,46 @@ mod tests {
 
     #[test]
     fn interrupted_sync_only_accepts_the_recorded_old_or_attempted_release() {
-        let s = State {
-            deploying: Some("aabbccddeeff-dirty-".into()),
+        let open = State {
+            deploying: Some("aabbccddeeff-dirty-window-100-".into()),
             ..state()
         };
-        assert!(s.accepts_retry("123456789abc"));
-        assert!(s.accepts_retry("aabbccddeeff-dirty-123"));
-        assert!(!s.accepts_retry("aabbccddeeff-dirty-bad"));
-        assert!(!s.accepts_retry("666666666666-dirty-123"));
-        assert!(!s.accepts_retry("aabbccddeeff"));
+        assert!(open.accepts_retry("123456789abc"));
+        assert!(open.accepts_retry("aabbccddeeff-dirty-100"));
+        assert!(open.accepts_retry("aabbccddeeff-dirty-123"));
+        assert!(!open.accepts_retry("aabbccddeeff-dirty-99"));
+        assert!(!open.accepts_retry("aabbccddeeff-dirty-bad"));
+        assert!(!open.accepts_retry("666666666666-dirty-123"));
+        assert!(!open.accepts_retry("aabbccddeeff"));
+
+        let bounded = State {
+            deploying: close_dirty_window("aabbccddeeff-dirty-window-100-", 150),
+            ..state()
+        };
+        assert!(bounded.accepts_retry("aabbccddeeff-dirty-100"));
+        assert!(bounded.accepts_retry("aabbccddeeff-dirty-150"));
+        assert!(!bounded.accepts_retry("aabbccddeeff-dirty-99"));
+        assert!(!bounded.accepts_retry("aabbccddeeff-dirty-151"));
+        assert_eq!(
+            parse_deployed_line("deployed aabbccddeeff-dirty-123, every object class answering it:"),
+            Some("aabbccddeeff-dirty-123")
+        );
+        assert_eq!(parse_deployed_line("deployed not-valid!, every object class answering it:"), None);
+    }
+
+    #[test]
+    fn legacy_protocol_requires_full_verifiable_deploy_contract() -> Result<()> {
+        let dir = std::env::temp_dir().join(devstack::random_hex(12));
+        fs::create_dir_all(dir.join("xtask/src"))?;
+        fs::write(dir.join("xtask/src/deploy.rs"), r#" "--pinned-only" "#)?;
+        assert!(Protocol::at(&dir).is_err(), "pinned-only alone lacks admin, cleaner, --no-build and health endpoints");
+        fs::write(
+            dir.join("xtask/src/deploy.rs"),
+            r#" "--pinned-only" "--no-build" "/healthz/objects" "/healthz/admin" "--cleaner" "#,
+        )?;
+        assert_eq!(Protocol::at(&dir)?, Protocol::Legacy);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

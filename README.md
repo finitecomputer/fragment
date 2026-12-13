@@ -110,8 +110,10 @@ connectors. Once `up` verifies the release, register the reported
 `configured.callbacks` URLs with the dev WorkOS environment and each
 OAuth provider that needs them. Test sign-in and the connections on
 the new host. The release check only verifies Workers and Durable Objects.
-`up` and `sync` use incremental dev Wasm by default. For benchmarking,
-run `cargo xtask preview sync --release` or add `--release` to `up`.
+`up` and `sync` use incremental dev Wasm by default (older checkouts
+predating incremental previews automatically fall back to the release
+profile). For benchmarking, run `cargo xtask preview sync --release` or
+add `--release` to `up`.
 Both commands reuse a verified deployment only when the checkout and
 profile match. Omit the flag to switch back to dev. `status` shows the
 last verified profile offline. `open` checks the deployed release and
