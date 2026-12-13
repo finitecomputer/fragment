@@ -120,45 +120,43 @@ fn probe_releases(origin: &str, retry: Option<&State>) -> Result<String> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
-    let mut release: Option<String> = None;
+    let mut cell: Option<String> = None;
     for path in ["objects", "admin"] {
         let response = client.get(format!("{origin}/healthz/{path}")).send()?;
         let split = path == "admin" && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE && retry.is_some();
         if !split {
             ensure!(response.status() == reqwest::StatusCode::OK, "{path} health check failed at {origin}: {}", response.status());
         }
+        // platform_origin stamps both responses with the cell's release.
+        // The JSON names the Worker that actually probed the objects.
         let header = response.headers().get("x-fragment-deploy").context("missing release")?.to_str()?.to_owned();
         let body: Value = response.json()?;
+        let worker = body["release"].as_str().context("missing Worker release")?;
         let objects = body["objects"].as_object().context("missing object health")?;
         ensure!(
             fragment_core::release::valid(&header)
-                && body["release"] == header
+                && cell.as_ref().is_none_or(|prior| prior == &header)
+                && retry.is_none_or(|s| s.accepts_retry(&header))
                 && !objects.is_empty()
-                && objects.values().all(|o| o.as_object().is_some_and(|v| v.len() == 1))
-                && match retry {
-                    Some(state) => state.accepts_retry(&header),
-                    None => release.as_ref().is_none_or(|prior| prior == &header),
-                },
+                && objects.values().all(|o| o.as_object().is_some_and(|v| v.len() == 1)),
             "inconsistent Worker releases at {origin}"
         );
-        // After a failed admin upload the old admin probes the new cell's
-        // objects. Their refusals identify that cell. Only a retry may pass
-        // this split, never the final verification that records success.
         if split {
-            let cell = release.as_deref().context("missing cell release")?;
+            // The old admin's upload failed. Only a managed retry can accept
+            // refusals from the attempted cell, never final verification.
             ensure!(
-                retry.is_some_and(|s| !s.attached && s.owned.is_some() && s.release == header)
-                    && cell != header
-                    && objects.values().any(|o| o["refusedBy"] == cell)
-                    && objects.values().all(|o| o["release"] == header || o["refusedBy"] == cell),
+                retry.is_some_and(|s| !s.attached && s.owned.is_some() && s.release == worker)
+                    && worker != header
+                    && objects.values().any(|o| o["refusedBy"] == header)
+                    && objects.values().all(|o| o["release"] == worker || o["refusedBy"] == header),
                 "unexpected admin refusal at {origin}"
             );
         } else {
-            ensure!(objects.values().all(|o| o["release"] == header), "inconsistent object releases at {origin}");
+            ensure!(worker == header && objects.values().all(|o| o["release"] == worker), "inconsistent object releases at {origin}");
         }
-        release.get_or_insert(header);
+        cell.get_or_insert(header);
     }
-    release.context("missing release")
+    cell.context("missing cell release")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -922,15 +920,16 @@ mod tests {
         let old = "123456789abc";
         let new = "aabbccddeeff-dirty-123";
         let other = "666666666666";
-        let serve = |cell: &'static str, admin: &'static str, status, objects: Value| {
+        let forward = |cell: &'static str, header: &'static str, admin: &'static str, status, objects: Value| {
             Server::start(0, std::sync::Arc::new(move |req| match req.path.as_str() {
                 "/healthz/objects" => Response::json(200, &json!({"release":cell,"objects":{"Registry":{"release":cell}}}))
                     .with_header("x-fragment-deploy", cell),
                 "/healthz/admin" => Response::json(status, &json!({"release":admin,"objects":objects}))
-                    .with_header("x-fragment-deploy", admin),
+                    .with_header("x-fragment-deploy", header),
                 _ => Response::json(404, &Value::Null),
             }))
         };
+        let serve = |cell, admin, status, objects| forward(cell, cell, admin, status, objects);
         let refused = json!({"Registry":{"refusedBy":new},"Computer":{"refusedBy":new}});
         let split = serve(new, old, 503, refused.clone())?;
         assert_eq!(probe_releases(&split.url, Some(&saved))?, new);
@@ -938,7 +937,15 @@ mod tests {
         assert!(probe_releases(&split.url, None).is_err());
         let healthy = serve(new, new, 200, json!({"Registry":{"release":new}}))?;
         assert_eq!(probe_releases(&healthy.url, None)?, new);
+        let mixed = serve(new, old, 503, json!({"Registry":{"refusedBy":new},"Computer":{"release":old}}))?;
+        assert_eq!(probe_releases(&mixed.url, Some(&saved))?, new);
+        let stale = serve(new, old, 200, json!({"Registry":{"release":old}}))?;
+        assert!(probe_releases(&stale.url, None).is_err());
         for invalid in [
+            stale,
+            forward(new, old, old, 503, refused.clone())?,
+            forward(new, "aabbccddeeff-dirty-456", old, 503, json!({"Registry":{"refusedBy":"aabbccddeeff-dirty-456"}}))?,
+            serve(new, new, 503, refused.clone())?,
             serve(other, old, 503, refused.clone())?,
             serve(new, other, 503, refused.clone())?,
             serve(new, old, 500, refused.clone())?,
