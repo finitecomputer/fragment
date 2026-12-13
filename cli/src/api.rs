@@ -296,6 +296,7 @@ pub struct Client {
 pub struct Resp {
     pub status: u16,
     pub body: Vec<u8>,
+    pub fragment_ref: Option<String>,
 }
 
 impl Resp {
@@ -426,8 +427,8 @@ impl Client {
             if body.is_empty() { req } else { req.body(attempt_body(&body)) }
         };
         let (host, coded) = (&self.host, |code, msg| Err(anyhow::Error::new(CodedError { code, msg })));
-        match send_retrying(build, replay, self.verbose.then_some(what.as_str())) {
-            Ok((status, body)) => Ok(Resp { status, body }),
+        match send_retrying_with_ref(build, replay, self.verbose.then_some(what.as_str())) {
+            Ok((status, body, fragment_ref)) => Ok(Resp { status, body, fragment_ref }),
             Err(Failed::Unbuilt(e)) => Err(e).context("building the request"),
             // the request may have been applied: say so, and never send it again blind
             Err(Failed::Unknown(e)) => coded(Code::OutcomeUnknown, format!("{what}: the request may have reached {host}, but its answer was lost ({e}); it may have been applied, so check before repeating it")),
@@ -539,7 +540,7 @@ impl Client {
                     last = Some(e.to_string());
                     continue;
                 }
-                return Err(anyhow::Error::new(Resp { status, body }.refusal()).context(format!("{path}, {range}")));
+                return Err(anyhow::Error::new(Resp { status, body, fragment_ref: None }.refusal()).context(format!("{path}, {range}")));
             }
             if status != 206 {
                 anyhow::bail!("{path}, {range}: answered {status}, not 206 Partial Content");
@@ -592,7 +593,7 @@ impl Client {
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let body = resp.bytes().map(owned).unwrap_or_default();
-            return Err(anyhow::Error::new(Resp { status, body }.refusal()));
+            return Err(anyhow::Error::new(Resp { status, body, fragment_ref: None }.refusal()));
         }
         let mut into = open()?;
         let n = resp.copy_to(&mut into).with_context(|| format!("GET {path}: the download broke off"))?;
@@ -668,6 +669,10 @@ pub fn owned(answer: Bytes) -> Vec<u8> {
 }
 
 pub fn send_retrying(build: impl Fn() -> reqwest::blocking::RequestBuilder, replay: Replay, log: Option<&str>) -> std::result::Result<(u16, Vec<u8>), Failed> {
+    send_retrying_with_ref(build, replay, log).map(|(status, body, _)| (status, body))
+}
+
+fn send_retrying_with_ref(build: impl Fn() -> reqwest::blocking::RequestBuilder, replay: Replay, log: Option<&str>) -> std::result::Result<(u16, Vec<u8>, Option<String>), Failed> {
     let (mut last, mut reached) = (None, false);
     for attempt in 0..REQUEST_ATTEMPTS {
         if attempt > 0 {
@@ -678,8 +683,9 @@ pub fn send_retrying(build: impl Fn() -> reqwest::blocking::RequestBuilder, repl
         // lost as one that never came
         let answer = build().send().and_then(|resp| {
             crate::notice::heard(resp.url().host_str(), resp.headers().get("x-fragment-cli").and_then(|v| v.to_str().ok()));
+            let fragment_ref = resp.headers().get("x-fragment-ref").and_then(|v| v.to_str().ok()).map(str::to_string);
             let status = resp.status().as_u16();
-            resp.bytes().map(|b| (status, owned(b)))
+            resp.bytes().map(|b| (status, owned(b), fragment_ref))
         });
         let ms = t0.elapsed().as_millis();
         match answer {
@@ -908,12 +914,12 @@ mod tests {
         ];
         for (error, cli) in table {
             let body = serde_json::to_vec(&ErrorBody { error, message: "name taken, already exists".into(), reason: None, retry_after_ms: None }).unwrap();
-            let refusal = Resp { status: error.status(), body }.refusal();
+            let refusal = Resp { status: error.status(), body, fragment_ref: None }.refusal();
             assert_eq!(refusal.code.as_str(), cli, "{error:?}");
             assert_eq!(refusal.msg, format!("http {}: name taken, already exists", error.status()));
         }
         // an answer that is not the platform's speaks only through its status
-        let page = |status: u16| Resp { status, body: b"<html>bad gateway</html>".to_vec() }.refusal().code;
+        let page = |status: u16| Resp { status, body: b"<html>bad gateway</html>".to_vec(), fragment_ref: None }.refusal().code;
         assert_eq!(page(502), Code::Unavailable);
         assert_eq!(page(504), Code::Unavailable);
         assert_eq!(page(500), Code::ServerError);
@@ -1042,12 +1048,12 @@ mod tests {
     #[test]
     fn answers_decode_at_the_door() {
         let c = Client::new("http://127.0.0.1:1", crate::auth::fixed(7));
-        let ok = |body: &str| Resp { status: 200, body: body.as_bytes().to_vec() };
+        let ok = |body: &str| Resp { status: 200, body: body.as_bytes().to_vec(), fragment_ref: None };
         let listed: fragment_proto::FragmentList = c.call_as(ok(r#"{"fragments":[{"name":"a","role":"owner"}]}"#)).unwrap();
         assert_eq!(listed.fragments[0].role, fragment_proto::Role::Owner);
         let wrong = c.call_as::<fragment_proto::FragmentList>(ok(r#"{"fragments":[{"name":"a"}]}"#)).unwrap_err();
         assert_eq!(wrong.downcast_ref::<CodedError>().map(|e| e.code), Some(Code::ServerError));
-        let refused = c.call_as::<Value>(Resp { status: 402, body: br#"{"error":"budget_used_up","message":"out"}"#.to_vec() }).unwrap_err();
+        let refused = c.call_as::<Value>(Resp { status: 402, body: br#"{"error":"budget_used_up","message":"out"}"#.to_vec(), fragment_ref: None }).unwrap_err();
         assert_eq!(refused.downcast_ref::<CodedError>().map(|e| e.code), Some(Code::BudgetUsedUp));
     }
 

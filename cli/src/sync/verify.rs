@@ -46,9 +46,35 @@ pub fn verify_page(client: &Client, name: &str, path: &str, file: &Path) -> anyh
     let indexed = indexed_page(client, name, path, &bytes)?;
     let main = client.get(&format!("/api/f/{name}/file?path={}", encode_q(path)))?;
     if !main.ok() {
+        if is_missing_main_file(&main, path) {
+            return Ok(PageState::Different);
+        }
         return Err(main.refusal().into());
     }
+    if is_release_fallback(&main) {
+        return Ok(PageState::Different);
+    }
     Ok(if main.body != bytes { PageState::Different } else if indexed { PageState::Indexed } else { PageState::Saved })
+}
+
+/// `cell/src/plane.rs::release_response` stamps template fallback files
+/// (not present on the fragment's own `main`) with `x-fragment-ref: release:...`.
+fn is_release_fallback(resp: &crate::api::Resp) -> bool {
+    resp.fragment_ref.as_deref().is_some_and(|r| r.trim().starts_with("release:"))
+}
+
+/// Distinguishes a confirmed missing file on `main` (`no file <path> at main`
+/// or `no main pin yet`) from missing-fragment, permission, proxy, or
+/// transport errors.
+fn is_missing_main_file(resp: &crate::api::Resp, path: &str) -> bool {
+    if resp.status != 404 {
+        return false;
+    }
+    let Ok(err) = serde_json::from_slice::<fragment_proto::ErrorBody>(&resp.body) else {
+        return false;
+    };
+    err.error == fragment_proto::ErrorCode::NotFound
+        && (err.message == format!("no file {path} at main") || err.message == "no main pin yet")
 }
 
 fn indexed_page(client: &Client, name: &str, path: &str, bytes: &[u8]) -> anyhow::Result<bool> {
@@ -240,6 +266,86 @@ mod tests {
         assert_eq!(check("22%", "15%", 1), PageState::Saved);
         assert_eq!(check("22%", "22%", 0), PageState::Saved);
         assert_eq!(check("22%", "22%", 1), PageState::Indexed);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn proof_requires_path_on_main_and_distinguishes_failures() {
+        use crate::api::{Code, CodedError};
+        use fragment_fakes::http::{Request, Response, Server};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let dir = tmpdir("proof-main");
+        let index_file = dir.join("index.md");
+        let new_file = dir.join("new.md");
+        fs::write(&index_file, "# Template front page\n").unwrap();
+        fs::write(&new_file, "# New local page\n").unwrap();
+
+        let run = |path: &'static str, file: &Path, file_resp: Arc<dyn Fn() -> Response + Send + Sync>, indexed: bool| {
+            let local_bytes = fs::read(file).unwrap();
+            let host = Server::start(0, Arc::new(move |r: &Request| {
+                assert_eq!(r.method, "GET");
+                if r.path.ends_with("/file") {
+                    assert_eq!(r.query["path"], path);
+                    return file_resp();
+                }
+                assert!(r.path.ends_with("/search/sources"));
+                if indexed {
+                    let rev = format!("brain-index-2:{}", fragment_core::blob::sha256_hex(&local_bytes));
+                    Response::json(200, &json!({"sources": [{"source": path, "revision": rev, "chunks": 1}], "next": null}))
+                } else {
+                    Response::json(200, &json!({"sources": [], "next": null}))
+                }
+            })).unwrap();
+            let c = Client::new(&host.url, crate::auth::fixed(7));
+            verify_page(&c, "book--k3x9", path, file)
+        };
+
+        // 1. Release-only template front page (absent from main): must report Different even if bytes match.
+        let template_body = b"# Template front page\n".to_vec();
+        let release_fallback = Arc::new({
+            let body = template_body.clone();
+            move || Response::bytes(200, "text/markdown", body.clone()).with_header("x-fragment-ref", "release:0123456789abcdef01234567")
+        });
+        assert_eq!(run("index.md", &index_file, release_fallback.clone(), false).unwrap(), PageState::Different);
+        assert_eq!(run("index.md", &index_file, release_fallback, true).unwrap(), PageState::Different);
+
+        // 2. Committed override on main with the exact same bytes as the template: Saved / Indexed.
+        let committed_override = Arc::new({
+            let body = template_body;
+            move || Response::bytes(200, "text/markdown", body.clone()).with_header("x-fragment-ref", "0123456789abcdef0123456789abcdef01234567")
+        });
+        assert_eq!(run("index.md", &index_file, committed_override.clone(), false).unwrap(), PageState::Saved);
+        assert_eq!(run("index.md", &index_file, committed_override, true).unwrap(), PageState::Indexed);
+
+        // 3. New local page absent from main (`no file <path> at main` or `no main pin yet`): Different (exit 3), not error.
+        let missing_file = Arc::new(|| Response::json(404, &json!({"error": "not_found", "message": "no file wiki/new.md at main"})));
+        assert_eq!(run("wiki/new.md", &new_file, missing_file, false).unwrap(), PageState::Different);
+        let no_main = Arc::new(|| Response::json(404, &json!({"error": "not_found", "message": "no main pin yet"})));
+        assert_eq!(run("wiki/new.md", &new_file, no_main, false).unwrap(), PageState::Different);
+
+        // 4. Permission, missing-fragment, non-platform 404, and transport failures stay errors (not Different).
+        let forbidden = Arc::new(|| Response::json(403, &json!({"error": "forbidden", "message": "not a member"})));
+        let err = run("wiki/new.md", &new_file, forbidden, false).unwrap_err();
+        assert_eq!(err.downcast_ref::<CodedError>().map(|e| e.code), Some(Code::Forbidden));
+
+        let missing_fragment = Arc::new(|| Response::json(404, &json!({"error": "not_found", "message": fragment_proto::NOT_CREATED})));
+        let err = run("wiki/new.md", &new_file, missing_fragment, false).unwrap_err();
+        assert_eq!(err.downcast_ref::<CodedError>().map(|e| e.code), Some(Code::NotFound));
+
+        let proxy_404 = Arc::new(|| Response::bytes(404, "text/html", b"<html>404</html>".to_vec()));
+        let err = run("wiki/new.md", &new_file, proxy_404, false).unwrap_err();
+        assert_eq!(err.downcast_ref::<CodedError>().map(|e| e.code), Some(Code::NotFound));
+
+        // Transport failure against a closed loopback port.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let dead_client = Client::new(&format!("http://{dead_addr}"), crate::auth::fixed(7));
+        let err = verify_page(&dead_client, "book--k3x9", "wiki/new.md", &new_file).unwrap_err();
+        assert_eq!(err.downcast_ref::<CodedError>().map(|e| e.code), Some(Code::Unavailable));
+
         fs::remove_dir_all(dir).unwrap();
     }
 
