@@ -10,7 +10,7 @@
 // everything in a frame is a fragment. Design: Skyler's handoff
 // (2026-10-02); what it did not draw is the older prototype's, in its look.
 // first, so the root says light or dark before anything is drawn
-import { THEMES, chooseTheme, themeChoice, themeMode, onThemeChange } from "./theme.js";
+import { THEMES, chooseTheme, themeChoice, themeMode, onThemeChange, inlineVisuals, chooseVisuals, onVisualsChange } from "./theme.js";
 import "./tooltips.js";
 import { avatar } from "./agent-identity.js";
 import { colorOf } from "./agent-color.js";
@@ -1213,6 +1213,13 @@ function dropFrame(name) {
   state.frames.delete(name);
   docks.delete(name);
 }
+// Only the chat's own origin gets this preference, never an app in the viewer.
+function tellVisuals(frame) {
+  const name = frame.dataset.fragment;
+  if (isChat(name)) frame.contentWindow?.postMessage({ fragment: KIND.visuals, enabled: inlineVisuals() }, originAt(name));
+}
+onVisualsChange(() => { for (const frame of state.frames.values()) tellVisuals(frame); });
+
 // A chat's frame, made once and kept.
 function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
   if (state.frames.has(name)) return;
@@ -1220,6 +1227,7 @@ function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
   // only a row that says it is no chat (an app at `/?chat=`, a Session
   // Archive) withholds the microphone
   const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true });
+  frame.addEventListener("load", () => tellVisuals(frame));
   $("frames").append(frame);
   state.frames.set(name, frame);
   standins.add(frame);
@@ -2744,6 +2752,7 @@ const settings = createSettings({
   agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
+  visuals: { enabled: inlineVisuals, choose: chooseVisuals, listen: onVisualsChange },
   theme: { themes: THEMES, choice: themeChoice, choose: chooseTheme },
 });
 function openSettings(push = true, failed = null) { return settings.openSettings(push, failed); }

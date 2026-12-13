@@ -7,6 +7,22 @@
 import { store } from "./layout.js";
 
 const KEY = "finite.theme.v1";
+const VISUALS = "finite.visuals.v1";
+const visualListeners = new Set();
+
+export const inlineVisuals = () => store.get(VISUALS, false) === true;
+function visualsChanged() {
+  for (const f of visualListeners) f(inlineVisuals());
+}
+export function chooseVisuals(enabled) {
+  store.set(VISUALS, enabled === true);
+  visualsChanged();
+}
+export function onVisualsChange(f) {
+  visualListeners.add(f);
+  return () => visualListeners.delete(f);
+}
+
 export const THEMES = Object.freeze(["system", "light", "dark"]);
 const system = matchMedia("(prefers-color-scheme: dark)");
 const listeners = new Set();
@@ -52,5 +68,8 @@ export function onThemeChange(f) {
 
 system.addEventListener("change", () => { if (themeChoice() === "system") apply(); });
 // another tab's choice
-addEventListener("storage", (e) => { if (e.key === KEY) apply(); });
+addEventListener("storage", (e) => {
+  if (e.key === KEY || e.key === null) apply();
+  if (e.key === VISUALS || e.key === null) visualsChanged();
+});
 apply();

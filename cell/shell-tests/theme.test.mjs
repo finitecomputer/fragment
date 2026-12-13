@@ -120,3 +120,29 @@ test("where storage throws it stays the system's, and nothing breaks", () => {
     broken = false;
   }
 });
+
+test("inline visuals require explicit opt-in, follow other tabs and turn off on clear", () => {
+  const key = "finite.visuals.v1";
+  const changes = [];
+  const stop = theme.onVisualsChange((on) => changes.push(on));
+  assert.equal(theme.inlineVisuals(), false);
+  theme.chooseVisuals(true);
+  assert.equal(kept.get(key), "true");
+  assert.equal(theme.inlineVisuals(), true);
+  kept.set(key, '"true"');
+  windowListeners.storage({ key });
+  assert.equal(theme.inlineVisuals(), false);
+  kept.set(key, "true");
+  windowListeners.storage({ key });
+  kept.delete(key);
+  windowListeners.storage({ key: null });
+  assert.deepEqual(changes, [true, false, true, false]);
+  stop();
+  broken = true;
+  try {
+    theme.chooseVisuals(true);
+    assert.equal(theme.inlineVisuals(), false);
+  } finally {
+    broken = false;
+  }
+});

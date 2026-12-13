@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use finite_agent::memory::{clip_utf8, AccessScope, ExtractiveCompactor, HybridConfig, MemoryEngine};
+use finite_agent::prompt::{answer_format, with_quote};
 use finite_agent::provider::{ProviderDialect, ProviderErrorReexport, SseLineStream, StreamTransport, StreamingOpenAiProvider, ThinkingEffort};
 use finite_agent::sql::{validate_readonly_sql, Row, Sql, Val};
 use finite_agent::turn::{run_turn, DraftSink, TurnConfig, TurnInput};
@@ -684,6 +685,23 @@ impl FiniteAgentCell {
         Ok(message.map(|m| (m, listed.members)))
     }
 
+    /// A quote is optional context, read with the agent's own access. Never
+    /// substitute a nearby record, a room's words, or part of a visual.
+    async fn quoted(&self, egress: &Egress, t: &Turn, message: &Message) -> Option<String> {
+        let seq = message.reply_to.filter(|&seq| seq < t.seq)?;
+        let page: Page = egress.api_as(&format!("/api/f/{}/channels/{CHAT}?after={}&limit=1", t.fragment, seq - 1)).await.ok()?;
+        let record = page.records.into_iter().find(|r| r.seq == seq)?;
+        let body = &record.body;
+        if body.get("room").is_some() || body.get("heard").is_some() || body.get("kind").is_some_and(|kind| kind != "message") {
+            return None;
+        }
+        let text = body.as_str().or_else(|| body.get("text")?.as_str())?;
+        if text.trim().is_empty() || text.len() > REPLY_MAX_BYTES {
+            return None;
+        }
+        Some(with_quote(&message.text, text, npub::display(&record.principal) == npub::display(&t.identity) && !matches!(record.author.as_deref(), Some("code" | "door"))))
+    }
+
     /// Its agent's answer to `message`: drafted as it streams, then posted
     /// whole, both in its memory.
     async fn answer(&self, egress: &Egress, t: &Turn, id: &str, message: &Message, members: &[MemberRow], cut: &CancellationToken) -> CellResult<Outcome> {
@@ -705,10 +723,12 @@ impl FiniteAgentCell {
             Err(e) => return Err(e),
         };
         let system = format!(
-            "You are {}, an agent on Fragment, answering in a chat. Your tools read the fragments you may, as the person you answer: find one with fragment-list, see what it offers with fragment-describe, then search, read or query it. Any others come from your owner's skills, the web's among them: each says where what you send it goes, so send nothing private there. None changes anything. Answer in words.\n\n{}",
+            "You are {}, an agent on Fragment, answering in a chat. Your tools read the fragments you may, as the person you answer: find one with fragment-list, see what it offers with fragment-describe, then search, read or query it. Any others come from your owner's skills, the web's among them: each says where what you send it goes, so send nothing private there. None changes anything. {}\n\n{}",
             if t.name.is_empty() { &t.agent } else { &t.name },
+            answer_format(message.visuals),
             clip_utf8(&soul, SOUL_MAX_BYTES)
         );
+        let quoted = if message.visuals { self.quoted(egress, t, message).await } else { None };
         // forgotten while it read: nothing of it is written again
         if cut.is_cancelled() {
             return Ok(Outcome::Stopped);
@@ -723,7 +743,7 @@ impl FiniteAgentCell {
         #[allow(clippy::arc_with_non_send_sync)]
         let drafts = Arc::new(Drafts { egress: egress.clone(), path: draft.clone(), turn: id.to_string(), last: Cell::new(0) });
         let now = String::from(js_sys::Date::new(&JsValue::from_f64(asked_at as f64)).to_iso_string());
-        let input = TurnInput { system: &system, scope: &scope, chat_id: &t.fragment, chat_title: &title, now_iso: &now, user_message: &message.text };
+        let input = TurnInput { system: &system, scope: &scope, chat_id: &t.fragment, chat_title: &title, now_iso: &now, user_message: quoted.as_deref().unwrap_or(&message.text) };
         #[allow(clippy::arc_with_non_send_sync)]
         let tools = Arc::new(tools::FragmentTools { egress: egress.clone(), owner: owner.clone(), declared: Default::default() });
         let ran = run_turn(input, &TurnConfig::new(DEFAULT_ROUTE), memory.clone(), provider, tools, drafts, cut.clone()).await;
