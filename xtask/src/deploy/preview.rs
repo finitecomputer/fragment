@@ -418,6 +418,35 @@ impl State {
         self.deploying_classes = classes;
     }
 
+    /// Pin an open legacy dirty window immediately after the child exits,
+    /// before fallible inventory or probe steps run: exact reported ID on
+    /// success, or bounded `[start, end]` window on failure.
+    fn record_publish_outcome(
+        &mut self,
+        expected: &str,
+        legacy_dirty: bool,
+        ok: bool,
+        deployed_id: Option<&str>,
+        end_s: u64,
+    ) -> Result<String> {
+        if !legacy_dirty {
+            return Ok(expected.to_owned());
+        }
+        if ok {
+            let Some(id) = deployed_id.filter(|id| matches_release(expected, id)) else {
+                if let Some(bounded) = close_dirty_window(expected, end_s) {
+                    self.deploying = Some(bounded);
+                }
+                bail!("legacy deploy did not report a matching deployed release");
+            };
+            self.deploying = Some(id.to_owned());
+            return Ok(id.to_owned());
+        }
+        let bounded = close_dirty_window(expected, end_s).unwrap_or_else(|| expected.to_owned());
+        self.deploying = Some(bounded.clone());
+        Ok(bounded)
+    }
+
     fn complete(&mut self, request: Publish, release: String) {
         self.deploying = None;
         self.observed.clear();
@@ -611,23 +640,16 @@ impl Environment {
         let no_build = request.profile == Profile::Release && !request.source.starts_with("sha256:")
             && devstack::built::release_from(&root.join("cell/build"), &request.source).is_ok();
         let (status, deployed_id) = protocol.publish(&mut cmd, &request, &config, &self.state.branch, no_build)?;
+        let legacy_dirty = protocol == Protocol::Legacy && request.source.starts_with("sha256:");
+        let expected = self.state.record_publish_outcome(&expected, legacy_dirty, status.success(), deployed_id.as_deref(), now_secs())?;
+        self.save()?;
         let inventory = resources::inventory(&api, &names, containers)?;
         resources::reconcile(self.state.owned.as_ref().context("missing inventory")?, &inventory, initial, true)?;
         self.state.owned = Some(inventory);
-        if !status.success() {
-            if let Some(bounded) = close_dirty_window(&expected, now_secs()) {
-                self.state.deploying = Some(bounded);
-            }
-            self.save()?;
-            bail!("branch deployment failed");
-        }
         self.save()?;
+        ensure!(status.success(), "branch deployment failed");
         let (release, _) = probe_releases(origin, &self.state.deploying_classes, None)?;
         ensure!(source(root)? == request.source && matches_release(&expected, &release), "source or release changed during deployment");
-        if protocol == Protocol::Legacy && request.source.starts_with("sha256:") {
-            let published = deployed_id.context("legacy deploy did not report its deployed release")?;
-            ensure!(published == release, "deployed release {published} did not match live release {release}");
-        }
         resources::verify_cleaner(&api, &names, protocol.cleaner(&release))?;
         self.deployment = settings(root, &config, &self.state.branch)?;
         self.state.hermes_pin = pin;
@@ -1486,6 +1508,43 @@ mod tests {
             Some("aabbccddeeff-dirty-123")
         );
         assert_eq!(parse_deployed_line("deployed not-valid!, every object class answering it:"), None);
+    }
+
+    #[test]
+    fn legacy_dirty_publish_pins_exact_release_so_mismatch_stays_rejected_on_retry() -> Result<()> {
+        let classes = Classes::from(["Registry".into()]);
+        let mut saved = State {
+            owned: Some(resources::Inventory::new()),
+            classes: classes.clone(),
+            ..state()
+        };
+        let window = "aabbccddeeff-dirty-window-100-";
+        saved.begin(window.into(), classes.clone());
+        let pinned = saved.record_publish_outcome(window, true, true, Some("aabbccddeeff-dirty-120"), 125)?;
+        assert_eq!(pinned, "aabbccddeeff-dirty-120");
+
+        // Reload as if inventory or post-deploy verification failed, while a
+        // different same-HEAD dirty release B is actually live.
+        let mut restarted: State = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
+        let wrong = healthy("aabbccddeeff-dirty-121", &classes)?;
+        let req = Publish { source: "sha256:abc".into(), profile: Profile::Release };
+        assert!(restarted.check_live(&wrong.url, &req, &classes).is_err());
+        assert!(!restarted.accepts_retry("aabbccddeeff-dirty-121"));
+        assert!(restarted.accepts_retry("aabbccddeeff-dirty-120"));
+
+        // Failed legacy exit closes the window immediately before inventory/probe.
+        let mut failed = State {
+            owned: Some(resources::Inventory::new()),
+            classes: classes.clone(),
+            ..state()
+        };
+        failed.begin(window.into(), classes);
+        let closed = failed.record_publish_outcome(window, true, false, None, 125)?;
+        assert_eq!(closed, "aabbccddeeff-dirty-window-100-125");
+        let reloaded: State = serde_json::from_slice(&serde_json::to_vec(&failed)?)?;
+        assert!(reloaded.accepts_retry("aabbccddeeff-dirty-125"));
+        assert!(!reloaded.accepts_retry("aabbccddeeff-dirty-126"));
+        Ok(())
     }
 
     #[test]
