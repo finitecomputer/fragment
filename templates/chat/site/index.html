@@ -33,15 +33,6 @@ ws.addEventListener("message",keep);ws.addEventListener("close",closed);window._
        imports preloaded, here, in the page the release serves -->
 </head>
 <body>
-  <!-- Preload the room's type and agent mask after the head's modulepreloads
-       so critical JS never queues behind fonts/images on HTTP/1.1. -->
-  <link rel="preload" as="font" type="font/ttf" href="./__fonts/funnel-sans-400.ttf" crossorigin>
-  <link rel="preload" as="font" type="font/ttf" href="./__fonts/funnel-sans-500.ttf" crossorigin>
-  <link rel="preload" as="font" type="font/ttf" href="./__fonts/funnel-sans-600.ttf" crossorigin>
-  <link rel="preload" as="font" type="font/ttf" href="./__fonts/funnel-sans-700.ttf" crossorigin>
-  <link rel="preload" as="font" type="font/woff2" href="./__fonts/jetbrains-mono-400.woff2" crossorigin>
-  <link rel="preload" as="font" type="font/woff2" href="./__fonts/jetbrains-mono-500.woff2" crossorigin>
-  <link rel="preload" as="image" href="./agent.png">
   <!-- said only if the page has not drawn itself after a while (its script,
        or one it imports, never came: the page would be blank, with nothing
        to press), with a reload of this same page, in its own frame:

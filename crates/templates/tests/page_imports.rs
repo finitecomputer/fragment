@@ -156,6 +156,42 @@ fn a_built_page_names_its_hashed_files() {
     }
 }
 
+/// Chat's fonts and avatar should only load when the stylesheet uses them.
+/// Check every page sharing chat.css, including the archive, against the
+/// release's bytes and the original CSS so no URL can escape rewriting.
+#[cfg(feature = "embed")]
+#[test]
+fn chat_stylesheets_name_immutable_assets_without_preloading_them() {
+    for at in ["chat", "telegram", "simplex", "slack", "sessions"] {
+        let template = fragment_templates::blessed::template(at).unwrap();
+        let page = std::str::from_utf8(template.file("site/index.html").unwrap().bytes).unwrap();
+        assert!(!page.contains(r#"rel="preload""#), "{at}: only preload modules");
+
+        let built = |source: &str| {
+            let f = template.files.iter()
+                .find(|f| fragment_core::site::hashed(f.path) && unhashed(f.path) == source)
+                .unwrap_or_else(|| panic!("{at}: missing hashed {source}"));
+            let name = f.path.strip_prefix("site/").unwrap();
+            assert!(f.sha256.starts_with(name.split('.').nth(1).unwrap()), "{at}: {name} names its bytes");
+            (name, f.bytes)
+        };
+        let (sheet, css) = built("site/chat.css");
+        assert!(page.contains(&format!(r#"href="./{sheet}""#)), "{at}: links {sheet}");
+        let (image, bytes) = built("site/agent.png");
+        assert!(bytes == template.file("site/agent.png").unwrap().bytes, "{at}: the hashed avatar is the original");
+        let source = std::str::from_utf8(template.file("site/chat.css").unwrap().bytes).unwrap();
+        let mut expected = source.replace(r#"url("agent.png")"#, &format!(r#"url("{image}")"#));
+        assert!(expected != source, "{at}: the avatar is used");
+        for url in source.split(r#"url("./__fonts/"#).skip(1) {
+            let (font, _) = url.split_once('"').unwrap();
+            let ver = &fragment_templates::shell(font).unwrap_or_else(|| panic!("{at}: unknown font {font}")).sha256[..20];
+            expected = expected.replace(&format!("./__fonts/{font}"), &format!("./__fonts/{font}?v={ver}"));
+        }
+        assert!(expected.contains("?v="), "{at}: the stylesheet uses versioned fonts");
+        assert!(css == expected.as_bytes(), "{at}: only image and font URLs change");
+    }
+}
+
 /// The document and a subscription without it start with the same windows.
 #[test]
 fn chat_initial_pages_match_its_subscriptions() {
