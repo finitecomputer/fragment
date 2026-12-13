@@ -1,20 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// Palette generator for design-finite. The agent offers the options that fit this app (two
-// languages, three coloured objects from the subject, two moods); this script picks one of each
-// from the app's name, so the choice does not follow any one model's favourites, and prints the
-// design tag plus a contrast-checked light and dark CSS token block. Colours are built in OKLCH and
-// every text/background pair is stepped until it meets its WCAG ratio, so the tokens can be used
-// as given.
-//
-// Usage: node palette.cjs --app "<app name>" --languages <a>,<b>
-//                         --hue "<0-360|name> <object>" --hue "..." --hue "..." --moods <a>,<b>
-//                         [--chroma <muted|normal|vivid>]
-//        node palette.cjs --fixed --language <a> --hue "<0-360|name> <object>" --mood <a>
-//                         [--accent <0-360|name>]     (only when the user named the look)
-//        node palette.cjs --list
-
+// Emit a standalone stylesheet. Check contrast on the rounded sRGB colors the app will use.
 const HUES = {
   rose: 10, crimson: 20, red: 27, tomato: 33, brick: 38, rust: 45, terracotta: 48, orange: 58,
   apricot: 65, amber: 78, honey: 85, gold: 92, yellow: 102, lemon: 108, olive: 115, lime: 128,
@@ -25,112 +12,53 @@ const HUES = {
 };
 const MUTED_BY_NAME = new Set(['slate', 'graphite', 'espresso', 'sand', 'sage', 'olive', 'clay']);
 const MOODS = ['daylight', 'tinted', 'bold', 'deep', 'night'];
-const PALE = new Set(['daylight', 'tinted']);
-const LANGUAGES = ['layered-product', 'swiss-ledger', 'tactile-hardware', 'archival-folio',
-  'graphic-print', 'console-rack', 'poster-editorial', 'soft-playful'];
-const MIN_HUE_GAP = 60;
-
-function arg(name) {
-  const i = process.argv.indexOf('--' + name);
-  return i >= 0 ? process.argv[i + 1] : undefined;
+const [base, tone = 'daylight', accent, ...extra] = process.argv.slice(2);
+const usage = 'palette.cjs fragment | palette.cjs <hue> [' + MOODS.join('|') + '] [accent-hue]\n' + Object.keys(HUES).join(', ') + ' or 0–360';
+if (base === '--list') { console.log(usage); process.exit(0); }
+function hue(value) {
+  if (Object.hasOwn(HUES, value)) return HUES[value];
+  if (/^(?:\d+(?:\.\d+)?)$/.test(value) && Number(value) <= 360) return Number(value) % 360;
+  throw new Error(usage);
 }
-function args(name) {
-  const found = [];
-  process.argv.forEach((v, i) => { if (v === '--' + name && process.argv[i + 1] !== undefined) found.push(process.argv[i + 1]); });
-  return found;
-}
-function list(name) {
-  return String(arg(name) || '').toLowerCase().split(/[\s,|]+/).filter(Boolean);
-}
-function fail(msg) { console.error(msg); process.exit(2); }
-
-if (process.argv.includes('--list')) {
-  console.log('languages: ' + LANGUAGES.join(', '));
-  console.log('moods: ' + MOODS.join(', '));
-  console.log('hue names: ' + Object.entries(HUES).map(([k, v]) => `${k}=${v}`).join(', '));
-  console.log('or any angle 0-360 (OKLCH): 30 red, 60 orange, 100 yellow, 145 green, 190 teal, 255 blue, 305 purple, 350 pink');
+if (!MOODS.includes(tone) || extra.length) throw new Error(usage);
+// Use the same comfortable interaction sizing on platform and custom pages.
+const controls = [
+  // Let available container width decide the column count, including narrow shell panes.
+  '[data-collection] { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(9rem, 21%, 16rem)), 1fr)); }',
+  '[data-row] { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }',
+  '[data-row] > :first-child { flex: 1 1 12rem; }',
+  ':is([data-collection], [data-row]) > * { min-inline-size: 0; overflow-wrap: anywhere; }',
+  '[data-collection] :where(img, svg, video) { max-inline-size: 100%; }',
+  // Reserve the actual height of a wrapping footer, even when fonts or safe areas change.
+  'body[data-dock] { margin: 0; display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); block-size: 100dvh; box-sizing: border-box; }',
+  'body[data-dock] > main { min-block-size: 0; overflow: auto; }',
+  'body[data-dock] > footer { padding-block-end: env(safe-area-inset-bottom, 0px); }',
+  '[data-actions] { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }',
+  '[data-actions] > :is(button, [role="button"]) { flex: none; max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; }',
+  '[data-actions] > :is(input:not([type="radio"],[type="checkbox"]), select) { flex: 1 1 12rem; min-inline-size: min(100%, 12rem); }',
+  '@media (max-width: 48rem), (pointer: coarse) {',
+  '  :where(button, select, input:not([type="hidden"]), textarea, summary, [role="button"], [role="switch"], [role="tab"]) {',
+  '    min-inline-size: 44px; min-block-size: 44px;',
+  '  }',
+  '  :where(select) { max-inline-size: 100%; }',
+  '  :where(button, [role="button"]) { flex-shrink: 0; max-inline-size: 100%; overflow-wrap: anywhere; }',
+  // Keep the input's own hit area even if an app styles only the glyph.
+  '  :where(input:is([type="checkbox"], [type="radio"])) { flex: none; margin: 0; }',
+  '  :where(label:has(> input:is([type="checkbox"], [type="radio"]))) { display: inline-flex; align-items: center; gap: .375rem; }',
+  '  :where(input, select, textarea) { font-size: 16px; }',
+  '}',
+  '@media (prefers-reduced-motion: reduce) {',
+  '  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }',
+  '}',
+];
+if (base === 'fragment' && process.argv.length === 3) {
+  console.log(controls.join('\n'));
   process.exit(0);
 }
+const H = hue(base), mood = tone;
+const A = accent == null ? (mood === 'daylight' ? H : (H + 165) % 360) : hue(accent);
+const CK = MUTED_BY_NAME.has(base) ? 0.4 : 1;
 
-function parseHue(v, what) {
-  if (v === undefined) return undefined;
-  const key = String(v).toLowerCase().trim();
-  if (key in HUES) return HUES[key];
-  const n = Number(key);
-  if (key === '' || !Number.isFinite(n)) fail(`unknown ${what} "${v}": pass 0-360 or one of ${Object.keys(HUES).join(', ')}`);
-  return ((n % 360) + 360) % 360;
-}
-// A candidate is "<angle|name> <the object it comes from>".
-function parseCandidate(v) {
-  const m = /^\s*(\S+)\s*([\s\S]*)$/.exec(String(v)) || ['', '', ''];
-  const object = m[2].replace(/--+/g, '-').replace(/\*\//g, '').replace(/[<>\r\n]+/g, ' ')
-    .replace(/^[\s:=(]+|[\s)]+$/g, '').slice(0, 70);
-  if (object.length < 3) fail(`--hue "${v}" needs the object the colour comes from, as in --hue "<angle|name> <object>"`);
-  const key = m[1].toLowerCase().replace(/[,:=]+$/, '');
-  return { hue: parseHue(key, 'hue'), key, object };
-}
-const gap = (a, b) => { const d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; };
-// FNV-1a over the app's name and the slot: the same app always gets the same pick.
-function pick(seed, slot, n) {
-  let h = 0x811c9dc5;
-  for (const ch of seed + '|' + slot) { h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
-  h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d) >>> 0; h ^= h >>> 12;
-  return (h >>> 0) % n;
-}
-
-const USAGE = 'Usage: node palette.cjs --app "<app name>" --languages <a>,<b> --hue "<0-360|name> <object>" '
-  + '--hue "..." --hue "..." --moods <a>,<b>   (moods: ' + MOODS.join(', ') + '; --list prints languages and hue names)';
-const fixed = process.argv.includes('--fixed');
-const candidates = args('hue').map(parseCandidate);
-let language, mood, chosen, accentFrom = null, app = '';
-if (fixed) {
-  language = String(arg('language') || '').toLowerCase();
-  mood = String(arg('mood') || '').toLowerCase();
-  if (!LANGUAGES.includes(language) || !MOODS.includes(mood) || candidates.length !== 1) {
-    fail('Usage: node palette.cjs --fixed --language <language> --hue "<0-360|name> <object>" --mood <mood>');
-  }
-  chosen = candidates[0];
-} else {
-  app = String(arg('app') || '').trim().toLowerCase().replace(/\s+/g, ' ').replace(/["*\/<>]+/g, '');
-  const langs = [...new Set(list('languages'))];
-  const moods = [...new Set(list('moods'))];
-  if (!app || !langs.length || !candidates.length || !moods.length) fail(USAGE);
-  const badLang = langs.find((l) => !LANGUAGES.includes(l));
-  if (badLang) fail(`unknown language "${badLang}": use ${LANGUAGES.join(', ')}`);
-  if (langs.length !== 2) fail('--languages needs two different languages that could both carry the main screen');
-  const badMood = moods.find((m) => !MOODS.includes(m));
-  if (badMood) fail(`unknown mood "${badMood}": use ${MOODS.join(', ')}`);
-  if (moods.length !== 2) fail('--moods needs two different moods that both fit how the app should feel');
-  if (moods.every((m) => PALE.has(m))) fail('--moods daylight and tinted are both pale: keep one and name night, deep or bold as the other');
-  if (candidates.length !== 3) fail('pass --hue three times: three objects from the subject, each a different colour');
-  for (let i = 0; i < 3; i++) {
-    for (let j = i + 1; j < 3; j++) {
-      const d = gap(candidates[i].hue, candidates[j].hue);
-      if (d < MIN_HUE_GAP) {
-        fail(`"${candidates[i].object}" (${Math.round(candidates[i].hue)}) and "${candidates[j].object}" (${Math.round(candidates[j].hue)}) are only ${Math.round(d)} degrees apart: `
-          + `the three hues must be at least ${MIN_HUE_GAP} apart. Replace one with an object of a clearly different colour from the same subject.`);
-      }
-    }
-  }
-  // Sorted, so the order the options were written in does not change the pick.
-  language = langs.sort()[pick(app, 'language', 2)];
-  mood = moods.sort()[pick(app, 'mood', 2)];
-  const byHue = candidates.slice().sort((a, b) => a.hue - b.hue);
-  chosen = byHue[pick(app, 'hue', 3)];
-  // The accent is another of the subject's own colours: the candidate furthest round the wheel.
-  accentFrom = byHue.filter((c) => c !== chosen).sort((a, b) => gap(b.hue, chosen.hue) - gap(a.hue, chosen.hue))[0];
-}
-const H = chosen.hue;
-let chromaArg = String(arg('chroma') || '').toLowerCase();
-if (!chromaArg) chromaArg = MUTED_BY_NAME.has(chosen.key) ? 'muted' : 'normal';
-if (!['muted', 'normal', 'vivid'].includes(chromaArg)) fail('--chroma must be muted, normal or vivid');
-const CK = { muted: 0.4, normal: 1, vivid: 1.3 }[chromaArg];
-// Daylight keeps block and accent in one hue. Otherwise the accent never dissolves into the
-// ground: it is the subject's furthest other colour, or sits across the wheel.
-const A = parseHue(arg('accent'), 'accent')
-  ?? (mood === 'daylight' ? H : (accentFrom ? accentFrom.hue : (H + 165) % 360));
-
-// ---- OKLCH -> sRGB with chroma reduction into gamut ----
 function oklchToLinear(L, C, h) {
   const a = C * Math.cos((h * Math.PI) / 180), b = C * Math.sin((h * Math.PI) / 180);
   const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
@@ -162,7 +90,8 @@ const spread = (rgb) => Math.max(...rgb) - Math.min(...rgb);
 // L and stepping away from the backgrounds (darker on light ones, lighter on dark ones).
 function on(bgs, L, C, h, min) {
   const dark = lum(bgs[0]) < 0.2;
-  let l = L, c = C * CK;
+  let l = L;
+  const c = C * CK;
   for (let i = 0; i < 200; i++) {
     const rgb = rgbOf(l, c, h);
     if (bgs.every((bg) => ratio(rgb, bg) >= min)) return rgb;
@@ -171,9 +100,10 @@ function on(bgs, L, C, h, min) {
   }
   return dark ? [255, 255, 255] : [0, 0, 0];
 }
-// A ground that reads as real colour (channel spread >= 50) at the lightest value that allows it.
+// Darken a pale ground just enough for the hue to show.
 function colourGround(L, C, h, minSpread) {
-  let l = L, c = C * CK;
+  let l = L;
+  let c = C * CK;
   for (let i = 0; i < 60; i++) {
     const rgb = rgbOf(l, c, h);
     if (spread(rgb) >= minSpread) return rgb;
@@ -212,7 +142,7 @@ function scheme(kind) {
   } else if (kind === 'bold') {
     const g = vividGround(H);
     t.ground = g.rgb;
-    // A panel one step off the ground, on the same side as the ink, so one ink serves both.
+    // Keep the surface on the same side of the contrast range as the ground.
     t.surface = g.L < 0.6 ? rgbOf(g.L - 0.055, g.C * 0.9, H) : rgbOf(Math.min(0.975, g.L + 0.07), g.C * 0.35, H);
     t.block = g.L < 0.6 ? rgbOf(Math.max(0.15, g.L - 0.22), g.C * 0.6, H) : rgbOf(0.34, 0.17, A);
   } else if (kind === 'deep') {
@@ -247,6 +177,12 @@ function scheme(kind) {
   t.good = on(both, isDark ? 0.82 : 0.45, 0.14, 150, 4.8);
   t.warn = on(both, isDark ? 0.84 : 0.47, 0.13, 70, 4.8);
   t.bad = on(both, isDark ? 0.78 : 0.47, 0.19, 25, 4.8);
+  // Status colors can be ink or a solid fill. Select the more legible polarity
+  // for each rounded fill independently, including the alternate theme.
+  for (const key of ['good', 'warn', 'bad']) {
+    const paper = [255, 255, 255], black = [0, 0, 0];
+    t['on-' + key] = ratio(t[key], paper) > ratio(t[key], black) ? paper : black;
+  }
   // Chart series: 3:1 against ground and surface (graphics), spaced round the wheel from the accent.
   [0, 95, 190, 265].forEach((off, i) => {
     t['series-' + (i + 1)] = on(both, isDark ? 0.76 : 0.56, 0.16, (A + off) % 360, 3.2);
@@ -260,36 +196,22 @@ const single = mood === 'deep' || mood === 'night' || (mood === 'bold' && lum(li
 const dark = single ? null : scheme('dark');
 
 const ORDER = ['ground', 'surface', 'block', 'ink', 'ink-2', 'rule', 'accent', 'on-accent', 'accent-ink',
-  'on-block', 'on-block-2', 'block-accent', 'good', 'warn', 'bad', 'series-1', 'series-2', 'series-3', 'series-4'];
-const decl = (t, pad) => ORDER.map((k) => `${pad}--${k}: ${hex(t[k])};`).join('\n');
+  'on-block', 'on-block-2', 'block-accent', 'good', 'warn', 'bad', 'on-good', 'on-warn', 'on-bad', 'series-1', 'series-2', 'series-3', 'series-4'];
 
-const OPEN = '<!' + '--', CLOSE = '--' + '>';
-const out = [];
-out.push(`/* palette.cjs${fixed ? ' --fixed' : ` picked for "${app}"`}: ${language} | ${mood} | hue ${Math.round(H)} (${chosen.object})`
-  + ` | accent ${Math.round(A)}${accentFrom && A === accentFrom.hue ? ` (${accentFrom.object})` : ''} | chroma ${chromaArg}`);
-out.push('   1. Put this line right after <!doctype html> in site/index.html:');
-out.push(`      ${OPEN} design: ${language} | ${mood} | hue ${Math.round(H)} (${chosen.object}) ${CLOSE}`);
-out.push(`   2. skill_view references/languages/${language}.md and build in that language.`);
-out.push('   3. Paste everything from :root down at the top of site/style.css.');
-out.push('   Text pairs that are checked (use no others):');
-out.push('   on --ground or --surface: --ink (7:1+), --ink-2, --accent-ink, --good, --warn, --bad (4.5:1+)');
-out.push('   on --block: --on-block (7:1+), --on-block-2, --block-accent (4.5:1+)      on --accent: --on-accent (4.5:1+)');
-out.push('   --rule is for borders and hairlines only. --series-1..4 are chart marks (3:1), not text. */');
-out.push(':root {');
-out.push(`  color-scheme: ${single ? 'dark' : 'light dark'};`);
-out.push(`  --palette-language: ${language};`);
-out.push(`  --palette-mood: ${mood};`);
-out.push(`  --palette-hue: ${Math.round(H)};`);
-out.push(decl(light, '  '));
-out.push('}');
-if (dark) {
-  out.push('@media (prefers-color-scheme: dark) {');
-  out.push('  :root {');
-  out.push(decl(dark, '    '));
-  out.push('  }');
-  out.push('}');
-} else {
-  out.push(`/* This palette is one mood: it serves light and dark alike, so no dark block is needed. */`);
-}
-out.push('html, body { background: var(--ground); color: var(--ink); }');
-console.log(out.join('\n'));
+const css = ORDER.map(key => {
+  const value = dark ? 'light-dark(' + hex(light[key]) + ', ' + hex(dark[key]) + ')' : hex(light[key]);
+  return '  --' + key + ': ' + value + ';';
+});
+console.log([
+  ':root {', '  color-scheme: ' + (dark ? 'light dark' : 'dark') + ';', ...css, '}',
+  ':where(html, body) { background: var(--ground); color: var(--ink); }',
+  ':where(*, *::before, *::after) { box-sizing: border-box; }',
+  ':where(body) { margin: 0; font-variant-numeric: tabular-nums; }',
+  // Preserve native field colors and keyboard focus on contrasting surfaces.
+  ':where(input, textarea, select, button) { font: inherit; }',
+  ...['accent', 'block', 'good', 'warn', 'bad'].map(key =>
+    '[data-fill="' + key + '"] { background: var(--' + key + '); color: var(--on-' + key + '); }'),
+  '::placeholder { color: inherit; opacity: .85; }',
+  '[hidden] { display: none !important; }',
+  ...controls,
+].join('\n'));
