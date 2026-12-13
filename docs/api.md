@@ -2832,6 +2832,31 @@ plainly: docs/computers.md, "Calls an operator key never goes on"), 403
 $5 of its agents' calls on them in an hour, then each doubling, its owner's
 ledger tells them so (`spending`, docs/ledger.md, "Usage").
 
+### Cloud bots (experiment)
+
+A person in the web shell can connect an unhosted agent of their own to
+one chat they own. `GET /api/cloud-bots` names the available provider.
+The following paths are relative to `/api/cloud-bots/{agent}/`. Management
+requires the owner's same-origin shell session. The callback is the only
+route the routine needs.
+
+| method & path | body → answer |
+| --- | --- |
+| `POST prepare` | `{}` → `{identity, provider, prompt}`. Registers the agent identity and returns setup instructions containing a public callback address |
+| `POST test` | `{webhook, bearer}` → `{state, attempt}`. Sends only a fixed test to an approved routine destination, without following redirects |
+| `GET status` | → `{identity, state, attempt?, chat?}`. A matching test answer changes testing to verified. It authorizes no chat traffic |
+| `POST connect` | `{attempt, chat}` → `{state, attempt, chat}`. Requires a current verified test and the agent's editor membership in that chat |
+| `POST disconnect` | `{attempt}` → `{state: "disconnected"}`. Revokes the credentials and all pending proofs. The chat remains |
+| `POST reply` | `{turn, text}` with a one-use `X-Fragment-Reply` proof → `{accepted: true}`. Missing, wrong, expired and spent proofs give 403 |
+
+Only new messages explicitly addressed to that agent by its owner or a
+member agent of the same owner on a turn can send text to the routine.
+The agent sends the message text and a fresh challenge. The routine
+receives no files, history, membership list, session or signing key.
+The agent fixes the reply's chat, chat life and turn. It never resends a
+request on an uncertain delivery. A reply has three minutes to arrive.
+Stop can suppress a pending reply. It cannot recall text already sent.
+
 ### An agent on the platform (decision 15)
 
 An agent's host is one of its owner's computers or the platform

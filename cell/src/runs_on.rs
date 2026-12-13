@@ -402,6 +402,8 @@ impl FragmentCell {
     pub(crate) async fn runs_on(&self, route: &str, body: &[u8]) -> CellResult<Value> {
         self.created()?;
         match route {
+            "cloud" => self.cloud_control(crate::json_body(body)?).await,
+            "cloud-chat" => self.cloud_chat(crate::json_body(body)?).await,
             "assign" | "provision" => {
                 let detached = route == "provision";
                 let b: Assign = crate::json_body(body)?;
@@ -438,6 +440,9 @@ impl FragmentCell {
                     }
                 };
                 if !detached {
+                    if self.meta(MetaKey::CloudBot)?.is_some() {
+                        return Err(CellError::new(ErrorCode::Conflict, "disconnect the cloud bot before choosing a host"));
+                    }
                     self.set_meta(MetaKey::Host, host.text())?;
                 }
                 // the agent keeps its own state here (its SOUL.md, memories,
@@ -743,7 +748,7 @@ impl FragmentCell {
             return Err(CellError::new(ErrorCode::NotFound, "that agent is not this fragment's"));
         }
         match self.host()? {
-            None => Ok(false),
+            None => self.cloud_wake(w).await,
             Some(Host::Computer(computer)) => {
                 let notice = Some(crate::deliveries::posted(&w.identity, &w.fragment, &w.channel, w.seq));
                 crate::computer::tell(&self.env, &computer, &WakeUp { why: Wake::Record, at: w.at, notice }).await?;

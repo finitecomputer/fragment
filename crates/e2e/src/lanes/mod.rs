@@ -29,6 +29,7 @@ mod credentials;
 mod connections;
 mod delegation;
 mod export;
+pub mod cloud_bot;
 pub mod external_agent;
 mod faces;
 mod deliver;
@@ -193,6 +194,7 @@ const LANES: &[Lane] = &[
     admin::admin,
     admin::admin_page,
     platform_agents::platform_agents,
+    cloud_bot::cloud_bot,
     external_agent::external_agent,
     external_agent::with_hermes,
     shell::shell_platform,
@@ -267,7 +269,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
-        "public-inbox", "platform-agents", "external-agent", "external-agent-hermes", "box-prices",
+        "public-inbox", "platform-agents", "cloud-bot", "external-agent", "external-agent-hermes", "box-prices",
     ],
 ];
 

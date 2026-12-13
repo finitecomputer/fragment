@@ -13,7 +13,7 @@ export const NEW_AGENT_RUNTIMES = [["hermes", "Hermes"]];
 // (`GET /api/identities/me`'s `platformAgents`; docs/cloudflare-v1.md,
 // decision 15): Claude Code too, and the platform's own runtime, which
 // needs no computer.
-export const OPERATOR_RUNTIMES = [["hermes", "Hermes"], ["claude", "Claude Code"], ["finite", "FiniteAgent"], ["external", "External agent (experimental)"]];
+export const OPERATOR_RUNTIMES = [["hermes", "Hermes"], ["claude", "Claude Code"], ["finite", "FiniteAgent"], ["external", "Local relay (experimental)"]];
 // A Claude agent's model and thinking (agent.json `claude`), as the bridge
 // reads them (images/bridge, Claude's `--model` and `--effort`): Claude
 // Code's own aliases and levels; none is Claude Code's default.

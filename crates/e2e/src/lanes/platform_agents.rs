@@ -285,7 +285,7 @@ fn shell_ui(s: &mut Suite, api: &Api, op: &Keys, session: &str, juniper: &str) -
     b.viewport(&page, 1280, 900, false)?;
     s.ok(
         "an operator's Settings lists their agent on the platform, and New agent offers Hermes, Claude Code, FiniteAgent and external pairing",
-        listed && opened && runs == json!([["hermes", "Hermes"], ["claude", "Claude Code"], ["finite", "FiniteAgent"], ["external", "External agent (experimental)"]]),
+        listed && opened && runs == json!([["hermes", "Hermes"], ["claude", "Claude Code"], ["finite", "FiniteAgent"], ["external", "Local relay (experimental)"]]),
         json!({ "listed": listed, "opened": opened, "runs": runs }),
     );
     b.eval(&page, "(document.querySelector('#new-agent .agent-add')?.requestSubmit(), true)")?;

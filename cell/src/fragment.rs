@@ -501,6 +501,7 @@ pub(crate) enum MetaKey {
     HostBytes,
     /// The agent identity its own key holds, once it ran on a host.
     AgentIdentity,
+    CloudBot,
     /// What this agent may use of its owner's (`fragment_core::grants`):
     /// set by its owner in person, through their computer (runs_on.rs), or
     /// taken once from that computer's row from before the move. None:
@@ -643,6 +644,7 @@ impl MetaKey {
             MetaKey::Host => "host",
             MetaKey::HostBytes => "host_bytes",
             MetaKey::AgentIdentity => "agent_identity",
+            MetaKey::CloudBot => "cloud_bot",
             MetaKey::Grants => "grants",
             MetaKey::Door => "door",
             MetaKey::DoorTicket => "door_ticket",
@@ -1910,6 +1912,7 @@ impl FragmentCell {
         // (`Stage::joins_wait`)
         self.flush_joined().await;
         self.flush_asks().await;
+        self.flush_cloud().await?;
         self.drain_deliveries().await;
         if let Err(e) = self.flush_meters(false).await {
             self.event("meter.flush-failed", &e.message, json!({ "code": e.code }));
@@ -2041,7 +2044,7 @@ impl FragmentCell {
             self.set_meta(MetaKey::PollAt, &poll_at.to_string())?;
         }
         let outbox = self.rows("SELECT MIN(next_at) AS at FROM index_outbox", vec![])?.first().and_then(|r| r["at"].as_i64());
-        let due = [outbox, self.listed_due_at()?, self.search_due_at()?, self.search_forget_due_at()?, self.joined_due_at()?, self.asks_due_at()?, self.runs_due_at()?, self.pending_due_at()?, self.outbox_due_at()?, self.meter_due_at()?, self.card_due_at()?, self.invites_due_at()?, ended, also];
+        let due = [outbox, self.listed_due_at()?, self.search_due_at()?, self.search_forget_due_at()?, self.joined_due_at()?, self.cloud_due_at()?, self.asks_due_at()?, self.runs_due_at()?, self.pending_due_at()?, self.outbox_due_at()?, self.meter_due_at()?, self.card_due_at()?, self.invites_due_at()?, ended, also];
 
         let now = js::now_ms();
         let at = due.into_iter().flatten().fold(poll_at, i64::min).max(now + min_ms);

@@ -26,6 +26,7 @@ step Fragment 19 call_grants 5b7fc33bf052d70d
 step Fragment 20 schedule_when e383620e09a5729d
 step Fragment 21 agent_wakes_forward_only 2cc3f0053fe69468
 step Fragment 22 agent_host_forward_only 862e8b39bb0ddb5f
+step Fragment 23 cloud_turns 5e22a9464dd95256
 step Registry 1 baseline fd5a79e5c834a15d
 step Registry 2 connection_signins e9d1f862c2e3e4ed
 step Registry 3 trial_hold_attempts 07e123e05a049abe
@@ -90,6 +91,8 @@ Fragment table blobs: CREATE TABLE blobs ( sha TEXT PRIMARY KEY, size INTEGER NO
 Fragment table call_grants: CREATE TABLE call_grants ( target TEXT NOT NULL, op TEXT NOT NULL, target_life TEXT NOT NULL, granted_by TEXT NOT NULL, granted_at INTEGER NOT NULL, PRIMARY KEY (target, op) )
 Fragment table charges: CREATE TABLE charges ( ref TEXT PRIMARY KEY, run INTEGER NOT NULL, micros INTEGER NOT NULL, held INTEGER NOT NULL, at INTEGER NOT NULL)
 Fragment index charges_run: CREATE INDEX charges_run ON charges (run)
+Fragment table cloud_turns: CREATE TABLE cloud_turns ( seq INTEGER PRIMARY KEY, due INTEGER NOT NULL, proof TEXT UNIQUE, reply TEXT )
+Fragment index cloud_turns_due: CREATE INDEX cloud_turns_due ON cloud_turns(due)
 Fragment table code: CREATE TABLE code ( id INTEGER PRIMARY KEY CHECK (id = 1), sha TEXT NOT NULL, loader_id TEXT NOT NULL, source TEXT NOT NULL, cpu_ms INTEGER NOT NULL, installed_at INTEGER NOT NULL, modules TEXT NOT NULL DEFAULT '{}')
 Fragment table code_channel_from: CREATE TABLE code_channel_from (channel TEXT PRIMARY KEY, from_kind TEXT NOT NULL)
 Fragment table code_channel_listed: CREATE TABLE code_channel_listed (channel TEXT PRIMARY KEY, kinds TEXT NOT NULL, fields TEXT NOT NULL)

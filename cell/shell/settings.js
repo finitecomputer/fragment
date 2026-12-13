@@ -1,3 +1,4 @@
+import { cloudBots } from "./cloud-bot.js";
 import { cardsFor } from "./agent-settings.js";
 import { billingSections, returnSaid, returning } from "./billing.js";
 import { dataSection } from "./exports.js";
@@ -371,12 +372,11 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     settle();
     tell();
   }
-  // This operator experiment is scoped to Settings. A detached agent
-  // must not become the default for new chats or acquire computer controls.
-  // agent.json opts in. Only the fragment and registry can name its keys.
+  const bots = cloudBots({ api, el, line, actionLine, newExternal, load, openChat, isOpen, reopenSettings, allFragments, labelOf, own });
+  // A connected bot must remain revocable even after its files change.
+  // agent.json only determines which setup to offer while disconnected.
   let externalRead = 0;
   function candidates() {
-    if (!person()?.platformAgents) return [];
     const hosted = new Set([...getAgents().values()].map((a) => a.fragment));
     return allFragments().filter((f) => own(f) && f.kind === "agent" && !hosted.has(f.name));
   }
@@ -385,22 +385,21 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     await Promise.all(candidates().map(async ({ name }) => {
       const current = () => read === externalRead && section.isConnected && isOpen() && candidates().some((f) => f.name === name);
       const path = "/api/f/" + encodeURIComponent(name);
-      let spec;
       try {
-        spec = await api("GET", path + "/file?path=agent.json");
-      } catch (e) {
-        // A detached fragment need not have an agent.json.
-        if (e.status !== 404 && current()) section.append(el("p", "muted", "Couldn’t check for external agents. Reload to try again."));
-        return;
-      }
-      if (spec?.runtime !== "external" || !current()) return;
-      try {
-        const status = await api("GET", path + "/status");
-        if (!current() || status.kind !== "agent" || status.owner !== person().id || !status.npub) return;
-        const a = { fragment: name, identity: status.npub };
+        const info = await bots.read(name);
+        if (!current()) return;
+        let cloud = info.state === "connected";
+        if (!cloud) {
+          const spec = await api("GET", path + "/file?path=agent.json").catch((e) => {
+            if (e.status !== 404) throw e;
+          });
+          cloud = spec?.connection === "cloud";
+          if (!current() || spec?.runtime !== "external" || (!person()?.platformAgents && !cloud)) return;
+        }
+        const a = { fragment: name, identity: info.identity, cloud, info };
         const [card, said] = cardOf(a, [], true);
         section.querySelector("[data-no-agents]")?.remove();
-        section.insertBefore(card, section.querySelector(".agent-add-open"));
+        section.insertBefore(card, section.querySelector(".agent-add-open, .cloud-add"));
         card.after(said);
         renderAgentFaces();
       } catch {
@@ -409,21 +408,19 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     }));
   }
 
-  // An operator creates an identity with no host. The private key stays
-  // on the paired machine. The owner types a code and reviews the exact
-  // public key before the registry can add it to this agent.
+  // Both the local relay and cloud setup begin with a detached agent.
   // Keep a completed create through a failed file, face or list request.
   // Retrying the form resumes that agent, even if its file is still missing.
   let creating;
-  async function newExternal({ name, role }) {
+  async function newExternal({ name, role, cloud = false }) {
     const owner = person().id;
-    if (creating?.owner !== owner || creating.title !== name) {
+    if (creating?.owner !== owner || creating.title !== name || creating.cloud !== cloud) {
       const label = freeLabel(slug(name));
       const { name: fragment } = await api("POST", "/api/fragments", { label, template: "agent", title: name });
-      creating = { owner, fragment, title: name };
+      creating = { owner, fragment, title: name, cloud };
     }
     const { fragment } = creating;
-    const files = [{ path: "agent.json", text: JSON.stringify({ runtime: "external" }) }];
+    const files = [{ path: "agent.json", text: JSON.stringify({ runtime: "external", connection: cloud ? "cloud" : undefined }) }];
     await api("POST", "/api/f/" + fragment + "/files", { key: "external", message: "Run externally", files });
     if (role) await api("PUT", "/api/f/" + fragment + "/face", { role });
     await load();
@@ -594,7 +591,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     face.append(name, picture);
     const title = el("span", "settings-agent-title");
     title.append(face, renameIt, pictures);
-    if (external) return [externalCard(a, actionLine(title)), said];
+    if (external) return [a.cloud ? bots.card(a, actionLine(title)) : externalCard(a, actionLine(title)), said];
     // its profile, where its runtime offers one (agent-runtimes.js)
     const row = markOffer(el("button", "row", "Open"), a.fragment, "profile");
     row.type = "button";
@@ -625,6 +622,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       out.push(empty);
       if (person()?.platformAgents) out.push(...addAgentForm());
     }
+    out.push(bots.add());
     return { out, cards };
   }
   // The roster changed (shell.js `load`): settings shown draw their Agents

@@ -51,6 +51,7 @@ mod config;
 mod connections;
 mod custody;
 mod channels;
+mod cloud_bot;
 mod computer;
 mod deliveries;
 mod diagnose;
@@ -1641,6 +1642,12 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         (_, ["api", "export", rest @ ..]) => {
             let rest = rest.to_vec();
             export::route(req, env, cfg, &url, &rest).await
+        }
+        (Method::Get, ["api", "cloud-bots"]) => json_answer(&json!({"provider":fragment_templates::cloud_bot::NAME})),
+        (_, ["api", "cloud-bots", agent, action]) => {
+            let agent = named_fragment(agent)?;
+            let action = action.to_string();
+            cloud_bot::route(req, env, cfg, &url, &agent, &action).await
         }
         (Method::Post, ["api", "stripe", "webhook"]) => billing::webhook(req, env, cfg).await,
         (_, ["api", "billing", rest @ ..]) => {
