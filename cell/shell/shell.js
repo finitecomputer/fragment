@@ -347,64 +347,26 @@ const micDeclined = new WeakSet();
 // mint's on this page's; the page lands at the fragment's own, which the
 // browser would refuse (its clipboard, in silence; its microphone, without
 // asking), so it names that origin for both (known here, no request).
-function allowOf(name, lends = true, preparingChat = false) {
+function allowOf(name, lends = true) {
   const at = originAt(name);
-  const mic = byName(name)?.microphone === true || (preparingChat && state.fragments.some((f) => f.chatRelease && f.microphone === true));
-  return lends && mic ? `clipboard-write ${at}; microphone ${at}` : `clipboard-write ${at}`;
+  return lends && byName(name)?.microphone === true ? `clipboard-write ${at}; microphone ${at}` : `clipboard-write ${at}`;
 }
-// Chat origins that already hold a partitioned frame cookie in this browser
-// (scoped per signed-in person, bounded to 64 names, holding no credentials).
-// Opening one goes straight to its origin and falls back once to `/auth/frame`
-// if the cookie expired or was cleared.
-const WARM_FRAMES_MAX = 64;
-const directFrames = new WeakSet();
-const warmKey = () => (state.me?.id ? `shell.framed.v1:${state.me.id}` : null);
-function readWarmFrames() {
-  const k = warmKey();
-  const list = k ? store.get(k, []) : [];
-  return Array.isArray(list) ? list : [];
-}
-function markWarmFrame(name) {
-  const k = warmKey();
-  if (!k || !name) return;
-  const next = [name, ...readWarmFrames().filter((n) => n !== name)].slice(0, WARM_FRAMES_MAX);
-  store.set(k, next);
-}
-function forgetWarmFrame(name) {
-  const k = warmKey();
-  if (!k || !name) return;
-  const prev = readWarmFrames();
-  const next = prev.filter((n) => n !== name);
-  if (next.length !== prev.length) store.set(k, next);
-}
-function canDirectChat(name, path) {
-  if (!name || path.includes("setup=")) return false;
-  const row = byName(name);
-  // Require explicit members-only visibility (owner's row carries `sharing`)
-  // so a shared chat flipped to public never silently opens as anonymous.
-  if (!row?.chatRelease || row.sharing?.visibility !== "members") return false;
-  return readWarmFrames().includes(name);
-}
-
 // A frame of `src` (the mint's, for fragment `name`; a port's ticket). A
 // fragment's page (`lends`: its chat's, its window's) has `allowOf`'s
 // policy, read again at each navigation `go` makes (a policy holds from a
 // navigation on); any other frame (a files view's, a setup's, a port's) is
-// lent no microphone, and asks for none. `initialSrc`, when given, is used
-// only for the first navigation while `dataset.src` stays the canonical
-// `/auth/frame` URL for focus reloads and permission upgrades.
-function frameOf(src, title, name = null, { lends = false, initialSrc = null, direct = false, preparingChat = false } = {}) {
+// lent no microphone, and asks for none.
+function frameOf(src, title, name = null, { lends = false } = {}) {
   // the changelog's stranger's view of this fragment goes first: one origin,
   // its page could reach into this frame (`openPublicFragment`)
   if (name && document.querySelector(`#stack .pane[data-key="public:changelog"] iframe`)?.dataset.changelog === name) viewer.close("public:changelog");
   const frame = el("iframe");
   frame.setAttribute("aria-label", title);
-  frame.allow = name ? allowOf(name, lends, preparingChat) : "clipboard-write";
+  frame.allow = name ? allowOf(name, lends) : "clipboard-write";
   frame.dataset.src = src;
   if (name) frame.dataset.fragment = name;
   if (name && lends) frame.dataset.lends = "";
-  if (direct) directFrames.add(frame);
-  frame.src = initialSrc || src;
+  frame.src = src;
   frame.addEventListener("load", () => theme(frame));
   return frame;
 }
@@ -414,7 +376,6 @@ const standins = standIns(el);
 // `replace`: in place of the page it shows, adding nothing to the tab's
 // history (a cross-origin frame's `location.replace` is one it may call).
 function go(frame, src, replace = false) {
-  directFrames.delete(frame);
   if (frame.dataset.lends !== undefined) frame.allow = allowOf(frame.dataset.fragment);
   micDeclined.delete(frame);
   if (replace && frame.contentWindow) frame.contentWindow.location.replace(new URL(src, location.href).href);
@@ -445,24 +406,16 @@ addEventListener("message", async (event) => {
   const frame = [...document.querySelectorAll("iframe[data-fragment]")].find((f) => f.contentWindow === event.source);
   if (!frame || frame.dataset.fragment !== d.name) return;
   const refused = d.why === "refused" && minted(frame) && event.origin === (await originOf(d.name).catch(() => null));
-  // A warm direct frame whose cookie expired or was cleared falls back once
-  // through the platform mint before treating cookies as blocked.
-  if (refused && directFrames.has(frame)) {
-    directFrames.delete(frame);
-    forgetWarmFrame(d.name);
-    go(frame, frame.dataset.src, true);
-    return;
-  }
   const why = refused ? "cookies" : d.why;
   if (!Object.hasOwn(BLOCKED, why)) return;
-  const [title, text, action, target] = BLOCKED[why](titleOf(d.name));
+  const [title, text, go, target] = BLOCKED[why](titleOf(d.name));
   // in a tab, the page the frame was sent to (a connector's setup page), else its front
   const page = (minted(frame) && new URL(frame.dataset.src, location.href).searchParams.get("return")) || "/";
   const href = why === "signed-out" ? `/auth/login?return=${encodeURIComponent(location.pathname)}` : `/auth/fragment?name=${encodeURIComponent(d.name)}&return=${encodeURIComponent(page)}`;
   frame.dataset.blocked = why;
   // no chat's page is in it: it holds nothing, and is busy with nothing
   refresh.resetFrame(frame);
-  const allow = el("a", "allow", action);
+  const allow = el("a", "allow", go);
   Object.assign(allow, { href, target, rel: "noopener" });
   const notice = el("div", "notice");
   notice.append(el("strong", null, title), el("span", null, text), allow);
@@ -1224,12 +1177,6 @@ function openChat(name, push = true, path = null) {
   hideNotice();
   const made = !state.frames.has(name);
   chatFrame(name, path ?? undefined);
-  const arriving = state.frames.get(name);
-  if (preparing.delete(arriving)) {
-    arriving.setAttribute("aria-label", titleOf(name));
-    // A microphone already granted applies from navigation, never later.
-    if (arriving.allow !== allowOf(name)) go(arriving, arriving.dataset.src);
-  }
   // a frame shown before goes to the page asked in place of the one it
   // showed, so Back goes to the view before (History), not to that page
   if (path && !made) go(state.frames.get(name), framed(name, path), true);
@@ -1262,30 +1209,20 @@ function pickChat(name) {
 function dropFrame(name) {
   const frame = state.frames.get(name);
   if (!frame) return;
-  blockedNote(frame)?.remove();
-  preparing.delete(frame);
-  directFrames.delete(frame);
   standins.drop(frame);
   state.frames.delete(name);
   docks.delete(name);
 }
-// A successful create can start the normal sign-in while the shell reads
-// the list. Only openChat, with the real row, can show the frame.
-const preparing = new WeakSet();
-function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/", prepare = false) {
+// A chat's frame, made once and kept.
+function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
   if (state.frames.has(name)) return;
-  const direct = !prepare && canDirectChat(name, path);
-  const initialSrc = direct ? `${originAt(name)}${path}` : null;
-  const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true, initialSrc, direct, preparingChat: prepare });
-  if (prepare) {
-    frame.hidden = true;
-    preparing.add(frame);
-  }
+  // a chat the launcher just made may come before its row (`newChat`):
+  // only a row that says it is no chat (an app at `/?chat=`, a Session
+  // Archive) withholds the microphone
+  const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true });
   $("frames").append(frame);
   state.frames.set(name, frame);
   standins.add(frame);
-  standins.sync(frame);
-  return frame;
 }
 
 // ---- apps: every other fragment, each a window in the viewer ----
@@ -2165,11 +2102,9 @@ function restoreView({ page, current }) {
 // A name drawn that someone holds already is drawn again, as the platform
 // draws a label's (cell/src/lib.rs NAME_DRAWS)
 const NAME_DRAWS = 3;
-// The launcher opens the chat itself as it posts the first message.
-// It knows whether the person has picked another view in the meantime, and
-// can start posting as soon as creation succeeds (`onMade`).
-async function newChat(identity, { quiet = false, launching = null, onMade = null } = {}) {
-  const open = !launching;
+// `open: false` makes it (or finds the blank one) without opening it: the
+// launcher opens it itself, as it posts its first message.
+async function newChat(identity, { quiet = false, open = true } = {}) {
   const agent = state.agents.get(identity);
   // one at a time: a second press while one is made starts nothing
   const start = agent ? asks.hold("start") : null;
@@ -2190,7 +2125,6 @@ async function newChat(identity, { quiet = false, launching = null, onMade = nul
       if (open) showMaking(identity, name, start);
       // made with its agent in it, in one step: its row names its agent
       // from the start, and its computer is told it joined (`joined`)
-      const framePath = open ? "/" : "/?sent=1";
       for (let draw = 1; ; draw++) {
         try {
           await api("POST", "/api/fragments", { name, template: "chat", title: UNTITLED, agent: identity });
@@ -2201,30 +2135,18 @@ async function newChat(identity, { quiet = false, launching = null, onMade = nul
           if (ours()) stepMaking({ type: "renamed", by: start, name });
         }
       }
-      onMade?.(name);
-      // Open as soon as both the create and the list have answered, in
-      // either order. The frame needs its row's permissions, but it need
-      // not wait for the rest of a refresh (or a second read of that row).
-      const listed = !!byName(name);
-      if (open && stepMaking({ type: "answered", by: start, outcome: "made", listed })) leaveSidebar();
-      if (!listed) {
-        const wanted = open ? () => ours() && making.holdsView(state.making) : launching;
-        const frame = wanted() && chatFrame(name, framePath, true);
-        try {
-          await load();
-        } catch (e) {
-          // A blank room waits for Try again. The launcher keeps its words.
-          if (!open) throw e;
-        } finally {
-          // Another list read may already have opened this chat. It owns
-          // its drafts and files from then on, even if now out of sight.
-          if (preparing.has(frame) && (!byName(name) || !wanted())) dropFrame(name);
-        }
-      }
-    } else if (open) {
+      // made: a list read that fails says so itself (`load`: the band's
+      // Try again), and its room waits for the next (`load`: `listed`)
+      if (open) await load().catch(() => {});
+      else await load();
+    }
+    if (!open) return name;
+    // a blank chat taken again, or this one's room given up since: it
+    // opens as any chat does (an earlier room ends there: `left`)
+    if (!ours()) {
       openChat(name);
       leaveSidebar();
-    }
+    } else if (stepMaking({ type: "answered", by: start, outcome: "made", listed: !!byName(name) })) leaveSidebar();
     return name;
   } catch (e) {
     // refused: nothing of it is left shown, and the view it was started
@@ -2434,7 +2356,6 @@ const launcher = createLauncher({
   openChat, openApp, chatFrame, composeIn, newChat, leaveSidebar, closeMenu, notice, prewake: () => prewake(), originOf, offers,
   views: () => asks.now("view").n,
   busy: (name) => refresh.isBusy(state.frames.get(name)),
-  preparing: (name) => preparing.has(state.frames.get(name)),
   setupChat: () => onboarding.setupChat(),
   dropFrame,
   // the agent an imported conversation was with, as its archive's index names it
@@ -3080,8 +3001,6 @@ addEventListener("message", (event) => {
   const frame = frameOfWindow(event.source);
   if (!frame) return;
   if (d.fragment === KIND.agentsAsk) {
-    directFrames.delete(frame);
-    if (frame.dataset.fragment) markWarmFrame(frame.dataset.fragment);
     refresh.greet(frame);
   } else if (d.busy === true) {
     refresh.busy(frame, true);

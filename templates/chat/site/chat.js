@@ -1326,7 +1326,7 @@ export function mount(root) {
       const drafts = [...drafted];
       scheduled = false;
       drafted.clear();
-      if (whole || (drafts.length && !redrawDrafts(drafts))) render();
+      if (whole || !redrawDrafts(drafts)) render();
     });
   }
   function schedule() {
@@ -1379,30 +1379,7 @@ export function mount(root) {
     }
   }
 
-  // On opening, draw from the end until the viewport is full. Double
-  // the batch each time so even a page of short lines needs few layouts.
-  // The next draw adds the rest above it, keeping the reader's place as
-  // when a page of older messages comes in.
-  function firstScreen(items, col) {
-    const height = $("scroll").clientHeight;
-    const rows = [];
-    let end = items.length;
-    while (end) {
-      const start = Math.max(0, end - Math.max(1, rows.length));
-      const batch = items.slice(start, end).map(drawn);
-      col.prepend(...batch.map(([, node]) => node));
-      rows.unshift(...batch);
-      end = start;
-      if (end && col.offsetHeight >= height) {
-        requestAnimationFrame(schedule);
-        break;
-      }
-    }
-    return rows;
-  }
-
-  function render(opening = false) {
-    scheduled = false;
+  function render() {
     const col = $("messages");
     const { node: anchor, top } = history.anchor ?? (!stuck ? visibleAnchor() : {});
     const used = new Set();
@@ -1411,9 +1388,8 @@ export function mount(root) {
       used.add(key);
       shown.push(node);
     }
-    const items = timeline();
-    const rows = opening && stuck && !col.childElementCount && col.clientWidth ? firstScreen(items, col) : items.map(drawn);
-    for (const [key, node] of rows) {
+    for (const it of timeline()) {
+      const [key, node] = drawn(it);
       used.add(key);
       shown.push(node);
     }
@@ -2562,10 +2538,9 @@ export function mount(root) {
   // A wrapped bubble shrinks to its longest line, not the width cap.
   function fitUserBubbles(bubbles = [...$("messages").querySelectorAll(".bubble")]) {
     const live = bubbles.filter((b) => b.isConnected);
-    if (!live.length) return;
     for (const bubble of live) bubble.style.removeProperty("width");
-    const range = document.createRange();
     const widths = live.map((bubble) => {
+      const range = document.createRange();
       range.selectNodeContents(bubble);
       const longest = Math.max(0, ...Array.from(range.getClientRects(), (rect) => rect.width));
       const css = getComputedStyle(bubble);
@@ -3269,11 +3244,7 @@ export function mount(root) {
   // came lately, off after a send or TYPING_MS of quiet
   // with whether the chat is on screen (`looking`), which keeps the
   // chat's code from pushing its replies to this page's person (app.mjs)
-  // A hidden frame shares its tab's visibility. It can load before the
-  // shell has the chat's row. Only a displayed chat is being read, and
-  // only then can the shell answer its roster and notification requests.
-  let displayed = !framed;
-  const onScreen = () => displayed && document.visibilityState === "visible";
+  const onScreen = () => document.visibilityState === "visible";
   const shared = { typing: false, looking: onScreen() };
   let typingTimer = 0;
   function setTyping(on) {
@@ -3283,19 +3254,10 @@ export function mount(root) {
     shared.typing = on;
     fragment.presence.set({ ...shared });
   }
-  function looking() {
+  document.addEventListener("visibilitychange", () => {
     if (onScreen() === shared.looking) return;
     shared.looking = onScreen();
     fragment.presence.set({ ...shared });
-  }
-  document.addEventListener("visibilitychange", looking);
-  const shown = new Promise((resolve) => {
-    if (!framed) return resolve();
-    new IntersectionObserver((entries) => {
-      displayed = entries.at(-1).isIntersecting;
-      looking();
-      if (displayed) resolve();
-    }).observe(document.documentElement);
   });
   input.addEventListener("input", () => {
     grow();
@@ -3688,7 +3650,7 @@ export function mount(root) {
     else fromShell(event);
   });
   // asks once: a shell that is its owner's answers (and again on a change)
-  if (framed) shown.then(() => window.parent.postMessage({ fragment: KIND.agentsAsk }, "*"));
+  if (framed) window.parent.postMessage({ fragment: KIND.agentsAsk }, "*");
   addEventListener("keydown", event => {
     if (!framed || event.isComposing || event.repeat || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.code !== "KeyK") return;
     event.preventDefault();
@@ -3696,32 +3658,45 @@ export function mount(root) {
   });
 
   // ---- who this page is, then the channels it may read, and who is here ----
-  // The member's page can carry the same identity, members and newest pages
-  // we would get over live. A backwards page's `next` points to its oldest
-  // record. Subscribe after the newest one so posts made while the document
-  // loaded come too.
-  const initial = document.getElementById("chat-bootstrap");
-  const first = initial && JSON.parse(initial.textContent);
-  const { chat, work } = first?.channels ?? {};
-  const from = (page, last) => page ? { after: page.records.at(-1)?.seq ?? 0 } : { last };
-  let workSubscribed = false;
-  const subscribeWork = () => {
-    if (workSubscribed) return;
-    workSubscribed = true;
-    fragment.subscribe("work", onWork, { ...from(work, WORK_LAST), onReady: async () => {
-      history.workReady = true;
-      schedule();
-      await readWork();
-    } });
-    // the helpers working, however long ago each agent last said so: its
-    // newest set (the live stream brings the next; a failure, until then)
-    if (!work || work.more) fragment.newest("work").then((page) => {
-      for (const record of page.records) if (record.body?.kind === "turn.helpers") onHelpers(record, record.body);
-    }, (err) => console.error("chat: helpers working", err));
-  };
-  const applyMe = (hello) => {
+  fragment.subscribe("chat", onChat, { last: CHAT_LAST, onDraft, onReady: () => {
+    // the chat's first record shown: nothing older to read (a trimmed
+    // chat's oldest kept is found by one read that comes back with none)
+    if (!caughtUp && (history.first.chat === null || history.first.chat <= 1)) history.done = true;
+    caughtUp = true;
+    // connected again (a reconnect after a blip): older messages that failed
+    // are read again as the sentinel is next seen, or from the button; work
+    // that failed is read again now (its Try again said until it is in)
+    history.failed = false;
+    history.laterFailed = false;
+    if (history.workFailed && history.workReady) readWork();
+    historyStatus();
+    windowStatus();
+    history.watch = true;
+    arrive();
+    schedule();
+  } });
+  readMembers();
+  fragment.presence.set({ ...shared });
+  fragment.presence.on((list) => {
+    state.here = list;
+    schedule();
+  });
+  fragment.me().then((hello) => {
     state.me = hello;
-    if (atLeast(hello.role, "viewer")) subscribeWork();
+    // mine and theirs, and who may answer a card, are known now
+    nodes.clear();
+    if (atLeast(hello.role, "viewer")) {
+      fragment.subscribe("work", onWork, { last: WORK_LAST, onReady: async () => {
+        history.workReady = true;
+        schedule();
+        await readWork();
+      } });
+      // the helpers working, however long ago each agent last said so: its
+      // newest set (the live stream brings the next; a failure, until then)
+      fragment.newest("work").then((page) => {
+        for (const record of page.records) if (record.body?.kind === "turn.helpers") onHelpers(record, record.body);
+      }, (err) => console.error("chat: helpers working", err));
+    }
     // what they had typed here before the page last went (any reload), theirs alone; anyone else's goes
     restoreDraft(hello.principal);
     const note = $("note");
@@ -3740,69 +3715,10 @@ export function mount(root) {
     $("attach").disabled = !canAttach();
     $("record").hidden = !recordable();
     $("record").disabled = !canAttach();
-    shown.then(readNotify);
+    readNotify();
     arrive();
     composer.dataset.ready = "1";
-  };
-  fragment.subscribe("chat", onChat, { ...from(chat, CHAT_LAST), onDraft, onReady: () => {
-    // the chat's first record shown: nothing older to read (a trimmed
-    // chat's oldest kept is found by one read that comes back with none)
-    if (!caughtUp && (history.first.chat === null || history.first.chat <= 1)) history.done = true;
-    caughtUp = true;
-    // connected again (a reconnect after a blip): older messages that failed
-    // are read again as the sentinel is next seen, or from the button; work
-    // that failed is read again now (its Try again said until it is in)
-    history.failed = false;
-    history.laterFailed = false;
-    if (history.workFailed && history.workReady) readWork();
-    historyStatus();
-    windowStatus();
-    history.watch = true;
-    arrive();
-    schedule();
-  } });
-  if (first?.me) {
-    membersAt = Date.now();
-    state.members = first.members;
-    for (const member of state.members) want(member.principal);
-    for (const record of chat.records) onChat(record);
-    history.done = !chat.more;
-    if (work) {
-      for (const record of work.records) onWork(record);
-      history.workDone = !work.more;
-    }
-    applyMe(first.me);
-  } else if (!first) {
-    readMembers();
-  }
-  fragment.presence.set({ ...shared });
-  fragment.presence.on((list) => {
-    state.here = list;
-    schedule();
-  });
-  fragment.me().then((hello) => {
-    // When the page already bootstrapped with the same identity and role,
-    // adopt the live hello without clearing rendered messages.
-    if (first?.me && state.me?.principal === hello.principal && state.me?.role === hello.role) {
-      state.me = hello;
-      return;
-    }
-    if (first && !first.me) {
-      membersAt = Date.now();
-      state.members = first.members;
-      for (const member of state.members) want(member.principal);
-      for (const record of chat.records) onChat(record);
-      history.done = !chat.more;
-      if (work) {
-        for (const record of work.records) onWork(record);
-        history.workDone = !work.more;
-      }
-    } else {
-      // Without a first page (or if identity/role changed), clear any prior nodes.
-      nodes.clear();
-    }
-    applyMe(hello);
-    render(!!first);
+    render();
     grow();
   });
   fragment.closed(({ code }) => {
@@ -3814,6 +3730,5 @@ export function mount(root) {
     hideMicCard();
     $("record").disabled = true;
   });
-  render(!!first?.me);
-  if (first?.me) grow();
+  render();
 }

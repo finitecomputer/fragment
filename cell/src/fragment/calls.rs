@@ -228,24 +228,13 @@ impl Call for ReachOf {
     type Answer = Reach;
 }
 
-/// Who may read it now, and whether its root page is a blessed first page
-/// that can be served directly on a framed redemption (auth.rs `frame_target`).
-#[derive(Serialize, Deserialize)]
-pub(crate) struct FrameTarget {
-    pub visibility: Visibility,
-    /// True when the fragment runs a blessed template whose `site/index.html`
-    /// is owned by the release (`blessed::first_page`).
-    #[serde(default)]
-    pub direct_page: bool,
-}
-
-/// Who may read it now, for a frame's redemption (auth.rs `frame_target`).
+/// Who may read it now, for a frame's redemption (auth.rs `anyone_reads`).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct VisibilityOf {}
 
 impl Call for VisibilityOf {
     const PATH: &'static str = "/call/visibility";
-    type Answer = FrameTarget;
+    type Answer = Visibility;
 }
 
 /// An agent fragment's picture, for `GET /api/identities/<npub>/picture`:
