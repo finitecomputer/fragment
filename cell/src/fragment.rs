@@ -1307,7 +1307,7 @@ impl FragmentCell {
                 self.put_grant_api(&caller, body).await
             }
             (Method::Delete, ["api", "grants", target, op]) => self.delete_grant_api(&caller, target, op),
-            (Method::Get, ["api", "mailbox"]) => self.agent_mailbox(&caller, query("before")),
+            (Method::Get, ["api", "mailbox"]) => self.agent_mailbox(&caller, query("before"), query("reviewIn")).await,
             (Method::Put, ["api", "mailbox"]) => self.set_agent_mailbox(&caller, body_json(&mut req).await?).await,
             (Method::Get, ["api", "mailbox", id]) => self.read_agent_mail(&caller, id).await,
             (Method::Post, ["api", "mailbox", id]) => self.act_on_agent_mail(&caller, id, body_json(&mut req).await?).await,

@@ -135,10 +135,10 @@ token. To forward a message, send a normal forward from your own address.
 
 | Route | Who | Body / Answer |
 |---|---|---|
-| `GET /api/f/{name}/mailbox?before=…` | owner in person | `AgentMailbox` with the newest message before the optional cursor and a cursor for the next older message |
-| `PUT /api/f/{name}/mailbox` | owner in person | `{enabled, chat, allowedSenders}` → `AgentMailbox`. Off by default. Turning it off discards pending work and keeps history |
+| `GET /api/f/{name}/mailbox?before=…` | owner in person | `AgentMailbox` with the newest message before the optional cursor. Pass `reviewIn=<chat>` to get only a pending draft for the configured private chat |
+| `PUT /api/f/{name}/mailbox` | owner in person | `{enabled, chat, allowedSenders, replyMode?, trustedRecipients?, version?}` → `AgentMailbox`. Off by default. Turning it off discards pending work, resets automatic replies and keeps sent history |
 | `GET /api/f/{name}/mailbox/{id}` | owner or this agent | `AgentMail`. The agent can only read an open message while enabled |
-| `POST /api/f/{name}/mailbox/{id}` | owner or this agent | `{action:"draft",text}` → `AgentMail`. Only the owner in person can choose `ask`, `discard` or `send` (with the exact text reviewed) |
+| `POST /api/f/{name}/mailbox/{id}` | owner or this agent | `{action:"draft",text}` saves without sending. Only the agent can submit `{action:"reply",text}` under the policy below. Only its owner in person can choose `ask`, `discard` or `send` (with the exact text reviewed) |
 
 The registry identifies the owner by their authenticated sender address.
 Their mail starts a routine in the named private chat. Other allowed
@@ -151,7 +151,20 @@ agent, review the source before asking it to work on untrusted material.
 The routine uses the agent's normal tools and credit.
 
 `fragment mail <id>` reads a message. `fragment mail <id> --draft <text>`
-proposes a reply. Outside its computer, name the agent with `--agent <name>`.
+always saves a draft. With `--reply <text>` the agent submits a reply to
+the original audience. The server checks the current mailbox settings on
+the first proposal. Absent or `ask` means the owner must review. With
+`trusted`, every To and Cc address must match an exact address or
+`@domain` in `trustedRecipients`, independently of `allowedSenders`.
+With `anyone`, a reply can go to the whole thread. Neither option allows
+the agent to choose new recipients or send from a connected account.
+On save, pass the settings `version` as read (an empty string before the
+first write). A stale version returns 409 without changing the policy.
+Changing the policy never sends a pending draft. The owner can review and
+send or discard it from the private chat or Settings. A chat approval is
+drawn by the shell from the mailbox and never posted into chat records.
+
+Outside its computer, name the agent with `--agent <name>`.
 Existing computer images can use the same signed HTTP requests. The inbox
 shows attachment names only. The agent gets plain text or the converted
 HTML body, up to the email Markdown limit.
@@ -160,7 +173,7 @@ The reply goes to the authenticated sender, with other visible To and Cc
 addresses copied once, excluding the agent. Reply-To, Bcc and quoted
 recipients are ignored. The provider takes up to 50 recipients. Replies
 carry In-Reply-To and References when a usable Message-ID exists. The
-owner sees the exact audience and text. A repeated approval returns the
+owner sees the exact audience and text when asked. A repeated approval returns the
 sent message. A definite validation or rate refusal allows another attempt.
 A lost provider answer leaves delivery unconfirmed, so retry cannot send
 twice. Turning off the address cannot cancel a send already handed over.

@@ -484,16 +484,19 @@ enum Cmd {
         #[arg(long)]
         no_picture: bool,
     },
-    /// Read one email or save a reply-all draft for the owner's review.
+    /// Read an email, save a draft, or submit a reply under the owner's sending policy.
     /// On a computer this defaults to the agent's own address.
     Mail {
         /// The message id from the email routine
         id: String,
         #[arg(long)]
         agent: Option<String>,
-        /// Plain text to propose. Only the owner sends from Settings.
+        /// Save plain text for review, even if automatic replies are on.
         #[arg(long)]
         draft: Option<String>,
+        /// As the agent, submit a reply to all. This may send immediately.
+        #[arg(long, conflicts_with = "draft")]
+        reply: Option<String>,
     },
     /// A fragment's scheduled records: at each minute a cron names (UTC),
     /// it appends a record to one of its channels, as itself, which its
@@ -3861,15 +3864,18 @@ fn run(cli: Cli) -> Result<()> {
                 _ => {}
             }
         }
-        Cmd::Mail { id, agent, draft } => {
+        Cmd::Mail { id, agent, draft, reply } => {
             let agent = agent.or_else(|| c.agent().map(|a| a.agent.clone())).ok_or_else(|| usage("name the agent with --agent"))?;
             if !fragment_proto::valid_fragment_name(&agent) || id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(usage("use the agent fragment's full name and the email's message id"));
             }
             let path = format!("/api/f/{agent}/mailbox/{id}");
-            let request = match draft {
-                Some(text) => c.post_json(&path, &fragment_proto::AgentMailAction::Draft { text })?,
-                None => c.get(&path)?,
+            let request = if let Some(text) = reply {
+                c.post_json(&path, &fragment_proto::AgentMailAction::Reply { text })?
+            } else if let Some(text) = draft {
+                c.post_json(&path, &fragment_proto::AgentMailAction::Draft { text })?
+            } else {
+                c.get(&path)?
             };
             let letter: fragment_proto::AgentMail = c.call_as(request)?;
             json_exit(j, &letter);

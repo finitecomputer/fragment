@@ -1,6 +1,6 @@
 //! A reply's audience and thread come from the received message alone.
 //! Keep these beside the message so a draft can supply only the plain text.
-use fragment_proto::{AgentMail, AgentMailState};
+use fragment_proto::{AgentMail, AgentMailSettings, AgentMailState, AgentReplyMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -68,6 +68,19 @@ impl Letter {
         Ok(Self { mail, parent, references })
     }
 
+    /// Evaluate the envelope used by reply(), including the original sender.
+    /// An inbound sender grant never implies permission to send to that person.
+    pub fn may_auto_reply(&self, settings: &AgentMailSettings) -> bool {
+        settings.enabled
+            && match settings.reply_mode.unwrap_or_default() {
+                AgentReplyMode::Ask => false,
+                AgentReplyMode::Trusted => std::iter::once(&self.mail.sender)
+                    .chain(&self.mail.cc)
+                    .all(|address| crate::inbound_email::sender_matches_allowlist(address, &settings.trusted_recipients)),
+                AgentReplyMode::Anyone => true,
+            }
+    }
+
     pub fn reply(&self, text: &str) -> Result<Value, String> {
         if text.trim().is_empty() || text.len() > mail::TEXT_MAX_BYTES {
             return Err(format!("a reply needs text, at most {} bytes", mail::TEXT_MAX_BYTES));
@@ -126,6 +139,31 @@ mod tests {
                 "headers": {"In-Reply-To": "<p@example.com>", "References": "<a@example.com> <p@example.com>", "Auto-Submitted": "auto-replied"}
             })
         );
+    }
+
+    #[test]
+    fn auto_reply_needs_the_entire_audience_and_a_separate_opt_in() {
+        let mut settings: fragment_proto::AgentMailSettings =
+            serde_json::from_value(json!({"enabled": true, "allowedSenders": ["@example.com", "@studio.test"]})).unwrap();
+        let letter = received("To: agent@site.test, jane@studio.test\r\nCc: guest@outside.test");
+        let mut value = json!(settings);
+        assert_eq!(settings.reply_mode, None);
+        assert!(!letter.may_auto_reply(&settings));
+        value["replyMode"] = json!("trusted");
+        value["trustedRecipients"] = json!(["sam@example.com", "@studio.test"]);
+        settings = serde_json::from_value(value.clone()).unwrap();
+        assert!(!letter.may_auto_reply(&settings));
+        settings.trusted_recipients.push("guest@outside.test".into());
+        assert!(letter.may_auto_reply(&settings));
+        settings.trusted_recipients.remove(0);
+        assert!(!letter.may_auto_reply(&settings));
+        value["replyMode"] = json!("anyone");
+        settings = serde_json::from_value(value.clone()).unwrap();
+        assert!(letter.may_auto_reply(&settings));
+        settings.enabled = false;
+        assert!(!letter.may_auto_reply(&settings));
+        value["replyMode"] = json!("sometimes");
+        assert!(serde_json::from_value::<fragment_proto::AgentMailSettings>(value).is_err());
     }
 
     #[test]

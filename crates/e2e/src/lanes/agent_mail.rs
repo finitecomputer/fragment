@@ -101,7 +101,7 @@ pub fn agent_mail(s: &mut Suite, api: &Api) -> Result<()> {
     let text = "Friday at 3 pm works for us. See you then!";
     let draft = json!({"action":"draft","text":text});
     let send = json!({"action":"send","text":text});
-    let as_agent = |n, action: &Value| -> Result<String> {
+    let as_agent = |s: &Suite, n, item: &str, action: &Value| -> Result<String> {
         let msg = format!("fetch http://api.fragment.internal{item}?for={owner_id} with {name} in x-fragment-agent posting {action}");
         let r = api.signed(
             &owner,
@@ -114,8 +114,8 @@ pub fn agent_mail(s: &mut Suite, api: &Api) -> Result<()> {
         Ok(answer(&turn).and_then(|r| r["body"]["text"].as_str().map(String::from)).unwrap_or_default())
     };
     let before = s.mail.sent_to(email).len();
-    let proposed = as_agent(1, &draft)?;
-    let refused = as_agent(2, &send)?;
+    let proposed = as_agent(s, 1, &item, &draft)?;
+    let refused = as_agent(s, 2, &item, &send)?;
     let changed = act(json!({"action":"send","text":"something else"}))?;
     s.ok(
         "the agent can propose a reply but never approve it, and the owner must approve exactly the saved text",
@@ -186,6 +186,124 @@ pub fn agent_mail(s: &mut Suite, api: &Api) -> Result<()> {
         "a listed teammate reaches the inbox, disabling it closes pending replies, and sent history remains available",
         pending.body["status"] == "received" && off.body["message"]["state"] == "discarded" && old.body["message"]["sentAt"].is_number() && after.body["reject"].is_string(),
         json!([pending.body, off.body, old.body, after.body]),
+    );
+    // Re-enable with a legacy client's settings. A proposal is held for
+    // review even when another, newer email comes in before the chat opens.
+    let enabled = configure(true)?;
+    ensure!(enabled.status == 200, "{enabled}");
+    let incoming = |mid| -> Result<String> {
+        let r = deliver(email, "pass", mid)?;
+        let id = r.body["externalId"].as_str().with_context(|| format!("{r}"))?;
+        Ok(format!("{path}/{id}"))
+    };
+    let reply = json!({"action":"reply","text":text});
+    let first = incoming("manual")?;
+    let before = s.mail.sent_to(email).len();
+    let proposed = as_agent(s, 3, &first, &reply)?;
+    let second = incoming("untrusted-cc")?;
+    let elsewhere = api.signed(&owner, "GET", &format!("{path}?reviewIn=elsewhere"), None)?;
+    let in_chat = format!("{path}?reviewIn={chat}");
+    let review = || api.signed(&owner, "GET", &in_chat, None);
+    s.ok(
+        "an older draft in ask mode is available only in the designated chat, with no provider call",
+        proposed.starts_with("fetched 200") && elsewhere.body["message"].is_null() && review()?.body["message"]["draft"] == text && s.mail.sent_to(email).len() == before,
+        json!([proposed, elsewhere.body, review()?.body]),
+    );
+    b.navigate(&page, &format!("{}/", api.base))?;
+    let row = format!("#chats .row[data-key='chat:{chat}']");
+    ensure!(b.until(&page, &format!("!!document.querySelector({row:?})"), wait), "no private chat row");
+    b.click(&page, &row)?;
+    let card = "#ask-dock:not([hidden]) .ask-card[data-kind=mail_reply]";
+    let showing = format!("document.querySelector({card:?})?.innerText.includes({text:?})");
+    ensure!(b.until(&page, &showing, wait), "no email approval: {}", b.eval(&page, "document.body.innerText.slice(0,1200)")?);
+    let shown = b.eval(&page, &format!("document.querySelector({card:?}).innerText"))?;
+    super::chat::shell_shots(&mut b, &page, &shots, "chat-approval", (1280, 900))?;
+    // After the phone screenshots, wait for the chat frame to report
+    // its desktop composer again before aiming a click at the dock.
+    let ready = format!("((c) => c?.offsetWidth > 390 && !c.getAnimations().length)(document.querySelector({card:?}))");
+    ensure!(b.until(&page, &ready, wait), "email approval did not return to its desktop position");
+    b.click(&page, &format!("{card} button.primary"))?;
+    let accepted = s.eventually(wait, || api.signed(&owner, "GET", &first, None).is_ok_and(|r| r.body["state"] == "sent"));
+    let sent = api.signed(&owner, "GET", &first, None)?;
+    s.ok(
+        "the chat approval shows the actual draft, subject and full audience and sends once from the agent",
+        accepted && sent.body["state"] == "sent" && s.mail.sent_to(email).len() == before + 1 && review()?.body["message"].is_null()
+            && shown.as_str().is_some_and(|v| [addr, email, "paul@example.org", "Friday demo", text, "Send reply to all"].iter().all(|x| v.contains(x))),
+        json!([shown, sent.body]),
+    );
+
+    // Configure trust through the owner UI. Inbound grants stay independent.
+    let settings_page = b.open_in(&context, &format!("{}/settings", api.base))?;
+    b.viewport(&settings_page, 1280, 900, false)?;
+    ensure!(b.until(&settings_page, &format!("!!document.querySelector({button:?})"), wait), "no agent");
+    b.eval(&settings_page, &format!("(document.querySelector({button:?}).click(), true)"))?;
+    ensure!(b.until(&settings_page, "document.querySelector('[data-mail=reply-mode]')?.value === 'ask'", wait), "missing default approval");
+    b.eval(&settings_page, &format!(r#"(() => {{
+        document.querySelector('.agent-mail summary').click();
+        const m = document.querySelector('[data-mail=reply-mode]');
+        m.value = 'trusted'; m.dispatchEvent(new Event('change'));
+        document.querySelector('[data-mail=trusted]').value = {email:?};
+        return true;
+    }})()"#))?;
+    super::chat::shell_shots(&mut b, &settings_page, &shots, "trusted-settings", (1280, 900))?;
+    b.click(&settings_page, "[data-mail=enable]")?;
+    ensure!(s.eventually(wait, || get().is_ok_and(|r| r.body["settings"]["replyMode"] == "trusted")), "trusted mode was not saved");
+    let saved = get()?.body["settings"].clone();
+    b.close(settings_page)?;
+    let held = as_agent(s, 4, &second, &json!({"action":"reply", "text":"Check with the studio first."}))?;
+    let appeared = b.until(&page, &format!("document.querySelector({card:?})?.innerText.includes('Check with the studio first.')"), wait);
+    s.ok(
+        "one untrusted Cc keeps a reply in the open chat for review without reloading",
+        saved["allowedSenders"] == json!(["alex@example.org"]) && saved["trustedRecipients"] == json!([email]) && appeared
+            && held.starts_with("fetched 200") && s.mail.sent_to(email).len() == before + 1,
+        json!([saved, held, appeared]),
+    );
+    if appeared {
+        b.click(&page, &format!("{card} button:not(.primary)"))?;
+    }
+    let discarded = s.eventually(wait, || api.signed(&owner, "GET", &second, None).is_ok_and(|r| r.body["state"] == "discarded"));
+    s.ok("discard in chat closes the draft without sending", discarded && s.mail.sent_to(email).len() == before + 1, review()?.body);
+    let change = |mode: &str, recipients: Value| {
+        let mut next = settings(true);
+        next["replyMode"] = json!(mode);
+        next["trustedRecipients"] = recipients;
+        api.signed(&owner, "PUT", &path, Some(&next))
+    };
+    let invalid = change("trusted", json!(["broken"]))?;
+    let both = change("trusted", json!([email, "@EXAMPLE.org"]))?;
+    let third = incoming("trusted")?;
+    let automatic = as_agent(s, 5, &third, &reply)?;
+    let replay = as_agent(s, 6, &third, &reply)?;
+    let sent = api.signed(&owner, "GET", &third, None)?;
+    s.ok(
+        "all recipients trusted sends immediately exactly once, including on agent retry",
+        invalid.status == 400 && both.status == 200 && automatic.starts_with("fetched 200") && replay.starts_with("fetched 409")
+            && sent.body["state"] == "sent" && s.mail.sent_to(email).len() == before + 2,
+        json!([invalid.status, both.body["settings"], automatic, replay, sent.body]),
+    );
+    let anyone = change("anyone", json!([]))?;
+    let fourth = incoming("anyone")?;
+    let unrestricted = as_agent(s, 7, &fourth, &reply)?;
+    let fifth = incoming("draft-only")?;
+    let explicit = as_agent(s, 8, &fifth, &draft)?;
+    let pending = review()?;
+    let mut stale = anyone.body["settings"].clone();
+    stale["allowedSenders"] = json!([]);
+    let revoked = change("ask", json!([]))?;
+    let conflict = api.signed(&owner, "PUT", &path, Some(&stale))?;
+    s.ok(
+        "an old sender-list edit cannot restore a revoked automatic reply grant",
+        revoked.status == 200 && conflict.status == 409 && get()?.body["settings"]["replyMode"] == "ask",
+        json!([revoked.status, conflict.body]),
+    );
+    let _ = change("anyone", json!([]))?;
+    let disabled = api.signed(&owner, "PUT", &path, Some(&json!({"enabled":false,"chat":chat,"allowedSenders":[],"replyMode":"anyone"})))?;
+    s.ok(
+        "anyone mode sends replies but still honors explicit drafts and turning off resets the grant",
+        anyone.status == 200 && unrestricted.starts_with("fetched 200") && explicit.starts_with("fetched 200")
+            && api.signed(&owner, "GET", &fourth, None)?.body["state"] == "sent" && s.mail.sent_to(email).len() == before + 3
+            && pending.body["message"]["draft"] == text && disabled.body["settings"]["replyMode"].is_null() && review()?.body["message"].is_null(),
+        json!([unrestricted, explicit, pending.body, disabled.body]),
     );
     b.close(page)?;
     Ok(())

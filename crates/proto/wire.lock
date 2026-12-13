@@ -10,6 +10,9 @@ bound AddSchedule.when default null
 bound AgentMail.receivedAt range i64
 bound AgentMail.sentAt range i64
 bound AgentMailSettings.chat default null
+bound AgentMailSettings.replyMode default null
+bound AgentMailSettings.trustedRecipients default []
+bound AgentMailSettings.version default null
 bound AgentMailbox.before range i64
 bound AnswerAsk.allow default false
 bound AnswerAsk.replace default false
@@ -267,11 +270,16 @@ field AgentMailAction.ask.action required "ask"
 field AgentMailAction.discard.action required "discard"
 field AgentMailAction.draft.action required "draft"
 field AgentMailAction.draft.text required string
+field AgentMailAction.reply.action required "reply"
+field AgentMailAction.reply.text required string
 field AgentMailAction.send.action required "send"
 field AgentMailAction.send.text required string
 field AgentMailSettings.allowedSenders required array<string>
 field AgentMailSettings.chat optional string|null
 field AgentMailSettings.enabled required boolean
+field AgentMailSettings.replyMode optional AgentReplyMode|null
+field AgentMailSettings.trustedRecipients optional array<string>
+field AgentMailSettings.version optional string|null
 field AgentMailbox.address required string|null
 field AgentMailbox.before required integer|null
 field AgentMailbox.message required AgentMail|null
@@ -767,6 +775,7 @@ field fragments.agentMailAction.path.name required string
 field fragments.agentMailSettings.path.name required string
 field fragments.agentMailbox.path.name required string
 field fragments.agentMailbox.query.before optional integer
+field fragments.agentMailbox.query.reviewIn optional string
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
 field fragments.email.path.name required string
@@ -1217,10 +1226,12 @@ type AgentMailAction in union(action)
 type AgentMailAction.ask in object closed
 type AgentMailAction.discard in object closed
 type AgentMailAction.draft in object closed
+type AgentMailAction.reply in object closed
 type AgentMailAction.send in object closed
 type AgentMailSettings both object
 type AgentMailState out enum
 type AgentMailbox out object
+type AgentReplyMode both enum
 type AnswerAsk in object closed
 type AppUse both object closed
 type Archived out object
@@ -1515,6 +1526,7 @@ type vault.remove.query in object
 value AgentMailAction ask
 value AgentMailAction discard
 value AgentMailAction draft
+value AgentMailAction reply
 value AgentMailAction send
 value AgentMailState discarded
 value AgentMailState draft
@@ -1522,6 +1534,9 @@ value AgentMailState received
 value AgentMailState review
 value AgentMailState sent
 value AgentMailState uncertain
+value AgentReplyMode anyone
+value AgentReplyMode ask
+value AgentReplyMode trusted
 value AskState declined
 value AskState expired
 value AskState saved

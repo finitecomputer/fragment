@@ -137,6 +137,24 @@
           },
           {
             "additionalProperties": false,
+            "description": "The agent proposes a reply for delivery under the owner's policy.",
+            "properties": {
+              "action": {
+                "const": "reply",
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Approve exactly this proposed reply.",
             "properties": {
               "action": {
@@ -189,6 +207,34 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "replyMode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentReplyMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Omitted by older clients. No grant means ask every time."
+          },
+          "trustedRecipients": {
+            "default": [],
+            "description": "Outgoing only. Every address on a reply must match in trusted mode.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "default": null,
+            "description": "Pass the version read (empty before the first write) to reject stale saves.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -249,6 +295,16 @@
         ],
         "type": "object",
         "x-fragment-direction": "out"
+      },
+      "AgentReplyMode": {
+        "description": "Who may receive an agent's reply without a separate owner approval.",
+        "enum": [
+          "ask",
+          "trusted",
+          "anyone"
+        ],
+        "type": "string",
+        "x-fragment-direction": "both"
       },
       "AnswerAsk": {
         "additionalProperties": false,
@@ -6510,6 +6566,15 @@
               "format": "int64",
               "type": "integer"
             }
+          },
+          {
+            "description": "Only pending drafts for this private chat.",
+            "in": "query",
+            "name": "reviewIn",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -6814,7 +6879,7 @@
             "session": []
           }
         ],
-        "summary": "Turn the agent address on or off and choose allowed senders in person.",
+        "summary": "Manage the agent address, inbound senders and automatic replies in person.",
         "tags": [
           "fragments"
         ]
@@ -7154,7 +7219,7 @@
             "session": []
           }
         ],
-        "summary": "Draft a reply as the agent or owner. Only the owner in person can send or discard it.",
+        "summary": "Save a draft or submit an agent reply under the owner’s policy. Only the owner can approve or discard a draft.",
         "tags": [
           "fragments"
         ]

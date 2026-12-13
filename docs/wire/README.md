@@ -22,7 +22,7 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 #### `fragments.agentMailAction`
 
-`POST /api/f/{name}/mailbox/{id}`: Draft a reply as the agent or owner. Only the owner in person can send or discard it.
+`POST /api/f/{name}/mailbox/{id}`: Save a draft or submit an agent reply under the owner’s policy. Only the owner can approve or discard a draft.
 
 - Credentials: NIP-98, the shell's session
 - Body: [`AgentMailAction`](#agentmailaction)
@@ -31,7 +31,7 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 #### `fragments.agentMailSettings`
 
-`PUT /api/f/{name}/mailbox`: Turn the agent address on or off and choose allowed senders in person.
+`PUT /api/f/{name}/mailbox`: Manage the agent address, inbound senders and automatic replies in person.
 
 - Credentials: NIP-98, the shell's session
 - Body: [`AgentMailSettings`](#agentmailsettings)
@@ -44,6 +44,7 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 - Credentials: NIP-98, the shell's session
 - Query `before` (`integer`, optional): Cursor for older mail.
+- Query `reviewIn` (`string`, optional): Only pending drafts for this private chat.
 - Answer: [`AgentMailbox`](#agentmailbox)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
 
@@ -620,6 +621,12 @@ in. A send must name exactly the draft the owner saw. No caller sets recipients,
 | --- | --- | --- | --- |
 | `text` | `string` | required |  |
 
+`action: "reply"`. The agent proposes a reply for delivery under the owner's policy.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `text` | `string` | required |  |
+
 `action: "send"`. Approve exactly this proposed reply.
 
 | field | type | | |
@@ -637,6 +644,9 @@ both. The owner's opt-in. The owner's own email is always admitted when on.
 | `allowedSenders` | `array` of `string` | required |  |
 | `chat` | `string` or `null` | optional | The owner's private chat with this agent. |
 | `enabled` | `boolean` | required |  |
+| `replyMode` | [`AgentReplyMode`](#agentreplymode) or `null` | optional | Omitted by older clients. No grant means ask every time. |
+| `trustedRecipients` | `array` of `string` | optional | Outgoing only. Every address on a reply must match in trusted mode. |
+| `version` | `string` or `null` | optional | Pass the version read (empty before the first write) to reject stale saves. |
 
 ### `AgentMailState`
 
@@ -654,6 +664,12 @@ out. The owner's mailbox, newest first. Each page holds one full message.
 | `before` | `integer` or `null` | required |  |
 | `message` | [`AgentMail`](#agentmail) or `null` | required |  |
 | `settings` | [`AgentMailSettings`](#agentmailsettings) | required |  |
+
+### `AgentReplyMode`
+
+both. Who may receive an agent's reply without a separate owner approval.
+
+Values: `ask`, `trusted`, `anyone`.
 
 ### `AnswerAsk`
 
