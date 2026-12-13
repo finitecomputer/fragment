@@ -641,8 +641,9 @@ impl Environment {
             && devstack::built::release_from(&root.join("cell/build"), &request.source).is_ok();
         let (status, deployed_id) = protocol.publish(&mut cmd, &request, &config, &self.state.branch, no_build)?;
         let legacy_dirty = protocol == Protocol::Legacy && request.source.starts_with("sha256:");
-        let expected = self.state.record_publish_outcome(&expected, legacy_dirty, status.success(), deployed_id.as_deref(), now_secs())?;
+        let outcome = self.state.record_publish_outcome(&expected, legacy_dirty, status.success(), deployed_id.as_deref(), now_secs());
         self.save()?;
+        let expected = outcome?;
         let inventory = resources::inventory(&api, &names, containers)?;
         resources::reconcile(self.state.owned.as_ref().context("missing inventory")?, &inventory, initial, true)?;
         self.state.owned = Some(inventory);
@@ -1538,12 +1539,24 @@ mod tests {
             classes: classes.clone(),
             ..state()
         };
-        failed.begin(window.into(), classes);
+        failed.begin(window.into(), classes.clone());
         let closed = failed.record_publish_outcome(window, true, false, None, 125)?;
         assert_eq!(closed, "aabbccddeeff-dirty-window-100-125");
         let reloaded: State = serde_json::from_slice(&serde_json::to_vec(&failed)?)?;
         assert!(reloaded.accepts_retry("aabbccddeeff-dirty-125"));
         assert!(!reloaded.accepts_retry("aabbccddeeff-dirty-126"));
+
+        // Missing or mismatched ID on exit 0 still closes the window before save().
+        let mut missing = State {
+            owned: Some(resources::Inventory::new()),
+            classes: classes.clone(),
+            ..state()
+        };
+        missing.begin(window.into(), classes);
+        assert!(missing.record_publish_outcome(window, true, true, None, 130).is_err());
+        let reloaded_missing: State = serde_json::from_slice(&serde_json::to_vec(&missing)?)?;
+        assert_eq!(reloaded_missing.deploying.as_deref(), Some("aabbccddeeff-dirty-window-100-130"));
+        assert!(!reloaded_missing.accepts_retry("aabbccddeeff-dirty-131"));
         Ok(())
     }
 
