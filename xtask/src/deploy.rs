@@ -1913,8 +1913,20 @@ fn vars_fit(vars: &serde_json::Map<String, Value>) -> Result<()> {
 /// no route, no workers.dev or preview URL: the cell's binding alone
 /// reaches it. Its store secrets (`Bound::admin`: the logs' read key) are
 /// bound in the store `store_id`, and are the cell's no more.
+fn cell_for_pairing(cell: &Value) -> Value {
+    let mut base = cell.clone();
+    if let Some(services) = base.get_mut("services").and_then(Value::as_array_mut) {
+        services.retain(|s| {
+            !(s["binding"] == "PREVIEW_CALLBACKS"
+                && s["service"] == "fragment-branch-connections"
+                && s["entrypoint"] == "Register")
+        });
+    }
+    base
+}
+
 fn admin_config(d: &Deployment, cell: &Value, n: &Names, store_id: &str, root: &Path) -> Result<Value> {
-    let mut cell = cell.clone();
+    let mut cell = cell_for_pairing(cell);
     let mut admin = devstack::read_admin_config(&root.join("cell"))?;
     devstack::pair_admin(&mut cell, &mut admin, &n.admin)?;
     let a = admin.as_object_mut().context("cell/wrangler.admin.jsonc is an object")?;
@@ -1937,7 +1949,7 @@ fn admin_config(d: &Deployment, cell: &Value, n: &Names, store_id: &str, root: &
 /// and its blobs' bucket alone (devstack `pair_cleaner`), and its logs as
 /// the cell's. No route, variable or secret: it reads none.
 fn cleaner_config(cell: &Value, n: &Names, root: &Path) -> Result<Value> {
-    let mut cell = cell.clone();
+    let mut cell = cell_for_pairing(cell);
     let mut cleaner = devstack::read_cleaner_config(&root.join("cell"))?;
     devstack::pair_cleaner(&mut cell, &mut cleaner, &n.cleaner)?;
     let c = cleaner.as_object_mut().context("cell/wrangler.cleaner.jsonc is an object")?;
@@ -2336,8 +2348,13 @@ mod tests {
         for bad in [None, Some("preview"), Some("sc-bad"), Some("sc-012345abcdefg")] {
             assert!(names(&d, bad).is_err());
         }
-        let routed = render(&d);
+        let routed_names = names(&d, Some(branch)).unwrap();
+        let routed = worker_config(&d, &routed_names, "0f0e0d0c", &test_release(), &root).unwrap();
         assert_eq!(routed["services"][2], json!({"binding":"PREVIEW_CALLBACKS","service":"fragment-branch-connections","entrypoint":"Register","props":{"branch":branch}}));
+        let admin = admin_config(&d, &routed, &routed_names, "0f0e0d0c", &root).unwrap();
+        assert_eq!(admin["name"], routed_names.admin);
+        let cleaner = cleaner_config(&routed, &routed_names, &root).unwrap();
+        assert_eq!(cleaner["name"], routed_names.cleaner);
         let callbacks: Value = serde_json::from_str(routed["vars"]["FRAGMENT_PREVIEW_CALLBACKS"].as_str().unwrap()).unwrap();
         assert_eq!(callbacks, json!({"google":"https://branch-connections.finite.build/api/connections/google/callback"}));
         let reported = preview::configured(&d, Some("https://sc-012345abcdef.finite.build")).unwrap();
