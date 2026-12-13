@@ -93,8 +93,23 @@ pub fn cloud_bot(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section_by_name("cloud-bot", &[Need::Deployment, Need::Levers, Need::Fakes, Need::Node, Need::Chrome], "local webhook fixture") {
         return Ok(());
     }
-    let session = api.sign_in("cloud-owner@e2e.test")?;
-    ensure!(api.who(&session)?["platformAgents"] != true, "ordinary account");
+    run(s, api, false)
+}
+
+pub fn with_finite(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section_by_name("cloud-bot-finite", &[Need::Deployment, Need::Levers, Need::Node, Need::Fakes, Need::Chrome, Need::Operator], "local routine with FiniteAgent") {
+        return Ok(());
+    }
+    run(s, api, true)
+}
+
+fn run(s: &mut Suite, api: &Api, finite: bool) -> Result<()> {
+    let session = api.sign_in(if finite { "operator@e2e.test" } else { "cloud-owner@e2e.test" })?;
+    // The fixture's platform-operator permission follows its registered key.
+    if finite {
+        api.approve(&session, &s.operator)?;
+    }
+    ensure!((api.who(&session)?["platformAgents"] == true) == finite, "expected account type for pairing");
     let other = api.sign_in("cloud-visitor@e2e.test")?;
     let socket = TcpListener::bind("127.0.0.1:0")?;
     socket.set_nonblocking(true)?;
@@ -103,7 +118,7 @@ pub fn cloud_bot(s: &mut Suite, api: &Api) -> Result<()> {
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let settings = format!("{}/settings", api.base);
     let page = b.open(&settings)?;
-    let shots = s.dir("cloud-bot");
+    let shots = s.dir(if finite { "cloud-bot-finite" } else { "cloud-bot" });
     b.viewport(&page, 1280, 860, false)?;
     ensure!(b.until(&page, "document.querySelector('.cloud-add')?.textContent==='Connect Grok Bot'", WAIT), "cloud pairing is available without CLI login");
     b.click(&page, ".cloud-add")?;
@@ -192,20 +207,44 @@ pub fn cloud_bot(s: &mut Suite, api: &Api) -> Result<()> {
         records.iter().any(|r| r["principal"] == id && r["body"]["turn"] == turn && r["body"]["text"] == format!("{key} response"))
     });
     s.ok("with the tab closed and the worker restarted, both out-of-order answers land on their original turns once", received && paired, answers()?.len());
-    // Only the test peer needs a signing key. All pairing and both owner
-    // messages above used the same ordinary web session as Settings.
-    let owner = fragment_nip98::Keys::generate();
+    // The ordinary account has used only its web session to this point.
+    // Register keys for the collaborator fixture.
+    let owner = if finite { s.operator.clone() } else { fragment_nip98::Keys::generate() };
     api.approve(&session, &owner)?;
-    let (peer, peer_id) = api.own_agent(&owner)?;
+    let (peer, peer_id) = if finite {
+        let created = api.create_with(&owner, json!({"label":"finite","template":"agent","title":"Finite"}))?;
+        let name = created.body["name"].as_str().context("FiniteAgent fragment")?;
+        let hosted = api.signed(&owner, "PUT", &format!("/api/platform/agents/{name}"), None)?;
+        (None, hosted.body["identity"].as_str().context("FiniteAgent identity")?.to_owned())
+    } else {
+        let (peer, id) = api.own_agent(&owner)?;
+        (Some(peer), id)
+    };
     let joined = api.signed(&owner, "PUT", &format!("/api/f/{chat}/members/{peer_id}"), Some(&json!({"role":"editor"})))?;
     ensure!(joined.status == 200, "add the owner's other agent");
     let handoff = "@grok Suggest a snack.";
-    let ask = api.signed(&peer, "POST", &channel, Some(&json!({"id":"peer-ask","body":{"turn":"handoff","text":handoff}})))?;
-    ensure!(ask.status == 200, "peer asks for a handoff");
+    if let Some(peer) = peer {
+        let ask = api.signed(&peer, "POST", &channel, Some(&json!({"id":"peer-ask","body":{"turn":"handoff","text":handoff}})))?;
+        ensure!(ask.status == 200, "peer asks for a handoff");
+    } else {
+        // Script only its model. FiniteAgent itself reads and posts the handoff.
+        s.ai.say_next(&[handoff]);
+        ensure!(post("ask-finite", json!({"text":"Ask Grok to suggest a snack.","to":[peer_id]}))?.status == 200, "ask FiniteAgent");
+    }
     let peer_call = Challenge::receive(s, &socket, handoff)?;
+    if finite {
+        s.ai.clear_script();
+    }
     ensure!(peer_call.reply(api, callback, "Moon pies")? == 200, "reply to the peer");
     let handed = s.eventually(WAIT, || answers().is_ok_and(|v| v.len() == 3 && v[2] == "Moon pies"));
     s.ok("a signed mention from the owner's other agent gets one reply in the chat", handed, answers()?.len());
+    if finite {
+        let view = b.open(&api.site_url(chat, "__signin?return=/"))?;
+        b.viewport(&view, 1280, 860, false)?;
+        ensure!(b.until(&view, "document.body.innerText.includes('Moon pies')", WAIT), "the handoff is visible in chat");
+        b.screenshot(&view, &shots.join("handoff-1280.png"))?;
+        b.close(view)?;
+    }
     let work = || -> Result<Vec<Value>> {
         let w = request(api, &session, "GET", &format!("/api/f/{chat}/channels/work"), None)?;
         Ok(w.body["records"].as_array().context("work records")?.clone())
