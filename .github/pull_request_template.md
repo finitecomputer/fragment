@@ -1,6 +1,6 @@
 ## In plain words
 
-1. **The problem:** what hurts, and for whom. Link its Linear ticket (a problem statement Paul has approved), unless it's trivial or a security fix that needs no design.
+1. **The problem:** link the top-level Linear problem statement this PR serves (or a child work item under it) and state in a sentence what part this PR addresses. Many PRs can share one ticket—don't open a new ticket per PR. Trivial and security fixes need none.
 2. **The fix:** what changes, in a sentence or two.
 3. **Side effects:** anything else that changes. Say whether it touches the wire, stored rows or money, and lead with anything users can't do now. "None" if none.
 

@@ -10,7 +10,6 @@ import os
 import sys
 import urllib.error
 import urllib.request
-import uuid
 from typing import Any
 
 API_BASE = "https://api.firecrawl.dev"
@@ -98,28 +97,6 @@ def emit(obj: Any, status: int = 200) -> None:
         raise SystemExit(1)
 
 
-def build_alexandria_search_payload(query: str, limit: int) -> dict[str, Any]:
-    return {
-        "query": query,
-        "sources": ["alexandria"],
-        "limit": limit,
-    }
-
-
-def build_alexandria_run_payload(
-    provider: str,
-    capability: str,
-    options: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    alex: dict[str, Any] = {
-        "provider": provider,
-        "capability": capability,
-    }
-    if options:
-        alex["options"] = options
-    return {"alexandria": alex}
-
-
 def build_map_payload(url: str, search: str | None, limit: int) -> dict[str, Any]:
     payload: dict[str, Any] = {"url": url, "limit": limit}
     if search:
@@ -144,45 +121,6 @@ def build_scrape_payload(
     if check_prompt_injection:
         payload["checkPromptInjection"] = True
     return payload
-
-
-def cmd_alexandria_search(args: argparse.Namespace) -> None:
-    payload = build_alexandria_search_payload(args.query, args.limit)
-    status, body = api_request("POST", "/v2/search", payload)
-    emit(body, status)
-
-
-def cmd_alexandria_run(args: argparse.Namespace) -> None:
-    options = json.loads(args.options_json) if args.options_json else None
-    if options is not None and not isinstance(options, dict):
-        print("--options-json must decode to a JSON object", file=sys.stderr)
-        raise SystemExit(2)
-    payload = build_alexandria_run_payload(args.provider, args.capability, options)
-    request_id = args.request_id or str(uuid.uuid4())
-    try:
-        status, body = _http_request(
-            "POST",
-            "/v2/scrape",
-            payload,
-            extra_headers={"x-request-id": request_id},
-            timeout=120,
-        )
-    except TransportError as exc:
-        print(
-            f"{exc} (retry safely with the same --request-id {request_id})",
-            file=sys.stderr,
-        )
-        emit(
-            {
-                "requestId": request_id,
-                "status": 0,
-                "error": str(exc),
-                "retryWith": f"--request-id {request_id}",
-            },
-            500,
-        )
-        return
-    emit({"requestId": request_id, "status": status, "response": body}, status)
 
 
 def cmd_map(args: argparse.Namespace) -> None:
@@ -269,18 +207,6 @@ def cmd_scrape(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Firecrawl v2 helper for deep web research")
     sub = parser.add_subparsers(dest="command", required=True)
-
-    p = sub.add_parser("alexandria-search", help="Discover Alexandria primary-source tools (0 credits)")
-    p.add_argument("query", help="Search query describing the dataset or record needed")
-    p.add_argument("--limit", type=int, default=5, help="Max results (default: 5)")
-    p.set_defaults(func=cmd_alexandria_search)
-
-    p = sub.add_parser("alexandria-run", help="Run an Alexandria provider capability via /v2/scrape")
-    p.add_argument("provider", help="Alexandria provider id")
-    p.add_argument("capability", help="Alexandria capability id")
-    p.add_argument("--options-json", default=None, help="JSON object of capability options")
-    p.add_argument("--request-id", default=None, help="Optional idempotency key (x-request-id)")
-    p.set_defaults(func=cmd_alexandria_run)
 
     p = sub.add_parser("map", help="Discover URLs on a domain via /v2/map (1 credit)")
     p.add_argument("url", help="Base URL to map")

@@ -146,7 +146,7 @@ mod tests {
         // it comes back from b1, and nothing ran on it since (`unchanged`)
         c.apply(Event::Wake { why: Wake::Record });
         let g = r.generation;
-        let s = c.apply(Event::Exited { generation: g });
+        let s = c.apply(Event::Exited { generation: g, no_room: false });
         let crashed_at = c.now;
         let s = c.owed(&s);
         let Some(Action::Start { generation }) = s.actions.iter().find(|a| matches!(a, Action::Start { .. })).cloned() else { panic!("{s:?}") };
@@ -235,7 +235,7 @@ mod tests {
         assert_eq!((r.save.as_deref(), r.after, r.rollback, c.saves.rollbacks()), (Some("b2"), Some(LifeEnd::Sleep), false, 0), "a sleep, no rollback: {r:?}");
         assert_eq!((went_back(&c), c.saves.went_back()), (None, None));
         let before = (c.life.clone(), c.saves.clone());
-        assert!(c.apply(Event::Exited { generation: g }).actions.is_empty() && (c.life.clone(), c.saves.clone()) == before, "the crash's report again changes nothing");
+        assert!(c.apply(Event::Exited { generation: g, no_room: false }).actions.is_empty() && (c.life.clone(), c.saves.clone()) == before, "the crash's report again changes nothing");
         // the preview's (2026-10-23): a keepalive counted open across its
         // busy saves and nothing else; save b3 works, and the next one's
         // backup fails as its container goes

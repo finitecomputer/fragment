@@ -219,7 +219,8 @@ pub struct Config {
     /// of the two) is informational (#451).
     pub providers: fragment_core::catalog::Catalog,
     /// The price book this release charges with (`configured_book`): the
-    /// core's defaults, each OpenRouter slot's ceiling from `models`, the
+    /// core's defaults at `FRAGMENT_PRICES`' fee and margin (a self-hosted
+    /// box's none), each OpenRouter slot's ceiling from `models`, the
     /// operator keys' prices from `providers`, and the version. Built and checked once per isolate; every call into a
     /// ledger is its own release's, so a ledger keeps none of its own
     /// (decision 62).
@@ -384,7 +385,7 @@ impl Computer {
             deploy_id: deploy_id(env),
             test_hooks: test_secret.is_some(),
             levers_scoped: test_secret.is_some() && levers_fleet == fragment_core::levers::Fleet::Branch,
-            book: configured_book(&providers, &models, book_version(env)),
+            book: configured_book(&providers, &models, book_version(env), prices(env)),
             providers,
             models,
             connectors: connectors(env),
@@ -528,6 +529,14 @@ fn models(env: &Env, egress_local: bool) -> fragment_core::models::Models {
     fragment_core::models::Models::parse(var(env, "FRAGMENT_MODELS").as_deref(), &fragment_core::price::PriceBook::defaults(), egress_local).unwrap_or_else(|e| panic!("FRAGMENT_MODELS: {e}"))
 }
 
+/// `FRAGMENT_PRICES`: what the deployment charges over list
+/// (`fragment_core::price::Prices`). Unset, the hosted platform's credits
+/// fee and margin; `list`, neither: a self-hosted box's, which crates/box
+/// sets and no deploy config names. Another value is a broken deploy.
+fn prices(env: &Env) -> fragment_core::price::Prices {
+    fragment_core::price::Prices::parse(var(env, "FRAGMENT_PRICES").as_deref()).unwrap_or_else(|e| panic!("{e}"))
+}
+
 /// `FRAGMENT_PRICE_BOOK_VERSION`, 1 when unset.
 fn book_version(env: &Env) -> u32 {
     var(env, "FRAGMENT_PRICE_BOOK_VERSION").map(|v| v.parse().unwrap_or_else(|_| panic!("FRAGMENT_PRICE_BOOK_VERSION is a whole number"))).unwrap_or(1)
@@ -603,15 +612,16 @@ fn deployed_at(env: &Env) -> Option<u64> {
 /// `FRAGMENT_DEPLOY_ID`.
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
-/// The price book a release charges with: the core's defaults, each model
-/// slot's ceiling (an OpenRouter tier's: `Models::priced`), the
-/// configuration's operator keys' prices, and the higher of its version
-/// and the defaults' (decision 4: pricing lives there). One the core
-/// refuses (its checks are the deploy's too, so none should come) is said
-/// aloud, and the defaults charge instead: a billing problem never stops
-/// an agent (decision 62).
-fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragment_core::models::Models, version: u32) -> fragment_core::price::PriceBook {
-    let mut book = models.priced(fragment_core::price::PriceBook::defaults());
+/// The price book a release charges with: the core's defaults, at the
+/// deployment's `prices` (a self-hosted box's at list), each model slot's
+/// ceiling (an OpenRouter tier's: `Models::priced`), the configuration's
+/// operator keys' prices, and the higher of its version and the defaults'
+/// (decision 4: pricing lives there). One the core refuses (its checks are
+/// the deploy's too, so none should come) is said aloud, and the defaults
+/// at the deployment's `prices` charge instead: a billing problem never
+/// stops an agent (decision 62).
+fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragment_core::models::Models, version: u32, prices: fragment_core::price::Prices) -> fragment_core::price::PriceBook {
+    let mut book = models.priced(prices.book(fragment_core::price::PriceBook::defaults()));
     book.keys = providers.key_prices();
     book.keys.extend(models.cost_keys());
     // the platform's own (a computer's disk writes), whatever its keys
@@ -621,7 +631,7 @@ fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragmen
         Ok(()) => book,
         Err(fault) => {
             worker::console_error!("{}", serde_json::json!({ "event": "ledger.book-refused", "version": book.version, "fault": format!("{fault:?}") }));
-            fragment_core::price::PriceBook::defaults()
+            prices.book(fragment_core::price::PriceBook::defaults())
         }
     }
 }
@@ -735,7 +745,7 @@ impl Config {
             deploy_id: deploy_id(env),
             cli_version: var(env, "FRAGMENT_CLI_VERSION").filter(|v| fragment_core::release::cli_version(v).is_some()),
             deployed_at: deployed_at(env),
-            book: configured_book(&providers, &models, book_version(env)),
+            book: configured_book(&providers, &models, book_version(env), prices(env)),
             providers,
             models,
             swap_upstream: var(env, "FRAGMENT_SWAP_UPSTREAM").map(|u| u.trim_end_matches('/').to_string()),

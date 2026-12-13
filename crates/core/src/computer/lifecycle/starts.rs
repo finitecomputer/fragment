@@ -324,7 +324,7 @@ mod tests {
         // a request may make it first: a wake at once, and the alarm then nothing
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
-        l.apply(Event::Exited { generation: g }, T + 60_000);
+        l.apply(Event::Exited { generation: g, no_room: false }, T + 60_000);
         assert!(l.start_due(T + 60_000));
         assert_eq!(l.apply(Event::Wake { why: Wake::Owner }, T + 60_010).actions, vec![Action::Start { generation: g + 1 }]);
         assert!(l.apply(Event::Alarm, T + 60_020).actions.is_empty(), "the start owed was made");
@@ -423,7 +423,7 @@ mod tests {
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
         let mut at = T + 60_000;
-        l.apply(Event::Exited { generation: g }, at);
+        l.apply(Event::Exited { generation: g, no_room: false }, at);
         let crashed = l.failures;
         let mut made = 0;
         while l.start_due(at) {
@@ -681,13 +681,13 @@ mod tests {
     fn an_exit_restarts_it_while_wanted() {
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
-        let s = l.apply(Event::Exited { generation: g }, T + 60_000);
+        let s = l.apply(Event::Exited { generation: g, no_room: false }, T + 60_000);
         assert_eq!(s.actions, vec![Action::Meter { from_ms: T + 3_000, to_ms: T + 60_000 }]);
         assert_eq!(owed(&mut l, &s, T + 60_000).actions, vec![Action::Start { generation: g + 1 }]);
         // once nothing wants it, an exit leaves it asleep
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
-        let s = l.apply(Event::Exited { generation: g }, T + IDLE_MS + 1);
+        let s = l.apply(Event::Exited { generation: g, no_room: false }, T + IDLE_MS + 1);
         assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })));
         assert_eq!(l.phase, Phase::ASLEEP);
     }
@@ -717,13 +717,13 @@ mod tests {
         assert!(c.life.wanted(c.now), "its turn's end still holds it");
         // restart: the isolate that hears the exit reads it back
         c.life = Lifecycle::read(&serde_json::to_string(&c.life).unwrap()).unwrap().0;
-        let s = c.apply(Event::Exited { generation: g });
+        let s = c.apply(Event::Exited { generation: g, no_room: false });
         assert_eq!(s.ended, Some(Ended { generation: g, by: LifeEnd::Sleep, saved: true, at_ms: c.now, restart: false, quiet: true, unchanged: true }), "{s:?}");
         assert_eq!((c.life.phase.clone(), c.life.failures(), s.alarm_ms), (Phase::ASLEEP, 0, None), "asleep with no strike and no start due: {s:?}");
         assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })), "{s:?}");
         assert_eq!(told(&c), vec![], "nothing to tell");
         // replay: its report again, then the alarm it had set
-        for e in [Event::Exited { generation: g }, Event::Alarm] {
+        for e in [Event::Exited { generation: g, no_room: false }, Event::Alarm] {
             let s = c.apply(e);
             assert!(s.actions.is_empty() && s.ended.is_none() && s.alarm_ms.is_none(), "{s:?}");
             assert_eq!((c.life.phase.clone(), c.life.failures()), (Phase::ASLEEP, 0));
@@ -773,7 +773,7 @@ mod tests {
             assert_eq!(c.apply(Event::Alarm).actions.last(), Some(&Action::Hold { generation: g }), "{order}");
             c.saved_as("b1");
             c.life = Lifecycle::read(&serde_json::to_string(&c.life).unwrap()).unwrap().0;
-            let s = c.apply(Event::Exited { generation: g });
+            let s = c.apply(Event::Exited { generation: g, no_room: false });
             assert_eq!(s.ended.map(|e| (e.by, e.saved)), Some((LifeEnd::Sleep, true)), "{order}: {s:?}");
             assert_eq!((c.life.phase.clone(), s.alarm_ms), (Phase::ASLEEP, None), "{order}");
         }
@@ -790,7 +790,7 @@ mod tests {
         c.turn_saved("b1");
         let g = c.life.generation();
         c.now += 5 * 60_000;
-        let s = c.apply(Event::Exited { generation: g });
+        let s = c.apply(Event::Exited { generation: g, no_room: false });
         assert_eq!(s.ended.map(|e| (e.by, e.saved)), Some((LifeEnd::Sleep, true)), "{s:?}");
         assert_eq!(c.life.failures(), 0);
         let s = c.owed(&s);
@@ -889,7 +889,7 @@ mod tests {
             c.turn_saved("b1");
             before(&mut c);
             let g = c.life.generation();
-            let s = c.apply(Event::Exited { generation: g });
+            let s = c.apply(Event::Exited { generation: g, no_room: false });
             assert_eq!(s.ended.map(|e| e.by), Some(LifeEnd::Exit), "{case}: {s:?}");
             assert_eq!(c.life.failures(), 1, "{case}: one strike");
             let s = c.owed(&s);
@@ -915,11 +915,11 @@ mod tests {
         let later = T + 3_600_000;
         let s = l.apply(Event::Wake { why: Wake::Owner }, later);
         let Some(Action::Start { generation: g2 }) = s.actions.first().cloned() else { panic!("a wake starts it: {s:?}") };
-        let s = l.apply(Event::Exited { generation: g2 }, later + 2_000);
+        let s = l.apply(Event::Exited { generation: g2, no_room: false }, later + 2_000);
         assert!(s.actions.is_empty(), "nothing was awake, and its retry waits its pause: {s:?}");
         assert_eq!((bare(&l.phase), l.failures, s.alarm_ms), (Phase::ASLEEP, 1, Some(later + 2_000 + RETRY_PAUSE_MS)));
         // the same exit again (a replay) changes nothing
-        assert!(l.apply(Event::Exited { generation: g2 }, later + 2_500).actions.is_empty());
+        assert!(l.apply(Event::Exited { generation: g2, no_room: false }, later + 2_500).actions.is_empty());
         let s = l.apply(Event::Alarm, later + 2_000 + RETRY_PAUSE_MS);
         assert_eq!(s.actions, vec![Action::Start { generation: g2 + 1 }], "it is wanted, so its retry starts it");
         l.apply(Event::Ready { generation: g2 + 1 }, later + 10_000);
@@ -935,7 +935,7 @@ mod tests {
         for _ in 0..STARTS_FAILED_MAX {
             let Some(Action::Start { generation }) = s.actions.iter().find(|a| matches!(a, Action::Start { .. })).cloned() else { panic!("each retry starts it: {s:?}") };
             at += 1_000;
-            s = l.apply(Event::Exited { generation }, at);
+            s = l.apply(Event::Exited { generation, no_room: false }, at);
             assert!(!s.actions.iter().any(|a| matches!(a, Action::Meter { .. })), "{s:?}");
             if let Some(retry) = s.alarm_ms {
                 at = retry;
@@ -943,6 +943,42 @@ mod tests {
             }
         }
         assert!(matches!(&l.phase, Phase::Failed { why, .. } if why.contains("kept stopping")), "{:?}", l.phase);
+    }
+
+    /// Goal (FIN-1237): a start the runtime refuses for want of room (a
+    /// self-hosted box's engine with no memory left for another computer)
+    /// is a failed start like any, and once it won't wake its owner reads
+    /// why in plain words, with none of the runtime's own (those go to the
+    /// logs). Valid (the refusal as celld reports it), invalid (another
+    /// refusal, and an exit with no word of room). Method: the runtime's
+    /// words read as the object reads them, three exits, then its notice.
+    #[test]
+    fn a_start_refused_for_room_says_so() {
+        use crate::computer::lifecycle::{refused_for_room, NO_ROOM};
+        let refused = "start container failed with [429] the node's memory for VMs is spent (12288 of 12288 MiB)";
+        assert!(refused_for_room(refused));
+        assert!(!refused_for_room("start container failed with [500] the image is gone"), "another refusal is no want of room");
+        let it = " Your agents can't answer until it does.";
+        for (no_room, text) in [(true, "There's no room on its server for another computer right now, so it can't start."), (false, "It kept stopping as soon as it started.")] {
+            let mut l = Lifecycle::new();
+            let mut at = T;
+            let mut s = l.apply(Event::Wake { why: Wake::Owner }, at);
+            for _ in 0..STARTS_FAILED_MAX {
+                let Some(Action::Start { generation }) = s.actions.iter().find(|a| matches!(a, Action::Start { .. })).cloned() else { panic!("each retry starts it: {s:?}") };
+                at += 1_000;
+                s = l.apply(Event::Exited { generation, no_room }, at);
+                if let Some(retry) = s.alarm_ms {
+                    at = retry;
+                    s = l.apply(Event::Alarm, at);
+                }
+            }
+            let Phase::Failed { why, .. } = &l.phase else { panic!("it won't wake: {:?}", l.phase) };
+            assert_eq!(why.contains(NO_ROOM), no_room, "{why}");
+            let f = said::Facts { computer: "computer:0123456789abcdef01234567", generation: l.generation(), always_on: false, support: None, changelog: None, now_ms: at };
+            let told = said::said(&[ComputerNotice::WontWake { why: why.clone() }], &f);
+            assert_eq!(told[0].text.as_deref(), Some(format!("{text}{it}").as_str()));
+            assert!(told[0].detail.as_deref().is_some_and(|d| !d.contains("[429]") && !d.contains("MiB")), "none of the runtime's words: {:?}", told[0].detail);
+        }
     }
 
     /// Goal (a production computer's, 2026-10-30): a start that fails is
@@ -955,7 +991,7 @@ mod tests {
     #[test]
     fn a_failed_start_counts_once_whichever_report_comes_first() {
         let failed = || Event::StartFailed { generation: 1, why: "restore: gateway rejected the range download with HTTP 502".into() };
-        let exited = || Event::Exited { generation: 1 };
+        let exited = || Event::Exited { generation: 1, no_room: false };
         for (first, second) in [(failed(), exited()), (exited(), failed())] {
             let mut l = Lifecycle::new();
             let s = l.apply(Event::Wake { why: Wake::Record }, T);
@@ -987,7 +1023,7 @@ mod tests {
         // busy, it stays awake: it is metered, and (a keepalive open past
         // SAVE_EVERY_MS) saved, never put to sleep
         assert_eq!(l.apply(Event::Alarm, late - 1).actions, vec![Action::Meter { from_ms: T + 3_000, to_ms: late - 1 }, Action::Hold { generation: g }], "busy, it stays awake");
-        let s = l.apply(Event::Exited { generation: g }, late);
+        let s = l.apply(Event::Exited { generation: g, no_room: false }, late);
         assert_eq!(s.ended, Some(Ended { generation: g, by: LifeEnd::Exit, saved: false, at_ms: late, restart: false, quiet: false, unchanged: false }));
         let s = owed(&mut l, &s, late);
         assert!(s.actions.contains(&Action::Start { generation: g + 1 }), "busy when it died, it starts again: {s:?}");
@@ -1002,13 +1038,13 @@ mod tests {
         let g = started(&mut l, T);
         l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
         l.apply(Event::Closed { socket: Socket::Keepalive }, late);
-        let s = l.apply(Event::Exited { generation: g }, late);
+        let s = l.apply(Event::Exited { generation: g, no_room: false }, late);
         let s = owed(&mut l, &s, late);
         assert!(s.actions.contains(&Action::Start { generation: g + 1 }), "{s:?}");
         // idle when it died, and nothing holding it: it stays asleep
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
-        let s = l.apply(Event::Exited { generation: g }, late);
+        let s = l.apply(Event::Exited { generation: g, no_room: false }, late);
         assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })), "{s:?}");
     }
 
@@ -1057,7 +1093,7 @@ mod tests {
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
         l.apply(Event::Sleep, T + 10_000);
-        let s = l.apply(Event::Exited { generation: g }, T + 11_000);
+        let s = l.apply(Event::Exited { generation: g, no_room: false }, T + 11_000);
         assert_eq!(s.ended, Some(Ended { generation: g, by: LifeEnd::Exit, saved: false, at_ms: T + 11_000, restart: false, quiet: true, unchanged: true }), "gone as its sleep held it, before the sleep stopped it: on its own");
         assert!(l.apply(Event::Asleep { generation: g }, T + 12_000).ended.is_none(), "it ended once");
         // one that never came up
@@ -1075,7 +1111,7 @@ mod tests {
         let Some(Action::Start { generation }) = s.actions.first().cloned() else { panic!("{s:?}") };
         l.apply(Event::Ready { generation }, T + 1_000);
         l.failures = STARTS_FAILED_MAX - 1;
-        let s = l.apply(Event::Exited { generation }, T + 2_000);
+        let s = l.apply(Event::Exited { generation, no_room: false }, T + 2_000);
         assert!(matches!(l.phase, Phase::Failed { .. }) && s.ended == Some(Ended { generation, by: LifeEnd::Exit, saved: false, at_ms: T + 2_000, restart: false, quiet: true, unchanged: true }), "{s:?} {:?}", l.phase);
     }
 
@@ -1317,7 +1353,7 @@ mod tests {
             assert_eq!(s.actions, vec![Action::Stop { generation: g, saved }]);
             // the stop signals it: its exit is reported, before the stop's end
             for at in [T + 12_100, T + 12_200] {
-                let s = l.apply(Event::Exited { generation: g }, at);
+                let s = l.apply(Event::Exited { generation: g, no_room: false }, at);
                 assert!(s.actions.is_empty() && s.ended.is_none(), "the exit report starts nothing (saved {saved}): {s:?}");
                 assert!(matches!(l.phase, Phase::Sleeping { generation, .. } if generation == g), "still the restart's sleep: {:?}", l.phase);
             }
@@ -1327,7 +1363,7 @@ mod tests {
             assert!(s.actions.contains(&Action::Start { generation: g + 1 }), "the stop's end owes it, made by its alarm: {s:?}");
             // a report of the stopped one, late, changes nothing
             let before = l.clone();
-            assert!(l.apply(Event::Exited { generation: g }, T + 12_400).actions.is_empty() && l == before);
+            assert!(l.apply(Event::Exited { generation: g, no_room: false }, T + 12_400).actions.is_empty() && l == before);
             l.apply(Event::Ready { generation: g + 1 }, T + 15_000);
             assert!(matches!(l.phase, Phase::Awake { generation, .. } if generation == g + 1));
         }
@@ -1338,7 +1374,7 @@ mod tests {
         l.apply(Event::Sleep, T + 10_000);
         let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, T + 10_500));
         l.apply(Event::Saved { generation: g, seq }, T + 12_000);
-        assert!(l.apply(Event::Exited { generation: g }, T + 12_100).actions.is_empty());
+        assert!(l.apply(Event::Exited { generation: g, no_room: false }, T + 12_100).actions.is_empty());
         let s = l.apply(Event::Asleep { generation: g }, T + 12_300);
         assert!(matches!(l.phase, Phase::Asleep { .. }) && !s.actions.iter().any(|a| matches!(a, Action::Start { .. })), "{s:?}");
         // a container that dies as the restart holds it, before any stop,
@@ -1346,7 +1382,7 @@ mod tests {
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
         l.apply(Event::Restart { generation: g }, T + 10_000);
-        let s = l.apply(Event::Exited { generation: g }, T + 10_200);
+        let s = l.apply(Event::Exited { generation: g, no_room: false }, T + 10_200);
         assert_eq!(s.ended.map(|e| e.by), Some(LifeEnd::Exit));
         let s = owed(&mut l, &s, T + 10_200);
         assert!(s.actions.contains(&Action::Start { generation: g + 1 }), "{s:?}");
@@ -1416,15 +1452,15 @@ mod tests {
         // a crash while awake (strike one), then each start's own destroy
         // reported before its 502, as the log has it
         let log_1004 = |g: u64, at: i64| -> Vec<(i64, Event)> {
-            let mut v = vec![(at, Event::Exited { generation: g })];
+            let mut v = vec![(at, Event::Exited { generation: g, no_room: false })];
             // the crash owes its start at once; the first 502 is strike two,
             // so the next try waits twice the pause (`failed`)
             for (n, t) in [(g + 1, at), (g + 2, at + 2_500 + 2 * RETRY_PAUSE_MS)] {
                 v.push((t, Event::Alarm));
                 v.push((t + 900, Event::StartFailing { generation: n }));
-                v.push((t + 1_000, Event::Exited { generation: n }));
+                v.push((t + 1_000, Event::Exited { generation: n, no_room: false }));
                 v.push((t + 2_500, Event::StartFailed { generation: n, why: r502() }));
-                v.push((t + 2_600, Event::Exited { generation: n }));
+                v.push((t + 2_600, Event::Exited { generation: n, no_room: false }));
             }
             v
         };
@@ -1448,7 +1484,7 @@ mod tests {
                     }
                 }
                 assert_eq!(strikes.len(), 3, "{}: the crash and each start's 502, once each: {strikes:?}", row.name);
-                assert!(strikes.iter().all(|(_, _, e)| !matches!(e, Event::Exited { generation } if *generation > 1)), "{}: no start's own destroy is a strike: {strikes:?}", row.name);
+                assert!(strikes.iter().all(|(_, _, e)| !matches!(e, Event::Exited { generation, no_room: false } if *generation > 1)), "{}: no start's own destroy is a strike: {strikes:?}", row.name);
                 assert!(matches!(&l.phase, Phase::Failed { why, .. } if why.contains("HTTP 502")), "{}: its words kept: {:?}", row.name, l.phase);
                 let (first, last) = (strikes[0].0, strikes[2].0);
                 assert!(last - first >= RETRY_PAUSE_MS, "{}: its strikes waited their pause, not three in three seconds", row.name);
@@ -1463,7 +1499,7 @@ mod tests {
                 (gave_up + 60_000, Event::Wake { why: Wake::Record }, None),
                 (gave_up + WONT_WAKE_RETRY_MS, Event::Wake { why: Wake::Record }, Some(5)),
                 (gave_up + WONT_WAKE_RETRY_MS + 1_000, Event::StartFailing { generation: 5 }, None),
-                (gave_up + WONT_WAKE_RETRY_MS + 1_100, Event::Exited { generation: 5 }, None),
+                (gave_up + WONT_WAKE_RETRY_MS + 1_100, Event::Exited { generation: 5, no_room: false }, None),
                 (gave_up + WONT_WAKE_RETRY_MS + 1_200, Event::StartFailed { generation: 5, why: r502() }, None),
                 (gave_up + WONT_WAKE_RETRY_MS + 60_000, Event::Wake { why: Wake::Record }, None),
                 (gave_up + 2 * WONT_WAKE_RETRY_MS + 1_200, Event::Wake { why: Wake::Tab }, Some(6)),

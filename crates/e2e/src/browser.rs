@@ -1043,8 +1043,15 @@ impl Browser {
 
     /// How many passkeys the device holds.
     pub fn passkeys_on(&mut self, page: &Page, id: &str) -> Result<usize> {
+        Ok(self.passkey_ids(page, id)?.len())
+    }
+
+    /// The ids of the passkeys the device holds, sorted.
+    pub fn passkey_ids(&mut self, page: &Page, id: &str) -> Result<Vec<String>> {
         let r = self.send("WebAuthn.getCredentials", json!({ "authenticatorId": id }), Some(&page.session))?;
-        Ok(r["credentials"].as_array().map_or(0, Vec::len))
+        let mut ids: Vec<String> = r["credentials"].as_array().into_iter().flatten().filter_map(|c| c["credentialId"].as_str().map(str::to_string)).collect();
+        ids.sort();
+        Ok(ids)
     }
 
     /// A script run in each of `page`'s next documents, before their own.

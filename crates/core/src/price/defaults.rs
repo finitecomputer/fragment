@@ -68,7 +68,7 @@ pub const DEFAULT_MODELS: [(&str, TokenPrices); 15] = [
     // OpenRouter's (Finite's tiers' from 2026-10-15), for its usage queued
     // past a switch: its ceiling, $0.15 in (cached and written too) and
     // $0.50 out, with OpenRouter's 5.5% for the book's 5%
-    (crate::models::OPENROUTER_FLASH, TokenPrices { input: openrouter(150_000), cached_input: openrouter(150_000), cache_write: openrouter(150_000), output: openrouter(500_000) }),
+    (crate::models::OPENROUTER_FLASH, TokenPrices { input: or_hosted(150_000), cached_input: or_hosted(150_000), cache_write: or_hosted(150_000), output: or_hosted(500_000) }),
     // $1.40 in, $0.26 cached, $4.40 out
     ("@cf/zai-org/glm-5.3", TokenPrices { input: 1_400_000, cached_input: 260_000, cache_write: 1_400_000, output: 4_400_000 }),
     // $4 in, $0.20 cache read, $5 cache write, $20 out (the high tier, off for now)
@@ -92,15 +92,23 @@ pub const DEFAULT_MODELS: [(&str, TokenPrices); 15] = [
 /// price (openrouter.ai/docs/faq, read 2026-10-15).
 pub const OPENROUTER_FEE_BP: u32 = 550;
 
-/// A price OpenRouter bills at `list` as a row of the book: grossed up so
-/// that the row with the book's credits fee (AI Gateway's) is at least
-/// `list` with OpenRouter's, rounded up once.
-pub const fn openrouter(list: i64) -> i64 {
+/// A price OpenRouter bills at `list` as a row of a book whose credits fee
+/// (AI Gateway's) is `credits_fee_bp`: grossed up so that the row with
+/// that fee is at least `list` with OpenRouter's, rounded up once. A hosted
+/// book's fee is `CREDITS_FEE_BP_DEFAULT`; a self-hosted box's is none
+/// (`Prices::List`), so its row carries OpenRouter's whole fee (FIN-1238).
+/// A fee past OpenRouter's leaves the row at `list`.
+pub const fn openrouter(list: i64, credits_fee_bp: u32) -> i64 {
+    let fee = if credits_fee_bp < OPENROUTER_FEE_BP { credits_fee_bp } else { OPENROUTER_FEE_BP };
     let n = list as i128 * (BP + OPENROUTER_FEE_BP) as i128;
-    let d = (BP + CREDITS_FEE_BP_DEFAULT) as i128;
+    let d = (BP + fee) as i128;
     ((n + d - 1) / d) as i64
 }
 const _: () = assert!(OPENROUTER_FEE_BP >= CREDITS_FEE_BP_DEFAULT, "a gross-up never lowers a price");
+/// `openrouter` against the hosted book's credits fee: the defaults' row.
+const fn or_hosted(list: i64) -> i64 {
+    openrouter(list, CREDITS_FEE_BP_DEFAULT)
+}
 
 /// A Clef model's row: its input price for every input token, none out.
 const fn clef(m: Model) -> (&'static str, TokenPrices) {

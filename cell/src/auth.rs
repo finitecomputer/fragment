@@ -75,7 +75,8 @@
 //! live on every request whose answer depends on who is asking (the
 //! fragment decides which: `routed::Credential`). A refusal a browser
 //! navigates to there is a page (`refused`): a top-level visit no session
-//! admits goes through `/auth/fragment` and back.
+//! admits goes through `/auth/fragment` and back, as does one refused to
+//! someone an invite to it waits for (`refused_by_fragment`, FIN-1092).
 
 use std::collections::BTreeMap;
 
@@ -89,6 +90,7 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::fragment::calls::{LifeOf, VisibilityOf};
 use crate::registry::calls::{self, Consent};
+use crate::registry::invites::InviteAtSite;
 use crate::routed::{Credential, Signed};
 use crate::{share, Fetched};
 use fragment_core::gather::Gathered;
@@ -644,7 +646,21 @@ fn fragment_asked(url: &Url) -> CellResult<(String, String)> {
 }
 
 fn address_query(cfg: &Config, url: &Url) -> String {
-    let label = query(url, "address").or_else(|| url.host_str().and_then(|host| cfg.address_of_host(host)));
+    address_named(cfg, query(url, "address").or_else(|| address_of_origin(cfg, url)))
+}
+
+/// `address_query` for a page on a fragment's own origin: the public
+/// address its host is, alone. Its query is its app's, and names none of
+/// the platform's.
+fn origin_address_query(cfg: &Config, url: &Url) -> String {
+    address_named(cfg, address_of_origin(cfg, url))
+}
+
+fn address_of_origin(cfg: &Config, url: &Url) -> Option<String> {
+    url.host_str().and_then(|host| cfg.address_of_host(host))
+}
+
+fn address_named(cfg: &Config, label: Option<String>) -> String {
     label.filter(|label| fragment_core::address::valid(label, cfg.host_label_suffix())).map(|label| format!("&address={label}")).unwrap_or_default()
 }
 
@@ -965,10 +981,54 @@ pub(crate) fn is_refusal(code: ErrorCode) -> bool {
     matches!(code, ErrorCode::Unauthenticated | ErrorCode::Forbidden)
 }
 
+/// The fragment's own refusal of a browser's navigation (`refused`). A
+/// top-level visit it refused (403) to the person this origin's session
+/// cookie names, while an invite to it waits on their emails and it does
+/// not know them yet, is that invite's (`invite_waits`, FIN-1092): it goes
+/// to sign-in's way in, which shows the invite first (`/auth/fragment`,
+/// auth/invite.rs), as for someone who never opened it, and not to
+/// Request access. Their yes there makes them a member, never this visit
+/// (decision 63). Anyone else is refused as before; so are they when the
+/// invite cannot be looked for (the registry or the fragment failing):
+/// the fragment's refusal stands, and the failure is logged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refused_by_fragment(req: &Request, env: &Env, cfg: &Config, url: &Url, name: &str, rest: &str, framed: bool, e: &CellError) -> CellResult<Response> {
+    let token = match e.code == ErrorCode::Forbidden && !framed {
+        true => site_token(req, url)?,
+        false => None,
+    };
+    let invited = match token {
+        Some(token) => invite_waits(env, url, name, token).await.unwrap_or_else(|failed| {
+            console_error!("{}", serde_json::json!({ "event": "refusal.invite-unknown", "fragment": name, "error": failed.code }));
+            false
+        }),
+        None => false,
+    };
+    refused(cfg, url, name, rest, framed, invited, e)
+}
+
+/// Whether an invite to `name` waits for the yes of the person this
+/// origin's session cookie names (`token`), whom the fragment does not
+/// know: one registry call (`InviteAtSite`), reading only that person's
+/// invite to this fragment, so no one learns of anyone else's. A member
+/// with a stray invite on another of their emails, refused for something
+/// else, is sent nowhere (sign-in would only bring them back); the
+/// fragment is asked that only when an invite waits.
+async fn invite_waits(env: &Env, url: &Url, name: &str, token: String) -> CellResult<bool> {
+    let Some(who) = ask_registry(env, &InviteAtSite { token, fragment: name.to_string() }).await? else { return Ok(false) };
+    match share::ask::<Known>(env, url, name, &Signed::new(who, None), Method::Get, "/signin/known", None).await {
+        Ok(_) => Ok(false),
+        Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::Unauthenticated) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// A refusal a browser navigated to on a fragment's origin, answered as the
 /// platform's page instead of the API's JSON (decision R4). A
-/// top-level visit that no session here admits (401) goes to the
-/// platform's sign-in for this fragment, and back to the page it asked for:
+/// top-level visit that no session here admits (401), or that its person
+/// was refused while an invite to it waits for them (`invited`:
+/// `refused_by_fragment`), goes to the platform's sign-in for this
+/// fragment, and back to the page it asked for:
 /// at once on the person's own fragments and those shared with them, after
 /// asking on anyone else's, and through sign-in first when signed out
 /// (`/auth/fragment`). Anything else says what happened and what to do:
@@ -976,7 +1036,7 @@ pub(crate) fn is_refusal(code: ErrorCode) -> bool {
 /// auth/ask.rs), or, when a `?view=` opened nothing, ask for the
 /// new link; the platform's own reason under it. From a frame, where
 /// neither sign-in nor the platform's pages show, its links open a tab.
-pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: bool, e: &CellError) -> CellResult<Response> {
+pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: bool, invited: bool, e: &CellError) -> CellResult<Response> {
     assert!(is_refusal(e.code), "only a refusal is answered as this page");
     let signing_in = is_fragment_route(rest);
     // the page asked for; sign-in's own way back for sign-in's routes
@@ -987,8 +1047,8 @@ pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: b
     };
     let link_changed = !signing_in && query(url, "view").is_some();
     let signed_out = e.code == ErrorCode::Unauthenticated;
-    if signed_out && !framed && !link_changed && !signing_in {
-        return redirect(&format!("{}/auth/fragment?name={name}&return={}{}", cfg.platform(), enc(&back), address_query(cfg, url)), &[]);
+    if (signed_out || invited) && !framed && !link_changed && !signing_in {
+        return redirect(&format!("{}/auth/fragment?name={name}&return={}{}", cfg.platform(), enc(&back), origin_address_query(cfg, url)), &[]);
     }
     // its owner is not named: who owns it is theirs to tell, to whom they share it with
     let (label, ask) = (crate::share::label(name), "its owner".to_string());
@@ -1007,7 +1067,7 @@ pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: b
     } else {
         let sign_out = a(&format!("{base}__signout"), &format!("Sign out of {label}"));
         // the platform's page asks its owner (auth/ask.rs), or shows an invite waiting
-        let request = a(&format!("{}/auth/fragment/ask?name={name}&return={}{}", cfg.platform(), enc(&back), address_query(cfg, url)), "Request access");
+        let request = a(&format!("{}/auth/fragment/ask?name={name}&return={}{}", cfg.platform(), enc(&back), origin_address_query(cfg, url)), "Request access");
         (format!("You don't have access to {label}"), format!("<p>Ask {ask} to share it with you: {request}.</p>{why}<p>{home} · {sign_out}</p>"))
     };
     // A page refused as signed out in a frame says so to the page around
@@ -1027,6 +1087,11 @@ pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: b
     let h = Headers::new();
     h.set("content-type", "text/html; charset=utf-8")?;
     h.set("cache-control", "no-store")?;
+    // severed from a window that opened it, as the platform's pages its
+    // redirects reach are (`unopened`): a page that opened the fragment
+    // cannot tell this refusal from the invite an invited person is sent
+    // to instead (`refused_by_fragment`) by whether its handle reads closed
+    unopened(&h)?;
     Ok(Response::ok(html(&title, &body))?.with_status(e.code.status()).with_headers(h))
 }
 

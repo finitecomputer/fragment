@@ -101,9 +101,10 @@ but signing in, is one read only asks for, else read and write (a scope
 the row no longer names, or one the provider added, is never taken for
 reading), so it is said as the grant holds it, never as asked. A read-only account offers Allow changes (a reconnect asking for
 read and write). Going back to read only is a disconnect, then a connect
-as read only: a provider that keeps what was granted before (Google's
-`include_granted_scopes`) would keep the write scopes through a
-reconnect, and the account would still say read and write.
+as read only, which revokes the earlier write grant at the provider as
+well. Google's row omits `include_granted_scopes=true` (FIN-1236), so
+even when an earlier write grant remains unrevoked at Google, a
+read-only connect asks for and grants only the read-only scopes.
 
 Some providers' OAuth has no read-only scope: Salesforce's `api` is
 everything its user may do through the API. Such a row names read and

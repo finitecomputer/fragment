@@ -290,7 +290,7 @@ fn an_awake_hold_never_outlives_its_start() {
     l.apply(Event::Closed { socket: Socket::Keepalive }, T + 12_000);
     let (saves, _, _, _) = alarms(&mut l, T + HOUR);
     assert!(!saves.is_empty(), "saved while held");
-    let s = l.apply(Event::Exited { generation: g }, T + HOUR + 60_000);
+    let s = l.apply(Event::Exited { generation: g, no_room: false }, T + HOUR + 60_000);
     let ended = s.ended.expect("its life ended");
     assert_eq!((ended.by, ended.quiet, ended.unchanged), (LifeEnd::Exit, false, false), "a crash whose job may have written since its save");
     assert!(l.failures() == 1 && matches!(l.phase, Phase::Asleep { .. }), "a strike, and asleep: {l:?}");
@@ -301,7 +301,7 @@ fn an_awake_hold_never_outlives_its_start() {
     asked_in_turn(&mut l, JUNIPER, HOUR, T + 10_000);
     l.apply(Event::AwakeEnded { agent: JUNIPER.into(), since: None }, T + 20_000);
     alarms(&mut l, T + 20_000 + SAVE_SETTLE_MS);
-    assert_eq!(l.apply(Event::Exited { generation: g }, T + 60_000).ended.map(|e| (e.by, e.quiet)), Some((LifeEnd::Sleep, true)));
+    assert_eq!(l.apply(Event::Exited { generation: g, no_room: false }, T + 60_000).ended.map(|e| (e.by, e.quiet)), Some((LifeEnd::Sleep, true)));
     // a hold of another start: nothing kept, nothing told, gone at the next event
     let mut l = Lifecycle::new();
     let g = started(&mut l, T);

@@ -27,32 +27,48 @@ platform concept.
 
 ## How work is asked for
 
-A Linear ticket is a problem statement: what hurts, for whom, and why it
-matters. It is not a plan or a list of PRs. Plans, research and notes go
-in its comments or outside the repo, never in a commit.
+Problem statements live only on **top-level Linear tickets** (a feature,
+improvement or initiative). Never create a Linear ticket per PR: many PRs
+can serve one top-level problem statement, linked straight to it.
 
-Its title names the problem, not the fix ("People can't delete a chat",
-not "Allow deleting chats"). Its description has these bold lead-ins, in
-this order, as the team's "Problem statement" template in Linear does:
+A top-level problem statement is aspirational, user-facing and
+tech-agnostic ("Finite feels calm and intentional", not "Finite's drop
+shadows are ugly"). Read together, the problem statements should describe
+a product someone could rebuild on a different stack. It is not a plan, a
+code critique or a list of PRs; plans, research and technical notes go in
+comments or PRs, never in a commit. Use the team's "Problem statement"
+template in Linear:
 
-- **The problem:** what hurts, in one to three plain sentences.
-- **Who it hurts:** who runs into it, and when.
-- **Why it matters:** what it costs if left, and how often.
-- **How we know:** the evidence: a report, logs, steps, file:line refs.
-- **Done when:** an outcome someone can check, not a task list.
+- **The problem / desired outcome:** what should be true for a person
+  using Finite, in one to three plain sentences.
+- **Who it's for:** who benefits or feels the gap.
+- **Why it matters:** what it unlocks, or what it costs if left.
+- **Done when:** an observable user outcome someone can check, not a task
+  list.
 
-Add **What a fix must keep:**, **Out of scope:**, **Open question:** or
-**Where the work is:** (links, not plans) only when there is something to
-say. One problem per ticket: a second one gets its own.
+Add **Constraints / open questions:** only when there is something to say
+(things a fix must keep, out-of-scope bounds, or Paul's guidance, quoted
+and dated).
 
-Write the problem statement first, as a Linear ticket. A draft PR may
-come with it before Paul has said anything, and that is welcome: once he
-approves the problem, a ready PR can land fast. Paul's approval blesses
-the problem to move forward. It is his comment on the ticket in Linear,
-or his word to the coordinating session, which records it on the ticket.
-Once a problem is approved, its PRs may leave draft. Until then they stay
-drafts, and nothing merges. Merging still takes Paul's word on the
-evidence ("How work lands").
+**Child tickets** are optional work items, never problem statements. Give
+a child an imperative title naming what the work does ("Move
+`job.ai.video` to a local model"), with an optional one-line description
+and PR link.
+
+**Exceptions:** security fixes need no problem statement (if a
+vulnerability needs tracking per `docs/security/vulnerability-management.md`,
+a bare `Security`-labelled ticket is enough). Narrow one-off fixes attach
+to the nearest top-level problem statement; if a change serves none,
+question whether it should happen.
+
+Find or write the top-level problem statement first. A draft PR may come
+with it before Paul has said anything, and that is welcome: once he
+approves the problem, its PRs can land fast. Paul's approval blesses the
+problem to move forward (his comment on the ticket in Linear, or his word
+to the coordinating session, recorded there). Once a top-level problem is
+approved, any PR serving it may leave draft without re-approving the
+problem. Until then PRs stay drafts, and nothing merges. Merging still
+takes Paul's word on the evidence ("How work lands").
 
 His approval protects The Fragment Way, often as "yes, solve this, but
 don't do X, and line it up with One Right Way".
@@ -211,8 +227,9 @@ pack:
 
 Then get a Codex review of the diff, one round. Only a bug a person would
 hit blocks: wrong money, lost or wrong data, a crash, a broken or slowed
-call, or a security hole. Fix those, and file anything else in Linear. A
-second round only checks the fixes, and there is no third.
+call, or a security hole. Fix those; anything else goes in Linear as a
+brief work item under the relevant top-level problem (not a new problem
+statement). A second round only checks the fixes, and there is no third.
 
 Keep PRs small, and each one whole: one thing that stands on its own,
 something a person can use or a step that is safe and useful by itself.
@@ -278,7 +295,8 @@ applied:
   follow the merge, posted on the PR. Merging `master` into a proven head
   needs no new proof when the merge is clean. When it resolves a conflict,
   it needs `cargo xtask check`. A rare failure that `master` already has,
-  and the fix leaves no worse, is filed in Linear rather than blocking.
+  and the fix leaves no worse, is filed in Linear as a work item rather
+  than blocking.
   Master's own run is the backstop, and Paul promotes the fix the same day.
 
 ## Rules and approvals
@@ -323,7 +341,8 @@ applied:
 - **One home per fact:** each fact lives in exactly one object
   (`docs/MODEL.md`, "Where each fact lives"). Others ask for it, and
   never keep a copy synced by hand. A PR that adds a second copy says
-  why, and files its removal in Linear.
+  why, and files its removal in Linear as a work item under the relevant
+  top-level problem.
 - **Transitional code carries a removal date:** code kept for older
   releases, moves or rollbacks is a retirement in
   `docs/technical-debt-ledger.md`: its condition, and its `Retire by`

@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{Passkey, Uuid};
 
+use super::backup::Backup;
+
 /// Accounts one door holds, at most (a home's people).
 pub const ACCOUNTS_MAX: usize = 1000;
 /// Passkeys one account holds, at most.
@@ -63,6 +65,9 @@ pub enum StoreError {
     Malformed { path: PathBuf, why: String },
     #[error("{0}")]
     Full(&'static str),
+    /// A value the door never writes (a state file changed by hand).
+    #[error("{0}")]
+    Invalid(&'static str),
 }
 
 /// One person: their passkeys, and the flows those answered lately.
@@ -77,11 +82,11 @@ pub struct Account {
     /// token could no longer open (passkeys.rs `spend`), at most
     /// `SPENT_MAX`.
     pub spent: Vec<Spent>,
-    /// Kept for the account's backup key (FIN-622's proposal), as a newer
-    /// door wrote it: so this door, rolled back to, reads that door's
-    /// accounts and writes them back whole.
+    /// The account's backup key (backup.rs): its public key alone. An
+    /// account made before backup keys has none until one of its
+    /// passkeys approves new words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup: Option<serde_json::Value>,
+    pub backup: Option<Backup>,
 }
 
 /// A flow answered: its id, and when it began.
@@ -150,6 +155,9 @@ impl State {
                 return Err(StoreError::Full("an account remembers SPENT_MAX flows"));
             }
             assert!(!a.email.is_empty() && a.email.len() <= EMAIL_BYTES_MAX, "an account's email is checked as it is made");
+            if a.backup.as_ref().is_some_and(|b| b.key().is_none()) {
+                return Err(StoreError::Invalid("an account's backup key is 32 bytes, in hex"));
+            }
         }
         for (i, a) in self.accounts.iter().enumerate() {
             assert!(!self.accounts[..i].iter().any(|b| b.id == a.id || b.email.eq_ignore_ascii_case(&a.email)), "an account's id and email are its own");
@@ -288,9 +296,10 @@ mod tests {
         Account { id: Uuid::new_v4(), email: email.into(), created_at_s: 1, passkeys: vec![], spent: vec![Spent { id: "a".repeat(64), at_s: 1 }], backup: None }
     }
 
-    // Goal: a door reads the accounts a newer door wrote, its backup key
-    // included, and writes them back whole: rolling back loses nothing.
-    // An account with none is written as before, without the field.
+    // Goal: an account's backup key is kept as the door wrote it, and read
+    // back whole by a door opened again; an account with none is written
+    // as before, without the field (so the door before backup keys, which
+    // kept the field as it found it, reads this door's accounts).
     #[test]
     fn a_newer_doors_accounts_are_read_and_kept() {
         let d = dir("newer");
@@ -302,8 +311,8 @@ mod tests {
         .unwrap();
         let before = fs::read_to_string(d.join(FILE)).unwrap();
         assert!(!before.contains("backup"), "{before}");
-        let backup = serde_json::json!({ "public_key": "ab".repeat(32), "made_at_s": 7 });
-        let newer = before.replacen("\"spent\"", &format!("\"backup\":{backup},\"spent\""), 1);
+        let backup = Backup { public_key: "ab".repeat(32), made_at_s: 7 };
+        let newer = before.replacen("\"spent\"", &format!("\"backup\":{},\"spent\"", serde_json::to_string(&backup).unwrap()), 1);
         fs::write(d.join(FILE), &newer).unwrap();
         let again = Store::open(&d).unwrap();
         again
