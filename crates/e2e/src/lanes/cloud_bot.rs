@@ -223,9 +223,12 @@ pub fn cloud_bot(s: &mut Suite, api: &Api) -> Result<()> {
     let files = json!({"key":"changed","message":"Update agent file","files":[{"path":"agent.json","text":"{}"}]});
     ensure!(request(api, &session, "POST", &format!("/api/f/{agent}/files"), Some(files))?.status == 200, "change the editable file");
     let page = b.open(&settings)?;
+    b.viewport(&page, 1280, 860, false)?;
     let card = ".agent-setting [data-cloud-disconnect]";
     ensure!(b.until(&page, &format!("!!document.querySelector('{}')", card), WAIT), "connected after reload");
     s.ok("editing agent.json cannot hide Disconnect", status()?.body["state"] == "connected", agent);
+    b.eval(&page, "(document.querySelector('[data-cloud-disconnect]').closest('section').scrollIntoView({block:'start',behavior:'instant'}),true)")?;
+    b.screenshot(&page, &shots.join("connected-1280.png"))?;
     b.click(&page, card)?;
     b.click(&page, "[data-cloud-confirm]")?;
     ensure!(b.until(&page, "!!document.querySelector('[data-cloud-pair]')", WAIT), "disconnect in Settings");
