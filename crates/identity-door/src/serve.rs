@@ -440,12 +440,10 @@ struct Step {
     /// Whom the home's owner invites.
     #[serde(default)]
     invitee: Option<String>,
-    /// Whom the home's owner removes: their account's id, and when it was
-    /// made, as the owner's list showed them.
+    /// Whom the home's owner removes: their account's id, as the owner's
+    /// list showed it.
     #[serde(default)]
     person: Option<String>,
-    #[serde(default)]
-    since: Option<i64>,
 }
 
 fn refused(e: PasskeyError) -> Response<Full<Bytes>> {
@@ -589,16 +587,14 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 let act = match path {
                     "/passkeys/invite/begin" => Act::Invite { invitee: need(&step.invitee, "whom to invite")?.to_string() },
                     "/passkeys/people/begin" => Act::People,
-                    _ => Act::Remove {
-                        account: need(&step.person, "whom to remove")?.parse().map_err(|_| PasskeyError::Refused("whom to remove is not one of the home's people"))?,
-                        since_s: step.since.ok_or(PasskeyError::Refused("when their account was made, as the list showed it"))?,
-                    },
+                    _ => Act::Remove { account: need(&step.person, "whom to remove")?.parse().map_err(|_| PasskeyError::Refused("whom to remove is not one of the home's people"))? },
                 };
                 let (flow, options) = passkeys.owner_begin(need(&step.email, "your email")?, act, now)?;
                 json!({ "flow": flow, "options": options })
             }
             "/passkeys/owner/finish" => match passkeys.owner_finish(flow(&step.flow)?, &credential(&step.credential)?, now)? {
                 Done::Invited(token) => json!({ "invite": invite_link(shared, &token) }),
+                Done::Back(person) => json!({ "back": person.email }),
                 Done::People(people) => json!({ "people": people }),
                 Done::Removed(person) => json!({ "removed": person.email }),
             },

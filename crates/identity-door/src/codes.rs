@@ -160,7 +160,6 @@ mod tests {
 
     /// Goal: a code past its time is refused, and taken (no second try).
     /// Method: take it one tick before and at its deadline.
-
     #[test]
     fn a_code_expires() {
         let mut codes = Codes::new();

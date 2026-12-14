@@ -18,8 +18,9 @@
 //! others; new words, approved by a passkey, end the old ones; a door
 //! restarted keeps its accounts; the owner's invitee joins on their own
 //! device, and the owner sees the home's people and removes them, after
-//! which they sign in no more; invited again, they come back to the
-//! platform as the same person.
+//! which they sign in no more; invited again, their own account comes
+//! back (no link, so no one else becomes them), and they sign in with the
+//! passkey still on their device as the same person to the platform.
 //! Method: Chrome, its WebAuthn virtual authenticator as the person's
 //! device (a platform authenticator that verifies its user), driving the
 //! door's own pages at `http://localhost:<port>` (a passkey's relying
@@ -481,29 +482,26 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
         json!({ "said": refusal, "passkeys on their device": still_on_device }),
     );
 
-    // invited again by the owner, they join again and come back to the
-    // platform as the same person (it holds their email for that one)
+    // invited again by the owner, their own account comes back, no link
+    // given (whoever followed one would be them), and they sign in with
+    // the passkey still on their device: the same person to the platform
     b.navigate(&page, &format!("{door_url}/passkeys"))?;
     anyhow::ensure!(ready(&mut b, &page), "the door's passkey page is ready");
     b.eval(&page, &format!("(() => {{ const f = document.getElementById('invite'); f.email.value = {}; f.invitee.value = {}; f.requestSubmit(); }})()", json!(ada), json!(bo)))?;
-    b.until(&page, &format!("{} || document.getElementById('said').className === 'bad'", shows("link")), WAIT);
-    let again = b.eval(&page, "document.getElementById('link').value")?.as_str().unwrap_or("").to_string();
-    b.navigate(&their, &again)?;
-    anyhow::ensure!(ready(&mut b, &their), "the second invite's page is ready");
-    let words_again = shown_words(&mut b, &their);
-    type_back(&mut b, &their, &words_again)?;
-    b.until(&their, &shows("enroll"), WAIT);
-    b.eval(&their, "document.querySelector('#enroll button').click()")?;
-    let made_again = b.until(&their, &shows("made"), WAIT);
+    b.until(&page, "document.getElementById('said').textContent.includes('is back') || document.getElementById('said').className === 'bad'", WAIT);
+    let (brought, back_refused) = said(&mut b, &page);
+    let no_link = b.eval(&page, "document.getElementById('link').hidden")? == Value::Bool(true);
+    let _ = b.screenshot(&page, &shots.join("back-1280-light.png"));
     let back = match sign_in(&mut b, &their, api, &door_url, bo)? {
         Some(session) => super::signin::who(api, &session)?,
         None => Value::Null,
     };
+    let still_one = b.passkeys_on(&their, &their_device)?;
     b.close(their)?;
     s.ok(
-        "invited again, someone removed joins again and signs in to the platform as the same person they were",
-        made_again && back["email"] == bo && back["id"] == their_id.as_str() && accounts_in(state)? == [ada, bo],
-        json!({ "made": made_again, "me": back, "before": their_id }),
+        "invited again, someone removed is back as their own account, no link given, and signs in to the platform with the passkey still on their device as the same person they were",
+        !back_refused && brought.contains(&format!("{bo} is back")) && no_link && back["email"] == bo && back["id"] == their_id.as_str() && still_one == 1 && accounts_in(state)? == [ada, bo],
+        json!({ "said": brought, "link hidden": no_link, "me": back, "before": their_id }),
     );
     drop(door);
     Ok(())

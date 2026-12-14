@@ -1,7 +1,8 @@
 //! The passkey door's state (passkeys.rs): its accounts, each with its
 //! passkeys and the flows they answered lately, and its open invites'
-//! hashes.
-//! One JSON file, owner-only, in its own directory (a box's encrypted
+//! hashes; and, in a file of their own, the accounts the home's owner
+//! removed.
+//! JSON files, owner-only, in their own directory (a box's encrypted
 //! disk). Every change is a read, a change and an atomic replace under an
 //! exclusive lock, so the running door and its `invite` command, two
 //! processes, never lose each other's writes; a read takes the lock shared.
@@ -18,7 +19,8 @@ use webauthn_rs::prelude::{Passkey, Uuid};
 
 use super::backup::Backup;
 
-/// Accounts one door holds, at most (a home's people).
+/// Accounts one door holds, at most (a home's people): those here and
+/// those removed, together.
 pub const ACCOUNTS_MAX: usize = 1000;
 /// Passkeys one account holds, at most.
 pub const PASSKEYS_MAX: usize = 16;
@@ -38,6 +40,11 @@ pub const FILE_BYTES_MAX: u64 = 40 << 20;
 pub const EMAIL_BYTES_MAX: usize = 254;
 
 const FILE: &str = "accounts.json";
+/// The accounts the home's owner removed, each whole, beside the others
+/// in a file of its own: so the accounts' file stays as the door before
+/// removals reads it (to that door, someone removed is simply gone), and
+/// a rollback still starts. Bounded as the accounts' is.
+const LEFT: &str = "left.json";
 const LOCK: &str = "accounts.lock";
 /// The asks an inviter's signatures answered (passkeys.rs `asked_invite`),
 /// each event's id and when, in a file of its own beside the accounts, so
@@ -107,26 +114,17 @@ pub struct Invite {
     pub expires_at_s: i64,
 }
 
-/// Someone the home's owner removed: their account's id, kept so that an
-/// invite for their email again brings back the same person, as the
-/// platform names them. The platform holds an email for one person alone,
-/// so a second person under it could never sign in there.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Left {
-    pub id: Uuid,
-    pub email: String,
-    pub at_s: i64,
-}
-
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct State {
     pub accounts: Vec<Account>,
     pub invites: Vec<Invite>,
-    /// Those removed, at most `ACCOUNTS_MAX`; none of them has an account.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub left: Vec<Left>,
+    /// The accounts the home's owner removed, each whole (`LEFT`, its own
+    /// file): none signs in, and the owner's invite brings one back, to
+    /// its person's own passkeys and backup key. An id and an email are
+    /// one account's across these and `accounts`.
+    #[serde(skip)]
+    pub left: Vec<Account>,
 }
 
 impl State {
@@ -156,19 +154,14 @@ impl State {
 
     /// The state's own bounds, checked after every change.
     fn check(&self) -> Result<(), StoreError> {
-        if self.accounts.len() > ACCOUNTS_MAX {
-            return Err(StoreError::Full("the door holds ACCOUNTS_MAX accounts"));
+        if self.accounts.len() + self.left.len() > ACCOUNTS_MAX {
+            return Err(StoreError::Full("the door holds ACCOUNTS_MAX accounts, here and removed"));
         }
         if self.invites.len() > INVITES_MAX {
             return Err(StoreError::Full("the door holds INVITES_MAX open invites"));
         }
-        if self.left.len() > ACCOUNTS_MAX {
-            return Err(StoreError::Full("the door remembers ACCOUNTS_MAX people removed"));
-        }
-        if self.left.iter().any(|l| self.accounts.iter().any(|a| a.id == l.id || a.email.eq_ignore_ascii_case(&l.email))) {
-            return Err(StoreError::Invalid("someone removed has an account"));
-        }
-        for a in &self.accounts {
+        let every: Vec<&Account> = self.accounts.iter().chain(&self.left).collect();
+        for a in &every {
             if a.passkeys.len() > PASSKEYS_MAX {
                 return Err(StoreError::Full("an account holds PASSKEYS_MAX passkeys"));
             }
@@ -180,8 +173,8 @@ impl State {
                 return Err(StoreError::Invalid("an account's backup key is 32 bytes, in hex"));
             }
         }
-        for (i, a) in self.accounts.iter().enumerate() {
-            assert!(!self.accounts[..i].iter().any(|b| b.id == a.id || b.email.eq_ignore_ascii_case(&a.email)), "an account's id and email are its own");
+        for (i, a) in every.iter().enumerate() {
+            assert!(!every[..i].iter().any(|b| b.id == a.id || b.email.eq_ignore_ascii_case(&a.email)), "an account's id and email are its own");
         }
         Ok(())
     }
@@ -221,22 +214,33 @@ impl Store {
         Ok(f)
     }
 
-    fn load(&self) -> Result<State, StoreError> {
-        let path = self.dir.join(FILE);
+    /// The file `name`, parsed: its default when there is none yet.
+    fn load_file<T: serde::de::DeserializeOwned + Default>(&self, name: &str, max: u64) -> Result<T, StoreError> {
+        let path = self.dir.join(name);
         let meta = match fs::metadata(&path) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
             Err(e) => return Err(StoreError::Io { path, source: e }),
         };
         if meta.mode() & 0o077 != 0 {
             return Err(StoreError::Exposed { path, mode: meta.mode() & 0o777 });
         }
-        if meta.len() > FILE_BYTES_MAX {
+        if meta.len() > max {
             return Err(StoreError::TooLarge { path });
         }
         let bytes = fs::read(&path).map_err(io(&path))?;
-        let state: State = serde_json::from_slice(&bytes).map_err(|e| StoreError::Malformed { path: path.clone(), why: e.to_string() })?;
-        state.check().map_err(|e| StoreError::Malformed { path, why: e.to_string() })?;
+        serde_json::from_slice(&bytes).map_err(|e| StoreError::Malformed { path, why: e.to_string() })
+    }
+
+    fn load(&self) -> Result<State, StoreError> {
+        let mut state: State = self.load_file(FILE, FILE_BYTES_MAX)?;
+        state.left = self.load_file(LEFT, FILE_BYTES_MAX)?;
+        // someone in both files is here: a change cut short between its
+        // two writes (`write`), or a rollback's door that made them an
+        // account again. The accounts are the authority.
+        let here = &state.accounts;
+        state.left.retain(|l| !here.iter().any(|a| a.id == l.id || a.email.eq_ignore_ascii_case(&l.email)));
+        state.check().map_err(|e| StoreError::Malformed { path: self.dir.join(FILE), why: e.to_string() })?;
         Ok(state)
     }
 
@@ -251,9 +255,10 @@ impl Store {
     pub fn change<T, E: From<StoreError>>(&self, change: impl FnOnce(&mut State) -> Result<T, E>) -> Result<T, E> {
         let _lock = self.lock(true)?;
         let mut state = self.load()?;
+        let left: Vec<Uuid> = state.left.iter().map(|a| a.id).collect();
         let out = change(&mut state)?;
         state.check()?;
-        self.write(&state)?;
+        self.write(&state, &left)?;
         Ok(out)
     }
 
@@ -263,14 +268,7 @@ impl Store {
     /// it answers.
     pub fn asked(&self, id: &str, now_s: i64, keep_s: i64, max: usize) -> Result<Ask, StoreError> {
         let _lock = self.lock(true)?;
-        let path = self.dir.join(ASKS);
-        let mut seen: Vec<(String, i64)> = match fs::metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(StoreError::Io { path, source: e }),
-            Ok(meta) if meta.mode() & 0o077 != 0 => return Err(StoreError::Exposed { path, mode: meta.mode() & 0o777 }),
-            Ok(meta) if meta.len() > ASKS_BYTES_MAX => return Err(StoreError::TooLarge { path }),
-            Ok(_) => serde_json::from_slice(&fs::read(&path).map_err(io(&path))?).map_err(|e| StoreError::Malformed { path: path.clone(), why: e.to_string() })?,
-        };
+        let mut seen: Vec<(String, i64)> = self.load_file(ASKS, ASKS_BYTES_MAX)?;
         seen.retain(|(_, at)| now_s.saturating_sub(*at) <= keep_s);
         if seen.iter().any(|(a, _)| a == id) {
             return Ok(Ask::Again);
@@ -283,8 +281,21 @@ impl Store {
         Ok(Ask::First)
     }
 
-    fn write(&self, state: &State) -> Result<(), StoreError> {
-        self.write_file(FILE, &serde_json::to_vec(state).expect("the state serializes"), FILE_BYTES_MAX)
+    /// `state` written, its removed accounts' file only when `left` (their
+    /// ids before the change) moved. Someone moving between the two files
+    /// is in the one they come to first, so a change cut short leaves them
+    /// in both (read as here: `load`), never in neither.
+    fn write(&self, state: &State, left: &[Uuid]) -> Result<(), StoreError> {
+        let accounts = || self.write_file(FILE, &serde_json::to_vec(state).expect("the state serializes"), FILE_BYTES_MAX);
+        let removed = || self.write_file(LEFT, &serde_json::to_vec(&state.left).expect("accounts serialize"), FILE_BYTES_MAX);
+        let now: Vec<Uuid> = state.left.iter().map(|a| a.id).collect();
+        if now == left {
+            accounts()
+        } else if now.iter().any(|id| !left.contains(id)) {
+            removed().and_then(|()| accounts())
+        } else {
+            accounts().and_then(|()| removed())
+        }
     }
 
     /// `bytes` as the file `name`, whole or not at all (a new file, synced,
@@ -397,6 +408,68 @@ mod tests {
         fs::write(d.join(FILE), b"{\"accounts\":[],\"invites\":[]}").unwrap();
         fs::set_permissions(d.join(FILE), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         assert!(matches!(Store::open(&d), Err(StoreError::Exposed { .. })));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: the accounts the owner removed are kept whole in a file of
+    // their own, so the accounts' file stays as the door before removals
+    // reads it (a rollback starts, and to it they are gone). Valid: moved
+    // there and back, each read back by a store opened again. Invalid: a
+    // change cut short between the two files leaves its person in both,
+    // read as here, never in neither. Bound: here and removed together,
+    // at most `ACCOUNTS_MAX`.
+    #[test]
+    fn those_removed_are_kept_beside_the_accounts() {
+        let d = dir("left");
+        let s = Store::open(&d).unwrap();
+        let (ada, bo) = (account("ada@example.com"), account("bo@example.com"));
+        s.change(|st| -> Result<(), StoreError> {
+            st.accounts.extend([ada.clone(), bo.clone()]);
+            Ok(())
+        })
+        .unwrap();
+        let moved = |from_here: bool| {
+            s.change(|st| -> Result<(), StoreError> {
+                let (from, to) = if from_here { (&mut st.accounts, &mut st.left) } else { (&mut st.left, &mut st.accounts) };
+                let i = from.iter().position(|a| a.id == bo.id).unwrap();
+                to.push(from.remove(i));
+                Ok(())
+            })
+            .unwrap()
+        };
+        moved(true);
+        // the door before removals: its `State`, as it parses the file
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Before {
+            accounts: Vec<Account>,
+            #[allow(dead_code)]
+            invites: Vec<Invite>,
+        }
+        let before: Before = serde_json::from_slice(&fs::read(d.join(FILE)).unwrap()).expect("the door before removals reads the accounts");
+        assert_eq!(before.accounts.iter().map(|a| a.id).collect::<Vec<_>>(), [ada.id], "to it, bo is gone");
+        let st = Store::open(&d).unwrap().read().unwrap();
+        assert_eq!((st.accounts.len(), st.left.iter().map(|a| (a.id, a.spent.clone())).collect::<Vec<_>>()), (1, vec![(bo.id, bo.spent.clone())]), "kept whole, read back");
+        assert_eq!(fs::metadata(d.join(LEFT)).unwrap().mode() & 0o777, 0o600);
+
+        // brought back, cut short after its first write (the accounts'):
+        // here, not in neither
+        let removed_file = fs::read(d.join(LEFT)).unwrap();
+        moved(false);
+        fs::write(d.join(LEFT), &removed_file).unwrap();
+        let st = Store::open(&d).unwrap().read().unwrap();
+        assert!(st.by_email("bo@example.com").is_some() && st.left.is_empty(), "in both: here");
+        // removed again: the next change writes both files whole
+        moved(true);
+        let st = Store::open(&d).unwrap().read().unwrap();
+        assert_eq!((st.accounts.len(), st.left.len()), (1, 1));
+
+        let full: Result<(), StoreError> = s.change(|st| {
+            st.left.extend((0..ACCOUNTS_MAX - 1).map(|i| account(&format!("p{i}@example.com"))));
+            Ok(())
+        });
+        assert!(matches!(full, Err(StoreError::Full(_))), "here and removed together, at most ACCOUNTS_MAX");
+        assert_eq!(Store::open(&d).unwrap().read().unwrap().left.len(), 1, "nothing written");
         fs::remove_dir_all(&d).unwrap();
     }
 

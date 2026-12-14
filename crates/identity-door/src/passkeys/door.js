@@ -229,7 +229,8 @@ async function approved(begin, step) {
   return post("/passkeys/owner/finish", { flow: begun.flow, credential: await get(begun.options) });
 }
 
-// an invite: its link shown, for the owner to send
+// an invite: its link shown, for the owner to send; someone removed is
+// brought back instead, to sign in with their own passkey or words
 const invite = document.getElementById("invite");
 invite?.addEventListener("submit", (ev) => {
   ev.preventDefault();
@@ -237,6 +238,10 @@ invite?.addEventListener("submit", (ev) => {
   link.hidden = true;
   run(invite, async () => {
     const made = await approved("/passkeys/invite/begin", { email: invite.email.value, invitee: invite.invitee.value });
+    if (made.back) {
+      say(`${made.back} is back in this home. They sign in with their own passkey, or their backup words.`);
+      return;
+    }
     link.value = made.invite;
     link.hidden = false;
     link.select();
@@ -262,9 +267,9 @@ people?.addEventListener("submit", (ev) => {
       if (!p.owner) {
         const remove = Object.assign(document.createElement("button"), { type: "button", textContent: "Remove" });
         remove.addEventListener("click", () => run(listed, async () => {
-          const done = await approved("/passkeys/remove/begin", { email: owner, person: p.id, since: p.since_s });
+          const done = await approved("/passkeys/remove/begin", { email: owner, person: p.id });
           li.remove();
-          say(`${done.removed} is removed, with their passkeys: they can no longer sign in here.`);
+          say(`${done.removed} is removed: they can no longer sign in here. Invite them again to bring them back.`);
         }));
         li.append(remove);
       }
