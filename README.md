@@ -152,7 +152,9 @@ private `people[role].cli_home` and `storage_state` map, also available via
 All fields are optional. Keep credentials and personal data out.
 `open` defaults to the owner and the landing path (otherwise `/`).
 Use `scenario status` to find the run ID and `scenario clean` to retry
-interrupted cleanup. Unexpected fragments block cleanup until removed.
+interrupted cleanup. Cleanup deletes every fragment owned by the world's fresh
+accounts (including ones created while clicking around the UI), while refusing
+to touch any other run's `e2e-` fragments.
 
 To inspect retirement, run `cargo xtask preview down --branch <name> --dry-run`
 with the name from `status`. Removing `--dry-run` permanently deletes the
