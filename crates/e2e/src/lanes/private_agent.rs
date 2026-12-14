@@ -190,33 +190,55 @@ pub fn private_agent(s: &mut Suite, api: &Api) -> Result<()> {
     let noted = log.body["entries"].as_array().into_iter().flatten().filter(|e| e["action"] == "private-agent" && e["target"] == me.body["id"]).count();
     s.ok("each answered ask is in the operators' log, naming the operator", noted == 2, format!("{noted} entries"));
 
-    shell_offers(s, api, &session, &door, &framed_by)
+    shell_offers(s, api, &operator, &session, &door, &framed_by)
 }
 
-/// The operator's shell: Settings offers Add a private agent, and the
-/// sidebar's row frames their home, at 1280 and 390, for as long as the
-/// page's person is theirs; anyone else's offers neither.
-fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: &Mutex<String>) -> Result<()> {
+/// The operator's shell: Settings' New agent offers New private agent in
+/// its dialog (alone while they have no agent, beside another's name once
+/// they have one), and the sidebar's row frames their home, at 1280 and
+/// 390, for as long as the page's person is theirs; anyone else's offers
+/// neither.
+fn shell_offers(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str, framed_by: &Mutex<String>) -> Result<()> {
     let Some(mut b) = s.browser()? else {
         s.ok("Chrome is installed for the operator's shell (set CHROME_BIN)", false, "no Chrome found");
         return Ok(());
     };
     let shots = s.dir("private-agent");
-    let offer = "[...document.querySelectorAll('#settings-page button')].find(x => x.textContent.trim() === 'Add a private agent' && x.getClientRects().length)";
+    let new_agent = "[...document.querySelectorAll('#settings-page button')].find(x => x.textContent.trim() === 'New agent' && x.getClientRects().length)";
+    let offer = "document.querySelector('#new-agent[open] .agent-add-private-open')";
+    let named = "document.querySelector('#new-agent[open] .agent-add-name')";
     let row = "document.getElementById('private-link')";
+    // whole in the viewport
+    let whole = |el: &str| format!("(() => {{ const r = ({el})?.getBoundingClientRect(); return !!r && r.width > 0 && r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; }})()");
+    let open_dialog = format!("(document.getElementById('new-agent')?.open || ({new_agent})?.click(), true)");
+    let dialog_says = "document.getElementById('new-agent')?.innerText ?? ''";
     // whole in the viewport, and what is drawn at its middle (not under a pane)
     let on_top = |el: &str| format!("(() => {{ const e = {el}; const r = e?.getBoundingClientRect(); if (!r || !(r.width > 0 && r.left >= 0 && r.right <= innerWidth)) return false; const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!at && e.contains(at); }})()");
     b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
     let page = b.open(&format!("{}/settings", api.base))?;
     b.viewport(&page, 1280, 800, false)?;
-    let shown = b.until(&page, &format!("location.pathname === '/settings' && !!{offer} && !{row}.hidden"), WAIT);
-    b.eval(&page, &format!("({offer})?.scrollIntoView({{ block: 'center' }}), true"))?;
-    let _ = b.screenshot(&page, &shots.join("offer-1280.png"));
-    b.viewport(&page, 390, 844, true)?;
-    b.eval(&page, &format!("({offer})?.scrollIntoView({{ block: 'center' }}), true"))?;
-    let fits = b.until(&page, &format!("(() => {{ const r = ({offer})?.getBoundingClientRect(); return !!r && r.width > 0 && r.left >= 0 && r.right <= innerWidth; }})()"), WAIT);
-    let _ = b.screenshot(&page, &shots.join("offer-390.png"));
-    s.ok("the operator's Settings offer Add a private agent, whole at 1280 and at 390, and the sidebar a row for their home", shown && fits, b.eval(&page, "document.getElementById('settings-page')?.innerText ?? ''")?);
+    // no agent yet: New agent's dialog offers the private one alone
+    let listed = b.until(&page, &format!("location.pathname === '/settings' && !!{new_agent} && !{row}.hidden"), WAIT);
+    b.eval(&page, &open_dialog)?;
+    let alone = b.until(&page, &format!("!!{offer} && {offer}.checkVisibility() && document.activeElement === {offer} && !document.querySelector('#new-agent .agent-add-name')?.checkVisibility()"), WAIT);
+    let _ = b.screenshot(&page, &shots.join("dialog-alone-1280.png"));
+    s.ok("with no agent yet, Settings' New agent offers New private agent alone in its dialog (no name asked), and the sidebar a row for their home", listed && alone, b.eval(&page, dialog_says)?);
+    b.eval(&page, "document.getElementById('new-agent')?.close(), true")?;
+    // with one: another's name, and the private one beside it
+    let agent = s.named(api, operator, "pa-agent")?;
+    let made = api.signed(operator, "POST", "/api/fragments", Some(&json!({ "name": agent, "template": "agent", "title": "Wren" })))?;
+    anyhow::ensure!(made.status == 200, "the operator's agent: {made}");
+    b.reload(&page)?;
+    b.until(&page, &format!("location.pathname === '/settings' && !!{new_agent} && (document.getElementById('settings-page')?.innerText ?? '').includes('Wren')"), WAIT);
+    b.eval(&page, &open_dialog)?;
+    let both = b.until(&page, &format!("!!{named} && {named}.checkVisibility() && !!{offer} && {offer}.checkVisibility() && {}", whole(offer)), WAIT);
+    let _ = b.screenshot(&page, &shots.join("dialog-1280.png"));
+    resize(&mut b, &page, 390, 844, true)?;
+    b.eval(&page, &open_dialog)?;
+    let fits = b.until(&page, &format!("!!{named} && {} && {}", whole(named), whole(offer)), WAIT);
+    let _ = b.screenshot(&page, &shots.join("dialog-390.png"));
+    s.ok("with an agent, New agent's dialog asks another's name and offers New private agent beside it, whole at 1280 and at 390", both && fits, b.eval(&page, dialog_says)?);
+    b.eval(&page, "document.getElementById('new-agent')?.close(), true")?;
 
     // the sidebar's row frames the home, its passkeys let in; a home that
     // lets no page frame it (a shell's own answer) shows nothing there
@@ -306,7 +328,9 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: 
     // pressed, the browser goes to the home's door, the invite's page
     b.viewport(&page, 1280, 800, false)?;
     b.eval(&page, "history.pushState(null, '', '/settings'); dispatchEvent(new PopStateEvent('popstate')); true")?;
-    b.until(&page, &format!("!!{offer}"), WAIT);
+    b.until(&page, &format!("!!{new_agent}"), WAIT);
+    b.eval(&page, &open_dialog)?;
+    b.until(&page, &format!("!!{offer} && {offer}.checkVisibility()"), WAIT);
     b.eval(&page, &format!("({offer}).click(), true"))?;
     let went = b.until(&page, &format!("location.href.startsWith({:?}) && document.querySelector('main')?.dataset.ready === '1'", format!("{door}/invite/")), WAIT);
     let _ = b.screenshot(&page, &shots.join("invite-1280.png"));
@@ -318,8 +342,8 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: 
     let theirs = b.open(&format!("{}/settings", api.base))?;
     b.viewport(&theirs, 1280, 800, false)?;
     let drawn = b.until(&theirs, "location.pathname === '/settings' && (document.getElementById('settings-page')?.innerText ?? '').includes('Agents')", WAIT);
-    let offered = b.eval(&theirs, &format!("!!{offer} || !{row}.hidden"))?;
+    let offered = b.eval(&theirs, &format!("!!{new_agent} || !{row}.hidden"))?;
     let _ = b.screenshot(&theirs, &shots.join("none-1280.png"));
-    s.ok("anyone else's shell offers no private agent, and no row for a home", drawn && offered == false, b.eval(&theirs, "document.getElementById('settings-page')?.innerText ?? ''")?);
+    s.ok("anyone else's shell offers no private agent (with no agent and no home, no New agent at all), and no row for a home", drawn && offered == false, b.eval(&theirs, "document.getElementById('settings-page')?.innerText ?? ''")?);
     Ok(())
 }

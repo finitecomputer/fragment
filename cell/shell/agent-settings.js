@@ -433,7 +433,13 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
   // steps. Asked, the dialog says it is on its way and closes as that chat
   // opens (Settings hidden), a moment after it said so at the least; a
   // making that fails before its chat brings the form back, saying why.
-  // None past what one computer runs. ----
+  // None past what one computer runs. To a person whose own view names
+  // their private home (`privateHome`; docs/api.md, "A private agent"), it
+  // offers New private agent too, the one way in to it: asked, the
+  // platform asks the home for the person's own invite, and the browser
+  // goes there, a page of its own (the home's door shows in no frame), to
+  // make their passkey; one with an account there already goes there to
+  // sign in. ----
   const CONFIRMED_MS = 1200;
   let newAgent = null;
   function newAgentDialog() {
@@ -463,6 +469,24 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     const error = el("p", "form-error");
     error.setAttribute("role", "alert");
     error.hidden = true;
+    // the private one: its own button, never the form's submit
+    const privately = el("div", "agent-add-private");
+    const goPrivate = el("button", "quiet agent-add-private-open");
+    goPrivate.type = "button";
+    goPrivate.append(icon("lock"), "New private agent");
+    privately.append(goPrivate, el("p", "muted", "It runs in your own private home, and you make its passkey there."));
+    goPrivate.onclick = async () => {
+      goPrivate.disabled = true;
+      error.hidden = true;
+      try {
+        const { url } = await api("POST", "/api/admin/private-agent");
+        location.assign(url);
+      } catch (e) {
+        goPrivate.disabled = false;
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    };
     const cancel = el("button", null, "Cancel");
     cancel.type = "button";
     cancel.onclick = () => dialog.close();
@@ -470,7 +494,16 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     add.type = "submit";
     const buttons = el("div", "rename-actions");
     buttons.append(cancel, add);
-    form.append(title, fields, error, buttons);
+    form.append(title, fields, privately, error, buttons);
+    // what it offers, read as it opens: another agent while the computer
+    // takes one, and the private one while the person's view names a home
+    dialog.offer = () => {
+      const more = agents().size > 0 && agents().size < AGENTS_MAX;
+      fields.hidden = add.hidden = !more;
+      privately.hidden = !me()?.privateHome;
+      goPrivate.disabled = false;
+      return more;
+    };
     // its confirmation, in the form's place
     const done = el("div", "agent-dialog-done");
     done.setAttribute("role", "status");
@@ -523,45 +556,21 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     newAgent = dialog;
     return dialog;
   }
+  // New agent, in Settings under the agents: there while the computer
+  // takes another, or the person's view names their private home
   function addAgentForm() {
-    if (agents().size >= AGENTS_MAX) return [];
+    const more = agents().size > 0 && agents().size < AGENTS_MAX;
+    if (!more && !me()?.privateHome) return [];
     const open = el("button", "quiet agent-add-open");
     open.type = "button";
     open.append(icon("plus"), "New agent");
     open.onclick = () => {
       const dialog = newAgentDialog();
+      const named = dialog.offer();
       dialog.showModal();
-      dialog.querySelector(".agent-add-name").focus();
+      dialog.querySelector(named ? ".agent-add-name" : ".agent-add-private-open").focus();
     };
     return [open];
-  }
-  // ---- a private agent (docs/api.md, "A private agent"), offered when
-  // the person's own view names their private home (`privateHome`).
-  // Asked, the platform asks the home for the person's own invite, and the
-  // browser goes there, a page of its own (the home's door shows in no
-  // frame), to make their passkey; one with an account there already goes
-  // there to sign in. ----
-  function privateAgentForm() {
-    if (!me()?.privateHome) return [];
-    const open = el("button", "quiet agent-add-open");
-    open.type = "button";
-    open.append(icon("lock"), "Add a private agent");
-    const error = el("p", "form-error");
-    error.setAttribute("role", "alert");
-    error.hidden = true;
-    open.onclick = async () => {
-      open.disabled = true;
-      error.hidden = true;
-      try {
-        const { url } = await api("POST", "/api/admin/private-agent");
-        location.assign(url);
-      } catch (e) {
-        open.disabled = false;
-        error.textContent = e.message;
-        error.hidden = false;
-      }
-    };
-    return [open, error];
   }
   // ---- an agent's settings, edited in a dialog its Edit (a pencil) opens: Settings shows
   // what they are, each its label above it, as text; its fields (each
@@ -929,5 +938,5 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       return row;
     });
   }
-  return { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, privateAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption, removeAgent, removable };
+  return { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption, removeAgent, removable };
 }

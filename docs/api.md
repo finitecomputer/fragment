@@ -530,8 +530,10 @@ own passkeys. A person is listed by an npub of a key they hold or their
 identity's, as an operator is (`fragment_core::private_home::home_for`).
 While homes are new, a deployment lists its operators' alone. A listed
 person's own `GET /api/identities/me` names their home's origin
-(`privateHome: {origin}`, the door's); the shell's Settings shows Add a
-private agent, and its sidebar a row that frames the home's own page,
+(`privateHome: {origin}`, the door's); the shell's New agent dialog
+offers New private agent (the one way in; New agent shows for a listed
+person even before their first agent), and its sidebar a row that frames
+the home's own page,
 straight from its origin (the shell's `frame-src` names each listed home).
 The shell can neither read nor change that frame: whether the home lets
 the platform frame it, and what it runs there, is the home's to decide.
