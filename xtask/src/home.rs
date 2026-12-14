@@ -209,6 +209,51 @@ fn checked_inputs(secrets: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A home's every model is private (Paul: "a private model call must
+/// never fall back to a non-private model", and every call a home makes is
+/// private): each slot its routes reach (their turns, images, Deep and
+/// fallbacks), its embeddings and its transcription, if it names one,
+/// marked `"private": true` and on Tinfoil (`on_tinfoil`), whatever else
+/// the models say. Its embeddings are named, since unnamed they are
+/// Workers AI's. `models` is the cell's (`models_cell`); the first that is
+/// not private is refused, before anything is rendered.
+fn private_only(models: &Value) -> Result<()> {
+    use fragment_core::models::Upstream;
+    let m = fragment_core::models::Models::parse(Some(&models.to_string()), &fragment_core::price::PriceBook::defaults(), false).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let private = |at: &str, private: bool, upstream: &Upstream| {
+        let is = match upstream {
+            Upstream::WorkersAi { model } => format!("Workers AI's {model}"),
+            Upstream::Openai { base_url, model, .. } => format!("{model} at {base_url}"),
+        };
+        let marked = if private { "marked private" } else { "not marked private" };
+        anyhow::ensure!(
+            private && on_tinfoil(upstream),
+            "models.{at}: a home's every model is private, marked \"private\": true and on Tinfoil (https://inference.tinfoil.sh/v1), so no call it makes reaches one that is not; this is {is}, {marked}"
+        );
+        Ok(())
+    };
+    for slot in &m.slots {
+        private(&format!("slots.{}", slot.name), slot.private, &slot.upstream)?;
+    }
+    let named = models.get(fragment_core::embed::EMBEDDINGS).is_some();
+    private(if named { "embeddings" } else { "embeddings, unnamed and so the default" }, m.embeddings.private, &m.embeddings.upstream)?;
+    if let Some(t) = &m.transcription {
+        private("transcription", t.private, &t.upstream)?;
+    }
+    Ok(())
+}
+
+/// Whether `upstream` is on Tinfoil's confidential inference, over https:
+/// its API (`inference.tinfoil.sh`) or a container of its
+/// (`*.containers.tinfoil.dev`, as Finite Private's limiter is). Workers AI
+/// is not (nor does celld have it).
+fn on_tinfoil(upstream: &fragment_core::models::Upstream) -> bool {
+    let fragment_core::models::Upstream::Openai { base_url, .. } = upstream else { return false };
+    let Ok(url) = reqwest::Url::parse(base_url) else { return false };
+    let host = url.host_str().unwrap_or("");
+    url.scheme() == "https" && (host == "inference.tinfoil.sh" || host.ends_with(".containers.tinfoil.dev"))
+}
+
 /// Writes `text` to `path`, owner-only when `private`.
 fn write(path: &Path, text: &str, private: bool) -> Result<()> {
     if let Some(d) = path.parent() {
@@ -301,6 +346,7 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
     let models: Value = serde_json::from_str(&devstack::strip_comments(&models_text)).context("a deployment's `models` block")?;
     let (models_cell, slot_keys) = crate::deploy::models_cell(&models, false)?;
     anyhow::ensure!(!slot_keys.is_empty(), "the home's models name no slot on an OpenAI-compatible API: celld has no Workers AI");
+    private_only(&models_cell)?;
 
     // the cell's release build, staged, and its deployment rendered into it
     let _ = fs::remove_dir_all(out);
@@ -684,6 +730,53 @@ mod tests {
         assert_eq!(v["FRAGMENT_DEPLOYED_AT"], "42", "when the release was made, not when devstack ran");
         assert_eq!(v["FRAGMENT_PLATFORM_URL"], "https://home.test");
         assert!(home_vars("FRAGMENT_SHARING=members\n", 42).is_err());
+    }
+
+    // Goal: a home reaches no model that is not private (Paul: "a private
+    // model call must never fall back to a non-private model"). Valid: each
+    // slot, its embeddings and its transcription marked private on Tinfoil,
+    // its API's or a container's; no transcription at all. Invalid: the
+    // OpenRouter models homes ran on until 2026-12-14; one slot elsewhere
+    // though marked private, or on Tinfoil unmarked; Tinfoil over http or
+    // at a lookalike host; embeddings unnamed (Workers AI's) or not
+    // private; a transcription that is not private.
+    #[test]
+    fn a_home_reaches_no_model_that_is_not_private() {
+        let at = |base: &str, model: &str| json!({ "provider": "openai", "base_url": base, "key": "fragment-model-key", "model": model, "price": { "input": 0.65, "output": 1.45 }, "images": true, "private": true });
+        let tinfoil = |model: &str| at("https://inference.tinfoil.sh/v1", model);
+        let ok = json!({
+            "cheap": tinfoil("deepseek-v4-1-flash"), "medium": tinfoil("glm-5-3"), "fallback": at("https://finite-private.finite.containers.tinfoil.dev/v1", "glm-5-3-flash"), "vision": tinfoil("gemma4-31b"),
+            "embeddings": { "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "key": "fragment-model-key", "model": "nomic-embed-text", "dimensions": 768, "private": true, "price": { "input": 0.05, "output": 0 } },
+            "transcription": { "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "key": "fragment-model-key", "model": "whisper-large-v3-turbo", "private": true, "price": { "request": 0 } }
+        });
+        let checked = |m: &Value| crate::deploy::models_cell(m, false).and_then(|(cell, _)| private_only(&cell));
+        checked(&ok).unwrap();
+        let mut none_heard = ok.clone();
+        none_heard.as_object_mut().unwrap().remove("transcription");
+        checked(&none_heard).unwrap();
+        let refused = |m: &Value, says: &str| {
+            let e = format!("{:#}", checked(m).err().unwrap_or_else(|| panic!("taken: {m}")));
+            assert!(e.contains(says), "{says}: {e}");
+        };
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut m = ok.clone();
+            f(&mut m);
+            m
+        };
+        // the models homes ran on before: OpenRouter's, its zero data retention no confidential inference
+        let openrouter = json!({ "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "key": "fragment-model-key", "model": "z-ai/glm-5.3-flash", "body": { "provider": { "zdr": true, "max_price": { "prompt": 0.15, "completion": 0.5 } } }, "images": true });
+        refused(&with(&|m| ["cheap", "medium", "fallback", "vision"].iter().for_each(|s| m[*s] = openrouter.clone())), "z-ai/glm-5.3-flash at https://openrouter.ai/api/v1, not marked private");
+        // one alone, a route's fallback (the cell's own rule says so first)
+        refused(&with(&|m| m["fallback"] = openrouter.clone()), "models.slots.fallback: ");
+        refused(&with(&|m| m["fallback"] = at("https://api.example.com/v1", "m")), "m at https://api.example.com/v1, marked private");
+        refused(&with(&|m| m["cheap"]["private"] = json!(false)), "deepseek-v4-1-flash at https://inference.tinfoil.sh/v1, not marked private");
+        for host in ["http://inference.tinfoil.sh/v1", "https://inference.tinfoil.sh.example.com/v1", "https://tinfoil.sh/v1", "https://a.containers.tinfoil.dev.example.com/v1", "https://containers.tinfoil.dev/v1"] {
+            refused(&with(&|m| m["medium"]["base_url"] = json!(host)), host);
+        }
+        refused(&with(&|m| { m.as_object_mut().unwrap().remove("embeddings"); }), "embeddings, unnamed and so the default: a home's every model is private");
+        refused(&with(&|m| m["embeddings"]["private"] = json!(false)), "models.embeddings: ");
+        refused(&with(&|m| m["embeddings"]["base_url"] = json!("https://api.example.com/v1")), "nomic-embed-text at https://api.example.com/v1");
+        refused(&with(&|m| m["transcription"]["private"] = json!(false)), "models.transcription: ");
     }
 
     // Goal: the home's inputs are what is given from outside, each checked;
