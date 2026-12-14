@@ -74,30 +74,33 @@ export function cardsFor(roster, kept, make) {
 // does: nothing of an agent removed, in another tab, says it was saved or
 // can be edited again.
 // New private agent's ask (`newAgentDialog`): one at a time, and its
-// answer goes somewhere only while the dialog that asked is still asking
-// (`still`: open, its form shown) and was not dismissed since (`drop`). A
-// late answer to an ask dismissed goes nowhere: the door's next invite for
-// the same person replaces the one before, so following an old one would
-// lead to a dead link, and a person who closed the dialog asked for nothing.
-// Once it goes (`go`), it stays asked: the page is leaving.
+// answer goes somewhere only while the dialog that asked still wants it
+// (`still`: open, its form shown) and has not dropped it since (`drop`:
+// dismissed, or its form sent for another agent). A dropped ask still out
+// holds the next one back until it settles: the door's next invite for the
+// person replaces the one before, so an older ask reaching the door after a
+// newer one would leave the newer's link dead. Once it goes (`go`), it
+// stays asked: the page is leaving.
 export function privateAsker(ask, go, said) {
   let asking = null;
+  let wanted = null;
   return {
     pending: () => asking !== null,
     drop() {
-      asking = null;
+      wanted = null;
     },
     async press(still) {
       if (asking) return;
-      const attempt = (asking = {});
-      const ours = () => asking === attempt && still();
+      const attempt = (asking = wanted = {});
+      const ours = () => wanted === attempt && still();
       try {
         const { url } = await ask();
         if (ours()) return go(url);
       } catch (e) {
         if (ours()) said(e.message);
       }
-      if (asking === attempt) asking = null;
+      asking = null;
+      if (wanted === attempt) wanted = null;
     },
   };
 }
@@ -515,10 +518,11 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       await asker.press(() => dialog.open && !form.hidden);
       goPrivate.disabled = asker.pending();
     };
-    // dismissed, an ask still out is dropped: its answer goes nowhere
+    // dismissed, an ask still out is dropped: its answer goes nowhere, and
+    // the button waits for it to settle (its press's end enables it)
     dialog.addEventListener("close", () => {
       asker.drop();
-      goPrivate.disabled = false;
+      goPrivate.disabled = asker.pending();
     });
     const cancel = el("button", null, "Cancel");
     cancel.type = "button";
@@ -558,6 +562,9 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       event.preventDefault();
       const called = name.value.trim();
       if (!called) return name.focus();
+      // another agent asked for: a private ask still out goes nowhere, even
+      // once a failed making brings this form back
+      asker.drop();
       const asked = { name: called, role: role.value.trim(), runtime: runs?.value ?? offered[0][0] };
       error.hidden = true;
       form.hidden = true;
