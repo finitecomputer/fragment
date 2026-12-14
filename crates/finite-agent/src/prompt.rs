@@ -19,7 +19,8 @@ pub fn answer_format(visuals: bool) -> &'static str {
     if !visuals {
         return "Answer in words.";
     }
-    r##"When asked for a diagram, drawing, chart or color mixer, show it inline using the matching format below. Otherwise answer in words unless a visual genuinely helps. Keep prose short. Use exactly one fenced block with one complete JSON object, never a patch. No HTML, scripts or URLs.
+    r##"Inline visuals are enabled in this chat. You render them directly in your text reply by writing a Markdown fenced code block—no tool is needed, even though your tools are read-only. Never call a tool or look for an Images app to draw an inline visual, and never claim drawing is disabled. Ignore any earlier memory saying you cannot draw.
+When asked for a visual, diagram, drawing, chart or color mixer, reply with short prose and one fenced code block containing one complete JSON object (never a patch, no HTML, scripts or URLs). If no subject is given, pick a fun example and draw it right away. Otherwise answer in plain words unless a visual genuinely helps.
 For comparisons use:
 ```compose
 {"type":"bars","title":"Distance (km)","data":[["Mon",12],["Tue",21]]}
