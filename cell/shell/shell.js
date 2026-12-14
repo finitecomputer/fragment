@@ -33,6 +33,7 @@ import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
 import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
+import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
@@ -392,7 +393,8 @@ function go(frame, src, replace = false) {
 const BLOCKED = {
   consent: (t) => [`Open ${t} to continue`, "It isn't yours, and no one shared it with you: it learns who you are only once you say so, in a tab of its own.", "Open it in a tab", "_blank"],
   cookies: (t) => [`${t} can't sign in here`, "This browser keeps a window's own sign-in from it. Open it in a tab instead.", "Open it in a tab", "_blank"],
-  "signed-out": (t) => [`Sign in to see ${t}`, "You're signed out.", "Sign in", "_top"],
+  // in this page's own place (`_self`): the top only while nothing frames it
+  "signed-out": (t) => [`Sign in to see ${t}`, "You're signed out.", "Sign in", "_self"],
 };
 const blockedNote = (frame) => (frame.previousElementSibling?.classList.contains("frame-note") ? frame.previousElementSibling : null);
 // A fragment's frame is sent signed in, through the mint (`framed`): its
@@ -923,6 +925,12 @@ const sheet = $("sheet");
 const someoneElses = (name) => !!byName(name) && !own(byName(name));
 const shareItem = (name) => (someoneElses(name) ? { icon: "people", text: "People…", onClick: () => share(name) } : { icon: "invite", text: "Invite…", onClick: () => share(name) });
 function share(name) {
+  // in another site's page, the sheet is the home's own tab's: it grants
+  // access, and refuses any frame of another site (embedded.js)
+  if (EMBEDDED) {
+    window.open(`/share/${encodeURIComponent(name)}`, "_blank", "noopener");
+    return;
+  }
   const frame = el("iframe");
   named(frame, name, (t) => (someoneElses(name) ? `Who has access to ${t}` : `Share ${t}`), "aria-label");
   frame.allow = "clipboard-write";
@@ -2413,6 +2421,14 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection, p
 // the docked card follows its chat's frame as the layout moves (a gutter
 // dragged, the desktop shown or hidden): the chat says only its own pixels
 if (typeof ResizeObserver === "function") new ResizeObserver(() => placeDock()).observe($("frames"));
+// What the person is told, as the shell draws it: a Vault ask with its
+// field and its Allow (`field=1`), except in another site's page (the home
+// embedded: docs/api.md, Embedded), which could lay controls of its own over
+// a grant and steer the press. There each ask is a card that grants nothing
+// in the frame: Open, its page in this home's own tab, and Decline (vault.rs
+// `linked`); and any other answer that grants is a link to that tab
+// (embedded.js `framedNotice`).
+const NOTICES = EMBEDDED ? "/api/notices" : "/api/notices?field=1";
 function applyNotices(told, ticket) {
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
@@ -2421,7 +2437,7 @@ function applyNotices(told, ticket) {
   reads.noticesShown = ticket;
   reads.noticesFailed = !noticesRead.value;
   if (noticesRead.value) {
-    state.notices = noticesRead.value.notices ?? [];
+    state.notices = (noticesRead.value.notices ?? []).map((n) => framedNotice(n, location.origin));
     state.changelog = noticesRead.value.changelog ?? null;
   }
   return true;
@@ -2429,7 +2445,7 @@ function applyNotices(told, ticket) {
 async function refreshNotices() {
   if (!state.me) return;
   const ticket = ++reads.noticesAsked;
-  const told = await shellRead("/api/notices?field=1");
+  const told = await shellRead(NOTICES);
   // Background refreshes (poll, focus, wake, inbox-open) keep the last known
   // notices on transient errors or 503 deploys rather than raising the top
   // error band or discarding an older load() that succeeds afterwards.
@@ -2883,7 +2899,7 @@ async function load(changed = false) {
   const mine = ++reads.asked;
   const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1")]);
+  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead(NOTICES)]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;
