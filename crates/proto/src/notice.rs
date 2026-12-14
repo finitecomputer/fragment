@@ -263,12 +263,20 @@ pub struct NoticeAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub done: Option<String>,
+    /// It grants access: a post that shares something or lets a secret go
+    /// to an agent, or the page where that is pressed. A client in another
+    /// site's page, which could lay controls of its own over it and steer
+    /// the press (the platform embedded: docs/api.md, "Embedded"), takes
+    /// it only in the platform's own tab.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub grants: bool,
 }
 
 impl NoticeAction {
     /// An action that posts `body` to `route`.
     pub fn post(label: impl Into<String>, route: impl Into<String>, body: Value) -> NoticeAction {
-        NoticeAction { label: label.into(), post: Some(route.into()), body: Some(body), open: None, field: false, done: None }
+        NoticeAction { label: label.into(), post: Some(route.into()), body: Some(body), open: None, field: false, done: None, grants: false }
     }
 
     /// An action that posts `body` with the notice's field as `value`.
@@ -278,12 +286,17 @@ impl NoticeAction {
 
     /// An action that opens `url`.
     pub fn open(label: impl Into<String>, url: impl Into<String>) -> NoticeAction {
-        NoticeAction { label: label.into(), post: None, body: None, open: Some(url.into()), field: false, done: None }
+        NoticeAction { label: label.into(), post: None, body: None, open: Some(url.into()), field: false, done: None, grants: false }
     }
 
     /// The same action, with what a client says once it is taken.
     pub fn done(self, said: impl Into<String>) -> NoticeAction {
         NoticeAction { done: Some(said.into()), ..self }
+    }
+
+    /// The same action, marked as one that grants access (`grants`).
+    pub fn grants(self) -> NoticeAction {
+        NoticeAction { grants: true, ..self }
     }
 }
 

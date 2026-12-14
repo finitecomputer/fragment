@@ -888,7 +888,7 @@ impl FragmentCell {
         let visibility = visibility.ok_or_else(|| missing(MetaKey::Visibility))?;
         Ok(Facts {
             name: name.ok_or_else(|| missing(MetaKey::Name))?,
-            visibility: Visibility::parse(&visibility).ok_or_else(|| CellError::host(format!("stored visibility {visibility:?}")))?,
+            visibility: self.served_visibility(&visibility)?,
             view_token: view_token.ok_or_else(|| missing(MetaKey::ViewToken))?,
             repo,
             pin_main,
@@ -898,8 +898,27 @@ impl FragmentCell {
     }
 
     pub(crate) fn visibility(&self) -> CellResult<Visibility> {
-        let v = self.must(MetaKey::Visibility)?;
-        Visibility::parse(&v).ok_or_else(|| CellError::host(format!("stored visibility {v:?}")))
+        self.served_visibility(&self.must(MetaKey::Visibility)?)
+    }
+
+    /// The visibility its owner set (`stored`) as this deployment serves it
+    /// (`permit::Shareable::served`): the one every decision, page and
+    /// answer reads. A private home's is members only, whatever was set.
+    fn served_visibility(&self, stored: &str) -> CellResult<Visibility> {
+        Ok(self.cfg.shareable.served(Self::set_visibility_of(stored)?))
+    }
+
+    /// The visibility its owner set, before the deployment's sharing: what
+    /// the owner's list row keeps (members.rs), which the list serves as
+    /// its deployment does as it reads the row (principal.rs `listed`), so
+    /// the row is right whichever way `FRAGMENT_SHARING` goes. No decision
+    /// reads it: they read `facts()` and `visibility()`.
+    pub(crate) fn visibility_as_set(&self) -> CellResult<Visibility> {
+        Self::set_visibility_of(&self.must(MetaKey::Visibility)?)
+    }
+
+    fn set_visibility_of(stored: &str) -> CellResult<Visibility> {
+        Visibility::parse(stored).ok_or_else(|| CellError::host(format!("stored visibility {stored:?}")))
     }
 
     pub(crate) fn member_role(&self, principal: &str) -> CellResult<Option<Role>> {
@@ -1546,6 +1565,11 @@ impl FragmentCell {
                 return Err(CellError::invalid(format!("a title is 1 to {} characters", limits::TITLE_MAX_CHARS)));
             }
         }
+        // a visibility the deployment shares beyond is refused before
+        // anything is made (a private home's: reach.rs `beyond_members`)
+        if let Some(v) = body.visibility {
+            crate::reach::beyond_members(self.cfg, v)?;
+        }
         // a connector's only editor is its owner (doors.rs `connector_role`):
         // its agent at its making, an editor, is refused before anything is
         let connector = body.template.as_deref().is_some_and(|t| blessed::CONNECTORS.contains(&t));
@@ -1637,7 +1661,10 @@ impl FragmentCell {
             }
         };
         let now = js::now_ms();
-        let visibility = body.visibility.unwrap_or_else(|| Visibility::made_from(body.template.as_deref()));
+        // none asked: its template's, as this deployment serves it (a
+        // private home's new app is members only)
+        let visibility = body.visibility.unwrap_or_else(|| self.cfg.shareable.served(Visibility::made_from(body.template.as_deref())));
+        assert!(self.cfg.shareable.allows(visibility), "a fragment is made only with what its deployment allows");
         let (view_token, inbox_token) = (js::random_hex::<12>(), js::random_hex::<16>());
         let poll_at = (now + self.cfg.poll_interval_ms).to_string();
         let created_at = now.to_string();
@@ -1850,6 +1877,8 @@ impl FragmentCell {
             reach: self.reaches()?,
             // why its link and public stay shut: what its share sheet offers
             link_shut: self.link_shut()?,
+            // and, here, that nothing is shared beyond its members (a home's)
+            members_only_here: self.cfg.shareable == fragment_core::permit::Shareable::MembersOnly,
             inbox_token: if role >= Role::Editor { Some(inbox_token.ok_or_else(|| missing(MetaKey::InboxToken))?) } else { None },
             urls: Urls { canonical: self.cfg.canonical(&caller.url, &facts.name), platform: self.cfg.platform(), inbox: self.cfg.inbox() },
             blob_min_bytes: Some(fragment_core::blob::BLOB_MIN_BYTES as u64),

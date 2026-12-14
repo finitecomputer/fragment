@@ -302,6 +302,10 @@ async fn an_agents_claude_settings_reach_claude_code() {
     let started = s.started();
     let flag = |f: &str| started.first().and_then(|a| a.iter().position(|x| x == f).and_then(|i| a.get(i + 1))).cloned();
     assert_eq!((flag("--model").as_deref(), flag("--effort").as_deref()), (Some("haiku"), Some("low")), "{started:?}");
+    let settings: serde_json::Value = serde_json::from_str(&flag("--settings").unwrap()).unwrap();
+    let edit = &settings["hooks"]["PostToolUse"][0];
+    assert_eq!(edit["matcher"], "^(Write|Edit|MultiEdit|NotebookEdit)$");
+    assert_eq!(edit["hooks"][0]["command"], "/opt/hermes/.venv/bin/python -I -S /opt/hermes/plugins/fragment-checkout/__init__.py");
     bridge.stop().await;
     s.done();
 }

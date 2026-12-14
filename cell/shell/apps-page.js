@@ -41,6 +41,7 @@
 
 import { activity } from "./activity.js";
 import { createIconEditor } from "./app-icon.js";
+import { EMBEDDED } from "./embedded.js";
 
 // what a role lets them do, said beside one shared with them
 const ROLE = { public: "Can view", viewer: "Can view", editor: "Can edit", owner: "Owner" };
@@ -1154,6 +1155,24 @@ export function createAppsPage(page, h, shelf = "apps") {
     return form;
   }
 
+  function sharingFrame(name) {
+    const frame = h.el("iframe", "app-sharing-frame");
+    frame.title = `Sharing ${h.titleOf(name)}`;
+    frame.allow = "clipboard-write";
+    frame.src = `/share/${encodeURIComponent(name)}`;
+    return frame;
+  }
+
+  // In another site's page, the share sheet grants access and shows in no
+  // frame of it: a link to the sheet in this home's own tab (embedded.js)
+  function sharingOwnTab(name) {
+    const said = h.el("p", "muted app-sharing-own-tab", "Sharing it works in this home's own tab. ");
+    const tab = h.el("a", "", "Open its sharing in a tab");
+    Object.assign(tab, { href: `/share/${encodeURIComponent(name)}`, target: "_blank", rel: "noopener" });
+    said.append(tab);
+    return said;
+  }
+
   function mountEditors() {
     for (const host of page.querySelectorAll("[data-icon-editor]")) {
       const name = host.dataset.iconEditor;
@@ -1163,13 +1182,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     }
     for (const host of page.querySelectorAll("[data-share-editor]")) {
       const name = host.dataset.shareEditor;
-      if (!sharingFrames.has(name)) {
-        const frame = h.el("iframe", "app-sharing-frame");
-        frame.title = `Sharing ${h.titleOf(name)}`;
-        frame.allow = "clipboard-write";
-        frame.src = `/share/${encodeURIComponent(name)}`;
-        sharingFrames.set(name, frame);
-      }
+      if (!sharingFrames.has(name)) sharingFrames.set(name, (h.embedded ?? EMBEDDED) ? sharingOwnTab(name) : sharingFrame(name));
       const frame = sharingFrames.get(name);
       if (frame.parentElement !== host) host.replaceChildren(frame);
     }

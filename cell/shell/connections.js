@@ -47,6 +47,17 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     const go = el("button", "quiet", label);
     go.type = "button";
     go.onclick = async () => {
+      // In another site's page (the home embedded: docs/api.md, Embedded), a
+      // window opened here is the home's own, top-level: it holds neither the
+      // frame's session nor its sign-in's binding (both kept for the
+      // embedder alone), so the connection could not finish there.
+      if (window.top !== window) {
+        said.textContent = "Connecting an account works in this home's own tab. ";
+        const tab = el("a", "", "Open it in a tab");
+        Object.assign(tab, { href: `${location.origin}/settings`, target: "_blank", rel: "noopener" });
+        said.append(tab);
+        return;
+      }
       const w = window.open("", "_blank", "popup,width=520,height=720");
       if (!w) {
         said.textContent = "Your browser blocked the window. Allow pop-ups for this site, then try again.";

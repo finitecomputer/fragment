@@ -135,6 +135,7 @@ pub use finite_agent::PlatformEgress;
 pub use fragment::FragmentCell;
 pub use principal::PrincipalCell;
 pub use ledger::LedgerCell;
+#[cfg(feature = "registry")]
 pub use registry::RegistryCell;
 
 /// Client headers a fragment's supervisor sees; everything else, and any
@@ -187,7 +188,8 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // isolate needs is a Wasm module of its own in the cell's Worker, the
 // crate built with its feature alone (`search_index`: SearchIndex;
 // `computer`: the Computer, its egress staying the cell's; `finite_agent`:
-// the platform's runtime objects, their egress the cell's too), which
+// the platform's runtime objects, their egress the cell's too; `registry`:
+// the Registry), which
 // entry.mjs imports at its object's first start. An isolate that hosts
 // none of its objects never instantiates it, and it deploys with the cell
 // in one upload, its class and storage where they were, so a deploy stays
@@ -195,13 +197,14 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // into its module alone (`#[cfg(feature = "search_index")]`), its callers'
 // into the cell's. A build is one of these, never two at once.
 #[cfg(any(
-    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent")),
-    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent")),
-    all(feature = "search_index", any(feature = "computer", feature = "cleaner", feature = "finite_agent")),
-    all(feature = "computer", any(feature = "cleaner", feature = "finite_agent")),
-    all(feature = "cleaner", feature = "finite_agent"),
+    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent", feature = "registry")),
+    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent", feature = "registry")),
+    all(feature = "search_index", any(feature = "computer", feature = "cleaner", feature = "finite_agent", feature = "registry")),
+    all(feature = "computer", any(feature = "cleaner", feature = "finite_agent", feature = "registry")),
+    all(feature = "cleaner", any(feature = "finite_agent", feature = "registry")),
+    all(feature = "finite_agent", feature = "registry"),
 ))]
-compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer`, `cleaner` or `finite_agent` (xtask/src/build.rs)");
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer`, `cleaner`, `finite_agent` or `registry` (xtask/src/build.rs)");
 
 #[cfg(feature = "cell")]
 #[event(queue)]
@@ -994,6 +997,10 @@ async fn identities(mut req: Request, env: &Env, ctx: &Context, url: &Url, rest:
             if *id == "me" && cfg.platform_agents && orgs::is_operator(cfg, &view)? {
                 view.platform_agents = Some(true);
             }
+            // and their private home, where the deployment lists one (docs/api.md, "A private agent")
+            if *id == "me" {
+                view.private_home = orgs::private_home(cfg, &view).map(|h| fragment_proto::PrivateHome { origin: h.origin() });
+            }
             json_answer(&view)
         }
         (Method::Post, [id, "keys"]) => {
@@ -1295,7 +1302,7 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     // passes as it is (`error::PLATFORM_REFUSAL`)
     let resp = error::public_answer(resp, &error::reference_of(&req)?).await?;
     match fetched.navigation {
-        true => bound(resp, fetched.framed.then(|| frames::ancestors(framed, &platform)).as_deref()),
+        true => bound(resp, fetched.framed.then(|| frames::ancestors(framed, &cfg.shown())).as_deref()),
         false => Ok(resp),
     }
 }
@@ -1387,7 +1394,7 @@ fn framing_floor(resp: Response, cfg: &Config, host: &str) -> CellResult<Respons
     } else {
         Answered::Platform
     };
-    if let Some((ancestors, options)) = floor(answered, &cfg.platform()) {
+    if let Some((ancestors, options)) = floor(answered, &cfg.shown()) {
         if let Some(policy) = with_frame_floor(h.get("content-security-policy")?.as_deref(), &ancestors) {
             h.set("content-security-policy", &policy)?;
         }
@@ -1418,7 +1425,7 @@ async fn route_inner(req: Request, env: &Env, ctx: &Context) -> CellResult<Respo
             // a refused signature is still this origin's answer, framed as its others are
             Some(_) => match signer(env, &req, &url, &[]).await {
                 Ok(signed) => Some(signed.identity.id),
-                Err(e) => return computer::framed_by(e.response()?, &cfg.platform()),
+                Err(e) => return computer::framed_by(e.response()?, &cfg.shown()),
             },
             None => None,
         };
