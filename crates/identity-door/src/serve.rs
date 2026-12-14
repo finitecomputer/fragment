@@ -28,7 +28,7 @@ use url::Url;
 use crate::codes::{random_code, Codes};
 use crate::config::{Client, Config, SignIn, CALLBACK_PATH};
 use crate::passkeys::backup::Offered;
-use crate::passkeys::{pages, Invited, PasskeyError, Passkeys, FLOW_BYTES_MAX, INVITES_PATH};
+use crate::passkeys::{pages, Act, Done, Invited, PasskeyError, Passkeys, FLOW_BYTES_MAX, INVITES_PATH};
 use crate::oidc::{self, Authorize, OidcError, Refusal, SignInSecrets, CODE_MAX};
 use crate::person::{person_of, EMAIL_BYTES_MAX};
 use crate::provider::{ClientError, ProviderClient};
@@ -439,6 +439,13 @@ struct Step {
     /// The backup key's part (passkeys/backup.rs `Offered`).
     #[serde(default)]
     backup: Option<serde_json::Value>,
+    /// Whom the home's owner invites.
+    #[serde(default)]
+    invitee: Option<String>,
+    /// Whom the home's owner removes: their account's id, as the owner's
+    /// list showed it.
+    #[serde(default)]
+    person: Option<String>,
 }
 
 fn refused(e: PasskeyError) -> Response<Full<Bytes>> {
@@ -493,7 +500,7 @@ async fn asked_invite(shared: &Shared, passkeys: &Passkeys, req: Request<Incomin
     match passkeys.asked_invite(authorization.as_deref(), &format!("{public}{INVITES_PATH}"), &body, now_s()) {
         Ok(Invited::New(token)) => {
             eprintln!("identity-door: an invite for a new account, asked by the inviter");
-            json(StatusCode::OK, json!({ "invite": format!("{public}/invite/{token}") }))
+            json(StatusCode::OK, json!({ "invite": invite_link(shared, &token) }))
         }
         Ok(Invited::HasAccount) => json(StatusCode::OK, json!({ "signIn": passkeys.config.origin.as_str() })),
         Err(PasskeyError::NotAsked(why)) => {
@@ -578,6 +585,21 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 passkeys.add_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 json!({ "ok": true })
             }
+            "/passkeys/invite/begin" | "/passkeys/people/begin" | "/passkeys/remove/begin" => {
+                let act = match path {
+                    "/passkeys/invite/begin" => Act::Invite { invitee: need(&step.invitee, "whom to invite")?.to_string() },
+                    "/passkeys/people/begin" => Act::People,
+                    _ => Act::Remove { account: need(&step.person, "whom to remove")?.parse().map_err(|_| PasskeyError::Refused("whom to remove is not one of the home's people"))? },
+                };
+                let (flow, options) = passkeys.owner_begin(need(&step.email, "your email")?, act, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/owner/finish" => match passkeys.owner_finish(flow(&step.flow)?, &credential(&step.credential)?, now)? {
+                Done::Invited(token) => json!({ "invite": invite_link(shared, &token) }),
+                Done::Back(person) => json!({ "back": person.email }),
+                Done::People(people) => json!({ "people": people }),
+                Done::Removed(person) => json!({ "removed": person.email }),
+            },
             _ => return Err(PasskeyError::Refused("no such step")),
         })
     })();
@@ -585,6 +607,11 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
         Ok(v) => json(StatusCode::OK, v),
         Err(e) => refused(e),
     }
+}
+
+/// An invite's link: its page at the door.
+fn invite_link(shared: &Shared, token: &str) -> String {
+    format!("{}/invite/{token}", shared.config.public_url.as_str().trim_end_matches('/'))
 }
 
 /// The platform a person goes on to: its first client's origin.
@@ -660,6 +687,18 @@ async fn authenticate(shared: &Shared, req: Request<Incoming>) -> Response<Full<
     match taken {
         Ok(person) => {
             assert!(!person.subject.is_empty() && !person.email.is_empty(), "a code stands for someone");
+            // someone removed since their code was issued signs in no more
+            match shared.passkeys.as_ref().map(|p| p.holds(&person)) {
+                Some(Ok(false)) => {
+                    eprintln!("identity-door: an exchange for {} refused: {} was removed since", client.id, person.subject);
+                    return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "this person is no longer here");
+                }
+                Some(Err(e)) => {
+                    eprintln!("identity-door: an exchange for {} failed: {e}", client.id);
+                    return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "the door could not read its accounts");
+                }
+                Some(Ok(true)) | None => {}
+            }
             json(StatusCode::OK, json!({ "user": { "object": "user", "id": person.subject, "email": person.email, "email_verified": true } }))
         }
         Err(refusal) => {

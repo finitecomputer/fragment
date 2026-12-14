@@ -32,10 +32,11 @@
 //! its `public_url` under that origin (the platform's), `rp_name`
 //! optional (default `Fragment`), no `vouched_domains`. `inviter`
 //! (optional: an npub or 64 hex) is the one key whose signed asks make
-//! invites for new accounts (`passkeys::INVITES_PATH`). `embedded_by`
-//! (optional: an origin) is the one other site's page that may show the
-//! sign-in page in a frame (a private home's door, which finite.chat
-//! frames).
+//! invites for new accounts (`passkeys::INVITES_PATH`) until the home has
+//! its owner, its first account; from then on the owner alone invites.
+//! `embedded_by` (optional: an origin) is the one other site's page that
+//! may show the sign-in page in a frame (a private home's door, which
+//! finite.chat frames).
 //!
 //! `provider` also takes `scopes` (default `openid email profile`),
 //! `email_claim` (default `email`), `auth` (`client_secret_basic` or
