@@ -171,6 +171,17 @@ fn run(s: &mut Suite, api: &Api, finite: bool) -> Result<()> {
     b.click(&page, submit)?;
     ensure!(b.until(&page, &format!("document.querySelector('#frames iframe:not([hidden])')?.dataset.fragment === {}", json!(chat)), WAIT), "open connected chat");
     b.close(page)?;
+    // Reloading home on an account with only a connected cloud bot must open
+    // its chat cleanly without running first-run hosted agent setup.
+    let home = b.open(&format!("{}/", api.base))?;
+    b.viewport(&home, 1280, 860, false)?;
+    ensure!(b.until(&home, &format!("document.querySelector('#frames iframe:not([hidden])')?.dataset.fragment === {}", json!(chat)), WAIT), "reloading home opens the connected chat");
+    std::thread::sleep(Duration::from_secs(2));
+    let computers = request(api, &session, "GET", "/api/computers", None)?;
+    let no_computer = computers.body["computers"].as_array().is_some_and(|v| v.is_empty());
+    let no_notice = b.eval(&home, "!document.body.innerText.includes('Setting up your agent') && !document.body.innerText.includes('Your agent could not start')")? == json!(true);
+    s.ok("reloading home leaves the connected cloud bot off hosted onboarding", no_computer && no_notice && status()?.body["state"] == "connected", chat);
+    b.close(home)?;
     let channel = format!("/api/f/{chat}/channels/chat");
     let post = |key: &str, body: Value| request(api, &session, "POST", &channel, Some(json!({"id":key,"body":body})));
     let answers = || -> Result<Vec<String>> {

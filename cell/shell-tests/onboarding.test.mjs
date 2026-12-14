@@ -28,6 +28,7 @@ function platform({ first: seeded = true } = {}) {
   const members = new Map();
   const tasks = new Map();
   const moves = new Map();
+  const cloud = new Map();
   const computer = { computer: "c1", phase: "awake", agents: [] };
   let made = 0;
   let cut = null;
@@ -50,8 +51,14 @@ function platform({ first: seeded = true } = {}) {
     if (method === "POST" && path === "/api/fragments") return { name: make(body.label, body.template, body.title) };
     if (method === "GET" && path === "/api/computers") return { computers: [computer] };
     if ((m = path.match(/^\/api\/computers\/c1\/agents\/([^/]+)$/)) && method === "PUT") {
+      if (cloud.get(m[1]) && cloud.get(m[1]) !== "disconnected") throw new Error("disconnect the cloud bot before choosing a host");
       if (!computer.agents.some((a) => a.fragment === m[1])) computer.agents.push({ fragment: m[1], identity: `npub1${labelOf(m[1])}` });
       return { agents: computer.agents };
+    }
+    if ((m = path.match(/^\/api\/cloud-bots\/([^/]+)\/status$/)) && method === "GET") {
+      const name = decodeURIComponent(m[1]);
+      assert.ok(row(name), `${method} ${path}: no such fragment`);
+      return { state: cloud.get(name) ?? "disconnected", identity: `npub1${labelOf(name)}` };
     }
     if (path === "/api/computers/c1/wake") return computer;
     if (method === "GET" && path === "/api/migrations/offers") return { offers: [...moves].map(([old, { agent, state }]) => ({ old, state, agent })) };
@@ -121,6 +128,8 @@ function platform({ first: seeded = true } = {}) {
     tasks: (name) => tasks.get(name),
     members: (name) => members.get(name),
     make,
+    join,
+    cloud: (name, state) => cloud.set(name, state),
     // a move's Yes landed: its offer names the agent `id`, in `state`
     yes: (old, id, state = "asked") => moves.set(old, { agent: id, state }),
     // what was asked to change since the last ask
@@ -157,7 +166,9 @@ function page(world, { at = null } = {}) {
       titleOf,
       primaryAgent: () => {
         const first = [...state.agents.values()][0];
-        return first ? { fragment: first.fragment, identity: first.identity } : null;
+        if (first) return { fragment: first.fragment, identity: first.identity };
+        const f = state.fragments.find((x) => x.kind === "agent" && own(x));
+        return f ? { fragment: f.name, identity: null } : null;
       },
       agentsOwnChat: (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null,
       freeLabel: (base) => {
@@ -542,4 +553,75 @@ for (const [where, when, done] of [
       assert.equal(again?.id, world.computer().agents.find((a) => a.fragment === wren.name)?.identity, "Add answers the one it made");
     });
   }
+}
+
+// Reloading home with a connected cloud bot (the only agent on the account,
+// or alongside a hosted agent with an empty chat) must never treat the cloud
+// bot as an unfinished computer agent — even if agent.json was edited after
+// connecting.
+for (const [label, opts] of [
+  ["only agent, with messages", { seeded: false, messages: true, edited: false }],
+  ["only agent, before first message", { seeded: false, messages: false, edited: false }],
+  ["only agent, agent.json edited after connect", { seeded: false, messages: true, edited: true }],
+  ["alongside a hosted agent, before first message", { seeded: true, messages: false, edited: false }],
+  ["alongside a hosted agent, agent.json edited", { seeded: true, messages: false, edited: true }],
+]) {
+  test(`reloading home leaves a connected cloud bot alone (${label})`, async () => {
+    const world = platform({ first: opts.seeded });
+    const grok = world.make("grok", "agent", "Grok");
+    world.files(grok).set("agent.json", opts.edited ? "{}" : JSON.stringify({ runtime: "external", connection: "cloud" }));
+    world.cloud(grok, "connected");
+    const chat = world.make("grok-chat", "chat", "Grok");
+    world.join(chat, "npub1grok");
+    if (opts.messages) Object.assign(world.rows().find((f) => f.name === chat), { preview: "pear", previewAt: 2 });
+    const p = page(world);
+    await p.opened();
+    assert.deepEqual(world.writes(), [], "no writes on reload");
+    assert.equal(p.onboarding.setupChat(), null, "no setup banner in chat");
+    assert.equal(world.computer().agents.some((a) => a.fragment === grok), false, "cloud bot is never assigned to a computer");
+  });
+}
+
+// An unconnected external agent with no chats yet is left untouched when
+// first-run creates a hosted default agent, and Add agent never hijacks an
+// external agent of the same name.
+test("first-run and Add agent never hijack an external agent fragment", async () => {
+  const world = platform({ first: false });
+  const grok = world.make("grok", "agent", "Grok");
+  world.files(grok).set("agent.json", JSON.stringify({ runtime: "external", connection: "cloud" }));
+  const first = page(world);
+  await first.opened();
+  assert.equal(world.computer().agents.some((a) => a.fragment === grok), false, "first-run does not place the external agent");
+  assert.equal(world.computer().agents.length, 1, "first-run makes a separate hosted default agent");
+
+  const second = page(world, { at: "settings" });
+  await second.load();
+  const added = await second.onboarding.addAgent({ name: "Grok", role: "Helper" });
+  assert.notEqual(added.agent, grok, "Add agent makes a new hosted agent instead of taking the external one");
+  assert.equal(world.computer().agents.some((a) => a.fragment === grok), false, "external agent stays off the computer");
+});
+
+// If inspecting an unhosted agent fails transiently, first-run defers instead
+// of assuming it belongs on a computer.
+for (const [what, cut] of [
+  ["agent.json", at(/\/file\?path=agent\.json$/, "GET")],
+  ["cloud bot status", at(/^\/api\/cloud-bots\/[^/]+\/status$/, "GET")],
+]) {
+  test(`first-run defers when ${what} cannot be read for an unhosted agent`, async () => {
+    const world = platform({ first: false });
+    const grok = world.make("grok", "agent", "Grok");
+    world.files(grok).set("agent.json", "{}");
+    world.cloud(grok, "connected");
+    const chat = world.make("grok-chat", "chat", "Grok");
+    world.join(chat, "npub1grok");
+    const p = page(world);
+    await p.load();
+    world.cut(cut);
+    assert.equal(await p.onboarding.owesFirstAgent(), false, "does not start first-run while agent type is unknown");
+    assert.ok(p.onboarding.putOff(), "deferred until the next read");
+    assert.deepEqual(world.writes(), [], "no writes while agent type is unknown");
+    await p.onboarding.resumeFirstRun();
+    assert.deepEqual(world.writes(), [], "still makes no writes once the read succeeds");
+    assert.equal(world.computer().agents.length, 0, "did not assign to computer");
+  });
 }
