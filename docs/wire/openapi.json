@@ -2469,6 +2469,11 @@
             "description": "A post that sends its notice's field (`Notice::field`): what the\nperson typed, as `value` beside `body`'s own fields. Empty, the\nclient posts nothing and says so.",
             "type": "boolean"
           },
+          "grants": {
+            "default": false,
+            "description": "It grants access: a post that shares something or lets a secret go\nto an agent, or the page where that is pressed. A client in another\nsite's page, which could lay controls of its own over it and steer\nthe press (the platform embedded: docs/api.md, \"Embedded\"), takes\nit only in the platform's own tab.",
+            "type": "boolean"
+          },
           "label": {
             "type": "string"
           },

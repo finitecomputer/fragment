@@ -6,6 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { agoShort, inboxNotices, unreadCount, createNotifications, openChangelog } from "../shell/notifications.js";
+import { framedNotice, OWN_TAB } from "../shell/embedded.js";
 
 test("agoShort formats relative notice timestamps cleanly", () => {
   const now = 1_700_000_000_000;
@@ -413,6 +414,60 @@ test("createNotifications renders full Vault detail before Allow and keeps faile
     retryBtn2.click();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(inbox.isOpen(), false, "popover closes once quiet POST action succeeds");
+    inbox.dispose();
+  });
+});
+
+// In another site's page (embedded.js), a person's ask for access is
+// answered in the home's own tab: no Share in the frame, and its link opens
+// a tab of its own, never the shell's own navigation in the frame.
+test("createNotifications, in a frame, answers an ask for access in the home's own tab", async () => {
+  await withFakeDom(async () => {
+    const el = (tag, cls, text) => makeNode(tag, cls || "", text ?? "");
+    const popover = makeNode("div");
+    popover.hidden = true;
+    const opened = [];
+    const asked = {
+      id: "asked:notes--k3x9:npub1kit",
+      kind: "access_asked",
+      quiet: true,
+      read: false,
+      dismissible: false,
+      title: "kit@example.com asks for access to Notes",
+      actions: [
+        { label: "Share as viewer", post: "/api/f/notes--k3x9/invites", body: { email: "kit@example.com", role: "view" }, grants: true },
+        { label: "Share as editor", post: "/api/f/notes--k3x9/invites", body: { email: "kit@example.com", role: "edit" }, grants: true },
+        { label: "Dismiss", post: "/api/access-requests/notes--k3x9/dismiss", body: { requester: "npub1kit" } },
+      ],
+    };
+    const current = [framedNotice(asked, "https://home.example", true)];
+    let inbox = null;
+    inbox = createNotifications({
+      button: makeNode("button"),
+      badge: makeNode("span"),
+      popover,
+      el,
+      api: async () => ({ ok: true }),
+      notices: () => current,
+      changelog: () => null,
+      act: () => assert.fail("nothing is posted from the frame"),
+      openLink: (to) => {
+        opened.push(to);
+        return true;
+      },
+      load: async () => inbox.render(),
+      timers: { setInterval: () => 1, clearInterval: () => {} },
+      now: () => 1_700_000_000_000,
+    });
+    inbox.toggle();
+    const row = findAll(popover, (n) => n.dataset.id === asked.id)[0];
+    const answers = findAll(row, (n) => (n.tagName === "BUTTON" || n.tagName === "A") && n.classList.contains("notif-action")).map((n) => [n.tagName, n.textContent]);
+    assert.deepEqual(answers, [["A", OWN_TAB], ["BUTTON", "Dismiss"]], "no Share in the frame");
+    const link = findAll(row, (n) => n.tagName === "A")[0];
+    assert.deepEqual([link.href, link.target, link.rel], ["https://home.example/", "_blank", "noopener"]);
+    let prevented = false;
+    link.onclick({ preventDefault: () => (prevented = true) });
+    assert.deepEqual([opened, prevented], [[], false], "the browser opens its tab; the shell never navigates the frame");
     inbox.dispose();
   });
 });

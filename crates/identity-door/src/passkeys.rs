@@ -136,6 +136,12 @@ pub struct PasskeysConfig {
     pub state_dir: PathBuf,
     /// The one key (64 hex) whose signed asks make invites, if any.
     pub inviter: Option<String>,
+    /// The one other site's page that may show the sign-in page in a
+    /// frame (finite.chat's, framing a private home: the cell's
+    /// `FRAGMENT_EMBEDDED_BY`), as an origin, if any. Only signing in
+    /// shows there: enrolling, adding a passkey and recovery stay pages
+    /// of their own.
+    pub embedded_by: Option<String>,
 }
 
 /// What an inviter's ask gets.
@@ -363,6 +369,11 @@ impl Passkeys {
     fn account(&self, state: &State, email: &str) -> Result<Account, PasskeyError> {
         let email = email_ok(email).ok_or(PasskeyError::Refused("that is not an email"))?;
         state.by_email(&email).cloned().ok_or(PasskeyError::Refused("no account here has that email: ask for an invite"))
+    }
+
+    /// The page that may frame the sign-in page, if any (`PasskeysConfig`).
+    pub fn embedded_by(&self) -> Option<&str> {
+        self.config.embedded_by.as_deref()
     }
 
     /// Whether `person` (as a sign-in named them) still has an account
@@ -830,7 +841,7 @@ mod tests {
     fn door(name: &str) -> (Passkeys, PathBuf) {
         let d = std::env::temp_dir().join(format!("door-passkeys-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        let p = Passkeys::new(PasskeysConfig { rp_id: "home.example.com".into(), origin: Url::parse("https://home.example.com").unwrap(), rp_name: "Fragment".into(), state_dir: d.clone(), inviter: Some(inviter().pubkey_hex().to_string()) }, SECRET).unwrap();
+        let p = Passkeys::new(PasskeysConfig { rp_id: "home.example.com".into(), origin: Url::parse("https://home.example.com").unwrap(), rp_name: "Fragment".into(), state_dir: d.clone(), inviter: Some(inviter().pubkey_hex().to_string()), embedded_by: None }, SECRET).unwrap();
         (p, d)
     }
 

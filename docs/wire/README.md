@@ -1140,6 +1140,7 @@ out. What a person may do about a notice: `post` its `body` to a platform route 
 | `body` | `any` | optional | The JSON `post` sends (none: `{}`). |
 | `done` | `string` or `null` | optional | What a client may say a moment once the post is taken ("github saved to your Vault"), in the server's words. None: it says nothing of its own, or a word of its own ("Done"). |
 | `field` | `boolean` | optional | A post that sends its notice's field (`Notice::field`): what the person typed, as `value` beside `body`'s own fields. Empty, the client posts nothing and says so. |
+| `grants` | `boolean` | optional | It grants access: a post that shares something or lets a secret go to an agent, or the page where that is pressed. A client in another site's page, which could lay controls of its own over it and steer the press (the platform embedded: docs/api.md, "Embedded"), takes it only in the platform's own tab. |
 | `label` | `string` | required |  |
 | `open` | `string` or `null` | optional | An `https:` page or a `mailto:` address. |
 | `post` | `string` or `null` | optional | A platform path (`/api/computers/{id}/restart`). |
