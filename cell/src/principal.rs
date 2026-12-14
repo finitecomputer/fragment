@@ -290,9 +290,10 @@ impl PrincipalCell {
             List::PATH => {
                 let list: List = decode(&body)?;
                 let rows: Vec<Listed> = self.typed(&format!("{LISTED} ORDER BY fragment"), listed_binds())?;
-                let fragments = rows.into_iter().map(listed).collect::<CellResult<Vec<_>>>()?;
+                let cfg = crate::config::Config::from_env(&self.env);
+                let fragments = rows.into_iter().map(|r| listed(cfg.shareable, r)).collect::<CellResult<Vec<_>>>()?;
                 let kind = if list.agent { fragment_proto::IdentityKind::Agent } else { fragment_proto::IdentityKind::Person };
-                reply::<List>(Ok(FragmentList { fragments, limits: Some(crate::config::Config::from_env(&self.env).uploads_for(kind)) }))
+                reply::<List>(Ok(FragmentList { fragments, limits: Some(cfg.uploads_for(kind)) }))
             }
             SetOwn::PATH => {
                 self.set_own(decode(&body)?)?;
@@ -824,7 +825,8 @@ impl PrincipalCell {
                 let mut binds = listed_binds();
                 binds.push(serde_json::to_string(&named).expect("names serialize").into());
                 let rows: Vec<Listed> = self.typed(&format!("{LISTED} AND fragment IN (SELECT value FROM json_each(?)) ORDER BY fragment"), binds)?;
-                rows.into_iter().map(listed).collect::<CellResult<Vec<_>>>()?
+                let shareable = crate::config::Config::from_env(&self.env).shareable;
+                rows.into_iter().map(|r| listed(shareable, r)).collect::<CellResult<Vec<_>>>()?
             }
         };
         assert!(fragments.len() <= limits::SEARCH_FRAGMENTS_MAX, "a search answers a bounded page");
@@ -933,10 +935,12 @@ fn listed_binds() -> Vec<SqlStorageValue> {
     vec![SqlStorageValue::Integer(i64::from(limits::LISTED_UNREAD_MAX))]
 }
 
-/// A row as a list shows it.
-fn listed(r: Listed) -> CellResult<ListedFragment> {
+/// A row as a list shows it, its sharing's visibility as the deployment
+/// serves it (`shareable`: a private home's is members only, whatever its
+/// owner set, which the row keeps).
+fn listed(shareable: fragment_core::permit::Shareable, r: Listed) -> CellResult<ListedFragment> {
     let sharing = match r.sharing.as_deref().map(crate::json_text::<Sharing>) {
-        Some(Ok(s)) => Some(s),
+        Some(Ok(s)) => Some(Sharing { visibility: shareable.served(s.visibility), ..s }),
         Some(Err(e)) => return Err(CellError::host(format!("{}'s stored sharing: {e}", r.name))),
         None => None,
     };

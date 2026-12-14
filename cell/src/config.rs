@@ -109,6 +109,13 @@ pub struct Config {
     /// (finite_agent.rs). Off, its route is none, and its class and module
     /// are deployed and never used (Paul, 2026-12-09: dark in production).
     pub platform_agents: bool,
+    /// `FRAGMENT_SHARING=members` (a private home's, FIN-1254): nothing
+    /// here is shared beyond its members. Every fragment is served as
+    /// members only, whatever its owner set before, a new app is made so,
+    /// and its link and public are refused (`fragment_core::permit::
+    /// Shareable`; reach.rs `beyond_members`). Unset, each is shared as its
+    /// owner sets it; any other value is a broken deploy.
+    pub shareable: fragment_core::permit::Shareable,
     /// `FRAGMENT_EGRESS_ALLOW` (the deploy config's `egress_allow`, comma
     /// separated): the local hosts an operator opens to jobs, push
     /// endpoints and subscriptions (a self-hosted org's intranet), never
@@ -711,6 +718,7 @@ impl Config {
             poll_interval_ms: var(env, "FRAGMENT_POLL_INTERVAL_S").and_then(|s| s.parse::<i64>().ok()).filter(|s| *s >= 1).unwrap_or(300) * 1000,
             egress_local,
             platform_agents: var(env, "FRAGMENT_PLATFORM_AGENTS").is_some_and(|v| v == "on"),
+            shareable: fragment_core::permit::Shareable::parse(var(env, "FRAGMENT_SHARING").as_deref()).unwrap_or_else(|e| panic!("{e}")),
             egress_allow,
             delivery_retry_s: pinned_retry_s.unwrap_or(10),
             delivery_retry_max_s: pinned_retry_s.unwrap_or(3600),

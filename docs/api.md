@@ -919,6 +919,19 @@ come to one answer, the fragment's own (`link_shut` in cell/src/reach.rs):
 refuses `link` and `public` with it, its status says it (`linkShut`), and
 the sheet shows it, never deciding for itself.
 
+**A private home shares nothing beyond its members** (FIN-1254, gap 6;
+Paul, 2026-12-11: "Public apps shouldn't be on the home they should be on
+finite.place"). A deployment with `FRAGMENT_SHARING=members` (a home's
+release sets it) serves every fragment as `members`, whatever its owner
+set, at every address (`fragment_core::permit::Shareable::served`, read
+where the cell reads its visibility), so no link opens one and none is
+public. A new app is made `members`; `link` and `public` are 403 `reason:
+members_only_here` from its visibility, a create that asks for one (which
+makes nothing) and the sheet's form. Its status says `membersOnlyHere`,
+the sheet has no switch and says why, and the app and the CLI offer no
+link. What its owner set is kept, not rewritten: without the setting,
+each is served as its owner last set it.
+
 **"Only you" or "Shared"** (FIN-615 PR 18). Each fragment says which,
 derived as it is read and never kept. It's "Only you" when its owner's
 list row says `onlyYou` (`Sharing::only_you`: members only, with no one
