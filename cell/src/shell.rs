@@ -132,17 +132,23 @@ pub async fn page(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResu
     // its fragments' origin, `{name}` in it (fragment_templates::ORIGIN_BLANK)
     let origin = cfg.origin(url, fragment_templates::ORIGIN_NAME);
     let filled = fragment_templates::shell_page(text, &crate::levers::answered_release(cfg, req), cfg.deployed_at, &origin);
+    let shown = cfg.shown();
     let h = Headers::new();
     h.set("content-type", "text/html; charset=utf-8")?;
     h.set("cache-control", "no-store")?;
     h.set(
         "content-security-policy",
         &format!(
-            "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src {}; manifest-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'",
-            frame_src(cfg, url)
+            "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src {}; manifest-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors {}",
+            frame_src(cfg, url),
+            shown.shell(),
         ),
     )?;
-    h.set("x-frame-options", "DENY")?;
+    // shown in no frame, or in its embedder's page alone (`Shown`), which
+    // `X-Frame-Options` cannot name
+    if !shown.embedded() {
+        h.set("x-frame-options", "DENY")?;
+    }
     // a page that opens it in a window keeps no hold on it, as on every platform page
     h.set("cross-origin-opener-policy", "same-origin")?;
     h.set("referrer-policy", "strict-origin-when-cross-origin")?;

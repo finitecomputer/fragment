@@ -751,6 +751,7 @@ out. `GET /api/f/<name>/status` (viewer and up).
 | `inboxToken` | `string` or `null` | required | Editors and up see the inbox token. |
 | `kind` | [`FragmentKind`](#fragmentkind) | required | What it is, as its live `fragment.json` last said (an app until it has), and its title, its face's (`PUT /api/f/{name}/face`). |
 | `linkShut` | [`LinkShut`](#linkshut) or `null` | optional | Why its link and public stay shut, if they do (`LinkShut`): the reason its visibility refuses them with, which its share sheet shows. Left out while they may open it. |
+| `membersOnlyHere` | `boolean` | optional | This deployment shares nothing beyond its members (`FRAGMENT_SHARING=members`: a private home, FIN-1254): its `visibility` is `members` whatever its owner set before, and link and public are refused (`Reason::MembersOnlyHere`), so a client offers neither. Add-only: left out when false. |
 | `name` | `string` | required |  |
 | `npub` | `string` | required |  |
 | `owner` | `string` | required |  |
@@ -1140,6 +1141,7 @@ out. What a person may do about a notice: `post` its `body` to a platform route 
 | `body` | `any` | optional | The JSON `post` sends (none: `{}`). |
 | `done` | `string` or `null` | optional | What a client may say a moment once the post is taken ("github saved to your Vault"), in the server's words. None: it says nothing of its own, or a word of its own ("Done"). |
 | `field` | `boolean` | optional | A post that sends its notice's field (`Notice::field`): what the person typed, as `value` beside `body`'s own fields. Empty, the client posts nothing and says so. |
+| `grants` | `boolean` | optional | It grants access: a post that shares something or lets a secret go to an agent, or the page where that is pressed. A client in another site's page, which could lay controls of its own over it and steer the press (the platform embedded: docs/api.md, "Embedded"), takes it only in the platform's own tab. |
 | `label` | `string` | required |  |
 | `open` | `string` or `null` | optional | An `https:` page or a `mailto:` address. |
 | `post` | `string` or `null` | optional | A platform path (`/api/computers/{id}/restart`). |
@@ -1376,9 +1378,9 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 
 ### `Reason`
 
-out, open. A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.
+out, open. A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.
 
-Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`.
+Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`, `members_only_here`.
 
 ### `Report`
 

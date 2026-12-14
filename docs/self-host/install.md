@@ -1847,42 +1847,38 @@ home folder in the path, as in Step 11:
   ]
 ```
 
-The placer reads its settings only when it starts, and Fragment must not
-be running while it restarts. In a quiet hour, since awake agents pause
-for a minute, in the box:
+The placer reads its settings only when it starts. Restart it in a
+quiet hour, in the box, with Fragment running:
 
 ```sh
 sudo jq -e . /etc/sandcastle-placer/placer.json >/dev/null \
-  && sudo systemctl stop fragment-box \
   && sudo systemctl restart sandcastle-placer \
   && sleep 10 \
-  && /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
-  && sudo systemctl start fragment-box
+  && /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc
 ```
 
-Agents' computers keep running while Fragment is stopped, and each agent
-takes its own back when Fragment starts.
+Awake agents' computers keep running while the placer restarts, and
+their agents pause for a few seconds
+([operate.md](operate.md#start-stop-and-restart)).
 
 **Check:**
 
 - `check` prints a line for each Mac: `machine studio-a (this Mac): up`,
   and `machine studio-b (over the tailnet): up`, each with its room for
   computers;
-- within 10 minutes, Studio A copies the agents' system image to Studio
-  B. From then on, each computer starts on the Mac with the most room.
-  Wake a few agents (open their chats), then run `check` again: it
-  counts the computers placed on each Mac.
+- within 10 minutes, Studio A has Studio B download the agents' system
+  image, which can take up to half an hour. From then on, a computer
+  starts again on the Mac it ran on last while that Mac has room, and
+  otherwise on the Mac with the most room. A person's agents share one
+  computer, and one that has never run goes to the Mac with the most
+  room. So have someone who has never used an agent make one and open
+  its chat, then run `check` again: it counts the computers placed on
+  each Mac.
 
 ### Taking a Mac out
 
-In the box on Studio A, in a quiet hour: remove the Mac's line from
-`engines` in `/etc/sandcastle-placer/placer.json`, then run the same
-`jq … && systemctl stop … && systemctl restart sandcastle-placer …`
-commands as above. Its computers start again on the Macs that remain,
-each from its last save, the next time its agent is used. Delete its
-secret from `~/fragment-box/secrets/`.
-
-Then, on that Mac, stop its VM and keep it from starting again:
+In a quiet hour, first stop the Mac's VM, on that Mac, and keep it from
+starting again:
 
 ```sh
 sudo launchctl bootout system/chat.finite.fragment-computers-vm
@@ -1890,6 +1886,17 @@ sudo launchctl bootout system/chat.finite.fragment-computers-pf
 sudo rm /Library/LaunchDaemons/chat.finite.fragment-computers-vm.plist /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
 ```
 
-Remove its rules from your tailnet policy.
+Its computers end with its VM, so none runs in two places. After up to
+2 minutes, those that were at work or always on start again on a Mac
+that remains, from their last saves. The others start there the next
+time their agents are used.
+
+Then, in the box on Studio A, remove the Mac's line from `engines` in
+`/etc/sandcastle-placer/placer.json`, and run the same `jq … &&
+systemctl restart sandcastle-placer …` commands as above. Delete its
+secret from `~/fragment-box/secrets/`. In your tailnet policy, remove
+the two rules for its computers: port 7300 from Studio A's rule to it,
+and its own rule to Studio A ([prepare.md](prepare.md#tailscale)). If
+it holds your backups, keep its `hosts` entry and port 22.
 
 **Check:** `check` no longer names it.
