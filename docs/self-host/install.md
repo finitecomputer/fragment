@@ -1847,21 +1847,19 @@ home folder in the path, as in Step 11:
   ]
 ```
 
-The placer reads its settings only when it starts, and Fragment must not
-be running while it restarts. In a quiet hour, since awake agents pause
-for a minute, in the box:
+The placer reads its settings only when it starts. Restart it, in the
+box, with Fragment running:
 
 ```sh
 sudo jq -e . /etc/sandcastle-placer/placer.json >/dev/null \
-  && sudo systemctl stop fragment-box \
   && sudo systemctl restart sandcastle-placer \
   && sleep 10 \
-  && /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
-  && sudo systemctl start fragment-box
+  && /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc
 ```
 
-Agents' computers keep running while Fragment is stopped, and each agent
-takes its own back when Fragment starts.
+Agents' computers keep running while the placer restarts, and awake
+agents pause for a few seconds
+([operate.md](operate.md#start-stop-and-restart)).
 
 **Check:**
 
@@ -1875,14 +1873,8 @@ takes its own back when Fragment starts.
 
 ### Taking a Mac out
 
-In the box on Studio A, in a quiet hour: remove the Mac's line from
-`engines` in `/etc/sandcastle-placer/placer.json`, then run the same
-`jq … && systemctl stop … && systemctl restart sandcastle-placer …`
-commands as above. Its computers start again on the Macs that remain,
-each from its last save, the next time its agent is used. Delete its
-secret from `~/fragment-box/secrets/`.
-
-Then, on that Mac, stop its VM and keep it from starting again:
+In a quiet hour, first stop the Mac's VM, on that Mac, and keep it from
+starting again:
 
 ```sh
 sudo launchctl bootout system/chat.finite.fragment-computers-vm
@@ -1890,6 +1882,15 @@ sudo launchctl bootout system/chat.finite.fragment-computers-pf
 sudo rm /Library/LaunchDaemons/chat.finite.fragment-computers-vm.plist /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
 ```
 
-Remove its rules from your tailnet policy.
+Its computers end with its VM, so none runs in two places. An agent
+whose computer was awake there waits up to 2 minutes, then its computer
+starts again on a Mac that remains, from its last save. The others start
+there the next time their agents are used.
+
+Then, in the box on Studio A, remove the Mac's line from `engines` in
+`/etc/sandcastle-placer/placer.json`, and run the same `jq … &&
+systemctl restart sandcastle-placer …` commands as above. Delete its
+secret from `~/fragment-box/secrets/`, and remove its rules from your
+tailnet policy.
 
 **Check:** `check` no longer names it.

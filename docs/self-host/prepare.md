@@ -14,7 +14,8 @@ more agents can be awake at once ([Hardware](#hardware) says how many).
 Studio A starts each computer on the Mac with the most room for it. A
 computer on a Mac that goes away starts again on another Mac, from its
 last save. An added Mac keeps no data of its own: only the computers
-running on it.
+running on it. Give it to Fragment alone, with nobody using it as a
+desktop ([Hardware](#hardware) says why).
 
 You can add a Mac at any time after the install
 ([install.md](install.md#another-mac-for-agents-computers)), and take
@@ -135,7 +136,15 @@ and how.
   its computers' budget is that VM's memory less 4 GB, since nothing else
   runs there. It runs at most 16 computers too. So a second Mac Studio
   with 128 GB adds 16 agents awake at once: enough for about 100 people
-  in all.
+  in all: Studio A counts each added Mac's budget as room for
+  computers.
+
+  Keep each Mac you add for Fragment alone: nobody signed in at its
+  desktop, and no other apps. Its macOS needs the 16 GB the VM leaves
+  it, so don't give the VM more. On a test Mac whose macOS ran short of
+  memory, with a desktop session open, pages in agents' browsers there
+  loaded 10 to 25 times slower than on a Mac with memory to spare. A
+  Mac with 32 GB adds room for two computers; one with less adds none.
 - **Disk.** The box needs 64 GB for agents' system images (a few GB for
   each release it has run), plus
   about 20 GB per person, and should stay under 70% full. So give it 64

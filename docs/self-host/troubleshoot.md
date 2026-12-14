@@ -445,19 +445,21 @@ The next stop takes the new unit, even with Fragment running.
 Restarting the engine stops every awake computer.
 
 **Fix:** none needed. Each computer starts again from its last save the
-next time it's used. To change the engine or the placer on purpose, stop
-Fragment first ([operate.md](operate.md#start-stop-and-restart)).
+next time it's used. To restart the engine on purpose, stop Fragment
+first ([operate.md](operate.md#start-stop-and-restart)). Restarting the
+placer doesn't stop any computer.
 
 ### Every agent that was awake shows its computer "Won't start"
 
-**Cause:** the placer restarted, or stopped, while Fragment ran.
-Fragment read that as the end of each awake computer and started each
+**Cause:** the placer was down for more than 10 minutes while Fragment
+ran. Fragment counted each awake computer as ended and started each
 again, but the old copies still run, so each new start is refused.
 
-**Fix:** each person whose computer shows it opens Settings, Computer,
-and presses **Restart computer**. Their computer starts again within
-seconds, from its last save. Restarting Fragment doesn't do it. Before
-you restart the placer yourself, stop Fragment
+**Fix:** once the placer answers again, each person whose computer
+shows it opens Settings, Computer, and presses **Restart computer**.
+Their computer starts again within seconds, from its last save.
+Restarting Fragment doesn't do it. While the placer is down, stop
+Fragment before 10 minutes pass
 ([operate.md](operate.md#start-stop-and-restart)).
 
 ### Fragment won't start, and its log names `/run/sandcastle-placer/engine.sock`
@@ -471,7 +473,7 @@ can't be read, fix `/etc/sandcastle-placer/placer.json`: `sudo jq -e .
 /etc/sandcastle-placer/placer.json` names the place JSON breaks, and the
 log names a setting it refuses. Then `sudo systemctl restart
 sandcastle-placer`, and Fragment starts within a minute. If the placer
-stopped while Fragment ran, see also
+was down for more than 10 minutes while Fragment ran, see also
 [Every agent that was awake shows its computer "Won't start"](#every-agent-that-was-awake-shows-its-computer-wont-start).
 
 If the log names `/var/lib/sandcastle-placer/state.json`, the placer's
@@ -496,9 +498,10 @@ from their last saves. Send the moved file to Finite.
 ### A Mac you added doesn't answer
 
 `fragment-box check` warns `machine studio-b (over the tailnet) doesn't
-answer`. No computer starts there while it doesn't. Its computers' agents
-wait up to 2 minutes, then their computers start again on another Mac,
-each from its last save.
+answer`. No computer starts there while it doesn't. Agents whose
+computers were awake there wait up to 2 minutes, then their computers
+start again on another Mac, each from its last save. A computer that was
+asleep starts on another Mac without waiting.
 
 **Cause and fix:** look, in this order:
 
