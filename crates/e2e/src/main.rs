@@ -1824,9 +1824,13 @@ fn approve_login(api: &Api, pending: &Value) -> Result<()> {
     let code = pending["code"].as_str().context("a pending login answers its code")?;
     anyhow::ensure!(pending["url"] == format!("{}/cli", api.base), "a pending login names the platform's /cli, plain: {pending}");
     let session = api.sign_in(&cli_email(npub)?)?;
-    let typed = api.type_code(&session, code)?;
+    approve_code(api, &session, code)
+}
+
+fn approve_code(api: &Api, session: &str, code: &str) -> Result<()> {
+    let typed = api.type_code(session, code)?;
     anyhow::ensure!(typed.status == 200, "typing the code: {typed}");
-    let added = api.add_code(&session, code)?;
+    let added = api.add_code(session, code)?;
     anyhow::ensure!(added.status == 200, "adding its key: {added}");
     Ok(())
 }
