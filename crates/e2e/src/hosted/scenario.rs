@@ -847,6 +847,27 @@ case "$HOME" in
         Ok(())
     }
     #[test]
+    fn world_target_path_resolves_explicit_and_receipt_landing_paths() -> Result<()> {
+        let base = "https://sc-abc.example.org";
+        let facts_cli = json!({"url": format!("{base}/cli")});
+        let facts_apps = json!({"url": format!("{base}/apps")});
+        assert_eq!(world_target_path(&facts_cli, base, None)?, "/cli");
+        assert_eq!(world_target_path(&facts_apps, base, None)?, "/apps");
+        assert_eq!(world_target_path(&facts_apps, base, Some("/cli"))?, "/cli");
+        assert_eq!(world_target_path(&facts_cli, base, Some("/apps"))?, "/apps");
+        for bad in ["https://elsewhere.invalid/cli", "http://sc-abc.example.org/cli", ""] {
+            assert!(world_target_path(&json!({"url": bad}), base, None).is_err(), "{bad:?}");
+        }
+        for bad_override in ["", "cli", "//elsewhere.invalid/cli", "/\\evil"] {
+            assert!(world_target_path(&facts_apps, base, Some(bad_override)).is_err(), "{bad_override:?}");
+        }
+        let expr = world_ready_expr(base)?;
+        assert!(expr.contains("still-loading") && expr.contains("/auth/") && expr.contains("Not signed in"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs Chrome"]
     fn world_capture_handles_shell_standalone_receipt_and_rejects_unauth() -> Result<()> {
         let dir = scratch()?;
         let server = Server::start(0, Arc::new(move |req| {
@@ -898,10 +919,6 @@ case "$HOME" in
         let base = format!("http://127.0.0.1:{}", server.port);
         let facts_cli = json!({"url": format!("{base}/cli")});
         let facts_apps = json!({"url": format!("{base}/apps")});
-        assert_eq!(world_target_path(&facts_cli, &base, None)?, "/cli");
-        assert_eq!(world_target_path(&facts_apps, &base, None)?, "/apps");
-        assert_eq!(world_target_path(&facts_apps, &base, Some("/cli"))?, "/cli");
-        assert!(world_target_path(&json!({"url": "https://elsewhere.invalid/cli"}), &base, None).is_err());
 
         let mut browser = browser::Browser::launch_mode(&dir, &[], None, true)?.context("browser unavailable")?;
         let capture_file = dir.join("capture.png");
