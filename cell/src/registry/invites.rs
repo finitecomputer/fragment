@@ -189,14 +189,14 @@ impl RegistryCell {
         // a deployment that sends no mail (a self-hosted box) still shares:
         // the invite waits unmailed, and its person sees it among their
         // notices (`NoticesOf`), as an org's offer is when its mail fails
-        if self.cfg.mail_from.is_some() {
+        if self.cfg.mailing().from.is_some() {
             // the platform's own page, where its person accepts it, then
             // opens the fragment (auth.rs `/auth/fragment`, FIN-502): never
             // the fragment's address, which is no one's to open until they do
             let link = format!("{}/auth/fragment?name={}", self.cfg.platform(), i.fragment);
             let days = limits::INVITE_TTL_S / (24 * 3600);
             let invite = mail::invite(&i.email, &from, &i.title, i.role == Role::Editor, &link, days);
-            if let Err(e) = crate::mail::send(&self.env, self.cfg, &invite).await {
+            if let Err(e) = crate::mail::send(&self.env, self.cfg.mailing(), &invite).await {
                 self.exec(
                     "DELETE FROM invites_waiting WHERE email = ? AND fragment = ? AND expires_at = ?",
                     vec![i.email.as_str().into(), i.fragment.as_str().into(), SqlStorageValue::Integer(i.expires_at)],

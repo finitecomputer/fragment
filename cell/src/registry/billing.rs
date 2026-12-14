@@ -537,7 +537,7 @@ impl RegistryCell {
         let row = self.billing_row(&b.org)?.ok_or_else(|| not_found(format!("no org {}", b.org)))?;
         let id = row.subscription.ok_or_else(|| CellError::invalid(format!("{} has no subscription: it is in no trial", b.org)))?;
         let path = format!("/v1/subscriptions/{id}");
-        let stripe = crate::stripe::client(&self.env, self.cfg).await?;
+        let stripe = crate::stripe::client(&self.env, &self.cfg.stripe).await?;
         let sub: Subscription = stripe.get(&path).await?;
         if !core_stripe::ours(&sub.metadata, self.cfg.stripe_deployment()) {
             return Err(CellError::host(format!("{}'s subscription {id} is not this deployment's", b.org)));
@@ -664,7 +664,7 @@ impl RegistryCell {
         if due.is_empty() {
             return Ok(());
         }
-        let stripe = crate::stripe::client(&self.env, self.cfg).await?;
+        let stripe = crate::stripe::client(&self.env, &self.cfg.stripe).await?;
         // bounded: at most RECONCILE_BATCH orgs a run
         for d in due {
             let fetched = stripe.get::<fragment_core::stripe::Subscription>(&format!("/v1/subscriptions/{}", d.subscription)).await;

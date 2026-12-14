@@ -46,7 +46,7 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// on 2026-12-03, the object and what it reaches. The cell's whole `Config`
 /// would add only 20 KB here (the object reads the catalog, the models and
 /// the price book itself), so a guard holds it to `config::Computer`
-/// (guards.rs, `the_computer_reads_its_own_settings`), not this budget.
+/// (guards.rs, `objects_read_their_own_settings`), not this budget.
 /// 1.90 MB on 2026-12-08, once its lines went through `diagnose` (FIN-1108,
 /// #1793) and serde_json became 1.0.157 (#1783): each fit alone, together
 /// 1,977 bytes past 1.9 MB.
