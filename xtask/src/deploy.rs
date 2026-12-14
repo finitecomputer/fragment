@@ -32,6 +32,8 @@
 //! (`fragment_suffix`), each a zone's own name, so its routes are in two
 //! zones (or one, named twice), each in its host's.
 
+pub(crate) mod preview;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -55,6 +57,9 @@ struct Deployment {
     /// A branch deployment's zone, which its routes are on: its platform is
     /// `<branch>.<zone>`. A deployment of its own names none (refused).
     zone: Option<String>,
+    /// Opt in per registered connection. No own-key, login or production redirects.
+    #[serde(default)]
+    preview_oauth: Vec<String>,
     /// The platform's host and the fragments' suffix, for a deployment of
     /// its own (production: `fragment.club`, `fragment.boats`): each a
     /// zone's own name on the account (the same one, for one zone for
@@ -652,6 +657,10 @@ struct Route {
 }
 
 fn names(d: &Deployment, branch: Option<&str>) -> Result<Names> {
+    if !d.preview_oauth.is_empty() {
+        let managed = branch.is_some_and(preview::managed_branch);
+        anyhow::ensure!(managed && d.zone.as_deref() == Some("finite.build"), "preview_oauth requires a managed Branch Preview on finite.build");
+    }
     match (branch, &d.platform_host, &d.fragment_suffix) {
         (Some(b), None, None) => {
             anyhow::ensure!(valid_branch(b), "a branch is 1-16 of a-z, 0-9 and single dashes inside, not {b:?}");
@@ -750,6 +759,10 @@ fn read_test_secret(file: &Path) -> Result<String> {
 }
 
 fn load(config: &Path) -> Result<Deployment> {
+    load_at(config, &devstack::repo_root())
+}
+
+fn load_at(config: &Path, root: &Path) -> Result<Deployment> {
     let mut v = read_json(config)?;
     for (field, now) in FIELDS_GONE {
         if v.get(field).is_some() {
@@ -760,7 +773,7 @@ fn load(config: &Path) -> Result<Deployment> {
     // this checkout: the release's own, never a deployment's copy
     // (devstack::rows)
     if let Some(named) = v.get("providers").and_then(Value::as_array) {
-        let rows = devstack::rows::resolved(named, &devstack::repo_root()).with_context(|| format!("check {}", config.display()))?;
+        let rows = devstack::rows::resolved(named, root).with_context(|| format!("check {}", config.display()))?;
         v["providers"] = Value::Array(rows);
     }
     let d: Deployment = serde_json::from_value(v).with_context(|| format!("parse {}", config.display()))?;
@@ -898,6 +911,9 @@ fn args(rest: &[String]) -> Result<Args> {
 /// first, or (`--no-build`) the one built already, of this very commit.
 enum Shipped {
     Builds,
+    /// Only the managed preview child can build this. Even another valid
+    /// devstack build in the same checkout must not substitute its files.
+    PreviewDev(devstack::built::Mark),
     /// CI's: the release's build its e2e ran (ci.yml, `e2e-build`'s
     /// artifact), shipped as it was made. A build of another commit, or of
     /// a tree with changes, is refused (built.rs, `release_from`): its
@@ -934,6 +950,11 @@ impl Shipped {
     fn check(&self, root: &Path, build: &Path) -> Result<devstack::built::Mark> {
         Ok(match self {
             Shipped::Builds => devstack::built::release(build)?,
+            Shipped::PreviewDev(expected) => {
+                let mark = devstack::built::mark_of(build)?;
+                anyhow::ensure!(mark.profile == crate::build::Profile::Dev.name() && &mark == expected, "branch preview build changed before upload");
+                mark
+            }
             Shipped::Built { commit } => {
                 let now = crate::build::checkout_commit_at(root);
                 anyhow::ensure!(
@@ -951,7 +972,7 @@ impl Shipped {
     /// checkout's.
     fn release(&self, root: &Path, build: &Path) -> Result<Release> {
         match self {
-            Shipped::Builds => release_at(root),
+            Shipped::Builds | Shipped::PreviewDev(_) => release_at(root),
             Shipped::Built { commit } => {
                 self.check(root, build)?;
                 release_of(&short_commit(root, commit)?, false)
@@ -1462,11 +1483,21 @@ pub fn stripe(rest: &[String]) -> Result<()> {
 }
 
 pub fn deploy(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only: pinned, preview_images, no_build } = args(rest)?;
+    deploy_with(args(rest)?, None)
+}
+
+fn deploy_with(args: Args, preview: Option<preview::Publish>) -> Result<()> {
+    let Args { config, branch, pinned_only: pinned, preview_images, no_build } = args;
     let root = devstack::repo_root();
     let build = devstack::cell_dir().join("build");
-    let shipped = Shipped::of(no_build, &root, &build)?;
+    let mut shipped = Shipped::of(no_build, &root, &build)?;
     let mut d = load(&config)?;
+    if let Some(request) = &preview {
+        let branch = branch.as_deref().filter(|b| preview::managed_branch(b)).context("expected a managed preview branch")?;
+        anyhow::ensure!(pinned && preview_images.is_empty() && d.test_secret_file.is_some(), "expected a pinned branch preview with test levers");
+        d = preview::branch_settings(d, branch)?;
+        request.check(&root)?;
+    }
     for (name, digest) in &preview_images {
         preview_image(&mut d, name, digest)?;
     }
@@ -1499,10 +1530,17 @@ pub fn deploy(rest: &[String]) -> Result<()> {
             .context("deploy: refused before anything was built or changed; deploy again once the image is ready")?;
     }
     if let Shipped::Builds = shipped {
-        crate::build()?;
+        if preview.as_ref().is_some_and(|p| p.profile == crate::build::Profile::Dev) {
+            shipped = Shipped::PreviewDev(crate::build::cell_mark(crate::build::Profile::Dev)?);
+        } else {
+            crate::build()?;
+        }
     }
     // before the config is rendered and anything remote changes
     let mut release = shipped.release(&root, &build)?;
+    if let Some(request) = &preview {
+        release.id = request.check(&root)?;
+    }
     // CI released no CLI for these inputs: the one finite.chat ships now,
     // so this deployment's `/cli/` install still fetches an exact published
     // release (a production deploy whose release failed keeps the one
@@ -1535,7 +1573,12 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     let admin_config = dir.join("admin.json");
     fs::write(&admin_config, serde_json::to_string_pretty(&admin)?)?;
     let admin_made = script_exists(&api, &n.admin)?;
-    let cleaner = cleaner_config(&cell, &n, &devstack::repo_root())?;
+    let mut cleaner = cleaner_config(&cell, &n, &devstack::repo_root())?;
+    if preview.is_some() {
+        // No public route. A managed preview verifies this binding via the
+        // Worker settings API alongside the cell and admin health probes.
+        cleaner["vars"] = json!({"FRAGMENT_DEPLOY_ID": deploy_id});
+    }
     let cleaner_config = dir.join("cleaner.json");
     fs::write(&cleaner_config, serde_json::to_string_pretty(&cleaner)?)?;
     let platform_url = format!("https://{}", n.platform_host);
@@ -1564,6 +1607,9 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     // try has read it (devstack's built.rs)
     let reading = devstack::built::reading(&build)?;
     shipped.check(&root, &build)?;
+    if let Some(request) = &preview {
+        anyhow::ensure!(request.check(&root)? == *deploy_id, "branch preview changed before upload");
+    }
     // the disks' cleaner Worker first, whole, before anything the release
     // before can't undo (a branch's Stripe endpoint made anew, below): it
     // binds the bucket alone, and the cell binds it. An older cell calls it
@@ -1802,6 +1848,13 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     // its `ADMIN` and `CLEANER` bindings name this deployment's Workers, never another's
     devstack::pair_admin(&mut cell, &mut devstack::read_admin_config(&root.join("cell"))?, &n.admin)?;
     devstack::pair_cleaner(&mut cell, &mut devstack::read_cleaner_config(&root.join("cell"))?, &n.cleaner)?;
+    if !d.preview_oauth.is_empty() {
+        let branch = n.label_suffix.as_deref().and_then(|s| s.strip_prefix("--")).context("expected a Branch Preview")?;
+        cell["services"].as_array_mut().context("expected service bindings")?.push(json!({
+            "binding": "PREVIEW_CALLBACKS", "service": "fragment-branch-connections",
+            "entrypoint": "Register", "props": {"branch":branch}
+        }));
+    }
     Ok(cell)
 }
 
@@ -1869,6 +1922,14 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     }
     // the catalog in parts, each a variable's (`catalog::part_var`)
     let (catalog, _) = catalog_of(d)?;
+    if !d.preview_oauth.is_empty() {
+        let mut callbacks = BTreeMap::new();
+        for name in &d.preview_oauth {
+            anyhow::ensure!(catalog.get(name).is_some_and(|p| p.connection_oauth.is_some()), "preview_oauth needs a configured OAuth connection: {name}");
+            anyhow::ensure!(callbacks.insert(name, preview::shared_callback(name)).is_none(), "duplicate preview_oauth provider: {name}");
+        }
+        v.insert("FRAGMENT_PREVIEW_CALLBACKS".into(), json!(serde_json::to_string(&callbacks)?));
+    }
     for (i, part) in catalog.parts(WORKER_VAR_MAX_BYTES).map_err(|e| anyhow::anyhow!("providers: {e}"))?.into_iter().enumerate() {
         v.insert(fragment_core::catalog::part_var(i + 1), Value::String(part));
     }
@@ -1910,8 +1971,20 @@ fn vars_fit(vars: &serde_json::Map<String, Value>) -> Result<()> {
 /// no route, no workers.dev or preview URL: the cell's binding alone
 /// reaches it. Its store secrets (`Bound::admin`: the logs' read key) are
 /// bound in the store `store_id`, and are the cell's no more.
+fn cell_for_pairing(cell: &Value) -> Value {
+    let mut base = cell.clone();
+    if let Some(services) = base.get_mut("services").and_then(Value::as_array_mut) {
+        services.retain(|s| {
+            !(s["binding"] == "PREVIEW_CALLBACKS"
+                && s["service"] == "fragment-branch-connections"
+                && s["entrypoint"] == "Register")
+        });
+    }
+    base
+}
+
 fn admin_config(d: &Deployment, cell: &Value, n: &Names, store_id: &str, root: &Path) -> Result<Value> {
-    let mut cell = cell.clone();
+    let mut cell = cell_for_pairing(cell);
     let mut admin = devstack::read_admin_config(&root.join("cell"))?;
     devstack::pair_admin(&mut cell, &mut admin, &n.admin)?;
     let a = admin.as_object_mut().context("cell/wrangler.admin.jsonc is an object")?;
@@ -1934,7 +2007,7 @@ fn admin_config(d: &Deployment, cell: &Value, n: &Names, store_id: &str, root: &
 /// and its blobs' bucket alone (devstack `pair_cleaner`), and its logs as
 /// the cell's. No route, variable or secret: it reads none.
 fn cleaner_config(cell: &Value, n: &Names, root: &Path) -> Result<Value> {
-    let mut cell = cell.clone();
+    let mut cell = cell_for_pairing(cell);
     let mut cleaner = devstack::read_cleaner_config(&root.join("cell"))?;
     devstack::pair_cleaner(&mut cell, &mut cleaner, &n.cleaner)?;
     let c = cleaner.as_object_mut().context("cell/wrangler.cleaner.jsonc is an object")?;
@@ -2277,6 +2350,7 @@ mod tests {
     fn deployment(platform: Option<&str>, suffix: Option<&str>) -> Deployment {
         Deployment {
             account_id: "acct".into(),
+            preview_oauth: vec![],
             zone: (platform.is_none() && suffix.is_none()).then(|| "finite.place".into()),
             platform_host: platform.map(str::to_string),
             fragment_suffix: suffix.map(str::to_string),
@@ -2316,6 +2390,42 @@ mod tests {
         let path = dir.join("deploy.jsonc");
         fs::write(&path, body.to_string()).unwrap();
         path
+    }
+
+    #[test]
+    fn shared_callbacks_are_only_for_selected_connections_on_managed_dev_hosts() {
+        let root = devstack::repo_root();
+        let mut d = deployment(None, None);
+        d.zone = Some("finite.build".into());
+        d.providers = devstack::rows::resolved(&[json!({"row":"google", "key":"test-google", "client_id":"test-client"})], &root).unwrap();
+        let branch = "sc-012345abcdef";
+        let render = |d: &Deployment| worker_config(d, &names(d, Some(branch)).unwrap(), "0f0e0d0c", &test_release(), &root).unwrap();
+        let direct = render(&d);
+        assert_eq!(direct["services"].as_array().unwrap().len(), 2);
+        assert!(direct["vars"].get("FRAGMENT_PREVIEW_CALLBACKS").is_none());
+        d.preview_oauth = vec!["google".into()];
+        for bad in [None, Some("preview"), Some("sc-bad"), Some("sc-012345abcdefg")] {
+            assert!(names(&d, bad).is_err());
+        }
+        let routed_names = names(&d, Some(branch)).unwrap();
+        let routed = worker_config(&d, &routed_names, "0f0e0d0c", &test_release(), &root).unwrap();
+        assert_eq!(routed["services"][2], json!({"binding":"PREVIEW_CALLBACKS","service":"fragment-branch-connections","entrypoint":"Register","props":{"branch":branch}}));
+        let admin = admin_config(&d, &routed, &routed_names, "0f0e0d0c", &root).unwrap();
+        assert_eq!(admin["name"], routed_names.admin);
+        let cleaner = cleaner_config(&routed, &routed_names, &root).unwrap();
+        assert_eq!(cleaner["name"], routed_names.cleaner);
+        let callbacks: Value = serde_json::from_str(routed["vars"]["FRAGMENT_PREVIEW_CALLBACKS"].as_str().unwrap()).unwrap();
+        assert_eq!(callbacks, json!({"google":"https://branch-connections.finite.build/api/connections/google/callback"}));
+        let reported = preview::configured(&d, Some("https://sc-012345abcdef.finite.build")).unwrap();
+        assert_eq!(reported["callbacks"]["providers"][0], callbacks["google"]);
+        assert_eq!(reported["callbacks"]["workos"], "https://sc-012345abcdef.finite.build/auth/callback");
+        d.zone = Some("other.example".into());
+        assert!(names(&d, Some(branch)).is_err());
+        d.zone = Some("finite.build".into());
+        d.preview_oauth = vec!["missing".into()];
+        assert!(config_vars(&d).is_err());
+        d.preview_oauth = vec!["google".into(), "google".into()];
+        assert!(config_vars(&d).is_err());
     }
 
     #[test]
@@ -3358,6 +3468,28 @@ mod tests {
         fs::write(build.join(devstack::built::WASM), b"\0asm release").unwrap();
         fs::write(build.join("assets/shell.3f9a2c1b4d5e.js"), b"shell").unwrap();
         devstack::built::building(build, devstack::built::RELEASE).unwrap().finish(made_from).unwrap();
+    }
+
+    #[test]
+    fn only_a_managed_dev_preview_can_upload_its_exact_dev_build() {
+        let (repo, build, commit) = scratch_checkout("preview-dev");
+        let dev = || devstack::built::building(&build, crate::build::Profile::Dev.name()).unwrap().finish(Some(&commit)).unwrap();
+        mark_build(&build, Some(&commit));
+        let preview = Shipped::PreviewDev(dev());
+        preview.check(&repo, &build).unwrap();
+        assert!(Shipped::of(false, &repo, &build).unwrap().check(&repo, &build).is_err());
+        assert!(Shipped::of(true, &repo, &build).is_err());
+        for flag in ["--dev", "--publish", "--profile", "--release"] {
+            assert!(args(&["--config".into(), "production.jsonc".into(), flag.into()]).is_err());
+        }
+        fs::write(build.join(devstack::built::WASM), b"changed").unwrap();
+        assert!(preview.check(&repo, &build).is_err());
+        dev();
+        assert!(preview.check(&repo, &build).is_err(), "another finished dev build");
+        mark_build(&build, Some(&commit));
+        assert!(preview.check(&repo, &build).is_err(), "a release replacing dev");
+        Shipped::of(true, &repo, &build).unwrap();
+        fs::remove_dir_all(repo.parent().unwrap()).unwrap();
     }
 
     /// Goal: CI's deploy (`--no-build`) ships the build its e2e ran, and

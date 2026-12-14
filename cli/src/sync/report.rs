@@ -111,6 +111,26 @@ impl Report {
             println!("all {} files match the repo", self.scan.files);
         }
     }
+
+    /// A one-line reminder after a clean pull-only pass that local edits do
+    /// not reach `main` until another `fragment sync` (or `fragment write`).
+    /// Omitted on pushes, read-only checkouts, conflicts, or no-op passes.
+    pub fn local_copy_note(&self, name: &str, dir: &std::path::Path) -> Option<String> {
+        if self.exit_code() != 0 || self.read_only || self.pulled.is_empty() || !self.pushed.is_empty() || !self.deleted_remote.is_empty() {
+            return None;
+        }
+        let shown = dir.display().to_string();
+        let arg = shell_arg(&shown);
+        Some(format!("note: {shown} is a local copy — edits here do not update {name} until you run `fragment sync {name} --dir {arg}` (or `fragment write`)."))
+    }
+}
+
+fn shell_arg(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~')) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 #[cfg(test)]
@@ -147,5 +167,28 @@ mod tests {
         assert_eq!(unsent_and_conflicted.exit_code(), 3, "a conflict is the code a script sees beside changes unsent");
         let guide = include_str!("../../GUIDE.md");
         assert!(guide.contains("**Exit codes**: 0 clean, 1 failure, 3 conflicts, 4 guard tripped, 5 changes not sent (you may only read it)."), "GUIDE.md names the codes");
+    }
+
+    #[test]
+    fn pull_only_pass_reminds_that_folder_is_a_local_copy() {
+        let dir = std::path::Path::new("brains/exec-meta-brain");
+        let pulled = Report { pulled: vec!["executive/wiki/commercial-summary.md".into()], ..Report::default() };
+        let note = pulled.local_copy_note("exec-meta-brain", dir).expect("pull-only pass emits note");
+        assert!(note.contains("local copy") && note.contains("fragment sync exec-meta-brain --dir brains/exec-meta-brain") && note.contains("fragment write"), "{note}");
+
+        let spaced = pulled.local_copy_note("exec-meta-brain", std::path::Path::new("my brains/exec")).expect("spaced path quoted");
+        assert!(spaced.contains("--dir 'my brains/exec'"), "{spaced}");
+
+        let pushed = Report { pushed: vec!["a.md".into()], pulled: vec!["b.md".into()], ..Report::default() };
+        assert!(pushed.local_copy_note("exec-meta-brain", dir).is_none(), "no note when pass already pushed");
+
+        let ro = Report { read_only: true, pulled: vec!["a.md".into()], ..Report::default() };
+        assert!(ro.local_copy_note("exec-meta-brain", dir).is_none(), "no note on read-only checkout");
+
+        let clean = Report::default();
+        assert!(clean.local_copy_note("exec-meta-brain", dir).is_none(), "no note on no-op pass");
+
+        let conflicted = Report { pulled: vec!["a.md".into()], conflicts: vec!["b.md".into()], ..Report::default() };
+        assert!(conflicted.local_copy_note("exec-meta-brain", dir).is_none(), "no note on conflicted pass");
     }
 }

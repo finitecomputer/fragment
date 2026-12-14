@@ -620,10 +620,18 @@ write the release's agents' system image to
 
    ```sh
    cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256 \
-     && sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases \
+     && { [ /opt/fragment-box/current -ef /opt/fragment-box/releases/<version> ] \
+          || sudo tar -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases; } \
      && /opt/fragment-box/releases/<version>/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
      && sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
    ```
+
+   If this release is there already, from an upgrade you went back from
+   ([Rolling back](#rolling-back), [Restore](#restore)) or a step 2 that
+   was cut short, `tar` writes the archive you just checked over it, so
+   its programs are the ones the checksum covers. The current release is
+   never unpacked over. `activate` then checks each of the release's
+   files against its own list, and refuses one it didn't ship.
 
    `check` warns that `/etc/sandcastle/release-images.json` does not
    name this release's image. That is expected before `activate`, which
