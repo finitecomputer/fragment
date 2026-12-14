@@ -52,6 +52,7 @@ impl Stripe {
 
     /// A DELETE: Stripe's take no idempotency key, each being idempotent of
     /// itself (a subscription's cancel; its caller fetches it first).
+    #[cfg(feature = "registry")]
     pub async fn delete<T: DeserializeOwned>(&self, path: &str) -> CellResult<T> {
         Self::parse(path, self.send(Method::Delete, path, None, None).await?)
     }

@@ -30,7 +30,6 @@
 use fragment_proto::{limits, ErrorCode};
 use serde::Deserialize;
 use serde_json::Value;
-use worker::*;
 
 use crate::error::CellError;
 
@@ -50,7 +49,9 @@ pub(crate) mod announcements;
 pub(crate) mod trials;
 mod signin;
 pub(crate) mod wipe;
+#[cfg(feature = "registry")]
 mod object;
+#[cfg(feature = "registry")]
 pub use object::RegistryCell;
 pub use signin::SESSION_TTL_MS;
 

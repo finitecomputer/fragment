@@ -57,6 +57,18 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// traded for its bytes.
 pub const COMPUTER_WASM_MAX_BYTES: u64 = 2_500_000;
 
+/// The most the Registry's own Wasm module may be, raw (cell/src/lib.rs,
+/// "One Worker, several Wasm modules"): every isolate's start compiles it,
+/// and the one that hosts the fleet's Registry instantiates it beside the
+/// cell's. 1.71 MB on 2026-12-03, the object and what it reaches; 1.80 MB
+/// on 2026-12-14, with master's own Registry code since (announcements,
+/// the Vaults' binds, notices) and none of the cell's. The cell's whole
+/// `Config` would add 142 KB here (a helper that read it,
+/// `keys::connection_exchange`, brought it in), and this refuses that; a
+/// guard holds the object's own files to `config::Registry` (guards.rs,
+/// `objects_read_their_own_settings`).
+pub const REGISTRY_WASM_MAX_BYTES: u64 = 1_900_000;
+
 /// The most FiniteAgent's own Wasm module may be, raw (cell/src/lib.rs,
 /// "One Worker, several Wasm modules"): every isolate's start compiles it,
 /// and one that hosts an agent on the platform instantiates it beside the
@@ -129,6 +141,10 @@ pub const SEARCH_INDEX_BUILD: &str = "build/search-index";
 /// The Computer's module's build, in the cell's `build/` as SearchIndex's
 /// is: cell/entry.mjs imports it from there.
 pub const COMPUTER_BUILD: &str = "build/computer";
+
+/// The Registry's module's build, in the cell's `build/` as the Computer's
+/// is: cell/entry.mjs imports it from there.
+pub const REGISTRY_BUILD: &str = "build/registry";
 
 /// FiniteAgent's module's build, in the cell's `build/` as SearchIndex's
 /// is: cell/entry.mjs imports it from there.
@@ -332,13 +348,14 @@ pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
     let reuse = reuse_modules(&receipt, key.as_deref(), building.previous.as_ref());
     run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
     let size = wasm_built(&out, &local, profile, over, &Wasm::CELL)?;
-    // the admin Worker, SearchIndex's module, the Computer's, FiniteAgent's
-    // and the disks' cleaner Worker: the same crate and flags,
-    // each its own feature alone. Check again after worker-build wrote
-    // the cell in the parent directory, in case it cleared a child.
+    // the admin Worker, SearchIndex's module, the Computer's, the
+    // Registry's, FiniteAgent's and the disks' cleaner Worker: the same
+    // crate and flags, each its own feature alone. Check again after
+    // worker-build wrote the cell in the parent directory, in case it
+    // cleared a child.
     let other = |out_dir: &str, feature: &str| -> Result<()> {
         let module = dir.join(out_dir);
-        if reuse && matches!(out_dir, SEARCH_INDEX_BUILD | COMPUTER_BUILD | FINITE_AGENT_BUILD | CLEANER_BUILD)
+        if reuse && matches!(out_dir, SEARCH_INDEX_BUILD | COMPUTER_BUILD | REGISTRY_BUILD | FINITE_AGENT_BUILD | CLEANER_BUILD)
             && module.join("index.js").is_file() && module.join(devstack::built::WASM).is_file() {
             println!("reusing verified {feature} module");
             return Ok(());
@@ -358,6 +375,8 @@ pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
     let search_size = wasm_built(&dir.join(SEARCH_INDEX_BUILD), &local, profile, over, &Wasm::SEARCH_INDEX)?;
     other(COMPUTER_BUILD, "computer")?;
     let computer_size = wasm_built(&dir.join(COMPUTER_BUILD), &local, profile, over, &Wasm::COMPUTER)?;
+    other(REGISTRY_BUILD, "registry")?;
+    let registry_size = wasm_built(&dir.join(REGISTRY_BUILD), &local, profile, over, &Wasm::REGISTRY)?;
     other(FINITE_AGENT_BUILD, "finite_agent")?;
     let finite_size = wasm_built(&dir.join(FINITE_AGENT_BUILD), &local, profile, over, &Wasm::FINITE_AGENT)?;
     other(CLEANER_BUILD, "cleaner")?;
@@ -373,7 +392,7 @@ pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
         let _ = std::fs::write(receipt, format!("{key} {}", mark.files_sha256));
     }
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; the Computer's module: {computer_size}; FiniteAgent's module: {finite_size}; the cleaner Worker: {cleaner_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; the Computer's module: {computer_size}; the Registry's module: {registry_size}; FiniteAgent's module: {finite_size}; the cleaner Worker: {cleaner_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
         profile.name(),
         t0.elapsed(),
         bytes as f64 / 1e6,
@@ -433,6 +452,12 @@ impl Wasm {
         max_bytes: COMPUTER_WASM_MAX_BYTES,
         limit: "COMPUTER_WASM_MAX_BYTES",
         why: "every isolate's start compiles the Computer's module, and one that hosts a computer instantiates it beside the cell's: it holds the object and what the object reaches (not its egress, the cell's), and reads its deployment through `config::Computer`, not the cell's `Config`",
+    };
+    const REGISTRY: Wasm = Wasm {
+        file: "cell/build/registry/index_bg.wasm",
+        max_bytes: REGISTRY_WASM_MAX_BYTES,
+        limit: "REGISTRY_WASM_MAX_BYTES",
+        why: "every isolate's start compiles the Registry's module, and the one that hosts the fleet's Registry instantiates it beside the cell's: it holds the object and what the object reaches, and reads its deployment through `config::Registry`, not the cell's `Config`",
     };
     const FINITE_AGENT: Wasm = Wasm {
         file: "cell/build/finite-agent/index_bg.wasm",
@@ -1004,6 +1029,18 @@ mod tests {
         assert!(super::Wasm::COMPUTER.file.starts_with("cell/") && super::Wasm::COMPUTER.file.ends_with(&format!("{}/{}", super::COMPUTER_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
     }
 
+    /// The Registry's module is held to its own budget, under the cell's,
+    /// and its refusal names its own file and limit.
+    #[test]
+    fn the_registry_module_is_held_to_its_own_budget() {
+        const _: () = assert!(super::REGISTRY_WASM_MAX_BYTES < super::CELL_WASM_MAX_BYTES, "an object's module is smaller than the cell");
+        let max = super::REGISTRY_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::REGISTRY, max, super::OverBudget::Refuse).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::REGISTRY, max + 1, super::OverBudget::Refuse).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/registry/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, REGISTRY_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::REGISTRY.file.starts_with("cell/") && super::Wasm::REGISTRY.file.ends_with(&format!("{}/{}", super::REGISTRY_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
     /// FiniteAgent's module is held to its own budget, under the cell's,
     /// and its refusal names its own file and limit.
     #[test]
@@ -1042,7 +1079,7 @@ mod tests {
             let said = super::OverBudget::from_value(Some(typo)).unwrap_err().to_string();
             assert_eq!(said, format!("FRAGMENT_WASM_BUDGET is warn or unset (refuse), not {typo:?}"));
         }
-        for w in [&super::Wasm::CELL, &super::Wasm::ADMIN, &super::Wasm::SEARCH_INDEX, &super::Wasm::COMPUTER, &super::Wasm::CLEANER] {
+        for w in [&super::Wasm::CELL, &super::Wasm::ADMIN, &super::Wasm::SEARCH_INDEX, &super::Wasm::COMPUTER, &super::Wasm::REGISTRY, &super::Wasm::CLEANER] {
             let max = w.max_bytes;
             assert_eq!(super::within_budget(w, max, Warn).unwrap(), super::within_budget(w, max, Refuse).unwrap(), "{}", w.file);
             let refused = super::within_budget(w, max + 1, Refuse).unwrap_err().to_string();

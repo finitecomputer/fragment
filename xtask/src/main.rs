@@ -1081,7 +1081,7 @@ fn check() -> Result<()> {
     run(devstack::outside_cargo("cargo").args(["test"]).current_dir(&engine))?;
     run(devstack::outside_cargo("cargo").args(["clippy", "--all-targets", "--", "-D", "warnings"]).current_dir(&engine))?;
     // the cell's build, then the admin Worker's, SearchIndex's module's, the
-    // Computer's, FiniteAgent's and the disks' cleaner Worker's
+    // Computer's, the Registry's, FiniteAgent's and the disks' cleaner Worker's
     // (cell/src/lib.rs, "Two Workers, one crate"): each its own exports, and
     // the object's code linted in its own build
     for features in [
@@ -1089,6 +1089,7 @@ fn check() -> Result<()> {
         &["--no-default-features", "--features", "admin"],
         &["--no-default-features", "--features", "search_index"],
         &["--no-default-features", "--features", "computer"],
+        &["--no-default-features", "--features", "registry"],
         &["--no-default-features", "--features", "finite_agent"],
         &["--no-default-features", "--features", "cleaner"],
     ] {

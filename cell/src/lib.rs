@@ -131,6 +131,7 @@ pub use finite_agent::PlatformEgress;
 pub use fragment::FragmentCell;
 pub use principal::PrincipalCell;
 pub use ledger::LedgerCell;
+#[cfg(feature = "registry")]
 pub use registry::RegistryCell;
 
 /// Client headers a fragment's supervisor sees; everything else, and any
@@ -183,7 +184,8 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // isolate needs is a Wasm module of its own in the cell's Worker, the
 // crate built with its feature alone (`search_index`: SearchIndex;
 // `computer`: the Computer, its egress staying the cell's; `finite_agent`:
-// the platform's runtime objects, their egress the cell's too), which
+// the platform's runtime objects, their egress the cell's too; `registry`:
+// the Registry), which
 // entry.mjs imports at its object's first start. An isolate that hosts
 // none of its objects never instantiates it, and it deploys with the cell
 // in one upload, its class and storage where they were, so a deploy stays
@@ -191,13 +193,14 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // into its module alone (`#[cfg(feature = "search_index")]`), its callers'
 // into the cell's. A build is one of these, never two at once.
 #[cfg(any(
-    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent")),
-    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent")),
-    all(feature = "search_index", any(feature = "computer", feature = "cleaner", feature = "finite_agent")),
-    all(feature = "computer", any(feature = "cleaner", feature = "finite_agent")),
-    all(feature = "cleaner", feature = "finite_agent"),
+    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent", feature = "registry")),
+    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "cleaner", feature = "finite_agent", feature = "registry")),
+    all(feature = "search_index", any(feature = "computer", feature = "cleaner", feature = "finite_agent", feature = "registry")),
+    all(feature = "computer", any(feature = "cleaner", feature = "finite_agent", feature = "registry")),
+    all(feature = "cleaner", any(feature = "finite_agent", feature = "registry")),
+    all(feature = "finite_agent", feature = "registry"),
 ))]
-compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer`, `cleaner` or `finite_agent` (xtask/src/build.rs)");
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer`, `cleaner`, `finite_agent` or `registry` (xtask/src/build.rs)");
 
 #[cfg(feature = "cell")]
 #[event(queue)]

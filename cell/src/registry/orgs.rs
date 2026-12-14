@@ -116,10 +116,12 @@ impl Call for OrgOf {
 /// (their computer was just made, and learns whether it stays awake). Its
 /// maker answers its failure, so it is asked again (cell/src/orgs.rs).
 #[derive(Serialize, Deserialize)]
+#[cfg(any(feature = "computer", feature = "registry"))]
 pub(crate) struct SyncSeat {
     pub person: String,
 }
 
+#[cfg(any(feature = "computer", feature = "registry"))]
 impl Call for SyncSeat {
     const PATH: &'static str = "/orgs/sync";
     type Answer = ();
