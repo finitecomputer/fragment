@@ -812,7 +812,9 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       if (target) {
         autoFocused = want;
         target.scrollIntoView?.({ block: "nearest" });
-        const hit = target.querySelector("input") ?? target.querySelector("button");
+        // its field, else its first answer: in another site's frame a
+        // Vault ask's Open is a link to the home's own tab (embedded.js)
+        const hit = target.querySelector("input") ?? target.querySelectorAll("a, button")[0];
         hit?.focus?.();
       }
     } else if (rising && card && (!document.activeElement || document.activeElement === document.body)) {
