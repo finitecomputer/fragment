@@ -422,10 +422,29 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     b.eval(&page, &format!("(() => {{ const f = document.getElementById('people'); f.email.value = {}; f.requestSubmit(); }})()", json!(ada)))?;
     b.until(&page, &format!("{} || document.getElementById('said').className === 'bad'", shows("listed")), WAIT);
     let listed = b.eval(&page, "Array.from(document.querySelectorAll('#listed li'), (li) => [li.dataset.email, li.querySelector('button') !== null])")?;
+    // the owner's page with the home's people, wide and narrow, light and
+    // dark, for review
+    let shots = s.dir("passkeys");
+    for scheme in ["light", "dark"] {
+        b.color_scheme(&page, scheme)?;
+        for (width, height, mobile) in [(1280, 1500, false), (390, 1900, true)] {
+            b.viewport(&page, width, height, mobile)?;
+            let _ = b.screenshot(&page, &shots.join(format!("people-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(&page, "light")?;
+    b.viewport(&page, 1280, 900, false)?;
     b.eval(&page, &format!("document.querySelector({}).click()", json!(format!("#listed li[data-email=\"{bo}\"] button"))))?;
     b.until(&page, "document.getElementById('said').textContent.includes('removed') || document.getElementById('said').className === 'bad'", WAIT);
     let (removed, remove_refused) = said(&mut b, &page);
     let after = b.eval(&page, "Array.from(document.querySelectorAll('#listed li'), (li) => li.dataset.email)")?;
+    for (width, height, mobile, scheme) in [(1280, 1500, false, "light"), (390, 1900, true, "dark")] {
+        b.color_scheme(&page, scheme)?;
+        b.viewport(&page, width, height, mobile)?;
+        let _ = b.screenshot(&page, &shots.join(format!("removed-{width}-{scheme}.png")));
+    }
+    b.color_scheme(&page, "light")?;
+    b.viewport(&page, 1280, 900, false)?;
     let gone = account_in(state, bo).is_null();
     s.ok(
         "the owner sees the home's people (themselves first, with no Remove of their own) and removes one with their passkey: that account and its passkeys go from the door, and the list shows the rest",
