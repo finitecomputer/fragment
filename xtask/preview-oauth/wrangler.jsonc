@@ -1,0 +1,11 @@
+{
+  "name": "fragment-branch-connections",
+  "main": "relay.mjs",
+  "compatibility_date": "2026-01-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "routes": [{ "pattern": "branch-connections.finite.build/api/connections/*", "zone_name": "finite.build" }],
+  "durable_objects": { "bindings": [{ "name": "RETURNS", "class_name": "Return" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Return"] }]
+}
