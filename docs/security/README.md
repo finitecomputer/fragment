@@ -150,11 +150,13 @@ Google is a `connection` row of the deployment's catalog
    are never sent to the browser (docs/pipes-browser-binding.md,
    "Tokens").
 
-The scopes Google returns can include scopes granted earlier
-(`include_granted_scopes`). So a reconnect that picks read only does not
-remove write scopes granted before; only a disconnect, then a connect as
-read only, does (docs/pipes-browser-binding.md, "Access"). Settings shows
-the access the grant holds, not the access last asked for
+Google's row omits `include_granted_scopes=true` (FIN-1236), so a
+read-only connect asks for and receives only the read-only scopes even
+if an earlier write grant remains unrevoked at Google. Going back to
+read only from an active read and write connection is still a
+disconnect, then a connect, so the earlier write grant is also revoked
+(docs/pipes-browser-binding.md, "Access"). Settings always shows the
+access the grant holds, not the access last asked for
 (`connection_signin::access_of`).
 
 ### 2. Using

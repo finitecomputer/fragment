@@ -62,6 +62,27 @@ pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE iss
 /// Whether a person disconnected an account at a provider: (issuer,
 /// subject, provider, account).
 pub const DISCONNECTED: &str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Owner-chosen nickname for one of their connected accounts at a provider:
+/// (issuer, subject, provider, account, nickname, updated_at).
+pub const SET_ACCOUNT_NICKNAME: &str = "INSERT INTO connection_account_nicknames (issuer, subject, provider, account, nickname, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET nickname = excluded.nickname, updated_at = excluded.updated_at";
+/// Keeps at most 64 newest nicknames per (issuer, subject, provider).
+pub const TRIM_ACCOUNT_NICKNAMES: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account NOT IN (SELECT account FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY updated_at DESC LIMIT 64)";
+/// Removes one account's nickname: (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_NICKNAME: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Removes all nicknames at a provider (whole-provider disconnect): (issuer, subject, provider).
+pub const DELETE_PROVIDER_NICKNAMES: &str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ?";
+/// Reads a user's account nicknames: (issuer, subject) → (provider, account, nickname).
+pub const ACCOUNT_NICKNAMES: &str = "SELECT provider, account, nickname FROM connection_account_nicknames WHERE issuer = ? AND subject = ?";
+/// Owner-chosen default account for a multi-account provider:
+/// (issuer, subject, provider, account, updated_at).
+pub const SET_ACCOUNT_DEFAULT: &str = "INSERT INTO connection_account_defaults (issuer, subject, provider, account, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider) DO UPDATE SET account = excluded.account, updated_at = excluded.updated_at";
+/// Clears a provider's default when it matches a disconnected/cleared account:
+/// (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_DEFAULT: &str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Clears a provider's default whole: (issuer, subject, provider).
+pub const DELETE_PROVIDER_DEFAULT: &str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ?";
+/// Reads a user's chosen default accounts: (issuer, subject) → (provider, account).
+pub const ACCOUNT_DEFAULTS: &str = "SELECT provider, account FROM connection_account_defaults WHERE issuer = ? AND subject = ?";
 /// An import sent to Pipes (FIN-588), written in the turn it is sent,
 /// before it goes: (issuer, subject, until) → its id. `until` is
 /// `IMPORT_HELD_MS` from now, past which it may no longer land. Pipes'
@@ -214,6 +235,30 @@ pub fn install_url(o: &ConnectionOAuth) -> Option<String> {
 /// before the field was.
 pub fn fingerprint(o: &ConnectionOAuth) -> String {
     serde_json::to_string(&ConnectionOAuth { install: None, ..o.clone() }).expect("OAuth config serializes")
+}
+
+/// A provider sees this same URI at authorization and exchange. When a
+/// preview uses a shared callback the provider gets a routing ticket as
+/// state. The browser cookie and the pending row keep the original state.
+pub struct Callback {
+    pub uri: String,
+    pub shared: bool,
+}
+
+impl Callback {
+    pub fn new(platform: &str, provider: &str, shared: Option<&str>) -> Self {
+        match shared {
+            Some(uri) => Self { uri: uri.to_string(), shared: true },
+            None => Self { uri: format!("{platform}/api/connections/{provider}/callback"), shared: false },
+        }
+    }
+
+    /// Keep existing direct attempts readable. A switch to or from a
+    /// shared URI while the browser is away invalidates the attempt.
+    pub fn fingerprint(&self, o: &ConnectionOAuth) -> String {
+        let row = fingerprint(o);
+        if self.shared { format!("{}\n{row}", self.uri) } else { row }
+    }
 }
 
 pub fn exchange_form(o: &ConnectionOAuth, callback: &str, code: &str, verifier: &str, secret: &str) -> String {
@@ -1099,6 +1144,32 @@ mod tests {
         asks = o.clone();
         asks.access.write.as_mut().unwrap().scopes.push("mail.delete".into());
         assert_ne!(fingerprint(&asks), before);
+    }
+
+    #[test]
+    fn a_shared_callback_changes_the_attempt_but_not_the_code_verifier() {
+        let o = config();
+        let host = "https://sc-012345abcdef.dev.example";
+        let direct = Callback::new(host, "mail", None);
+        assert!(!direct.shared);
+        assert_eq!(direct.uri, format!("{host}/api/connections/mail/callback"));
+        assert_eq!(direct.fingerprint(&o), fingerprint(&o));
+        let uri = "https://shared.dev.example/api/connections/mail/callback";
+        let shared = Callback::new(host, "mail", Some(uri));
+        assert!(shared.shared);
+        assert_ne!(shared.fingerprint(&o), direct.fingerprint(&o));
+        assert_ne!(shared.fingerprint(&o), Callback::new(host, "mail", Some("https://elsewhere.example")).fingerprint(&o));
+        let auth = authorize_url(&o, o.access.read.as_ref().unwrap(), &shared.uri, "challenge", "ticket");
+        let parsed = url::Url::parse(&auth).unwrap();
+        let query: std::collections::BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(query["state"], "ticket");
+        assert_eq!(query["redirect_uri"], uri);
+        assert_eq!(query["code_challenge"], "challenge");
+        let form = exchange_form(&o, &shared.uri, "code", "verifier", "secret");
+        let sent: std::collections::BTreeMap<_, _> = url::form_urlencoded::parse(form.as_bytes()).into_owned().collect();
+        assert_eq!(sent["redirect_uri"], query["redirect_uri"]);
+        assert_eq!(sent["code_verifier"], "verifier");
+        assert!(!sent.contains_key("state"));
     }
 
     #[test]

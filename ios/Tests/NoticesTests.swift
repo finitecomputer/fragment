@@ -119,6 +119,30 @@ struct NoticesTests {
         #expect(library.asked == nil)
     }
 
+    /// A quiet notice (a low-credit warning) is an inbox's alone. Every
+    /// client is told it (`?inbox=1` held it back from all but the web's
+    /// until 2026-12-08); this app has no inbox, so its band, its fan and
+    /// Settings' count leave it out, as the web's band does
+    /// (cell/shell/computer.js `renderComputer`).
+    @MainActor @Test func aQuietNoticeIsAnInboxsAndThisAppHasNone() async throws {
+        let stub = Stub { seen, _ in
+            switch seen.route {
+            case "GET /api/fragments": return (200, #"{"fragments":[]}"#)
+            case "GET /api/computers": return (200, #"{"computers":[]}"#)
+            case "GET /api/notices":
+                return (200, #"{"notices":[{"id":"credit_low:2026-12","kind":"credit_low","level":"warn","title":"Running low on credit","text":"You have $20 or less left of your $100 monthly credit.","actions":[{"label":"Billing","open":"https://finite.test/settings#settings-billing"}],"quiet":true,"dismissible":true},{"id":"spending","kind":"spending","level":"info","title":"Your agents' calls on shared keys passed $5 this hour"}]}"#)
+            default: return (404, #"{"error":"not_found","message":"no route"}"#)
+            }
+        }
+        let library = Library()
+        await library.load(try stub.api())
+        let asked = try #require(stub.seen.first { $0.route == "GET /api/notices" })
+        #expect(asked.query.isEmpty, "one answer for every client: it asks for nothing more")
+        #expect(library.notices.map(\.quiet) == [true, false], "told it, as every client is")
+        #expect(library.noticeCount(at: 0) == 1, "the band's alone: the quiet one is an inbox's")
+        #expect(library.asked == nil && library.refusals(at: 0).isEmpty)
+    }
+
     /// The read after an answer decides its page as it takes its list, and
     /// nothing after (Codex on #1162): that read not listing it, a newer one
     /// that lists it while the first still reads the rest opens nothing.

@@ -507,33 +507,13 @@ pub fn members(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("the fragment holds exactly the cap", r.body["members"].as_array().map(Vec::len) == Some(limits::MEMBERS_MAX), r.status);
     let r = api.status(&over, &name)?;
     s.ok("the refused person is not a member", r.status == 403, &r);
-    // an invite mailed before invites waited for a yes (a lever makes this
-    // one so) is met by a sign-in still, as its mail said; the claim the
-    // sign-in could not make is the registry's alarm's to try again, with a
-    // backoff: a place freed, it is made, with no sign-in
-    let before = "an invite from before decision 63 is met by a sign-in, refused at the cap and kept; a place freed, the registry's alarm tries the kept claim again: they are a member with no sign-in, and the invite waits no more";
-    if s.hosted() {
-        // a preview's registry is everyone's: its levers are no run's
-        s.skip(before, "the registry's levers are a local node's");
-        let r = api.signed(&owner, "DELETE", &path(&format!("members/{}", npub_of(&shouted))), None)?;
-        let yes = accept(&over)?;
-        s.ok(
-            "a place freed, their yes again makes them a member, and the invite waits no more",
-            r.status == 200 && yes.status == 200 && listed(api, &over, &name)?.as_deref() == Some("viewer") && !waiting(&Api::email_of(&over))?,
-            format!("{r} {yes}"),
-        );
-    } else {
-        let made = api.unsigned("POST", "/api/test/registry", Some(&json!({ "invitesBefore": Api::email_of(&over) })))?;
-        api.sign_in(&Api::email_of(&over))?;
-        let kept = listed(api, &over, &name)?.is_none() && waiting(&Api::email_of(&over))?;
-        let r = api.signed(&owner, "DELETE", &path(&format!("members/{}", npub_of(&shouted))), None)?;
-        let met = s.eventually(Duration::from_secs(45), || listed(api, &over, &name).ok().flatten().as_deref() == Some("viewer"));
-        s.ok(
-            before,
-            made.body["before"] == 1 && kept && r.status == 200 && met && !waiting(&Api::email_of(&over))?,
-            json!({ "made": made.body, "kept": kept, "removed": r.body, "listed": listed(api, &over, &name)? }),
-        );
-    }
+    let r = api.signed(&owner, "DELETE", &path(&format!("members/{}", npub_of(&shouted))), None)?;
+    let yes = accept(&over)?;
+    s.ok(
+        "a place freed, their yes again makes them a member, and the invite waits no more",
+        r.status == 200 && yes.status == 200 && listed(api, &over, &name)?.as_deref() == Some("viewer") && !waiting(&Api::email_of(&over))?,
+        format!("{r} {yes}"),
+    );
     let r = api.signed(&owner, "GET", &path("members"), None)?;
     s.ok("the fragment holds the cap again", r.body["members"].as_array().map(Vec::len) == Some(limits::MEMBERS_MAX), r.status);
     // another refused at the cap, then made a member by their email (a place

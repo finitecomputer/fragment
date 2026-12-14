@@ -98,10 +98,11 @@ pub fn stage_ok(stage: &str) -> bool {
 }
 
 /// The stage the move's routine names (`fragment_core::migrations::
-/// routine_text`: "… layout finite-computer, stage <id>."), if `text` is one.
+/// routine_text` or `repair_routine_text`: "… layout finite-computer,
+/// stage <id>." alone or followed by further sentences), if `text` is one.
 pub fn of_routine(text: &str) -> Option<String> {
     let rest = text.strip_prefix("Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage ")?;
-    let stage = rest.strip_suffix('.')?;
+    let stage = rest.split_once(". ").map(|(s, _)| s).or_else(|| rest.strip_suffix('.'))?;
     stage_ok(stage).then(|| stage.to_string())
 }
 
@@ -604,10 +605,19 @@ pub(crate) mod tests {
     /// other text, or a stage of another grammar, names none.
     #[test]
     fn the_routine_names_its_stage() {
-        // fragment_core::migrations::routine_text's words, to the letter
+        // fragment_core::migrations::routine_text's and repair_routine_text's words
         let routine = "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage u_0a-9Z.p1.2.";
         assert_eq!(of_routine(routine).as_deref(), Some("u_0a-9Z.p1.2"));
-        for not in ["remind me to water the basil", "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage ../x.p1.1.", "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p3.1.", "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p1.01."] {
+        let repair = format!("{routine} This is a retry of a finished upgrade: load and read the current import-agent-home skill.");
+        assert_eq!(of_routine(&repair).as_deref(), Some("u_0a-9Z.p1.2"));
+        for not in [
+            "remind me to water the basil",
+            "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage ../x.p1.1.",
+            "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p3.1.",
+            "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p1.01.",
+            "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p1.1 extra",
+            "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p1.1.extra",
+        ] {
             assert_eq!(of_routine(not), None, "{not}");
         }
         assert!(stage_ok("abc.p2.10") && !stage_ok("abc.p1.0") && !stage_ok("p1.1") && !stage_ok(&format!("{}.p1.1", "a".repeat(65))));

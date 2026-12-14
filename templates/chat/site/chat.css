@@ -422,6 +422,10 @@ details.tools.rolling.advanced > .step:nth-last-child(4) { display: block; overf
 
 /* the composer */
 .composer-wrap { position: relative; width: min(760px, calc(100% - 16px)); margin: 0 auto; padding-bottom: 8px; flex: none; }
+/* the room under the shell's card (chat.js `dock`): it opens as the card
+   rises, so the messages above move with it */
+.dock-room { height: 0; transition: height 240ms cubic-bezier(.2, .8, .2, 1); }
+@media (prefers-reduced-motion: reduce) { .dock-room { transition: none; } }
 .composer { position: relative; --edge-light: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; border: 1px solid transparent; border-radius: var(--chat-message-radius); background: var(--chat-composer); box-shadow: var(--chat-composer-shadow); }
 /* a local glass reflection, clipped to the rim so the input stays quiet */
 .composer::before, .composer::after {

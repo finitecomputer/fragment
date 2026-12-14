@@ -108,8 +108,8 @@ fn page_file(name: &str) -> &'static File {
     fragment_templates::shell(name).unwrap_or_else(|| panic!("the shell's {name} is in the release's index"))
 }
 
-/// Where the shell may frame: this origin, and every fragment's and
-/// computer's host under the suffix.
+/// Where the shell may frame: this origin, and every fragment's and computer's
+/// host under the suffix (external changelogs open in a new tab).
 fn frame_src(cfg: &Config, url: &Url) -> String {
     let platform = cfg.platform();
     let scheme = url.scheme();

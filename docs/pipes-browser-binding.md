@@ -41,6 +41,33 @@ back to WorkOS's own authorize URL. The routes are docs/api.md's
   unverified email dropped, and shown to its person, never used for
   access.
 
+## Branch Previews
+
+A provider that requires an exact redirect URI can use one address for
+all managed Branch Previews on `finite.build`. For Google, register
+`https://branch-connections.finite.build/api/connections/google/callback`
+once on the dev OAuth client used by the WorkOS Pipes integration. Keep
+the client's existing redirects. Deploy the shared Worker from
+`xtask/preview-oauth/wrangler.jsonc` in the dev account before enabling it.
+
+Set `"preview_oauth": ["google"]` in a private dev config before the
+first `preview up` in a fresh worktree containing the callback support.
+An existing preview pins its config. `cargo xtask preview plan --config
+<file>` lists the shared URLs without deploying anything. Omit the field
+to keep direct callbacks. WorkOS login, own-key sign-ins and unlisted
+connections continue to return directly to the branch.
+
+The branch registers the original state through a private service binding.
+The binding supplies its branch name. A Durable Object keeps that name,
+provider and state for ten minutes. The provider sees an opaque ticket
+as state and the same shared URI at authorization and exchange. On the
+way back the Worker restores the original state and redirects only to
+that branch's callback. It passes the code or a refusal through without
+storing either. A second visit can repeat the redirect until expiry.
+Only the initiating browser and live session can finish on the branch,
+where the registry consumes the attempt once. The verifier, client
+secret and tokens never go through the shared Worker.
+
 ## Install first
 
 Some providers authorize no one in an account their app is not
@@ -101,9 +128,10 @@ but signing in, is one read only asks for, else read and write (a scope
 the row no longer names, or one the provider added, is never taken for
 reading), so it is said as the grant holds it, never as asked. A read-only account offers Allow changes (a reconnect asking for
 read and write). Going back to read only is a disconnect, then a connect
-as read only: a provider that keeps what was granted before (Google's
-`include_granted_scopes`) would keep the write scopes through a
-reconnect, and the account would still say read and write.
+as read only, which revokes the earlier write grant at the provider as
+well. Google's row omits `include_granted_scopes=true` (FIN-1236), so
+even when an earlier write grant remains unrevoked at Google, a
+read-only connect asks for and grants only the read-only scopes.
 
 Some providers' OAuth has no read-only scope: Salesforce's `api` is
 everything its user may do through the API. Such a row names read and
@@ -157,8 +185,10 @@ the same (docs/computers.md, "An account's own host").
 ## Several accounts
 
 Where a row's `accounts_max` is above 1, a person connects several
-accounts at one provider, and each agent uses one: the person's pick in
-Settings, else the oldest connected. Fragment tells accounts apart by
+accounts at one provider, may nickname them and choose one as the
+default (else oldest connected), and each agent may use all of them by
+default or a subset the owner allows in Settings, with an optional
+per-agent default. Fragment tells accounts apart by
 the ID token's `sub`: a grant of an account already listed reauthorizes
 it, never adds a second. One callback at a time decides at a person's
 accounts at a provider. The lasting fence is the account's own; one

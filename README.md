@@ -47,7 +47,7 @@ Or install the CLI yourself (macOS or Linux, no sudo; put `~/.local/bin`
 on your PATH if it is not), then pair it with you:
 
 ```
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/download/v0.15.26/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 fragment login --host https://finite.chat
 ```
 
@@ -83,6 +83,55 @@ way, from CI ([AGENTS.md](AGENTS.md)).
 
 To run Fragment on Macs of your own instead, for people on a Tailscale
 tailnet, start at [docs/self-host/](docs/self-host/README.md).
+
+## Branch previews
+
+Before opening a PR, use a trusted worktree to deploy your edits to a
+dedicated Cloudflare branch. No scenario or template is required.
+
+```sh
+cargo xtask preview plan --config ~/dev.jsonc
+cargo xtask preview up --config ~/dev.jsonc
+cargo xtask preview open
+# After editing this worktree, including uncommitted changes
+cargo xtask preview sync
+cargo xtask preview status
+```
+
+Use a private branch config with a dev zone and pinned container images.
+Leave out Stripe, migrations and DNS credentials. Set
+`CLOUDFLARE_API_TOKEN` for deploys and `CHROME_BIN` to an isolated browser
+launcher for `open`. You can also open the printed URL yourself. Add
+`--checkout <path>` to target a different trusted worktree of this repo.
+Its deployer runs with the dev token.
+
+`plan` reads the config offline. It lists configured connections and
+connectors. Once `up` verifies the release, register the reported
+`configured.callbacks` URLs with the dev WorkOS environment and each
+OAuth provider that needs them. Test sign-in and the connections on
+the new host. The release check only verifies Workers and Durable Objects.
+`up` and `sync` use incremental dev Wasm by default (older checkouts
+predating incremental previews automatically fall back to the release
+profile). For benchmarking, run `cargo xtask preview sync --release` or
+add `--release` to `up`.
+Both commands reuse a verified deployment only when the checkout and
+profile match. Omit the flag to switch back to dev. `status` shows the
+last verified profile offline. `open` checks the deployed release and
+opens the platform home without publishing edits.
+
+Each worktree keeps its own deployment and data. Cloudflare resources
+can incur charges until retired. On builds with Calendar, the optional
+`cargo xtask scenario up calendar` uses the same deployment. An existing
+attached preview stays read-only. Use a separate worktree to deploy
+changes while keeping that attachment.
+
+To inspect retirement, run `cargo xtask preview down --branch <name> --dry-run`
+with the name from `status`. Removing `--dry-run` permanently deletes the
+owned Cloudflare resources. First retire active scenario runs with
+`cargo xtask scenario down --run <id>`, remove test data and disconnect
+linked accounts. Remove the host's callback registrations. External
+repositories in code.storage survive teardown. Check for repositories
+with the `<branch>--` prefix and retire them separately.
 
 ## Try it locally
 

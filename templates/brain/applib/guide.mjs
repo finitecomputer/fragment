@@ -28,6 +28,7 @@ own index and log.
       index.md      the wiki's map: every durable page, a line each
       log.md        what changed, appended, never rewritten
       raw/          sources as captured, never edited after
+      raw/<source>/ automated captures from chutes (e.g. email, slack, linear)
       raw/assets/   the bytes of sources that are not markdown
       wiki/         synthesized pages: the knowledge itself
       inventory/    open questions, source candidates, tasks, watch items
@@ -40,12 +41,41 @@ Each folder at the top level is a wiki.
 
 ## Working on a brain
 
-Sync a folder with the brain, read, write with ordinary file tools, and
-sync again. A brain needs no deploy: it reads its files at main. Its
-title is its own: fragment rename <brain> "<title>" renames it.
+For single-file or small text updates (up to 16 files / 1 MiB), prefer
+fragment write: it commits straight to main in one step and triggers
+reindexing, with no local folder to drift.
+
+    fragment write <brain> <wiki>/wiki/<page>.md --from page.md
+    fragment verify <brain> --page <wiki>/wiki/<page>.md --from page.md
+    fragment write <brain> --dir <folder> <path>...
+
+For bulk ingests, assets or wide multi-file work, sync a folder with the
+brain, edit with ordinary file tools, and sync again. A synced folder is
+only a local working copy, not a live mount: editing files on disk
+changes nothing on main or in the brain's search index until fragment
+sync (or fragment write) succeeds. Never tell anyone a brain was updated
+until the write or sync command has landed. A brain needs no deploy: it
+reads its files at main. Its title is its own: fragment rename <brain>
+"<title>" renames it.
 
     fragment sync <brain> --dir ~/brains/<brain>
     fragment sync <brain> --dir ~/brains/<brain> --watch
+
+For an older workspace, run fragment checkouts --dir ~/brains once.
+Review any changes since the last sync. Keep unrelated drafts private.
+For each wiki page you publish from a folder, check the intended bytes:
+
+    fragment verify <brain> --page <wiki>/wiki/<page>.md --dir ~/brains/<brain>
+
+Indexed means main and the search source match this file. Saved means
+main matches but search is unconfirmed. If different, review main and
+reconcile the changes. A failed check or sync conflict proves nothing.
+On older CLIs without checkouts or verify --page, compare the intended
+edit with fragment read <brain> <path> before reporting it saved.
+
+Always search for the changed fact and check the matching page before
+saying the fact is searchable. An indexed page can be truncated. Check
+index_status for pending, skipped or partial pages.
 
 Before writing, orient: this guide, the wiki's AGENTS.md, its index.md,
 the end of its log.md, and a search for what you are about to add, so you
@@ -96,8 +126,58 @@ update a page rather than duplicate it.
 
 4. Close the change: give every new page a line in index.md, append one
    entry to log.md (a dated heading, what was ingested, the pages it
-   changed), put follow-ups in inventory/, sync, and search for what you
-   added to see that it is found.
+   changed), put follow-ups in inventory/, publish the change (fragment
+   write, or fragment sync if you edited a local folder), and search for
+   what you added to see that it is found.
+
+## Automated ingest (Chutes and Gardener)
+
+External sources (email, Slack, Linear, Google Drive) feed a brain through
+private chute apps granted access to the brain's batched ingest operation:
+
+    fragment grant add <chute> <brain> ingest
+
+Each ingest call accepts up to 16 normalized items and writes all new
+snapshots into <wiki>/raw/<source>/ in one git commit, never overwriting an
+existing file and never writing to log.md. Identical captures are
+deduplicated automatically; when a mutable item changes (an edited Linear
+issue or Drive doc), ingest writes a new dated snapshot beside the old one
+and indexes only the latest snapshot in search while keeping older snapshots
+in git for citations.
+
+A single designated Gardener routine (by default off on empty brains,
+auto-enabled daily when the first chute is granted, quiet unless a digest
+chat is chosen, and skipped at $0 when pending is 0) sweeps new raw
+captures into wiki/, index.md and log.md:
+
+    fragment gardener status <brain>
+    fragment gardener set <brain> --cadence daily --agent <agent> [--digest-chat <chat> | --quiet]
+    fragment gardener run <brain> [--force]
+
+1. List unsynthesized captures (optionally narrowed by wiki or source):
+
+    fragment call <brain> pending_captures --input '{}'
+    fragment call <brain> pending_captures --input '{"wiki": "eng", "limit": 50}'
+
+   Each entry names its id, path, source, externalId, title, commit,
+   capturedAt, whether it is the latest snapshot (latest: true), and
+   supersededBy if a newer snapshot has already arrived.
+
+2. Read each new raw file (fragment read <brain> <path> or your synced
+   folder), synthesize durable facts into <wiki>/wiki/, update
+   <wiki>/index.md, and append one summary entry to <wiki>/log.md. If a
+   capture has supersededBy set, prefer reading the latest snapshot.
+
+3. Mark the swept captures synthesized so the next routine starts after
+   them, passing a concise one-line summary (pass "synthesized": false
+   to re-queue a capture if needed):
+
+    fragment call <brain> ack_captures --input '{"ids": [1, 2, 3], "summary": "Synthesized 3 notes into eng/wiki"}'
+    fragment call <brain> ack_captures --input '{"upToId": 42, "wiki": "eng"}'
+
+4. If the routine runs in quiet mode (no digest chat configured), reply
+   with exactly [SILENT] unless an error blocked gardening. If a digest
+   chat is configured, post a brief summary of what changed there.
 
 ## Search
 

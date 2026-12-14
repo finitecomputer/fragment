@@ -88,6 +88,14 @@ pub struct Manifest {
     /// whose image the engine already holds (`celld-image:`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_images: Vec<String>,
+    /// The fragment CLI release its people install (major.minor.patch):
+    /// the one finite.chat named when it was packed (`x-fragment-cli`),
+    /// which the box's platform names in turn (`FRAGMENT_CLI_VERSION`), so
+    /// its own `/cli/` install sends each machine to that exact release
+    /// with no call to finite.chat. `None` in a release packed before
+    /// releases named one: its `/cli/` says it names none (404).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
     /// Every file it holds, by its path under the release, and its SHA-256.
     pub files: BTreeMap<String, String>,
 }
@@ -115,6 +123,9 @@ impl Release {
         anyhow::ensure!(manifest.trusted_images.len() <= TRUSTED_MAX, "{}: past {TRUSTED_MAX} trusted images", path.display());
         if let Some(id) = manifest.trusted_images.iter().find(|id| !valid_image_id(id)) {
             bail!("{}: its trusted image {id:?} is no image id (`sha256:<64 hex>`)", path.display());
+        }
+        if let Some(cli) = manifest.cli.as_deref().filter(|v| fragment_core::release::cli_version(v).is_none()) {
+            bail!("{}: its cli {cli:?} is no CLI release (major.minor.patch)", path.display());
         }
         Ok(Release { dir, manifest })
     }
@@ -375,6 +386,7 @@ mod tests {
             celld: "celld 0.6.3".into(),
             computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64))),
             trusted_images: vec![image_id(version)],
+            cli: Some("0.15.26".into()),
             files,
         };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
@@ -440,6 +452,7 @@ mod tests {
         let mut text: serde_json::Value = serde_json::from_slice(&fs::read(old.dir.join(MANIFEST)).unwrap()).unwrap();
         text.as_object_mut().unwrap().remove("computer_image");
         text.as_object_mut().unwrap().remove("trusted_images");
+        text.as_object_mut().unwrap().remove("cli");
         fs::write(old.dir.join(MANIFEST), text.to_string()).unwrap();
         assert!(prefix.activate(&Release::at(&old.dir).unwrap(), &trust).unwrap().contains("c3 is current"));
         assert_eq!(listed(&trust).0, vec![image_id("b2")], "a release that names none: only the previous one's");
@@ -582,6 +595,14 @@ mod tests {
         m.trusted_images = (0..=TRUSTED_MAX).map(|i| format!("sha256:{i:064x}")).collect();
         fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
         assert!(Release::at(&a.dir).unwrap_err().to_string().contains("trusted images"));
+        // a CLI release that is not one: the box's /cli/ would send no
+        // machine anywhere real
+        for bad in ["latest", "v0.15.26", "0.15", ""] {
+            let mut m = a.manifest.clone();
+            m.cli = Some(bad.into());
+            fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+            assert!(Release::at(&a.dir).unwrap_err().to_string().contains("no CLI release"), "{bad:?}");
+        }
         fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&a.manifest).unwrap()).unwrap();
         // a release outside releases/, or not named for its version
         let stray = release(&root.join("elsewhere"), "c3", "s1");

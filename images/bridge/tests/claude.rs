@@ -87,7 +87,7 @@ impl Scenario {
     async fn open(name: &'static str, script: PathBuf, recording: Option<PathBuf>, settings: fragment_bridge::engine::Settings, drain: Duration) -> Scenario {
         let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
         fake.with(|w| {
-            w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"runtime":"claude"}"#));
+            w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(r#"{"runtime":"claude"}"#));
         });
         let chat = fake.chat("talk", &["juniper"]);
         let dir = support::dir(&format!("claude-{name}"));
@@ -256,7 +256,7 @@ impl Scenario {
     }
 
     async fn following(&self) {
-        self.fake.until(wait(), "the bridge to follow its channels", |w| w.live_sockets() >= 2).await;
+        self.fake.until(wait(), "the bridge to follow its channels", |w| w.follows() >= 2).await;
     }
 
     fn done(&self) {
@@ -291,7 +291,7 @@ async fn a_reply() {
 async fn an_agents_claude_settings_reach_claude_code() {
     let s = Scenario::new("settings").await;
     s.fake.with(|w| {
-        w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"runtime":"claude","tier":"cheap","model":"glm-5-3-flash","claude":{"model":"haiku","effort":"low"}}"#));
+        w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(r#"{"runtime":"claude","tier":"cheap","model":"glm-5-3-flash","claude":{"model":"haiku","effort":"low"}}"#));
     });
     let bridge = s.start();
     s.following().await;
@@ -302,6 +302,10 @@ async fn an_agents_claude_settings_reach_claude_code() {
     let started = s.started();
     let flag = |f: &str| started.first().and_then(|a| a.iter().position(|x| x == f).and_then(|i| a.get(i + 1))).cloned();
     assert_eq!((flag("--model").as_deref(), flag("--effort").as_deref()), (Some("haiku"), Some("low")), "{started:?}");
+    let settings: serde_json::Value = serde_json::from_str(&flag("--settings").unwrap()).unwrap();
+    let edit = &settings["hooks"]["PostToolUse"][0];
+    assert_eq!(edit["matcher"], "^(Write|Edit|MultiEdit|NotebookEdit)$");
+    assert_eq!(edit["hooks"][0]["command"], "/opt/hermes/.venv/bin/python -I -S /opt/hermes/plugins/fragment-checkout/__init__.py");
     bridge.stop().await;
     s.done();
 }
@@ -1162,4 +1166,205 @@ async fn past_its_sessions_a_room_stops_an_idle_one_and_resumes_after() {
     let first = session_id("juniper--k3x9", "slack--k3x9/C0000", 0);
     assert_eq!((ids[0].as_str(), ids[ids.len() - 1].as_str()), (first.as_str(), first.as_str()), "the first room's own, again");
     assert!(started.last().expect("started").iter().any(|x| x == "--resume"), "resumed: {:?}", started.last());
+}
+
+/// Goal: if refreshing the Claude connections catalog fails when a nickname
+/// moves from account A to account B (while both remain allowed), `begin`
+/// surfaces the error, stops the idle session instead of running with the
+/// stale `Work -> A` catalog, and succeeds once a subsequent turn retries
+/// with the catalog writable again (`Work -> B`).
+#[tokio::test]
+async fn failed_catalog_refresh_stops_stale_session_and_recovers_on_retry() {
+    use fragment_bridge::records::Outcome;
+    use fragment_bridge::runtime::claude::connections_file;
+    use fragment_bridge::runtime::{Agent, ClaudeSettings, Command, Credential, Event, Runtime, RuntimeIo, TurnStart, CLAUDE_CONNECTIONS_DIR};
+
+    let dir = support::dir("claude-connections-refresh");
+    let bin = dir.join("bin/claude");
+    std::fs::create_dir_all(bin.parent().expect("its bin")).expect("its bin");
+    std::fs::copy(env!("CARGO_BIN_EXE_fake-claude"), &bin).expect("fake-claude copied");
+    std::fs::write(bin.with_file_name("fake-claude.json"), r#"{"mode":"echo"}"#).expect("its mode");
+    let config_dir = dir.join("claude-config");
+    let claude = Claude {
+        config: ClaudeConfig {
+            bin: bin.clone(),
+            home: dir.clone(),
+            config_dir: config_dir.clone(),
+            work_dir: dir.join("work"),
+            state_dir: dir.join("claude-state"),
+            model: Some("claude-haiku-5-5".into()),
+            idle: Duration::from_secs(300),
+            drain: Duration::from_millis(fragment_bridge::runtime::claude::DRAIN_MS_DEFAULT),
+            run_as: None,
+            installer: None,
+        },
+    };
+    let (to_runtime, commands) = tokio::sync::mpsc::channel(16);
+    let (events, mut from_runtime) = tokio::sync::mpsc::channel(64);
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let (_hold, held) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(Box::new(claude).run(RuntimeIo { commands, events, shutdown, held, unquiet: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }));
+
+    let tag_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tag_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let agent_with = |work_is_b: bool| Agent {
+        fragment: "juniper--k3x9".into(),
+        identity: "npub1juniper".into(),
+        name: "juniper".into(),
+        owner: "npub1paul".into(),
+        credentials: vec![
+            Credential {
+                provider: "google".into(),
+                kind: "connection".into(),
+                env: vec!["GOOGLE_OAUTH_ACCESS_TOKEN".into()],
+                placeholder: format!("fcx_google_{tag_a}"),
+                hosts: vec!["www.googleapis.com".into()],
+                model_base: None,
+                account_id: Some("data_a".into()),
+                account: Some("a@acme.com".into()),
+                nickname: Some(if work_is_b { "Archive" } else { "Work" }.into()),
+                default: true,
+                access: Some("write".into()),
+                granted: vec!["gmail".into()],
+            },
+            Credential {
+                provider: "google".into(),
+                kind: "connection".into(),
+                env: vec![],
+                placeholder: format!("fcx_google_{tag_b}"),
+                hosts: vec!["www.googleapis.com".into()],
+                model_base: None,
+                account_id: Some("data_b".into()),
+                account: Some("b@acme.com".into()),
+                nickname: Some(if work_is_b { "Work" } else { "Personal" }.into()),
+                default: false,
+                access: Some("write".into()),
+                granted: vec!["gmail".into()],
+            },
+        ],
+        key: None,
+        runtime: Some("claude".into()),
+        claude: ClaudeSettings::default(),
+    };
+    let make_turn = |id: &str, seq: u64, text: &str, work_is_b: bool| TurnStart {
+        turn: id.into(),
+        agent: agent_with(work_is_b),
+        fragment: "talk--k3x9".into(),
+        chat_name: "talk".into(),
+        seq,
+        asker: "npub1paul".into(),
+        asker_name: "paul".into(),
+        text: text.into(),
+        attachments: vec![],
+        attachments_in: None,
+        late: None,
+        files: vec![],
+        routine: false,
+        claim_seq: None,
+        note: None,
+        command: false,
+        reply_to: None,
+        quote: None,
+        simplex: false,
+        continues: None,
+        age: None,
+        disk: None,
+        room: None,
+        place: None,
+    };
+    let run_turn = |ts: TurnStart| {
+        let id = ts.turn.clone();
+        let to_runtime = to_runtime.clone();
+        async move {
+            to_runtime.send(Command::Start(Box::new(ts))).await.expect("sent");
+            id
+        }
+    };
+
+    // Turn 1: initial catalog writes Work -> A; process stays idling.
+    let id1 = run_turn(make_turn("t1", 1, "first", false)).await;
+    let out1 = tokio::time::timeout(Duration::from_millis(wait()), async {
+        while let Some(e) = from_runtime.recv().await {
+            if let Event::End { turn, outcome } = e {
+                if turn == id1 {
+                    return Some(outcome);
+                }
+            }
+        }
+        None
+    })
+    .await;
+    assert!(matches!(out1, Ok(Some(Outcome::Idle))), "turn 1: {out1:?}");
+    let conn_path = connections_file(&config_dir, "juniper--k3x9");
+    let cat1: Value = serde_json::from_str(&std::fs::read_to_string(&conn_path).expect("cat1")).expect("json");
+    assert_eq!(cat1["providers"]["google"][0]["nickname"], "Work");
+    assert_eq!(cat1["providers"]["google"][0]["placeholder"], format!("fcx_google_{tag_a}"));
+
+    // Move nickname "Work" from A to B while forcing catalog replacement to fail
+    // (symlinked catalog dir holding the stale Work -> A file).
+    let conn_dir = config_dir.join(CLAUDE_CONNECTIONS_DIR);
+    let stale_backup = dir.join("stale-backup");
+    std::fs::rename(&conn_dir, &stale_backup).expect("moved real dir aside");
+    std::os::unix::fs::symlink(&stale_backup, &conn_dir).expect("symlinked stale dir");
+
+    let id2 = run_turn(make_turn("t2", 2, "second-should-fail", true)).await;
+    let mut t2_taken_or_replied = false;
+    let out2 = tokio::time::timeout(Duration::from_millis(wait()), async {
+        while let Some(e) = from_runtime.recv().await {
+            match e {
+                Event::Taken { turn } | Event::Reply { turn, .. } if turn == id2 => {
+                    t2_taken_or_replied = true;
+                }
+                Event::End { turn, outcome } if turn == id2 => {
+                    return Some(outcome);
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+    .await;
+    assert!(!t2_taken_or_replied, "turn 2 must NOT be taken or replied to against stale Work -> A catalog");
+    match out2 {
+        Ok(Some(Outcome::Error(msg))) => assert!(msg.contains("connections catalog"), "unexpected error: {msg}"),
+        other => panic!("expected connections catalog error on turn 2, got {other:?}"),
+    }
+    let started_count = || {
+        std::fs::read_to_string(bin.with_file_name("heard.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["args"].is_array())
+            .count()
+    };
+    assert_eq!(started_count(), 1, "no new process started during failed refresh");
+
+    // Restore the real catalog directory (still containing stale Work -> A!)
+    // and retry Turn 3 with Work -> B: must succeed, spawn a fresh resumed
+    // process (proving Turn 2 stopped the idling one), and replace the catalog.
+    std::fs::remove_file(&conn_dir).expect("removed symlink");
+    std::fs::rename(&stale_backup, &conn_dir).expect("restored real dir");
+
+    let id3 = run_turn(make_turn("t3", 3, "third-retry", true)).await;
+    let out3 = tokio::time::timeout(Duration::from_millis(wait()), async {
+        while let Some(e) = from_runtime.recv().await {
+            if let Event::End { turn, outcome } = e {
+                if turn == id3 {
+                    return Some(outcome);
+                }
+            }
+        }
+        None
+    })
+    .await;
+    assert!(matches!(out3, Ok(Some(Outcome::Idle))), "turn 3 retry: {out3:?}");
+    assert_eq!(started_count(), 2, "idle process was stopped on Turn 2 failure and resumed fresh on Turn 3");
+    let cat3: Value = serde_json::from_str(&std::fs::read_to_string(&conn_path).expect("cat3")).expect("json");
+    assert_eq!(cat3["providers"]["google"][0]["nickname"], "Archive");
+    assert_eq!(cat3["providers"]["google"][1]["nickname"], "Work");
+    assert_eq!(cat3["providers"]["google"][1]["placeholder"], format!("fcx_google_{tag_b}"));
+
+    let _ = stop.send(true);
+    drop(to_runtime);
+    let _ = running.await;
 }

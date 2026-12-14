@@ -56,13 +56,13 @@ These hold in the platform's code, not in the model's judgment.
 - **Connection scopes are the person's.** Before Google's consent
   screen, they pick read only or read and write, and Finite asks Google
   for that tier's scopes alone; on Google's screen they may untick more.
-  The grant holds what Google returns, which can include scopes granted
-  before (`include_granted_scopes`), so a reconnect as read only keeps
-  earlier write scopes; going back to read only is a disconnect, then a
-  connect (docs/pipes-browser-binding.md, "Access";
-  `crates/core/src/connection_signin.rs`, `tokens`). Settings shows the
-  access the grant holds. A grant that holds only read-only scopes
-  cannot send mail or change files, whatever the agent is told.
+  The grant holds what Google returns; Google's row omits
+  `include_granted_scopes=true` (FIN-1236) so a read-only connect never
+  inherits earlier unrevoked write scopes, and going back to read only
+  is a disconnect, then a connect (docs/pipes-browser-binding.md,
+  "Access"; `crates/core/src/connection_signin.rs`, `tokens`). Settings
+  shows the access the grant holds. A grant that holds only read-only
+  scopes cannot send mail or change files, whatever the agent is told.
 - **The owner may narrow an agent's connections** to a list (decision 44;
   `fragment_core::grants`). This is specialization, not a security
   boundary: a person's agents are not fenced from each other.

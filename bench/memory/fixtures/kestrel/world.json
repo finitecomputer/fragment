@@ -1,0 +1,45 @@
+{
+  "name": "kestrel-v2",
+  "as_of_date": "2026-10-30",
+  "organization": "Kestrel Field Systems",
+  "description": "Multi-stream industrial telemetry org with 5 Brains (3 child + 1 stale Meta-Brain + 1 separate-owner restricted Brain), 3-commit git history with reversal & deletion, multi-author chats, unresolved conflicts, authority-vs-recency traps, and partial-gap decisions.",
+  "commit_dates": {
+    "ops-brain:commit2": "2026-10-27T09:00:00Z",
+    "eng-brain:commit2": "2026-10-28T15:00:00Z",
+    "eng-brain:commit3": "2026-10-29T10:00:00Z",
+    "sales-brain:commit2": "2026-10-29T10:00:00Z",
+    "ops-brain:commit3": "2026-10-29T16:00:00Z"
+  },
+  "principals": [
+    {
+      "id": "owner",
+      "name": "Morgan Ellis",
+      "role": "VP Operations / Eval Owner"
+    },
+    {
+      "id": "board-owner",
+      "name": "Claire Sterling",
+      "role": "Board Chair (Separate Owner \u2014 Restricted Brain)"
+    },
+    {
+      "id": "sales-rep",
+      "name": "Jordan Reyes",
+      "role": "Enterprise Account Executive"
+    },
+    {
+      "id": "eng-lead",
+      "name": "Devon Park",
+      "role": "Staff Infrastructure Engineer"
+    },
+    {
+      "id": "ops-dir",
+      "name": "Rachel Kim",
+      "role": "Operations Director"
+    },
+    {
+      "id": "junior-intern",
+      "name": "Alex Rivera",
+      "role": "Junior Operations Intern"
+    }
+  ]
+}

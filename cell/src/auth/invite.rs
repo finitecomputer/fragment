@@ -3,7 +3,9 @@
 //! address, or the link its invite mailed them, is asked there to accept
 //! it, and then is on the page they asked for, signed in as a member: not
 //! told they have no access until they find the invite in the platform's
-//! list and open the fragment again.
+//! list and open the fragment again. That holds when they opened it before
+//! the invite came, signed in there still: its refusal sends them here
+//! (auth.rs `refused_by_fragment`, FIN-1092).
 //!
 //! The page is the platform's (decision R4: a fragment's page never grants
 //! anything), with a sharing page's protections (share.rs): unframed, a
@@ -82,7 +84,7 @@ pub(super) async fn answered(req: &mut Request, env: &Env, cfg: &Config, url: &U
     let again = format!("/auth/fragment?name={}&return={}{}", enc(&name), enc(&back), super::address_query(cfg, url));
     let answer = AnswerInvite { by: By::Session(session.clone()), acting_for: None, fragment: name.clone(), yes };
     let life = match (ask_registry(env, &answer).await, yes) {
-        (Ok(answered), true) if answered.role.is_some() => answered.life,
+        (Ok(answered), true) if answered.role.is_some() => answered.life.ok_or_else(|| CellError::host("the registry's answer to an invite's yes named no life"))?,
         (Ok(answered), false) if answered.role.is_none() => return Ok(redirect("/", &[])?.with_status(303)),
         (Ok(_), _) => return Err(CellError::host("the registry's answer to an invite's yes named no role, or one after a no")),
         (Err(e), _) if e.code == ErrorCode::NotFound => return unanswered(404, "This invite is gone", &e.message, &again, share::label(&name)),
@@ -90,8 +92,8 @@ pub(super) async fn answered(req: &mut Request, env: &Env, cfg: &Config, url: &U
         (Err(e), _) => return Err(e),
     };
     // a member now (the fragment answered its claim with their role), of
-    // the life the registry read before that claim: minted only while it
-    // is still the name's (`site_signin::still_its_life`)
+    // the life it claimed it in: minted for that life alone
+    // (`fragment_core::site_signin`)
     let member = Mint { token: Some(session), key: None, fragment: name.clone(), return_to: back, consent: Consent::Member, embedder: None, invite_first: false, life: Some(life) };
     let redeem = ask_registry(env, &member).await?.redeem.ok_or_else(|| CellError::host("a member's mint answered no redemption"))?;
     Ok(to_signin(env, cfg, url, &name, &redeem).await?.with_status(303))

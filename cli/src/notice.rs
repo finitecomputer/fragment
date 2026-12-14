@@ -12,10 +12,13 @@ fn newer(host: Option<&str>, own: Option<&str>, available: Option<&str>) -> bool
         && matches!((own.and_then(cli_version), available.and_then(cli_version)), (Some(own), Some(available)) if available > own)
 }
 
+/// SKILL.md's install, from the exact release the notice names: the
+/// platform's `/cli/` answers its own advertised one, and this names it.
 fn install(version: &str) -> String {
-    crate::SKILL.lines().find(|l| l.contains("releases/latest/download"))
+    let platform = format!("{}/cli/", fragment_templates::PLATFORM_BLANK);
+    crate::SKILL.lines().find(|l| l.contains(&platform))
         .unwrap_or("see https://finite.chat/llms.txt").trim()
-        .replace("releases/latest/download", &format!("releases/download/v{version}"))
+        .replace(&platform, &format!("{}v{version}/", fragment_core::release::CLI_DOWNLOADS))
 }
 
 /// Each answer's host and `x-fragment-cli`, as it arrives. The header
@@ -49,7 +52,6 @@ mod tests {
     #[test]
     fn the_install_fetches_the_advertised_release_even_after_a_rollback() {
         let command = install("0.15.1");
-        assert!(command.contains("releases/download/v0.15.1/fragment-$(uname -s)-$(uname -m).tar.gz"));
-        assert!(!command.contains("releases/latest"));
+        assert_eq!(command, "mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/download/v0.15.1/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin");
     }
 }
