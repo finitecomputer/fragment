@@ -126,6 +126,15 @@ fn to_door(client: &reqwest::blocking::Client, door_at: &str, r: &Request) -> Re
     Response { status, headers, body, ..Response::bytes(status, "", vec![]) }
 }
 
+/// `page` at `w`×`h`, once the page has had the resize: a viewport's
+/// change returns before the page sees it, and the shell lays its sidebars
+/// out again on one. Whether it came.
+fn resize(b: &mut crate::browser::Lease, page: &crate::browser::Page, w: u32, h: u32, mobile: bool) -> Result<bool> {
+    b.eval(page, "window.__resized = false, window.__hearsResize ||= (addEventListener('resize', () => { window.__resized = true }), true), true")?;
+    b.viewport(page, w, h, mobile)?;
+    Ok(b.until(page, &format!("window.__resized && innerWidth === {w}"), WAIT))
+}
+
 /// The emails the door keeping its state in `state` holds an invite for,
 /// as its state file says.
 fn invited_at(state: &Path) -> Vec<String> {
@@ -195,6 +204,8 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: 
     let shots = s.dir("private-agent");
     let offer = "[...document.querySelectorAll('#settings-page button')].find(x => x.textContent.trim() === 'Add a private agent' && x.getClientRects().length)";
     let row = "document.getElementById('private-link')";
+    // whole in the viewport, and what is drawn at its middle (not under a pane)
+    let on_top = |el: &str| format!("(() => {{ const e = {el}; const r = e?.getBoundingClientRect(); if (!r || !(r.width > 0 && r.left >= 0 && r.right <= innerWidth)) return false; const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!at && e.contains(at); }})()");
     b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
     let page = b.open(&format!("{}/settings", api.base))?;
     b.viewport(&page, 1280, 800, false)?;
@@ -209,7 +220,8 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: 
 
     // the sidebar's row frames the home, its passkeys let in; a home that
     // lets no page frame it (a shell's own answer) shows nothing there
-    b.viewport(&page, 1280, 800, false)?;
+    resize(&mut b, &page, 1280, 800, false)?;
+    b.until(&page, &on_top(row), WAIT);
     b.click(&page, "#private-link")?;
     let framed = format!("[...document.querySelectorAll('iframe')].find(f => f.src === {:?})", format!("{door}/"));
     let open = b.until(&page, &format!("!!{framed} && {framed}.checkVisibility()"), WAIT);
@@ -243,14 +255,8 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: 
     );
 
     // at 390, the row in the sidebar a narrow shell slides out: opened once
-    // the page has had the resize (the shell closes its sidebar on one, and
-    // a viewport's change returns before the page sees it)
-    let resized = |w: u32| format!("window.__resized && innerWidth === {w}");
-    b.eval(&page, "window.__resized = false, addEventListener('resize', () => { window.__resized = true }), true")?;
-    b.viewport(&page, 390, 844, true)?;
-    b.until(&page, &resized(390), WAIT);
-    // whole in the viewport, and what is drawn at its middle (not under a pane)
-    let on_top = |el: &str| format!("(() => {{ const e = {el}; const r = e?.getBoundingClientRect(); if (!r || !(r.width > 0 && r.left >= 0 && r.right <= innerWidth)) return false; const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!at && e.contains(at); }})()");
+    // the page has had the resize (the shell closes its sidebar on one)
+    resize(&mut b, &page, 390, 844, true)?;
     b.eval(&page, "document.getElementById('toggle-left')?.click(), true")?;
     b.until(&page, &on_top(row), WAIT);
     let _ = b.screenshot(&page, &shots.join("row-390.png"));
@@ -273,9 +279,7 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: 
     // else), then this page's own view of them is read again, as a new
     // picture makes it: the row follows that view, and the home's window
     // and its frame go with it, so the person before's home is never shown
-    b.eval(&page, "window.__resized = false, true")?;
-    b.viewport(&page, 1280, 800, false)?;
-    b.until(&page, &resized(1280), WAIT);
+    resize(&mut b, &page, 1280, 800, false)?;
     let home_left = format!("[!{row}.hidden, !!document.querySelector('#stack .pane[data-key^=\"private:\"]'), [...document.querySelectorAll('iframe')].some(f => (f.src || '').startsWith({door:?}))]");
     let before = b.eval(&page, &home_left)?;
     // whether the home's frame is still in the page as the row hides: gone
