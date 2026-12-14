@@ -60,12 +60,14 @@ pub const COMPUTER_WASM_MAX_BYTES: u64 = 2_500_000;
 /// The most the Registry's own Wasm module may be, raw (cell/src/lib.rs,
 /// "One Worker, several Wasm modules"): every isolate's start compiles it,
 /// and the one that hosts the fleet's Registry instantiates it beside the
-/// cell's. 1.71 MB on 2026-12-03, the object and what it reaches. The
-/// cell's whole `Config` would add 142 KB here (a helper that read it,
+/// cell's. 1.71 MB on 2026-12-03, the object and what it reaches; 1.80 MB
+/// on 2026-12-14, with master's own Registry code since (announcements,
+/// the Vaults' binds, notices) and none of the cell's. The cell's whole
+/// `Config` would add 142 KB here (a helper that read it,
 /// `keys::connection_exchange`, brought it in), and this refuses that; a
 /// guard holds the object's own files to `config::Registry` (guards.rs,
 /// `objects_read_their_own_settings`).
-pub const REGISTRY_WASM_MAX_BYTES: u64 = 1_800_000;
+pub const REGISTRY_WASM_MAX_BYTES: u64 = 1_900_000;
 
 /// The most FiniteAgent's own Wasm module may be, raw (cell/src/lib.rs,
 /// "One Worker, several Wasm modules"): every isolate's start compiles it,
