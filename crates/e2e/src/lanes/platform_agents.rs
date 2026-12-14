@@ -152,14 +152,16 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
     // the scripted model calls the tool a message names, then quotes its
     // answer's first line
     s.ai.transcripts(true);
-    let called_in = |place: &str, who: &Keys, id: &str, tool: &str, args: Value| -> Result<(String, Vec<Value>)> {
-        let r = api.signed(who, "POST", &format!("/api/f/{place}/channels/chat"), Some(&json!({ "id": id, "body": { "text": format!("call: {tool} {args}") } })))?;
+    let ask_body = |place: &str, who: &Keys, id: &str, body: Value| -> Result<(String, Vec<Value>)> {
+        let r = api.signed(who, "POST", &format!("/api/f/{place}/channels/chat"), Some(&json!({ "id": id, "body": body })))?;
         anyhow::ensure!(r.status == 200, "the message {id}: {r}");
         let turn = turn_of(&agent, place, "chat", r.body["record"]["seq"].as_i64().context("a post answers its record's seq")?);
         let work = ended(api, &op, place, &turn);
         let reply = records(api, &op, place, "chat").into_iter().find(|r| r["principal"] == identity.as_str() && r["body"]["turn"] == turn.as_str());
         Ok((reply.and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default(), work))
     };
+    let ask_in = |place: &str, who: &Keys, id: &str, text: &str| ask_body(place, who, id, json!({"text":text}));
+    let called_in = |place: &str, who: &Keys, id: &str, tool: &str, args: Value| ask_in(place, who, id, &format!("call: {tool} {args}"));
     let called = |id: &str, tool: &str, args: Value| called_in(&chat, &op, id, tool, args);
     let (found, work) = called("plat-5", "fragment-search", json!({ "q": "queen paint", "in": [brain] }))?;
     s.ok(
@@ -179,6 +181,83 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
         refused.starts_with(&format!("scripted: the tool ran: Get /api/f/{their_agent}/status?for=")) && refused.contains(": 403 "),
         json!({ "reply": refused }),
     );
+
+    // Both subjects share a title and a source chat. The signed post
+    // chooses a life. Neither the source nor a word in the quote can.
+    let project = |label: &str| -> Result<Value> {
+        let made = api.create_with(&op, json!({"label":label, "template":"todo", "title":"Mercury"}))?;
+        Ok(json!({"name":made.body["name"], "npub":made.body["npub"]}))
+    };
+    let north = project("plat-north")?;
+    let south = project("plat-south")?;
+    let name = north["name"].as_str().context("north's name")?;
+    let notes = api.create_with(&op, json!({"label":"plat-notes", "template":"chat"}))?;
+    let path = format!("/api/f/{}/channels/chat", notes.body["name"].as_str().context("private notes")?);
+    let note = |who: &Keys, id: &str, text: &str, subject: &Value| {
+        api.signed(who, "POST", &path, Some(&json!({"id":id, "body":{"text":text, "fragmentSubject":subject}})))
+    };
+    let saved = note(&op, "north", "Mercury roster blue", &north)?;
+    let again = note(&op, "north", "Mercury roster blue", &north)?;
+    let clash = note(&op, "north", "Mercury roster blue", &south)?;
+    let wrong = note(&op, "wrong", "Mercury forged", &json!({"name":name,"npub":south["npub"]}))?;
+    let denied = note(&op, "denied", "Mercury hidden", &json!({"name":their_agent,"npub":theirs.body["npub"]}))?;
+    s.ok("a signed message links only a readable life and replay cannot replace it",
+        saved.status == 200 && again.body["replayed"] == true && clash.status == 409 && wrong.status == 403 && denied.status == 403,
+        json!([saved.status,again.status,clash.status,wrong.status,denied.status]));
+    anyhow::ensure!(note(&op, "south", "Mercury roster red", &south)?.status == 200);
+    anyhow::ensure!(s.eventually(TURN_WITHIN, || api.signed(&op, "GET", "/api/search?q=roster", None)
+        .is_ok_and(|r| r.body["messages"].as_array().is_some_and(|m| m.len() >= 2))), "both subject messages delivered");
+    let linked = |id: &str, q: &str| ask_body(&chat, &op, id, json!({
+        "text": format!("call: fragment-search-messages {}", json!({"q":q})), "fragmentSubject":north
+    }));
+    let (first, _) = linked("linked", "Mercury")?;
+    s.ok("a private lookup excludes the other Mercury even as adjacent context",
+        first.contains("roster blue") && first.contains("\"sameFragment\":true") && !first.contains("red") && !first.contains("npub1"), &first);
+    let renamed = api.signed(&op, "PUT", &format!("/api/f/{name}/face"), Some(&json!({"title":"Cinnabar"})))?;
+    let (after, _) = linked("renamed", "Cinnabar")?;
+    s.ok("the same life retrieves the earlier words even when the new title never occurred",
+        renamed.status == 200 && after.contains("roster blue") && !after.contains("roster red"), &after);
+    let (broad, _) = called("unlinked", "fragment-search-messages", json!({"q":"roster"}))?;
+    s.ok("without a subject both namesakes are evidence and neither is identified",
+        broad.contains("roster blue") && broad.contains("roster red") && !broad.contains("\"sameFragment\":true"), &broad);
+
+    // The agent never joined the source. Its owner has one retained
+    // message there, between two messages they must never receive.
+    let source = api.create_with(&ivy, json!({ "label": "plat-source", "template": "chat" }))?;
+    let source = source.body["name"].as_str().context("the source chat")?;
+    let post = |id: &str, text: &str| -> Result<()> {
+        let r = api.signed(&ivy, "POST", &format!("/api/f/{source}/channels/chat"), Some(&json!({ "id": id, "body": { "text": text } })))?;
+        anyhow::ensure!(r.status == 200, "{r}");
+        Ok(())
+    };
+    post("one", "rosequartz unseenbefore")?;
+    anyhow::ensure!(api.share(source, &op_id, "viewer")?.status == 200);
+    post("two", "rosequartz locker number 7319")?;
+    post("reply", "Actually, use the other entrance.")?;
+    post("edge", "Juniper boundary check.")?;
+    anyhow::ensure!(api.signed(&op, "DELETE", &format!("/api/f/{source}/members/me"), None)?.status == 200);
+    post("three", "rosequartz unseenafter")?;
+    anyhow::ensure!(api.share(source, &op_id, "viewer")?.status == 200);
+    post("four", "Back after a gap.")?;
+    anyhow::ensure!(api.signed(&op, "DELETE", &format!("/api/f/{source}/members/me"), None)?.status == 200);
+    let exact = api.signed(&op, "GET", "/api/search?q=rosequartz", None)?;
+    s.ok("public search still returns only matching snippets",
+        exact.status == 200 && exact.body["messages"].as_array().is_some_and(|m| m.len() == 1)
+            && !exact.body.to_string().contains("other entrance"), &exact.body);
+
+    let (found, _) = called("plat-history", "fragment-search-messages", json!({"q":"rosequartz"}))?;
+    s.ok(
+        "the owner's private chat finds only their retained message, without a source link",
+        found.starts_with("scripted: the tool ran: ") && found.contains("locker number 7319")
+            && !found.contains("unseen") && !found.contains(source) && !found.contains("call:"),
+        &found,
+    );
+
+    s.ok("a retained match carries its immediate neighbor as context, without expanding again",
+        found.contains("\"then\"") && found.contains("other entrance") && !found.contains("Juniper"), &found);
+    let (edge, _) = called("plat-boundary", "fragment-search-messages", json!({"q":"Juniper boundary"}))?;
+    s.ok("context stops at a departure even when the reader rejoins",
+        edge.contains("Juniper boundary") && !edge.contains("unseenafter") && !edge.contains("Back after") && !edge.contains("\"then\""), &edge);
 
     // ---- the web's tools, its owner's skills': a vendor's call through
     // the operator's key for its host, charged to its owner as they lend it
@@ -250,6 +329,26 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
             && entries(api, &op_id, "key:platform:").len() == 1,
         json!({ "reply": asked, "card": card, "shared": shared.status, "joined": joined.status, "unlent": unlent.status }),
     );
+    let (shared, _) = called_in(&hers, &op, "history-elsewhere", "fragment-search-messages", json!({"q":"rosequartz"}))?;
+    anyhow::ensure!(api.share(&chat, &ivy_id, "viewer")?.status == 200);
+    let (opened, _) = called("history-shared", "fragment-search-messages", json!({"q":"rosequartz"}))?;
+    let hidden = |answer: &str| answer.starts_with("scripted: ") && !answer.contains("the tool ran:") && !answer.contains("7319");
+    s.ok("personal search is absent in someone else's chat and when a third reader joins the owner's chat",
+        hidden(&shared) && hidden(&opened), json!([shared, opened]));
+    // Use a signer we hold, still authorized to post after sharing. Only
+    // the private audience check should refuse its draft and reply.
+    let (signer, id) = api.own_agent(&op)?;
+    let room = api.create_with(&op, json!({"label":"plat-draft", "template":"chat"}))?;
+    let room = room.body["name"].as_str().context("the draft chat")?;
+    anyhow::ensure!(api.share(room, &id, "editor")?.status == 200);
+    let guard = format!("/api/f/{room}/channels/chat");
+    let early = api.signed(&signer, "POST", &format!("{guard}?privateReply=1"), Some(&json!({"id":"early", "body":{"text":"first reply"}})))?;
+    anyhow::ensure!(api.share(room, &ivy_id, "viewer")?.status == 200);
+    let late = api.signed(&signer, "POST", &format!("{guard}?privateReply=1"), Some(&json!({"id":"late", "body":{"text":"private reply"}})))?;
+    let draft = api.signed(&signer, "PUT", &format!("{guard}/draft?privateReply=1"), Some(&json!({"turn":"late", "text":"private draft"})))?;
+    let ordinary = api.signed(&signer, "POST", &guard, Some(&json!({"id":"normal", "body":{"text":"shared reply"}})))?;
+    s.ok("a private draft and reply cannot be published after sharing", early.status == 200 && draft.status == 403 && late.status == 403 && ordinary.status == 200,
+        json!([early.status, draft.status, late.status, ordinary.status]));
     s.ai.transcripts(false);
     shell_ui(s, api, &op, &op_session, &agent)?;
     let off = api.signed(&op, "DELETE", &format!("/api/platform/agents/{agent}"), None)?;

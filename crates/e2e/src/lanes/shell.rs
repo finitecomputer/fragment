@@ -260,8 +260,7 @@ pub fn shell_platform(s: &mut Suite, api: &Api) -> Result<()> {
 /// a mark clears it and tells their open shell, a new message counts one;
 /// another member's count is theirs alone. Replay: a mark again answers
 /// the same. Invalid: a body, a name that is none, a bare label, a
-/// fragment not theirs, no one. Leaving the chat drops the mark: back in,
-/// everything counts again.
+/// fragment not theirs, no one. A new join starts a fresh count.
 fn unread_and_seen(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let r = shell(api, session, "POST", "/api/fragments", Some(&json!({ "label": "unread-talk", "template": "chat", "title": "Unread talk" })), &[])?;
     let chat = r.body["name"].as_str().unwrap_or("").to_string();
@@ -294,24 +293,25 @@ fn unread_and_seen(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let one = s.eventually(SEARCH_WAIT, || mine()["unread"] == 1);
     s.ok("a message after the mark counts one", one, mine());
 
-    // each person's own: a member never marked counts all three; theirs moves alone
+    // Each person's own: only the fourth message reaches a new member.
     let member = api.person()?;
     let member_id = api.identity(&member)?;
     let r = api.share(&chat, &member_id, "viewer")?;
     anyhow::ensure!(r.status == 200, "adding the member: {r}");
     let theirs = || api.signed(&member, "GET", "/api/fragments", None).map(|r| row_in(&r)).unwrap_or(Value::Null);
-    let three = s.eventually(SEARCH_WAIT, || theirs()["unread"] == 3);
+    anyhow::ensure!(post("u4", "after joining")?.status == 200, "posting after joining");
+    let counted = s.eventually(SEARCH_WAIT, || theirs()["unread"] == 1 && mine()["unread"] == 2);
     let r = api.signed(&member, "PUT", &format!("/api/fragments/{chat}/seen"), None)?;
     s.ok(
-        "a member's count is theirs (all three, never marked); their mark (signed, with their key) clears theirs, and the person's stays one",
-        three && r.status == 200 && theirs()["unread"].is_null() && mine()["unread"] == 1,
+        "a member counts only the message after joining and marking it seen leaves the other person's two",
+        counted && r.status == 200 && theirs()["unread"].is_null() && mine()["unread"] == 2,
         json!({ "theirs": theirs(), "mine": mine(), "mark": r.body }),
     );
-    // leaving drops their mark: back in, all three count again
+    // Leaving drops their mark. A previous delivery stays out of the count.
     let out = shell(api, session, "DELETE", &format!("/api/f/{chat}/members/{member_id}"), None, &[])?;
     let back = api.share(&chat, &member_id, "viewer")?;
-    let again = s.eventually(SEARCH_WAIT, || theirs()["unread"] == 3);
-    s.ok("removed and added again, the member counts all three again (their mark went with them)", out.status == 200 && back.status == 200 && again, theirs());
+    let fresh = theirs();
+    s.ok("removed and added again, the member starts with nothing unread", out.status == 200 && back.status == 200 && !fresh.is_null() && fresh["unread"].is_null(), fresh);
 
     // refused: a body, no name, a bare label, not theirs, no one
     let body = seen(Some(&json!({ "n": 1 })))?;
@@ -500,7 +500,7 @@ fn query(q: &str) -> String {
 
 /// Search (decision 9) and archiving, the person's own view (docs/api.md,
 /// Search): a message's words find it, for the chat's people only, in
-/// fragments they are in now; a query is words, never FTS5 syntax; a
+/// including received copies after leaving; a query is words, never FTS5 syntax; a
 /// person archives a fragment for themselves alone, twice the same as
 /// once, and only one of theirs; a chat's row names its agents and shows
 /// its newest message from each person's own search, so the shell's
@@ -611,15 +611,17 @@ fn search_and_archive(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let r = api.call(Call { method: "GET", url: format!("{}/api/search?q=tomatoes", api.base), ..Call::default() })?;
     s.ok("and no one unsigned searches (401)", r.status == 401, &r);
 
-    // a member finds what was said before they joined; an outsider never does
+    // Wait for a positive hit after joining before checking the older message.
     let member = api.person()?;
     let outsider = api.person()?;
     let member_id = api.identity(&member)?;
     let r = api.share(&chat, &member_id, "viewer")?;
     anyhow::ensure!(r.status == 200, "adding the member: {r}");
     let theirs = |keys: &fragment_nip98::Keys, q: &str| api.signed(keys, "GET", &format!("/api/search?q={}", query(q)), None);
-    let found = s.eventually(SEARCH_WAIT, || theirs(&member, "tomatoes").is_ok_and(|r| !hits_in(&r, &chat).is_empty()));
-    s.ok("a new member's search finds what the chat said before they joined (signed, with their key)", found, theirs(&member, "tomatoes")?);
+    anyhow::ensure!(post("m3", "chat", json!({ "text": "Peppers need compost" }))?.status == 200, "posting after joining");
+    let found = s.eventually(SEARCH_WAIT, || theirs(&member, "peppers").is_ok_and(|r| hits_in(&r, &chat).len() == 1));
+    let before = theirs(&member, "tomatoes")?;
+    s.ok("a new member finds messages starting at their join", found && before.status == 200 && hits_in(&before, &chat).is_empty(), &before);
 
     // the chat's agents, the first added first, are named in every member's
     // row (agents of someone in no part of it, by a lever: a member's own
@@ -634,7 +636,7 @@ fn search_and_archive(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
         added.iter().all(|r| r.as_ref().is_ok_and(|r| r.status == 200))
             && my_row["agents"] == json!([lead, second])
             && their_row["agents"] == json!([lead, second])
-            && their_row["preview"] == "Basil wants water too",
+            && their_row["preview"] == "Peppers need compost",
         json!([my_row, their_row]),
     );
     let removed = shell(api, session, "DELETE", &format!("/api/f/{chat}/members/{second}"), None, &[])?;
@@ -701,20 +703,34 @@ fn search_and_archive(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let r2 = archive(&chat, json!({ "archived": "yes" }))?;
     s.ok("a body without `archived`, or not a boolean, is refused (400)", r.status == 400 && r2.status == 400, format!("{r} {r2}"));
 
-    // removed, a member's results go, and so does their archiving
+    // Removal takes away the chat, but leaves the person's received copy.
     let r = shell(api, session, "DELETE", &format!("/api/f/{chat}/members/{member_id}"), None, &[])?;
     anyhow::ensure!(r.status == 200, "removing the member: {r}");
-    let gone = s.eventually(SEARCH_WAIT, || theirs(&member, "tomatoes").is_ok_and(|r| r.status == 200 && hits_in(&r, &chat).is_empty()));
+    let gone = s.eventually(SEARCH_WAIT, || list(Some(&member)).is_ok_and(|r| r.status == 200 && row(&r).is_null()));
     let r = theirs(&member, "garden")?;
     let titled = r.body["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["name"] == chat.as_str()));
-    s.ok("a removed member's search finds nothing of the chat, by its words or its title", gone && !titled, &r);
+    let read = api.signed(&member, "GET", &format!("/api/f/{chat}/channels/chat"), None)?;
+    let kept = theirs(&member, "peppers")?;
+    s.ok("a removed member keeps received words without the title, list row or channel access",
+        gone && r.status == 200 && !titled && matches!(read.status, 403 | 404) && hits_in(&kept, &chat).len() == 1 && hits_in(&kept, &chat)[0]["retained"] == true,
+        json!([read.status, r.body, kept.body]));
     let r = api.signed(&member, "PUT", &format!("/api/fragments/{chat}/archived"), Some(&json!({ "archived": false })))?;
     s.ok("nor may they archive it now (404)", r.status == 404, &r);
+    anyhow::ensure!(post("m4", "chat", json!({ "text": "Squash while away" }))?.status == 200, "posting during absence");
     let r = api.share(&chat, &member_id, "viewer")?;
     anyhow::ensure!(r.status == 200, "adding the member again: {r}");
-    let back = s.eventually(SEARCH_WAIT, || theirs(&member, "tomatoes").is_ok_and(|r| hits_in(&r, &chat).len() == 1));
+    let fresh = row(&list(Some(&member))?);
+    s.ok("a previous membership adds no preview or unread messages on rejoin", fresh["preview"].is_null() && fresh["unread"].as_i64().unwrap_or(0) == 0 && !fresh.is_null(), &fresh);
+    anyhow::ensure!(post("m5", "chat", json!({ "text": "Carrots after rejoining" }))?.status == 200, "posting after rejoin");
+    let back = s.eventually(SEARCH_WAIT, || theirs(&member, "carrots").is_ok_and(|r| hits_in(&r, &chat).len() == 1));
     let member_list = list(Some(&member))?;
-    s.ok("back in, they find it again, once, and it is not archived for them", back && archived(&member_list, &chat) == Some(false), &member_list);
+    let absent = theirs(&member, "squash")?;
+    let before = theirs(&member, "tomatoes")?;
+    s.ok("rejoining keeps received words once, skips both gaps and starts the unread count afresh",
+        back && archived(&member_list, &chat) == Some(false) && row(&member_list)["unread"] == 1
+            && hits_in(&theirs(&member, "peppers")?, &chat).len() == 1 && absent.status == 200 && hits_in(&absent, &chat).is_empty()
+            && before.status == 200 && hits_in(&before, &chat).is_empty(),
+        json!([member_list.body, absent.body, before.body]));
 
     // a deleted fragment's messages go from its people's search
     let r = api.signed(&outsider, "DELETE", &format!("/api/f/{own}"), None)?;

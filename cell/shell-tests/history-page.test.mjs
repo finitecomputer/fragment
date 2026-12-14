@@ -199,6 +199,12 @@ test("words typed before the message that holds them comes find it once the pers
     rest();
     assert.deepEqual(searches().slice(4), ["/api/search?q=warmer%20spot"]);
     assert.deepEqual(archiveAsked, ["warmer", "warmer spot"]);
+    calls[4].ok({ fragments: [], messages: [{ retained: true, fragment: "left--a1", seq: 7, at: 3, snippet: "a warmer spot" }] });
+    await settle();
+    const past = walk(root).find((n) => n.dataset.kind === "retained");
+    assert.ok(past);
+    assert.equal(walk(past).find((n) => n.className === "search-snippet").textContent, "a warmer spot");
+    assert.ok(walk(past).every((n) => !n.onclick && n.tag !== "button" && n.tag !== "a"));
     // closed, a list read asks nothing; opened again, it is asked again
     history.close();
     history.listed();

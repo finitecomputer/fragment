@@ -86,9 +86,12 @@ export function when(at, now = Date.now()) {
 // title holds them all (an import's first words too) or whose messages
 // the search found (`found`: chat name → snippet; `foundImported`: key →
 // snippet).
-export function historyRows({ chats, entries, filter = "all", q = "", found = new Map(), foundImported = new Map() }) {
+export function historyRows({ chats, entries, filter = "all", q = "", found = new Map(), foundImported = new Map(), retained = [] }) {
   const words = wordsOf(q);
   const rows = [];
+  if (filter === "all" && words.length) {
+    for (const m of retained) rows.push({ kind: "retained", key: `retained:${m.fragment}:${m.seq}`, at: m.at, snippet: m.snippet });
+  }
   if (filter !== "imported") {
     for (const c of chats) {
       if (filter === "archived" && !c.archived) continue;
@@ -115,7 +118,11 @@ export function historyRows({ chats, entries, filter = "all", q = "", found = ne
 // why, or is empty.
 export function answersOf(chats, imported) {
   const found = new Map();
-  if (chats.status === "fulfilled") for (const m of chats.value?.messages ?? []) if (!found.has(m.fragment)) found.set(m.fragment, m.snippet);
+  const retained = [];
+  if (chats.status === "fulfilled") for (const m of chats.value?.messages ?? []) {
+    if (m.retained) retained.push(m);
+    else if (!found.has(m.fragment)) found.set(m.fragment, m.snippet);
+  }
   const foundImported = new Map();
   if (imported.status === "fulfilled") for (const m of imported.value ?? []) if (!foundImported.has(m.key)) foundImported.set(m.key, m.snippet);
   const why = (r) => r.reason?.message ?? String(r.reason);
@@ -124,7 +131,7 @@ export function answersOf(chats, imported) {
     : chats.status === "rejected" ? ["Messages", chats]
     : imported.status === "rejected" ? ["Imported chats", imported]
     : [null, null];
-  return { found, foundImported, failed: lost ? `${lost} were not searched: ${why(failure)}` : "" };
+  return { found, foundImported, retained, failed: lost ? `${lost} were not searched: ${why(failure)}` : "" };
 }
 
 export function createHistoryPage(page, h) {
@@ -268,6 +275,12 @@ export function createHistoryPage(page, h) {
     const item = el("div", "history-row");
     item.dataset.key = r.key;
     item.dataset.kind = r.kind;
+    if (r.kind === "retained") {
+      const copy = el("div", "search-retained");
+      copy.append(el("span", "label", "Past chat"), el("time", "meta", when(r.at)), el("div", "search-snippet", r.snippet));
+      item.append(copy);
+      return item;
+    }
     const open = el("button", "history-open");
     open.type = "button";
     const face = el("span", "history-face");
@@ -345,12 +358,12 @@ export function createHistoryPage(page, h) {
     const entries = h.archive.name() ? h.archive.entries() : [];
     const hint = hintOf(q);
     const searched = !!hint && searches.mine.q === hint && searches.archive.q === hint;
-    const { found, foundImported, failed } = searched ? answersOf(searches.mine.answer, searches.archive.answer) : { found: new Map(), foundImported: new Map(), failed: "" };
-    const rows = historyRows({ chats, entries, filter, q, found, foundImported });
+    const answers = searched ? answersOf(searches.mine.answer, searches.archive.answer) : {};
+    const rows = historyRows({ chats, entries, filter, q, ...answers });
     for (const chip of parts.chips.children) chip.setAttribute("aria-pressed", String(chip.dataset.filter === filter));
     const words = wordsOf(q).length > 0;
     const waiting = words && !searched;
-    parts.status.textContent = failed || (waiting ? "Searching messages…" : "");
+    parts.status.textContent = answers.failed || (waiting ? "Searching messages…" : "");
     parts.status.hidden = !parts.status.textContent;
     if (!rows.length) {
       const empty = words ? (waiting ? "" : `Nothing found for “${q.trim()}”`) : filter === "archived" ? "No archived chats" : filter === "imported" ? "No imported chats" : "No chats yet";

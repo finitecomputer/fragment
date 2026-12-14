@@ -29,19 +29,19 @@
 //!   `limits::LISTED_UNREAD_MAX`). A chat they never marked counts every
 //!   entry it holds. Kept beside the row, never on it (a table of its own,
 //!   which an older list gains as it starts: docs/technical-debt-ledger.md,
-//!   "Objects made before versioned schemas"), and gone with their entries when they
+//!   "Objects made before versioned schemas"), and gone when they
 //!   leave the fragment, or it is made again. An entry names no author, so a
 //!   message of their own sent from elsewhere counts too.
 //! - **Search** (docs/cloudflare-v1.md, decision 9 and lesson 12): the text
-//!   of the messages in the fragments they are in, which each fragment sends
+//!   of the messages delivered to them, which each fragment sends
 //!   from an outbox of its own (search.rs), in FTS5. An entry is keyed by its
 //!   fragment and its place in that fragment's log (`n`), so a delivery sent
 //!   twice, or late, adds nothing twice. Entries are fenced by the row: a
 //!   delivery is taken only while the row names a role, at the incarnation
 //!   it was sent from, and only the messages of the channels the row names
-//!   as searched; the row's removal (or a new incarnation) drops them all,
-//!   and a row that names other channels drops the rest; a search reads
-//!   only entries of rows that name a role. At most
+//!   as searched. Leaving keeps only messages received on the release
+//!   chat's current grant or an earlier one. A new incarnation drops them
+//!   all. Only the current grant contributes to preview and unread. At most
 //!   `SEARCH_ENTRIES_PER_FRAGMENT_MAX` a fragment and `SEARCH_ENTRIES_MAX` in
 //!   all are kept, the oldest going first. A chat's newest entry is its
 //!   row's `preview` (and `previewAt`, when it was said); a chat with none here (no message every member may
@@ -95,6 +95,7 @@ use worker::*;
 
 use crate::error::{CellError, CellResult};
 use crate::routed::{decode, reply};
+use calls::PrivateMessages;
 use calls::{Call, Changed, DismissNoticeCall, ExportDownload, ExportLever, ExportNow, ExportStart, Face, ForgetNoticeAcksCall, IndexChange, List, ListLever, MarkNoticesReadCall, MarkSeen, NoticeAcks, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
 
 /// The rows one `WipeView` page lists.
@@ -119,11 +120,12 @@ const LISTED: &str = "SELECT fragment AS name, role, sharing, face, archived, do
   CASE WHEN json_extract(face, '$.chatRelease') THEN COALESCE((SELECT value FROM person_own WHERE name = 'microphone-chats'), 0) ELSE microphone END AS microphone,
   (SELECT records FROM listed l WHERE l.fragment = m.fragment) AS listed,
   CASE WHEN json_extract(face, '$.kind') = 'chat'
-    THEN (SELECT text FROM search_entries e WHERE e.fragment = m.fragment ORDER BY e.n DESC LIMIT 1) END AS said,
+    THEN (SELECT text FROM search_entries e WHERE e.fragment = m.fragment AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant) ORDER BY e.n DESC LIMIT 1) END AS said,
   CASE WHEN json_extract(face, '$.kind') = 'chat'
-    THEN (SELECT at FROM search_entries e WHERE e.fragment = m.fragment ORDER BY e.n DESC LIMIT 1) END AS said_at,
+    THEN (SELECT at FROM search_entries e WHERE e.fragment = m.fragment AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant) ORDER BY e.n DESC LIMIT 1) END AS said_at,
   CASE WHEN json_extract(face, '$.kind') = 'chat'
     THEN (SELECT COUNT(*) FROM (SELECT 1 FROM search_entries e WHERE e.fragment = m.fragment
+      AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant)
       AND e.n > COALESCE((SELECT n FROM seen s WHERE s.fragment = m.fragment), 0) LIMIT ?)) ELSE 0 END AS unread
   FROM memberships m WHERE role IS NOT NULL";
 
@@ -176,11 +178,14 @@ impl Own {
 /// A search's hit: a matching entry's place, and its snippet.
 #[derive(Deserialize)]
 struct Hit {
+    id: i64,
     fragment: String,
+    retained: i64,
     channel: String,
     seq: i64,
     at: i64,
     snippet: Option<String>,
+    same_fragment: i64,
 }
 
 #[cfg(feature = "cell")]
@@ -308,7 +313,8 @@ impl PrincipalCell {
                 reply::<MarkSeen>(Ok(seen))
             }
             SearchBatch::PATH => reply::<SearchBatch>(self.take_entries(decode(&body)?)),
-            Search::PATH => reply::<Search>(self.search(&decode::<Search>(&body)?.q)),
+            Search::PATH => reply::<Search>(self.search(decode::<Search>(&body)?)),
+            PrivateMessages::PATH => reply::<PrivateMessages>(self.private_messages(decode(&body)?)),
             // their export (export.rs): the router's, for the signer
             ExportStart::PATH => reply::<ExportStart>(self.start_export(&decode::<ExportStart>(&body)?.person).await),
             ExportNow::PATH => reply::<ExportNow>(self.export_now()),
@@ -399,6 +405,7 @@ impl PrincipalCell {
             List::PATH => reply::<List>(Ok(FragmentList { fragments: vec![], limits: None })),
             SearchBatch::PATH => reply::<SearchBatch>(Ok(SearchApplied { member: false, applied: 0 })),
             Search::PATH => reply::<Search>(Ok(SearchAnswer { fragments: vec![], messages: vec![] })),
+            PrivateMessages::PATH => reply::<PrivateMessages>(Ok(vec![])),
             NoticeAcks::PATH => reply::<NoticeAcks>(Ok(vec![])),
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}: this list's person was wiped"))),
         }
@@ -571,9 +578,8 @@ impl PrincipalCell {
 
     /// Applies a fragment's change to its row, when it is newer than the
     /// row's. A change that removes the person, or comes from a new
-    /// incarnation, drops what the row held for them: their archiving,
-    /// their dock and their search entries; one that names the channels searched drops
-    /// the entries of any other.
+    /// incarnation, resets personal settings. Only received release chat
+    /// messages survive a removal. No entries survive a new incarnation.
     fn index(&self, c: IndexChange) -> CellResult<bool> {
         if c.searched.as_ref().is_some_and(|s| s.len() > limits::CHANNELS_MAX || !s.iter().all(|ch| valid_channel_name(ch))) {
             return Err(CellError::invalid(format!("{}'s searched channels are more than a fragment declares, or not channels' names", c.fragment)));
@@ -588,7 +594,13 @@ impl PrincipalCell {
         if c.role.is_none() && !c.listed.is_empty() {
             return Err(CellError::invalid(format!("{}'s change removes this person and carries listed records", c.fragment)));
         }
-        let stored = self.rows("SELECT incarnation, version FROM memberships WHERE fragment = ?", vec![c.fragment.as_str().into()])?;
+        if let Some(page) = &c.departure {
+            if page.grant <= 0 || c.chat_grant.is_some_and(|g| g <= page.grant) || page.entries.iter().any(|e| e.channel != "chat") {
+                return Err(CellError::invalid("invalid closed chat grant"));
+            }
+            Self::validate_entries(&c.fragment, &page.entries)?;
+        }
+        let stored = self.rows("SELECT incarnation, version, chat_grant FROM memberships WHERE fragment = ?", vec![c.fragment.as_str().into()])?;
         let (newer, reborn) = match stored.first() {
             None => (true, false),
             Some(r) => {
@@ -597,6 +609,11 @@ impl PrincipalCell {
             }
         };
         if !newer {
+            // Multiple pages (or a lost acknowledgment) reuse the same
+            // change. A superseded row must never put old words back.
+            if stored.first().is_some_and(|r| r["incarnation"] == c.incarnation && r["version"] == c.version) {
+                return self.take_departure(&c);
+            }
             return Ok(false);
         }
         let role = c.role.map_or(SqlStorageValue::Null, |r| r.as_str().into());
@@ -612,7 +629,10 @@ impl PrincipalCell {
             Some(s) => serde_json::to_string(s).map_err(|e| CellError::host(format!("searched: {e}")))?.into(),
             None => SqlStorageValue::Null,
         };
-        let gone = c.role.is_none() || reborn;
+        // The index outbox can coalesce a leave and a rejoin into one change.
+        let previous = stored.first().and_then(|r| r["chat_grant"].as_i64());
+        let rejoined = previous.is_some() && c.chat_grant.is_some() && previous != c.chat_grant;
+        let gone = c.role.is_none() || reborn || rejoined;
         // the face is the change's, as every column but the person's own
         // (archiving, the dock, pins) is: a fragment sends its face on every row
         // a role names once it has one (it is never taken back within a
@@ -620,9 +640,9 @@ impl PrincipalCell {
         // the face of one before it; no change touches the person's own
         // but the one that ends what they were about
         self.rows(
-            "INSERT INTO memberships (fragment, role, incarnation, version, sharing, face, archived, dock, searched) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?)
+            "INSERT INTO memberships (fragment, role, incarnation, version, sharing, face, archived, dock, searched, chat_grant) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
              ON CONFLICT (fragment) DO UPDATE SET role = excluded.role, incarnation = excluded.incarnation, version = excluded.version,
-               sharing = excluded.sharing, face = excluded.face, searched = excluded.searched,
+               sharing = excluded.sharing, face = excluded.face, searched = excluded.searched, chat_grant = excluded.chat_grant,
                archived = CASE WHEN ? THEN 0 ELSE memberships.archived END,
                dock = CASE WHEN ? THEN 1 ELSE memberships.dock END,
                pinned = CASE WHEN ? THEN 0 ELSE memberships.pinned END,
@@ -635,6 +655,7 @@ impl PrincipalCell {
                 sharing,
                 face,
                 searched.clone(),
+                c.chat_grant.map_or(SqlStorageValue::Null, SqlStorageValue::Integer),
                 SqlStorageValue::Integer(i64::from(gone)),
                 SqlStorageValue::Integer(i64::from(gone)),
                 SqlStorageValue::Integer(i64::from(gone)),
@@ -654,15 +675,29 @@ impl PrincipalCell {
             }
         };
         if gone {
-            self.rows("DELETE FROM search_entries WHERE fragment = ?", vec![c.fragment.as_str().into()])?;
+            let keep_received = !reborn && (c.left || rejoined);
+            self.rows("DELETE FROM search_entries WHERE fragment = ? AND (chat_grant IS NULL OR ? = 0)", vec![c.fragment.as_str().into(), SqlStorageValue::Integer(i64::from(keep_received))])?;
             self.rows("DELETE FROM seen WHERE fragment = ?", vec![c.fragment.as_str().into()])?;
-        } else if c.searched.is_some() {
+        }
+        if c.searched.is_some() {
             self.rows(
                 "DELETE FROM search_entries WHERE fragment = ? AND channel NOT IN (SELECT value FROM json_each(?))",
                 vec![c.fragment.as_str().into(), searched],
             )?;
         }
+        self.take_departure(&c)?;
         Ok(true)
+    }
+
+    /// The authenticated index change carries the final chat page even if
+    /// a subsequent join replaced the removal in the fragment's outbox.
+    /// It never changes standing or counts toward the new grant's unread.
+    fn take_departure(&self, c: &IndexChange) -> CellResult<bool> {
+        let Some(page) = &c.departure else { return Ok(false) };
+        if !c.left && !c.searched.as_ref().is_some_and(|channels| channels.iter().any(|ch| ch == "chat")) {
+            return Ok(false);
+        }
+        Ok(self.store_entries(&c.fragment, Some(page.grant), &page.entries)? > 0)
     }
 
     /// The person archives a fragment of theirs, or brings it back; takes
@@ -740,49 +775,67 @@ impl PrincipalCell {
     /// entries past its limit, and everyone's past the total, go, the
     /// oldest first. A chat's new message is its row's preview: the
     /// list's watchers are told.
-    fn take_entries(&self, b: SearchBatch) -> CellResult<SearchApplied> {
+    fn take_entries(&self, mut b: SearchBatch) -> CellResult<SearchApplied> {
         if !fragment_proto::valid_fragment_name(&b.fragment) {
             return Err(CellError::invalid(format!("{:?} is not a fragment's name", b.fragment)));
         }
-        if b.entries.len() > limits::SEARCH_BATCH_MAX {
-            return Err(CellError::invalid(format!("a delivery carries at most {} entries", limits::SEARCH_BATCH_MAX)));
-        }
-        for e in &b.entries {
-            let valid = e.n >= 1 && e.seq >= 1 && e.at >= 0 && valid_channel_name(&e.channel) && e.text.len() <= limits::SEARCH_TEXT_MAX_BYTES;
-            if !valid {
-                return Err(CellError::invalid(format!("entry {} of {} is not one a fragment sends", e.n, b.fragment)));
-            }
-        }
+        Self::validate_entries(&b.fragment, &b.entries)?;
         let fenced = self.rows(
-            "SELECT searched, json_extract(face, '$.kind') = 'chat' AS chat FROM memberships WHERE fragment = ? AND role IS NOT NULL AND incarnation = ? AND searched IS NOT NULL",
+            "SELECT searched, chat_grant, json_extract(face, '$.kind') = 'chat' AS chat FROM memberships WHERE fragment = ? AND role IS NOT NULL AND incarnation = ? AND searched IS NOT NULL",
             vec![b.fragment.as_str().into(), SqlStorageValue::Integer(b.incarnation)],
         )?;
-        let Some(row) = fenced.first() else {
+        let Some(row) = fenced.first().filter(|r| r["chat_grant"].as_i64() == b.chat_grant) else {
             return Ok(SearchApplied { member: false, applied: 0 });
         };
         let searched = row["searched"].as_str().expect("a fenced row names its searched channels");
         let searched: Vec<String> = crate::json_text(searched).map_err(|e| CellError::host(format!("{}'s stored searched channels: {e}", b.fragment)))?;
-        let chat = row["chat"].as_i64() == Some(1);
+        b.entries.retain(|e| searched.contains(&e.channel));
+        let applied = self.store_entries(&b.fragment, b.chat_grant, &b.entries)?;
+        if row["chat"].as_i64() == Some(1) && applied > 0 {
+            self.tell();
+        }
+        Ok(SearchApplied { member: true, applied })
+    }
+
+    fn validate_entries(fragment: &str, entries: &[calls::SearchEntry]) -> CellResult<()> {
+        if entries.len() > limits::SEARCH_BATCH_MAX {
+            return Err(CellError::invalid(format!("a delivery carries at most {} entries", limits::SEARCH_BATCH_MAX)));
+        }
+        for e in entries {
+            let valid = e.n >= 1 && e.seq >= 1 && e.at >= 0 && valid_channel_name(&e.channel) && e.text.len() <= limits::SEARCH_TEXT_MAX_BYTES
+                && e.subject.as_deref().is_none_or(|s| e.channel == "chat" && fragment_core::npub::is_identity(s));
+            if !valid {
+                return Err(CellError::invalid(format!("entry {} of {fragment} is not one a fragment sends", e.n)));
+            }
+        }
+        Ok(())
+    }
+
+    /// A live send and a departure can race. Both use the original log
+    /// position as the idempotency key and the same retention limits.
+    fn store_entries(&self, fragment: &str, grant: Option<i64>, entries: &[calls::SearchEntry]) -> CellResult<u64> {
         let mut applied = 0u64;
-        for e in b.entries.iter().filter(|e| searched.contains(&e.channel)) {
+        for e in entries {
             let added = self.rows(
-                "INSERT INTO search_entries (fragment, n, channel, seq, at, text) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (fragment, n) DO NOTHING RETURNING id",
+                "INSERT INTO search_entries (fragment, n, channel, seq, at, text, chat_grant, subject) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fragment, n) DO NOTHING RETURNING id",
                 vec![
-                    b.fragment.as_str().into(),
+                    fragment.into(),
                     SqlStorageValue::Integer(e.n),
                     e.channel.as_str().into(),
                     SqlStorageValue::Integer(e.seq),
                     SqlStorageValue::Integer(e.at),
                     e.text.as_str().into(),
+                    grant.filter(|_| e.channel == "chat").map_or(SqlStorageValue::Null, SqlStorageValue::Integer),
+                    e.subject.as_deref().map_or(SqlStorageValue::Null, Into::into),
                 ],
             )?;
             applied += added.len() as u64;
         }
-        assert!(applied <= b.entries.len() as u64, "each entry is taken at most once");
+        assert!(applied <= entries.len() as u64, "each entry is taken at most once");
         // the fragment's newest; then everyone's newest
         self.rows(
             "DELETE FROM search_entries WHERE fragment = ? AND n <= (SELECT n FROM search_entries WHERE fragment = ? ORDER BY n DESC LIMIT 1 OFFSET ?)",
-            vec![b.fragment.as_str().into(), b.fragment.as_str().into(), SqlStorageValue::Integer(limits::SEARCH_ENTRIES_PER_FRAGMENT_MAX)],
+            vec![fragment.into(), fragment.into(), SqlStorageValue::Integer(limits::SEARCH_ENTRIES_PER_FRAGMENT_MAX)],
         )?;
         let over = self.count("SELECT COUNT(*) AS n FROM search_entries", vec![])? - limits::SEARCH_ENTRIES_MAX;
         if over > 0 {
@@ -790,21 +843,55 @@ impl PrincipalCell {
             assert!(over <= limits::SEARCH_BATCH_MAX as i64, "the total is kept after each delivery");
             self.rows("DELETE FROM search_entries WHERE id IN (SELECT id FROM search_entries ORDER BY at, id LIMIT ?)", vec![SqlStorageValue::Integer(over)])?;
         }
-        if chat && applied > 0 {
-            self.tell();
-        }
-        Ok(SearchApplied { member: true, applied })
+        Ok(applied)
     }
 
     /// `GET /api/search?q=`: the fragments whose title or label hold every
-    /// word, then the newest messages that do, from fragments this person
-    /// holds a role on now (a row's role is its fence: a removal arrives as
-    /// its row's change, newer than any delivery before it).
-    fn search(&self, q: &str) -> CellResult<SearchAnswer> {
-        let query = Query::parse(q).map_err(|e| CellError::invalid(e.to_string()))?;
+    /// word, then the newest messages that do. Received chat messages can
+    /// match after leaving, but only a current role can return a list row.
+    fn search(&self, search: Search) -> CellResult<SearchAnswer> {
+        let query = Query::parse(&search.q).map_err(|e| CellError::invalid(e.to_string()))?;
         let Some(fts) = query.fts() else {
             return Ok(SearchAnswer { fragments: vec![], messages: vec![] });
         };
+        let fragments = self.search_names(&query)?;
+        let messages = self.search_messages(&fts, None)?.into_iter()
+            .map(|hit| MessageHit { snippet: search::snippet(hit.snippet.as_deref().unwrap_or_default()).to_string(), fragment: hit.fragment, retained: hit.retained != 0, channel: hit.channel, seq: hit.seq, at: hit.at })
+            .collect();
+        Ok(SearchAnswer { fragments, messages })
+    }
+
+    /// The same matches as search, plus one indexed lookup per match in
+    /// a single batch. No await between them: the page and its context
+    /// see the same membership and retained rows.
+    fn private_messages(&self, request: PrivateMessages) -> CellResult<Vec<Value>> {
+        let query = Query::parse(&request.q).map_err(|e| CellError::invalid(e.to_string()))?;
+        let Some(fts) = query.fts() else { return Ok(vec![]) };
+        let hits = self.search_messages(&fts, Some(&request))?;
+        let mut quotes: Vec<_> = hits.iter().map(|hit| {
+            let mut quote = json!({"at": hit.at, "text": search::snippet(hit.snippet.as_deref().unwrap_or_default())});
+            if hit.same_fragment != 0 {
+                quote["sameFragment"] = json!(true);
+            }
+            quote
+        }).collect();
+        if request.context && !hits.is_empty() {
+            #[derive(Deserialize)]
+            struct Following { position: usize, at: i64, text: String }
+            let ids: Vec<_> = hits.iter().map(|hit| hit.id).collect();
+            let following: Vec<Following> = self.typed(search::CHAT_FOLLOWING, vec![
+                serde_json::to_string(&ids).expect("row ids serialize").into(),
+                request.chat.as_str().into(), SqlStorageValue::Integer(request.seq),
+            ])?;
+            assert!(following.len() <= hits.len(), "one successor per match");
+            for row in following {
+                quotes[row.position]["then"] = json!({"at":row.at, "text":search::snippet(&row.text)});
+            }
+        }
+        Ok(quotes)
+    }
+
+    fn search_names(&self, query: &Query) -> CellResult<Vec<ListedFragment>> {
         // each row's name and face alone (its title read as a list reads
         // it: `listed`), then the whole rows of the first few they match
         #[derive(Deserialize)]
@@ -830,26 +917,24 @@ impl PrincipalCell {
             }
         };
         assert!(fragments.len() <= limits::SEARCH_FRAGMENTS_MAX, "a search answers a bounded page");
+        Ok(fragments)
+    }
+
+    fn search_messages(&self, fts: &str, chat_turn: Option<&PrivateMessages>) -> CellResult<Vec<Hit>> {
+        // Filter before LIMIT so a question and newer non-chat messages
+        // cannot crowd the actual answers out of the page.
+        let (chat, seq, subject) = chat_turn.map(|r| (r.chat.as_str(), r.seq, r.subject.as_deref())).unwrap_or_default();
         // the newest hits' places, then the snippets of those alone, in one
         // statement (each hit's rowid comes from a column, an INTEGER: a
         // bound number reaches SQLite as a REAL, which FTS5 takes as no
         // rowid bound at all)
         let hits: Vec<Hit> = self.typed(
-            "WITH hits AS (SELECT e.id AS id, e.fragment AS fragment, e.channel AS channel, e.seq AS seq, e.at AS at
-               FROM search_text JOIN search_entries e ON e.id = search_text.rowid
-               JOIN memberships m ON m.fragment = e.fragment AND m.role IS NOT NULL
-               WHERE search_text MATCH ? ORDER BY e.at DESC, e.id DESC LIMIT ?)
-             SELECT h.fragment AS fragment, h.channel AS channel, h.seq AS seq, h.at AS at, snippet(search_text, 0, '', '', '…', 24) AS snippet
-             FROM hits h JOIN search_text ON search_text.rowid = h.id WHERE search_text MATCH ? ORDER BY h.at DESC, h.id DESC",
-            vec![fts.as_str().into(), SqlStorageValue::Integer(limits::SEARCH_MESSAGES_MAX as i64), fts.as_str().into()],
+            search::MESSAGE_HITS,
+            vec![fts.into(), chat.into(), SqlStorageValue::Integer(seq), SqlStorageValue::Integer(limits::SEARCH_MESSAGES_MAX as i64),
+                subject.map_or(SqlStorageValue::Null, Into::into)],
         )?;
         assert!(hits.len() <= limits::SEARCH_MESSAGES_MAX, "a search answers a bounded page");
-        let messages = hits
-            .into_iter()
-            .filter(|hit| fragment_proto::valid_fragment_name(&hit.fragment))
-            .map(|hit| MessageHit { snippet: search::snippet(hit.snippet.as_deref().unwrap_or_default()).to_string(), fragment: hit.fragment, channel: hit.channel, seq: hit.seq, at: hit.at })
-            .collect();
-        Ok(SearchAnswer { fragments, messages })
+        Ok(hits.into_iter().filter(|hit| fragment_proto::valid_fragment_name(&hit.fragment)).collect())
     }
 }
 

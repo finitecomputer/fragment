@@ -565,6 +565,9 @@ button:focus-visible, .rename-agent input:focus-visible { outline: 2px solid var
 .search-result .label { font-weight: 500; }
 .search-status { flex: none; margin: 0; padding: 10px 18px 14px; font-size: 12px; color: var(--text-secondary); background: transparent; }
 .search-result .meta { flex: none; }
+.search-retained { width: 100%; padding: 10px; user-select: text; }
+.search-retained .meta { margin-left: 8px; color: var(--text-tertiary); font-size: 12px; }
+.search-snippet { margin-top: 4px; color: var(--text-secondary); overflow-wrap: anywhere; white-space: pre-wrap; }
 .search-enter { display: flex; align-items: center; }
 /* the agents, with more than one (launcher.js `renderPick`), under the
    input as the iOS app's under its composer (HomeView.swift,

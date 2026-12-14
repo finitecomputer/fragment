@@ -100,6 +100,7 @@ bound Member.kind default null
 bound Member.lend default null
 bound Member.owner default null
 bound MessageHit.at range i64
+bound MessageHit.retained default false
 bound MessageHit.seq range i64
 bound Notice.actions default []
 bound Notice.agent default null
@@ -458,6 +459,7 @@ field MemberList.members required array<Member>
 field MessageHit.at required integer
 field MessageHit.channel required string
 field MessageHit.fragment required string
+field MessageHit.retained optional boolean
 field MessageHit.seq required integer
 field MessageHit.snippet required string
 field Microphone.microphone required boolean

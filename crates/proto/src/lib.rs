@@ -1556,7 +1556,7 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 
 /// `GET /api/search?q=` (any signer): the signer's fragments whose title
 /// or name match every word of the query, then the messages that do,
-/// newest first, from the fragments they hold a role on now.
+/// newest first, including chat messages kept after leaving.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SearchAnswer {
@@ -1571,6 +1571,10 @@ pub struct SearchAnswer {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MessageHit {
     pub fragment: String,
+    /// A received copy with no current membership. Show the snippet without a link.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub retained: bool,
     pub channel: String,
     /// The record's place in its channel.
     pub seq: i64,
@@ -3491,7 +3495,7 @@ mod tests {
         assert!(serde_json::from_value::<SetRole>(serde_json::json!({ "role": "viewer", "peopleOnly": true })).is_err());
         let found = SearchAnswer {
             fragments: vec![],
-            messages: vec![MessageHit { fragment: "talk.ann".into(), channel: "chat".into(), seq: 4, at: 1, snippet: "water the tomatoes".into() }],
+            messages: vec![MessageHit { fragment: "talk.ann".into(), retained: false, channel: "chat".into(), seq: 4, at: 1, snippet: "water the tomatoes".into() }],
         };
         assert_eq!(
             value(&found),

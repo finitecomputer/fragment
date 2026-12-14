@@ -271,14 +271,14 @@ impl FragmentCell {
     /// `append`, written by the platform for `asker` (a schedule's fire:
     /// its maker, FIN-720), whose ask the record then names.
     pub(crate) fn append_asked(&self, channel: &str, by: (&str, Author, Option<&str>), kind: &str, body: &Value, op: Option<(&str, i64)>) -> CellResult<Option<ChannelRecord>> {
-        self.append_with(channel, by, None, kind, body, op)
+        self.append_with(channel, by, (None, None), kind, body, op)
     }
 
     /// `append`, its words said on the ask `carried` names (an agent's post
     /// on someone's proven ask: `records.carried`), kept in the same step,
     /// so the asks it hands (asks.rs) and an agent of the same owner's it
     /// asks here (`mandated`) carry it on (FIN-615, PR 16a).
-    fn append_with(&self, channel: &str, (principal, author, asker): (&str, Author, Option<&str>), carried: Option<&str>, kind: &str, body: &Value, op: Option<(&str, i64)>) -> CellResult<Option<ChannelRecord>> {
+    fn append_with(&self, channel: &str, (principal, author, asker): (&str, Author, Option<&str>), (carried, subject): (Option<&str>, Option<&str>), kind: &str, body: &Value, op: Option<(&str, i64)>) -> CellResult<Option<ChannelRecord>> {
         assert!(author != Author::Other, "the platform stamps an author it knows");
         assert!(asker.is_none() || author == Author::Platform, "only the platform writes a record for someone's ask");
         let now = js::now_ms();
@@ -345,7 +345,7 @@ impl FragmentCell {
         if let Some(d) = &declared {
             // a message on an app channel goes to its people's search, in
             // this turn, as its read role says (`channel_read_role`'s rule)
-            self.log_search(d.read, channel, seq, now, body)?;
+            self.log_search(d.read, channel, seq, now, body, subject)?;
             // and, of a kind it lists, to its members' lists (listed.rs)
             self.list_record(channel, d, principal, seq, now, body)?;
             // and, of a kind it keeps the newest of, as its poster's newest
@@ -653,9 +653,11 @@ impl FragmentCell {
         // a post is a write: past its owner's overdraft the fragment takes none
         self.writable().await?;
         laps.lap("writable");
+        let key = post_key(principal, caller.signed.as_ref().and_then(|s| s.other_asker()), id);
+        let subject = self.chat_subject(caller, facts, channel, &key, body).await?;
         // after the last await: the life it is appended to is the one read
         self.relayed_into_owners(caller, body)?;
-        let key = post_key(principal, caller.signed.as_ref().and_then(|s| s.other_asker()), id);
+        self.check_private_reply(caller, channel)?;
         // its poster wrote it: a person (an anonymous visitor too), an
         // agent, or a door it relays for (`door_checked` passed it)
         let author = match (door::relays(body), caller.kind()) {
@@ -668,7 +670,7 @@ impl FragmentCell {
         // append's own step (`append_with`)
         let carried = caller.signed.as_ref().filter(|s| author == Author::Agent && s.mandated).and_then(|s| s.mandate.as_deref());
         // the append and the look for an earlier one are one step (no await between)
-        let (record, appended) = match self.append_with(channel, (principal, author, None), carried, POST_KIND, body, Some((&key, POST_INDEX)))? {
+        let (record, appended) = match self.append_with(channel, (principal, author, None), (carried, subject.as_deref()), POST_KIND, body, Some((&key, POST_INDEX)))? {
             Some(record) => (record, true),
             None => (self.posted(&key, channel, body)?, false),
         };
@@ -698,6 +700,39 @@ impl FragmentCell {
         }
         laps.log("post", json!({ "fragment": facts.name, "channel": channel, "seq": record.seq, "replayed": !appended }));
         Ok((record, !appended))
+    }
+
+    /// Only a person's explicit link on the platform API can identify
+    /// a subject. App code, site credentials and pasted IDs cannot. Check
+    /// the target as that person, once, before the message is appended.
+    async fn chat_subject(&self, caller: &Caller, facts: &Facts, channel: &str, key: &str, body: &Value) -> CellResult<Option<String>> {
+        let Some(link) = body.get("fragmentSubject") else { return Ok(None) };
+        if channel != "chat" || !self.face_now()?.chat_release || fragment_core::search::record_text(body).is_none() {
+            return Ok(None);
+        }
+        // An existing post keeps its original decision, even after a
+        // revocation. No await on this path before posted checks the body.
+        if !self.rows("SELECT 1 AS x FROM records WHERE op = ? AND idx = ?", vec![key.into(), SqlStorageValue::Integer(POST_INDEX)])?.is_empty() {
+            return Ok(None);
+        }
+        let refused = || CellError::new(ErrorCode::Forbidden, "link a fragment you may read at its current life");
+        let who = caller.signed.as_ref().filter(|s| !caller.site && s.life.is_none() && s.kind == IdentityKind::Person).ok_or_else(refused)?;
+        let name = link["name"].as_str().filter(|s| fragment_proto::valid_fragment_name(s)).ok_or_else(refused)?;
+        let expected = link["npub"].as_str().filter(|s| npub::is_identity(s)).ok_or_else(refused)?;
+        let life = if name == facts.name {
+            self.require(caller, false, Role::Viewer)?;
+            self.life_key()?
+        } else {
+            match crate::share::ask::<crate::auth::Known>(&self.env, &caller.url, name, who, Method::Get, "/signin/known", None).await {
+                Ok(known) => known.life,
+                Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::Forbidden | ErrorCode::Unauthenticated) => return Err(refused()),
+                Err(e) => return Err(e),
+            }
+        };
+        if life != expected {
+            return Err(refused());
+        }
+        Ok(Some(life))
     }
 
     /// A post that says it relays its agent's owner (`relayed`: docs/api.md,
@@ -942,10 +977,34 @@ impl FragmentCell {
         if let Some(size) = draft.text.as_ref().map(String::len).filter(|n| *n > limits::RECORD_BODY_MAX_BYTES) {
             return Err(CellError::too_large("a draft's text", size, limits::RECORD_BODY_MAX_BYTES));
         }
+        self.check_private_reply(caller, channel)?;
         if !self.broadcast_draft(channel, &who, &draft.turn, draft.text.as_deref(), None) {
             return Err(CellError::new(ErrorCode::RateLimited, format!("drafts past {} a second are dropped", limits::PRESENCE_PER_S)));
         }
         json_response(&json!({ "ok": true }))
+    }
+
+    /// Check the live audience both at lookup and in the same synchronous
+    /// step as publishing each private draft or answer. A model may have
+    /// been running for minutes when someone opens the chat.
+    pub(crate) fn require_private_chat(&self, agent: &str, owner: &str) -> CellResult<()> {
+        let members = self.member_list()?;
+        let principals: Vec<_> = members.members.iter().map(|m| m.principal.as_str()).collect();
+        let me = fragment_core::npub::display(agent);
+        let owner = fragment_core::npub::display(owner);
+        let chat_owner = fragment_core::npub::display(&self.must(MetaKey::Owner)?);
+        if !principals.contains(&me.as_str()) || !fragment_core::heard::owner_alone(&me, &owner, &chat_owner, self.visibility()?.as_str(), &principals) {
+            return Err(CellError::new(ErrorCode::Forbidden, "the chat is no longer private to this agent and its owner"));
+        }
+        Ok(())
+    }
+
+    fn check_private_reply(&self, caller: &Caller, channel: &str) -> CellResult<()> {
+        if channel == "chat" && caller.url.query_pairs().any(|(k, v)| k == "privateReply" && v == "1") {
+            let owner = caller.owner().ok_or_else(|| CellError::new(ErrorCode::Forbidden, "only an agent replies privately"))?;
+            self.require_private_chat(self.caller_id(caller)?, owner)?;
+        }
+        Ok(())
     }
 
     /// `POST /api/f/<name>/channels/<channel>`: a signed poster.
@@ -990,8 +1049,8 @@ impl FragmentCell {
     }
 
     /// `GET /api/f/<name>/channels`
-    pub(crate) fn channels(&self, caller: &Caller) -> CellResult<Response> {
-        self.require(caller, false, Role::Viewer)?;
+    pub(crate) fn channels(&self, caller: &Caller, joined: Option<&str>) -> CellResult<Response> {
+        let role = self.require(caller, false, Role::Viewer)?;
         let mut out: Vec<Value> = vec![];
         let mut add = |name: &str, decl: &ChannelDecl| -> CellResult<()> {
             let last = self.rows("SELECT MAX(seq) AS n FROM records WHERE channel = ?", vec![name.into()])?;
@@ -1003,10 +1062,39 @@ impl FragmentCell {
         for b in BUILTIN_CHANNELS {
             add(b, &builtin)?;
         }
-        for (name, decl) in self.declared_channels()? {
-            add(&name, &decl)?;
+        let declared = self.declared_channels()?;
+        for (name, decl) in &declared {
+            add(name, decl)?;
         }
-        json_response(&json!({ "channels": out }))
+        let mut body = json!({ "channels": out });
+        if let Some(channel) = joined.filter(|c| declared.get(*c).is_some_and(|d| d.read <= Role::Viewer)) {
+            if let Some(join) = self.channel_join(caller, channel, role)? {
+                body["join"] = join;
+            }
+        }
+        json_response(&body)
+    }
+
+    /// Only a person's own direct membership. An absent channel has no
+    /// known boundary, except for the creator who joined an empty fragment
+    /// before its app was installed. The caller checks today's declaration.
+    fn channel_join(&self, caller: &Caller, channel: &str, role: Role) -> CellResult<Option<Value>> {
+        let Some(person) = caller.signed.as_ref().filter(|p| p.kind == IdentityKind::Person && p.acting_for.is_none()) else { return Ok(None) };
+        let Some((version, Some(after))) = self.join_boundary(&person.id, channel)? else { return Ok(None) };
+        Ok(Some(json!({ "fragment": self.must(MetaKey::Npub)?, "principal": npub::display(&person.id),
+            "role": role, "version": version, "channel": channel, "after": after })))
+    }
+
+    /// Both the channel reader and background search use the same membership snapshot.
+    pub(crate) fn join_boundary(&self, principal: &str, channel: &str) -> CellResult<Option<(i64, Option<i64>)>> {
+        let rows = self.rows(
+            "SELECT j.version, m.role, h.value AS head FROM channel_joins j JOIN members m USING (principal)
+             LEFT JOIN json_each(j.heads) h ON h.key = ? WHERE j.principal = ?",
+            vec![channel.into(), principal.into()],
+        )?;
+        let Some(row) = rows.first() else { return Ok(None) };
+        let after = row["head"].as_i64().or_else(|| (row["role"] == "owner").then_some(0));
+        Ok(row["version"].as_i64().map(|version| (version, after)))
     }
 
     /// `GET /api/f/<name>/channels/<channel>?after=|before=&limit=`
