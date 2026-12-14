@@ -111,6 +111,9 @@ enum Shape {
     /// As `Plain`, priced as a self-hosted box (`FRAGMENT_PRICES=list`,
     /// FIN-1238): its book has no credits fee and no margin.
     AtList,
+    /// As `Plain`, sharing nothing beyond its members, as a private home
+    /// does (`FRAGMENT_SHARING=members`, FIN-1254 gap 6).
+    MembersOnly,
 }
 
 /// The public inbox's origin a node shaped `Shape::PublicInbox` names: the
@@ -605,6 +608,10 @@ pub struct Suite {
     /// The identity door a node shaped `Shape::Door` signs people in
     /// through (`start_through_door`).
     door_url: Option<String>,
+    /// The one other site's page that may frame the next node's platform
+    /// (`FRAGMENT_EMBEDDED_BY`: `start_embedded`), as a private home's is
+    /// framed by finite.chat.
+    embedder: Option<String>,
     /// The next node's shape (`start_as_browsers_see_it`).
     shape: Shape,
     /// Where the node's secrets are (`FRAGMENT_E2E_SECRETS`, `secrets_of`):
@@ -1020,6 +1027,16 @@ impl Suite {
         self.node.as_ref().map(|n| std::fs::read_to_string(&n.log).unwrap_or_default())
     }
 
+    /// Starts the node as `start_through_door` does, its platform's pages
+    /// framed by `embedder`'s page (`FRAGMENT_EMBEDDED_BY`), as a private
+    /// home's are by finite.chat's.
+    pub fn start_embedded(&mut self, door_url: &str, embedder: &str) -> Result<Api> {
+        self.embedder = Some(embedder.to_string());
+        let started = self.start_through_door(door_url);
+        self.embedder = None;
+        started
+    }
+
     /// Starts the node signing people in through the identity door at
     /// `door_url` (`Shape::Door`).
     pub fn start_through_door(&mut self, door_url: &str) -> Result<Api> {
@@ -1052,6 +1069,15 @@ impl Suite {
     /// (`Shape::AtList`).
     pub fn start_at_list(&mut self) -> Result<Api> {
         self.shape = Shape::AtList;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
+    /// Starts the node sharing nothing beyond its members, as a private
+    /// home (`Shape::MembersOnly`).
+    pub fn start_members_only(&mut self) -> Result<Api> {
+        self.shape = Shape::MembersOnly;
         let started = self.start(false);
         self.shape = Shape::Plain;
         started
@@ -1110,7 +1136,7 @@ impl Suite {
             models: match self.shape {
                 Shape::PrivateTier => Some(private_tier_models(&self.ai.node().url).to_string()),
                 Shape::PrivateTierOpenEars => Some(private_tier_open_ears_models(&self.ai.node().url).to_string()),
-                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => Some(plain_models().to_string()),
+                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly => Some(plain_models().to_string()),
                 Shape::EmbeddingsRepinned => Some(repinned_models().to_string()),
             },
             model_keys: {
@@ -1140,6 +1166,9 @@ impl Suite {
             // the hosted platform's fee and margin, as a deployment charges,
             // or none, as a self-hosted box charges
             prices: if self.shape == Shape::AtList { fragment_core::price::Prices::List } else { fragment_core::price::Prices::Marked },
+            // as each owner sets it, or nothing beyond its members, as a
+            // private home shares
+            shareable: if self.shape == Shape::MembersOnly { fragment_core::permit::Shareable::MembersOnly } else { fragment_core::permit::Shareable::AsSet },
             delivery_retry_s: Some(1),
             workos: Some(match self.shape {
                 Shape::Door => devstack::WorkOsVars {
@@ -1164,9 +1193,10 @@ impl Suite {
             }),
             platform_url: match self.shape {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
-                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => format!("http://127.0.0.1:{}", self.port),
+                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly => format!("http://127.0.0.1:{}", self.port),
             },
             inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
+            embedded_by: self.embedder.clone(),
             // the cell's `dev`: the levers' stand-in releases are ordered
             // against it (fragment_core::release)
             deploy_id,
@@ -1256,7 +1286,7 @@ impl Suite {
     fn suffix(&self) -> &'static str {
         match self.shape {
             Shape::TwoSites => BOATS,
-            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => SUFFIX,
+            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly => SUFFIX,
         }
     }
 
@@ -1275,6 +1305,13 @@ impl Suite {
     pub fn engine_containers(&self) -> Result<Vec<Value>> {
         let celld = self.celld.as_ref().context("only celld's node runs its containers on the krun engine")?;
         celld.engine.containers_of(&self.project)
+    }
+
+    /// The name celld's node gives object `scope`'s container
+    /// (devstack::celld `container_name`).
+    pub fn engine_container_name(&self, scope: &str) -> Result<String> {
+        anyhow::ensure!(self.celld.is_some(), "only celld's node names its containers");
+        devstack::celld::container_name(&self.project, scope)
     }
 
     /// Starts a container by `name`, one of the node's, on celld's krun
@@ -2083,6 +2120,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun<'_>)
         ram,
         shape: Shape::Plain,
         door_url: None,
+        embedder: None,
         secrets,
         containers_removed: false,
         node_computers,

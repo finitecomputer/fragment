@@ -11,8 +11,10 @@
 //!   github.com/finitecomputer/celld's default branch (`selfhost`) for
 //!   this machine's architecture, whose `--version` it records, and which
 //!   must open a box's own services beside public-only egress
-//!   (`CELLD_EGRESS_SERVICES`) and keep its computers across restarts
-//!   (`CELLD_KEEP_CONTAINERS`: `selfhost` 7effe7121 on);
+//!   (`CELLD_EGRESS_SERVICES`), keep its computers across restarts
+//!   (`CELLD_KEEP_CONTAINERS`: `selfhost` 7effe7121 on), and hold each
+//!   awake computer through a restart of the placer in front of its
+//!   engines (finitecomputer/celld#58 on);
 //! - `bin/esbuild`, the one devstack's celld bundles with here
 //!   (`devstack::celld::esbuild`), and `bin/openbao`, the pinned one;
 //! - `cell/`: the release's build of the cell (`cargo xtask build`, its

@@ -281,17 +281,19 @@ fn dev_models() -> Result<String> {
 
 /// What `cargo xtask dev` is asked for: `--clean`, `--real-agent`, and
 /// `--models <config>` with it; `--runtime celld` (docs/self-host.md, seam
-/// 1); `--codestore` (seam 5).
+/// 1); `--codestore` (seam 5); `--sharing members`, a private home's
+/// (`FRAGMENT_SHARING`).
 struct DevArgs {
     clean: bool,
     real_agent: bool,
     models: Option<std::path::PathBuf>,
     celld: bool,
     codestore: devstack::codestore::Kind,
+    shareable: fragment_core::permit::Shareable,
 }
 
 fn dev_args(args: &[String]) -> Result<DevArgs> {
-    let mut out = DevArgs { clean: false, real_agent: false, models: None, celld: false, codestore: devstack::codestore::Kind::Fake };
+    let mut out = DevArgs { clean: false, real_agent: false, models: None, celld: false, codestore: devstack::codestore::Kind::Fake, shareable: fragment_core::permit::Shareable::AsSet };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -306,7 +308,13 @@ fn dev_args(args: &[String]) -> Result<DevArgs> {
                 }
             }
             "--codestore" => out.codestore = devstack::codestore::Kind::parse(it.next().map(String::as_str).unwrap_or_default())?,
-            other => bail!("dev takes --clean, --real-agent, --models <config>, --runtime <wrangler|celld> and --codestore <fake|macrofiche|external>, not {other:?}"),
+            "--sharing" => {
+                out.shareable = match it.next() {
+                    Some(v) if !v.trim().is_empty() => fragment_core::permit::Shareable::parse(Some(v)).map_err(|e| anyhow::anyhow!("--sharing: {e}"))?,
+                    _ => bail!("--sharing names how far its fragments are shared: members"),
+                }
+            }
+            other => bail!("dev takes --clean, --real-agent, --models <config>, --runtime <wrangler|celld>, --codestore <fake|macrofiche|external> and --sharing members, not {other:?}"),
         }
     }
     if out.models.is_some() && !out.real_agent {
@@ -445,6 +453,9 @@ fn dev(args: &[String]) -> Result<()> {
         default_plan: Some("seat".into()),
         // the hosted platform's fee and margin, as a deployment charges
         prices: fragment_core::price::Prices::Marked,
+        // as each owner sets it, or (`--sharing members`) nothing beyond
+        // its members, as a private home shares
+        shareable: args.shareable,
         delivery_retry_s: None,
         workos: Some(workos),
         stripe: Some(devstack::StripeVars {
@@ -459,6 +470,7 @@ fn dev(args: &[String]) -> Result<()> {
         // the CLI's host: sign-in and approvals happen where it points
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
         inbox_url: None,
+        embedded_by: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
         // the CLI release finite.chat names, for its `/cli/` install; none
@@ -527,6 +539,9 @@ fn dev(args: &[String]) -> Result<()> {
         Some(c) => println!("  runtime:      celld dev ({}): no computers, no cards, no icons drawn (docs/self-host.md)", c.celld.display()),
     }
     println!("  node log:     {}", node.log.display());
+    if args.shareable == fragment_core::permit::Shareable::MembersOnly {
+        println!("  sharing:      nothing beyond members, as a private home's (FRAGMENT_SHARING=members)");
+    }
     println!("  fragments:    http://<name>.fragment.localhost:{DEV_PORT}/");
     println!("  code.storage: {}", store.said);
     match &real {
@@ -1197,9 +1212,11 @@ mod tests {
         let args = |a: &[&str]| super::dev_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let none = args(&[]).unwrap();
         assert!(!none.clean && !none.real_agent && none.models.is_none());
+        assert_eq!(none.shareable, fragment_core::permit::Shareable::AsSet, "shared as each owner sets it, unless asked");
         let all = args(&["--real-agent", "--clean", "--models", "preview.jsonc"]).unwrap();
         assert!(all.clean && all.real_agent && all.models.as_deref() == Some(std::path::Path::new("preview.jsonc")));
-        for bad in [&["--hermes"][..], &["--real-agent", "--models"], &["--models", "preview.jsonc"]] {
+        assert_eq!(args(&["--sharing", "members"]).unwrap().shareable, fragment_core::permit::Shareable::MembersOnly);
+        for bad in [&["--hermes"][..], &["--real-agent", "--models"], &["--models", "preview.jsonc"], &["--sharing"], &["--sharing", "public"], &["--sharing", ""]] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
     }
