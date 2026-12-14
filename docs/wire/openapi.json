@@ -868,6 +868,11 @@
             "default": null,
             "description": "Why its link and public stay shut, if they do (`LinkShut`): the\nreason its visibility refuses them with, which its share sheet\nshows. Left out while they may open it."
           },
+          "membersOnlyHere": {
+            "default": false,
+            "description": "This deployment shares nothing beyond its members\n(`FRAGMENT_SHARING=members`: a private home, FIN-1254): its\n`visibility` is `members` whatever its owner set before, and link\nand public are refused (`Reason::MembersOnlyHere`), so a client\noffers neither. Add-only: left out when false.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -3100,7 +3105,7 @@
         "x-fragment-direction": "in"
       },
       "Reason": {
-        "description": "A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.",
+        "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.",
         "enum": [
           "trial_unknown",
           "trial_ended",
@@ -3130,7 +3135,8 @@
           "private_while_reaching",
           "unshare_first",
           "trial_seat_of_one",
-          "prepaid_seats_taken"
+          "prepaid_seats_taken",
+          "members_only_here"
         ],
         "type": "string",
         "x-fragment-direction": "out",

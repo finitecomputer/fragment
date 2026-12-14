@@ -73,6 +73,10 @@
 //! agent shares is recorded as the agent's, for its owner, so its owner
 //! sees it did.
 //!
+//! **A deployment may share nothing beyond its members** (`Shareable`, a
+//! private home's): `decide` is asked with the visibility it serves, never
+//! wider than it allows, and a visibility it does not allow is never set.
+//!
 //! **A question is answered only by whom it asks** (`may_answer`). A
 //! record whose body names whom it `asks` is a question (a card: an agent
 //! asking its owner to confirm), and a record whose `answers` names it is
@@ -767,6 +771,65 @@ pub fn may_answer(asks: Option<&str>, poster: &str, author: Author, acts_for: Op
 pub fn wakes(visibility: Visibility, standing: Standing) -> bool {
     let standing = Standing { link: false, ..standing };
     standing.signed && matches!(decide(&Facts { visibility, standing, action: Action::Read(Role::Public) }), Verdict::Allow(_))
+}
+
+/// How far a deployment lets its fragments be shared (`FRAGMENT_SHARING`;
+/// FIN-1254, gap 6). A private home is a whole cell run for one owner and
+/// the people they invite, and it makes nothing public (Paul, 2026-12-11:
+/// "Public apps shouldn't be on the home they should be on finite.place").
+/// The one rule for it: a fragment is served with `served`'s visibility,
+/// which every decision, page and answer reads, and its owner sets only
+/// what `allows`, at its making and after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shareable {
+    /// As each owner sets it: members, link or public (unset).
+    #[default]
+    AsSet,
+    /// Nothing beyond its members (`members`): a fragment set to link or
+    /// public before is served as members only, and setting either is
+    /// refused. What its owner set is kept, not rewritten: unset again,
+    /// each is served as its owner last set it.
+    MembersOnly,
+}
+
+impl Shareable {
+    /// `FRAGMENT_SHARING`'s value, trimmed: unset or blank shares as each
+    /// owner sets it, `members` nothing beyond members; anything else is a
+    /// broken deploy.
+    pub fn parse(var: Option<&str>) -> Result<Shareable, String> {
+        match var.map(str::trim) {
+            None | Some("") => Ok(Shareable::AsSet),
+            Some("members") => Ok(Shareable::MembersOnly),
+            Some(other) => Err(format!("FRAGMENT_SHARING is members or unset, not {other:?}")),
+        }
+    }
+
+    /// Its `FRAGMENT_SHARING` value, as a fleet writes it (`parse` reads
+    /// it back): none where each owner sets it.
+    pub fn var(self) -> Option<&'static str> {
+        match self {
+            Shareable::AsSet => None,
+            Shareable::MembersOnly => Some("members"),
+        }
+    }
+
+    /// The visibility a fragment its owner set to `set` is served with here.
+    pub fn served(self, set: Visibility) -> Visibility {
+        let served = match self {
+            Shareable::AsSet => set,
+            Shareable::MembersOnly => Visibility::Members,
+        };
+        assert!(self.allows(served), "a deployment serves only what it allows");
+        served
+    }
+
+    /// Whether its owner may set a fragment to `v` here, or make one with it.
+    pub fn allows(self, v: Visibility) -> bool {
+        match self {
+            Shareable::AsSet => true,
+            Shareable::MembersOnly => v == Visibility::Members,
+        }
+    }
 }
 
 /// Why a membership change is refused, or `None` when it is allowed. Only
@@ -1862,5 +1925,55 @@ mod tests {
         assert_eq!(decided(V::Members, person(Some(Owner)), Action::Act(Owner)), Verdict::Allow(Owner));
         assert_eq!(decided(V::Public, person(None), Action::Read(Public)), Verdict::Allow(Public));
         assert!(matches!(decided(V::Members, person(None), Action::Read(Public)), Verdict::Refuse(_)), "a stranger reaches no members-only fragment");
+    }
+
+    // Goal: a deployment that shares nothing beyond its members (a private
+    // home, FIN-1254 gap 6) serves every fragment as members only, whatever
+    // its owner set, refuses link and public at its making and after, and
+    // makes a new app members only; unset, nothing changes.
+    #[test]
+    fn a_home_shares_nothing_beyond_its_members() {
+        const ALL: [Visibility; 3] = [V::Members, V::Link, V::Public];
+        // valid: unset, blank and `members`
+        assert_eq!(Shareable::parse(None), Ok(Shareable::AsSet));
+        assert_eq!(Shareable::parse(Some("  ")), Ok(Shareable::AsSet));
+        assert_eq!(Shareable::parse(Some(" members ")), Ok(Shareable::MembersOnly));
+        assert_eq!(Shareable::default(), Shareable::AsSet, "a deployment that names none shares as each owner sets it");
+        for s in [Shareable::AsSet, Shareable::MembersOnly] {
+            assert_eq!(Shareable::parse(s.var()), Ok(s), "{s:?} reads back as a fleet writes it");
+        }
+        // invalid: any other word is a broken deploy, said with its value
+        for bad in ["link", "public", "Members", "on", "members,link"] {
+            let e = Shareable::parse(Some(bad)).expect_err(bad);
+            assert!(e.contains("FRAGMENT_SHARING") && e.contains(bad), "{e}");
+        }
+        for v in ALL {
+            // unset: each is served and set as its owner says
+            assert_eq!(Shareable::AsSet.served(v), v);
+            assert!(Shareable::AsSet.allows(v));
+            // members only: served as members, and only members is set
+            assert_eq!(Shareable::MembersOnly.served(v), V::Members, "{v:?} is served as members only");
+            assert_eq!(Shareable::MembersOnly.allows(v), v == V::Members, "{v:?}");
+            for s in [Shareable::AsSet, Shareable::MembersOnly] {
+                assert!(s.allows(s.served(v)), "{s:?} serves only what it allows");
+            }
+        }
+        // a new app, whose template's default is its link, is members only
+        assert_eq!(Visibility::made_from(Some("todo")), V::Link);
+        assert_eq!(Shareable::MembersOnly.served(Visibility::made_from(Some("todo"))), V::Members);
+        assert_eq!(Shareable::AsSet.served(Visibility::made_from(None)), V::Link, "unset, a new app is still its link's");
+        // an app set to link or public before: no outsider reaches it, by
+        // its link or as anyone, and its members still do
+        let home = Shareable::MembersOnly;
+        for set in [V::Link, V::Public] {
+            let served = home.served(set);
+            assert_eq!(allowed(served, st(None, true, false), Action::Read(Public)), None, "{set:?}: its link opens nothing");
+            assert_eq!(allowed(served, st(None, true, true), Action::Read(Viewer)), None, "{set:?}: nor for someone signed in");
+            assert_eq!(allowed(served, st(None, false, false), Action::Read(Public)), None, "{set:?}: no one is let in as anyone");
+            assert_eq!(allowed(served, st(Some(Viewer), false, true), Action::Read(Viewer)), Some(Viewer), "{set:?}: a member still reads it");
+            assert_eq!(allowed(served, st(Some(Owner), false, true), Action::Act(Owner)), Some(Owner), "{set:?}: its owner still owns it");
+            // and as each owner sets it, the same standing was let in
+            assert!(allowed(Shareable::AsSet.served(set), st(None, true, false), Action::Read(Public)).is_some(), "{set:?} unset opens by its link");
+        }
     }
 }

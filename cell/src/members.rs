@@ -1437,7 +1437,7 @@ impl FragmentCell {
         // members only narrows it; its link or public, only while they may
         // open it (reach.rs `link_shut`)
         if body.visibility != Visibility::Members {
-            self.link_refused()?;
+            self.link_refused(body.visibility)?;
         }
         let before = self.visibility()?;
         self.set_meta(MetaKey::Visibility, body.visibility.as_str())?;

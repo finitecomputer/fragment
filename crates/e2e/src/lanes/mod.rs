@@ -54,6 +54,7 @@ mod levers;
 mod ledger;
 mod limits;
 mod members;
+mod members_only;
 mod migrations;
 mod moves;
 mod native;
@@ -181,6 +182,7 @@ const LANES: &[Lane] = &[
     ledger::ledger_lane,
     ledger::transcribe_lane,
     box_prices::box_prices,
+    members_only::members_only,
     finite_private::finite_private,
     orgs::orgs,
     seat_history::seat_history,
@@ -264,7 +266,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
-        "public-inbox", "platform-agents", "box-prices",
+        "public-inbox", "platform-agents", "box-prices", "members-only",
     ],
 ];
 

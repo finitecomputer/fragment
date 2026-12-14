@@ -339,6 +339,9 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         // its client pays each model provider directly: a person's credit
         // is spent at the provider's price, with no hosted fee or margin
         prices: fragment_core::price::Prices::List,
+        // its fragments shared as each owner sets them (a private home's
+        // shares nothing beyond its members: xtask's home render)
+        shareable: fragment_core::permit::Shareable::AsSet,
         delivery_retry_s: None,
         workos: Some(devstack::WorkOsVars { client_id: DOOR_CLIENT.into(), api_key: client_secret, api_url: Some(config.door_url.clone()) }),
         stripe: None,

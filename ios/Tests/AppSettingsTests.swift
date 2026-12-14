@@ -21,6 +21,21 @@ struct AppSettingsTests {
         #expect(try details(#"{"owner":"npub1o","role":"viewer","visibility":"link",\#(canonical)}"#).canEdit == false)
     }
 
+    @Test func theAccessOffersOnlyWhatMayBeSet() throws {
+        let canonical = #""urls":{"canonical":"https://reading--p1.finite.test/","platform":"https://finite.test"}"#
+        let plain = try details(#"{"owner":"npub1me","role":"owner","visibility":"link","viewToken":"v1",\#(canonical)}"#)
+        #expect(plain.access == [.members, .link, .public])
+        // a private home: nothing beyond its members
+        let home = try details(#"{"owner":"npub1me","role":"owner","visibility":"members","membersOnlyHere":true,\#(canonical)}"#)
+        #expect(home.access == [.members] && home.shareURL == nil)
+        // a key's: members only, beside the link it kept from before
+        let keyed = try details(#"{"owner":"npub1me","role":"owner","visibility":"link","linkShut":"reach",\#(canonical)}"#)
+        #expect(keyed.access == [.members, .link])
+        // a reason this build does not know still reads, and still shuts them
+        let newer = try details(#"{"owner":"npub1me","role":"owner","visibility":"members","linkShut":"from_later",\#(canonical)}"#)
+        #expect(newer.access == [.members])
+    }
+
     @Test func membersAndInvitesAreReadAsListed() async throws {
         let stub = Stub { seen, _ in
             switch seen.route {

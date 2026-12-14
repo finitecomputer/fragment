@@ -40,6 +40,7 @@ bound FragmentStatus.blobMinBytes default null
 bound FragmentStatus.blobMinBytes range u64
 bound FragmentStatus.kind default "app"
 bound FragmentStatus.linkShut default null
+bound FragmentStatus.membersOnlyHere default false
 bound FragmentStatus.page default null
 bound FragmentStatus.reach default false
 bound FragmentStatus.title default null
@@ -289,6 +290,7 @@ field FragmentStatus.counts required Counts
 field FragmentStatus.inboxToken required string|null
 field FragmentStatus.kind required FragmentKind
 field FragmentStatus.linkShut optional LinkShut|null
+field FragmentStatus.membersOnlyHere optional boolean
 field FragmentStatus.name required string
 field FragmentStatus.npub required string
 field FragmentStatus.owner required string
@@ -1457,6 +1459,7 @@ value Reason gone
 value Reason holds_seat
 value Reason last_admin
 value Reason last_paid_seat
+value Reason members_only_here
 value Reason no_seat
 value Reason not_admin
 value Reason not_an_email
