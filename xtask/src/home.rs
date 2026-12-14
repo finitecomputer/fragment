@@ -231,6 +231,27 @@ fn dev_vars(text: &str) -> Result<serde_json::Map<String, Value>> {
     Ok(vars)
 }
 
+/// A home shares nothing beyond its members (FIN-1254, gap 6; Paul,
+/// 2026-12-11: "Public apps shouldn't be on the home they should be on
+/// finite.place"): the cell's `FRAGMENT_SHARING=members`
+/// (cell/src/config.rs, `shareable`) serves every fragment there to its
+/// members alone and refuses link and public. Set here because devstack's
+/// `Fleet` at this branch's base names no such setting; once the branch
+/// takes master, the render's `Fleet` says `shareable: MembersOnly` and
+/// this goes.
+const SHARING: (&str, &str) = ("FRAGMENT_SHARING", "members");
+
+/// The settings a home's three Workers read: devstack's `.dev.vars`, with
+/// when the release was made (from its inputs rather than the clock, so
+/// the same inputs render the same release, and so the same image and
+/// PCR0: `made_at`) and the home's sharing, which `.dev.vars` may not name.
+fn home_vars(dev: &str, made_at: u64) -> Result<serde_json::Map<String, Value>> {
+    let mut vars = dev_vars(dev)?;
+    vars.insert("FRAGMENT_DEPLOYED_AT".into(), Value::String(made_at.to_string()));
+    anyhow::ensure!(vars.insert(SHARING.0.into(), json!(SHARING.1)).is_none(), "{}: the home's own setting, which .dev.vars names too", SHARING.0);
+    Ok(vars)
+}
+
 /// What every file under `dir` hashes to, by its path: the release's id.
 fn tree_sha(dir: &Path) -> Result<String> {
     let mut files = vec![];
@@ -368,11 +389,7 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
     // settings in its config's `vars`, as `celld dev` reads them from
     // `.dev.vars` beside each and `celld deploy` does not
     let (cell_config, [admin_config, cleaner_config]) = devstack::celld::celld_config(&cell)?;
-    let mut vars = dev_vars(&fs::read_to_string(cell.join(".dev.vars"))?)?;
-    // when the release was made, from its inputs rather than the clock, so
-    // the same inputs render the same release (and so the same image and
-    // PCR0): SOURCE_DATE_EPOCH, else the fragment tree's HEAD commit time
-    vars.insert("FRAGMENT_DEPLOYED_AT".into(), Value::String(made_at(&devstack::cell_dir())?.to_string()));
+    let vars = home_vars(&fs::read_to_string(cell.join(".dev.vars"))?, made_at(&devstack::cell_dir())?)?;
     for (from, to) in [(&admin_config, ADMIN_IN_RELEASE), (&cleaner_config, CLEANER_IN_RELEASE)] {
         let mut config: Value = serde_json::from_str(&fs::read_to_string(from)?)?;
         let obj = config.as_object_mut().context("a config is an object")?;
@@ -655,6 +672,18 @@ mod tests {
         assert_eq!(v["C"], "{\"j\":1}");
         assert!(dev_vars("A=1\nA=2\n").is_err());
         assert!(dev_vars("no equals\n").is_err());
+    }
+
+    // Goal: a home's settings are devstack's, with when its release was
+    // made and its sharing, nothing beyond its members (FIN-1254, gap 6);
+    // a `.dev.vars` naming the sharing too is refused, so it has one home.
+    #[test]
+    fn a_home_shares_nothing_beyond_its_members() {
+        let v = home_vars("FRAGMENT_PLATFORM_URL=https://home.test\nFRAGMENT_DEPLOYED_AT=1\n", 42).unwrap();
+        assert_eq!(v["FRAGMENT_SHARING"], "members");
+        assert_eq!(v["FRAGMENT_DEPLOYED_AT"], "42", "when the release was made, not when devstack ran");
+        assert_eq!(v["FRAGMENT_PLATFORM_URL"], "https://home.test");
+        assert!(home_vars("FRAGMENT_SHARING=members\n", 42).is_err());
     }
 
     // Goal: the home's inputs are what is given from outside, each checked;
